@@ -28,7 +28,7 @@ onnx = ["dep:fastembed"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.3.0" }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite" }
 tempfile = "3"
 
 [[test]]

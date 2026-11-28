@@ -28,9 +28,11 @@ jobs:
         with:
           fetch-depth: 0
       - name: tag object
-        run: git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          echo "COMMIT=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_ENV"
       - name: tag is on main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+        run: git merge-base --is-ancestor "$COMMIT" origin/main
       - name: tag matches every published crate
         shell: bash
         run: |
@@ -56,7 +58,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          head="$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" \
+          head="$(gh api "repos/$REPO/commits/$COMMIT/pulls" \
             --jq '[.[] | select(.base.ref == "main" and (.head.ref | startswith("release/")))][0].head.sha // ""')"
           if [ -z "$head" ]; then
             echo "$TAG is not the merge commit of a release/* PR into main"
