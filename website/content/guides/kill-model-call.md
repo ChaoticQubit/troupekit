@@ -5,34 +5,37 @@ description: Kill a process in the middle of on-device generation and resume the
 
 # Kill and resume a local model call
 
-The `kill_model_call` example runs an agent on a local GGUF model with checkpoints in SQLite. One process starts a long story and is killed in the middle of the model call; a second process resumes the run by its id.
+The [workflow kill test](kill-resume.md) kills a process between tool calls. This one is harder: it kills the process while a local model is in the middle of generating text, which is exactly what happens when a phone OS stops an app.
+
+The `kill_model_call` example runs an agent on a local GGUF model with its checkpoints in SQLite. One process starts a long story and is killed during the model call. A second process then resumes the run by its id.
 
 ## Run it
 
-The example needs the `llama` and `sqlite` features. First fetch llama.cpp and the test model:
+You need the `llama` and `sqlite` features. First fetch llama.cpp and the test model:
 
 ```sh
 sh scripts/fetch-llama.sh
 sh scripts/fetch-test-model.sh
 ```
 
-`fetch-test-model.sh` downloads `smollm2-135m-instruct-q2k`, checks its SHA-256 and prints its path in the model folder.
+`fetch-test-model.sh` downloads `smollm2-135m-instruct-q2k`, checks its SHA-256 and prints its path in the model folder. The example itself has two commands:
 
 ```text
 usage: kill_model_call start <db> <gguf> | resume <db> <gguf> <run id>
 ```
 
-- `start` runs a fresh story and prints `RUN <id>` on the first event, then `GENERATING` when the local model call starts.
-- `resume` continues that run id from its checkpoint and prints `RESUMED <bytes>`.
+`start` runs a fresh story. It prints `RUN <id>` on the first event, then `GENERATING` once the local model call starts, which is your cue to kill it. `resume` continues that run id from its checkpoint and prints `RESUMED <bytes>`:
 
 ```sh
 cargo run -p troupekit --features llama,sqlite --example kill_model_call -- start kill.db <path to the gguf>
 cargo run -p troupekit --features llama,sqlite --example kill_model_call -- resume kill.db <path to the gguf> <run id>
 ```
 
-The integration test `crates/troupekit/tests/kill_model_call.rs` drives both halves and kills the first process.
+The integration test `crates/troupekit/tests/kill_model_call.rs` drives both halves for you and kills the first process.
 
 ## The agent
+
+Here is the agent both commands build. We load the model, wrap it as a chat model, open the store, and attach a trace sink that watches for the start of generation:
 
 ```rust
 async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
@@ -64,11 +67,8 @@ async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
 }
 ```
 
-End of text is banned, so generation runs until `max_tokens` (960) and the kill lands mid call. The context is 1 024 tokens.
+Without help, the model could finish its answer before the kill arrives. Banning the end-of-text token makes generation run all the way to `max_tokens` (960), so the kill always lands mid call. The context is 1 024 tokens.
 
-- `LlamaModel::load` opens the GGUF file with llama.cpp.
-- `LocalChat` serves it as a chat `Model` under the selector `local/test`.
-- `Storage::custom` keeps checkpoints in the SQLite file, so `BuiltAgent::resume(run_id)` works from the second process.
-- A `CallbackSink` on the `Models` trace category prints `GENERATING` once, on the start of the first `model.local` span.
+`LlamaModel::load` opens the GGUF file with llama.cpp, and `LocalChat` serves it as a chat `Model` under the selector `local/test`. `Storage::custom` keeps the checkpoints in the SQLite file, which is what lets `BuiltAgent::resume(run_id)` work from the second process. The `CallbackSink` listens on the `Models` trace category and prints `GENERATING` once, when the first `model.local` span starts.
 
-See [Local models and routing](../concepts/local.md).
+[Local models and routing](../concepts/local.md) covers local models in general.

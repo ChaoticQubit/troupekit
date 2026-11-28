@@ -5,7 +5,7 @@ description: The smallest troupekit program, one agent from a macro and one host
 
 # Hello agent
 
-The `hello` example is one agent defined by `#[agent]` and run once.
+This is the smallest troupekit program. In the `hello` example we define one agent with `#[agent]` and run it once. Its doc comment becomes the instructions.
 
 ```rust
 use troupekit::prelude::*;
@@ -28,7 +28,7 @@ export OPENAI_API_KEY="sk-..."
 cargo run -p troupekit --example hello
 ```
 
-The example needs the `kit` feature, which is on by default.
+The example needs the `kit` feature, which is on by default, and an OpenAI key.
 
 ## What happens
 
@@ -38,4 +38,4 @@ The example needs the `kit` feature, which is on by default.
 
 ## Change the model
 
-Any catalog selector works, such as `anthropic/claude-haiku-5-5` with `ANTHROPIC_API_KEY`. See [Models and providers](../concepts/models.md).
+To try another vendor, change the selector. Any catalog selector works, such as `anthropic/claude-haiku-5-5` with `ANTHROPIC_API_KEY` set. [Models and providers](../concepts/models.md) lists the vendors.

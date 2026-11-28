@@ -5,7 +5,7 @@ description: An agent that calls a #[tool] fn to answer.
 
 # Tool agent
 
-The `tool_agent` example gives an agent one tool, `add`, and asks it a sum.
+Models are unreliable at exact arithmetic, so this example gives the agent a tool for it. The `tool_agent` example gives an agent one tool, `add`, and asks it a sum. We write the tool first, as a plain fn with `#[tool]`:
 
 ```rust
 use troupekit::prelude::*;
@@ -16,6 +16,8 @@ pub async fn add(a: i64, b: i64) -> i64 {
     a + b
 }
 ```
+
+Then we name it in the agent's `tools` key and ask a question:
 
 ```rust
 mod tools;
@@ -43,9 +45,9 @@ cargo run -p troupekit --example tool_agent
 ## What happens
 
 1. The model sees the `add` tool with the schema `{a: integer, b: integer}`, built from the fn arguments.
-2. The model asks for `add` with `a = 2`, `b = 40`. The registry checks the arguments against the schema and calls the fn.
+2. The model asks for `add` with `a = 2` and `b = 40`. The registry checks the arguments against the schema and calls the fn.
 3. The result goes back to the model, which answers with the sum.
 
-The kit test `tool_agent_runs_lab2_flow` runs the same flow against a scripted model and expects `The sum is 42`. The test `run_with_returns_usage_calls_and_messages` counts two model calls: one that asks for the tool, one that answers.
+That is two model calls for one question: one that asks for the tool and one that answers. The kit tests check both facts against a scripted model. `tool_agent_runs_lab2_flow` expects `The sum is 42`, and `run_with_returns_usage_calls_and_messages` counts the two calls.
 
-See [Tools](../concepts/tools.md) for the `tool(..)` form and the web and HTTP tools.
+[Tools](../concepts/tools.md) covers the `tool(..)` form and the web and HTTP tools.

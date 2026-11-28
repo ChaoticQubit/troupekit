@@ -5,7 +5,7 @@ description: Kill a worker process with SIGKILL in the middle of a workflow step
 
 # Kill and resume a workflow
 
-The `kill_resume` example starts a three-tool workflow in a SQLite file, kills the worker process with SIGKILL in the middle of the second tool, resumes it in a new process, and compares the result with an uninterrupted run. It exits 0 only when they match.
+Durability is easy to claim and hard to prove, so this example proves it. The `kill_resume` example starts a three-tool workflow in a SQLite file and kills the worker process with SIGKILL in the middle of the second tool. Then it resumes the run in a new process and compares the result with a run that was never interrupted. It exits 0 only when the two match.
 
 ## Run it
 
@@ -13,9 +13,11 @@ The `kill_resume` example starts a three-tool workflow in a SQLite file, kills t
 cargo run -p troupekit --example kill_resume
 ```
 
-The example needs the `sqlite` feature, on by default, and no model or key: every node is a tool. It prints five numbered lines, ending with `5. same as an uninterrupted run: true`.
+You need the `sqlite` feature, which is on by default, and no model or key, because every node is a tool. The example prints five numbered lines, ending with `5. same as an uninterrupted run: true`.
 
 ## The workflow
+
+Three tool nodes in a line, each reading the state the one before it wrote:
 
 ```toml
 name = "three"
@@ -59,6 +61,8 @@ to = "done"
 
 ## Start and enqueue
 
+We parse the workflow, create the run with its input and put it on the job queue:
+
 ```rust
 async fn start(troupe: &Troupe) -> RunId {
     let wf = Workflow::parse("three.toml", WORKFLOW).expect("valid workflow");
@@ -76,7 +80,7 @@ async fn start(troupe: &Troupe) -> RunId {
 
 ## Work until done
 
-A worker opens the same file, builds a runner with a 200 ms lease and ticks until the job is done:
+A worker opens the same file, builds a runner with a 200 ms lease and ticks until the job is done. The short lease matters: when a worker dies, its job becomes free again once the lease runs out.
 
 ```rust
 async fn work(path: &Path, id: RunId, gate: bool) {
@@ -94,9 +98,11 @@ async fn work(path: &Path, id: RunId, gate: bool) {
 
 ## What it proves
 
-1. The parent creates the run and spawns a worker.
-2. The worker's second tool writes a marker blob and never answers. The parent sees the marker and kills the worker.
-3. The killed worker's lease expires. A second worker claims the job, steps from the latest checkpoint and finishes.
+Here is what happens, in order:
+
+1. The parent process creates the run and spawns a worker.
+2. The worker's second tool writes a marker blob and then never answers. The parent sees the marker and kills the worker.
+3. The killed worker's lease expires. A second worker claims the job, steps on from the latest checkpoint and finishes.
 4. The parent runs the same workflow uninterrupted in another file and compares state, steps and usage.
 
-Each tool call gets an `idempotency_key` that stays the same when a step replays, so a tool with side effects can dedupe. See [Tools](../concepts/tools.md).
+The second tool runs twice in this story: once in the killed worker and once after the resume. That is safe here, but a real tool might send an email. Each tool call gets an `idempotency_key` that stays the same when a step replays, so a tool with side effects can recognise the replay. [Tools](../concepts/tools.md#tool-context) explains it.

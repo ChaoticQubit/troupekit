@@ -5,7 +5,9 @@ description: Time hybrid_search over one SQLite file for brute force and HNSW in
 
 # Hybrid search latency
 
-The `hybrid_latency` example seeds one SQLite file with chunks that carry clustered 384-dimension vectors, the same data as the index benchmarks (100 clusters, spread 0.05). It then times `hybrid_search` calls with `top_k` 8, for brute force and HNSW in f32 and i8.
+How fast is search over your documents? The `hybrid_latency` example answers that for your machine. It fills one SQLite file with chunks that carry 384-dimension vectors, then times `hybrid_search` calls that ask for 8 results. It measures four index setups: brute force and HNSW, each with f32 and i8 vectors.
+
+The vectors are clustered, 100 clusters with a spread of 0.05, the same data the index benchmarks use. Clustered data is closer to real embeddings than uniform noise.
 
 ## Run it
 
@@ -13,7 +15,7 @@ The `hybrid_latency` example seeds one SQLite file with chunks that carry cluste
 cargo run --release -p troupekit --features knowledge --example hybrid_latency -- 50000 2000
 ```
 
-Both arguments are optional: chunks, default 50 000, and queries, default 2 000.
+Both arguments are optional. The first is the number of chunks, 50 000 by default, and the second the number of queries, 2 000 by default.
 
 ## Output
 
@@ -25,6 +27,6 @@ chunks={chunks} dims={DIMS} queries={queries} top_k={TOP_K}
 |---|---|---|---|
 ```
 
-Run it on a quiet machine and again under load to see both the best and the worst case.
+A single run tells you little. Run it once on a quiet machine and once while the machine is busy, and you get the best and the worst case your users will see.
 
-See [Knowledge](../concepts/knowledge.md) for index kinds and quantization.
+[Knowledge](../concepts/knowledge.md) explains the index kinds and quantization.

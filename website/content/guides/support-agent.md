@@ -5,7 +5,9 @@ description: A support agent that answers from a folder of markdown articles and
 
 # Support agent
 
-The `support_agent` example ingests 30 support articles into one SQLite file, binds a knowledge kit to one user and session, and answers a customer question with the `support` persona.
+This guide builds a customer support agent that answers from your help articles, not from what the model guesses. The `support_agent` example ingests 30 support articles into one SQLite file, gives the agent search over them plus memory about one customer, and answers a customer question with the `support` persona.
+
+We walk through it in the order it runs: open and ingest, bind the knowledge kit, then answer.
 
 ## Run it
 
@@ -23,9 +25,11 @@ cargo run -p troupekit --features knowledge --example support_agent -- \
 | `TROUPEKIT_EMBEDDER_KEY` | the embedder's key | `TROUPEKIT_API_KEY` |
 | `TROUPEKIT_DB` | the store file | `troupekit-support.db` in the temp folder |
 
-The default `hashing:256` embedder runs offline. The example prints how many articles it added, replaced or left unchanged, then the answer.
+The default `hashing:256` embedder runs offline and needs no key, so only the chat model needs the network. The example prints how many articles it added, replaced or left unchanged, then the answer. Run it twice on the same database file and the second run leaves every article unchanged.
 
 ## The persona
+
+The agent itself is a persona file. Its instructions tell it to search before answering:
 
 ```toml
 name = "support"
@@ -46,6 +50,8 @@ max_turns = 8
 
 ## Open and ingest
 
+First we open the store and its vector index, and ingest the articles folder. Files that did not change since the last run are skipped:
+
 ```rust
 pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
     let store = SqliteStore::open(db).await?;
@@ -57,7 +63,7 @@ pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(S
 
 ## Bind the knowledge kit
 
-The kit gives the agent `search_knowledge` and the five memory tools, all bound to one user and session:
+Next we bind a knowledge kit to one customer. The kit gives the agent `search_knowledge` and the five memory tools, all bound to that user and session, so the agent cannot read another customer's facts:
 
 ```rust
 pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn Embedder>, user: &str, session: &str) -> Outcome<KnowledgeKit> {
@@ -72,6 +78,8 @@ pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn 
 ```
 
 ## Answer
+
+Finally we register the kit's tools, build the agent from the persona and run it on the question:
 
 ```rust
 pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, model: Arc<dyn Model>, price: Price, question: &str) -> Outcome<String> {
@@ -90,4 +98,4 @@ pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, mod
 }
 ```
 
-This is the engine API under the `Agent` builder. With the builder, the same agent is `.knowledge(Knowledge::dir(..))` plus `.memory(AgentMemory::new(user, session))`. See [Knowledge](../concepts/knowledge.md) and [Memory and storage](../concepts/memory.md).
+This example uses the engine API that sits under the `Agent` builder, so you can see each piece. With the builder, the same agent is `.knowledge(Knowledge::dir(..))` plus `.memory(AgentMemory::new(user, session))`. [Knowledge](../concepts/knowledge.md) and [Memory and storage](../concepts/memory.md) cover both.
