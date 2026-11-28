@@ -54,7 +54,7 @@ Version 0.3.1 has the same runtime as 0.3.0; it adds this documentation and the 
 | Platforms | CI builds for Linux on x86_64 and aarch64, Windows, macOS, Android and iOS. See [Platform support](reference/platforms.md). |
 
 > [!NOTE]
-> Troupekit is not on crates.io yet. [Install](install.md) shows the git dependency line. Laws (`.bend` files) are checked, stored and traced in 0.3, but a run does not prove them yet; that arrives in 0.7.
+> Laws (`.bend` files) are checked, stored and traced in 0.3, but a run does not prove them yet; that arrives in 0.7.
 
 ## What is coming
 
@@ -84,7 +84,7 @@ You can also describe agents declaratively. A persona TOML file is a whole agent
 
 Everything stays in one process. Retrieval, memory, the job queue and the usage ledger live in one SQLite file, and the price of that is that troupekit does not connect to external vector databases. The route policy, spend limits and usage ledger belong to the core rather than to a wrapper, which is what lets one agent move between a local and a hosted model call by call.
 
-Troupekit is also younger and narrower. It has fewer providers and no MCP support yet (planned for 0.6). It is not published on crates.io, and the mobile bindings arrive only in 0.4.
+Troupekit is also younger and narrower. It has fewer providers and no MCP support yet (planned for 0.6), and the mobile bindings arrive only in 0.4.
 
 ## The crates
 

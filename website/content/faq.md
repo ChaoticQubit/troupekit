@@ -9,7 +9,7 @@ Short answers to common questions about troupekit 0.3. Most of them link to the 
 
 ## Is troupekit on crates.io?
 
-Not yet. Until it is, you depend on the `v0.3.0` tag in git; [Install](install.md) shows the line.
+Yes, since 0.3.1. Add it with `cargo add troupekit`; [Install](install.md) shows the features. To try unreleased changes, you can depend on the `main` branch in git instead.
 
 ## Can I run an agent with no network?
 

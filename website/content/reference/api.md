@@ -7,8 +7,7 @@ description: Links to the generated Rust API docs of every troupekit crate.
 
 Rustdoc turns the doc comments of each crate into the API reference. This site explains how the pieces fit; the API docs are where you look up an exact signature.
 
-> [!NOTE]
-> Troupekit 0.3 is not on crates.io yet, so the docs.rs links below work only once the crates are published. Until then, build the same docs from a clone:
+Each crate's docs are on docs.rs. To read the docs of an unreleased `main`, or offline, build them from a clone:
 
 ```sh
 cargo doc --workspace --no-deps --open

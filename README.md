@@ -12,7 +12,7 @@ Your own documents are searchable by keyword, by vector or both, with HNSW and q
 
 ## Quick start
 
-Troupekit is not on crates.io yet. Run the bundled example from a clone:
+The quickest way to see it run is the bundled example, from a clone:
 
 ```sh
 git clone https://github.com/ChaoticQubit/troupekit
@@ -41,13 +41,22 @@ The doc comment becomes the agent's instructions. The model is a `vendor/model` 
 
 `crates/troupekit/examples/` has more to try. `tool_agent` gives an agent a `#[tool]`. `kill_resume` runs a SQLite-backed workflow that resumes after its process is killed. `support_agent` answers customer questions from a folder of Markdown articles; it needs `--features knowledge`.
 
-To use it in your own project, depend on the repository:
+To use it in your own project, add it from crates.io:
+
+```sh
+cargo add troupekit
+cargo add tokio --features rt-multi-thread,macros
+```
+
+or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-troupekit = { git = "https://github.com/ChaoticQubit/troupekit" }
+troupekit = "0.3.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
+
+To try unreleased changes on `main`, depend on the repository instead: `troupekit = { git = "https://github.com/ChaoticQubit/troupekit", branch = "main" }`.
 
 ## Crates
 

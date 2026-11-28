@@ -15,21 +15,32 @@ The default build runs no C or C++ compiler. Only the `llama` feature does: it n
 
 ## Add the dependency
 
-Troupekit is not on crates.io yet. Depend on the git tag instead:
+Troupekit is on crates.io. The quickest way to add it is with Cargo:
+
+```sh
+cargo add troupekit
+cargo add tokio --features rt-multi-thread,macros
+```
+
+That gives you these lines in `Cargo.toml`:
 
 ```toml
 [dependencies]
-troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0" }
+troupekit = "0.3.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
+
+To try unreleased changes on `main`, depend on the repository instead: `troupekit = { git = "https://github.com/ChaoticQubit/troupekit", branch = "main" }`. Pin a released version for anything you ship.
 
 ## Pick features
 
 The defaults, `sqlite`, `reqwest` and `kit`, give you agents, tools, hosted models and the SQLite store. Add other features in the dependency line:
 
 ```toml
-troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0", features = ["knowledge"] }
+troupekit = { version = "0.3.1", features = ["knowledge"] }
 ```
+
+With `cargo add`, that is `cargo add troupekit --features knowledge`.
 
 | Feature | Adds |
 |---|---|
@@ -61,7 +72,7 @@ On macOS and iOS the build turns on Metal, Apple's GPU API, unless you set `TROU
 The `troupekit-cli` crate builds a binary called `troupekit`:
 
 ```sh
-cargo install --git https://github.com/ChaoticQubit/troupekit --tag v0.3.0 troupekit-cli
+cargo install troupekit-cli
 ```
 
 It has two commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, and `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows.

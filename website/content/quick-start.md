@@ -14,13 +14,20 @@ cargo new hello-agent
 cd hello-agent
 ```
 
-```toml
-[dependencies]
-troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+Then we add troupekit and tokio from crates.io:
+
+```sh
+cargo add troupekit
+cargo add tokio --features rt-multi-thread,macros
 ```
 
-Troupekit is not on crates.io yet, so we depend on the `v0.3.0` tag in git.
+`Cargo.toml` now has:
+
+```toml
+[dependencies]
+troupekit = "0.3.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
 
 ## Write the agent
 

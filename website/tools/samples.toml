@@ -241,7 +241,7 @@ composed = true
 [[block]]
 page = "install.md"
 n = 2
-starts = "troupekit = { git = \"https://github.com/ChaoticQubit/troupekit\", tag = \"v0.3.0\", features = [\"knowledge\"] }"
+starts = "troupekit = { version = \"0.3.1\", features = [\"knowledge\"] }"
 composed = true
 
 [[block]]
