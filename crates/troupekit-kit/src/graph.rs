@@ -926,6 +926,11 @@ impl BuiltGraph {
     /// continues the run. Returns the output like `resume`; an answer that
     /// does not fit returns the graph error. Needs a run `resume` can load.
     pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
+        self.traced(Some(run_id), self.answer_untraced(run_id, node, value), |_| run_id)
+            .await
+    }
+
+    async fn answer_untraced(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
         let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
         self.keep(&run).await?;
