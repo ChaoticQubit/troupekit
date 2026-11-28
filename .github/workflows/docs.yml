@@ -5,17 +5,14 @@ on:
     paths:
       - 'website/**'
       - '.github/workflows/docs.yml'
-  push:
-    branches:
-      - main
-    paths:
-      - 'website/**'
-      - '.github/workflows/docs.yml'
+  workflow_run:
+    workflows: [release]
+    types: [completed]
   workflow_dispatch:
 
 concurrency:
-  group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  group: docs-${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -27,9 +24,16 @@ env:
 jobs:
   build:
     name: build site and PDF
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}
+          persist-credentials: false
+
+      - name: Check the docs workflow deploys only after a release
+        run: python3 website/tools/test_docs_workflow.py .
 
       - name: Check code samples against their sources
         run: python3 website/tools/check_samples.py .
@@ -77,7 +81,7 @@ jobs:
 
   deploy:
     name: deploy to GitHub Pages
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     needs: build
     runs-on: ubuntu-latest
     permissions:
