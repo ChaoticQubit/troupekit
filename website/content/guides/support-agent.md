@@ -50,7 +50,7 @@ max_turns = 8
 
 ## Open and ingest
 
-First we open the store and its vector index, and ingest the articles folder. Files that did not change since the last run are skipped:
+First we open the store and its vector index, and ingest the articles folder. Files that did not change since the last run are skipped. The check covers each file's content and the chunk settings, not the embedder, so after you switch embedders start from a new database:
 
 ```rust
 pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
