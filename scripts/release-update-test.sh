@@ -68,6 +68,11 @@ rm -f "$root/called"
 if RELEASE_PLZ="$(fake noconfig "touch $root/called")" sh "$script" release/0.3 >/dev/null 2>&1; then fail "missing release-plz.toml accepted"; fi
 [ ! -e "$root/called" ] || fail "release-plz ran without release-plz.toml"
 
+chatty="$(fake chatty "$bump; $log; printf '* \`troupekit-trace\`: 0.3.0 -> 0.3.1\\n* \`troupekit-core\`: 0.3.0 -> 0.3.1\\n'")"
+cd "$(repo chatty)"
+out="$(RELEASE_PLZ="$chatty" sh "$script" release/0.3 2>/dev/null)" || fail "chatty run exited non-zero"
+[ "$out" = "release-update/0.3.1" ] || fail "chatty run stdout is not only the branch line: '$out'"
+
 called="$root/called"
 spy="$(fake spy "touch $called")"
 cd "$(repo ref)"

@@ -15,7 +15,7 @@ config="$(mktemp)"
 trap 'rm -f "$config"' EXIT
 awk '{ print } $0 == "[workspace]" { print "git_only = true"; print "git_tag_name = \"v{{ version }}\"" }' release-plz.toml > "$config"
 
-"${RELEASE_PLZ:-release-plz}" update --config "$config"
+"${RELEASE_PLZ:-release-plz}" update --config "$config" >&2
 
 changed="$(git status --porcelain | cut -c4-)"
 [ -n "$changed" ] || { echo "nothing to release on $ref" >&2; exit 0; }
