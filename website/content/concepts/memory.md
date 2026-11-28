@@ -5,19 +5,13 @@ description: Long-term memory per user and session, run checkpoints, and the one
 
 # Memory and storage
 
-Troupekit keeps five things: run checkpoints, memory logs, blobs, a job queue and a usage ledger. `Troupe::builder()` keeps all five in memory by default, or in one SQLite file with `sqlite(path)`.
+This page is about what troupekit remembers, and where. An agent can remember facts about the person it talks to, across runs. A run remembers its own progress as checkpoints, so it can resume. Underneath, troupekit stores five things: run checkpoints, memory logs, blobs, a job queue and a usage ledger. `Troupe::builder()` keeps all five in memory by default, and in one SQLite file once you call `sqlite(path)`.
 
 ## Long-term memory
 
-With the `knowledge` feature, `.memory(AgentMemory::new(user, session))` gives an agent facts about one user and a summary of one session. The agent gets five tools bound to them:
+If you want an agent to remember a user between runs, give it memory. With the `knowledge` feature on, `.memory(AgentMemory::new(user, session))` gives the agent facts about one user and a summary of one session. It also gets five tools to read and change them: `remember_fact`, `forget_fact` and `recall_facts` for facts, and `update_session_summary` and `read_session_summary` for the summary. By default, the facts and the summary are also added to the start of every run's input, so the agent sees them without calling a tool.
 
-- `remember_fact`
-- `forget_fact`
-- `recall_facts`
-- `update_session_summary`
-- `read_session_summary`
-
-By default the facts and the summary are prepended to every run's input. The host picks `user` and `session`, never the model, so one user can never read another's facts:
+Your code picks `user` and `session`, never the model. That is what keeps users apart: a model cannot ask for another user's facts, because it never chooses whose facts it sees. This test stores a fact for `ada`, then checks that `bob` cannot recall it and `ada` can:
 
 ```rust
 let dir = tempfile::tempdir().unwrap();
@@ -32,6 +26,8 @@ let seen = rememberer(recall(), ada()).run("what?").await.unwrap();
 assert!(seen.contains("blue"), "{seen}");
 ```
 
+`calling` and `rememberer` are helpers in the same test file: `calling` scripts a model that calls one tool, and `rememberer` builds an agent with the given memory.
+
 | Method | Meaning | Default |
 |---|---|---|
 | `sqlite(path)` | the SQLite file facts and summaries live in | required, unless the agent has `.knowledge(..)`, whose store is used |
@@ -44,15 +40,17 @@ assert!(seen.contains("blue"), "{seen}");
 
 ## Run checkpoints
 
-`.checkpoints(storage)` picks where an agent or graph keeps run checkpoints:
+A checkpoint is the saved state of a run after a step. `.checkpoints(storage)` picks where an agent or graph keeps them, and that choice decides whether a run can be resumed:
 
-- `Storage::memory()`, the default: a fresh in-memory store per run. Runs cannot be resumed.
-- `Storage::sqlite(path)`: the SQLite file at `path`, opened at `build`. Enables `resume(run_id)`, also from a later process.
-- `Storage::custom(store)`: any `Arc<dyn CheckpointStore>`, such as a store the host already opened.
+| Storage | Resume |
+|---|---|
+| `Storage::memory()`, the default | no: each run gets a fresh in-memory store |
+| `Storage::sqlite(path)` | yes, with `resume(run_id)`, also from a later process; the file is opened at `build` |
+| `Storage::custom(store)` | depends on the store: any `Arc<dyn CheckpointStore>`, such as one the host already opened |
 
 ## The SQLite store
 
-`SqliteStore` holds checkpoints with history, memory logs, blobs, the job queue and the usage ledger in one file, in WAL mode, with its own migrations. A file at a newer schema version is refused; an older one is migrated on open.
+`SqliteStore` puts everything in one file: checkpoints with their history, memory logs, blobs, the job queue and the usage ledger. It runs SQLite in WAL mode and carries its own schema migrations. When you open a file written by an older troupekit, it is migrated on open. A file from a newer version is refused, because an older build cannot know what the newer schema means.
 
 | Setting | Default |
 |---|---|
@@ -64,4 +62,6 @@ assert!(seen.contains("blue"), "{seen}");
 | `secure_delete` | on: deleted rows, including a removed chunk's text and vector, are overwritten |
 | `key` | none; with the `sqlcipher` feature, opens the file encrypted with SQLCipher |
 
-Open one with `SqliteStore::open(path)` or `SqliteStore::builder(path)`, and hand it to `Troupe::builder().sqlite_with(builder)` or `Storage::custom(..)`.
+The defaults favour safety over speed. `Durability::Full` survives power loss; switch to `Normal` only if losing the last few commits on power loss is acceptable for your app.
+
+Open a store with `SqliteStore::open(path)`, or with `SqliteStore::builder(path)` to change the settings, and hand it to `Troupe::builder().sqlite_with(builder)` or `Storage::custom(..)`.

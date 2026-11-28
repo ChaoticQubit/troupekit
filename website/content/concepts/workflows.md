@@ -5,11 +5,11 @@ description: Chain agents and tool fns with the Graph builder, or write durable 
 
 # Workflows and graphs
 
-There are two ways to run several steps. The `Graph` builder chains agents and tool fns in a line. A workflow TOML file adds routers, human pauses, fan-out and joins. Both run as a checkpointable graph run that can resume after a crash.
+A single agent decides its own steps. A workflow is for when you want to decide them: clean the input, then ask an agent, then wait for a person to approve, then act. Troupekit gives you two ways to write one. The `Graph` builder chains agents and tool fns in a line, in Rust. A workflow TOML file adds routers, human pauses, fan-out and joins. Both run as a graph run that is checkpointed after each step and can resume after a crash.
 
 ## The `Graph` builder
 
-Each node reads the output of the node before it; the first reads the input, and the last node's output is the answer.
+In a chain, each node reads the output of the node before it. The first node reads the run's input, and the last node's output is the answer. We start with two tool fns:
 
 ```rust
 /// Trims the input.
@@ -25,6 +25,8 @@ fn count_chars(clean: String) -> usize {
 }
 ```
 
+Then we chain them and run the graph once:
+
 ```rust
 let report = Graph::new("lab3")
     .step("clean", clean_text)
@@ -37,16 +39,17 @@ assert_eq!(report.state()["clean"], json!("abc"));
 assert_eq!(report.state()["input"], json!("  abc "));
 ```
 
-- `.agent(id, agent)` adds an agent node. The agent keeps its model; its tools and evals join the graph, and its storage, retries and events become the graph's. An agent with its own limits, laws or ledger fails `build`, so no spend cap is dropped.
-- `.step(id, tool)` adds a fn node. Its argument names must equal the ids of the nodes that feed it, `input` for the first node.
-- `.edge(from, to)` sets the order. Edges must form one chain; with no edges the nodes run in the order they were added.
-- `.checkpoints(..)`, `.limits(..)`, `.ledger(..)`, `.max_steps(..)` and `.retries(..)` work as on an agent.
+Notice how the data moves. `count_chars` takes an argument named `clean`, and that name is what wires it to the `clean` node: a fn node's argument names must equal the ids of the nodes that feed it, and the first node's argument is `input`. Every node's output also stays in the run state, which is why the test can read `clean` and `input` back.
 
-`run` returns the output value. `run_with` returns a `GraphReport` with `output()`, `state()`, `usage()`, `steps()`, `run_id()` and `trace_path()`. `BuiltGraph::resume(run_id)` continues a run.
+You add an agent the same way, with `.agent(id, agent)`. The agent keeps its own model. Its tools and evals join the graph, and the graph takes over its storage, retries and events. An agent that brings its own limits, laws or ledger makes `build` fail, because the graph would otherwise drop that spend cap without telling you.
+
+`.edge(from, to)` sets the order explicitly. The edges must form one chain; with no edges, the nodes run in the order you added them. `.checkpoints(..)`, `.limits(..)`, `.ledger(..)`, `.max_steps(..)` and `.retries(..)` work as they do on an agent.
+
+`run` returns the output value. `run_with` returns a `GraphReport`, which also gives you `state()`, `usage()`, `steps()`, `run_id()` and `trace_path()`. To continue a run after a crash, call `BuiltGraph::resume(run_id)`.
 
 ## Workflow TOML
 
-A workflow has a name, a start node, typed shared state, nodes and edges:
+When the flow needs branches or a person in the loop, write it as TOML instead. A workflow file has a name, a start node, typed shared state, nodes and edges:
 
 ```toml
 name = "plan-week"
@@ -126,11 +129,11 @@ to = "done"
 | `join` | none | waits for every branch of a fan-out |
 | `end` | none | finishes the run |
 
-A human node with `ask = "approval"` must write a `bool` key. The built-in condition `flag(key)` returns `"true"` or `"false"` for a `bool` state key; register more with `Conditions::register`. A condition must be deterministic, so a replayed step routes the same way.
+Approval and routing work together. A human node with `ask = "approval"` must write a `bool` key, and a router can then branch on it with the built-in condition `flag(key)`, which returns `"true"` or `"false"`. You can register your own conditions with `Conditions::register`. A condition must be deterministic: when a step is replayed after a crash, it has to route the same way it did the first time.
 
-State types use the persona output syntax: `string`, `int`, `number`, `bool`, `list`, `list<T>`, `{a, b: T}`, `enum(x, y)`, with `?` for nullable.
+State keys are typed with the same syntax as persona output, for example `list<T>` or `enum(x, y)`, with a trailing `?` for nullable. [Agents and personas](agents-and-personas.md) lists every type.
 
-`Workflow::parse` checks fields, node kinds, state keys, edges, reachability, cycles without a router and fan-out joins, and returns the first problem.
+`Workflow::parse` checks the whole file before anything runs: fields, node kinds, state keys, edges, reachability, cycles that have no router, and joins after a fan-out. It returns the first problem it finds.
 
 | Key | Rule | Default |
 |---|---|---|
@@ -142,14 +145,11 @@ State types use the persona output syntax: `string`, `int`, `number`, `bool`, `l
 
 ## Hosting runs
 
-`troupekit-host` runs workflows from a leased job queue. A `Runner` claims a job, steps the run from its latest checkpoint and saves it:
+In a long-lived service you usually do not call a workflow directly. `troupekit-host` runs workflows from a leased job queue: a `Runner` claims a job, steps the run on from its latest checkpoint and saves it again. It has two modes. Worker mode, `runner.work(opts, shutdown)`, ticks in a loop, for a process that stays up. Step mode, `runner.tick(opts)`, processes the due jobs once, which fits one serverless request.
 
-- worker mode, `runner.work(opts, shutdown)`, ticks in a loop;
-- step mode, `runner.tick(opts)`, processes due jobs once, for one serverless request.
+A paused run waits in the store until you act on it. `runner.resume(run_id, node, answer)` answers a human node, and `runner.raise_budget(run_id, limits)` raises the limits of a run paused on its budget.
 
-`runner.resume(run_id, node, answer)` answers a human node. `runner.raise_budget(run_id, limits)` raises the limits of a run paused on its budget.
-
-This is how the kill and resume example starts a run:
+This is how the kill and resume example starts a run. We parse the workflow, create the run with its input, and put it on the queue:
 
 ```rust
 async fn start(troupe: &Troupe) -> RunId {
@@ -168,4 +168,5 @@ async fn start(troupe: &Troupe) -> RunId {
 
 See [Kill and resume a workflow](../guides/kill-resume.md) for the whole program.
 
-Coming in 0.5: team, crew and handoff patterns in TOML, parallel branches with declared reducers, fan-out over lists, and forking a run from any checkpoint.
+> [!NOTE]
+> Version 0.5 adds team, crew and handoff patterns in TOML, parallel branches with declared reducers, fan-out over lists, and forking a run from any checkpoint.

@@ -5,17 +5,13 @@ description: Run an agent on a GGUF model with llama.cpp, and route each call to
 
 # Local models and routing
 
-With the `local` and `llama` features, an agent can run on a GGUF model on the device. A route policy then decides, per model call, whether the device or the cloud answers.
+A local model runs on the same machine as your program. It needs no network and no API key, it costs nothing per call, and the text never leaves the device. The price is quality: a model small enough for a phone is much weaker than a hosted one. Troupekit lets you use both. With the `local` and `llama` features, an agent can run on a GGUF model on the device, and a route policy decides, for each model call, whether the device or the cloud answers.
 
 ## Choose the on-device model
 
-`.local(choice)` takes one of three things:
+`.local(choice)` tells the agent which on-device model to use. You can pass a row id of the built-in local catalog as a `&str`, a GGUF file as a `PathBuf`, or a model you already loaded as an `Arc<dyn LocalModel>`. Loading a file needs the `llama` feature.
 
-- a row id of the built-in local catalog, as a `&str`;
-- a GGUF file, as a `PathBuf`;
-- a loaded model, as an `Arc<dyn LocalModel>`.
-
-Without `.model(..)` the agent is local only. A catalog model that is not in the model cache fails `build` unless `.download(true)` is set. Loading a file needs the `llama` feature.
+An agent with `.local(..)` and no `.model(..)` is local only. If you name a catalog model that is not in the model cache yet, `build` fails, unless you set `.download(true)` to let it fetch the file.
 
 The local catalog has one row in 0.3, `smollm2-135m-instruct-q2k`, a 135M-parameter model for phones with an 8192-token context:
 
@@ -35,11 +31,13 @@ recommended = false
 
 ## The model cache
 
-Downloaded files live in one folder, one `<id>-<sha256>.gguf` per row. A file is used only when its size matches, and a download is checked against its SHA-256 before it gets its final name. The default folder is `$TROUPEKIT_MODEL_DIR`, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app passes its own folder to `ModelCache::new(dir)`.
+Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download is never loaded.
+
+The folder is `$TROUPEKIT_MODEL_DIR` when it is set, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app has its own storage rules, so it passes its own folder to `ModelCache::new(dir)`.
 
 ## A loaded model as the client
 
-This example loads a GGUF file with llama.cpp and serves it as the agent's model:
+You can also load the model yourself and hand it to the agent as its model client. This example loads a GGUF file with llama.cpp, wraps it in `LocalChat` and builds an agent on it:
 
 ```rust
 async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
@@ -73,7 +71,7 @@ async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
 
 ## Route policies
 
-`.route(policy)` or `.route_file(path)` routes each model call. Target `cloud` is the `.model(..)` selector and target `local` is the `.local(..)` model; any other target id fails `build`.
+A route policy is the rule that picks a model for each call. Give an agent both a `.model(..)` and a `.local(..)`, then add `.route(policy)` or `.route_file(path)`. In the policy, target `cloud` means the `.model(..)` selector and target `local` means the `.local(..)` model; any other target id fails `build`. This policy has both targets and tries the cloud first:
 
 ```rust
 let both = RoutePolicy::parse(
@@ -101,18 +99,19 @@ let both = RoutePolicy::parse(
 | `[device] max_thermal` | `nominal`, `fair`, `serious` or `critical`; hotter, on-device targets are skipped | no limit |
 | `[fallback] on_error` | whether an error moves the request to the next target | `true` |
 
-A policy holds at most 16 targets and 64 KiB of text. Fallback never switches after the first streamed delta.
+A policy holds at most 16 targets and 64 KiB of text. Fallback never switches target after the first streamed delta, because by then part of the answer has already reached the caller.
 
-Whether a target runs on the device is never read from TOML. Code declares it when it binds a model to the target id, since only code knows whether a model touches the network.
+Whether a target runs on the device is never read from TOML. Your code declares it when it binds a model to the target id, because only the code knows whether a model touches the network.
 
 ## Private agents
 
-`.private(true)` keeps every request on the device. `build` refuses a private agent with no on-device model, a cloud knowledge embedder, or a judge eval naming a cloud model. A private request never leaves the device, even on fallback.
+Some data must never leave the device. `.private(true)` keeps every request of an agent on the device, even on fallback. `build` refuses a private agent that could leak: one with no on-device model, a cloud knowledge embedder, or a judge eval that names a cloud model.
 
 ## Tiers, network and device state
 
-- `.tier(name)` sends requests only to targets that list that tier. A tier no target serves fails `build`.
-- `.network(state)` reads the network state from a `NetworkState` handle the app keeps and sets. Without it, a passive probe infers the state from network errors.
-- `.device(state)` reads battery and thermal state from a `DeviceState` handle. Without it both are unknown and the device rules are skipped.
+A tier is a label for a kind of task, such as `small` or `large`. `.tier(name)` sends an agent's requests only to targets that list that tier, and a tier that no target serves fails `build`.
 
-Coming in 0.4: Apple and Android on-device models.
+The network and device rules need to know the state of the machine. Your app knows it best, so it can keep a `NetworkState` handle and pass it with `.network(state)`. Without one, a passive probe infers the network state from network errors. In the same way, `.device(state)` reads battery and thermal state from a `DeviceState` handle; without it both are unknown and the device rules are skipped.
+
+> [!NOTE]
+> Adapters for the on-device models that Apple and Android ship arrive in 0.4.

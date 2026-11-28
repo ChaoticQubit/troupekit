@@ -5,11 +5,11 @@ description: Define an agent with a macro, a builder or a persona TOML file, the
 
 # Agents and personas
 
-An agent goes from a name to an answer: a model, instructions, tools, evals, limits and storage. Define one with the `#[agent]` macro or the `Agent` builder. Underneath both sits a persona, the same record a persona TOML file holds.
+An agent is a model with a job. You give it instructions and, if it needs them, tools, evals, spend limits and storage, and it works on an input until it has an answer. You can define one in three ways: the `#[agent]` macro, the `Agent` builder, or a persona TOML file. They are three spellings of the same thing. Underneath the macro and the builder sits a persona, the same record a persona file holds.
 
 ## The `#[agent]` macro
 
-`#[agent]` turns `fn calc() {}` into a fn that returns a configured `Agent`. The doc comment becomes the instructions. The fn name, with `_` read as `-`, becomes the agent name.
+The macro is the shortest way to write an agent. `#[agent]` turns `fn calc() {}` into a fn that returns a configured `Agent`. The doc comment becomes the instructions, and the fn name, with `_` read as `-`, becomes the agent name:
 
 ```rust
 /// Adds numbers with the add tool.
@@ -17,11 +17,22 @@ An agent goes from a name to an answer: a model, instructions, tools, evals, lim
 fn calc() {}
 ```
 
-Each key maps to the builder method of the same name: `model`, `tools`, `evals`, `limits`, `checkpoints`, `max_turns`, `max_tokens`, `retries`, `role`, `goal`, `display_name`, `instructions`, `memory`, `knowledge`, `name`, `trace`, `trace_content`, `local`, `download`, `route`, `private`, `tier`, `laws` and `auto_laws`. The `crate` key sets the path to the troupekit crate.
+Each key does what the builder method of the same name does: `max_turns = 4` in the macro is `.max_turns(4)` on the builder. The macro accepts these keys:
+
+| Group | Keys |
+|---|---|
+| Model and limits | `model`, `max_turns`, `max_tokens`, `retries`, `limits`, `local`, `download`, `route`, `private`, `tier` |
+| Prompt | `name`, `display_name`, `role`, `goal`, `instructions` |
+| Capabilities | `tools`, `evals`, `memory`, `knowledge`, `laws`, `auto_laws` |
+| Storage and tracing | `checkpoints`, `trace`, `trace_content` |
+
+One key has no builder twin: `crate` sets the path to the troupekit crate.
 
 ## The `Agent` builder
 
-The builder takes the same settings as methods. Setters never fail; `build` checks everything and reports the first problem. This test serves a scripted model through `model_client`, so it runs with no key and no network:
+The builder takes the same settings as methods. The setters never fail. Instead, `build` checks everything at once and reports the first problem, which keeps the chain of calls readable and puts every error in one place.
+
+This test serves a scripted model through `model_client`, so it runs with no key and no network. We ask the agent to add two numbers and check the answer, the output and the number of model calls:
 
 ```rust
 let outcome = Agent::new("calc")
@@ -37,7 +48,11 @@ assert_eq!(outcome.output(), &serde_json::json!("The sum is 42"));
 assert_eq!(outcome.model_calls(), 2);
 ```
 
+`calc_model` and `add_tool` are test helpers: the first scripts a model that calls the add tool and then answers, the second is the tool. Two model calls means one to request the tool and one to give the answer.
+
 ## Settings and defaults
+
+Every setting has a default except the three an agent cannot do without: a name, a model and instructions.
 
 | Setting | Rule | Default |
 |---|---|---|
@@ -56,20 +71,19 @@ assert_eq!(outcome.model_calls(), 2);
 
 ## Build and run
 
-- `build()` checks settings, tools, persona, laws, evals, model, key and storage, and makes no model call. It returns a `BuiltAgent` you can share.
-- `run(input)` returns the final answer as a `String`.
-- `run_with(input)` returns a `RunOutcome`: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`, `messages()` and `trace_path()`.
-- `BuiltAgent::resume(run_id)` continues a run from its latest checkpoint after a crash or restart. It needs `Storage::sqlite(..)` or `Storage::custom(..)`.
+`build()` checks everything an agent needs before it costs you anything: settings, tools, persona, laws, evals, model, key and storage. It makes no model call. It returns a `BuiltAgent`, which you can share between tasks and run as often as you like.
 
-`Agent::run` and `Agent::run_with` build and run in one call. Keep a `BuiltAgent` when you run the same agent more than once.
+`run(input)` returns the final answer as a `String`. `run_with(input)` returns a `RunOutcome` with the details: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`, `messages()` and `trace_path()`. If a process dies mid-run, `BuiltAgent::resume(run_id)` continues the run from its latest checkpoint, as long as the checkpoints were in `Storage::sqlite(..)` or `Storage::custom(..)`.
+
+`Agent::run` and `Agent::run_with` build and run in one call. That is handy for a one-off; keep the `BuiltAgent` when you run the same agent more than once, so it is checked only once.
 
 ## Evals
 
-An eval checks the agent's output after the run. `min_items(path, n)` is built in: at least `n` values at `path`, where an array counts its items. Add one with `.eval("min_items(sources, 1)")` or the `evals` key. Register your own with `.eval_fn(name, f)`. The name `judge` is reserved for the LLM judge, which runs through the run's model.
+An eval checks the agent's output after the run, so a bad answer is caught before your code uses it. One eval is built in: `min_items(path, n)` passes when there are at least `n` values at `path`, where an array counts its items. Add it with `.eval("min_items(sources, 1)")` or the `evals` key, and register your own with `.eval_fn(name, f)`. The name `judge` is reserved for the LLM judge, which grades the output with the run's own model.
 
 ## Persona files
 
-The engine crate `troupekit-agent` loads persona TOML files from a folder or from its built-in set. This is the built-in `researcher`:
+A persona file is a whole agent in TOML. You can keep agents as data, edit them without recompiling, and load a folder of them at once. The engine crate `troupekit-agent` loads persona files from a folder or from its built-in set. This is the built-in `researcher`:
 
 ```toml
 name = "researcher"
@@ -95,10 +109,23 @@ summary = "string"
 sources = "list<{title, url}>"
 ```
 
-`[output]` asks for typed output. Each key is a top-level field and each value a type: `string`, `int`, `number`, `bool`, `list`, `list<T>`, `{a, b: T}` or `enum(x, y)`, with a trailing `?` for nullable. The agent gets one repair round when the answer does not match.
+`[output]` asks for typed output. Each key is a top-level field and each value is its type:
+
+| Type | Means |
+|---|---|
+| `string`, `int`, `number`, `bool` | a scalar |
+| `list`, `list<T>` | a list, of anything or of `T` |
+| `{a, b: T}` | an object; a field without a type is a string |
+| `enum(x, y)` | one of the listed values |
+| any type with a trailing `?` | the value may be null |
+
+When the answer does not match, the agent gets one repair round to fix it.
 
 See [Configuration](../reference/configuration.md) for every persona key.
 
 ## Laws
 
-`.laws(path)` adds a `.bend` law file, at most 1 MiB of UTF-8. `.law(text)` adds one inline law, at most 64 KiB. `.auto_laws(on)` records whether laws should also be derived from the code. `build` checks each one, stores it with the agent and traces a `law.load` span under `Trace::Laws`. A run does not prove your laws; it traces only the built-in `law.check` of its own invariants, such as staying within `max_turns`. Coming in 0.7: proving workflow properties with Bend.
+Laws are rules about an agent's behaviour, written in Bend. `.laws(path)` adds a `.bend` law file of at most 1 MiB of UTF-8, and `.law(text)` adds one inline law of at most 64 KiB. `.auto_laws(on)` records whether laws should also be derived from the code. `build` checks each law, stores it with the agent and traces a `law.load` span under `Trace::Laws`.
+
+> [!NOTE]
+> In 0.3 a run does not prove your laws. It traces only the built-in `law.check` of its own invariants, such as staying within `max_turns`. Proving workflow properties with Bend arrives in 0.7.

@@ -5,9 +5,13 @@ description: Let an agent search a folder of documents by keyword, vector or bot
 
 # Knowledge
 
-With the `knowledge` feature, `.knowledge(Knowledge::dir(path))` lets an agent search a folder. The folder is ingested at `build`, unchanged files are skipped, and the agent gets one tool, `search_knowledge`, whose results are fenced as untrusted text.
+Knowledge lets an agent answer from your own documents instead of from what the model happens to know. You point it at a folder, troupekit indexes the files, and the agent gets a search tool it can call while it works.
+
+Turn on the `knowledge` feature and add `.knowledge(Knowledge::dir(path))` to the agent. The folder is ingested when you call `build`, and files that have not changed since the last build are skipped. The agent gets one tool, `search_knowledge`. Its results reach the model fenced as untrusted text, because a document can contain instructions and the model should treat them as data.
 
 ## A searchable folder
+
+This test builds the same agent twice over one folder. We check that the agent got the search tool, and that the second `build` calls the embedder zero times:
 
 ```rust
 let reader = || {
@@ -26,6 +30,8 @@ reader().build().await.unwrap();
 assert_eq!(embedder.calls.load(Ordering::SeqCst), after_first);
 ```
 
+The second build embeds nothing because no file changed. In an app, this is what keeps startup cheap after the first run.
+
 ## Settings
 
 | Method | Meaning | Default |
@@ -39,27 +45,44 @@ assert_eq!(embedder.calls.load(Ordering::SeqCst), after_first);
 | `load(settings)` | folder walk bounds and filters | `LoadSettings::default()` |
 | `allow_failed(on)` | let `build` succeed when some files fail; they retry on the next build | `false` |
 
-An agent whose vendor has no embedding row in the catalog needs `.embedder(..)`; `build` says so.
+> [!NOTE]
+> If your agent's vendor has no embedding model in the catalog, you must set one with `.embedder(..)`. Without it, `build` fails and tells you so.
 
 ## What is read
 
-A walk reads `txt`, `md`, `markdown`, `html` and `htm` files. The defaults are 10 000 files, 8 MiB per file, depth 16 and 100 000 directory entries. Symlinks are not followed, because a link can point outside the folder the user chose. Hidden entries such as `.git` are skipped. Going over a cap is an error that names it, so a walk never stops halfway in silence.
+The walk reads text, Markdown and HTML files: `txt`, `md`, `markdown`, `html` and `htm`. It skips hidden entries such as `.git`, and it does not follow symlinks, because a link can point outside the folder you chose.
 
-Text is split into chunks of at most `max_tokens` estimated tokens of four chars each, preferring paragraph breaks, then sentence ends, then spaces.
+The walk also has limits, so a huge or deep folder cannot take over the process:
+
+| Limit | Default |
+|---|---|
+| files | 10 000 |
+| bytes per file | 8 MiB |
+| depth | 16 |
+| directory entries | 100 000 |
+
+Going over a limit is an error that names the limit. A walk never stops halfway without telling you.
+
+Before indexing, each file is split into chunks of at most `max_tokens` tokens, estimated at four characters per token. The splitter cuts at a paragraph break when it can, then at a sentence end, then at a space.
 
 ## Hybrid search
 
-`hybrid_search` fuses a vector list and a keyword list with reciprocal rank fusion. `HybridMode::Vector` or `HybridMode::Keyword` uses one list alone. Defaults: mode `Hybrid`, `k_rrf` 60, 50 candidates per list per scope, 8 results, 16 filter pairs and 2 000 query chars.
+Keyword search finds exact terms, such as an error code or a product name. Vector search finds passages that mean the same thing in other words. `hybrid_search` runs both and merges the two ranked lists with reciprocal rank fusion, which gives you the strengths of each. Set `HybridMode::Vector` or `HybridMode::Keyword` to use one list alone.
 
-The keyword list is SQLite FTS5. The vector list comes from `troupekit-index`:
+| Setting | Default |
+|---|---|
+| mode | `Hybrid` |
+| `k_rrf` | 60 |
+| candidates per list per scope | 50 |
+| results | 8 |
+| filter pairs | 16 |
+| query length | 2 000 chars |
 
-- `IndexKind::BruteForce`, exact, the default;
-- `IndexKind::Hnsw(params)`, approximate;
-- with `Quantization::F32` (default), `F16` or `I8`.
+The keyword list comes from SQLite FTS5 and the vector list from `troupekit-index`. The default vector index, `IndexKind::BruteForce`, is exact. `IndexKind::Hnsw(params)` is an approximate graph index; the benchmarks check that its default settings reach a recall@10 of 0.95 against brute force. Either one stores vectors as `Quantization::F32` by default, or as `F16` or `I8` to save memory.
 
 ## The engine API
 
-Below the builder, the support example opens the store, ingests a folder and binds a knowledge kit to one user and session:
+You can also skip the builder and drive the engine crates yourself. Here the support example opens the store, ingests a folder and binds a knowledge kit to one user and session:
 
 ```rust
 pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
@@ -74,10 +97,10 @@ See the [Support agent](../guides/support-agent.md) guide for the whole program.
 
 ## From the command line
 
-`troupekit ingest` puts a folder into one SQLite file:
+You can build the same index without writing any code. `troupekit ingest` puts a folder into one SQLite file:
 
 ```text
 usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8]
 ```
 
-`--embedder` is a catalog `vendor/model` embedding row or `hashing:<dims>`, an offline hashing embedder.
+`--embedder` takes an embedding model from the catalog as `vendor/model`, or `hashing:<dims>` for an offline hashing embedder that needs no key and no network.

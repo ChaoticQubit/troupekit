@@ -5,11 +5,13 @@ description: Tool fns, the tool(..) form, the registry, web fetch, web search an
 
 # Tools
 
-A tool is anything that implements the `Tool` trait. An agent or graph accepts a `#[tool]` fn, a `tool(..)` value or an `Arc<dyn Tool>`. The registry checks every call's arguments against the tool's JSON Schema before the tool runs.
+Tools are how an agent acts on the world: it can add numbers, fetch a page, search the web or call your own API. The model asks for a tool by name with JSON arguments, troupekit runs it, and the result goes back to the model.
+
+In code, a tool is anything that implements the `Tool` trait. An agent or graph accepts a `#[tool]` fn, a `tool(..)` value or an `Arc<dyn Tool>`. Before a tool runs, the registry checks the call's arguments against the tool's JSON Schema, so your fn only ever sees arguments of the right shape.
 
 ## `#[tool]` fns
 
-`#[tool]` turns a fn into a unit struct that implements `Tool`. The doc comment is the description and the arguments are the schema. The body stays callable as `add::invoke(..)`.
+The quickest way to write a tool is a plain fn with `#[tool]`. The macro turns the fn into a unit struct that implements `Tool`: the doc comment becomes the description the model reads, and the arguments become the schema.
 
 ```rust
 use troupekit::prelude::*;
@@ -21,11 +23,11 @@ pub async fn add(a: i64, b: i64) -> i64 {
 }
 ```
 
-The fn may be sync or async. Its keys are `name`, `description` and `crate`.
+The fn can be sync or async, and you can still call its body yourself as `add::invoke(..)`. The macro takes three optional keys: `name`, `description` and `crate`.
 
 ## The `tool(..)` form
 
-`tool(name, description, f)` builds a tool without a macro. `f` takes the parsed arguments, any `Deserialize + JsonSchema` type, and returns any `IntoToolOutput` value. An `Err` reaches the model as error output, not as a failed run:
+`tool(name, description, f)` builds a tool without a macro, which suits a closure or a tool you create at run time. `f` takes the parsed arguments, of any `Deserialize + JsonSchema` type, and returns any `IntoToolOutput` value. We define the argument type first:
 
 ```rust
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -34,6 +36,8 @@ struct AddArgs {
     b: i64,
 }
 ```
+
+A tool can fail. When `f` returns an `Err`, the model receives it as error output and can try something else; the run itself does not fail. This test divides by zero and checks what comes back:
 
 ```rust
 #[tokio::test]
@@ -57,23 +61,23 @@ async fn tool_fn_form_err_reaches_model_as_error_output() {
 
 ## Adding tools to an agent
 
-- `.tool(t)` adds one `#[tool]` fn or `tool(..)` value.
-- `.tool_arc(t)` adds an `Arc<dyn Tool>`.
-- `.tools(iter)` and `.toolkit(kit)` add many, in order.
+`.tool(t)` adds one `#[tool]` fn or `tool(..)` value, and `.tool_arc(t)` adds an `Arc<dyn Tool>`. To add many at once, in order, use `.tools(iter)` or `.toolkit(kit)`. Two tools with the same name make `build` fail, because the model could not tell them apart.
 
-A second tool under a taken name fails at `build`. When a model asks for several tools in one turn, the agent runs those calls concurrently.
+When a model asks for several tools in one turn, the agent runs those calls concurrently.
 
 ## Tool context
 
-Every call gets a `ToolContext`. `run_id` names the run that made the call. `idempotency_key` is the same for a replayed call and new for every other call, so a tool with side effects can dedupe after a resume.
+Every call gets a `ToolContext`. `run_id` names the run that made the call. `idempotency_key` matters for tools with side effects, such as sending an email or charging a card. After a crash, a resumed run may replay a call that already happened. The key is the same for a replayed call and new for every other call, so your tool can recognise the replay and skip the side effect.
 
 ## Web fetch
 
-`web_fetch` GETs one page through a `GuardedHttp` client, keeps the visible text of HTML, caps it at `max_chars` characters and returns it fenced as untrusted, with the final URL as its source. Only `text/html` and `text/plain` are accepted. The guarded client refuses private addresses, so a model cannot reach your network through it.
+`web_fetch` lets an agent read one web page. It sends a GET through a `GuardedHttp` client, keeps the visible text of HTML, caps it at `max_chars` characters and returns it fenced as untrusted, with the final URL as its source. Only `text/html` and `text/plain` responses are accepted.
+
+The guarded client refuses private addresses. A model that reads a hostile page could be talked into fetching your router's admin page, and the guard is what stops it from reaching your network.
 
 ## Web search
 
-`web_search` tries search instances in order and moves to the next only when one fails. Two adapters ship: Brave Search and SearXNG. The default instances live in `catalog/search.toml`:
+`web_search` lets an agent search the web. It tries the configured search instances in order and moves to the next one only when one fails. Two adapters ship, Brave Search and SearXNG, and the default instances live in `catalog/search.toml`:
 
 ```toml
 [[instance]]
@@ -89,11 +93,21 @@ base_url = "http://127.0.0.1:8888"
 allow_private = true
 ```
 
-An instance whose key is missing is skipped at load. Results are third-party text and are fenced before the model sees them.
+An instance whose key is missing is skipped at load, which means a missing Brave key leaves you with SearXNG instead of an error. Results are third-party text, so they are fenced as untrusted before the model sees them.
 
 ## Declarative HTTP tools
 
-`http_toolkit_from_toml` loads HTTP endpoints from TOML. Each `[[tool]]` has a `name`, a `description`, a `method`, a `url` with `{arg}` path placeholders, optional `headers` and a JSON `schema`. Header values may hold `${secret:NAME}`, resolved when the file loads:
+If the tool you need is an HTTP API, you can describe it in TOML instead of writing Rust. `http_toolkit_from_toml` loads one tool per `[[tool]]` table, with these keys:
+
+| Key | Meaning |
+|---|---|
+| `name`, `description` | what the model sees |
+| `method` | the HTTP method |
+| `url` | the endpoint, with `{arg}` placeholders for path arguments |
+| `headers` | optional; values may hold `${secret:NAME}`, resolved when the file loads |
+| `schema` | the JSON Schema of the arguments |
+
+Here is one:
 
 ```toml
 [[tool]]
@@ -105,4 +119,7 @@ headers = { Authorization = "Bearer ${secret:WEATHER_KEY}", Accept = "applicatio
 schema = { type = "object", properties = { city = { type = "string" }, days = { type = "integer" } }, required = ["city"] }
 ```
 
-Path arguments fill the placeholders; the rest go to the query string or a JSON body. Pass a `GuardedHttp`, never an unguarded transport.
+Arguments named in the URL fill its placeholders, and the rest go to the query string or a JSON body.
+
+> [!WARNING]
+> Pass `http_toolkit_from_toml` a `GuardedHttp`, never an unguarded transport. The guard is what keeps a model from pointing your HTTP tools at a private address.

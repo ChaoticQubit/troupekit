@@ -5,7 +5,7 @@ description: Model selectors, the built-in provider catalog, API keys, prices, r
 
 # Models and providers
 
-An agent names its model with a selector, `vendor/model`, such as `openai/gpt-6-luna`. The selector resolves against the provider catalog at `build`, which gives the wire protocol, the base URL, the auth header and the price.
+Every agent needs a model, and every vendor speaks to its models a little differently: its own URL, its own auth header, its own prices, sometimes its own wire protocol. Troupekit hides that behind one short string. You name a model with a selector, `vendor/model`, such as `openai/gpt-6-luna`. At `build`, the selector is looked up in the provider catalog, which supplies the wire protocol, the base URL, the auth header and the price.
 
 ## The built-in catalog
 
@@ -21,7 +21,9 @@ An agent names its model with a selector, `vendor/model`, such as `openai/gpt-6-
 | `ollama` | `openai_compatible` | `none` |
 | `lmstudio` | `openai_compatible` | `none` |
 
-Each vendor lists its models with a context window and a price in millionths of a dollar per million tokens. `ollama` and `lmstudio` are local servers marked `open_models`: they also accept model ids the catalog does not list, at a zero price.
+Each vendor lists its models with a context window and a price, in millionths of a dollar per million tokens. Troupekit uses the price to meter spend, which is what your spend limits are checked against.
+
+`ollama` and `lmstudio` are servers you run on your own machine. They are marked `open_models`, so they accept model ids the catalog does not list, at a price of zero. You can use any model you have pulled into them.
 
 A model row looks like this:
 
@@ -39,31 +41,26 @@ The catalog also has `[[embedding]]` rows for the embedding models used by [Know
 
 ## API keys
 
-The key is read from `<VENDOR>_API_KEY` at `build`, with the vendor id upper-cased and `-` read as `_`: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. Vendors with `auth = "none"` need no key.
+At `build`, the key is read from `<VENDOR>_API_KEY`, with the vendor id upper-cased and `-` read as `_`. For OpenAI that is `OPENAI_API_KEY`, for Anthropic `ANTHROPIC_API_KEY`. Vendors with `auth = "none"`, such as the local servers, need no key.
 
-- `.api_key(secret)` sets the key directly and beats any environment variable.
-- `.api_key_env(name)` reads another variable.
-
-The key never appears in `Debug` output or an error.
+If your key lives somewhere else, `.api_key(secret)` sets it directly and wins over any environment variable, and `.api_key_env(name)` reads a different variable. Either way, the key never appears in `Debug` output or in an error message.
 
 ## Your own catalog
 
-`.catalog(catalog)` replaces the built-in one. `Catalog::load(text)` parses catalog TOML in the same shape as `catalog/providers.toml`. Selectors and prices then resolve against it.
+To reach a server the built-in catalog does not know, such as a company gateway that speaks the OpenAI protocol, write your own catalog. `Catalog::load(text)` parses catalog TOML in the same shape as `catalog/providers.toml`, and `.catalog(catalog)` replaces the built-in one. Selectors and prices then resolve against yours. [Configuration](../reference/configuration.md#provider-catalog) lists the keys.
 
 ## Transports and test models
 
-- `.transport(t)` sets the HTTP transport for catalog models. The default is a reqwest transport, behind the `reqwest` feature.
-- `.model_client(m)` serves the selector from any `Arc<dyn Model>` instead of connecting one. It needs no key and no network, which is how the tests and the local model examples run.
-- `.price(p)` overrides the price replies are charged at.
+`.transport(t)` sets the HTTP transport for catalog models. The default is a reqwest transport, behind the `reqwest` feature; an app that already has an HTTP stack can pass its own.
+
+`.model_client(m)` skips the catalog and serves the selector from any `Arc<dyn Model>`. It needs no key and no network. That is how the tests in these docs run with a scripted model, and how the local model examples plug in llama.cpp. `.price(p)` overrides the price that replies are charged at.
 
 ## Retries and fallback
 
-`troupekit-providers` ships three middleware models:
+Hosted models fail now and then: a rate limit, a timeout, an overloaded server. `troupekit-providers` ships three middleware models that wrap another model to deal with that.
 
-- `RetryModel` retries transient failures and honours server retry delays. Defaults: 3 tries, a 500 ms base wait, a 30 s cap. A stream is retried only while no delta has reached the caller.
-- `FallbackModel` tries an ordered list of models and returns the first success.
-- `MeteredModel` fills in the cost of every reply from catalog prices. `Catalog::connect` wraps each model in one.
+`RetryModel` retries transient failures and honours the retry delay a server asks for. By default it makes 3 tries, starting from a 500 ms wait, and never waits more than 30 s. A stream is retried only while no delta has reached the caller. `FallbackModel` tries an ordered list of models and returns the first success. `MeteredModel` fills in the cost of every reply from the catalog prices; `Catalog::connect` wraps each model in one, which is how every agent gets metered.
 
-The agent's `.retries(n)` sets how often a transient failure is retried per run, 3 by default.
+On an agent, `.retries(n)` sets how many transient failures are retried per run, 3 by default.
 
 To switch between a local and a cloud model by policy, see [Local models and routing](local.md).

@@ -5,9 +5,11 @@ description: Trace every model call, tool call and graph step with one setting, 
 
 # Tracing and budgets
 
+An agent that answers wrongly, or spends more than you expected, is hard to debug from its final answer alone. A trace records what happened on the way: each model call, tool call, search and graph step, as spans in a JSONL file you can read in the terminal or open as an HTML page. Budgets are the other half of keeping a run under control: they stop a run before it spends more than you allow.
+
 ## Turn tracing on
 
-`.tracing(true)` traces every category for `build` and every run of an agent or graph. Spans go to `./traces/<name>-<trace id>.jsonl`, or to `$TROUPEKIT_TRACE_DIR` when it is set. Tracing is off by default.
+Tracing is off by default. Call `.tracing(true)` on an agent or a graph, and `build` and every run write spans for every category to `./traces/<name>-<trace id>.jsonl`. Set `$TROUPEKIT_TRACE_DIR` to write them somewhere else.
 
 | Method | Meaning | Default |
 |---|---|---|
@@ -17,11 +19,13 @@ description: Trace every model call, tool call and graph step with one setting, 
 | `trace_to(sink)` | send records to a `TraceSink` instead of a file | none |
 | `trace_file(path)` | write records to the new file `path`; an existing file is refused at `build` | none |
 
-Secrets are scrubbed whether content is kept or not.
+By default a span records sizes, not text, so a trace does not write your users' prompts to disk unless you ask for it. Turn on `trace_content` when you need the text itself. Secrets are scrubbed either way.
 
-The categories are `Agents`, `Models`, `Tools`, `Memory`, `Knowledge`, `Graphs`, `Laws`, `Evals`, `Budget`, `Store` and `Routing`.
+There are eleven categories: `Agents`, `Models`, `Tools`, `Memory`, `Knowledge`, `Graphs`, `Laws`, `Evals`, `Budget`, `Store` and `Routing`. Pick a few with `trace(..)` when the full trace is more than you need.
 
 ## Tracing from the macro
+
+The `#[agent]` macro takes the same settings as keys. The first agent here traces two categories; the second traces everything:
 
 ```rust
 /// Echo the user.
@@ -40,7 +44,7 @@ fn routed_echo() {}
 fn traced_echo() {}
 ```
 
-Persona and workflow TOML files take the same three keys: `trace`, a list of lowercase category names such as `['graphs', 'tools']`, `trace_content` and `trace_file`.
+Persona and workflow TOML files take the same three keys. `trace` is a list of lowercase category names, such as `['graphs', 'tools']`, and `trace_content` and `trace_file` work as on the builder.
 
 ## Read a trace
 
@@ -48,11 +52,11 @@ Persona and workflow TOML files take the same three keys: `trace`, a list of low
 usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]
 ```
 
-`troupekit trace` prints the span tree in the terminal, or writes one HTML page with `--html`. The reader skips and counts a bad, oversized or too-deep line instead of failing. Defaults: lines up to 1 MiB, at most 1 000 000 records, nesting at most 32 levels deep.
+`troupekit trace` prints the span tree in the terminal, or writes one HTML page with `--html`. A damaged trace file still opens. When the reader meets a line that is malformed, longer than 1 MiB or nested more than 32 levels deep, it skips the line, counts it and keeps going. It reads at most 1 000 000 records.
 
 ## Spend limits
 
-`Limits` holds the layered limits a run checks before every model call. Amounts are millionths of a US dollar; `None` is no limit.
+A run checks its spend limits before every model call, and pauses or fails instead of making a call once a limit is reached. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
 
 | Field | Limits |
 |---|---|
@@ -61,9 +65,9 @@ usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]
 | `scope` | a `PeriodLimit` for a scope's period, such as a goal's month |
 | `user` | a `PeriodLimit` for the user's period |
 
-A `PeriodLimit` has a `key`, the ledger total it reads, such as `goal:42`, and `max_usd_micros`. The ledger decides what the period is.
+The two period limits count spend across runs, which needs a record of what was spent before. That record is the usage ledger. A `PeriodLimit` names the ledger total it reads with `key`, such as `goal:42`, and the cap with `max_usd_micros`; the ledger decides how long the period is.
 
-Period limits read a usage ledger. This test records spend for `user-1` and caps the graph below it, so the run pauses or fails:
+In this test, the ledger already holds spend for `user-1`. We cap that user below it and run a graph, and the run pauses or fails instead of making the call:
 
 ```rust
 let capped = troupekit_agent::Limits {
@@ -88,7 +92,7 @@ assert!(
 );
 ```
 
-- An agent's default ledger is in memory and lost on restart. Pass one durable ledger, such as the SQLite store's, to agents that share a cap.
-- A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` is combined with the code limits: each of `call` and `run` becomes the stricter of the two.
-- A route policy's `[budget] cloud_usd_per_day` caps remote spend per day; at the cap, remote targets are skipped.
-- A hosted graph run paused on its budget continues after `Runner::raise_budget(run_id, limits)`.
+> [!WARNING]
+> An agent's default ledger lives in memory and is lost on restart. If several agents share a cap, or the cap must hold across restarts, pass them one durable ledger, such as the SQLite store's.
+
+Limits can also come from other places. A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` is combined with the limits set in code, and for `call` and `run` the stricter of the two wins. A route policy's `[budget] cloud_usd_per_day` caps remote spend per day: once it is reached, the policy skips the remote targets and stays local. And a hosted graph run that paused on its budget continues once you call `Runner::raise_budget(run_id, limits)`.
