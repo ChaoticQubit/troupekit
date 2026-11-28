@@ -5,7 +5,9 @@ description: The targets CI builds and tests troupekit 0.3 on.
 
 # Platform support
 
-CI builds the whole workspace on pull requests for these targets:
+Troupekit is meant to run wherever your program runs, so CI builds the whole workspace for six targets on every pull request. You need Rust 1.89 or newer for `troupekit` and `troupekit-cli`, and Rust 1.85 or newer for the other crates, all on edition 2021.
+
+The targets, and what CI checks on each beyond the build:
 
 | Target | Runner | Also checked |
 |---|---|---|
@@ -16,15 +18,11 @@ CI builds the whole workspace on pull requests for these targets:
 | macOS | `macos-latest` | tests of the changed crates |
 | `aarch64-apple-ios` | `macos-latest`, cross build | workspace without `troupekit-cli`; a build without the TLS stack; a SQLCipher build |
 
-"Without the TLS stack" is `cargo build -p troupekit --no-default-features --features sqlite`: no `reqwest`, for an app that brings its own transport.
+A build "without the TLS stack" is `cargo build -p troupekit --no-default-features --features sqlite`. It leaves out `reqwest`, for an app that brings its own HTTP transport.
 
 ## Feature-specific jobs
 
-- `llama`: a Linux job fetches llama.cpp and an embedding GGUF and runs the pooled-embedding test of `troupekit-local`.
-- `sqlcipher` and `sqlcipher-system`: the SQLite store tests run with each feature on Linux.
+Two features get their own Linux jobs, because they pull in C code. The `llama` job fetches llama.cpp and an embedding GGUF and runs the pooled-embedding test of `troupekit-local`. The `sqlcipher` and `sqlcipher-system` jobs run the SQLite store tests with each feature on.
 
-## Toolchain
-
-Rust 1.89 or newer for `troupekit` and `troupekit-cli`; Rust 1.85 or newer for the other crates. Edition 2021.
-
-Coming in 0.4: Swift, Kotlin and Python bindings for iOS and Android apps.
+> [!NOTE]
+> CI builds for iOS and Android today, but an app cannot call troupekit from Swift or Kotlin yet. The Swift, Kotlin and Python bindings arrive in 0.4.

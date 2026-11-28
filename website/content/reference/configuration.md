@@ -5,9 +5,13 @@ description: Every key of persona files, workflow files, route policies and the 
 
 # Configuration (TOML)
 
-Every troupekit TOML file refuses unknown keys, so a typo fails at load with the file and key named.
+This page lists every key of the TOML files troupekit reads: persona files, workflow files, route policies and the three catalogs. Come here when you write one of those files by hand and want the exact name, range or default of a key.
+
+Every one of these files refuses unknown keys. A misspelled key fails at load, and the error names the file and the key, instead of being ignored and leaving you with a default you did not ask for.
 
 ## Persona files
+
+A persona file is one agent. Here is one with most keys set:
 
 ```toml
 name = "coach"
@@ -48,7 +52,20 @@ actions = "list<{name, minutes: int}>"
 
 ## Workflow files
 
-See [Workflows and graphs](../concepts/workflows.md) for the full example. Top-level keys: `name`, `start`, `max_steps` (1 to 10 000, default 200), `max_retries` (0 to 50, default 5), `[state]`, `[[nodes]]`, `[[edges]]`, `trace`, `trace_content` and `trace_file`.
+A workflow file is one graph. [Workflows and graphs](../concepts/workflows.md) walks through a full example; the keys are:
+
+| Top-level key | Rule | Default |
+|---|---|---|
+| `name` | workflow name | required |
+| `start` | id of the first node | required |
+| `max_steps` | 1 to 10 000 | 200 |
+| `max_retries` | 0 to 50 | 5 |
+| `[state]` | typed state keys | none |
+| `[[nodes]]` | the nodes, see below; at least one | required |
+| `[[edges]]` | the edges between nodes | none |
+| `trace`, `trace_content`, `trace_file` | see [Tracing and budgets](../concepts/tracing.md) | off |
+
+Each node uses some of these keys, depending on its kind:
 
 | Node key | Used by |
 |---|---|
@@ -59,15 +76,15 @@ See [Workflows and graphs](../concepts/workflows.md) for the full example. Top-l
 | `condition` | `router` |
 | `reads`, `writes` | `agent`, `tool`, `human` |
 
-Edges have `from`, `to` and, after a router, `when`.
+An edge has `from` and `to`. An edge that leaves a router also has `when`, the router output that selects it.
 
 ## Route policies
 
-See [Local models and routing](../concepts/local.md) for every key: `name`, `default`, `order`, `[[target]]`, `[network]`, `[budget]`, `[device]` and `[fallback]`.
+A route policy decides, per model call, whether a local or a cloud target answers. Its keys are documented with examples in [Local models and routing](../concepts/local.md#policy-keys).
 
 ## Provider catalog
 
-`catalog/providers.toml` has three kinds of rows.
+`catalog/providers.toml` is the built-in list of vendors, models and prices. You only edit a copy of it when you add a vendor or a model, or point an agent at your own catalog. It has three kinds of rows; this is a vendor row:
 
 ```toml
 [[vendor]]
@@ -81,14 +98,28 @@ quirks = { temperature = false }
 search_usd_micros = 10000
 ```
 
-- `[[vendor]]`: `id`, `name`, `protocol` (`anthropic`, `openai`, `gemini` or `openai_compatible`), `base_url`, `auth`, `price_source`, `quirks`, `search_usd_micros` and `open_models`.
-- `[[vendor.model]]`: `id`, `context_window`, `input_usd_micros_per_mtok`, `output_usd_micros_per_mtok`, `price_verified` and `long_context`.
-- `[[embedding]]`: `vendor`, `id`, `dims`, `input_usd_micros_per_mtok` and `price_verified`.
+| Row | Keys |
+|---|---|
+| `[[vendor]]` | `id`, `name`, `protocol` (`anthropic`, `openai`, `gemini` or `openai_compatible`), `base_url`, `auth`, `price_source`, `quirks`, `search_usd_micros`, `open_models` |
+| `[[vendor.model]]` | `id`, `context_window`, `input_usd_micros_per_mtok`, `output_usd_micros_per_mtok`, `price_verified`, `long_context` |
+| `[[embedding]]` | `vendor`, `id`, `dims`, `input_usd_micros_per_mtok`, `price_verified` |
+
+Prices are in millionths of a dollar per million tokens.
 
 ## Search catalog
 
-`catalog/search.toml` lists `[[instance]]` rows with `name`, `adapter` (`brave` or `searxng`), `base_url`, and either `key_env` or `allow_private`. See [Tools](../concepts/tools.md).
+`catalog/search.toml` lists the web search back ends the `web_search` tool can use, one `[[instance]]` row each:
+
+| Key | Meaning |
+|---|---|
+| `name` | instance name |
+| `adapter` | `brave` or `searxng` |
+| `base_url` | where the instance answers |
+| `key_env` | the environment variable that holds the API key; an instance whose key is missing is skipped |
+| `allow_private` | lets the instance reach a private network address; off by default |
+
+[Tools](../concepts/tools.md) shows how an agent uses it.
 
 ## Local model catalog
 
-`crates/troupekit-local/catalog/local.toml` lists `[[model]]` rows with `id`, `url`, `sha256`, `bytes`, `ram_bytes`, `context`, `class`, `licence`, `embeddings` and `recommended`. See [Local models and routing](../concepts/local.md).
+`crates/troupekit-local/catalog/local.toml` lists the GGUF models troupekit knows how to download and check, one `[[model]]` row each. The keys are `id`, `url`, `sha256`, `bytes`, `ram_bytes`, `context`, `class`, `licence`, `embeddings` and `recommended`. [Local models and routing](../concepts/local.md) explains how an agent picks one.

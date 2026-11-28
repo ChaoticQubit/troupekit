@@ -5,9 +5,10 @@ description: Links to the generated Rust API docs of every troupekit crate.
 
 # API reference
 
-The API docs are generated from the doc comments of each crate.
+Rustdoc turns the doc comments of each crate into the API reference. This site explains how the pieces fit; the API docs are where you look up an exact signature.
 
-Troupekit 0.3 is not on crates.io yet, so these docs.rs pages go live only once the crates are published. Until then, build the same docs locally from a clone:
+> [!NOTE]
+> Troupekit 0.3 is not on crates.io yet, so the docs.rs links below work only once the crates are published. Until then, build the same docs from a clone:
 
 ```sh
 cargo doc --workspace --no-deps --open
@@ -31,4 +32,4 @@ cargo doc --workspace --no-deps --open
 | `troupekit-trace` | <https://docs.rs/troupekit-trace> |
 | `troupekit-cli` | <https://docs.rs/troupekit-cli> |
 
-Start with `troupekit` and its `prelude` module. The engine crates are re-exported from it as `troupekit::agent`, `troupekit::core`, `troupekit::graph`, `troupekit::host`, `troupekit::providers` and `troupekit::trace`, plus `troupekit::context` with `knowledge` and `troupekit::local` with `local`.
+Start with `troupekit` and its `prelude` module. You reach the engine crates through it, as `troupekit::agent`, `troupekit::core`, `troupekit::graph`, `troupekit::host`, `troupekit::providers` and `troupekit::trace`, plus `troupekit::context` with `knowledge` and `troupekit::local` with `local`.

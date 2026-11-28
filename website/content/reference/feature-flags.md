@@ -5,7 +5,7 @@ description: The Cargo features of every troupekit crate and what each one turns
 
 # Feature flags
 
-Most programs depend on `troupekit` and set features there; it forwards them to the engine crates.
+Cargo features decide which parts of troupekit get compiled: hosted models over HTTP, the SQLite store, document search, local models. You normally depend on `troupekit` and set features there, and it forwards them to the engine crates. The defaults give you agents, tools, hosted models and the SQLite store.
 
 ## `troupekit`
 
@@ -35,9 +35,8 @@ Most programs depend on `troupekit` and set features there; it forwards them to 
 | `troupekit-context` | `onnx`, the fastembed ONNX embedder | none |
 | `troupekit-core`, `troupekit-index`, `troupekit-trace`, `troupekit-macros`, `troupekit-cli` | none | none |
 
-## Notes
+## Build notes
 
-- Without `llama`, the build runs no C or C++ compiler. With it, see [Install](../install.md).
-- `llama-vulkan` builds llama.cpp with the Vulkan backend.
-- `sqlite` uses rusqlite with the bundled SQLite, so no system SQLite is needed.
-- `troupekit` without default features and with `sqlite` only is the phone build CI checks, with no TLS stack.
+Without `llama`, the build runs no C or C++ compiler. With it, you need CMake and a C and C++ compiler; [Install](../install.md) has the details. `llama-vulkan` builds llama.cpp with its Vulkan backend.
+
+`sqlite` uses rusqlite with the bundled SQLite, which means you do not need SQLite installed on the system. `troupekit` with no default features and `sqlite` alone is the phone build that CI checks: it has no TLS stack.
