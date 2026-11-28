@@ -1,0 +1,27 @@
+[workspace]
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
+semver_check = false
+release_always = true
+publish_timeout = "30m"
+
+[[package]]
+name = "troupekit"
+changelog_update = true
+changelog_include = [
+  "troupekit-agent",
+  "troupekit-cli",
+  "troupekit-context",
+  "troupekit-core",
+  "troupekit-graph",
+  "troupekit-host",
+  "troupekit-index",
+  "troupekit-kit",
+  "troupekit-local",
+  "troupekit-macros",
+  "troupekit-providers",
+  "troupekit-store-sqlite",
+  "troupekit-tools",
+  "troupekit-trace",
+]
