@@ -559,3 +559,136 @@ async fn question_without_routes_and_reserved_ids_fail_build() {
         "{err}"
     );
 }
+
+/// Labels the cleaned text `long` above five characters, else `short`.
+#[tool]
+fn size_label(clean: String) -> String {
+    if clean.chars().count() > 5 { "long" } else { "short" }.to_string()
+}
+
+/// Answers the long route with the label it was given.
+#[tool]
+fn long_route(size: String) -> String {
+    format!("long route for {size}")
+}
+
+/// Answers the short route with the label it was given.
+#[tool]
+fn short_route(size: String) -> String {
+    format!("short route for {size}")
+}
+
+#[tokio::test]
+async fn switch_on_node_output() {
+    let built = Graph::new("sized")
+        .step("clean", trim_input)
+        .step("size", size_label)
+        .step("long", long_route)
+        .step("short", short_route)
+        .edge("clean", "size")
+        .edge("size", "pick")
+        .switch("pick", "size", [("long", "long"), ("short", "short")])
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("  hello world ").await.unwrap(), serde_json::json!("long route for long"));
+    assert_eq!(built.run("hi").await.unwrap(), serde_json::json!("short route for short"));
+    let err = Graph::new("bad")
+        .step("clean", trim_input)
+        .step("size", size_label)
+        .step("long", long_route)
+        .edge("clean", "size")
+        .edge("size", "pick")
+        .switch("pick", "size", [("long", "long")])
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("at least two routes"), "{err}");
+}
+
+static ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Logs `first` and passes the text on.
+#[tool]
+fn first_leg(clean: String) -> String {
+    ORDER.lock().unwrap().push("first");
+    clean
+}
+
+/// Logs `second` and passes the text on.
+#[tool]
+fn second_leg(first: String) -> String {
+    ORDER.lock().unwrap().push("second");
+    first
+}
+
+/// Logs `late` and passes the text on.
+#[tool]
+fn late_leg(clean: String) -> String {
+    ORDER.lock().unwrap().push("late");
+    clean
+}
+
+/// Joins the two branch outputs.
+#[tool]
+fn legs_joined(second: String, late: String) -> String {
+    format!("{second}+{late}")
+}
+
+#[tokio::test]
+async fn deferred_node_runs_last() {
+    let built = Graph::new("defer")
+        .step("clean", trim_input)
+        .step("first", first_leg)
+        .step("second", second_leg)
+        .step("late", late_leg)
+        .step("glued", legs_joined)
+        .parallel("clean", ["first", "late"])
+        .edge("first", "second")
+        .join("both", ["second", "late"])
+        .edge("both", "glued")
+        .defer("late")
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("x").await.unwrap(), serde_json::json!("x+x"));
+    assert_eq!(*ORDER.lock().unwrap(), ["first", "second", "late"]);
+    let err = Graph::new("bad").step("clean", trim_input).defer("nope").build().await.unwrap_err();
+    assert!(err.to_string().contains("not an agent or step node"), "{err}");
+}
+
+/// Builds scratch text from the cleaned input.
+#[tool]
+fn scratch_note(clean: String) -> String {
+    format!("note:{clean}")
+}
+
+/// Uppercases the scratch note.
+#[tool]
+fn upper_scratch(scratch: String) -> String {
+    scratch.to_uppercase()
+}
+
+#[tokio::test]
+async fn untracked_key_not_in_checkpoint() {
+    let built = Graph::new("scratch")
+        .step("clean", trim_input)
+        .step("scratch", scratch_note)
+        .step("upper", upper_scratch)
+        .edge("clean", "scratch")
+        .edge("scratch", "upper")
+        .untracked("scratch")
+        .build()
+        .await
+        .unwrap();
+    let report = built.run_with(" hi ").await.unwrap();
+    assert_eq!(report.output(), &serde_json::json!("NOTE:HI"));
+    let history = built.history(report.run_id()).await.unwrap();
+    assert!(history.len() > 2, "{}", history.len());
+    for cp in &history {
+        let run = troupekit_graph::GraphRun::from_checkpoint(cp).unwrap();
+        let kept = run.state().get("scratch").filter(|v| !v.is_null());
+        assert!(kept.is_none(), "step {} kept the untracked key: {kept:?}", cp.step);
+        assert!(!cp.state.to_string().contains("note:hi"), "step {} holds the text", cp.step);
+    }
+}

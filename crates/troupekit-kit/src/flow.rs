@@ -8,10 +8,21 @@ use troupekit_graph::{Flow, Reducer};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 /// One flow part added by a builder method: a fan-out into parallel
-/// branches, a join that merges them, a reducer on a join, a map over a
-/// list, or a human node (an approval when `routes` is empty).
+/// branches, a join, a reducer on a join, a map, a human node (an approval
+/// when `routes` is empty), a switch, or a defer or untracked flag on a node.
 #[derive(Clone, Debug)]
 pub(crate) enum Part {
+    Switch {
+        id: String,
+        on: String,
+        routes: Vec<(String, String)>,
+    },
+    Defer {
+        id: String,
+    },
+    Untracked {
+        id: String,
+    },
     Map {
         id: String,
         body: String,
@@ -211,6 +222,41 @@ impl Graph {
         self
     }
 
+    /// Adds switch node `id`, which continues at the target of the label in
+    /// `routes` equal to node `on`'s text output; no label matching is a run
+    /// failure. A switch has no `.edge`; each target reads what fed the
+    /// switch. Returns the builder.
+    pub fn switch<I, L, T>(mut self, id: impl Into<String>, on: impl Into<String>, routes: I) -> Self
+    where
+        I: IntoIterator<Item = (L, T)>,
+        L: Into<String>,
+        T: Into<String>,
+    {
+        let routes = routes.into_iter().map(|(l, t)| (l.into(), t.into())).collect();
+        self.parts.push(Part::Switch {
+            id: id.into(),
+            on: on.into(),
+            routes,
+        });
+        self
+    }
+
+    /// Defers agent or step node `id`: in a fan-out its branch waits until
+    /// every other branch has reached its join, then runs last.
+    /// Returns the builder.
+    pub fn defer(mut self, id: impl Into<String>) -> Self {
+        self.parts.push(Part::Defer { id: id.into() });
+        self
+    }
+
+    /// Keeps agent or step node `id`'s output out of every checkpoint: the
+    /// run reads it in this process only, so after `resume` it is null and
+    /// a step reading it should take `Option<String>`. Returns the builder.
+    pub fn untracked(mut self, id: impl Into<String>) -> Self {
+        self.parts.push(Part::Untracked { id: id.into() });
+        self
+    }
+
     /// Checks the nodes, joins, human nodes and edges of a graph with parts
     /// and orders them. A node fans out only through `parallel`, merges only
     /// at a `join` and branches only at a `question`; one node starts it.
@@ -251,7 +297,10 @@ impl Graph {
                 || self.parts.iter().any(|p| match p {
                     Part::Parallel { from, to } => from == n || to.iter().any(|t| t == n),
                     Part::Join { from, .. } => from.iter().any(|f| f == n),
-                    Part::Human { routes, .. } => routes.iter().any(|(_, t)| t == n),
+                    Part::Human { routes, .. } | Part::Switch { routes, .. } => {
+                        routes.iter().any(|(_, t)| t == n)
+                    }
+                    Part::Defer { id } | Part::Untracked { id } => id == n,
                     _ => false,
                 })
         };
@@ -327,6 +376,29 @@ impl Graph {
                     humans.insert(id, routes);
                     edges.extend(routes.iter().map(|(_, t)| (id.clone(), t.clone())));
                 }
+                Part::Switch { id, on, routes } => {
+                    if taken(id, &joins, &humans) || id.len() > MAX_ID {
+                        return Err(format!("switch id `{id}` is taken or too long"));
+                    }
+                    if !nodes.contains(&on.as_str()) || bodies.contains(on.as_str()) {
+                        return Err(format!("switch `{id}` routes on `{on}`, which is not an agent or step node"));
+                    }
+                    let labels: BTreeSet<&String> = routes.iter().map(|(l, _)| l).collect();
+                    let targets: BTreeSet<&String> = routes.iter().map(|(_, t)| t).collect();
+                    if routes.len() < 2 || labels.len() != routes.len() || targets.len() != routes.len() {
+                        return Err(format!("switch `{id}` needs at least two routes with distinct labels and targets"));
+                    }
+                    if self.edges.iter().any(|e| e.0 == *id) {
+                        return Err(format!("switch `{id}` routes by `{on}`; give it no .edge"));
+                    }
+                    humans.insert(id, routes);
+                    edges.extend(routes.iter().map(|(_, t)| (id.clone(), t.clone())));
+                }
+                Part::Defer { id } | Part::Untracked { id } => {
+                    if !nodes.contains(&id.as_str()) || bodies.contains(id.as_str()) {
+                        return Err(format!("`{id}` is not an agent or step node; defer and untracked take one"));
+                    }
+                }
                 Part::Reducer { .. } | Part::Map { .. } => {}
             }
         }
@@ -351,6 +423,9 @@ impl Graph {
                 return Err(format!("join `{join}` has two reducers"));
             }
             for b in branches.iter() {
+                if self.parts.iter().any(|p| matches!(p, Part::Untracked { id } if id == b)) {
+                    return Err(format!("branch `{b}` of reducing join `{join}` cannot be untracked"));
+                }
                 let Some(key) = writes.get_mut(b) else {
                     return Err(format!(
                         "branch `{b}` of reducing join `{join}` must be an agent or step node"
@@ -504,10 +579,16 @@ impl Graph {
             .collect();
         let mut nullable = BTreeSet::new();
         for part in &self.parts {
-            if let Part::Join { id, any: true, .. } = part {
-                let mut keys = Vec::new();
-                expand(id, &pass, &mut keys, 0);
-                nullable.extend(keys);
+            match part {
+                Part::Join { id, any: true, .. } => {
+                    let mut keys = Vec::new();
+                    expand(id, &pass, &mut keys, 0);
+                    nullable.extend(keys);
+                }
+                Part::Untracked { id } => {
+                    nullable.insert(id.clone());
+                }
+                _ => {}
             }
         }
         let lasts: Vec<String> = sinks.iter().map(|s| s.to_string()).collect();
@@ -554,6 +635,20 @@ impl Graph {
                 _ => None,
             })
         };
+        let switch = |id: &str| {
+            self.parts.iter().find_map(|p| match p {
+                Part::Switch { id: w, on, routes } if w == id => Some((on, routes)),
+                _ => None,
+            })
+        };
+        let flagged = |id: &str, untracked: bool| {
+            self.parts.iter().any(|p| match p {
+                Part::Defer { id: d } => !untracked && d == id,
+                Part::Untracked { id: u } => untracked && u == id,
+                _ => false,
+            })
+        };
+        let mut untracked = Vec::new();
         let target = |to: &str| match topo.maps.contains_key(to) {
             true => format!("{to}{ITEMS}"),
             false => to.to_string(),
@@ -592,7 +687,10 @@ impl Graph {
                 nodes.extend([parse, node, body].map(Toml::Table));
                 continue;
             }
-            if let Some(any) = join(id) {
+            if let Some((on, _)) = switch(id) {
+                node.insert("kind".into(), text("switch"));
+                node.insert("on".into(), text(on));
+            } else if let Some(any) = join(id) {
                 node.insert("kind".into(), text("join"));
                 if any {
                     node.insert("mode".into(), text("any"));
@@ -628,6 +726,13 @@ impl Graph {
                 node.insert("reads".into(), keys(&topo.reads[id]));
                 let key = &topo.writes[id];
                 node.insert("writes".into(), text(key));
+                if flagged(id, false) {
+                    node.insert("defer".into(), Toml::Boolean(true));
+                }
+                if flagged(id, true) {
+                    assert_eq!(key, id, "an untracked node writes its own key");
+                    untracked.push(id.clone());
+                }
                 if key == id {
                     let kind = if topo.nullable.contains(id) {
                         "string?"
@@ -644,6 +749,11 @@ impl Graph {
         end.insert("kind".into(), text("end"));
         nodes.push(Toml::Table(end));
         for (from, to) in &topo.edges {
+            if let Some((_, routes)) = switch(from) {
+                let label = &routes.iter().find(|(_, t)| t == to).expect("switch edges come from routes").0;
+                edges.push(edge(from, &target(to), Some(label)));
+                continue;
+            }
             match human(from) {
                 Some((_, routes)) if routes.is_empty() => {
                     edges.push(edge(&format!("{from}{GATE}"), &target(to), Some("true")));
@@ -672,6 +782,9 @@ impl Graph {
         let mut table = self.file_table(&target(&topo.order[0]), state, nodes, edges);
         if !reducers.is_empty() {
             table.insert("reducers".into(), Toml::Table(reducers));
+        }
+        if !untracked.is_empty() {
+            table.insert("untracked".into(), keys(&untracked));
         }
         let text = toml::to_string(&table)
             .map_err(|e| KitError::config(&owner, format!("flow does not serialize: {e}")))?;
