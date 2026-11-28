@@ -54,7 +54,25 @@
 
     --sidebar-header-border-color: #e69f67;
 
+    --matrix-yes-color: #4ac26b;
+    --matrix-no-color: #ff7b72;
+
     --color-scheme: dark;
+}
+
+.rust {
+    --matrix-yes-color: #116329;
+    --matrix-no-color: #a40e26;
+}
+
+.yes {
+    color: var(--matrix-yes-color);
+    font-weight: 600;
+}
+
+.no {
+    color: var(--matrix-no-color);
+    font-weight: 600;
 }
 
 @media screen {
@@ -121,6 +139,8 @@
         --table-border-color: hsl(60, 9%, 82%);
         --table-header-bg: #b3a497;
         --table-alternate-bg: hsl(60, 9%, 84%);
+        --matrix-yes-color: #116329;
+        --matrix-no-color: #a40e26;
         --color-scheme: light;
     }
 }
