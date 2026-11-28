@@ -166,20 +166,40 @@ function troupekitSidebar() {
 }
 
 /**
- * Puts an empty logo slot before the book title in the menu bar. It has
- * no width until the theme CSS gives .troupekit-logo a size and an image.
- * Input: none. Output: none; one span is added to the menu title.
+ * Puts the long logo in the menu bar: the curtain tile (the site favicon)
+ * and the lowercase wordmark, with "kit" and the dot of the i in brand
+ * colours set by the theme CSS. The book title stays for screen readers.
+ * Input: none. Output: none; the menu title gets the logo before its text.
  */
 function troupekitLogoSlot() {
     const title = document.querySelector('#mdbook-menu-bar .menu-title');
-    if (title === null || title.querySelector('.troupekit-logo') !== null) {
+    const icon = document.querySelector('link[rel="icon"]');
+    if (title === null || icon === null || title.querySelector('.troupekit-logo') !== null) {
         return;
     }
-    const slot = document.createElement('span');
-    slot.className = 'troupekit-logo';
-    slot.setAttribute('aria-hidden', 'true');
-    title.prepend(slot);
-    console.assert(title.firstElementChild === slot, 'logo slot is first in the title');
+    const text = document.createElement('span');
+    text.className = 'troupekit-title';
+    text.append(...title.childNodes);
+    const tile = document.createElement('img');
+    tile.className = 'troupekit-tile';
+    tile.src = icon.href;
+    tile.alt = '';
+    const dot = document.createElement('span');
+    dot.className = 'troupekit-idot';
+    dot.textContent = '\u0131';
+    const kit = document.createElement('span');
+    kit.className = 'troupekit-kit';
+    kit.append('k', dot, 't');
+    const word = document.createElement('span');
+    word.className = 'troupekit-word';
+    word.append('troupe', kit);
+    const logo = document.createElement('span');
+    logo.className = 'troupekit-logo';
+    logo.setAttribute('aria-hidden', 'true');
+    logo.append(tile, word);
+    title.append(logo, text);
+    console.assert(title.firstElementChild === logo, 'logo is first in the title');
+    console.assert(word.textContent === 'troupek\u0131t', 'wordmark spells troupekit with a dotless i');
 }
 
 troupekitMirrorTheme();

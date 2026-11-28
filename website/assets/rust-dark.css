@@ -8,9 +8,9 @@
     --bg: #231A2C;
     --fg: #F3ECE6;
 
-    --sidebar-bg: #1A1321;
-    --sidebar-fg: #D9CFD6;
-    --sidebar-non-existant: #8A7E8D;
+    --sidebar-bg: #17111D;
+    --sidebar-fg: #F3ECE6;
+    --sidebar-non-existant: #B3A8B5;
     --sidebar-active: #F2A33A;
     --sidebar-spacer: #362C3E;
 
@@ -21,28 +21,28 @@
 
     --links: #F2A33A;
 
-    --inline-code-color: #F7C98A;
+    --inline-code-color: #F2B25E;
 
-    --theme-popup-bg: #1A1321;
+    --theme-popup-bg: #17111D;
     --theme-popup-border: #362C3E;
-    --theme-hover: #2B2135;
+    --theme-hover: #211A28;
 
-    --quote-bg: #2B2135;
+    --quote-bg: #211A28;
     --quote-border: #362C3E;
 
     --warning-border: #F2A33A;
 
     --table-border-color: #362C3E;
-    --table-header-bg: #3A2B47;
-    --table-alternate-bg: #2B2135;
+    --table-header-bg: #362C3E;
+    --table-alternate-bg: #211A28;
 
     --searchbar-border-color: #362C3E;
-    --searchbar-bg: #1A1321;
+    --searchbar-bg: #17111D;
     --searchbar-fg: #F3ECE6;
-    --searchbar-shadow-color: #110C15;
+    --searchbar-shadow-color: #17111D;
     --searchresults-header-fg: #B3A8B5;
     --searchresults-border-color: #362C3E;
-    --searchresults-li-bg: #2B2135;
+    --searchresults-li-bg: #211A28;
     --search-mark-bg: #7A2848;
 
     --copy-button-filter: invert(78%) sepia(7%) saturate(331%) hue-rotate(250deg) brightness(90%) contrast(86%);
@@ -52,18 +52,21 @@
 
     --overlay-bg: rgba(17, 12, 21, 0.5);
 
-    --blockquote-note-color: #6CCBA8;
-    --blockquote-tip-color: #6CCBA8;
-    --blockquote-important-color: #F7C6D6;
+    --blockquote-note-color: #3E9C7E;
+    --blockquote-tip-color: #3E9C7E;
+    --blockquote-important-color: #FBF8F4;
     --blockquote-warning-color: #F2B25E;
-    --blockquote-caution-color: #F28BA8;
+    --blockquote-caution-color: #F2A33A;
 
     --sidebar-header-border-color: #F2A33A;
 
-    --heading-color: #F7C6D6;
+    --heading-color: #FBF8F4;
+    --logo-troupe: #FBF8F4;
+    --logo-kit: #F2A33A;
+    --logo-dot: #FBF8F4;
     --brand-accent: #F2A33A;
-    --matrix-yes-color: #6CCBA8;
-    --matrix-no-color: #F28BA8;
+    --matrix-yes-color: #3E9C7E;
+    --matrix-no-color: #F2A33A;
 
     --color-scheme: dark;
 }
@@ -107,7 +110,7 @@
     --searchresults-header-fg: #6B6170;
     --searchresults-border-color: #E8E0DA;
     --searchresults-li-bg: #F3ECE6;
-    --search-mark-bg: #F7D9A8;
+    --search-mark-bg: #F2A33A;
 
     --footnote-highlight: #F2A33A;
 
@@ -115,13 +118,16 @@
 
     --blockquote-note-color: #2A7058;
     --blockquote-tip-color: #2A7058;
-    --blockquote-important-color: #4A2E66;
+    --blockquote-important-color: #231A2C;
     --blockquote-warning-color: #8A4B0C;
     --blockquote-caution-color: #7A2848;
 
     --sidebar-header-border-color: #F2A33A;
 
     --heading-color: #7A2848;
+    --logo-troupe: #231A2C;
+    --logo-kit: #7A2848;
+    --logo-dot: #F2A33A;
     --brand-accent: #F2A33A;
     --matrix-yes-color: #2A7058;
     --matrix-no-color: #7A2848;
@@ -163,11 +169,54 @@ h6,
 }
 
 .troupekit-logo {
-    display: inline-block;
-    width: 0;
-    height: 1.4em;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.618em;
     vertical-align: middle;
-    background: none center / contain no-repeat;
+    font-family: var(--display-font);
+    font-size: 0.9em;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1;
+}
+
+.troupekit-tile {
+    width: 1.236em;
+    height: 1.236em;
+}
+
+.troupekit-word {
+    color: var(--logo-troupe);
+}
+
+.troupekit-kit {
+    color: var(--logo-kit);
+}
+
+.troupekit-idot {
+    position: relative;
+    display: inline-block;
+}
+
+.troupekit-idot::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 0.02em;
+    width: 0.2em;
+    height: 0.2em;
+    margin-left: -0.1em;
+    border-radius: 50%;
+    background: var(--logo-dot);
+}
+
+.troupekit-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
 }
 
 .yes {
@@ -182,7 +231,7 @@ h6,
 
 @media screen {
     .rust-dark .hljs {
-        background: #1A1321;
+        background: #17111D;
         color: #F3ECE6;
     }
     .rust-dark .hljs-comment,
@@ -199,7 +248,7 @@ h6,
     .rust-dark .hljs-link,
     .rust-dark .hljs-selector-id,
     .rust-dark .hljs-selector-class {
-        color: #E8C39A;
+        color: #F2B25E;
     }
     .rust-dark .hljs-number,
     .rust-dark .hljs-meta,
@@ -208,28 +257,28 @@ h6,
     .rust-dark .hljs-literal,
     .rust-dark .hljs-type,
     .rust-dark .hljs-params {
-        color: #F7C98A;
+        color: #F2B25E;
     }
     .rust-dark .hljs-string,
     .rust-dark .hljs-symbol,
     .rust-dark .hljs-bullet {
-        color: #6CCBA8;
+        color: #3E9C7E;
     }
     .rust-dark .hljs-title,
     .rust-dark .hljs-section {
-        color: #F7C6D6;
+        color: #FBF8F4;
     }
     .rust-dark .hljs-keyword,
     .rust-dark .hljs-selector-tag {
         color: #F2A33A;
     }
     .rust-dark .hljs-addition {
-        color: #6CCBA8;
-        background-color: #173229;
+        color: #3E9C7E;
+        background-color: #211A28;
     }
     .rust-dark .hljs-deletion {
-        color: #F28BA8;
-        background-color: #3A1A28;
+        color: #F2A33A;
+        background-color: #211A28;
     }
     .rust .hljs {
         background: #F3ECE6;
@@ -267,7 +316,7 @@ h6,
     }
     .rust .hljs-title,
     .rust .hljs-section {
-        color: #4A2E66;
+        color: #231A2C;
     }
     .rust .hljs-keyword,
     .rust .hljs-selector-tag {
@@ -275,11 +324,11 @@ h6,
     }
     .rust .hljs-addition {
         color: #2A7058;
-        background-color: #DCEFE6;
+        background-color: #E8E0DA;
     }
     .rust .hljs-deletion {
         color: #7A2848;
-        background-color: #F5DDE5;
+        background-color: #E8E0DA;
     }
 }
 
@@ -323,7 +372,7 @@ h6,
         --searchresults-header-fg: #6B6170;
         --searchresults-border-color: #E8E0DA;
         --searchresults-li-bg: #F3ECE6;
-        --search-mark-bg: #F7D9A8;
+        --search-mark-bg: #F2A33A;
 
         --footnote-highlight: #F2A33A;
 
@@ -331,13 +380,16 @@ h6,
 
         --blockquote-note-color: #2A7058;
         --blockquote-tip-color: #2A7058;
-        --blockquote-important-color: #4A2E66;
+        --blockquote-important-color: #231A2C;
         --blockquote-warning-color: #8A4B0C;
         --blockquote-caution-color: #7A2848;
 
         --sidebar-header-border-color: #F2A33A;
 
         --heading-color: #7A2848;
+    --logo-troupe: #231A2C;
+    --logo-kit: #7A2848;
+    --logo-dot: #F2A33A;
         --brand-accent: #F2A33A;
         --matrix-yes-color: #2A7058;
         --matrix-no-color: #7A2848;

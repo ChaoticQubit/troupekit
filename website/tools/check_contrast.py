@@ -13,6 +13,8 @@ TEXT_ON = {
     "--sidebar-non-existant": ["--sidebar-bg"],
     "--links": ["--bg", "--table-alternate-bg", "--table-header-bg", "--quote-bg", "--sidebar-bg"],
     "--heading-color": ["--bg"],
+    "--logo-troupe": ["--bg"],
+    "--logo-kit": ["--bg"],
     "--inline-code-color": ["--bg", "--table-alternate-bg", "--table-header-bg", "--quote-bg"],
     "--searchbar-fg": ["--searchbar-bg"],
     "--searchresults-header-fg": ["--bg"],
