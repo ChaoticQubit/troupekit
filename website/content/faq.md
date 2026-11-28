@@ -13,7 +13,7 @@ Yes, since 0.3.1. Add it with `cargo add troupekit`; [Install](install.md) shows
 
 ## Can I run an agent with no network?
 
-Yes, with the `llama` feature. Give the agent a local model with `.local(..)` and leave out `.model(..)`. To be sure nothing leaves the device, also set `.private(true)`: `build` then refuses any setting that would send a request off the device. [Local models and routing](concepts/local.md) has the details.
+Yes, with the `llama` feature. Give the agent a local model with `.local(..)` and leave out `.model(..)`. Also set `.private(true)` to keep model and embedder requests on the device: `build` then refuses a cloud model, a cloud embedder or a cloud judge. It does not stop tools, so give such an agent no web or HTTP tools. [Local models and routing](concepts/local.md#private-agents) has the details.
 
 ## Can I test an agent without an API key?
 

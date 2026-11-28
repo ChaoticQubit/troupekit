@@ -37,6 +37,6 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 
 ## Build notes
 
-Without `llama`, the build runs no C or C++ compiler. With it, you need CMake and a C and C++ compiler; [Install](../install.md) has the details. `llama-vulkan` builds llama.cpp with its Vulkan backend.
+The default build needs a C compiler, for the bundled SQLite and for `aws-lc-sys` in the TLS stack. `llama` adds a C++ compiler and CMake; [Install](../install.md) has the details. `llama-vulkan` builds llama.cpp with its Vulkan backend.
 
 `sqlite` uses rusqlite with the bundled SQLite, which means you do not need SQLite installed on the system. `troupekit` with no default features and `sqlite` alone is the phone build that CI checks: it has no TLS stack.

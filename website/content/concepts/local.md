@@ -105,7 +105,10 @@ Whether a target runs on the device is never read from TOML. Your code declares 
 
 ## Private agents
 
-Some data must never leave the device. `.private(true)` keeps every request of an agent on the device, even on fallback. `build` refuses a private agent that could leak: one with no on-device model, a cloud knowledge embedder, or a judge eval that names a cloud model.
+Some data must never leave the device. `.private(true)` keeps an agent's model requests on the device, even on fallback: the route never plans a cloud target. `build` also refuses a private agent that would send text to a cloud model another way: one with no on-device model, a cloud knowledge embedder, or a judge eval that names a cloud model.
+
+> [!WARNING]
+> `.private(true)` does not stop tools. `web_fetch`, `web_search` and HTTP tools still send their requests over the network, with whatever the model puts in the arguments. Give a private agent no network tools.
 
 ## Tiers, network and device state
 
