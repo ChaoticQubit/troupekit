@@ -7,7 +7,7 @@ use troupekit_providers::catalog::{Catalog, CatalogError};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::HttpEmbedder;
 
-const CATALOG: &str = include_str!("../../../catalog/providers.toml");
+const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
 const SMALL: &str = "[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\n\n[[embedding]]\nvendor = \"v\"\nid = \"e\"\ndims = 2\nmax_batch = 2\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n";
 
 fn key(value: &str) -> Option<Secret> {

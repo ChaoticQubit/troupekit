@@ -4,6 +4,7 @@ use std::path::PathBuf;
 fn probe() -> Probe {
     Probe {
         llama: true,
+        docs_rs: false,
         vulkan: false,
         lib_dir: None,
         src: PathBuf::from("/x/llama.cpp"),
@@ -61,6 +62,20 @@ fn feature_off_skips_everything() {
     p.src_exists = false;
     p.cmake_found = false;
     assert_eq!(decide(&p).expect("skip"), Plan::Skip);
+}
+
+#[test]
+fn docs_rs_skips_the_native_build_with_the_feature_on() {
+    let mut p = probe();
+    p.docs_rs = true;
+    p.src_exists = false;
+    p.cmake_found = false;
+    assert_eq!(decide(&p).expect("skip on docs.rs"), Plan::Skip);
+    p.docs_rs = false;
+    assert!(
+        decide(&p).is_err(),
+        "without docs.rs the missing source still fails"
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -40,3 +41,7 @@ path = "tests/main.rs"
 [[example]]
 name = "local_bench"
 required-features = ["llama"]
+
+[package.metadata.docs.rs]
+features = ["llama", "embed"]
+targets = ["x86_64-unknown-linux-gnu"]
