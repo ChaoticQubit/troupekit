@@ -59,16 +59,26 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           head="$(gh api "repos/$REPO/commits/$COMMIT/pulls" \
-            --jq '[.[] | select(.base.ref == "main" and (.head.ref | startswith("release/")))][0].head.sha // ""')"
+            | jq -r --arg c "$COMMIT" '[.[] | select(.base.ref == "main" and (.head.ref | startswith("release/")) and .merge_commit_sha == $c)][0].head.sha // ""')"
           if [ -z "$head" ]; then
             echo "$TAG is not the merge commit of a release/* PR into main"
             exit 1
           fi
-          failed="$(gh api --paginate "repos/$REPO/commits/$head/check-runs" \
-            --jq '.check_runs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") | .name')"
+          gh api --paginate "repos/$REPO/commits/$head/check-runs" \
+            --jq '.check_runs[] | "\(.conclusion)\t\(.name)"' > checks.tsv
+          failed="$(awk -F '\t' '$1 != "success" && $1 != "skipped" && $1 != "neutral" { print $2 }' checks.tsv)"
           if [ -n "$failed" ]; then
             echo "release PR checks not green on $head:"
             echo "$failed"
+            exit 1
+          fi
+          missing=""
+          for want in "full ubuntu-latest" "publish dry run" "semver"; do
+            awk -F '\t' -v n="$want" '$1 == "success" && $2 == n { found = 1 } END { exit !found }' checks.tsv \
+              || missing="$missing, $want"
+          done
+          if [ -n "$missing" ]; then
+            echo "release PR checks missing or not passed on $head:${missing#,}"
             exit 1
           fi
       - name: signed tag
@@ -242,10 +252,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          path: assets
+          path: dist
           merge-multiple: true
       - name: checksums
-        working-directory: assets
+        working-directory: dist
         run: |
           sha256sum -- * > SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -ge 5
@@ -267,9 +277,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -s notes.md ]; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md assets/*
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md dist/*
           else
-            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes assets/*
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes dist/*
           fi
 
   docs:
