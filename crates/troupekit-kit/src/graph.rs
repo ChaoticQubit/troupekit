@@ -104,8 +104,8 @@ impl Graph {
         self
     }
 
-    /// Sets where graph checkpoints live.
-    /// Defaults to `Storage::memory()`, fresh per run.
+    /// Sets where graph checkpoints live. Defaults to `Storage::memory()`:
+    /// one in-memory store per built graph, kept until it is dropped.
     /// Returns the builder.
     pub fn checkpoints(mut self, storage: Storage) -> Self {
         self.storage = storage;
@@ -337,7 +337,9 @@ impl Graph {
             &io,
         )
         .await?;
-        let store = self.storage.open().await?;
+        let opened = self.storage.open().await?;
+        let durable = opened.is_some();
+        let store = opened.unwrap_or_else(|| Arc::new(InMemCheckpoints::with_history()));
         Ok(BuiltGraph {
             inner: Arc::new(Inner {
                 owner,
@@ -346,6 +348,7 @@ impl Graph {
                 io,
                 limits: self.limits,
                 store,
+                durable,
                 lasts,
                 laws,
             }),
@@ -592,8 +595,8 @@ impl GraphReport {
 }
 
 /// A graph that passed every `build` check, ready to run many times.
-/// Cheap to clone and safe to share across tasks; in-memory checkpoints
-/// are dropped after each run.
+/// Cheap to clone and safe to share across tasks; with memory storage
+/// every run's checkpoints stay until the last clone is dropped.
 #[derive(Clone)]
 pub struct BuiltGraph {
     inner: Arc<Inner>,
@@ -605,7 +608,8 @@ struct Inner {
     flow: Option<Flow>,
     io: SimpleGraphIo,
     limits: Limits,
-    store: Option<Arc<dyn CheckpointStore>>,
+    store: Arc<dyn CheckpointStore>,
+    durable: bool,
     lasts: Vec<String>,
     laws: Laws,
 }
@@ -631,51 +635,41 @@ impl BuiltGraph {
             &inner.io,
         )
         .await?;
-        let store: Arc<dyn CheckpointStore> = match &inner.store {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
-        };
-        self.finish(&mut run, store.as_ref()).await
+        self.finish(&mut run).await
     }
 
-    /// Continues graph run `run_id` from its latest checkpoint and returns
-    /// the last node's output; a finished run returns it again. Needs
-    /// durable storage and a run this same workflow started.
+    /// Continues graph run `run_id` from its latest checkpoint and its kept
+    /// branch writes, and returns the last node's output; a finished run
+    /// returns it again. Needs a run this graph's storage kept and this
+    /// same workflow started; memory storage keeps runs of this graph only.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
-        let (store, mut run) = self.load("resume", run_id).await?;
-        Ok(self.finish(&mut run, store.as_ref()).await?.output)
+        let mut run = self.load(run_id).await?;
+        Ok(self.finish(&mut run).await?.output)
     }
 
     /// Answers human node `node` of paused run `run_id` with `value` (a
     /// bool for an approval, a route label for a question), keeps it and
     /// continues the run. Returns the output like `resume`; an answer that
-    /// does not fit returns the graph error. Needs kept checkpoints.
+    /// does not fit returns the graph error. Needs a run `resume` can load.
     pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
-        let (store, mut run) = self.load("answer", run_id).await?;
+        let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
-        store.save(run.checkpoint()).await?;
-        Ok(self.finish(&mut run, store.as_ref()).await?.output)
+        self.keep(&run).await?;
+        Ok(self.finish(&mut run).await?.output)
     }
 
-    async fn load(
-        &self,
-        what: &str,
-        run_id: RunId,
-    ) -> Result<(Arc<dyn CheckpointStore>, GraphRun), KitError> {
+    /// Loads run `run_id` from this graph's store with `GraphRun::restore`,
+    /// so its kept branch writes apply on the next step. Returns `Config`
+    /// for an unknown run or one another workflow started.
+    pub(crate) async fn load(&self, run_id: RunId) -> Result<GraphRun, KitError> {
         let inner = &self.inner;
-        let Some(store) = &inner.store else {
-            return Err(KitError::config(
-                &inner.owner,
-                format!("{what} needs Storage::sqlite(..) or Storage::custom(..) checkpoints"),
-            ));
-        };
-        let Some(checkpoint) = store.latest(run_id).await? else {
+        if inner.store.latest(run_id).await?.is_none() {
             return Err(KitError::config(
                 &inner.owner,
                 format!("no checkpoint for run {run_id}"),
             ));
-        };
-        let run = GraphRun::from_checkpoint(&checkpoint)?;
+        }
+        let run = GraphRun::restore(inner.store.as_ref(), run_id).await?;
         if run.workflow() != &inner.workflow {
             return Err(KitError::config(
                 &inner.owner,
@@ -684,7 +678,17 @@ impl BuiltGraph {
                 ),
             ));
         }
-        Ok((store.clone(), run))
+        Ok(run)
+    }
+
+    /// Saves `run`'s checkpoint, then drops the branch writes below the
+    /// lowest step the saved run still reads, so a step bump never loses
+    /// a kept branch result. Returns the store error.
+    pub(crate) async fn keep(&self, run: &GraphRun) -> Result<(), KitError> {
+        let store = &self.inner.store;
+        store.save(run.checkpoint()).await?;
+        let _dropped = store.drop_branch_writes(run.run_id(), run.kept_writes_from()).await?;
+        Ok(())
     }
 
     /// Returns the validated workflow this graph runs: for a chain, built
@@ -701,22 +705,18 @@ impl BuiltGraph {
         &self.inner.laws
     }
 
-    async fn finish(
-        &self,
-        run: &mut GraphRun,
-        store: &dyn CheckpointStore,
-    ) -> Result<GraphReport, KitError> {
+    pub(crate) async fn finish(&self, run: &mut GraphRun) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
-        if store.latest(run.run_id()).await?.is_none() {
-            store.save(run.checkpoint()).await?;
+        if inner.store.latest(run.run_id()).await?.is_none() {
+            self.keep(run).await?;
         }
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
         for _ in 0..cap {
             let before = run.steps();
-            let outcome = run.step(&inner.io).await;
+            let outcome = run.step_durable(&inner.io, inner.store.as_ref()).await?;
             if run.steps() != before {
-                store.save(run.checkpoint()).await?;
+                self.keep(run).await?;
             }
             match outcome {
                 GraphOutcome::Continue => {}
@@ -771,7 +771,7 @@ impl fmt::Debug for BuiltGraph {
         f.debug_struct("BuiltGraph")
             .field("name", &inner.workflow.name)
             .field("nodes", &inner.workflow.nodes.len())
-            .field("durable", &inner.store.is_some())
+            .field("durable", &inner.durable)
             .field("laws", &inner.laws)
             .finish_non_exhaustive()
     }

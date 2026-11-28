@@ -292,7 +292,7 @@ async fn question_node_routes_on_answer() {
 }
 
 #[tokio::test]
-async fn answer_needs_kept_checkpoints() {
+async fn answer_works_with_memory_storage() {
     let built = Graph::new("gate")
         .step("clean", trim_input)
         .approval("ok", "Ship it?")
@@ -303,11 +303,12 @@ async fn answer_needs_kept_checkpoints() {
         .await
         .unwrap();
     let run = paused(built.run_with("hi").await.unwrap_err());
-    let err = built
-        .answer(run, "ok", serde_json::json!(true))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, troupekit::KitError::Config { .. }), "{err}");
+    assert_eq!(
+        built.answer(run, "ok", serde_json::json!(true)).await.unwrap(),
+        serde_json::json!("HI")
+    );
+    let other = built.answer(troupekit_core::ids::RunId::new(), "ok", serde_json::json!(true)).await;
+    assert!(matches!(other, Err(troupekit::KitError::Config { .. })), "{other:?}");
 }
 
 /// Lowercases the cleaned text.
