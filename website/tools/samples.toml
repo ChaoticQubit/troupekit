@@ -62,7 +62,7 @@ files = ["crates/troupekit-kit/tests/memory.rs"]
 page = "concepts/models.md"
 n = 1
 starts = "[[vendor.model]]"
-files = ["catalog/providers.toml"]
+files = ["crates/troupekit-providers/catalog/providers.toml"]
 
 [[block]]
 page = "concepts/tools.md"
@@ -86,7 +86,7 @@ files = ["crates/troupekit-kit/tests/output.rs"]
 page = "concepts/tools.md"
 n = 4
 starts = "[[instance]]"
-files = ["catalog/search.toml", "crates/troupekit-tools/src/search.rs"]
+files = ["crates/troupekit-tools/catalog/search.toml", "crates/troupekit-tools/src/search.rs"]
 
 [[block]]
 page = "concepts/tools.md"
@@ -278,4 +278,4 @@ files = ["crates/troupekit-agent/src/persona.rs"]
 page = "reference/configuration.md"
 n = 2
 starts = "[[vendor]]"
-files = ["catalog/providers.toml"]
+files = ["crates/troupekit-providers/catalog/providers.toml"]

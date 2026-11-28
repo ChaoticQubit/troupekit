@@ -84,7 +84,7 @@ A route policy decides, per model call, whether a local or a cloud target answer
 
 ## Provider catalog
 
-`catalog/providers.toml` is the built-in list of vendors, models and prices. You only edit a copy of it when you add a vendor or a model, or point an agent at your own catalog. It has three kinds of rows; this is a vendor row:
+`crates/troupekit-providers/catalog/providers.toml` is the built-in list of vendors, models and prices. You only edit a copy of it when you add a vendor or a model, or point an agent at your own catalog. It has three kinds of rows; this is a vendor row:
 
 ```toml
 [[vendor]]
@@ -108,7 +108,7 @@ Prices are in millionths of a dollar per million tokens.
 
 ## Search catalog
 
-`catalog/search.toml` lists the web search back ends the `web_search` tool can use, one `[[instance]]` row each:
+`crates/troupekit-tools/catalog/search.toml` lists the web search back ends the `web_search` tool can use, one `[[instance]]` row each:
 
 | Key | Meaning |
 |---|---|

@@ -37,7 +37,7 @@ async fn main() -> Result<(), KitError> {
 }
 ```
 
-The doc comment becomes the agent's instructions. The model is a `vendor/model` selector from the built-in catalog in `catalog/providers.toml`, and the key comes from `<VENDOR>_API_KEY`, here `OPENAI_API_KEY`.
+The doc comment becomes the agent's instructions. The model is a `vendor/model` selector from the built-in catalog in `crates/troupekit-providers/catalog/providers.toml`, and the key comes from `<VENDOR>_API_KEY`, here `OPENAI_API_KEY`.
 
 `crates/troupekit/examples/` has more to try. `tool_agent` gives an agent a `#[tool]`. `kill_resume` runs a SQLite-backed workflow that resumes after its process is killed. `support_agent` answers customer questions from a folder of Markdown articles; it needs `--features knowledge`.
 

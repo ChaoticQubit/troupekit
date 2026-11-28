@@ -47,7 +47,7 @@ If your key lives somewhere else, `.api_key(secret)` sets it directly and wins o
 
 ## Your own catalog
 
-To reach a server the built-in catalog does not know, such as a company gateway that speaks the OpenAI protocol, write your own catalog. `Catalog::load(text)` parses catalog TOML in the same shape as `catalog/providers.toml`, and `.catalog(catalog)` replaces the built-in one. Selectors and prices then resolve against yours. [Configuration](../reference/configuration.md#provider-catalog) lists the keys.
+To reach a server the built-in catalog does not know, such as a company gateway that speaks the OpenAI protocol, write your own catalog. `Catalog::load(text)` parses catalog TOML in the same shape as `crates/troupekit-providers/catalog/providers.toml`, and `.catalog(catalog)` replaces the built-in one. Selectors and prices then resolve against yours. [Configuration](../reference/configuration.md#provider-catalog) lists the keys.
 
 ## Transports and test models
 

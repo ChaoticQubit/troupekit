@@ -77,7 +77,7 @@ The guarded client refuses private addresses. A model that reads a hostile page 
 
 ## Web search
 
-`web_search` lets an agent search the web. It tries the configured search instances in order and moves to the next one only when one fails. Two adapters ship, Brave Search and SearXNG, and the default instances live in `catalog/search.toml`:
+`web_search` lets an agent search the web. It tries the configured search instances in order and moves to the next one only when one fails. Two adapters ship, Brave Search and SearXNG, and the default instances live in `crates/troupekit-tools/catalog/search.toml`:
 
 ```toml
 [[instance]]

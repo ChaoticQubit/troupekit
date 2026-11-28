@@ -21,7 +21,7 @@ Every page is tool-neutral Markdown with front matter `title` and `description` 
 |---|---|---|
 | Agents and personas | `concepts/agents-and-personas.md` | `crates/troupekit-kit/src/agent.rs`, `crates/troupekit-macros/src/agent.rs`, `crates/troupekit-agent/` |
 | Tools | `concepts/tools.md` | `crates/troupekit-kit/src/tool.rs`, `crates/troupekit-macros/src/tool.rs`, `crates/troupekit-tools/` |
-| Models and providers | `concepts/models.md` | `catalog/providers.toml`, `crates/troupekit-providers/`, `crates/troupekit-kit/src/model.rs` |
+| Models and providers | `concepts/models.md` | `crates/troupekit-providers/catalog/providers.toml`, `crates/troupekit-providers/`, `crates/troupekit-kit/src/model.rs` |
 | Local models and routing | `concepts/local.md` | `crates/troupekit-local/`, `crates/troupekit-kit/src/local.rs`, `crates/troupekit-kit/src/route.rs` |
 | Knowledge | `concepts/knowledge.md` | `crates/troupekit-kit/src/knowledge.rs`, `crates/troupekit-context/`, `crates/troupekit-index/` |
 | Memory and storage | `concepts/memory.md` | `crates/troupekit-kit/src/memory.rs`, `crates/troupekit-kit/src/storage.rs`, `crates/troupekit-store-sqlite/` |
@@ -47,7 +47,7 @@ One page per example of the `troupekit` crate, plus one page for the benchmark e
 
 | Page | File | Sources |
 |---|---|---|
-| Configuration (TOML) | `reference/configuration.md` | `crates/troupekit-agent/src/persona.rs`, `crates/troupekit-graph/src/workflow.rs`, `catalog/*.toml` |
+| Configuration (TOML) | `reference/configuration.md` | `crates/troupekit-agent/src/persona.rs`, `crates/troupekit-graph/src/workflow.rs`, `crates/troupekit-providers/catalog/providers.toml`, `crates/troupekit-tools/catalog/search.toml` |
 | Feature flags | `reference/feature-flags.md` | `[features]` of every `crates/*/Cargo.toml` |
 | Platform support | `reference/platforms.md` | `.github/workflows/ci.yml`, `Cargo.toml` |
 | API reference | `reference/api.md` | docs.rs links, one per published crate |
