@@ -92,8 +92,9 @@ impl Default for Quirks {
 }
 
 /// Encodes `req` as the JSON body `protocol` expects for wire `model`.
-/// Pure, so goldens pin the exact shape. Returns `BadRequest` when the
-/// request cannot be expressed on this wire.
+/// Pure, so goldens pin the exact shape. OpenAI's GPT-6 models accept tools
+/// on Chat Completions only with `reasoning_effort` set to `none`, so such a
+/// body carries it. Returns `BadRequest` when the request cannot be expressed.
 pub fn encode(
     protocol: Protocol,
     quirks: &Quirks,
@@ -104,7 +105,14 @@ pub fn encode(
     let req = &req.sendable(protocol == Protocol::Anthropic)?;
     match protocol {
         Protocol::Anthropic => anthropic::encode(quirks, model, req, stream),
-        Protocol::OpenAi | Protocol::OpenAiCompatible => openai::encode(quirks, model, req, stream),
+        Protocol::OpenAi => {
+            let mut body = openai::encode(quirks, model, req, stream)?;
+            if !req.tools.is_empty() && model.starts_with("gpt-6") {
+                body["reasoning_effort"] = Value::from("none");
+            }
+            Ok(body)
+        }
+        Protocol::OpenAiCompatible => openai::encode(quirks, model, req, stream),
         Protocol::Gemini => gemini::encode(quirks, model, req, stream),
     }
 }
