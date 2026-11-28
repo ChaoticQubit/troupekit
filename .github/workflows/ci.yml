@@ -353,6 +353,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -364,6 +366,19 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: dry run
         run: cargo publish --workspace --dry-run --locked
+      - name: changelog has this version
+        shell: bash
+        run: |
+          ver="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "troupekit") | .version')"
+          grep -qF "## [$ver]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $ver"; exit 1; }
+      - name: release-plz dry run
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
+        with:
+          command: release
+          version: 0.4.3
+          dry_run: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
   semver:
     name: semver

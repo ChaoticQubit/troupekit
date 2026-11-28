@@ -253,7 +253,7 @@ jobs:
         shell: bash
         run: |
           want="${TAG#v}"
-          log=crates/troupekit/CHANGELOG.md
+          log=CHANGELOG.md
           : > notes.md
           if [ -f "$log" ]; then
             awk -v v="$want" '
