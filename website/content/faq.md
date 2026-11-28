@@ -5,6 +5,8 @@ description: Short answers to common questions about troupekit 0.3.
 
 # FAQ
 
+Short answers to common questions about troupekit 0.3. Most of them link to the page with the full story.
+
 ## Is troupekit on crates.io?
 
 Not yet. Until it is, you depend on the `v0.3.0` tag in git; [Install](install.md) shows the line.

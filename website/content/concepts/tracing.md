@@ -67,7 +67,7 @@ A run checks its spend limits before every model call, and pauses or fails inste
 
 The two period limits count spend across runs, which needs a record of what was spent before. That record is the usage ledger. A `PeriodLimit` names the ledger total it reads with `key`, such as `goal:42`, and the cap with `max_usd_micros`; the ledger decides how long the period is.
 
-In this test, the ledger already holds spend for `user-1`. We cap that user below it and run a graph, and the run pauses or fails instead of making the call:
+In this test, the ledger already holds spend for `user-1`. We cap that user below it and run a graph, and the run pauses or fails without making the call:
 
 ```rust
 let capped = troupekit_agent::Limits {
