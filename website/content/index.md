@@ -64,27 +64,31 @@ The [Roadmap](roadmap.md) lists every planned release.
 
 ## How troupekit compares
 
-Rust already has good agent frameworks, and most of them cover more ground than troupekit does today. The table below sums up what each one says about itself in its own README, as of 2026-11-28. A blank cell means the README does not mention it, not that the project lacks it.
+Rust already has good agent frameworks, and most of them cover more ground than troupekit does today. The matrix compares what each project says about itself in its own README or docs, as of 2026-11-28.
 
-| Project | Agents are written in | Its own focus | Local models | Resume a run after a crash | Retrieval |
-|---|---|---|---|---|---|
-| [Rig](https://github.com/0xPlaygrounds/rig) | Rust | over 20 model providers and a dozen vector stores behind one interface; also ships a terminal coding agent | `rig-candle` | | vector store crates (LanceDB, Qdrant, PostgreSQL and more) |
-| [langchain-rust](https://github.com/Abraxas-365/langchain-rust) | Rust | the Rust implementation of LangChain: chains, agents, output parsers | through Ollama | | 12 vector stores, including SQLite and Postgres |
-| [Swiftide](https://github.com/bosun-ai/swiftide) | Rust | agents, typed task graphs and streaming RAG pipelines | through Ollama | pause and resume for approval, callbacks or persisted state | Qdrant, Redis, LanceDB, PgVector, DuckDB, Redb |
-| [Kalosm](https://github.com/floneum/kalosm) | Rust | a simple interface for local and remote pre-trained models: text, audio, image | Llama, Mistral, Phi, Whisper and more | | semantic search with Bert embeddings |
-| [AutoAgents](https://github.com/liquidos-ai/AutoAgents) | Rust | a multi-agent framework with ReAct executors and typed pub/sub between agents | Ollama, mistral.rs, llama.cpp | | a Qdrant vector store crate |
-| [Chidori](https://github.com/ThousandBirdsInc/chidori) | TypeScript, on a Rust runtime | every run durable, replayable and resumable by default | through OpenAI-compatible servers such as Ollama or vLLM | yes, by default | |
-| Troupekit | Rust, or persona and workflow TOML | durable agents and workflows in one library, local or cloud per call | llama.cpp in process, Ollama, LM Studio | yes, with the SQLite store | keyword, vector and hybrid, built in |
+| Feature | Troupekit | [Rig](https://github.com/0xPlaygrounds/rig) | [langchain-rust](https://github.com/Abraxas-365/langchain-rust) | [Swiftide](https://github.com/bosun-ai/swiftide) | [Kalosm](https://github.com/floneum/kalosm) | [AutoAgents](https://github.com/liquidos-ai/AutoAgents) | [Chidori](https://github.com/ThousandBirdsInc/chidori) |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Agents written in Rust | ✓ | ✓ | ✓ | ✓ | – | ✓ | ✗ |
+| Agent or workflow files in TOML or YAML | ✓ | – | – | – | – | ✓ | – |
+| Graph workflows | ✓ | – | – | ✓ | – | – | ✗ |
+| Pause a run for a human | ✓ | – | – | ✓ | – | – | ✓ |
+| Resume a run after a crash | ✓ | – | – | – | – | – | ✓ |
+| Record and replay a run | ✗ | ✓ | – | – | – | – | ✓ |
+| Local models in process | ✓ | ✓ | – | – | ✓ | ✓ | – |
+| Local model servers such as Ollama | ✓ | ✓ | ✓ | ✓ | – | ✓ | ✓ |
+| Local or cloud chosen per call by policy | ✓ | – | – | – | – | – | – |
+| Built-in hybrid search | ✓ | – | – | ✓ | – | – | – |
+| External vector databases | ✗ | ✓ | ✓ | ✓ | – | ✓ | – |
+| Long-term memory across sessions | ✓ | ✓ | ✓ | – | – | – | ✓ |
+| Spend limits and budgets | ✓ | – | – | – | – | – | – |
+| Tracing of model and tool calls | ✓ | ✓ | ✓ | ✓ | – | ✓ | ✓ |
+| MCP tools | ✗ | ✓ | – | ✓ | – | ✓ | – |
+| Use from Python (bindings or SDK) | ✗ | – | – | – | – | ✓ | ✓ |
+| Builds for iOS or Android | ✓ | – | – | – | – | ✓ | – |
 
-Rig is the largest of these (about 9 300 GitHub stars) and the broadest. If you want many providers and many vector databases, start there. langchain-rust is the natural choice if you already think in LangChain chains. Swiftide is strong on indexing pipelines and typed task graphs. Of the Rust-first libraries here, its pause and resume support is the closest to troupekit's. Kalosm is about running models locally, across text, audio and images. AutoAgents puts its weight on multi-agent orchestration and sandboxed WASM tools, and has an Android example app. Chidori makes durability the default, but you write the agents in TypeScript.
+✓ has it, per its own README or docs. ✗ its docs say it does not. – not stated.
 
-Troupekit makes a different set of trade-offs. Durability is part of its design: every run is a checkpointed state machine, and with the SQLite store it resumes by run id in a new process. TOML workflows that pause for a human resume the same way.
-
-You can also describe agents declaratively. A persona TOML file is a whole agent and a workflow TOML file is a whole graph, and both refuse unknown keys, which makes a typo fail at load instead of at run time. AutoAgents also runs YAML workflows, through its separate CLI.
-
-Everything stays in one process. Retrieval, memory, the job queue and the usage ledger live in one SQLite file, and the price of that is that troupekit does not connect to external vector databases. The route policy, spend limits and usage ledger belong to the core rather than to a wrapper, which is what lets one agent move between a local and a hosted model call by call.
-
-Troupekit is also younger and narrower. It has fewer providers and no MCP support yet (planned for 0.6), and the mobile bindings arrive only in 0.4.
+Each of the others is the better pick for some jobs. Rig, the largest of these, puts over 20 model providers and a dozen vector stores behind one interface, and builds for browser WASM. langchain-rust suits you if you already think in LangChain chains. Swiftide focuses on streaming indexing pipelines and typed task graphs. Kalosm is about running local text, audio and image models. AutoAgents has Python bindings, an Android example app and sandboxed WASM tools. Chidori makes every run durable and replays it byte for byte; you write its agents in TypeScript and can drive them from a Python or TypeScript app. Troupekit's own ground is durable runs in one SQLite file, local or cloud per call, and spend limits in the core.
 
 ## The crates
 
