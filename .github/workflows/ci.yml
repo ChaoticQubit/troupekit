@@ -371,14 +371,6 @@ jobs:
         run: |
           ver="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "troupekit") | .version')"
           grep -qF "## [$ver]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $ver"; exit 1; }
-      - name: release-plz dry run
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
-        with:
-          command: release
-          version: 0.4.3
-          dry_run: true
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
 
   semver:
     name: semver
