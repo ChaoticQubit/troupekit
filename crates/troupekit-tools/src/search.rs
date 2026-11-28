@@ -477,7 +477,7 @@ mod tests {
     const BRAVE_EMPTY: &str = include_str!("../tests/fixtures/brave_no_web.json");
     const SEARXNG: &str = include_str!("../tests/fixtures/searxng.json");
     #[cfg(feature = "reqwest")]
-    const CATALOG: &str = include_str!("../../../catalog/search.toml");
+    const CATALOG: &str = include_str!("../catalog/search.toml");
 
     fn key(v: &str) -> Secret {
         Secret::new(v.into()).unwrap()
