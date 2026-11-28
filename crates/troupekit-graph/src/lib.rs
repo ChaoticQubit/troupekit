@@ -3,6 +3,11 @@
 //! a serializable state machine the host steps and checkpoints, with
 //! parallel branches, human pauses, graph budgets and retries.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 pub mod condition;
 pub mod error;
 pub mod io;

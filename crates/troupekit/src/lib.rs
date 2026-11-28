@@ -4,6 +4,11 @@
 //! default or in one SQLite file with `sqlite(path)`, and hands out a
 //! `Runner` over them. The engines are re-exported as modules.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 pub use troupekit_agent as agent;
 pub use troupekit_core as core;
 pub use troupekit_graph as graph;

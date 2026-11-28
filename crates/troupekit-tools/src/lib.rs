@@ -3,6 +3,11 @@
 //! structs, an SSRF-guarded HTTP client, web fetch, web search and
 //! declarative HTTP tools. Third-party text is always fenced as untrusted.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 pub mod declarative;
 pub mod fetch;
 pub mod http;
