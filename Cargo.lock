@@ -2803,6 +2803,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokenizers",
  "tokio",
  "troupekit-core",
  "troupekit-store-sqlite",

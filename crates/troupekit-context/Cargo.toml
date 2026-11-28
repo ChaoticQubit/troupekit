@@ -22,9 +22,10 @@ thiserror.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 fastembed = { version = "7", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"], optional = true }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"], optional = true }
 
 [features]
-onnx = ["dep:fastembed"]
+onnx = ["dep:fastembed", "dep:tokenizers"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

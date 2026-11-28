@@ -390,3 +390,4 @@ jobs:
         with:
           baseline-rev: ${{ steps.baseline.outputs.tag }}
           exclude: troupekit-cli,troupekit-macros
+          feature-group: default-features
