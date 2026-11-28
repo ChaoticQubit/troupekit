@@ -1,4 +1,13 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-light.svg" alt="troupekit" width="360">
+  </picture>
+</p>
+
 # Troupekit
+
+[![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs.rs](https://img.shields.io/docsrs/troupekit?labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
 
 Troupekit is an open-source Rust framework for LLM agents that run inside your own program. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file. You give it tools, memory and documents, and you can run it in graph workflows that survive a restart.
 

@@ -38,6 +38,9 @@ jobs:
       - name: Check code samples against their sources
         run: python3 website/tools/check_samples.py .
 
+      - name: Check theme colour contrast
+        run: python3 website/tools/check_contrast.py .
+
       - name: Convert content to mdBook source
         run: python3 website/tools/convert.py website/content website/build/src
 
