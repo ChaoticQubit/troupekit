@@ -127,7 +127,7 @@ The guide, concepts and reference live at [chaoticqubit.github.io/troupekit](htt
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in [SECURITY.md](SECURITY.md). Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+See [CONTRIBUTING.md](https://github.com/ChaoticQubit/troupekit/blob/main/CONTRIBUTING.md). Report security issues as described in [SECURITY.md](https://github.com/ChaoticQubit/troupekit/blob/main/SECURITY.md). Everyone taking part follows the [Code of Conduct](https://github.com/ChaoticQubit/troupekit/blob/main/CODE_OF_CONDUCT.md).
 
 ## License
 
