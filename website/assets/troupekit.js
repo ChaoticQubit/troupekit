@@ -165,7 +165,25 @@ function troupekitSidebar() {
     sidebar.after(backdrop);
 }
 
+/**
+ * Puts an empty logo slot before the book title in the menu bar. It has
+ * no width until the theme CSS gives .troupekit-logo a size and an image.
+ * Input: none. Output: none; one span is added to the menu title.
+ */
+function troupekitLogoSlot() {
+    const title = document.querySelector('#mdbook-menu-bar .menu-title');
+    if (title === null || title.querySelector('.troupekit-logo') !== null) {
+        return;
+    }
+    const slot = document.createElement('span');
+    slot.className = 'troupekit-logo';
+    slot.setAttribute('aria-hidden', 'true');
+    title.prepend(slot);
+    console.assert(title.firstElementChild === slot, 'logo slot is first in the title');
+}
+
 troupekitMirrorTheme();
+troupekitLogoSlot();
 troupekitThemeSwitch();
 troupekitPdfLink();
 troupekitSidebar();
