@@ -3,6 +3,13 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.3.1](https://github.com/ChaoticQubit/troupekit/compare/v0.3.0...v0.3.1) - 2026-11-28
+
+### Fixed
+
+- Skip the native llama build on docs.rs
+- Publish context without its dev store and pin the tag commit
+- Ship the built-in catalog inside the crates that read it
 
 ### Added
 
