@@ -692,3 +692,55 @@ async fn untracked_key_not_in_checkpoint() {
         assert!(!cp.state.to_string().contains("note:hi"), "step {} holds the text", cp.step);
     }
 }
+
+/// Answers the long path with the text the goto agent was fed.
+#[tool]
+fn long_path(clean: String) -> String {
+    format!("long:{clean}")
+}
+
+/// Answers the short path with the text the goto agent was fed.
+#[tool]
+fn short_path(clean: String) -> String {
+    format!("short:{clean}")
+}
+
+/// A router agent whose model picks `long_path` for input with a space,
+/// else `short_path`, as the goto reply object.
+fn router() -> Agent {
+    let model = troupekit_graph::testing::FnModel::new("fake/m", |req| {
+        let asked = req.messages.last().map(|m| m.text_content()).unwrap_or_default();
+        let next = if asked.contains("hello world") { "long_path" } else { "short_path" };
+        troupekit_graph::testing::text_reply(&format!(r#"{{"next": "{next}", "reason": "fits"}}"#), 5)
+    });
+    Agent::new("router")
+        .instructions("Pick the path.")
+        .model("fake/m")
+        .model_client(std::sync::Arc::new(model))
+}
+
+#[tokio::test]
+async fn goto_agent_picks_next_node() {
+    let built = Graph::new("routed")
+        .step("clean", trim_input)
+        .goto("route", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "route")
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run(" hello world ").await.unwrap(), serde_json::json!("long:hello world"));
+    assert_eq!(built.run("hi").await.unwrap(), serde_json::json!("short:hi"));
+    let err = Graph::new("bad")
+        .step("clean", trim_input)
+        .goto("route", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "route")
+        .edge("route", "long_path")
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("picks its next node"), "{err}");
+}

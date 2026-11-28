@@ -20,6 +20,10 @@ pub(crate) enum Part {
     Defer {
         id: String,
     },
+    Goto {
+        id: String,
+        targets: Vec<String>,
+    },
     Untracked {
         id: String,
     },
@@ -241,6 +245,24 @@ impl Graph {
         self
     }
 
+    /// Adds agent node `id` that picks the next node itself: its reply names
+    /// one of `targets`, which the run enters next. It writes no output and
+    /// takes no `.edge`; each target reads what fed it. Targets come later
+    /// in the graph. Returns the builder.
+    pub fn goto<I, S>(mut self, id: impl Into<String>, agent: crate::agent::Agent, targets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let id = id.into();
+        let targets = targets.into_iter().map(Into::into).collect();
+        self.parts.push(Part::Goto {
+            id: id.clone(),
+            targets,
+        });
+        self.agent(id, agent)
+    }
+
     /// Defers agent or step node `id`: in a fan-out its branch waits until
     /// every other branch has reached its join, then runs last.
     /// Returns the builder.
@@ -301,6 +323,7 @@ impl Graph {
                         routes.iter().any(|(_, t)| t == n)
                     }
                     Part::Defer { id } | Part::Untracked { id } => id == n,
+                    Part::Goto { id, targets } => id == n || targets.iter().any(|t| t == n),
                     _ => false,
                 })
         };
@@ -309,6 +332,7 @@ impl Graph {
         }
         let mut edges: Vec<(String, String)> = self.edges.clone();
         let mut sources: BTreeSet<&str> = BTreeSet::new();
+        let mut gotos: BTreeSet<&str> = BTreeSet::new();
         let taken = |id: &str,
                      joins: &BTreeMap<&str, &[String]>,
                      humans: &BTreeMap<&str, &[(String, String)]>| {
@@ -399,12 +423,27 @@ impl Graph {
                         return Err(format!("`{id}` is not an agent or step node; defer and untracked take one"));
                     }
                 }
+                Part::Goto { id, targets } => {
+                    let distinct: BTreeSet<&String> = targets.iter().collect();
+                    if targets.len() < 2 || distinct.len() != targets.len() {
+                        return Err(format!("goto `{id}` needs at least two distinct targets"));
+                    }
+                    if self.edges.iter().any(|e| e.0 == *id) || sources.contains(id.as_str()) {
+                        return Err(format!("goto `{id}` picks its next node; give it no .edge or .parallel"));
+                    }
+                    if gotos.insert(id.as_str()) {
+                        edges.extend(targets.iter().map(|t| (id.clone(), t.clone())));
+                    } else {
+                        return Err(format!("node `{id}` is a goto twice"));
+                    }
+                }
                 Part::Reducer { .. } | Part::Map { .. } => {}
             }
         }
         let mut reducers: BTreeMap<String, Reducer> = BTreeMap::new();
         let mut writes: BTreeMap<String, String> = nodes
             .iter()
+            .filter(|n| !gotos.contains(*n))
             .map(|n| (n.to_string(), n.to_string()))
             .collect();
         for part in &self.parts {
@@ -505,7 +544,7 @@ impl Graph {
         {
             return Err(format!("`{open}` needs an .edge to the node after it"));
         }
-        let questions = humans.values().any(|r| !r.is_empty());
+        let questions = humans.values().any(|r| !r.is_empty()) || !gotos.is_empty();
         if sinks.len() > 1 && !questions {
             return Err(format!(
                 "nodes {} end the graph; join their branches",
@@ -518,7 +557,7 @@ impl Graph {
             .filter(|(j, _)| !reducers.contains_key(**j))
             .map(|(j, b)| (*j, b.to_vec()))
             .collect();
-        for h in humans.keys() {
+        for h in humans.keys().chain(gotos.iter()) {
             let feeds: Vec<String> = edges
                 .iter()
                 .filter(|e| e.1 == *h)
@@ -648,6 +687,12 @@ impl Graph {
                 _ => false,
             })
         };
+        let goto = |id: &str| {
+            self.parts.iter().find_map(|p| match p {
+                Part::Goto { id: g, targets } if g == id => Some(targets),
+                _ => None,
+            })
+        };
         let mut untracked = Vec::new();
         let target = |to: &str| match topo.maps.contains_key(to) {
             true => format!("{to}{ITEMS}"),
@@ -721,6 +766,10 @@ impl Graph {
                 nodes.push(Toml::Table(node));
                 nodes.push(Toml::Table(next));
                 continue;
+            } else if let Some(targets) = goto(id) {
+                self.node_table(id, &mut node);
+                node.insert("reads".into(), keys(&topo.reads[id]));
+                node.insert("goto".into(), keys(&targets.iter().map(|t| target(t)).collect::<Vec<_>>()));
             } else {
                 self.node_table(id, &mut node);
                 node.insert("reads".into(), keys(&topo.reads[id]));
@@ -749,6 +798,9 @@ impl Graph {
         end.insert("kind".into(), text("end"));
         nodes.push(Toml::Table(end));
         for (from, to) in &topo.edges {
+            if goto(from).is_some() {
+                continue;
+            }
             if let Some((_, routes)) = switch(from) {
                 let label = &routes.iter().find(|(_, t)| t == to).expect("switch edges come from routes").0;
                 edges.push(edge(from, &target(to), Some(label)));
