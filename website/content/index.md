@@ -64,31 +64,31 @@ The [Roadmap](roadmap.md) lists every planned release.
 
 ## How troupekit compares
 
-Rust already has good agent frameworks, and most of them cover more ground than troupekit does today. The matrix compares what each project says about itself in its own README or docs, as of 2026-11-28.
+Rust already has good agent frameworks, and most of them cover more ground than troupekit does today. Each mark comes from the project's own repository, its README, docs and source, as read on 2026-11-28.
 
 | Feature | Troupekit | [Rig](https://github.com/0xPlaygrounds/rig) | [langchain-rust](https://github.com/Abraxas-365/langchain-rust) | [Swiftide](https://github.com/bosun-ai/swiftide) | [Kalosm](https://github.com/floneum/kalosm) | [AutoAgents](https://github.com/liquidos-ai/AutoAgents) | [Chidori](https://github.com/ThousandBirdsInc/chidori) |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| Agents written in Rust | ✓ | ✓ | ✓ | ✓ | – | ✓ | ✗ |
-| Agent or workflow files in TOML or YAML | ✓ | – | – | – | – | ✓ | – |
-| Graph workflows | ✓ | – | – | ✓ | – | – | ✗ |
-| Pause a run for a human | ✓ | – | – | ✓ | – | – | ✓ |
-| Resume a run after a crash | ✓ | – | – | – | – | – | ✓ |
-| Record and replay a run | ✗ | ✓ | – | – | – | – | ✓ |
-| Local models in process | ✓ | ✓ | – | – | ✓ | ✓ | – |
-| Local model servers such as Ollama | ✓ | ✓ | ✓ | ✓ | – | ✓ | ✓ |
-| Local or cloud chosen per call by policy | ✓ | – | – | – | – | – | – |
-| Built-in hybrid search | ✓ | – | – | ✓ | – | – | – |
-| External vector databases | ✗ | ✓ | ✓ | ✓ | – | ✓ | – |
-| Long-term memory across sessions | ✓ | ✓ | ✓ | – | – | – | ✓ |
-| Spend limits and budgets | ✓ | – | – | – | – | – | – |
-| Tracing of model and tool calls | ✓ | ✓ | ✓ | ✓ | – | ✓ | ✓ |
-| MCP tools | ✗ | ✓ | – | ✓ | – | ✓ | – |
-| Use from Python (bindings or SDK) | ✗ | – | – | – | – | ✓ | ✓ |
-| Builds for iOS or Android | ✓ | – | – | – | – | ✓ | – |
+| Agents written in Rust | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| Agent or workflow files in TOML or YAML | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| Graph workflows | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| Pause a run for a human | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> |
+| Resume a run after a crash | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> |
+| Record and replay a run | <span class="no">✗ 0.7</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> |
+| Local models in process | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| Local model servers such as Ollama | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| Local or cloud chosen per call by policy | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| Built-in hybrid search | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| External vector databases | <span class="no">✗ 2.0</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| Long-term memory across sessions | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> |
+| Spend limits and budgets | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| Tracing of model and tool calls | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| MCP tools | <span class="no">✗ 0.6</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| Use from Python (bindings or SDK) | <span class="no">✗ 0.4</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| Rust builds for iOS or Android | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
 
-✓ has it, per its own README or docs. ✗ its docs say it does not. – not stated.
+✓ has it. ✗ does not. A version after ✗ means planned for that release.
 
-Each of the others is the better pick for some jobs. Rig, the largest of these, puts over 20 model providers and a dozen vector stores behind one interface, and builds for browser WASM. langchain-rust suits you if you already think in LangChain chains. Swiftide focuses on streaming indexing pipelines and typed task graphs. Kalosm is about running local text, audio and image models. AutoAgents has Python bindings, an Android example app and sandboxed WASM tools. Chidori makes every run durable and replays it byte for byte; you write its agents in TypeScript and can drive them from a Python or TypeScript app. Troupekit's own ground is durable runs in one SQLite file, local or cloud per call, and spend limits in the core.
+Each of the others is the better pick for some jobs. Rig, the largest of these, puts over 20 model providers and a dozen vector stores behind one interface, and builds for browser WASM. langchain-rust suits you if you already think in LangChain chains. Swiftide focuses on streaming indexing pipelines and typed task graphs. Kalosm is about running local text, audio and image models. AutoAgents has Python bindings, an Android example app and sandboxed WASM tools. Chidori makes every run durable and replays it byte for byte; you write its agents in TypeScript and can drive them from a Python or TypeScript app. Troupekit is the only one here that picks local or cloud per call by policy, and it keeps durable runs, memory and hybrid search in one SQLite file.
 
 ## The crates
 
