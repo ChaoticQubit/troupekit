@@ -11,9 +11,13 @@
 
 Troupekit is an open-source Rust framework for LLM agents that run inside your own program. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file. You give it tools, memory and documents, and you can run it in graph workflows that survive a restart.
 
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-workflow.gif" alt="Animated diagram of a workflow run through plan, approve, route, save and done steps, each checkpointed. The code below parses the workflow with Workflow::parse, creates a GraphRun, enqueues it on troupe.runner and answers the human approval step with runner.resume(run_id, "approve", json!(true))." width="720"></p>
+
 ## Why Troupekit
 
 Everything lives in one Rust workspace, with no Python runtime: agents, workflows, retrieval, memory and tracing. Stores stay in memory until you ask for durability. Call `Troupe::builder().sqlite(path)` and every run checkpoints into one SQLite file, and a killed process can resume the run where it stopped.
+
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-kill-resume.gif" alt="Animated diagram of the kill_resume example: a workflow of three tools where the first worker is killed with SIGKILL inside the second tool, a second worker finishes the run, and the result is the same as an uninterrupted run. The terminal shows the example's own output lines 2, 3 and 5." width="720"></p>
 
 The model can be hosted or local. Troupekit calls Anthropic, OpenAI, Gemini and any OpenAI-compatible server, or runs a GGUF model on the device through llama.cpp. A route policy can pick between them for each call.
 
@@ -66,6 +70,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 To try unreleased changes on `main`, depend on the repository instead: `troupekit = { git = "https://github.com/ChaoticQubit/troupekit", branch = "main" }`.
+
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
 ## Crates
 
