@@ -62,7 +62,15 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - name: debug APK against troupekit-android
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon :app:assembleDebug
+          test -f app/build/outputs/apk/debug/app-debug.apk
       - name: dependency checksums for review
+        if: always()
         shell: bash
         working-directory: examples/android
         run: |
@@ -75,13 +83,6 @@ jobs:
           name: example-android-verification-metadata-dryrun
           path: examples/android/gradle/verification-metadata.dryrun.xml
           if-no-files-found: warn
-      - name: debug APK against troupekit-android
-        shell: bash
-        working-directory: examples/android
-        run: |
-          set -euo pipefail
-          ../../bindings/kotlin/gradlew --no-daemon :app:assembleDebug
-          test -f app/build/outputs/apk/debug/app-debug.apk
 
   ios-build:
     runs-on: macos-latest
