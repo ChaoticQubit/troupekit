@@ -95,9 +95,15 @@ jobs:
       - name: build the demo app and its UI tests
         run: |
           set -euo pipefail
+          mkdir -p build
+          status=0
           xcodebuild build-for-testing \
             -project examples/ios/TroupekitDemo.xcodeproj \
             -scheme TroupekitDemo \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/ios-demo \
-            CODE_SIGNING_ALLOWED=NO
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO > build/ios-demo.log 2>&1 || status=$?
+          tail -n 40 build/ios-demo.log
+          grep -E ' error: |^error: ' build/ios-demo.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
+          exit "$status"
