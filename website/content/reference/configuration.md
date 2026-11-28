@@ -7,8 +7,6 @@ description: Every key of persona files, workflow files, route policies and the 
 
 Every troupekit TOML file refuses unknown keys, so a typo fails at load with the file and key named.
 
-Source: `#[serde(deny_unknown_fields)]` in `crates/troupekit-agent/src/persona.rs`, `crates/troupekit-graph/src/workflow.rs` and `crates/troupekit-providers/src/route/policy.rs`
-
 ## Persona files
 
 ```toml
@@ -29,8 +27,6 @@ budget = { call_usd = 0.05, run_usd = 0.5 }
 actions = "list<{name, minutes: int}>"
 ```
 
-Source: `crates/troupekit-agent/src/persona.rs`, unit test constant `FULL`
-
 | Key | Rule | Default |
 |---|---|---|
 | `name` | 1 to 64 of `[a-z0-9-]`, not starting with `-` | required |
@@ -50,8 +46,6 @@ Source: `crates/troupekit-agent/src/persona.rs`, unit test constant `FULL`
 | `budget` | `{ call_usd, run_usd }` in dollars | no budget |
 | `trace`, `trace_content`, `trace_file` | see [Tracing and budgets](../concepts/tracing.md) | off |
 
-Source: `crates/troupekit-agent/src/persona.rs`
-
 ## Workflow files
 
 See [Workflows and graphs](../concepts/workflows.md) for the full example. Top-level keys: `name`, `start`, `max_steps` (1 to 10 000, default 200), `max_retries` (0 to 50, default 5), `[state]`, `[[nodes]]`, `[[edges]]`, `trace`, `trace_content` and `trace_file`.
@@ -66,8 +60,6 @@ See [Workflows and graphs](../concepts/workflows.md) for the full example. Top-l
 | `reads`, `writes` | `agent`, `tool`, `human` |
 
 Edges have `from`, `to` and, after a router, `when`.
-
-Source: `crates/troupekit-graph/src/workflow.rs`
 
 ## Route policies
 
@@ -89,22 +81,14 @@ quirks = { temperature = false }
 search_usd_micros = 10000
 ```
 
-Source: `catalog/providers.toml`
-
 - `[[vendor]]`: `id`, `name`, `protocol` (`anthropic`, `openai`, `gemini` or `openai_compatible`), `base_url`, `auth`, `price_source`, `quirks`, `search_usd_micros` and `open_models`.
 - `[[vendor.model]]`: `id`, `context_window`, `input_usd_micros_per_mtok`, `output_usd_micros_per_mtok`, `price_verified` and `long_context`.
 - `[[embedding]]`: `vendor`, `id`, `dims`, `input_usd_micros_per_mtok` and `price_verified`.
-
-Source: `catalog/providers.toml`, `crates/troupekit-providers/src/catalog.rs`
 
 ## Search catalog
 
 `catalog/search.toml` lists `[[instance]]` rows with `name`, `adapter` (`brave` or `searxng`), `base_url`, and either `key_env` or `allow_private`. See [Tools](../concepts/tools.md).
 
-Source: `catalog/search.toml`
-
 ## Local model catalog
 
 `crates/troupekit-local/catalog/local.toml` lists `[[model]]` rows with `id`, `url`, `sha256`, `bytes`, `ram_bytes`, `context`, `class`, `licence`, `embeddings` and `recommended`. See [Local models and routing](../concepts/local.md).
-
-Source: `crates/troupekit-local/catalog/local.toml`

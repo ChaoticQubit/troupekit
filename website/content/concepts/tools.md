@@ -7,8 +7,6 @@ description: Tool fns, the tool(..) form, the registry, web fetch, web search an
 
 A tool is anything that implements the `Tool` trait. An agent or graph accepts a `#[tool]` fn, a `tool(..)` value or an `Arc<dyn Tool>`. The registry checks every call's arguments against the tool's JSON Schema before the tool runs.
 
-Source: `crates/troupekit-tools/src/lib.rs`, `crates/troupekit-kit/src/tool.rs`
-
 ## `#[tool]` fns
 
 `#[tool]` turns a fn into a unit struct that implements `Tool`. The doc comment is the description and the arguments are the schema. The body stays callable as `add::invoke(..)`.
@@ -23,11 +21,7 @@ pub async fn add(a: i64, b: i64) -> i64 {
 }
 ```
 
-Source: `crates/troupekit/examples/tool_agent/tools.rs`
-
 The fn may be sync or async. Its keys are `name`, `description` and `crate`.
-
-Source: `crates/troupekit-macros/src/lib.rs`
 
 ## The `tool(..)` form
 
@@ -40,8 +34,6 @@ struct AddArgs {
     b: i64,
 }
 ```
-
-Source: `crates/troupekit-kit/tests/output.rs`, struct `AddArgs`
 
 ```rust
 #[tokio::test]
@@ -63,8 +55,6 @@ async fn tool_fn_form_err_reaches_model_as_error_output() {
 }
 ```
 
-Source: `crates/troupekit-kit/tests/output.rs`, test `tool_fn_form_err_reaches_model_as_error_output`
-
 ## Adding tools to an agent
 
 - `.tool(t)` adds one `#[tool]` fn or `tool(..)` value.
@@ -73,19 +63,13 @@ Source: `crates/troupekit-kit/tests/output.rs`, test `tool_fn_form_err_reaches_m
 
 A second tool under a taken name fails at `build`. When a model asks for several tools in one turn, the agent runs those calls concurrently.
 
-Source: `crates/troupekit-kit/src/agent.rs`, `crates/troupekit-agent/src/run.rs`
-
 ## Tool context
 
 Every call gets a `ToolContext`. `run_id` names the run that made the call. `idempotency_key` is the same for a replayed call and new for every other call, so a tool with side effects can dedupe after a resume.
 
-Source: `crates/troupekit-tools/src/tool.rs`
-
 ## Web fetch
 
 `web_fetch` GETs one page through a `GuardedHttp` client, keeps the visible text of HTML, caps it at `max_chars` characters and returns it fenced as untrusted, with the final URL as its source. Only `text/html` and `text/plain` are accepted. The guarded client refuses private addresses, so a model cannot reach your network through it.
-
-Source: `crates/troupekit-tools/src/fetch.rs`
 
 ## Web search
 
@@ -105,8 +89,6 @@ base_url = "http://127.0.0.1:8888"
 allow_private = true
 ```
 
-Source: `catalog/search.toml`, `crates/troupekit-tools/src/search.rs`
-
 An instance whose key is missing is skipped at load. Results are third-party text and are fenced before the model sees them.
 
 ## Declarative HTTP tools
@@ -122,7 +104,5 @@ url = "https://api.example.com/v1/{city}/forecast"
 headers = { Authorization = "Bearer ${secret:WEATHER_KEY}", Accept = "application/json" }
 schema = { type = "object", properties = { city = { type = "string" }, days = { type = "integer" } }, required = ["city"] }
 ```
-
-Source: `crates/troupekit-tools/src/declarative.rs`, unit tests
 
 Path arguments fill the placeholders; the rest go to the query string or a JSON body. Pass a `GuardedHttp`, never an unguarded transport.

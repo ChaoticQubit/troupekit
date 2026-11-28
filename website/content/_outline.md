@@ -5,7 +5,7 @@ description: Information architecture of the troupekit 0.3 documentation, one ro
 
 # Outline
 
-Every page is tool-neutral Markdown with front matter `title` and `description` only. Every code sample is copied from an example, a doc test, a test or a shipped TOML file, with a `Source:` line under the block. Anything planned for 0.4 or later is marked "coming in 0.x".
+Every page is tool-neutral Markdown with front matter `title` and `description` only. Every code sample is copied from an example, a doc test, a test or a shipped TOML file. `website/tools/samples.toml` names the file each block comes from, and `website/tools/check_samples.py` checks it in CI. Anything planned for 0.4 or later is marked "coming in 0.x".
 
 ## Start here
 

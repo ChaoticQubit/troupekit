@@ -20,8 +20,6 @@ Most programs depend on `troupekit` and set features there; it forwards them to 
 | `local` | `kit`, the kit's `local` and `troupekit-local` | no |
 | `llama` | `local` and llama.cpp | no |
 
-Source: `crates/troupekit/Cargo.toml`
-
 ## Engine crates
 
 | Crate | Features | Default |
@@ -37,13 +35,9 @@ Source: `crates/troupekit/Cargo.toml`
 | `troupekit-context` | `onnx`, the fastembed ONNX embedder | none |
 | `troupekit-core`, `troupekit-index`, `troupekit-trace`, `troupekit-macros`, `troupekit-cli` | none | none |
 
-Source: the `[features]` table of each `crates/*/Cargo.toml`
-
 ## Notes
 
 - Without `llama`, the build runs no C or C++ compiler. With it, see [Install](../install.md).
 - `llama-vulkan` builds llama.cpp with the Vulkan backend.
 - `sqlite` uses rusqlite with the bundled SQLite, so no system SQLite is needed.
 - `troupekit` without default features and with `sqlite` only is the phone build CI checks, with no TLS stack.
-
-Source: `crates/troupekit-local/build.rs`, `crates/troupekit-local/build/plan.rs`, `crates/troupekit-store-sqlite/Cargo.toml`, `.github/workflows/ci.yml`

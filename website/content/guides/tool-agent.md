@@ -17,8 +17,6 @@ pub async fn add(a: i64, b: i64) -> i64 {
 }
 ```
 
-Source: `crates/troupekit/examples/tool_agent/tools.rs`
-
 ```rust
 mod tools;
 use tools::add;
@@ -35,8 +33,6 @@ async fn main() -> Result<(), KitError> {
 }
 ```
 
-Source: `crates/troupekit/examples/tool_agent/main.rs`
-
 ## Run it
 
 ```sh
@@ -51,7 +47,5 @@ cargo run -p troupekit --example tool_agent
 3. The result goes back to the model, which answers with the sum.
 
 The kit test `tool_agent_runs_lab2_flow` runs the same flow against a scripted model and expects `The sum is 42`. The test `run_with_returns_usage_calls_and_messages` counts two model calls: one that asks for the tool, one that answers.
-
-Source: `crates/troupekit-kit/tests/agent.rs`
 
 See [Tools](../concepts/tools.md) for the `tool(..)` form and the web and HTTP tools.

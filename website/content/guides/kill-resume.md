@@ -7,8 +7,6 @@ description: Kill a worker process with SIGKILL in the middle of a workflow step
 
 The `kill_resume` example starts a three-tool workflow in a SQLite file, kills the worker process with SIGKILL in the middle of the second tool, resumes it in a new process, and compares the result with an uninterrupted run. It exits 0 only when they match.
 
-Source: `crates/troupekit/examples/kill_resume.rs`
-
 ## Run it
 
 ```sh
@@ -16,8 +14,6 @@ cargo run -p troupekit --example kill_resume
 ```
 
 The example needs the `sqlite` feature, on by default, and no model or key: every node is a tool. It prints five numbered lines, ending with `5. same as an uninterrupted run: true`.
-
-Source: `crates/troupekit/Cargo.toml` `[[example]]`, `crates/troupekit/examples/kill_resume.rs`
 
 ## The workflow
 
@@ -61,8 +57,6 @@ from = "third"
 to = "done"
 ```
 
-Source: `crates/troupekit/examples/kill_resume.rs`, constant `WORKFLOW`
-
 ## Start and enqueue
 
 ```rust
@@ -79,8 +73,6 @@ async fn start(troupe: &Troupe) -> RunId {
     run.run_id()
 }
 ```
-
-Source: `crates/troupekit/examples/kill_resume.rs`
 
 ## Work until done
 
@@ -99,8 +91,6 @@ async fn work(path: &Path, id: RunId, gate: bool) {
     }
 }
 ```
-
-Source: `crates/troupekit/examples/kill_resume.rs`
 
 ## What it proves
 

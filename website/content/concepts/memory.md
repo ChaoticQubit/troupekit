@@ -7,8 +7,6 @@ description: Long-term memory per user and session, run checkpoints, and the one
 
 Troupekit keeps five things: run checkpoints, memory logs, blobs, a job queue and a usage ledger. `Troupe::builder()` keeps all five in memory by default, or in one SQLite file with `sqlite(path)`.
 
-Source: `crates/troupekit/src/lib.rs`
-
 ## Long-term memory
 
 With the `knowledge` feature, `.memory(AgentMemory::new(user, session))` gives an agent facts about one user and a summary of one session. The agent gets five tools bound to them:
@@ -34,8 +32,6 @@ let seen = rememberer(recall(), ada()).run("what?").await.unwrap();
 assert!(seen.contains("blue"), "{seen}");
 ```
 
-Source: `crates/troupekit-kit/tests/memory.rs`, test `two_users_never_share_memory`. `calling` and `rememberer` are helpers in the same file.
-
 | Method | Meaning | Default |
 |---|---|---|
 | `sqlite(path)` | the SQLite file facts and summaries live in | required, unless the agent has `.knowledge(..)`, whose store is used |
@@ -46,8 +42,6 @@ Source: `crates/troupekit-kit/tests/memory.rs`, test `two_users_never_share_memo
 
 `user` and `session` are 1 to 256 bytes each, checked at `build`.
 
-Source: `crates/troupekit-kit/src/memory.rs`
-
 ## Run checkpoints
 
 `.checkpoints(storage)` picks where an agent or graph keeps run checkpoints:
@@ -55,8 +49,6 @@ Source: `crates/troupekit-kit/src/memory.rs`
 - `Storage::memory()`, the default: a fresh in-memory store per run. Runs cannot be resumed.
 - `Storage::sqlite(path)`: the SQLite file at `path`, opened at `build`. Enables `resume(run_id)`, also from a later process.
 - `Storage::custom(store)`: any `Arc<dyn CheckpointStore>`, such as a store the host already opened.
-
-Source: `crates/troupekit-kit/src/storage.rs`
 
 ## The SQLite store
 
@@ -71,7 +63,5 @@ Source: `crates/troupekit-kit/src/storage.rs`
 | `busy_timeout_ms` | 5 000 |
 | `secure_delete` | on: deleted rows, including a removed chunk's text and vector, are overwritten |
 | `key` | none; with the `sqlcipher` feature, opens the file encrypted with SQLCipher |
-
-Source: `crates/troupekit-store-sqlite/src/lib.rs`, `README.md`
 
 Open one with `SqliteStore::open(path)` or `SqliteStore::builder(path)`, and hand it to `Troupe::builder().sqlite_with(builder)` or `Storage::custom(..)`.

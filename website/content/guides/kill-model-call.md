@@ -7,8 +7,6 @@ description: Kill a process in the middle of on-device generation and resume the
 
 The `kill_model_call` example runs an agent on a local GGUF model with checkpoints in SQLite. One process starts a long story and is killed in the middle of the model call; a second process resumes the run by its id.
 
-Source: `crates/troupekit/examples/kill_model_call.rs`
-
 ## Run it
 
 The example needs the `llama` and `sqlite` features. First fetch llama.cpp and the test model:
@@ -20,13 +18,9 @@ sh scripts/fetch-test-model.sh
 
 `fetch-test-model.sh` downloads `smollm2-135m-instruct-q2k`, checks its SHA-256 and prints its path in the model folder.
 
-Source: `scripts/fetch-test-model.sh`
-
 ```text
 usage: kill_model_call start <db> <gguf> | resume <db> <gguf> <run id>
 ```
-
-Source: `crates/troupekit/examples/kill_model_call.rs`
 
 - `start` runs a fresh story and prints `RUN <id>` on the first event, then `GENERATING` when the local model call starts.
 - `resume` continues that run id from its checkpoint and prints `RESUMED <bytes>`.
@@ -35,8 +29,6 @@ Source: `crates/troupekit/examples/kill_model_call.rs`
 cargo run -p troupekit --features llama,sqlite --example kill_model_call -- start kill.db <path to the gguf>
 cargo run -p troupekit --features llama,sqlite --example kill_model_call -- resume kill.db <path to the gguf> <run id>
 ```
-
-Source: `crates/troupekit/Cargo.toml` `[[example]]`, `required-features = ["llama", "sqlite"]`
 
 The integration test `crates/troupekit/tests/kill_model_call.rs` drives both halves and kills the first process.
 
@@ -71,8 +63,6 @@ async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
     Ok(built)
 }
 ```
-
-Source: `crates/troupekit/examples/kill_model_call.rs`
 
 End of text is banned, so generation runs until `max_tokens` (960) and the kill lands mid call. The context is 1 024 tokens.
 

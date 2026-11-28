@@ -7,8 +7,6 @@ description: Chain agents and tool fns with the Graph builder, or write durable 
 
 There are two ways to run several steps. The `Graph` builder chains agents and tool fns in a line. A workflow TOML file adds routers, human pauses, fan-out and joins. Both run as a checkpointable graph run that can resume after a crash.
 
-Source: `crates/troupekit-kit/src/graph.rs`, `crates/troupekit-graph/src/workflow.rs`
-
 ## The `Graph` builder
 
 Each node reads the output of the node before it; the first reads the input, and the last node's output is the answer.
@@ -27,8 +25,6 @@ fn count_chars(clean: String) -> usize {
 }
 ```
 
-Source: `crates/troupekit-kit/tests/graph.rs`
-
 ```rust
 let report = Graph::new("lab3")
     .step("clean", clean_text)
@@ -41,16 +37,12 @@ assert_eq!(report.state()["clean"], json!("abc"));
 assert_eq!(report.state()["input"], json!("  abc "));
 ```
 
-Source: `crates/troupekit-kit/tests/graph.rs`, test `no_edges_means_chain_in_order`
-
 - `.agent(id, agent)` adds an agent node. The agent keeps its model; its tools and evals join the graph, and its storage, retries and events become the graph's. An agent with its own limits, laws or ledger fails `build`, so no spend cap is dropped.
 - `.step(id, tool)` adds a fn node. Its argument names must equal the ids of the nodes that feed it, `input` for the first node.
 - `.edge(from, to)` sets the order. Edges must form one chain; with no edges the nodes run in the order they were added.
 - `.checkpoints(..)`, `.limits(..)`, `.ledger(..)`, `.max_steps(..)` and `.retries(..)` work as on an agent.
 
 `run` returns the output value. `run_with` returns a `GraphReport` with `output()`, `state()`, `usage()`, `steps()`, `run_id()` and `trace_path()`. `BuiltGraph::resume(run_id)` continues a run.
-
-Source: `crates/troupekit-kit/src/graph.rs`
 
 ## Workflow TOML
 
@@ -123,8 +115,6 @@ from = "save"
 to = "done"
 ```
 
-Source: `crates/troupekit-graph/tests/workflow.rs`, constant `FULL`
-
 ## Node kinds
 
 | Kind | Keys | Does |
@@ -136,15 +126,9 @@ Source: `crates/troupekit-graph/tests/workflow.rs`, constant `FULL`
 | `join` | none | waits for every branch of a fan-out |
 | `end` | none | finishes the run |
 
-Source: `crates/troupekit-graph/src/workflow.rs`
-
 A human node with `ask = "approval"` must write a `bool` key. The built-in condition `flag(key)` returns `"true"` or `"false"` for a `bool` state key; register more with `Conditions::register`. A condition must be deterministic, so a replayed step routes the same way.
 
-Source: `crates/troupekit-graph/src/workflow.rs`, `crates/troupekit-graph/src/condition.rs`
-
 State types use the persona output syntax: `string`, `int`, `number`, `bool`, `list`, `list<T>`, `{a, b: T}`, `enum(x, y)`, with `?` for nullable.
-
-Source: `crates/troupekit-agent/src/schema.rs`
 
 `Workflow::parse` checks fields, node kinds, state keys, edges, reachability, cycles without a router and fan-out joins, and returns the first problem.
 
@@ -156,8 +140,6 @@ Source: `crates/troupekit-agent/src/schema.rs`
 | `max_retries` | 0 to 50 | 5 |
 | `trace`, `trace_content`, `trace_file` | see [Tracing and budgets](tracing.md) | off |
 
-Source: `crates/troupekit-graph/src/workflow.rs`
-
 ## Hosting runs
 
 `troupekit-host` runs workflows from a leased job queue. A `Runner` claims a job, steps the run from its latest checkpoint and saves it:
@@ -166,8 +148,6 @@ Source: `crates/troupekit-graph/src/workflow.rs`
 - step mode, `runner.tick(opts)`, processes due jobs once, for one serverless request.
 
 `runner.resume(run_id, node, answer)` answers a human node. `runner.raise_budget(run_id, limits)` raises the limits of a run paused on its budget.
-
-Source: `crates/troupekit-host/src/runner.rs`, `crates/troupekit-host/src/lib.rs`
 
 This is how the kill and resume example starts a run:
 
@@ -185,8 +165,6 @@ async fn start(troupe: &Troupe) -> RunId {
     run.run_id()
 }
 ```
-
-Source: `crates/troupekit/examples/kill_resume.rs`
 
 See [Kill and resume a workflow](../guides/kill-resume.md) for the whole program.
 

@@ -9,8 +9,6 @@ Troupekit is a Rust framework for building LLM agents from persona TOML files: p
 
 One crate, `troupekit`, is the entry point. `use troupekit::prelude::*;` gives the `#[agent]` and `#[tool]` macros and the `Agent` and `Graph` builders. `Troupe::builder()` wires the five stores, in memory by default or in one SQLite file, and hands out a runner over them.
 
-Source: `crates/troupekit/src/lib.rs`
-
 ## A first agent
 
 ```rust
@@ -26,8 +24,6 @@ async fn main() -> Result<(), KitError> {
     Ok(())
 }
 ```
-
-Source: `crates/troupekit/examples/hello.rs`
 
 The [Quick start](quick-start.md) runs this program and adds a tool.
 
@@ -61,8 +57,6 @@ Version 0.3.0 is a workspace of fifteen crates. You normally depend on `troupeki
 | `troupekit-local` | On-device models: the `LocalModel` trait, model catalog and llama.cpp. |
 | `troupekit-trace` | Zero-dependency trace spans, sinks and viewers. |
 | `troupekit-cli` | Command line: ingest a folder of documents into a searchable index in one SQLite file. |
-
-Source: the `description` field of each `crates/*/Cargo.toml`.
 
 ## What is coming
 

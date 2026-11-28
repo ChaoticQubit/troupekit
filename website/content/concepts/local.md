@@ -7,8 +7,6 @@ description: Run an agent on a GGUF model with llama.cpp, and route each call to
 
 With the `local` and `llama` features, an agent can run on a GGUF model on the device. A route policy then decides, per model call, whether the device or the cloud answers.
 
-Source: `crates/troupekit/Cargo.toml`, `crates/troupekit-kit/src/local.rs`, `crates/troupekit-kit/src/route.rs`
-
 ## Choose the on-device model
 
 `.local(choice)` takes one of three things:
@@ -18,8 +16,6 @@ Source: `crates/troupekit/Cargo.toml`, `crates/troupekit-kit/src/local.rs`, `cra
 - a loaded model, as an `Arc<dyn LocalModel>`.
 
 Without `.model(..)` the agent is local only. A catalog model that is not in the model cache fails `build` unless `.download(true)` is set. Loading a file needs the `llama` feature.
-
-Source: `crates/troupekit-kit/src/local.rs`
 
 The local catalog has one row in 0.3, `smollm2-135m-instruct-q2k`, a 135M-parameter model for phones with an 8192-token context:
 
@@ -37,13 +33,9 @@ embeddings = false
 recommended = false
 ```
 
-Source: `crates/troupekit-local/catalog/local.toml`
-
 ## The model cache
 
 Downloaded files live in one folder, one `<id>-<sha256>.gguf` per row. A file is used only when its size matches, and a download is checked against its SHA-256 before it gets its final name. The default folder is `$TROUPEKIT_MODEL_DIR`, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app passes its own folder to `ModelCache::new(dir)`.
-
-Source: `crates/troupekit-local/src/cache.rs`
 
 ## A loaded model as the client
 
@@ -79,8 +71,6 @@ async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
 }
 ```
 
-Source: `crates/troupekit/examples/kill_model_call.rs`
-
 ## Route policies
 
 `.route(policy)` or `.route_file(path)` routes each model call. Target `cloud` is the `.model(..)` selector and target `local` is the `.local(..)` model; any other target id fails `build`.
@@ -92,8 +82,6 @@ let both = RoutePolicy::parse(
 )
 .unwrap();
 ```
-
-Source: `crates/troupekit-kit/tests/local.rs`, test `private_agent_never_calls_cloud_transport`
 
 ### Policy keys
 
@@ -115,24 +103,16 @@ Source: `crates/troupekit-kit/tests/local.rs`, test `private_agent_never_calls_c
 
 A policy holds at most 16 targets and 64 KiB of text. Fallback never switches after the first streamed delta.
 
-Source: `crates/troupekit-providers/src/route/policy.rs`
-
 Whether a target runs on the device is never read from TOML. Code declares it when it binds a model to the target id, since only code knows whether a model touches the network.
-
-Source: `crates/troupekit-providers/src/route/decide.rs`
 
 ## Private agents
 
 `.private(true)` keeps every request on the device. `build` refuses a private agent with no on-device model, a cloud knowledge embedder, or a judge eval naming a cloud model. A private request never leaves the device, even on fallback.
-
-Source: `crates/troupekit-kit/src/route.rs`, `crates/troupekit-providers/src/route/policy.rs`
 
 ## Tiers, network and device state
 
 - `.tier(name)` sends requests only to targets that list that tier. A tier no target serves fails `build`.
 - `.network(state)` reads the network state from a `NetworkState` handle the app keeps and sets. Without it, a passive probe infers the state from network errors.
 - `.device(state)` reads battery and thermal state from a `DeviceState` handle. Without it both are unknown and the device rules are skipped.
-
-Source: `crates/troupekit-kit/src/route.rs`
 
 Coming in 0.4: Apple and Android on-device models.

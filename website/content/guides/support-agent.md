@@ -7,8 +7,6 @@ description: A support agent that answers from a folder of markdown articles and
 
 The `support_agent` example ingests 30 support articles into one SQLite file, binds a knowledge kit to one user and session, and answers a customer question with the `support` persona.
 
-Source: `crates/troupekit/examples/support_agent.rs`, `crates/troupekit/examples/support/`
-
 ## Run it
 
 ```sh
@@ -24,8 +22,6 @@ cargo run -p troupekit --features knowledge --example support_agent -- \
 | `TROUPEKIT_EMBEDDER` | `hashing:<dims>` or a catalog `vendor/model` embedding row | `hashing:256` |
 | `TROUPEKIT_EMBEDDER_KEY` | the embedder's key | `TROUPEKIT_API_KEY` |
 | `TROUPEKIT_DB` | the store file | `troupekit-support.db` in the temp folder |
-
-Source: `crates/troupekit/examples/support_agent.rs`
 
 The default `hashing:256` embedder runs offline. The example prints how many articles it added, replaced or left unchanged, then the answer.
 
@@ -48,8 +44,6 @@ tools = ["search_knowledge", "remember_fact", "forget_fact", "recall_facts", "up
 max_turns = 8
 ```
 
-Source: `crates/troupekit/examples/support/support.toml`
-
 ## Open and ingest
 
 ```rust
@@ -60,8 +54,6 @@ pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(S
     Ok((store, vectors, report))
 }
 ```
-
-Source: `crates/troupekit/examples/support/agent.rs`
 
 ## Bind the knowledge kit
 
@@ -78,8 +70,6 @@ pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn 
         .build()?)
 }
 ```
-
-Source: `crates/troupekit/examples/support/agent.rs`
 
 ## Answer
 
@@ -99,7 +89,5 @@ pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, mod
     }
 }
 ```
-
-Source: `crates/troupekit/examples/support/agent.rs`
 
 This is the engine API under the `Agent` builder. With the builder, the same agent is `.knowledge(Knowledge::dir(..))` plus `.memory(AgentMemory::new(user, session))`. See [Knowledge](../concepts/knowledge.md) and [Memory and storage](../concepts/memory.md).

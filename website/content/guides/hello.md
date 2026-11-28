@@ -21,8 +21,6 @@ async fn main() -> Result<(), KitError> {
 }
 ```
 
-Source: `crates/troupekit/examples/hello.rs`
-
 ## Run it
 
 ```sh
@@ -31,8 +29,6 @@ cargo run -p troupekit --example hello
 ```
 
 The example needs the `kit` feature, which is on by default.
-
-Source: `crates/troupekit/Cargo.toml` `[[example]]`
 
 ## What happens
 

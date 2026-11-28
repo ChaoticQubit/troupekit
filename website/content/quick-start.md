@@ -10,8 +10,6 @@ description: Build a one-line agent, run it against a hosted model, then give it
 - Rust 1.89 or newer.
 - An API key for a catalog vendor. The key is read from `<VENDOR>_API_KEY`, so `OPENAI_API_KEY` for an `openai/...` model.
 
-Source: `crates/troupekit/Cargo.toml`, `crates/troupekit-kit/src/model.rs`
-
 ## Create the project
 
 ```sh
@@ -24,8 +22,6 @@ cd hello-agent
 troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
-
-Source: composed as in [Install](install.md).
 
 Troupekit is not on crates.io yet, so 0.3 is used as a git dependency on the `v0.3.0` tag.
 
@@ -46,8 +42,6 @@ async fn main() -> Result<(), KitError> {
     Ok(())
 }
 ```
-
-Source: `crates/troupekit/examples/hello.rs`
 
 ## Run it
 
@@ -72,8 +66,6 @@ pub async fn add(a: i64, b: i64) -> i64 {
 }
 ```
 
-Source: `crates/troupekit/examples/tool_agent/tools.rs`
-
 Then list it in the agent's `tools` key:
 
 ```rust
@@ -91,8 +83,6 @@ async fn main() -> Result<(), KitError> {
     Ok(())
 }
 ```
-
-Source: `crates/troupekit/examples/tool_agent/main.rs`
 
 The model asks for `add`, the agent calls it, and the model answers with the result.
 

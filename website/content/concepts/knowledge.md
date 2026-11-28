@@ -7,8 +7,6 @@ description: Let an agent search a folder of documents by keyword, vector or bot
 
 With the `knowledge` feature, `.knowledge(Knowledge::dir(path))` lets an agent search a folder. The folder is ingested at `build`, unchanged files are skipped, and the agent gets one tool, `search_knowledge`, whose results are fenced as untrusted text.
 
-Source: `crates/troupekit-kit/src/agent.rs`, `crates/troupekit-kit/src/knowledge.rs`
-
 ## A searchable folder
 
 ```rust
@@ -28,8 +26,6 @@ reader().build().await.unwrap();
 assert_eq!(embedder.calls.load(Ordering::SeqCst), after_first);
 ```
 
-Source: `crates/troupekit-kit/tests/memory.rs`, test `knowledge_dir_ingests_once_then_skips`. The second `build` embeds nothing, because no file changed.
-
 ## Settings
 
 | Method | Meaning | Default |
@@ -43,33 +39,23 @@ Source: `crates/troupekit-kit/tests/memory.rs`, test `knowledge_dir_ingests_once
 | `load(settings)` | folder walk bounds and filters | `LoadSettings::default()` |
 | `allow_failed(on)` | let `build` succeed when some files fail; they retry on the next build | `false` |
 
-Source: `crates/troupekit-kit/src/knowledge.rs`
-
 An agent whose vendor has no embedding row in the catalog needs `.embedder(..)`; `build` says so.
 
 ## What is read
 
 A walk reads `txt`, `md`, `markdown`, `html` and `htm` files. The defaults are 10 000 files, 8 MiB per file, depth 16 and 100 000 directory entries. Symlinks are not followed, because a link can point outside the folder the user chose. Hidden entries such as `.git` are skipped. Going over a cap is an error that names it, so a walk never stops halfway in silence.
 
-Source: `crates/troupekit-context/src/load.rs`
-
 Text is split into chunks of at most `max_tokens` estimated tokens of four chars each, preferring paragraph breaks, then sentence ends, then spaces.
-
-Source: `crates/troupekit-context/src/chunk.rs`
 
 ## Hybrid search
 
 `hybrid_search` fuses a vector list and a keyword list with reciprocal rank fusion. `HybridMode::Vector` or `HybridMode::Keyword` uses one list alone. Defaults: mode `Hybrid`, `k_rrf` 60, 50 candidates per list per scope, 8 results, 16 filter pairs and 2 000 query chars.
-
-Source: `crates/troupekit-context/src/hybrid.rs`
 
 The keyword list is SQLite FTS5. The vector list comes from `troupekit-index`:
 
 - `IndexKind::BruteForce`, exact, the default;
 - `IndexKind::Hnsw(params)`, approximate;
 - with `Quantization::F32` (default), `F16` or `I8`.
-
-Source: `crates/troupekit-index/src/lib.rs`, `crates/troupekit-store-sqlite/src/vectors.rs`
 
 ## The engine API
 
@@ -84,8 +70,6 @@ pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(S
 }
 ```
 
-Source: `crates/troupekit/examples/support/agent.rs`
-
 See the [Support agent](../guides/support-agent.md) guide for the whole program.
 
 ## From the command line
@@ -95,7 +79,5 @@ See the [Support agent](../guides/support-agent.md) guide for the whole program.
 ```text
 usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8]
 ```
-
-Source: `crates/troupekit-cli/src/args.rs`
 
 `--embedder` is a catalog `vendor/model` embedding row or `hashing:<dims>`, an offline hashing embedder.

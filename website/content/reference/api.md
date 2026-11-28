@@ -31,8 +31,4 @@ cargo doc --workspace --no-deps --open
 | `troupekit-trace` | <https://docs.rs/troupekit-trace> |
 | `troupekit-cli` | <https://docs.rs/troupekit-cli> |
 
-Source: the package names in `crates/*/Cargo.toml`
-
 Start with `troupekit` and its `prelude` module. The engine crates are re-exported from it as `troupekit::agent`, `troupekit::core`, `troupekit::graph`, `troupekit::host`, `troupekit::providers` and `troupekit::trace`, plus `troupekit::context` with `knowledge` and `troupekit::local` with `local`.
-
-Source: `crates/troupekit/src/lib.rs`

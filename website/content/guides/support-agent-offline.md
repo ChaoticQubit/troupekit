@@ -14,8 +14,6 @@ The `support_agent_offline` example is a stub in 0.3. It compiles with the `llam
 fn main() {}
 ```
 
-Source: `crates/troupekit/examples/support_agent_offline.rs`
-
 ## What works today
 
 The pieces are in 0.3:
