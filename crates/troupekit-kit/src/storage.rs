@@ -21,6 +21,13 @@ enum Kind {
 }
 
 impl Storage {
+    /// Reports whether this is `Storage::memory()`, the default, which a
+    /// subgraph may keep since the outer graph's storage holds its run.
+    /// Read only.
+    pub(crate) fn is_memory(&self) -> bool {
+        matches!(self.0, Kind::Memory)
+    }
+
     #[cfg(feature = "knowledge")]
     pub(crate) fn sqlite_path(&self) -> Option<&std::path::Path> {
         match &self.0 {

@@ -744,3 +744,89 @@ async fn goto_agent_picks_next_node() {
         .unwrap_err();
     assert!(err.to_string().contains("picks its next node"), "{err}");
 }
+
+/// Uppercases the subgraph input.
+#[tool]
+fn shout_input(input: String) -> String {
+    input.to_uppercase()
+}
+
+/// Adds a bang to the cleaned text.
+#[tool]
+fn bang_clean(clean: String) -> String {
+    format!("{clean}!")
+}
+
+/// Wraps the subgraph's answer in brackets.
+#[tool]
+fn wrap_loud(loud: String) -> String {
+    format!("[{loud}]")
+}
+
+/// Wraps the nested subgraph's answer in angle brackets.
+#[tool]
+fn seal_b(b: String) -> String {
+    format!("<{b}>")
+}
+
+/// The fan-out graph of `parallel_then_join_in_one_line`, unbuilt, so a
+/// test can embed it as a subgraph: answers `UPPER:count` of its input.
+fn fan() -> Graph {
+    Graph::new("fan")
+        .step("clean", trim_input)
+        .step("upper", upper_clean)
+        .step("count", count_clean)
+        .step("report", report_both)
+        .parallel("clean", ["upper", "count"])
+        .join("both", ["upper", "count"])
+        .edge("both", "report")
+}
+
+#[tokio::test]
+async fn subgraph_runs_as_one_node() {
+    let inner = Graph::new("inner").step("clean", shout_input).step("tail", bang_clean);
+    let built = Graph::new("outer")
+        .step("clean", trim_input)
+        .subgraph("loud", inner)
+        .step("done", wrap_loud)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("[HI!]"));
+    let ids: Vec<&str> = built.workflow().nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.iter().filter(|id| **id == "loud").count(), 1);
+    assert_eq!(ids.iter().filter(|id| **id == "clean").count(), 1, "the child's `clean` stays inside it");
+    assert!(!ids.contains(&"tail"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn subgraph_nests_and_repeats() {
+    let built = Graph::new("outer")
+        .subgraph("a", fan())
+        .subgraph("b", Graph::new("wrap").subgraph("inner", fan()))
+        .step("sealed", seal_b)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("<HI:2:4>"));
+}
+
+#[tokio::test]
+async fn subgraph_refuses_what_it_would_drop() {
+    let gated = Graph::new("gated")
+        .step("clean", trim_input)
+        .approval("ok", "Ship it?")
+        .step("upper", upper_clean)
+        .edge("clean", "ok")
+        .edge("ok", "upper");
+    let err = Graph::new("outer").subgraph("gate", gated).build().await.unwrap_err();
+    assert!(err.to_string().contains("subgraph `gate`"), "{err}");
+    let capped = Graph::new("capped")
+        .step("clean", trim_input)
+        .limits(troupekit_agent::Limits {
+            run: Some(5),
+            ..Default::default()
+        });
+    let err = Graph::new("outer").subgraph("cap", capped).build().await.unwrap_err();
+    assert!(err.to_string().contains("subgraph `cap`"), "{err}");
+}
