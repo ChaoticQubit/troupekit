@@ -12,7 +12,7 @@ fail() {
 
 fake() {
   path="$root/fake-$1"
-  printf '#!/bin/sh\nset -eu\n[ "$1" = update ] || exit 9\n%s\n' "$2" > "$path"
+  printf '#!/bin/sh\nset -eu\n[ "$1" = update ] || exit 9\n[ "$2" = --config ] || exit 8\ncp "$3" "%s/seen-config"\n%s\n' "$root" "$2" > "$path"
   chmod +x "$path"
   echo "$path"
 }
@@ -26,6 +26,7 @@ repo() {
   git config user.email test@example.invalid
   printf '[workspace.package]\nversion = "0.3.0"\n' > Cargo.toml
   printf '# Changelog\n\n## [Unreleased]\n' > CHANGELOG.md
+  printf '[workspace]\ngit_tag_enable = false\n\n[changelog]\nheader = "h"\n' > release-plz.toml
   echo 'fn main() {}' > src/lib.rs
   git add -A
   git commit -q -m "chore: seed"
@@ -44,6 +45,28 @@ subject="$(git log -1 --format=%s)"
 [ "$subject" = "chore(release): set the workspace version to 0.3.1 and update the changelog" ] || fail "ok subject '$subject'"
 [ "$(git diff --name-only HEAD~1 HEAD | LC_ALL=C sort | tr '\n' ' ')" = "CHANGELOG.md Cargo.toml " ] || fail "ok commit touched other files"
 [ -z "$(git status --porcelain)" ] || fail "ok run left a dirty tree"
+seen="$root/seen-config"
+section="$(awk '/^\[/ { s = $0 } /^git_only = true$/ || /^git_tag_name = "v\{\{ version \}\}"$/ { print s }' "$seen" | sort -u)"
+[ "$section" = "[workspace]" ] || fail "update config does not set git_only and git_tag_name under [workspace]: '$section'"
+[ "$(grep -cE '^(git_only|git_tag_name) = ' "$seen")" = 2 ] || fail "update config does not set both keys once"
+grep -qx 'header = "h"' "$seen" || fail "update config dropped the changelog section"
+grep -qE '^(git_only|git_tag_name)' release-plz.toml && fail "release-plz.toml itself was changed"
+
+for key in 'git_only = false' 'git_tag_name = "x-{{ version }}"'; do
+  cd "$(repo "preset-$(printf '%s' "$key" | cut -d' ' -f1)")"
+  printf '[workspace]\n%s\n' "$key" > release-plz.toml
+  git commit -qam "chore: preset"
+  rm -f "$root/called"
+  if RELEASE_PLZ="$(fake preset "touch $root/called")" sh "$script" release/0.3 >/dev/null 2>&1; then fail "preset '$key' accepted"; fi
+  [ ! -e "$root/called" ] || fail "release-plz ran with preset '$key'"
+done
+
+cd "$(repo noconfig)"
+git rm -q release-plz.toml
+git commit -qm "chore: drop config"
+rm -f "$root/called"
+if RELEASE_PLZ="$(fake noconfig "touch $root/called")" sh "$script" release/0.3 >/dev/null 2>&1; then fail "missing release-plz.toml accepted"; fi
+[ ! -e "$root/called" ] || fail "release-plz ran without release-plz.toml"
 
 called="$root/called"
 spy="$(fake spy "touch $called")"
