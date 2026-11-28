@@ -12,6 +12,7 @@ use troupekit_core::event::{Event, EventBody};
 use troupekit_core::ids::RunId;
 use troupekit_core::store::CheckpointStore;
 use troupekit_tools::ToolRegistry;
+use troupekit_trace::TraceSpec;
 
 /// Everything live a graph run needs, supplied by the host on every step:
 /// the `AgentIo` its agent and tool nodes use, persona loading by name
@@ -51,6 +52,13 @@ pub trait GraphIo: Send + Sync {
     /// at `GraphRun::start` over such an io.
     async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
         Err(GraphError::Setup(format!("no flow source for `{name}`")))
+    }
+
+    /// Returns the trace settings of persona `name`, applied to the agent
+    /// run of every node using it. The default is `None`, no tracing.
+    /// Input: the persona name. Output: the spec.
+    async fn persona_trace(&self, _name: &str) -> Option<TraceSpec> {
+        None
     }
 }
 
@@ -92,6 +100,10 @@ impl GraphIo for SimpleGraphIo {
 
     fn agent_arc(&self) -> Option<Arc<dyn AgentIo>> {
         Some(self.agent.clone())
+    }
+
+    async fn persona_trace(&self, name: &str) -> Option<TraceSpec> {
+        self.personas.trace_spec(name).await.ok().flatten()
     }
 }
 

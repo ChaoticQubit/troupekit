@@ -5,6 +5,7 @@ use crate::store::*;
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
+use troupekit_trace::{trace_span, Trace};
 
 /// In-memory `CheckpointStore` for tests and examples.
 /// `default()` keeps only the latest checkpoint per run and no branch writes
@@ -46,9 +47,11 @@ fn next_step(kept: Option<&Vec<Checkpoint>>) -> u64 {
 #[async_trait]
 impl CheckpointStore for InMemCheckpoints {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        let mut span = trace_span!(Trace::Store, "checkpoint.save", store = "memory", run = cp.run_id.to_string(), step = cp.step);
         let mut maps = self.inner.lock().await;
         let expected = next_step(maps.runs.get(&cp.run_id));
         if cp.step != expected {
+            span.fail("step conflict");
             return Err(CoreError::Conflict { expected, actual: cp.step });
         }
         let kept = maps.runs.entry(cp.run_id).or_default();
@@ -61,6 +64,7 @@ impl CheckpointStore for InMemCheckpoints {
     }
 
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        let _span = trace_span!(Trace::Store, "checkpoint.latest", store = "memory", run = run_id.to_string());
         Ok(self.inner.lock().await.runs.get(&run_id).and_then(|list| list.last()).cloned())
     }
 

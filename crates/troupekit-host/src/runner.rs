@@ -10,6 +10,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{CheckpointStore, ForkLink};
 use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
+use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
@@ -78,6 +79,7 @@ pub struct Runner {
     checkpoints: Arc<dyn CheckpointStore>,
     io: Arc<dyn GraphIo>,
     lease_ms: i64,
+    trace_sink: Option<Arc<dyn TraceSink>>,
 }
 
 impl Runner {
@@ -94,6 +96,34 @@ impl Runner {
             checkpoints,
             io,
             lease_ms: DEFAULT_LEASE_MS,
+            trace_sink: None,
+        }
+    }
+
+    /// Sends the trace of every run with a trace spec (set in code or by
+    /// the workflow's `trace` keys) to `sink` instead of its JSONL file.
+    /// Returns the runner.
+    pub fn with_trace_sink(mut self, sink: Arc<dyn TraceSink>) -> Self {
+        self.trace_sink = Some(sink);
+        self
+    }
+
+    async fn step(&self, run: &mut GraphRun) -> Result<GraphOutcome, GraphError> {
+        let io = self.io.as_ref();
+        let store = self.checkpoints.as_ref();
+        let scope = troupekit_trace::current();
+        let (Some(sink), Some(spec), None) = (&self.trace_sink, run.trace(), scope) else {
+            return run.step_durable(io, store).await;
+        };
+        let tracer = Tracer::builder()
+            .categories(spec.categories())
+            .content(spec.content())
+            .name(&run.workflow().name)
+            .sink(sink.clone())
+            .build();
+        match tracer {
+            Ok(tracer) => tracer.in_scope(run.step_durable(io, store)).await,
+            Err(_) => run.step_durable(io, store).await,
         }
     }
 
@@ -126,6 +156,18 @@ impl Runner {
     /// limit), save when it moved, then queue the outcome. A conflict
     /// returns `Lost`; store errors reschedule after one second, unsaved.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
+        let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
+        let result = span.instrument(self.process_leased(lease)).await;
+        match &result {
+            Ok(Processed::Stepped(_)) => span.record("outcome", "stepped"),
+            Ok(Processed::Unchanged(_)) => span.record("outcome", "unchanged"),
+            Ok(Processed::Lost) => span.record("outcome", "lost"),
+            Err(e) => span.fail(e.to_string()),
+        }
+        result
+    }
+
+    async fn process_leased(&self, lease: &Lease) -> Result<Processed, HostError> {
         match self.checkpoints.latest(lease.run_id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -148,13 +190,10 @@ impl Runner {
                 .time_limit_ms()
                 .expect("only a limited run is over time");
             let _finished = run.stop(Stop::TimeLimit { limit_ms });
-            run.step_durable(self.io.as_ref(), self.checkpoints.as_ref())
-                .await
+            self.step(&mut run).await
         } else {
             let started = self.now();
-            let stepped = run
-                .step_durable(self.io.as_ref(), self.checkpoints.as_ref())
-                .await;
+            let stepped = self.step(&mut run).await;
             run.add_active_ms(u64::try_from(self.now() - started).unwrap_or(0));
             stepped
         };

@@ -13,9 +13,11 @@ mod memory;
 mod model;
 mod output;
 mod patterns;
+mod route;
 mod storage;
 mod team_agent;
 mod tool;
+mod trace;
 
 #[doc(hidden)]
 pub mod __private;
@@ -47,4 +49,10 @@ pub mod prelude {
     };
     #[cfg(feature = "knowledge")]
     pub use crate::{AgentMemory, Knowledge};
+    pub use troupekit_trace::Trace;
 }
+
+#[cfg(feature = "local")]
+mod local;
+#[cfg(feature = "local")]
+pub use local::LocalChoice;

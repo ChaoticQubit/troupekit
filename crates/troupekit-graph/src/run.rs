@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use troupekit_core::error::CoreError;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_tools::{fence_untrusted, ToolContext, ToolError, ToolRegistry};
+use troupekit_agent::persona::{open_trace, SavedTrace};
+use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
 
 /// Version of the serialized graph run of a 0.1 workflow.
 /// A run of a flow that uses a 0.5 feature writes `GRAPH_FORMAT_FLOW` (2).
@@ -399,6 +401,8 @@ pub struct GraphRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    trace: Option<SavedTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     flow: Option<Box<Flow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     split: Option<BudgetSplit>,
@@ -506,6 +510,7 @@ impl GraphRun {
             split: None,
             parent: None,
             recovered: Vec::new(),
+            trace: None,
         })
     }
 
@@ -563,6 +568,22 @@ impl GraphRun {
             Some(flow) => (**flow).clone(),
             None => Flow::from(self.workflow.clone()),
         }
+    }
+
+    /// Traces this run with `spec` from its next step on; the spec is kept
+    /// in the checkpoint, so a resumed run keeps it. Input: the spec.
+    /// Output: none.
+    pub fn set_trace(&mut self, spec: TraceSpec) {
+        self.trace = Some(SavedTrace::from_spec(&spec));
+        assert_eq!(self.trace(), Some(spec));
+    }
+
+    /// Returns the trace spec set with `set_trace`, if any.
+    /// Input: none. Output: the spec.
+    pub fn trace(&self) -> Option<TraceSpec> {
+        self.trace
+            .as_ref()
+            .map(|saved| saved.spec().expect("trace spec checked when set or loaded"))
     }
 
     /// Sets the active-work time limit: the run stops once its steps have
@@ -700,6 +721,9 @@ impl GraphRun {
         }
         if run.status == GraphStatus::Running {
             return Err(bad("a checkpoint never holds a running step".into()));
+        }
+        if let Some(saved) = &run.trace {
+            saved.spec().map_err(bad)?;
         }
         for b in &run.branches {
             if let At::Agent { run: agent, .. } = &b.at {
@@ -1192,9 +1216,10 @@ impl GraphRun {
     /// Runs one step: one unit of work (one agent step or one tool call)
     /// for every branch that can work, concurrently, with control nodes
     /// resolved before and after. Waiting and final runs change nothing.
+    /// With a trace spec the step nests in the active scope, or writes its file.
     pub async fn step(&mut self, io: &dyn GraphIo) -> GraphOutcome {
         self.marks = None;
-        self.step_with(io, None)
+        self.step_traced(io, None)
             .await
             .expect("a step without a store or branch writes never errors")
     }
@@ -1209,7 +1234,7 @@ impl GraphRun {
         io: &dyn GraphIo,
         store: &dyn CheckpointStore,
     ) -> Result<GraphOutcome, GraphError> {
-        self.step_with(io, Some(store)).await
+        self.step_traced(io, Some(store)).await
     }
 
     /// Restores run `run_id` from the latest checkpoint and the branch writes
@@ -1277,6 +1302,25 @@ impl GraphRun {
             run.marks = Some(Marks { step, origins, done });
         }
         Ok(run)
+    }
+
+    async fn step_traced(
+        &mut self,
+        io: &dyn GraphIo,
+        store: Option<&dyn CheckpointStore>,
+    ) -> Result<GraphOutcome, GraphError> {
+        let working = matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
+        let Some(spec) = self.trace().filter(|_| working) else {
+            return self.step_with(io, store).await;
+        };
+        if let Some(scope) = troupekit_trace::current() {
+            let nested = scope.nest(spec.categories(), None);
+            return nested.in_scope(self.step_with(io, store)).await;
+        }
+        match open_trace(&spec, &self.workflow.name, self.run_id) {
+            Ok(tracer) => tracer.in_scope(self.step_with(io, store)).await,
+            Err(_) => self.step_with(io, store).await,
+        }
     }
 
     async fn step_with(
@@ -1396,7 +1440,16 @@ impl GraphRun {
         store: Option<&dyn CheckpointStore>,
         marks: Option<Marks>,
     ) -> Result<GraphOutcome, GraphError> {
-        if self.steps > u64::from(self.workflow.max_steps) {
+        let held = self.steps <= u64::from(self.workflow.max_steps);
+        trace!(
+            Trace::Laws,
+            "law.check",
+            law = "step_stays_within_max_steps",
+            held = held,
+            steps = self.steps,
+            max_steps = self.workflow.max_steps,
+        );
+        if !held {
             return Ok(GraphOutcome::Failed(format!("max_steps {} reached", self.workflow.max_steps)));
         }
         match self.settle(io).await {
@@ -1993,7 +2046,8 @@ impl GraphRun {
                         }
                         (At::Agent { run, .. }, NodeKind::Agent { persona, .. }) => {
                             let nio = NodeIo::new(em, &node.id, persona).with_tools(regs.get(&node.id).map(|r| r.as_ref()));
-                            let outcome = run.step(&nio).await;
+                            let span = graph_step_span(&node.id, "agent", step);
+                            let outcome = span.instrument(run.step(&nio)).await;
                             let finished = AgentDone::of(&outcome).map(|outcome| Finished::Agent {
                                 run: run.clone(),
                                 outcome,
@@ -2003,7 +2057,9 @@ impl GraphRun {
                         (At::Enter, NodeKind::Tool { tool }) => {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index);
-                            let result = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx).await;
+                            let span = graph_step_span(&node.id, "tool", step);
+                            let call = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx);
+                            let result = span.instrument(call).await;
                             let finished = result.as_ref().ok().map(|output| Finished::Tool {
                                 output: output.clone(),
                             });
@@ -2196,6 +2252,9 @@ impl GraphRun {
                 assert!(self.goto(&b.node).is_none(), "goto agents route on their choice, never by leaving");
                 let out = self.workflow.next(&b.node);
                 assert!(!out.is_empty(), "only end nodes have no out-edges");
+                for e in &out {
+                    graph_edge(&b.node, &e.to, e.when.as_deref());
+                }
                 next.extend(out.into_iter().map(|e| Branch::enter(&e.to)));
             }
             self.branches = next;
@@ -2264,6 +2323,7 @@ impl GraphRun {
                             .into_iter()
                             .find(|e| e.when.as_deref() == Some(label.as_str()))
                             .ok_or_else(|| fail(format!("no edge for label `{label}`")))?;
+                        graph_edge(&node.id, &edge.to, Some(label.as_str()));
                         self.branches[i] = Branch::enter(&edge.to);
                     }
                     NodeKind::Human { .. } => {
@@ -2302,7 +2362,7 @@ impl GraphRun {
                             limits.run = share;
                         }
                         let input = vec![agent_input(prompt.as_deref(), data)];
-                        let run = match &tools {
+                        let mut run = match &tools {
                             None => AgentRun::new(&p, input, limits, io.agent()).await,
                             Some(reg) => {
                                 let tio = ToolsIo {
@@ -2313,6 +2373,9 @@ impl GraphRun {
                             }
                         }
                         .map_err(|e| fail(e.to_string()))?;
+                        if let Some(spec) = io.persona_trace(persona).await {
+                            run.set_trace(spec);
+                        }
                         self.branches[i].at = At::Agent {
                             run: Box::new(run),
                             call_cap,
@@ -2657,6 +2720,19 @@ fn check_kept_usage(before: &Usage, after: &Usage) {
     );
 }
 
+/// Opens the `graph.step` span for one branch's work at `node`.
+/// Input: the node id, its kind name and the run step. Output: the span,
+/// disabled when the `graphs` category is off.
+fn graph_step_span(node: &str, kind: &'static str, step: u64) -> Span {
+    trace_span!(Trace::Graphs, "graph.step", node = node, kind = kind, step = step)
+}
+
+/// Writes one `graph.edge` event for the edge taken from `from` to `to`.
+/// Input: both node ids and the edge label, if any. Output: none.
+fn graph_edge(from: &str, to: &str, label: Option<&str>) {
+    trace!(Trace::Graphs, "graph.edge", from = from, to = to, label = label.unwrap_or(""));
+}
+
 fn node_limits(
     base: &Limits,
     spent_by_others: u64,
@@ -2724,11 +2800,28 @@ async fn call_tool(
         call_id: key.clone(),
         name: tool.to_string(),
     });
-    let result = io
-        .agent()
-        .tools()
-        .call(tool, Value::Object(args), &ctx)
-        .await;
+    let mut span = trace_span!(
+        Trace::Tools,
+        "tool.call",
+        name = tool,
+        call_id = key.as_str(),
+        node = node.id.as_str(),
+        args = content(serde_json::to_string(&args).expect("tool arguments serialize")),
+    );
+    let call = io.agent().tools().call(tool, Value::Object(args), &ctx);
+    let result = span.instrument(call).await;
+    match &result {
+        Ok(out) if span.is_enabled() => {
+            span.record("is_error", out.is_error);
+            span.record("output", content(out.content.as_str()));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            span.fail("tool call failed");
+            span.record("error", content(e.to_string()));
+        }
+    }
+    drop(span);
     em.emit(EventBody::ToolCallFinished {
         call_id: key,
         is_error: !matches!(&result, Ok(o) if !o.is_error),
