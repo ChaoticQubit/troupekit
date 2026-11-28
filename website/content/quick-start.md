@@ -5,10 +5,7 @@ description: Build a one-line agent, run it against a hosted model, then give it
 
 # Quick start
 
-## Requirements
-
-- Rust 1.89 or newer.
-- An API key for a catalog vendor. The key is read from `<VENDOR>_API_KEY`, so `OPENAI_API_KEY` for an `openai/...` model.
+On this page you build an agent, run it against a hosted model, and then give it a tool. You need Rust 1.89 or newer and an API key for one of the catalog vendors. The key is read from `<VENDOR>_API_KEY`, so an `openai/...` model reads `OPENAI_API_KEY`.
 
 ## Create the project
 
@@ -23,11 +20,11 @@ troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0" 
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-Troupekit is not on crates.io yet, so 0.3 is used as a git dependency on the `v0.3.0` tag.
+Troupekit is not on crates.io yet, so we depend on the `v0.3.0` tag in git.
 
 ## Write the agent
 
-The doc comment becomes the instructions and the fn name becomes the agent name.
+Now we write the agent in `src/main.rs`. The doc comment becomes its instructions, and the fn name becomes its name:
 
 ```rust
 use troupekit::prelude::*;
@@ -50,11 +47,11 @@ export OPENAI_API_KEY="sk-..."
 cargo run
 ```
 
-`run` builds the agent, checks every setting, makes the model call and returns the final answer as a `String`.
+`run` builds the agent, checks every setting, makes the model call and returns the final answer as a `String`. If a setting is wrong, such as an unknown model or a missing key, you get an error before any call is made.
 
 ## Give it a tool
 
-`#[tool]` turns a fn into a tool: the doc comment is the description and the arguments are the JSON Schema the model sees. Put it in `src/tools.rs`:
+An agent gets much more useful once it can act. We give ours an `add` tool. `#[tool]` turns a fn into a tool: the doc comment is the description and the arguments become the JSON Schema the model sees. Put it in `src/tools.rs`:
 
 ```rust
 use troupekit::prelude::*;
@@ -84,11 +81,11 @@ async fn main() -> Result<(), KitError> {
 }
 ```
 
-The model asks for `add`, the agent calls it, and the model answers with the result.
+Run it again. This time the model asks for `add`, the agent calls your fn, and the model answers with the result.
 
 ## Run the repository examples
 
-Both programs ship as examples:
+If you would rather not type, both programs ship as examples in the repository:
 
 ```sh
 cargo run -p troupekit --example hello
@@ -97,6 +94,4 @@ cargo run -p troupekit --example tool_agent
 
 ## Next
 
-- [Agents and personas](concepts/agents-and-personas.md): every agent setting.
-- [Tools](concepts/tools.md): tool fns, the `tool(..)` form, web and HTTP tools.
-- [Guides](guides/hello.md): one page per example.
+From here, [Agents and personas](concepts/agents-and-personas.md) explains every agent setting, and [Tools](concepts/tools.md) covers the other ways to write a tool, plus web and HTTP tools. The [Guides](guides/hello.md) walk through one example each.

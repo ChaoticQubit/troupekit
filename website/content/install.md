@@ -5,15 +5,17 @@ description: Add troupekit 0.3 to a Rust project and pick its features.
 
 # Install
 
+This page adds troupekit to your own Rust project and helps you pick the Cargo features you need. If you only want to see it run first, the [Quick start](quick-start.md) is shorter.
+
 ## Requirements
 
-- Rust 1.89 or newer. That is the `rust-version` of the `troupekit` crate; the engine crates need 1.85.
-- A tokio runtime. The examples use `#[tokio::main]`.
-- For the `llama` feature only: `cmake` 3.14 or newer and a C and C++ compiler. The default build runs no C or C++ compiler.
+You need Rust 1.89 or newer, the `rust-version` of the `troupekit` crate; the engine crates alone need 1.85. Troupekit is async, so you also need a tokio runtime; the examples use `#[tokio::main]`.
+
+The default build runs no C or C++ compiler. Only the `llama` feature does: it needs `cmake` 3.14 or newer and a C and C++ compiler.
 
 ## Add the dependency
 
-Troupekit is not on crates.io yet. Use the git tag:
+Troupekit is not on crates.io yet. Depend on the git tag instead:
 
 ```toml
 [dependencies]
@@ -23,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 ## Pick features
 
-The default features are `sqlite`, `reqwest` and `kit`. Add others in the dependency line:
+The defaults, `sqlite`, `reqwest` and `kit`, give you agents, tools, hosted models and the SQLite store. Add other features in the dependency line:
 
 ```toml
 troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0", features = ["knowledge"] }
@@ -40,22 +42,19 @@ troupekit = { git = "https://github.com/ChaoticQubit/troupekit", tag = "v0.3.0",
 | `sqlcipher` | An encrypted SQLite file, with vendored OpenSSL. |
 | `sqlcipher-system` | An encrypted SQLite file, with the system crypto library. |
 
-See [Feature flags](reference/feature-flags.md) for every crate's flags.
+[Feature flags](reference/feature-flags.md) lists the flags of every crate.
 
 ## Build llama.cpp
 
-With the `llama` feature, the build script needs the llama.cpp source. In a clone of the repository:
+With the `llama` feature, the build script compiles llama.cpp from source, so it needs that source on disk. In a clone of the repository, fetch it with:
 
 ```sh
 sh scripts/fetch-llama.sh
 ```
 
-The script downloads one pinned llama.cpp release, checks its SHA-256 and unpacks it into `crates/troupekit-local/llama.cpp`. Outside the repository, set one of these instead:
+The script downloads one pinned llama.cpp release, checks its SHA-256 and unpacks it into `crates/troupekit-local/llama.cpp`. In your own project there is no such script, so point the build at llama.cpp with one of two variables. `TROUPEKIT_LLAMA_SRC` names a llama.cpp checkout to build. `TROUPEKIT_LLAMA_LIB_DIR` names a folder with a prebuilt `libllama` and `tk_llama`, which skips the C++ build.
 
-- `TROUPEKIT_LLAMA_SRC`: a llama.cpp checkout to build.
-- `TROUPEKIT_LLAMA_LIB_DIR`: a folder with a prebuilt `libllama` and `tk_llama`.
-
-On macOS and iOS, Metal is on unless `TROUPEKIT_LLAMA_METAL=0`. An Android build needs `ANDROID_NDK_HOME`.
+On macOS and iOS the build turns on Metal, Apple's GPU API, unless you set `TROUPEKIT_LLAMA_METAL=0`. An Android build needs `ANDROID_NDK_HOME`.
 
 ## Install the command line
 
@@ -65,4 +64,4 @@ The `troupekit-cli` crate builds a binary called `troupekit`:
 cargo install --git https://github.com/ChaoticQubit/troupekit --tag v0.3.0 troupekit-cli
 ```
 
-It has two commands, `troupekit ingest` and `troupekit trace`. See [Knowledge](concepts/knowledge.md) and [Tracing and budgets](concepts/tracing.md).
+It has two commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, and `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows.

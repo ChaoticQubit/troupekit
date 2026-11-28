@@ -7,15 +7,15 @@ description: Short answers to common questions about troupekit 0.3.
 
 ## Is troupekit on crates.io?
 
-Not yet. Use the git dependency on the `v0.3.0` tag. See [Install](install.md).
+Not yet. Until it is, you depend on the `v0.3.0` tag in git; [Install](install.md) shows the line.
 
 ## Can I run an agent with no network?
 
-Yes, with the `llama` feature: give it a local model with `.local(..)` and leave out `.model(..)`, or set `.private(true)`, which refuses at `build` any setting that would send a request off the device. See [Local models and routing](concepts/local.md).
+Yes, with the `llama` feature. Give the agent a local model with `.local(..)` and leave out `.model(..)`. To be sure nothing leaves the device, also set `.private(true)`: `build` then refuses any setting that would send a request off the device. [Local models and routing](concepts/local.md) has the details.
 
 ## Can I test an agent without an API key?
 
-Yes. `.model_client(m)` serves the model selector from any `Arc<dyn Model>`, such as the scripted `FnModel` in `troupekit_graph::testing`. It needs no key and no network. See [Agents and personas](concepts/agents-and-personas.md).
+Yes. `.model_client(m)` serves the model selector from any `Arc<dyn Model>`, such as the scripted `FnModel` in `troupekit_graph::testing`, which answers however your test tells it to. It needs no key and no network, and many of the tests quoted on this site use it. [Agents and personas](concepts/agents-and-personas.md) shows one.
 
 ## Where does my data go?
 
@@ -23,7 +23,7 @@ Into the stores you choose. By default the five stores live in memory and nothin
 
 ## Does a crash lose a run?
 
-Not with SQLite checkpoints. `BuiltAgent::resume(run_id)` and `BuiltGraph::resume(run_id)` continue from the latest checkpoint, also from a new process. See [Kill and resume a workflow](guides/kill-resume.md).
+Not if the checkpoints are in SQLite. `BuiltAgent::resume(run_id)` and `BuiltGraph::resume(run_id)` continue from the latest checkpoint, also from a new process. With the default in-memory storage, a crash does lose the run. [Kill and resume a workflow](guides/kill-resume.md) shows a resume after SIGKILL.
 
 ## Are API keys logged?
 
@@ -31,16 +31,16 @@ No. A key never appears in `Debug` output or an error, and tracing scrubs secret
 
 ## Can a web page or document steer my agent?
 
-Fetched pages, search results and knowledge chunks are fenced as untrusted text before the model sees them, and the built-in personas tell the model to treat them as data. Fencing lowers the risk; it does not remove it. Keep tools with side effects narrow.
+It can try. Fetched pages, search results and knowledge chunks are fenced as untrusted text before the model sees them, and the built-in personas tell the model to treat them as data. Fencing lowers the risk, but it does not remove it, because the model still reads the text. Keep tools with side effects narrow, so a model that is fooled cannot do much harm.
 
 ## How do I cap spend?
 
-Set `Limits` on the agent or graph, a `budget` in the persona, or `[budget] cloud_usd_per_day` in a route policy. See [Tracing and budgets](concepts/tracing.md).
+You have three places to set a cap: `Limits` on the agent or graph, a `budget` in the persona, or `[budget] cloud_usd_per_day` in a route policy. [Tracing and budgets](concepts/tracing.md) explains how they combine.
 
 ## Can I call troupekit from Swift, Kotlin or Python?
 
-Coming in 0.4.
+Not yet. Version 0.4 adds Swift and Kotlin bindings for iOS and Android apps, and Python bindings.
 
 ## Does troupekit support MCP?
 
-Coming in 0.6.
+Not yet. Version 0.6 adds MCP tools, and lets you expose troupekit as an MCP server.
