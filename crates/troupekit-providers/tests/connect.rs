@@ -8,7 +8,7 @@ use troupekit_providers::catalog::{Catalog, CatalogError};
 use troupekit_providers::request::CompletionRequest;
 use troupekit_providers::transport::{Scripted, ScriptedTransport, Transport};
 
-const CATALOG: &str = include_str!("../../../catalog/providers.toml");
+const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
 
 fn key() -> Option<Secret> {
     Some(Secret::new("test-key".into()).unwrap())
