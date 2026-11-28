@@ -681,6 +681,13 @@ impl BuiltGraph {
         Ok(run)
     }
 
+    /// Returns the checkpoint store this graph keeps its runs in, and the
+    /// owner name its `Config` errors carry. Used by the time-travel calls.
+    /// Read only.
+    pub(crate) fn kept_in(&self) -> (&dyn CheckpointStore, &str) {
+        (self.inner.store.as_ref(), &self.inner.owner)
+    }
+
     /// Saves `run`'s checkpoint, then drops the branch writes below the
     /// lowest step the saved run still reads, so a step bump never loses
     /// a kept branch result. Returns the store error.
