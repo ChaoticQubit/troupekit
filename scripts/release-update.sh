@@ -5,7 +5,17 @@ ref="$1"
 printf '%s' "$ref" | grep -qxE 'release/0\.[0-9]+' || { echo "refused ref '$ref': only release/0.x" >&2; exit 2; }
 [ -z "$(git status --porcelain)" ] || { echo "working tree not clean" >&2; exit 1; }
 
-"${RELEASE_PLZ:-release-plz}" update
+[ -f release-plz.toml ] || { echo "release-plz.toml not found" >&2; exit 1; }
+grep -qx '\[workspace\]' release-plz.toml || { echo "release-plz.toml has no [workspace] table" >&2; exit 1; }
+if grep -qE '^[[:space:]]*(git_only|git_tag_name)[[:space:]]*=' release-plz.toml; then
+  echo "release-plz.toml must not set git_only or git_tag_name; the update config adds them" >&2
+  exit 1
+fi
+config="$(mktemp)"
+trap 'rm -f "$config"' EXIT
+awk '{ print } $0 == "[workspace]" { print "git_only = true"; print "git_tag_name = \"v{{ version }}\"" }' release-plz.toml > "$config"
+
+"${RELEASE_PLZ:-release-plz}" update --config "$config"
 
 changed="$(git status --porcelain | cut -c4-)"
 [ -n "$changed" ] || { echo "nothing to release on $ref" >&2; exit 0; }
