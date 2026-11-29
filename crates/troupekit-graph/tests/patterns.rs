@@ -665,6 +665,15 @@ fn loop_and_after_steps_wait_for_the_pattern_ir() {
 }
 
 #[test]
+fn trigger_only_step_reports_its_trigger_field() {
+    refused(
+        "name = 'p'\n[[steps]]\nid = 'a'\nagent = 'x'\ntrigger = 'all'\n",
+        "steps[0].trigger",
+        "not built yet",
+    );
+}
+
+#[test]
 fn skipped_task_output_cannot_be_read() {
     let gated = |extra: &str, next: &str| {
         crew(&[

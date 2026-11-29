@@ -90,7 +90,11 @@ fn check_step<'a>(
         return Err(err("id", format!("`{}` repeats", s.id)));
     }
     if s.repeat.is_some() || s.after.is_some() || s.trigger.is_some() {
-        let f = if s.repeat.is_some() { "loop" } else { "after" };
+        let f = match (&s.repeat, &s.after) {
+            (Some(_), _) => "loop",
+            (None, Some(_)) => "after",
+            (None, None) => "trigger",
+        };
         return Err(err(
             f,
             "loop, after and trigger steps are not built yet".into(),
