@@ -7,6 +7,7 @@ use crate::model::Model;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
@@ -50,7 +51,19 @@ struct Shared {
     ledger: Arc<dyn UsageLedger>,
     unrecorded: Mutex<HashMap<String, Usage>>,
     reserved: Mutex<u64>,
+    flushing: AtomicBool,
     clock: Arc<dyn Clock>,
+}
+
+/// Holds the one-writer flag of `flush` and clears it when dropped, also
+/// when the flushing call is cancelled.
+struct Flushing<'a>(&'a AtomicBool);
+
+impl Drop for Flushing<'_> {
+    fn drop(&mut self) {
+        let was = self.0.swap(false, AtomicOrdering::AcqRel);
+        assert!(was, "only the flushing call clears the flag");
+    }
 }
 
 /// Worst-case spend of one in-flight remote call, held against the daily
@@ -131,7 +144,9 @@ impl RoutedModelBuilder {
 
     /// Keeps remote spend in `ledger`, one key per policy and UTC day.
     /// Default: in memory, lost on restart. A failed read counts as the cap
-    /// reached; a failed write is kept in memory, counted and retried.
+    /// reached; a failed write is kept in memory, counted and retried. Calls
+    /// in flight and unwritten spend are seen only by this model and its
+    /// views, so the cap is soft across models or processes sharing a ledger.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -188,6 +203,7 @@ impl RoutedModelBuilder {
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
             unrecorded: Mutex::new(HashMap::new()),
             reserved: Mutex::new(0),
+            flushing: AtomicBool::new(false),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -349,6 +365,15 @@ impl RoutedModel {
     /// changes during the read, the new day's total is read instead, so
     /// yesterday's spend never routes today. A failed read is `u64::MAX`.
     async fn spent_today(&self) -> u64 {
+        let parked = !self
+            .shared
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        if parked {
+            self.flush().await;
+        }
         let ledger = &self.shared.ledger;
         let key = self.day_key();
         let spent = ledger.period_total(&key).await.unwrap_or(u64::MAX);
@@ -371,38 +396,66 @@ impl RoutedModel {
         owed.get(key).copied().unwrap_or_default()
     }
 
-    /// Records one remote reply's `usage` under today's key, together with
-    /// any spend an earlier failed write left in memory. A failed write keeps
-    /// the total in memory, where reads count it, and traces `law.check`.
+    /// Parks one remote reply's `usage` under today's key and writes the
+    /// parked totals to the ledger. Reads count parked spend until its write
+    /// succeeds, so a failed write never drops it.
     async fn charge(&self, usage: Usage) {
-        let shared = &self.shared;
         let key = self.day_key();
-        let owed = {
-            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-            let mut total = owed.remove(&key).unwrap_or_default();
-            total += usage;
-            total
-        };
-        assert!(
-            owed.cost_usd_micros >= usage.cost_usd_micros,
-            "owed spend only grows"
-        );
-        if shared.ledger.record(&key, owed).await.is_ok() {
-            return;
-        }
-        *shared
+        *self
+            .shared
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(key)
-            .or_default() += owed;
-        trace!(
-            Trace::Laws,
-            "law.check",
-            law = "route_spend_recorded",
-            held = false,
-            owed_usd_micros = owed.cost_usd_micros,
-        );
+            .or_default() += usage;
+        self.flush().await;
+    }
+
+    /// Writes every parked total to the ledger, one writer at a time. An
+    /// amount leaves the parked map only after its write succeeds; a failed
+    /// write stays parked, is retried on the next read or charge, and traces
+    /// `law.check route_spend_recorded held=false`.
+    async fn flush(&self) {
+        let shared = &self.shared;
+        if shared.flushing.swap(true, AtomicOrdering::AcqRel) {
+            return;
+        }
+        let _busy = Flushing(&shared.flushing);
+        let parked: Vec<(String, Usage)> = shared
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, u)| (k.clone(), *u))
+            .collect();
+        for (key, usage) in parked {
+            if shared.ledger.record(&key, usage).await.is_err() {
+                trace!(
+                    Trace::Laws,
+                    "law.check",
+                    law = "route_spend_recorded",
+                    held = false,
+                    owed_usd_micros = usage.cost_usd_micros,
+                );
+                continue;
+            }
+            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let left = owed.get(&key).copied().unwrap_or_default();
+            assert!(
+                left.cost_usd_micros >= usage.cost_usd_micros,
+                "only the flush removes parked spend"
+            );
+            let rest = Usage {
+                input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
+                output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
+                cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+            };
+            if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
+                owed.remove(&key);
+            } else {
+                owed.insert(key, rest);
+            }
+        }
     }
 
     /// Admits planned target `at`. Under a cap, a remote target is skipped
@@ -442,7 +495,7 @@ impl RoutedModel {
             if spent.saturating_add(*reserved) >= cap {
                 return None;
             }
-            amount = b.price.cost_usd_micros(&worst);
+            amount = b.price.cost_usd_micros(&worst).min(cap);
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {

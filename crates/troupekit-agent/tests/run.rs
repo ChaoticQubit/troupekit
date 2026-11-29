@@ -191,6 +191,55 @@ async fn step_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
     }
 }
 
+/// A model whose replies already carry the cost of whatever served them,
+/// as a routed model's do.
+struct SelfPriced(Arc<FakeModel>);
+
+#[async_trait]
+impl Model for SelfPriced {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.0.stream(req, on_delta).await
+    }
+
+    fn prices_replies(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn self_priced_model_is_billed_its_reply_cost() {
+    let mut reply = text("hello").unwrap();
+    reply.usage.cost_usd_micros = 7;
+    let model = Arc::new(SelfPriced(FakeModel::new(vec![Ok(reply)])));
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    io.clock = Arc::new(FixedClock::new(1_000));
+    assert_ne!(
+        PRICE.cost_usd_micros(&usage(10, 5)),
+        7,
+        "the handle price differs"
+    );
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hello"))
+    );
+    assert_eq!(run.usage().cost_usd_micros, 7);
+}
+
 #[tokio::test]
 async fn answers_without_tools_and_streams_events() {
     let s = setup(vec![text("hello")], PRICE);

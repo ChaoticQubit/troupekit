@@ -847,6 +847,29 @@ async fn failed_spend_write_still_counts_and_is_retried() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn parked_spend_is_written_by_the_next_read() {
+    let ledger = Arc::new(FlakyLedger::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(1_000_000)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(*ledger.total.lock().unwrap(), 0, "the first write failed");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "local");
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        1_000_000,
+        "the cap read wrote the parked spend"
+    );
+}
+
 /// A remote model that signals when a call starts and answers only once
 /// released, so a test can hold one call in flight.
 #[derive(Default)]
