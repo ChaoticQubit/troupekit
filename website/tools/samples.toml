@@ -279,3 +279,15 @@ page = "reference/configuration.md"
 n = 2
 starts = "[[vendor]]"
 files = ["crates/troupekit-providers/catalog/providers.toml"]
+
+[[block]]
+page = "blog/troupekit-0-4.md"
+n = 1
+starts = "Troupe::builder().sqlite(path)"
+composed = true
+
+[[block]]
+page = "blog/python-agent-in-an-app.md"
+n = 1
+starts = "name = \"helper\""
+composed = true

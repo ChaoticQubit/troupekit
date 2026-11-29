@@ -52,6 +52,16 @@ One page per example of the `troupekit` crate, plus one page for the benchmark e
 | Platform support | `reference/platforms.md` | `.github/workflows/ci.yml`, `Cargo.toml` |
 | API reference | `reference/api.md` | docs.rs links, one per published crate |
 
+## Blog
+
+Posts from the content program, one page per post, copied from the post files in `docs/marketing/`.
+
+| Page | File | Sources |
+|---|---|---|
+| Blog | `blog/index.md` | the posts below |
+| The run that started from zero | `blog/troupekit-0-4.md` | `docs/marketing/posts-v2/blog-launch.md` |
+| Your agent works in Python. Now it has to ship inside an app. | `blog/python-agent-in-an-app.md` | `docs/marketing/posts-v2/blog-python-to-rust.md` |
+
 ## Project
 
 | Page | File | Sources |
