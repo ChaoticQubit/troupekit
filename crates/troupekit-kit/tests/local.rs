@@ -272,6 +272,40 @@ async fn route_file_binds_local_and_cloud() {
 }
 
 #[tokio::test]
+async fn routed_run_bills_the_target_that_served() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"local\"\n[[target]]\nid = \"local\"\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        output_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let out = Agent::new("routed")
+        .instructions("Echo the user.")
+        .model("fake/m")
+        .model_client(echo_model())
+        .price(paid)
+        .local(on_device("from the device", 0))
+        .route(policy)
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(out.text(), "from the device");
+    assert!(
+        out.usage().input_tokens > 0,
+        "the device reply reports tokens"
+    );
+    assert_eq!(
+        out.usage().cost_usd_micros,
+        0,
+        "the device served it for free"
+    );
+}
+
+#[tokio::test]
 async fn graph_private_runs_local_nodes() {
     let node = Agent::new("first")
         .instructions("Answer.")

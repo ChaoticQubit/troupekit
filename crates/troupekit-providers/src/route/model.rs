@@ -48,6 +48,7 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
+    unrecorded: Mutex<HashMap<String, Usage>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -105,8 +106,8 @@ impl RoutedModelBuilder {
     }
 
     /// Keeps remote spend in `ledger`, one key per policy and UTC day.
-    /// Default: in memory, lost on restart. A failed read counts as the
-    /// cap reached; a failed write is dropped and the reply still returned.
+    /// Default: in memory, lost on restart. A failed read counts as the cap
+    /// reached; a failed write is kept in memory, counted and retried.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -161,6 +162,7 @@ impl RoutedModelBuilder {
             ledger: self
                 .ledger
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
+            unrecorded: Mutex::new(HashMap::new()),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -326,10 +328,56 @@ impl RoutedModel {
         let key = self.day_key();
         let spent = ledger.period_total(&key).await.unwrap_or(u64::MAX);
         let now = self.day_key();
-        if now == key {
-            return spent;
+        let (key, spent) = if now == key {
+            (key, spent)
+        } else {
+            let spent = ledger.period_total(&now).await.unwrap_or(u64::MAX);
+            (now, spent)
+        };
+        spent.saturating_add(self.unrecorded(&key).cost_usd_micros)
+    }
+
+    fn unrecorded(&self, key: &str) -> Usage {
+        let owed = self
+            .shared
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        owed.get(key).copied().unwrap_or_default()
+    }
+
+    /// Records one remote reply's `usage` under today's key, together with
+    /// any spend an earlier failed write left in memory. A failed write keeps
+    /// the total in memory, where reads count it, and traces `law.check`.
+    async fn charge(&self, usage: Usage) {
+        let shared = &self.shared;
+        let key = self.day_key();
+        let owed = {
+            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let mut total = owed.remove(&key).unwrap_or_default();
+            total += usage;
+            total
+        };
+        assert!(
+            owed.cost_usd_micros >= usage.cost_usd_micros,
+            "owed spend only grows"
+        );
+        if shared.ledger.record(&key, owed).await.is_ok() {
+            return;
         }
-        ledger.period_total(&now).await.unwrap_or(u64::MAX)
+        *shared
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key)
+            .or_default() += owed;
+        trace!(
+            Trace::Laws,
+            "law.check",
+            law = "route_spend_recorded",
+            held = false,
+            owed_usd_micros = owed.cost_usd_micros,
+        );
     }
 
     /// Decides whether planned target `at` runs. A remote target after the
@@ -438,8 +486,7 @@ impl RoutedModel {
                 continue;
             }
             let b = self.bound(target);
-            let result = b.model.complete(req).await;
-            self.settle(b, &result).await;
+            let result = self.settle(b, b.model.complete(req).await).await;
             match result {
                 Ok(reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -474,7 +521,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            self.settle(b, &result).await;
+            let result = self.settle(b, result).await;
             match result {
                 Ok(reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -506,35 +553,42 @@ impl RoutedModel {
         b
     }
 
-    async fn settle(&self, b: &Bound, result: &Result<CompletionResponse, ProviderError>) {
-        if b.target.is_on_device() {
-            return;
-        }
+    /// Prices a reply at the target that served it, so the run bills
+    /// that target and not the view's highest price, then charges remote
+    /// spend and tells the probes. Output: `result` with the cost set.
+    async fn settle(
+        &self,
+        b: &Bound,
+        result: Result<CompletionResponse, ProviderError>,
+    ) -> Result<CompletionResponse, ProviderError> {
         let shared = &self.shared;
-        match result {
-            Ok(reply) => {
-                shared.passive.record_remote(false);
-                if let Some(p) = &shared.app_probe {
-                    p.record_remote(false);
+        let remote = !b.target.is_on_device();
+        let mut reply = match result {
+            Ok(reply) => reply,
+            Err(err) => {
+                if remote && err.kind == ProviderErrorKind::Network {
+                    shared.passive.record_remote(true);
+                    if let Some(p) = &shared.app_probe {
+                        p.record_remote(true);
+                    }
                 }
-                let cost = reply
-                    .usage
-                    .cost_usd_micros
-                    .max(b.price.reply_cost_usd_micros(reply));
-                let usage = Usage {
-                    cost_usd_micros: cost,
-                    ..reply.usage
-                };
-                let _recorded = shared.ledger.record(&self.day_key(), usage).await;
+                return Err(err);
             }
-            Err(err) if err.kind == ProviderErrorKind::Network => {
-                shared.passive.record_remote(true);
-                if let Some(p) = &shared.app_probe {
-                    p.record_remote(true);
-                }
+        };
+        let cost = b.price.reply_cost_usd_micros(&reply);
+        reply.usage.cost_usd_micros = reply.usage.cost_usd_micros.max(cost);
+        assert!(
+            reply.usage.cost_usd_micros >= cost,
+            "never bill below the target's price"
+        );
+        if remote {
+            shared.passive.record_remote(false);
+            if let Some(p) = &shared.app_probe {
+                p.record_remote(false);
             }
-            Err(_) => {}
+            self.charge(reply.usage).await;
         }
+        Ok(reply)
     }
 }
 
@@ -604,6 +658,10 @@ impl RouteStats {
 impl Model for RoutedModel {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn prices_replies(&self) -> bool {
+        true
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

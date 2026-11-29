@@ -760,6 +760,93 @@ async fn spend_read_across_midnight_uses_the_new_day() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn reply_is_billed_at_the_target_that_served() {
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(0), Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    assert!(model.prices_replies());
+    let cloud_reply = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&cloud_reply), "cloud");
+    assert_eq!(
+        cloud_reply.usage.cost_usd_micros, 30,
+        "10 in at 1, 10 out at 2"
+    );
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed.usage.cost_usd_micros, 30);
+    let small = model.view(RouteTags::default().with_tier("small"));
+    let local_reply = small.complete(&req()).await.unwrap();
+    assert_eq!(text(&local_reply), "local");
+    assert_eq!(local_reply.usage.cost_usd_micros, 0);
+}
+
+/// A spend ledger whose first write fails; later writes add up. Reads
+/// return what was written.
+#[derive(Default)]
+struct FlakyLedger {
+    writes: AtomicUsize,
+    total: Mutex<u64>,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for FlakyLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn failed_spend_write_still_counts_and_is_retried() {
+    let ledger = Arc::new(FlakyLedger::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(600_000), Step::Reply(600_000)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    assert_eq!(
+        text(&tracer.in_scope(model.complete(&req())).await.unwrap()),
+        "cloud"
+    );
+    drop(tracer);
+    let law = traced_records(&sink)
+        .into_iter()
+        .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_spend_recorded")
+        .expect("the failed write is traced");
+    assert_eq!(law["fields"]["held"], false);
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        1_200_000,
+        "the retry wrote both"
+    );
+    assert_eq!(
+        text(&model.complete(&req()).await.unwrap()),
+        "local",
+        "cap reached"
+    );
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
 const LOCAL_FIRST: &str = r#"
 name = "office"
 default = "local"
