@@ -1,0 +1,77 @@
+---
+title: Compare
+description: Troupekit next to 20 agent frameworks in Rust, Python and TypeScript, each read at a named release on 2026-11-29, with the same small agent built in each.
+---
+
+# Compare
+
+This section puts troupekit next to the agent frameworks people use today: ten in Rust, seven in Python and three in TypeScript. Each page builds the same small agent in both, shows the other project's own code from its docs or examples, and says where the other project is better.
+
+## How we compared
+
+- **One release each.** Every project was read at its latest release, pinned to the commit of its tag, and every claim links its docs or source at that commit. Where a project has no tag for its release, the page names the commit we read instead.
+- **Checked on 2026-11-29.** Projects move fast. A feature marked missing may have landed after that date, and the main branch may already have it; the pages say so where we saw it.
+- **The same agent.** A persona, one tool, a run that is killed and resumed, and a spend cap. Where a project cannot express a part, the page says so and shows its closest real example.
+- **Only what we can cite.** A mark of ✗ means we searched the project's docs and source at that release and did not find it, not that it is impossible to build on top.
+
+## The matrix
+
+✓ means the framework or one of its own first-party packages has it. ✗ means it does not, or only through code you write or a third-party package. A version after ✗ means troupekit plans it for that release. Each page explains its marks, including the conditions behind a ✓, such as a separate package or a setting you must turn on.
+
+### Rust
+
+| Framework | Resume a killed run | Spend cap in USD or tokens | Tracing with no hosted service | Evals built in | Local model in process | iOS or Android | No language runtime needed | MCP tools | Pause for a human | Graph workflows |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Troupekit 0.3** | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗ 0.6</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [Rig 0.47.1](rig.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| [ADK-Rust 2.3.0](adk-rust.md) | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [Swiftide 0.34.0](swiftide.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [Kalosm 0.4.0](kalosm.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| [AutoAgents 0.4.0](autoagents.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| [langchain-rust 8.0.0](langchain-rust.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| [llm-chain 0.13.0](llm-chain.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| [anchor-chain 0.4.2](anchor-chain.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
+| [yoagent 0.27.9](yoagent.md) | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| [swarms-rs 0.3.0](swarms-rs.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> |
+
+### Python
+
+| Framework | Resume a killed run | Spend cap in USD or tokens | Tracing with no hosted service | Evals built in | Local model in process | iOS or Android | No language runtime needed | MCP tools | Pause for a human | Graph workflows |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Troupekit 0.3** | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗ 0.6</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [LangChain 1.5.2](langchain.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [LangGraph 1.2.24](langgraph.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [CrewAI 1.15.45](crewai.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [Agno 3.2.1](agno.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [AutoGen 0.7.5](autogen.md) | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [PydanticAI 2.77.0](pydantic-ai.md) | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [LlamaIndex 0.14.26](llamaindex.md) | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+
+### TypeScript
+
+| Framework | Resume a killed run | Spend cap in USD or tokens | Tracing with no hosted service | Evals built in | Local model in process | iOS or Android | No language runtime needed | MCP tools | Pause for a human | Graph workflows |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Troupekit 0.3** | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗ 0.6</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [Mastra 1.86.0](mastra.md) | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| [AI SDK 7.0.184](ai-sdk.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
+| [LangChain.js 1.6.8](langchain-js.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+
+"No language runtime needed" means the agent compiles into your program; the Python and TypeScript frameworks need Python or Node installed. "iOS or Android" means the framework itself builds or runs there: troupekit's core builds for both in CI, and AutoAgents has an Android example.
+
+## What the matrix does not show
+
+The marks are coarse on purpose, so read the page before you choose. Three differences matter most:
+
+- **When the cap is checked.** Troupekit checks a worst-case estimate before each model call, so the call that would cross the cap is not sent. Mastra calls its cap approximate, and yoagent and PydanticAI check after a response. See [Spend limits](../why/spend-limits.md).
+- **What a resume repeats.** Troupekit writes a checkpoint after every step, before the next one starts. LangGraph and ADK-Rust repeat the interrupted super-step, CrewAI the interrupted task by default, and Agno checkpoints mid-run only when you opt in. See [Durable runs](../why/durable-runs.md).
+- **Where others lead.** Almost every framework here has MCP tools today, and most have more providers, stores and integrations than troupekit. The pages name these plainly.
+
+The [home page](../index.md#how-troupekit-compares) has a longer feature matrix for the Rust frameworks, including Chidori.
+
+## The pages
+
+Rust: [Rig](rig.md), [ADK-Rust](adk-rust.md), [Swiftide](swiftide.md), [Kalosm](kalosm.md), [AutoAgents](autoagents.md), [langchain-rust](langchain-rust.md), [llm-chain](llm-chain.md), [anchor-chain](anchor-chain.md), [yoagent](yoagent.md), [swarms-rs](swarms-rs.md).
+
+Python: [LangChain](langchain.md), [LangGraph](langgraph.md), [CrewAI](crewai.md), [Agno](agno.md), [AutoGen](autogen.md), [PydanticAI](pydantic-ai.md), [LlamaIndex](llamaindex.md).
+
+TypeScript: [Mastra](mastra.md), [AI SDK](ai-sdk.md), [LangChain.js and LangGraph.js](langchain-js.md).

@@ -41,6 +41,32 @@ Every page is tool-neutral Markdown with front matter `title` and `description` 
 | One core | `why/one-core.md` | `.github/workflows/ci.yml`, the 0.4 release branch |
 | Tested end to end | `why/tested-end-to-end.md` | `crates/troupekit-e2e/` at a6144a0 (pull request #54) |
 
+## Compare
+
+| Page | File | Sources |
+|---|---|---|
+| Compare | `compare/index.md` | the pages below |
+| Rig | `compare/rig.md` | 0xPlaygrounds/rig at v0.47.1 |
+| ADK-Rust | `compare/adk-rust.md` | zavora-ai/adk-rust at v2.3.0 |
+| Swiftide | `compare/swiftide.md` | bosun-ai/swiftide at v0.34.0 |
+| Kalosm | `compare/kalosm.md` | floneum/kalosm at kalosm-0.4.0 |
+| AutoAgents | `compare/autoagents.md` | liquidos-ai/AutoAgents at v0.4.0 |
+| langchain-rust | `compare/langchain-rust.md` | Abraxas-365/langchain-rust at v8.0.0 |
+| llm-chain | `compare/llm-chain.md` | sobelio/llm-chain at 5d26adf |
+| anchor-chain | `compare/anchor-chain.md` | emersonmde/anchor-chain at v0.4.2 |
+| yoagent | `compare/yoagent.md` | yologdev/yoagent at v0.27.9 |
+| swarms-rs | `compare/swarms-rs.md` | The-Swarm-Corporation/swarms-rs at 1ccbfbf |
+| LangChain | `compare/langchain.md` | langchain-ai/langchain at langchain==1.5.2 |
+| LangGraph | `compare/langgraph.md` | langchain-ai/langgraph at 1.2.24 |
+| CrewAI | `compare/crewai.md` | crewAIInc/crewAI at 1.15.45 |
+| Agno | `compare/agno.md` | agno-agi/agno at v3.2.1 |
+| AutoGen | `compare/autogen.md` | microsoft/autogen at python-v0.7.5 |
+| PydanticAI | `compare/pydantic-ai.md` | pydantic/pydantic-ai at v2.77.0 |
+| LlamaIndex | `compare/llamaindex.md` | run-llama/llama_index at v0.14.26 |
+| Mastra | `compare/mastra.md` | mastra-ai/mastra at @mastra/core@1.86.0 |
+| AI SDK | `compare/ai-sdk.md` | vercel/ai at ai@7.0.184 |
+| LangChain.js | `compare/langchain-js.md` | langchain-ai/langchainjs at langchain@1.6.8 |
+
 ## Guides
 
 One page per example of the `troupekit` crate, plus one page for the benchmark examples of the other crates.
