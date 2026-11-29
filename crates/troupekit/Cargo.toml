@@ -116,6 +116,10 @@ required-features = ["sqlite"]
 name = "course_app_team"
 required-features = ["sqlite"]
 
+[[example]]
+name = "course_app_offline"
+required-features = ["llama"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"

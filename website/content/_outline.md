@@ -63,6 +63,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Build it: a support agent with knowledge | `course/app-support.md` | `crates/troupekit/examples/course_app_support.rs` |
 | Build it: a research pipeline that survives a kill | `course/app-research.md` | `crates/troupekit/examples/course_app_research.rs` |
 | Build it: a spend-capped team of agents | `course/app-team.md` | `crates/troupekit/examples/course_app_team.rs` |
+| Build it: an offline assistant | `course/app-offline.md` | `crates/troupekit/examples/course_app_offline.rs` |
 
 ## Reference
 
