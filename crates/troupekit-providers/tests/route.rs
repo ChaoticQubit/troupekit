@@ -1560,26 +1560,21 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
     assert_eq!(ledger.costs(), [60]);
 }
 
-/// A spend ledger that holds its first read, with the total it read,
-/// until released, so a test can settle another call between a plan's
-/// spend read and its admission.
+/// A spend ledger whose next read, once armed, returns 0: the total a
+/// plan read before another call settled.
 #[derive(Default)]
-struct HeldFirstRead {
+struct LaggingRead {
     spend: RecordingLedger,
-    reads: AtomicUsize,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    lag: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
-impl troupekit_core::store::UsageLedger for HeldFirstRead {
+impl troupekit_core::store::UsageLedger for LaggingRead {
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
-        let total = self.spend.period_total(key).await;
-        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.entered.notify_one();
-            self.release.notified().await;
+        if self.lag.swap(false, Ordering::SeqCst) {
+            return Ok(0);
         }
-        total
+        self.spend.period_total(key).await
     }
 
     async fn record(
@@ -1593,7 +1588,7 @@ impl troupekit_core::store::UsageLedger for HeldFirstRead {
 
 #[tokio::test]
 async fn a_call_settled_after_a_plan_read_its_spend_still_holds_the_cap() {
-    let ledger = Arc::new(HeldFirstRead::default());
+    let ledger = Arc::new(LaggingRead::default());
     let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
     let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0), Step::Reply(0)]);
     let cap = 1_000_000;
@@ -1604,25 +1599,17 @@ async fn a_call_settled_after_a_plan_read_its_spend_still_holds_the_cap() {
         .ledger(ledger.clone())
         .build()
         .unwrap();
-    let request = req();
-    let first = model.complete(&request);
-    let second = async {
-        ledger.entered.notified().await;
-        let reply = model.complete(&req()).await;
-        ledger.release.notify_one();
-        reply
-    };
-    let (first, second) = tokio::join!(first, second);
-    assert_eq!(text(&second.unwrap()), "cloud");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
     assert_eq!(ledger.spend.costs(), [cap], "10 in at the price is the cap");
+    ledger.lag.store(true, Ordering::SeqCst);
     assert_eq!(
-        text(&first.unwrap()),
+        text(&model.complete(&req()).await.unwrap()),
         "local",
-        "the planned call read the spend again at admission"
+        "the plan read 0, and admission read the spend again"
     );
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
-    assert!(ledger.spend.costs().iter().sum::<u64>() <= cap);
+    assert_eq!(ledger.spend.costs().iter().sum::<u64>(), cap);
 }
 
 /// A spend ledger whose first two writes fail and whose third read waits
