@@ -63,7 +63,7 @@ pub struct Agent {
     price: Option<Price>,
     events: Option<Arc<dyn EventSink>>,
     ledger: Option<Arc<dyn UsageLedger>>,
-    retries: u32,
+    pub(crate) retries: u32,
     law_paths: Vec<PathBuf>,
     inline_laws: Vec<String>,
     auto_laws: bool,

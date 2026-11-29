@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit::{Agent, AsTool, KitError, Storage, TeamMode, Tool, ToolContext};
 use troupekit_agent::Limits;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
@@ -542,4 +543,45 @@ async fn team_build_refusals() {
     let ctx = ToolContext::for_call(RunId::new(), 1, 0);
     let refused = built.call(json!({"task": "x"}), &ctx).await.unwrap_err();
     assert!(refused.to_string().contains("leads a team"), "{refused}");
+}
+
+fn busy_once(calls: Arc<AtomicUsize>) -> Arc<dyn Model> {
+    Arc::new(FnModel::new("fake/m", move |_req| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(ProviderError::new(ProviderErrorKind::Server, "busy").with_retry_after(1))
+        } else {
+            text_reply("fixed", 10)
+        }
+    }))
+}
+
+async fn route_to_busy_tech(retries: Option<u32>) -> (Result<String, KitError>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = Arc::new(FnModel::new("fake/m", |_req| {
+        text_reply(r#"{"next":"tech","reason":"broken device"}"#, 10)
+    }));
+    let mut desk = team_agent("desk", router);
+    if let Some(r) = retries {
+        desk = desk.retries(r);
+    }
+    let built = desk
+        .members(
+            [team_agent("tech", busy_once(calls.clone()))],
+            TeamMode::Route,
+        )
+        .build()
+        .await
+        .unwrap();
+    let out = built.run("My laptop broke").await;
+    (out, calls.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn team_flow_takes_the_leader_retries() {
+    let (out, calls) = route_to_busy_tech(Some(0)).await;
+    assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
+    assert_eq!(calls, 1, "retries(0) never retries the member");
+    let (out, calls) = route_to_busy_tech(None).await;
+    assert_eq!(out.unwrap(), "fixed");
+    assert_eq!(calls, 2);
 }

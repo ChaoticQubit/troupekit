@@ -289,7 +289,7 @@ impl Agent {
         let mut all: Vec<&Agent> = vec![&self];
         all.extend(members.iter());
         let io = team_io(&name, &all, &leader)?;
-        let flow = patterns::load(&format!("agent:{name}"), &text)?;
+        let flow = team_flow(&format!("agent:{name}"), &text, self.retries)?;
         let probe = input_state("build check");
         GraphRun::start(flow.clone(), probe, leader.limits().clone(), &io).await?;
         assert!(!flow.workflow().nodes.is_empty());
@@ -327,6 +327,27 @@ impl Agent {
             (None, true) => panic!("build_team runs for a team or handoffs"),
         }
     }
+}
+
+/// Compiles the team or handoff pattern `text` into its flow, with the
+/// leader's `retries` as the flow's `max_retries`, the run's budget for
+/// transient node failures. Returns the flow, or the pattern error.
+fn team_flow(file: &str, text: &str, retries: u32) -> Result<Flow, KitError> {
+    let mut table = patterns::compile(file, text)?;
+    assert!(
+        !table.contains_key("max_retries"),
+        "patterns leave retries to the builder"
+    );
+    table.insert("max_retries".into(), Toml::Integer(i64::from(retries)));
+    let flow_text = toml::to_string(&table)
+        .map_err(|e| KitError::config(file, format!("team flow does not serialize: {e}")))?;
+    let flow = Flow::parse(file, &flow_text)?;
+    assert_eq!(
+        flow.max_retries(),
+        retries,
+        "the flow keeps the leader's retries"
+    );
+    Ok(flow)
 }
 
 fn handoff_text(name: &str, agents: &[Agent]) -> Result<String, KitError> {
