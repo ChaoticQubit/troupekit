@@ -18,6 +18,8 @@ instructions = "Greet the user by name in one short sentence."
 model = "anthropic/claude-haiku-5-5"
 max_turns = 2
 max_tokens = 200
+
+[budget]
 run_usd = 0.05
 """
 
