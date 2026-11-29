@@ -1371,4 +1371,30 @@ mod split {
             "with_budget_split restores the 0.1 split on a v1 run"
         );
     }
+
+    #[tokio::test]
+    async fn flow_keeps_its_budget_split_across_a_checkpoint() {
+        let agents = [("a", "string"), ("b", "string")];
+        let text = fan(&agents, "[budget]\nsplit = 'shared'\n");
+        let rig = rig();
+        let flow = Flow::parse("test/fan.toml", &text).unwrap();
+        let run = GraphRun::start(flow, Map::new(), Limits::default(), &rig.io)
+            .await
+            .unwrap();
+        assert_eq!(run.flow().budget_split(), BudgetSplit::Shared);
+        let back = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(back.flow().budget_split(), BudgetSplit::Shared);
+
+        let plain = Flow::parse("test/fan.toml", &fan(&agents, "")).unwrap();
+        let run = GraphRun::start(plain, Map::new(), Limits::default(), &rig.io)
+            .await
+            .unwrap()
+            .with_budget_split(BudgetSplit::Shared);
+        assert_eq!(
+            run.flow().budget_split(),
+            BudgetSplit::Even,
+            "a run override is not part of the flow it started with"
+        );
+        assert_eq!(run.checkpoint().state["format"], 1, "a default flow keeps format 1");
+    }
 }

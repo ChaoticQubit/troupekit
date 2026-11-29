@@ -548,7 +548,7 @@ impl GraphRun {
         if flow.budget_split() != BudgetSplit::default() {
             run.split = Some(flow.budget_split());
         }
-        if !flow.is_v1() {
+        if !flow.is_v1() || flow.budget_split() != BudgetSplit::default() {
             run.format = GRAPH_FORMAT_FLOW;
             run.flow = Some(Box::new(flow));
         }
@@ -556,7 +556,8 @@ impl GraphRun {
     }
 
     /// Returns the flow the run started with: the stored flow of a run
-    /// started from a flow with 0.5 features, else its workflow as a flow.
+    /// started from a flow with 0.5 features or a budget split other than
+    /// the default, else its workflow as a flow.
     /// It never changes.
     pub fn flow(&self) -> Flow {
         match &self.flow {
