@@ -29,7 +29,7 @@ sh "$check" "$clean" >/dev/null || fail "clean tree rejected"
 n=0
 for leak in .claude/settings.json CLAUDE.md AGENTS.md crates/troupekit-core/CLAUDE.md \
   crates/troupekit-core/.claude/settings.local.json docs/agent-decisions.md \
-  docs/tasks/oss/brief-oss-01.md graphify-out/graph.json crates/x/Claude.md; do
+  docs/tasks/oss/brief-oss-01.md graphify-out/graph.json crates/x/Claude.md "docs/日本.md"; do
   n=$((n + 1))
   dir="$(repo "leak$n" README.md "$leak")"
   if out="$(sh "$check" "$dir" 2>&1)"; then
@@ -40,6 +40,10 @@ for leak in .claude/settings.json CLAUDE.md AGENTS.md crates/troupekit-core/CLAU
     *) fail "leak not named in output: $leak" ;;
   esac
 done
+
+if sh "$check" "$work/no-such-repo" >/dev/null 2>&1; then
+  fail "a git failure passed"
+fi
 
 sh "$check" "$here/.." >/dev/null || fail "this repository has a tracked internal file"
 echo "check-leaks-test: PASS"
