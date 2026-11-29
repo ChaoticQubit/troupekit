@@ -327,7 +327,10 @@ impl BuiltAgent {
             _ => {}
         }
         self.refuse_exhausted(run)?;
-        tokio::time::sleep(retry_left(run, io.clock().now_ms())).await;
+        let saved_wait = retry_left(run, io.clock().now_ms());
+        if !saved_wait.is_zero() {
+            tokio::time::sleep(saved_wait).await;
+        }
         run.set_retry_at_ms(None);
         loop {
             let step = drive(run, io, store)

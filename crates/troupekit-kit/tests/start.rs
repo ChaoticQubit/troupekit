@@ -322,3 +322,15 @@ fn assert_in_run(err: KitError, store: &FailingSaves) {
         other => panic!("expected InRun, got {other:?}"),
     }
 }
+
+#[test]
+fn successful_run_needs_no_timer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let answer = runtime.block_on(async {
+        let built = greeter().build().await.unwrap();
+        built.run("I am Ada").await.unwrap()
+    });
+    assert_eq!(answer, "Hello! You said: I am Ada");
+}
