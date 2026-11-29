@@ -407,6 +407,27 @@ fn async_tasks_compile_to_a_fan_out_joined_before_first_reader() {
 }
 
 #[test]
+fn human_input_inside_an_async_span_is_refused() {
+    refused(
+        &crew(&[
+            &task("draft", ""),
+            &task("facts", "async = true"),
+            &task("review", "human_input = true"),
+            &task("write", "context = ['facts']"),
+        ]),
+        "crew.tasks[2].human_input",
+        "inside an async span",
+    );
+    let closer = crew(&[
+        &task("draft", ""),
+        &task("facts", "async = true"),
+        &task("write", "context = ['facts']\nhuman_input = true"),
+        &task("final", ""),
+    ]);
+    compile(FILE, &closer).unwrap();
+}
+
+#[test]
 fn conditional_task_compiles_to_switch() {
     let text = crew(&[&task("a", ""), &task("b", "when = 'go'"), &task("c", "")]).replacen(
         "[[crew.tasks]]",
