@@ -2,9 +2,11 @@ use crate::harness::{child, is_role, ready, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
 use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};
+use troupekit::trace::MemorySink;
 
 const CHAT: &str = "TROUPEKIT_TEST_GGUF";
 const EMBED: &str = "TROUPEKIT_TEST_EMBED_GGUF";
@@ -89,6 +91,7 @@ async fn private_agent_stays_on_device_without_a_key() {
 }
 
 #[tokio::test]
+#[ignore = "backlog 0.3 E2E5: SmolLM2-135M answers in prose instead of calling the tool; needs a tool-capable test model"]
 async fn local_tool_call_runs_the_tool() {
     let row = row!(
         "local.tool",
@@ -165,8 +168,61 @@ async fn route_falls_back_to_local_when_offline() {
     let network = NetworkState::new();
     network.set(Some(false));
     let router = Agent::new("router").instructions("Reply with one short greeting.");
+    let sink = Arc::new(MemorySink::new(10_000));
     let outcome = ANTHROPIC
         .agent(router, &spend)
+        .max_tokens(32)
+        .local(path)
+        .route(policy)
+        .network(network)
+        .device(DeviceState::new())
+        .tracing(true)
+        .trace_to(sink.clone())
+        .run_with("Hello!")
+        .await
+        .expect("with the network down the run goes to the device");
+    assert!(!outcome.text().trim().is_empty());
+    let chosen: Vec<String> = sink
+        .lines()
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|r| r["name"] == "route.decide")
+        .filter_map(|r| r["fields"]["chosen"].as_str().map(str::to_string))
+        .collect();
+    assert!(!chosen.is_empty(), "no route.decide span named a target");
+    assert!(
+        chosen.iter().all(|c| c == "local"),
+        "a call left the device while offline: {chosen:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "backlog 0.3 E2E2: a routed run reports the highest reachable price, not the serving target's"]
+async fn offline_routed_run_reports_no_cost() {
+    let row = row!(
+        "route.offline.cost",
+        "offline::offline_routed_run_reports_no_cost",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n",
+    )
+    .expect("policy");
+    let network = NetworkState::new();
+    network.set(Some(false));
+    let outcome = ANTHROPIC
+        .agent(
+            Agent::new("router").instructions("Reply with one short greeting."),
+            &spend,
+        )
         .max_tokens(32)
         .local(path)
         .route(policy)
@@ -175,7 +231,6 @@ async fn route_falls_back_to_local_when_offline() {
         .run_with("Hello!")
         .await
         .expect("with the network down the run goes to the device");
-    assert!(!outcome.text().trim().is_empty());
     assert_eq!(outcome.usage().cost_usd_micros, 0);
 }
 

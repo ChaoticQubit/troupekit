@@ -75,7 +75,12 @@ async fn trace_sink_never_holds_the_api_key() {
     let spend = Spend::open().await;
     let sink = Arc::new(MemorySink::new(10_000));
     let outcome = spend
-        .cap(host().trace_to(sink.clone()).trace_content(true))
+        .cap(
+            host()
+                .tracing(true)
+                .trace_to(sink.clone())
+                .trace_content(true),
+        )
         .run_with("Hi, I am Ada.")
         .await
         .expect("answer");
@@ -103,7 +108,7 @@ async fn trace_file_renders_in_terminal_and_html() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("run.jsonl");
     let outcome = spend
-        .cap(host().trace_file(&path))
+        .cap(host().tracing(true).trace_file(&path))
         .run_with("Hi, I am Ada.")
         .await
         .expect("answer");
@@ -207,10 +212,9 @@ async fn graph_stream_sees_both_nodes() {
         return row.skip();
     }
     let spend = Spend::open().await;
-    let writer = ANTHROPIC.agent(
+    let writer = ANTHROPIC.node(
         Agent::new("writer")
             .instructions("Reply with the user's text in upper case and nothing else."),
-        &spend,
     );
     let built = Graph::new("streamed")
         .step("neat", neat)

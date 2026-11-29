@@ -368,7 +368,7 @@ async fn tracing_writes_a_trace_file() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("run.jsonl");
     let outcome = spend
-        .cap(greeter().trace_file(&path))
+        .cap(greeter().tracing(true).trace_file(&path))
         .run_with("Hi, I am Alan.")
         .await
         .expect("answer");
@@ -483,10 +483,9 @@ async fn graph_pipeline_runs_step_then_agent() {
     }
     let spend = Spend::open().await;
     let dir = tempfile::tempdir().expect("temp dir");
-    let writer = ANTHROPIC.agent(
+    let writer = ANTHROPIC.node(
         Agent::new("writer")
             .instructions("Reply with the user's text in upper case and nothing else."),
-        &spend,
     );
     let report = Graph::new("pipeline")
         .step("clean", trim_input)

@@ -180,6 +180,7 @@ struct Town {
 }
 
 #[tokio::test]
+#[ignore = "backlog 0.3 E2E5: SmolLM2-135M answers in prose instead of calling the tool; needs a tool-capable test model"]
 async fn closure_tool_runs_on_the_device() {
     let row = row!(
         "tool.fn",
@@ -236,6 +237,7 @@ async fn memory_is_kept_on_the_device() {
         .expect("first run");
     let sink = Arc::new(MemorySink::new(10_000));
     let second = agent()
+        .tracing(true)
         .trace_to(sink.clone())
         .trace_content(true)
         .run_with("What is my favorite color?")
@@ -275,6 +277,7 @@ async fn local_trace_file_and_sink_render() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("run.jsonl");
     pocket(&path)
+        .tracing(true)
         .trace_file(&file)
         .run_with("Hello!")
         .await
@@ -288,6 +291,7 @@ async fn local_trace_file_and_sink_render() {
     assert!(render_html(&tree).contains("<html"));
     let sink = Arc::new(MemorySink::new(10_000));
     pocket(&path)
+        .tracing(true)
         .trace_to(sink.clone())
         .run_with("Hello!")
         .await
@@ -366,6 +370,7 @@ fn twin_clue() -> String {
 }
 
 #[tokio::test]
+#[ignore = "backlog 0.3 E2E5: SmolLM2-135M answers in prose instead of calling the tool; needs a tool-capable test model"]
 async fn max_turns_stops_a_local_tool_loop() {
     let row = row!(
         "agent.limits.turns",
