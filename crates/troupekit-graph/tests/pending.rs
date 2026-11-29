@@ -1008,7 +1008,7 @@ async fn crash_after_an_answer(
         .expect("the child kept its first step's write");
     let mut writes = store.writes.lock().unwrap();
     if !keep_parent {
-        writes.retain(|(r, s, _), _| *r != id || *s != step);
+        writes.retain(|(r, s, _), w| *r != id || *s != step || w.node() == "#child");
     }
     if !keep_child {
         writes.retain(|(r, _, _), _| *r != child);
@@ -1152,6 +1152,11 @@ async fn changed_child_flow(keep_parent: bool, keep_child: bool, revert: bool) -
         let expected: Vec<String> = if keep_parent { vec!["f".into()] } else { Vec::new() };
         assert_eq!(dropped, expected);
         store.save(run.checkpoint()).await.unwrap();
+        for (c, below) in run.child_writes() {
+            store.drop_branch_writes(c, below).await.unwrap();
+        }
+        let orphans: Vec<_> = store.writes.lock().unwrap().keys().filter(|(r, _, _)| *r == child).copied().collect();
+        assert!(orphans.is_empty(), "the dropped attempt's child leaves no writes: {orphans:?}");
         finish(&mut run, &new, &store).await
     };
     (done(out), gates.calls("a").len(), gates.calls("b").len())

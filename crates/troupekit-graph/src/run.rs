@@ -247,6 +247,32 @@ struct SeqRange {
 }
 
 const SEQ_NODE: &str = "#seq";
+
+/// The node name of the write a durable step keeps for each child run it
+/// makes at its start, so dropping that attempt also finds the child's
+/// writes: one per child, from branch `CHILD_BRANCH` up.
+const CHILD_NODE: &str = "#child";
+
+/// The first branch index of the `CHILD_NODE` writes, above every real
+/// branch and below the seq writes, which count down from `u32::MAX`.
+const CHILD_BRANCH: u32 = 1 << 31;
+
+/// The value of a `CHILD_NODE` write: the subflow node and the child
+/// count the child was made with, from which `restore` derives its id,
+/// so a write can only name a child this run would make; `restore` skips
+/// one that names any other.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MadeChild {
+    node: String,
+    nth: u64,
+}
+
+/// Returns the run id of the child that run `parent` makes at subflow
+/// node `node` with child count `nth`.
+fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:child:{nth}"))
+}
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
 
@@ -424,6 +450,8 @@ pub struct GraphRun {
     scratch: Map<String, Value>,
     #[serde(skip)]
     gone: Vec<RunId>,
+    #[serde(skip)]
+    made: Vec<RunId>,
 }
 
 /// Per-node tool registries of agent nodes with delegates, by node id.
@@ -513,6 +541,7 @@ impl GraphRun {
             registries: NodeTools::default(),
             scratch: Map::new(),
             gone: Vec::new(),
+            made: Vec::new(),
             split: None,
             parent: None,
             recovered: Vec::new(),
@@ -804,6 +833,7 @@ impl GraphRun {
         self.reserve = None;
         self.unread_kept = false;
         self.gone.clear();
+        self.made.clear();
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -1329,6 +1359,7 @@ impl GraphRun {
         let mut done = BTreeMap::new();
         let mut origins = Vec::new();
         let mut ranges: Vec<u64> = Vec::new();
+        let mut made = BTreeSet::new();
         for source in sources {
             let mut kept = BTreeMap::new();
             for w in store.branch_writes(run_id, source).await? {
@@ -1337,6 +1368,15 @@ impl GraphRun {
                 if w.node() == SEQ_NODE {
                     let range: SeqRange = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
                     ranges.push(range.from);
+                    continue;
+                }
+                if w.node() == CHILD_NODE {
+                    let child: MadeChild = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
+                    let subflow = matches!(run.flow_kind(&child.node), Some(FlowKind::Flow { .. }));
+                    let ahead = child.nth.checked_sub(run.children).is_some_and(|d| d < CHILD_STRIDE);
+                    if subflow && ahead {
+                        made.insert(child_id(run_id, &child.node, child.nth));
+                    }
                     continue;
                 }
                 let (slot, finished, _) = decode_kept(&w).map_err(bad)?;
@@ -1368,6 +1408,7 @@ impl GraphRun {
         if !done.is_empty() {
             run.marks = Some(Marks { step, origins, done });
         }
+        run.made = made.into_iter().collect();
         run.mark_children(store).await?;
         Ok(run)
     }
@@ -1402,8 +1443,10 @@ impl GraphRun {
     /// subflow nodes also moves on, and its child count skips ahead, so a
     /// child its next step makes gets a new id and never reads a kept write
     /// of a child the dropped attempt made, such as one from a changed
-    /// flow: that child runs again. Returns the run and the node of each
-    /// dropped parent result; the step stays put when both are empty.
+    /// flow: that child runs again. The children the dropped attempt made
+    /// join `child_writes`, so the save drops their writes. Returns the run
+    /// and the node of each dropped parent result; the step stays put when
+    /// both are empty.
     pub async fn restore_dropping_kept(
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -1425,6 +1468,7 @@ impl GraphRun {
                 .children
                 .checked_add(CHILD_STRIDE)
                 .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many child runs")))?;
+            run.gone = std::mem::take(&mut run.made);
         }
         let dropped: Vec<String> = match marks {
             Some(m) => {
@@ -1459,6 +1503,7 @@ impl GraphRun {
         }
         self.unread_kept = false;
         self.gone.clear();
+        self.made.clear();
         let marks = self.marks.take();
         let reserve = self.reserve.take();
         self.recovered.clear();
@@ -1590,14 +1635,25 @@ impl GraphRun {
                 _ => None,
             })
             .collect();
+        let base = self.children;
         let settled = self.settle(io).await;
         self.child_ids(true, seen);
         if let (Ok(false), Some(store)) = (&settled, store) {
+            let (run_id, step, made) = (self.run_id, self.steps, base..self.children);
             for b in &mut self.branches {
                 if let At::Flow { run: child } = &mut b.at {
-                    if !had.contains(&child.run_id) {
-                        mark_child(child, &b.node, store, true).await?;
+                    if had.contains(&child.run_id) {
+                        continue;
                     }
+                    let nth = made
+                        .clone()
+                        .find(|n| child_id(run_id, &b.node, *n) == child.run_id)
+                        .expect("a child the settle made has an id from its count");
+                    let offset = u32::try_from(nth - base).ok().and_then(|o| CHILD_BRANCH.checked_add(o));
+                    let branch = offset.ok_or_else(|| GraphError::Checkpoint(format!("step {step} made too many child runs")))?;
+                    let value = serde_json::to_value(MadeChild { node: b.node.clone(), nth }).expect("a child write serializes");
+                    let _kept = store.save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value)).await?;
+                    mark_child(child, &b.node, store, true).await?;
                 }
             }
         }
@@ -2471,7 +2527,7 @@ impl GraphRun {
                         None => node_limits(&self.limits, self.usage().cost_usd_micros, None, None),
                     };
                     let mut child = GraphRun::start_child(child, input, limits, io).await.map_err(|e| fail(e.to_string()))?;
-                    child.run_id = RunId::derived(self.run_id, &format!("{}:child:{}", node.id, self.children));
+                    child.run_id = child_id(self.run_id, &node.id, self.children);
                     self.children = self.children.checked_add(1).ok_or_else(|| fail("the run made too many child runs".into()))?;
                     self.branches[i].at = At::Flow { run: Box::new(child) };
                     changed = true;
@@ -2893,7 +2949,7 @@ async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStor
     let print = made.then(|| child.flow_print());
     let mut kept = BTreeMap::new();
     for w in store.branch_writes(child.run_id, step).await? {
-        if w.node() == SEQ_NODE {
+        if w.node() == SEQ_NODE || w.node() == CHILD_NODE {
             continue;
         }
         let bad = |m: String| GraphError::Checkpoint(format!("branch write {} of child step {step} of node `{node}`: {m}", w.branch()));
