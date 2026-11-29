@@ -359,6 +359,23 @@ fn goto_targets_must_exist_and_have_no_plain_edges() {
 }
 
 #[test]
+fn cycle_after_a_skipped_choice_target_is_still_found() {
+    let text = format!(
+        "{}{}{}{}",
+        head("a", ""),
+        nodes(&[
+            TOOL_A,
+            "id = 's'\nkind = 'switch'\non = 'ok'",
+            "id = 'b'\nkind = 'tool'\ntool = 't'",
+            END
+        ]),
+        edges(&[("a", "s"), ("a", "b"), ("b", "a")]),
+        format!("{}{}", routed("s", "e", "true"), routed("s", "e", "false"))
+    );
+    refused(&text, "nodes.a", "cycle without a router, switch or goto");
+}
+
+#[test]
 fn cycle_without_switch_router_or_goto_is_refused() {
     let b = "id = 'b'\nkind = 'tool'\ntool = 't'";
     let loop_text = format!(

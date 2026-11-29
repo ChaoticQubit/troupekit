@@ -1037,12 +1037,15 @@ impl<'a> Graph<'a> {
             let mut stack: Vec<(&str, usize)> = vec![(s.id.as_str(), 0)];
             color.insert(s.id.as_str(), 1);
             while let Some((id, i)) = stack.pop() {
-                let out: Vec<&str> = self.outs(id).iter().copied().filter(|t| plain(t)).collect();
-                let Some(&to) = out.get(i) else {
+                let outs = self.outs(id);
+                let Some(&to) = outs.get(i) else {
                     color.insert(id, 2);
                     continue;
                 };
                 stack.push((id, i + 1));
+                if !plain(to) {
+                    continue;
+                }
                 match color.get(to) {
                     Some(1) => return Some(to.to_string()),
                     Some(_) => {}
