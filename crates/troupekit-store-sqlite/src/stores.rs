@@ -167,6 +167,7 @@ impl CheckpointStore for SqliteStore {
     async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
         let run = run_id.to_string();
         let max = self.limits().history_steps_max;
+        let max_bytes = self.limits().history_bytes_max;
         self.call(move |conn| {
             let tx = conn.transaction().map_err(db)?;
             let count: i64 = tx
@@ -193,10 +194,18 @@ impl CheckpointStore for SqliteStore {
                 })
                 .map_err(db)?;
             let mut out = Vec::with_capacity(count as usize);
+            let mut total = 0u64;
             for row in rows {
                 let (step, bytes) = row.map_err(db)?;
+                total = total.saturating_add(bytes.len() as u64);
+                if total > max_bytes {
+                    return Err(CoreError::Store(format!(
+                        "run history is above max_history_bytes {max_bytes}"
+                    )));
+                }
                 out.push(row_checkpoint(run_id, step, &bytes)?);
             }
+            assert!(total <= max_bytes);
             assert_eq!(out.len() as u64, count);
             assert!(out.windows(2).all(|w| w[0].step < w[1].step));
             Ok(out)
@@ -232,15 +241,24 @@ impl CheckpointStore for SqliteStore {
     }
 }
 
+/// Returns the length of `log` as its last index plus one, one primary
+/// key seek instead of a count over the whole log. `append` keeps the
+/// indexes gapless and `read` refuses a gap. Input: the transaction and
+/// the log name. Output: the length, 0 for an empty log.
 fn log_len(tx: &Transaction<'_>, log: &str) -> Result<u64, CoreError> {
-    let count: i64 = tx
+    let last: Option<i64> = tx
         .query_row(
-            "SELECT COUNT(*) FROM memory_entry WHERE log = ?1",
+            "SELECT MAX(idx) FROM memory_entry WHERE log = ?1",
             [log],
             |row| row.get(0),
         )
         .map_err(db)?;
-    from_sql_int("log length", count)
+    match last {
+        None => Ok(0),
+        Some(idx) => from_sql_int("log index", idx)?
+            .checked_add(1)
+            .ok_or_else(|| corrupt("log index at u64::MAX".into())),
+    }
 }
 
 #[async_trait]
