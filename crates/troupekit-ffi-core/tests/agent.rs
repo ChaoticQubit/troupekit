@@ -1,12 +1,18 @@
 #[cfg(feature = "sqlite")]
 use troupekit_ffi_core::Progress;
+use crate::host_transport::Offline;
+use std::sync::Arc;
 use troupekit_ffi_core::{init, AgentBuilder, ErrorCode, RuntimeSettings};
 
-fn calc() -> std::sync::Arc<AgentBuilder> {
+/// Builds the test agent with a host transport that never reaches the
+/// network, so a successful `build` needs no `reqwest` feature.
+/// Output: the builder.
+fn calc() -> Arc<AgentBuilder> {
     AgentBuilder::new("calc".into())
         .instructions("Add numbers.".into())
         .model("openai/gpt-6-luna".into())
         .api_key("k".into())
+        .host_transport(Arc::new(Offline))
 }
 
 #[tokio::test]
