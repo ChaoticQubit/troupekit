@@ -902,7 +902,8 @@ impl GraphRun {
             let Some(node) = self.workflow.node(id) else {
                 return bad(format!("there is no node `{id}`"));
             };
-            if node.writes.as_deref() != Some(key) {
+            let sets = node_sets(self.flow.as_deref(), id).values().any(|k| k == key);
+            if node.writes.as_deref() != Some(key) && !sets {
                 return bad(format!("node `{id}` does not write `{key}`"));
             }
             if let Some(reducer) = self.reducer(key) {
