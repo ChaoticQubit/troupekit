@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
+use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
@@ -126,6 +127,8 @@ pub struct AgentRun {
     retry_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<SavedTrace>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    host_failed: bool,
 }
 
 impl AgentRun {
@@ -183,6 +186,7 @@ impl AgentRun {
             retries: 0,
             retry_at_ms: None,
             trace: None,
+            host_failed: false,
         })
     }
 
@@ -240,6 +244,13 @@ impl AgentRun {
     /// Output: none. The run never reads it; the host honors it.
     pub fn set_retry_at_ms(&mut self, at_ms: Option<i64>) {
         self.retry_at_ms = at_ms;
+    }
+
+    /// Whether a host model failed this run in its own callback: its model
+    /// call ended in `ProviderErrorKind::Host`. Set from the error kind,
+    /// never from its text, and saved in every checkpoint.
+    pub fn host_failed(&self) -> bool {
+        self.host_failed
     }
 
     /// Returns the run's id.
@@ -593,7 +604,10 @@ impl AgentRun {
                     retry_after_ms: e.retry_after_ms,
                 })
             }
-            Err(e) => return Err(self.fail(e.to_string())),
+            Err(e) => {
+                self.host_failed = e.kind == ProviderErrorKind::Host;
+                return Err(self.fail(e.to_string()));
+            }
         };
         reply.usage.cost_usd_micros = handle.price.cost_usd_micros(&reply.usage);
         if span.is_enabled() {

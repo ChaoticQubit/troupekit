@@ -58,13 +58,15 @@ impl Stop {
 
 /// Why a run failed inside a step. `Tool`: a tool node's call failed on a
 /// store or network error; `Transient`: transient retries ran out. Both
-/// can be retried. `Final`: anything else, which a retry would repeat.
+/// can be retried. `Host`: an agent node's host model failed in its own
+/// callback. `Final`: anything else. `Host` and `Final` are not retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
     Final,
     Tool,
     Transient,
+    Host,
 }
 
 impl Failure {
@@ -441,6 +443,13 @@ impl GraphRun {
         }
     }
 
+    /// Whether the run failed because an agent node's host model failed in
+    /// its own callback. Taken from the node's typed failure, never from the
+    /// error text, and saved in every checkpoint.
+    pub fn host_failed(&self) -> bool {
+        self.failure == Some(Failure::Host)
+    }
+
     /// Returns the run's id.
     /// Every event and checkpoint of the run carries it.
     /// It never changes.
@@ -692,7 +701,13 @@ impl GraphRun {
                     retry.get_or_insert((error, retry_after_ms));
                 }
                 Work::Agent(StepOutcome::Failed(e)) => {
-                    return GraphOutcome::Failed(format!("node `{}`: {e}", node.id))
+                    let At::Agent { run, .. } = &self.branches[i].at else {
+                        unreachable!("agent work comes from agent branches");
+                    };
+                    if run.host_failed() {
+                        self.failure = Some(Failure::Host);
+                    }
+                    return GraphOutcome::Failed(format!("node `{}`: {e}", node.id));
                 }
                 Work::Tool(Err(f)) => {
                     if f.transient {

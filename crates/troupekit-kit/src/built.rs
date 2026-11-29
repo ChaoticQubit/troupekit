@@ -316,10 +316,7 @@ impl BuiltAgent {
         match run.state().clone() {
             RunState::Done { output } => return Ok(self.outcome(run, output)),
             RunState::Failed { error } => {
-                return Err(KitError::Failed {
-                    run_id: run.run_id(),
-                    reason: error,
-                })
+                return Err(KitError::failed(run.run_id(), error, run.host_failed()))
             }
             RunState::Paused { reason, .. } => {
                 return Err(KitError::Paused {
@@ -360,10 +357,7 @@ impl BuiltAgent {
                     })
                 }
                 StepOutcome::Failed(reason) => {
-                    return Err(KitError::Failed {
-                        run_id: run.run_id(),
-                        reason,
-                    })
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
                 }
                 StepOutcome::Continue => {
                     unreachable!("drive returns only a final, paused or retry outcome")

@@ -1,32 +1,57 @@
+import BackgroundTasks
 import SwiftUI
 
-/// Entry point of the iOS demo: one chat screen and the key sheet.
-/// The agent wiring (start, stream, resume, background window) lands in the next M4 step.
+/// Entry point of the iOS demo: one chat screen, the key sheet, and the background resume task.
+/// The background task is registered in `init`, before launch ends, as `BGTaskScheduler` requires.
 /// Input: none. Output: the app scene.
 @main
 struct TroupekitDemoApp: App {
-    @StateObject private var model = ChatModel()
+    @StateObject private var model: ChatModel
     @State private var showingKey = false
+    @Environment(\.scenePhase) private var scenePhase
 
-    private let keychain = KeychainStore(service: "dev.troupekit.demo")
+    private let controller: AgentController
+
+    init() {
+        let model = ChatModel()
+        let controller = AgentController(
+            model: model,
+            keychain: KeychainStore(service: "dev.troupekit.demo"),
+            settings: LaunchSettings()
+        )
+        _model = StateObject(wrappedValue: model)
+        self.controller = controller
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: AgentController.backgroundTaskId, using: nil) { task in
+            guard let task = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                controller.runBackgroundWindow(task)
+            }
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
             ChatView(
                 model: model,
-                onSend: { question in
-                    model.fail(message: "The agent is not wired yet.", resumable: false)
-                    _ = question
-                },
+                onSend: { question in controller.send(question) },
                 onKey: { showingKey = true }
             )
             .sheet(isPresented: $showingKey) {
-                KeySheet(store: keychain, onDone: { showingKey = false })
+                KeySheet(store: controller.keychain, onDone: {
+                    showingKey = false
+                    controller.keyChanged()
+                })
             }
-            .onAppear {
-                if ProcessInfo.processInfo.arguments.contains("-resetState") {
-                    model.reset()
-                }
+            .task {
+                await controller.launch()
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                controller.scheduleBackgroundWindow()
             }
         }
     }

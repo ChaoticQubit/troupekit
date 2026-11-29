@@ -56,10 +56,7 @@ impl BuiltAgent {
         match run.state().clone() {
             RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output).text)),
             RunState::Failed { error } => {
-                return Err(KitError::Failed {
-                    run_id,
-                    reason: error,
-                })
+                return Err(KitError::failed(run_id, error, run.host_failed()))
             }
             RunState::Paused { reason, .. } => return Err(KitError::Paused { run_id, reason }),
             _ => {}
@@ -102,7 +99,9 @@ impl BuiltAgent {
                     tokio::time::sleep(wait).await;
                 }
                 StepOutcome::Paused(reason) => return Err(KitError::Paused { run_id, reason }),
-                StepOutcome::Failed(reason) => return Err(KitError::Failed { run_id, reason }),
+                StepOutcome::Failed(reason) => {
+                    return Err(KitError::failed(run_id, reason, run.host_failed()))
+                }
             }
             assert!(run.retries() <= self.inner.retries);
         }

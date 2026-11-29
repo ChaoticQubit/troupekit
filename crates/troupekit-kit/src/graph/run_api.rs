@@ -90,7 +90,9 @@ impl BuiltGraph {
                     super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS).await;
                 }
                 GraphOutcome::Waiting(reason) => return Err(KitError::Paused { run_id, reason }),
-                GraphOutcome::Failed(reason) => return Err(KitError::Failed { run_id, reason }),
+                GraphOutcome::Failed(reason) => {
+                    return Err(KitError::failed(run_id, reason, run.host_failed()))
+                }
                 GraphOutcome::Done(state) => {
                     let output = state
                         .get(&inner.last)

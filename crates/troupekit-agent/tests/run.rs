@@ -1386,3 +1386,63 @@ async fn ledger_error_detail_stays_out_of_a_trace_without_content() {
         "{lines:?}"
     );
 }
+
+#[tokio::test]
+async fn only_a_host_kind_marks_the_run_host_failed() {
+    for (kind, host) in [
+        (ProviderErrorKind::Host, true),
+        (ProviderErrorKind::BadRequest, false),
+        (ProviderErrorKind::Auth, false),
+    ] {
+        let s = setup(
+            vec![Err(ProviderError::new(kind, "host model callback failed: offline"))],
+            PRICE,
+        );
+        let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+            .await
+            .unwrap();
+        let out = run.step(&s.io).await;
+        assert!(
+            matches!(&out, StepOutcome::Failed(e) if e.contains("host model callback failed")),
+            "{out:?}"
+        );
+        assert_eq!(run.host_failed(), host, "{kind:?}");
+        let back = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(back.host_failed(), host, "{kind:?}");
+        assert_eq!(s.model.seen().len(), 1, "{kind:?} is not retried");
+    }
+}
+
+#[tokio::test]
+async fn run_usage_saturates_instead_of_wrapping() {
+    let huge = |reply: Reply| {
+        reply.map(|mut r| {
+            r.usage = usage(u64::MAX, u64::MAX);
+            r
+        })
+    };
+    let s = setup(
+        vec![huge(calls(&[("c1", "echo")])), huge(text("done"))],
+        PRICE,
+    );
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("done"))
+    );
+    assert_eq!(
+        run.usage(),
+        Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            cost_usd_micros: u64::MAX,
+        }
+    );
+}
