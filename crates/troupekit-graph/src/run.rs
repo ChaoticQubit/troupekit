@@ -1137,19 +1137,26 @@ impl GraphRun {
         self.limits.run.is_some() && split.unwrap_or_default() == BudgetSplit::Even
     }
 
+    /// Returns what the live spending branches may still spend: an even
+    /// share's rest, or for a branch that entered without a share (a run
+    /// from before even splits, or one switched from `Shared`) the rest of
+    /// its own run cap, all of the budget when it has none. Paused
+    /// branches are left out when `skip_paused` is set.
     fn unspent(&self, skip_paused: bool) -> u64 {
         self.branches
             .iter()
             .map(|b| match &b.at {
-                At::Agent { run, share: Some(s), .. } if !(skip_paused && b.budget_paused().is_some()) => {
-                    s.saturating_sub(run.usage().cost_usd_micros)
+                _ if skip_paused && b.budget_paused().is_some() => 0,
+                At::Agent { run, share, .. } => {
+                    let spent = run.usage().cost_usd_micros;
+                    share
+                        .or(run.limits().run)
+                        .map_or(u64::MAX, |cap| cap.saturating_sub(spent))
                 }
-                At::Flow { run } if !(skip_paused && b.budget_paused().is_some()) => {
-                    run.limits.run.map_or(0, |s| s.saturating_sub(run.usage().cost_usd_micros))
-                }
+                At::Flow { run } => run.limits.run.map_or(0, |s| s.saturating_sub(run.usage().cost_usd_micros)),
                 _ => 0,
             })
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     fn free(&self, skip_paused: bool) -> u64 {
@@ -3138,6 +3145,43 @@ mod tests {
                 to: "e".into(),
                 when: Some("x".into()),
             });
+        }
+
+        async fn unshared_agent(io: &SimpleGraphIo, run_cap: Option<u64>) -> Branch {
+            let persona = io.persona("writer").await.unwrap();
+            let limits = Limits {
+                run: run_cap,
+                ..Limits::default()
+            };
+            let input = vec![Message::text(Role::User, "Go.")];
+            let run = AgentRun::new(&persona, input, limits, io.agent()).await.unwrap();
+            branch(
+                "a",
+                At::Agent {
+                    run: Box::new(run),
+                    call_cap: None,
+                    run_cap: None,
+                    share: None,
+                },
+                None,
+            )
+        }
+
+        #[tokio::test]
+        async fn even_split_reserves_what_an_unshared_branch_may_still_spend() {
+            let cap = Limits {
+                run: Some(1_000),
+                ..Limits::default()
+            };
+            let (run, io) = started(FORK, cap).await;
+            let mut run = run.with_budget_split(BudgetSplit::Even);
+            run.branches = vec![unshared_agent(&io, Some(600)).await];
+            assert_eq!(run.unspent(false), 600, "the old branch keeps its run cap");
+            assert_eq!(run.free(false), 400, "an entering branch splits only the rest");
+            let mut entering = 1;
+            assert_eq!(run.share(&mut entering), Some(400));
+            run.branches = vec![unshared_agent(&io, None).await];
+            assert_eq!(run.free(false), 0, "an uncapped branch may spend all of the budget");
         }
 
         #[tokio::test]

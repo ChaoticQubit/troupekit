@@ -314,6 +314,12 @@ impl AgentRun {
         self.usage
     }
 
+    /// Returns the limits the run spends under now: the ones it started
+    /// with, tightened by the persona budget, or the ones a resume set.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
     /// Returns how many agent model calls ran.
     /// This is the count `max_turns` caps; the repair call counts,
     /// judge calls do not.
