@@ -1023,6 +1023,9 @@ async fn call_tool(
     let result = span.instrument(call).await;
     match &result {
         Ok(out) if span.is_enabled() => {
+            if out.is_error {
+                span.fail("tool returned an error");
+            }
             span.record("is_error", out.is_error);
             span.record("output", content(out.content.as_str()));
         }
