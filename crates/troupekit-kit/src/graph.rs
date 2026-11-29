@@ -310,6 +310,15 @@ impl Graph {
                             "step `{id}` argument `{feeder}` must accept a string; every graph node is fed text"
                         )));
                     }
+                    let dropped = |f: &String| topo.as_ref().is_some_and(|t| t.nullable.contains(f));
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| dropped(f) && !takes_type(schema(f), "null"))
+                    {
+                        return Err(fail(format!(
+                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it"
+                        )));
+                    }
                     let step = match body_of.get(id.as_str()) {
                         Some(map) => {
                             StepTool::renamed(id, tool.clone(), map, &format!("{map}__item"))

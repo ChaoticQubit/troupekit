@@ -139,6 +139,38 @@ async fn join_of_unknown_branch_fails_build() {
     assert!(err.to_string().contains("unknown node `ghost`"), "{err}");
 }
 
+/// Passes the count on, one node later than the upper branch.
+#[tool]
+fn again_count(count: String) -> String {
+    count
+}
+
+/// Takes both any-join branches as plain strings, which a dropped
+/// branch cannot fill.
+#[tool]
+fn pick_strict(upper: String, again: String) -> String {
+    format!("{upper}|{again}")
+}
+
+#[tokio::test]
+async fn join_any_feed_that_cannot_take_null_fails_build() {
+    let err = Graph::new("race")
+        .step("clean", trim_input)
+        .step("upper", upper_clean)
+        .step("count", count_clean)
+        .step("again", again_count)
+        .step("pick", pick_strict)
+        .parallel("clean", ["upper", "count"])
+        .edge("count", "again")
+        .join_any("first", ["upper", "again"])
+        .edge("first", "pick")
+        .build()
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("step `pick`") && text.contains("must take an Option"), "{text}");
+}
+
 /// Shows which branch reached an any-join; a dropped branch reads null.
 #[tool]
 fn pick_first(upper: Option<String>, count: Option<String>) -> String {
