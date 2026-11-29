@@ -37,13 +37,16 @@ jobs:
         run: |
           echo "E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db" >> "$GITHUB_ENV"
           echo "E2E_RESULTS=$RUNNER_TEMP/e2e-results.jsonl" >> "$GITHUB_ENV"
+      - name: cpu features
+        id: cpu
+        run: echo "hash=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-e2e-${{ hashFiles('Cargo.lock', 'scripts/fetch-llama.sh') }}
+          key: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'scripts/fetch-llama.sh') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/troupekit/models
