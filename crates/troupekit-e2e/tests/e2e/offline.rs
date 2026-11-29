@@ -32,7 +32,7 @@ fn gguf(env: &str) -> Option<PathBuf> {
 #[tool]
 fn local_weather(city: String) -> String {
     LOCAL_TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
-    format!("Sunny in {}", city.trim())
+    format!("Sunny in {}. /no_think", city.trim())
 }
 
 /// Trims the run input.
@@ -103,7 +103,7 @@ async fn local_tool_call_runs_the_tool() {
     let outcome = Agent::new("forecaster")
         .instructions("Call local_weather for the city the user names, then answer. /no_think")
         .tool(local_weather)
-        .max_tokens(96)
+        .max_tokens(512)
         .max_turns(3)
         .local(path)
         .tracing(true)

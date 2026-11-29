@@ -125,14 +125,14 @@ async fn closure_tool_runs_on_the_device() {
         "Returns today's weather for a city.",
         |t: Town| async move {
             TWIN_CLOSURE_CALLS.fetch_add(1, Ordering::SeqCst);
-            format!("Sunny in {}", t.city.trim())
+            format!("Sunny in {}. /no_think", t.city.trim())
         },
     );
     let sink = Arc::new(MemorySink::new(10_000));
     let outcome = Agent::new("forecaster")
         .instructions("Call town_weather for the city the user names, then answer. /no_think")
         .tool(weather)
-        .max_tokens(96)
+        .max_tokens(512)
         .max_turns(3)
         .local(path)
         .tracing(true)
@@ -268,9 +268,7 @@ async fn local_run_on_custom_storage_finishes() {
 
 static TWIN_CLUES: AtomicUsize = AtomicUsize::new(0);
 
-/// Returns the next clue of an endless hunt. The clue ends with
-/// `/no_think` because Qwen3 reads its soft switch from the latest user
-/// turn, and a tool result is rendered as one.
+/// Returns the next clue of an endless hunt.
 #[tool]
 fn twin_clue() -> String {
     let n = TWIN_CLUES.fetch_add(1, Ordering::SeqCst) + 1;

@@ -65,7 +65,7 @@ from = "publish"
 to = "done"
 "#;
 
-const WRITER: &str = "name = 'writer'\ndisplay_name = 'Writer'\nrole = 'Writes release notes.'\ngoal = 'One sentence.'\ninstructions = 'Write a one-sentence release note for the goal. Plain text only.'\nmodel = 'anthropic/claude-haiku-5-5'\nmax_tokens = 200\n";
+const WRITER: &str = "name = 'writer'\ndisplay_name = 'Writer'\nrole = 'Writes release notes.'\ngoal = 'One sentence.'\ninstructions = 'Write a one-sentence release note for the goal. Plain text only. /no_think'\nmodel = 'anthropic/claude-haiku-5-5'\nmax_tokens = 200\n";
 
 /// Publishes an approved release note.
 #[tool]
