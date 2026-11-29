@@ -294,3 +294,50 @@ async fn calm_answer_takes_the_other_route() {
         "FILED tag:printer on fire"
     );
 }
+
+const BAD_EDGE: &str = r#"
+name = "broken"
+start = "a"
+[state]
+x = "string"
+[[nodes]]
+id = "a"
+kind = "tool"
+tool = "tag"
+reads = ["x"]
+writes = "x"
+[[nodes]]
+id = "done"
+kind = "end"
+[[edges]]
+from = "a"
+to = "nowhere"
+"#;
+
+#[tokio::test]
+async fn setup_mistakes_come_back_as_named_errors() {
+    let _row = row!(
+        "engine.errors",
+        "engine::setup_mistakes_come_back_as_named_errors",
+        Mode::Offline
+    );
+    let persona = troupekit::Agent::from_toml(
+        "name = 'x'\ndisplay_name = 'X'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'not a model'\n",
+    )
+    .build()
+    .await;
+    let error = persona.expect_err("a persona with a bad model selector never builds");
+    assert!(
+        error.to_string().contains("not a model"),
+        "the error names the bad selector: {error}"
+    );
+    let workflow = Workflow::parse("broken.toml", BAD_EDGE).expect_err("an edge to a missing node");
+    assert!(workflow.to_string().contains("nowhere"), "{workflow}");
+    let troupe = Troupe::builder().build().await.expect("in-memory troupe");
+    let (io, _) = io();
+    let unknown = RunId::new();
+    match troupe.runner(io).resume(unknown, "ask", json!("hi")).await {
+        Err(troupekit::host::HostError::NoCheckpoint(id)) => assert_eq!(id, unknown),
+        other => panic!("resuming an unknown run is NoCheckpoint: {other:?}"),
+    }
+}
