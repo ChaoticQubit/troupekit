@@ -33,5 +33,6 @@ and run any lesson from a clone of the repository with `cargo run -p troupekit -
 | Intermediate | [Knowledge](knowledge.md) | an agent that answers from your documents |
 | Intermediate | [Graphs](graphs.md) | a fixed chain of Rust steps and an agent |
 | Intermediate | [Tracing](tracing.md) | a record of everything a run did |
+| Advanced | [Runs that survive a kill](resume.md) | a pipeline that finishes after its process dies |
 
-More lessons follow: runs that survive a kill, budgets shared across runs, and then whole applications.
+More lessons follow: whole applications built from these pieces.

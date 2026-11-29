@@ -411,3 +411,27 @@ page = "course/tracing.md"
 n = 2
 starts = "fn span_counts(text: &str) -> BTreeMap<String, usize> {"
 files = ["crates/troupekit/examples/course_tracing.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 1
+starts = "/// Collects notes on the topic. Stands in for a slow, paid step."
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 2
+starts = "/// Condenses the notes. In the crash process it saves the run id and then"
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 3
+starts = "async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 4
+starts = "Ok(\"resume\") => {"
+files = ["crates/troupekit/examples/course_resume.rs"]

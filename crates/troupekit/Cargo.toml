@@ -96,6 +96,10 @@ required-features = ["kit"]
 name = "course_tracing"
 required-features = ["kit"]
 
+[[example]]
+name = "course_resume"
+required-features = ["sqlite"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"
