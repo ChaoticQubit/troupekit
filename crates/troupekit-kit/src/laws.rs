@@ -1,6 +1,6 @@
 use crate::error::KitError;
 use std::io::Read;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use troupekit_trace::{trace, Trace};
 
 const MAX_LAW_FILE_BYTES: u64 = 1024 * 1024;
@@ -108,6 +108,73 @@ impl Default for Laws {
     }
 }
 
+/// `O_NONBLOCK` on the BSD family, so opening a FIFO returns at once.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: i32 = 0x0004;
+/// `O_NONBLOCK` on Linux and Android for every architecture except the
+/// MIPS, SPARC, Alpha and PA-RISC families, which number it differently.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const O_NONBLOCK: i32 = 0o4000;
+/// No known `O_NONBLOCK` value for this target, so open stays blocking;
+/// the opened handle is still checked to be a regular file.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )),
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))
+))]
+const O_NONBLOCK: i32 = 0;
+
+/// Opens a law file for reading without waiting on a FIFO, as the context
+/// loader does; the caller then checks the handle is a regular file.
+/// Input: the absolute path. Output: the file or the I/O error.
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    options.open(path)
+}
+
 fn check_path(path: &PathBuf) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
         return Err("is empty".into());
@@ -120,7 +187,7 @@ fn check_path(path: &PathBuf) -> Result<PathBuf, String> {
     }
     let absolute = std::path::absolute(path).map_err(|e| format!("cannot be resolved: {e}"))?;
     assert!(absolute.is_absolute(), "std::path::absolute returns an absolute path");
-    let file = match std::fs::File::open(&absolute) {
+    let file = match open_nonblocking(&absolute) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("does not exist".into()),
         Err(e) => return Err(format!("cannot be read: {e}")),
@@ -162,6 +229,42 @@ mod tests {
         assert_eq!(read_bounded(std::io::repeat(b'a')).unwrap_err(), "is over 1 MiB");
         let exact = vec![b'a'; MAX_LAW_FILE_BYTES as usize];
         assert_eq!(read_bounded(exact.as_slice()).unwrap().len(), exact.len());
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    ))]
+    #[test]
+    fn a_named_pipe_law_file_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("rules.bend");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(check_path(&fifo)).unwrap());
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("check_path blocked on a named pipe");
+        assert_eq!(result, Err("is not a regular file".to_string()));
     }
 
     #[cfg(windows)]
