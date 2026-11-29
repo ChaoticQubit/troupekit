@@ -254,3 +254,20 @@ fn a_same_size_file_with_other_bytes_is_not_a_cache_hit() {
     std::fs::write(dir.path().join(file_name(&spec)), BODY).expect("write");
     assert!(cache.path(&spec).is_some());
 }
+
+#[tokio::test]
+async fn fetch_replaces_a_planted_same_size_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = ModelCache::new(dir.path());
+    let spec = spec_for(BODY);
+    let planted = dir.path().join(file_name(&spec));
+    std::fs::write(&planted, vec![b'x'; BODY.len()]).expect("plant");
+    let transport = ScriptedTransport::new(vec![Scripted::chunked(
+        std::str::from_utf8(BODY).expect("ascii"),
+        7,
+    )]);
+    let path = cache.fetch(&spec, &transport).await.expect("fetches");
+    assert_eq!(transport.sent().len(), 1, "the planted file is not a hit");
+    assert_eq!(path, planted);
+    assert_eq!(std::fs::read(&path).expect("read"), BODY);
+}
