@@ -1317,3 +1317,49 @@ async fn a_failed_checkpoint_from_before_the_class_is_classified_from_its_error(
         );
     }
 }
+
+fn spending_tool(reply: ToolOutput, caps: Arc<Mutex<Vec<Option<u64>>>>) -> (Fixture, Workflow) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            caps.lock().unwrap().push(ctx.max_usd_micros);
+            let reply = reply.clone();
+            async move { Ok(reply) }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    (fixture(planner_model(), tools, Conditions::new()), wf(text))
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_capped_and_charged_to_the_run() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+    };
+    let limits = Limits {
+        run: Some(1_000),
+        ..Limits::default()
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(*caps.lock().unwrap(), [Some(1_000)]);
+    assert_eq!(run.usage().cost_usd_micros, 700);
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::error("member paused").with_usage(spend), caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(run.step(&f.io).await, GraphOutcome::Failed(_)));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "a failed call still charges its spend"
+    );
+}
