@@ -622,3 +622,63 @@ async fn workflow_built_by_serializer_not_splicing() {
         .unwrap_err();
     assert!(matches!(err, KitError::Workflow(_)), "{err}");
 }
+
+/// Checkpoints that keep the first `ok` saves and fail every later one,
+/// as a process that dies mid-run would leave them.
+struct DiesAfter {
+    inner: troupekit_core::inmem::InMemCheckpoints,
+    ok: std::sync::atomic::AtomicUsize,
+    run: std::sync::Mutex<Option<troupekit_core::ids::RunId>>,
+}
+
+#[async_trait::async_trait]
+impl troupekit_core::store::CheckpointStore for DiesAfter {
+    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), troupekit_core::error::CoreError> {
+        *self.run.lock().unwrap() = Some(cp.run_id);
+        let left = self.ok.load(std::sync::atomic::Ordering::SeqCst);
+        if left == 0 {
+            return Err(troupekit_core::error::CoreError::Store("disk gone".into()));
+        }
+        self.ok.store(left - 1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.save(cp).await
+    }
+
+    async fn latest(&self, run_id: troupekit_core::ids::RunId) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.inner.latest(run_id).await
+    }
+}
+
+#[tokio::test]
+async fn graph_resume_applies_the_stricter_current_limits() {
+    use troupekit_core::store::UsageLedger;
+    let store = Arc::new(DiesAfter {
+        inner: Default::default(),
+        ok: std::sync::atomic::AtomicUsize::new(1),
+        run: std::sync::Mutex::new(None),
+    });
+    let crashed = Graph::new("g")
+        .agent("draft", drafter())
+        .checkpoints(Storage::custom(store.clone()))
+        .run("hi")
+        .await;
+    assert!(crashed.is_err());
+    let run_id = store.run.lock().unwrap().expect("the run saved a checkpoint");
+    store.ok.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let spent = Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000 };
+    ledger.record("user-1", spent).await.unwrap();
+    let capped = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit { key: "user-1".into(), max_usd_micros: 10 }),
+        ..Default::default()
+    };
+    let strict = Graph::new("g")
+        .agent("draft", drafter())
+        .limits(capped)
+        .ledger(ledger)
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let resumed = strict.resume(run_id).await;
+    assert!(matches!(resumed, Err(KitError::Paused { .. })), "{resumed:?}");
+}

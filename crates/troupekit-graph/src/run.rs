@@ -540,6 +540,22 @@ impl GraphRun {
         Ok(())
     }
 
+    /// Tightens the graph limits with `limits`, each layer the stricter of
+    /// the two (`Limits::stricter`), and every agent branch's limits with
+    /// its share of them, so a host that lowered limits binds older runs.
+    /// Input: the limits. Output: none.
+    pub fn tighten(&mut self, limits: &Limits) {
+        self.limits = self.limits.clone().stricter(limits);
+        let spent = self.usage().cost_usd_micros;
+        let base = self.limits.clone();
+        for b in &mut self.branches {
+            if let At::Agent { run, call_cap, run_cap } = &mut b.at {
+                let own = run.usage().cost_usd_micros;
+                run.tighten(&node_limits(&base, spent.saturating_sub(own), *call_cap, *run_cap));
+            }
+        }
+    }
+
     /// Replaces the graph limits with `limits` and resumes every branch
     /// paused on its budget with the new remaining run budget, then queues
     /// the run. Returns `Resume` when the run is finished.
