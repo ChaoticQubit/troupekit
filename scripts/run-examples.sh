@@ -78,21 +78,21 @@ if [ "${1:-}" = "--check" ]; then
 fi
 
 ready() {
-  need=$1
-  case "$need" in
+  want=$1
+  case "$want" in
     none) return 0 ;;
     anthropic) var=ANTHROPIC_API_KEY ;;
     openai) var=OPENAI_API_KEY ;;
-    gguf | gguf-test) need=gguf; var=TROUPEKIT_TEST_GGUF ;;
-    *) echo "FAIL unknown need $need" >&2; return 2 ;;
+    gguf | gguf-test) want=gguf; var=TROUPEKIT_TEST_GGUF ;;
+    *) echo "FAIL unknown need $want" >&2; return 2 ;;
   esac
   eval "value=\${$var:-}"
   [ -n "$value" ] && return 0
-  if required "$need"; then
-    echo "FAIL $need is required by E2E_REQUIRE but $var is not set" >&2
+  if required "$want"; then
+    echo "FAIL $want is required by E2E_REQUIRE but $var is not set" >&2
     return 2
   fi
-  echo "SKIP $need: set $var to run this example"
+  echo "SKIP $want: set $var to run this example"
   return 1
 }
 

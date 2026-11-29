@@ -77,7 +77,7 @@ fn pipeline(db: &Path, spend: &Spend) -> Graph {
         Agent::new("draft").instructions("Write one short sentence about the sea. No preamble.");
     let draft = match std::env::var_os(LOCAL) {
         Some(path) => local_draft(writer, PathBuf::from(path)),
-        None => ANTHROPIC.agent(writer, spend),
+        None => ANTHROPIC.node(writer),
     };
     Graph::new("durable")
         .step("note", stamp)

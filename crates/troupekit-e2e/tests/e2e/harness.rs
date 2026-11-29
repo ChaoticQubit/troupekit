@@ -83,6 +83,18 @@ impl Online {
     pub fn agent(&self, agent: Agent, spend: &Spend) -> Agent {
         spend.cap(agent.model(self.model).api_key_env(self.key_env))
     }
+
+    /// Points `agent` at this provider for use as a graph node: model, key
+    /// variable and the token and turn bounds, but no ledger or limits,
+    /// since a graph refuses those on its nodes and carries them itself.
+    /// Input: the agent. Output: the node agent.
+    pub fn node(&self, agent: Agent) -> Agent {
+        agent
+            .model(self.model)
+            .api_key_env(self.key_env)
+            .max_tokens(MAX_TOKENS)
+            .max_turns(MAX_TURNS)
+    }
 }
 
 /// The run-wide spend cap, enforced by the framework itself: one SQLite
