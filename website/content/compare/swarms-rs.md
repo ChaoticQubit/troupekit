@@ -5,7 +5,7 @@ description: swarms-rs 0.3.0 next to troupekit 0.3, with the same small agent in
 
 # Troupekit and swarms-rs
 
-[swarms-rs](https://github.com/The-Swarm-Corporation/swarms-rs) is a Rust framework for multi-agent swarms and DAG workflows. It came up in our searches for Rust agent frameworks on 2026-11-28. Its crates.io release 0.3.0 from 2026-09-29 has no git tag, so we read the main branch at [`1ccbfbf`](https://github.com/The-Swarm-Corporation/swarms-rs/tree/1ccbfbfb4c08b877d58a3a584cc841037b7e49c9), whose manifest reads 0.3.0. Checked on 2026-11-29.
+[swarms-rs](https://github.com/The-Swarm-Corporation/swarms-rs) is a Rust framework for multi-agent swarms and DAG workflows. It came up in our searches for Rust agent frameworks on 2026-11-28. Its crates.io release 0.3.0 from 2026-09-29 has no git tag, so we read the main branch at [`1ccbfbf`](https://github.com/The-Swarm-Corporation/swarms-rs/tree/1ccbfbfb4c08b877d58a3a584cc841037b7e49c9), whose manifest reads 0.3.0. Checked on 2026-11-28.
 
 ## The same agent
 

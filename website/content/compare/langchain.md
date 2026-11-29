@@ -5,7 +5,7 @@ description: LangChain 1.5.2 next to troupekit 0.3, with the same small agent in
 
 # Troupekit and LangChain
 
-[LangChain](https://github.com/langchain-ai/langchain) is the most widely used Python framework for LLM apps, with 150,118 stars on 2026-11-28. Its agents run on [LangGraph](langgraph.md). We compared `langchain` at [`1.5.2`](https://github.com/langchain-ai/langchain/tree/ced9bdb1a8899516b6c541fc0e19ab5f349aa0ea), checked on 2026-11-29. Its docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
+[LangChain](https://github.com/langchain-ai/langchain) is the most widely used Python framework for LLM apps, with 150,118 stars on 2026-11-28. Its agents run on [LangGraph](langgraph.md). We compared `langchain` at [`1.5.2`](https://github.com/langchain-ai/langchain/tree/ced9bdb1a8899516b6c541fc0e19ab5f349aa0ea), checked on 2026-11-28. Its docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
 
 ## The same agent
 
@@ -111,7 +111,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Where LangChain is better
 
-Ecosystem. Its docs have 101 Python provider pages and 38 chat-model pages at this commit, a ready middleware set for human review, PII, summarization, fallback and call limits, MCP tools, and LangSmith for hosted tracing and evals. Troupekit's ecosystem is small and new.
+Ecosystem. Its docs have more than 100 Python provider pages and 38 chat-model pages at this commit, a ready middleware set for human review, PII, summarization, fallback and call limits, MCP tools, and LangSmith for hosted tracing and evals. Troupekit's ecosystem is small and new.
 
 ## Where troupekit is different
 

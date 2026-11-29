@@ -5,7 +5,7 @@ description: Kalosm 0.4.0 next to troupekit 0.3, with the same small agent in bo
 
 # Troupekit and Kalosm
 
-[Kalosm](https://github.com/floneum/kalosm) is a Rust library for running local models: text, audio, images and more, on Candle. It is not an agent framework, and that matters for this page. We compared its latest release, [`kalosm-0.4.0`](https://github.com/floneum/kalosm/tree/dbcc4bb9e132d35b069586a9b65922eb794b0d9b) from 2025-02-09, checked on 2026-11-29. Its main branch has moved on since, so a later release may add what is marked missing here.
+[Kalosm](https://github.com/floneum/kalosm) is a Rust library for running local models: text, audio, images and more, on Candle. It is not an agent framework, and that matters for this page. We compared its latest release, [`kalosm-0.4.0`](https://github.com/floneum/kalosm/tree/dbcc4bb9e132d35b069586a9b65922eb794b0d9b) from 2025-02-09, checked on 2026-11-28. Its main branch has moved on since, so a later release may add what is marked missing here.
 
 ## The same agent
 
@@ -44,7 +44,7 @@ async fn main() {
 }
 ```
 
-The session is written once, at the end, so a process killed mid-run loses that run. There is no spend cap, and with every model local there is nothing to pay for.
+The session is written once, at the end, so a process killed mid-run loses that run. There is no spend cap; a run on a local model costs nothing per call, but a run against an OpenAI-compatible server is not capped either.
 
 ### In troupekit
 

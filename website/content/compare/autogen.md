@@ -5,7 +5,7 @@ description: AutoGen AgentChat 0.7.5 next to troupekit 0.3, with the same small 
 
 # Troupekit and AutoGen
 
-[AutoGen](https://github.com/microsoft/autogen) is Microsoft's Python framework for multi-agent applications. We compared its AgentChat API at release [`python-v0.7.5`](https://github.com/microsoft/autogen/tree/83afbf5857aac683340d4c692194e548b1e8edda), checked on 2026-11-29.
+[AutoGen](https://github.com/microsoft/autogen) is Microsoft's Python framework for multi-agent applications. We compared its AgentChat API at release [`python-v0.7.5`](https://github.com/microsoft/autogen/tree/83afbf5857aac683340d4c692194e548b1e8edda), checked on 2026-11-28.
 
 AutoGen is archived. Its README says "This project has been archived and is no longer actively maintained by Microsoft" and points new users to Microsoft Agent Framework as its successor ([README](https://github.com/microsoft/autogen/blob/8390985108cb1e3881f5f7297765758d8ad2540c/README.md#L19-L31)). We could not pin Microsoft Agent Framework's source on the day we checked, so it is not compared here. This page is for teams that run AutoGen today.
 

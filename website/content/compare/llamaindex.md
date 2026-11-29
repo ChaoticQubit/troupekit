@@ -5,7 +5,7 @@ description: LlamaIndex 0.14.26 agents next to troupekit 0.3, with the same smal
 
 # Troupekit and LlamaIndex
 
-[LlamaIndex](https://github.com/run-llama/llama_index) is a Python framework for building on your own data, with agents built on its Workflows engine. We compared `FunctionAgent` at release [`v0.14.26`](https://github.com/run-llama/llama_index/tree/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b) and the Workflows package at [`llama-index-workflows@2.26.1`](https://github.com/run-llama/workflows-py/tree/6a612d9414971f579b4af7281332ef6d339080bc), checked on 2026-11-29.
+[LlamaIndex](https://github.com/run-llama/llama_index) is a Python framework for building on your own data, with agents built on its Workflows engine. We compared `FunctionAgent` at release [`v0.14.26`](https://github.com/run-llama/llama_index/tree/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b) and the Workflows package at [`llama-index-workflows@2.26.1`](https://github.com/run-llama/workflows-py/tree/6a612d9414971f579b4af7281332ef6d339080bc), checked on 2026-11-28.
 
 ## The same agent
 

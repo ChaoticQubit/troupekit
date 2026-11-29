@@ -5,7 +5,7 @@ description: AutoAgents 0.4.0 next to troupekit 0.3, with the same small agent i
 
 # Troupekit and AutoAgents
 
-[AutoAgents](https://github.com/liquidos-ai/AutoAgents) is a Rust multi-agent framework with an actor runtime, local models and Python bindings. We compared release [`v0.4.0`](https://github.com/liquidos-ai/AutoAgents/tree/83e58ded37152028a572d99677882aecf33c27aa) from 2026-07-08, checked on 2026-11-29. Troupekit's middleware ideas came from AutoAgents.
+[AutoAgents](https://github.com/liquidos-ai/AutoAgents) is a Rust multi-agent framework with an actor runtime, local models and Python bindings. We compared release [`v0.4.0`](https://github.com/liquidos-ai/AutoAgents/tree/83e58ded37152028a572d99677882aecf33c27aa) from 2026-07-08, checked on 2026-11-28. Troupekit's middleware ideas came from AutoAgents.
 
 ## The same agent
 

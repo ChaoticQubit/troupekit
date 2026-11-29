@@ -5,7 +5,7 @@ description: Agno 3.2.1 next to troupekit 0.3, with the same small agent in both
 
 # Troupekit and Agno
 
-[Agno](https://github.com/agno-agi/agno) is a Python framework for agents, teams and workflows with storage, tracing and evals included. Several troupekit features take ideas from it. We compared `agno` at [`v3.2.1`](https://github.com/agno-agi/agno/tree/2e9a4521003da1cae559d8049a1c73306fc68004), checked on 2026-11-29.
+[Agno](https://github.com/agno-agi/agno) is a Python framework for agents, teams and workflows with storage, tracing and evals included. Several troupekit features take ideas from it. We compared `agno` at [`v3.2.1`](https://github.com/agno-agi/agno/tree/2e9a4521003da1cae559d8049a1c73306fc68004), checked on 2026-11-28.
 
 ## The same agent
 
@@ -135,7 +135,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Where Agno is better
 
-Breadth in one package: 54 model providers, 153 tool modules and 15 storage back ends at this tag, plus richer evals, MCP tools and human approval today. Troupekit has a handful of providers and one store.
+Breadth in one package: 54 model providers, more than 150 tool modules and more than a dozen storage back ends at this tag, plus richer evals, MCP tools and per-tool approval today. Troupekit has a handful of providers and one store, and pauses for a person only at a workflow's human node.
 
 ## Where troupekit is different
 

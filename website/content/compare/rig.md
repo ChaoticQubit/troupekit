@@ -5,7 +5,7 @@ description: Rig 0.47.1 next to troupekit 0.3, with the same small agent in both
 
 # Troupekit and Rig
 
-[Rig](https://github.com/0xPlaygrounds/rig) is the most-starred Rust framework for LLM apps that we compared, with 9,308 stars on 2026-11-28, and it was troupekit's starting point: the app troupekit grew out of began on Rig, and troupekit's provider layer follows the design of Rig 0.47. We compared the `rig-core` library at [`v0.47.1`](https://github.com/0xPlaygrounds/rig/tree/f4d73dacdfabb3d9daa3f1de091efa490a84c601), checked on 2026-11-29. The repository also ships `rig`, a terminal coding agent built on the library; where a feature exists only in that agent, we say so.
+[Rig](https://github.com/0xPlaygrounds/rig) is the most-starred Rust framework for LLM apps that we compared, with 9,308 stars on 2026-11-28, and it was troupekit's starting point: the app troupekit grew out of began on Rig, and troupekit's provider layer follows the design of Rig 0.47. We compared the `rig-core` library at [`v0.47.1`](https://github.com/0xPlaygrounds/rig/tree/f4d73dacdfabb3d9daa3f1de091efa490a84c601), checked on 2026-11-28. The repository also ships `rig`, a terminal coding agent built on the library; where a feature exists only in that agent, we say so.
 
 ## The same agent
 
@@ -35,13 +35,9 @@ async fn main() -> Result<()> {
 }
 ```
 
-For a kill and resume, Rig's `AgentRun` is a "Serializable, sans-I/O state machine" ([run/mod.rs](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/crates/rig-agent/src/run/mod.rs#L1)). The library writes nothing to disk; you serialize the run where you choose and continue it with `Agent::resume`. From the durable approval example ([main.rs](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/examples/agent_with_durable_approval/src/main.rs#L183-L192)):
+For a kill and resume, Rig's `AgentRun` is a "Serializable, sans-I/O state machine" ([run/mod.rs](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/crates/rig-agent/src/run/mod.rs#L1)). The library writes nothing to disk; you serialize the run where you choose and continue it with `Agent::resume`. From the durable approval example ([main.rs](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/examples/agent_with_durable_approval/src/main.rs#L187-L192)), without the comment above it:
 
 ```rust
-// DURABLE PAUSE. Persist the whole run, then reconstruct it from
-// the file before deciding. The write→reload boundary below could
-// be a separate process / request / much later — the resumed run
-// re-emits the pending tool calls purely from serialized state.
 std::fs::write(&state_path, serde_json::to_vec_pretty(&run)?)?;
 println!("\n💾 run suspended to {}", state_path.display());
 

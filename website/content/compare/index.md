@@ -1,6 +1,6 @@
 ---
 title: Compare
-description: Troupekit next to 20 agent frameworks in Rust, Python and TypeScript, each read at a named release on 2026-11-29, with the same small agent built in each.
+description: Troupekit next to 20 agent frameworks in Rust, Python and TypeScript, each read at a named release on 2026-11-28, with the same small agent built in each.
 ---
 
 # Compare
@@ -10,13 +10,13 @@ This section puts troupekit next to the agent frameworks people use today: ten i
 ## How we compared
 
 - **One release each.** Every project was read at its latest release, pinned to the commit of its tag, and every claim links its docs or source at that commit. Where a project has no tag for its release, the page names the commit we read instead.
-- **Checked on 2026-11-29.** Projects move fast. A feature marked missing may have landed after that date, and the main branch may already have it; the pages say so where we saw it.
+- **Checked on 2026-11-28.** Projects move fast. A feature marked missing may have landed after that date, and the main branch may already have it; the pages say so where we saw it.
 - **The same agent.** A persona, one tool, a run that is killed and resumed, and a spend cap. Where a project cannot express a part, the page says so and shows its closest real example.
 - **Only what we can cite.** A mark of ✗ means we searched the project's docs and source at that release and did not find it, not that it is impossible to build on top.
 
 ## The matrix
 
-✓ means the framework or one of its own first-party packages has it. ✗ means it does not, or only through code you write or a third-party package. A version after ✗ means troupekit plans it for that release. Each page explains its marks, including the conditions behind a ✓, such as a separate package or a setting you must turn on.
+✓ means the framework or one of its own first-party packages has it. ✗ means it does not, or only through code you write or a third-party package. "Resume a killed run" is ✓ when the framework saves the run's own state during the run, or lets you save it between its steps, and continues it in a new process; saving only the message history, or state that survives a restart but not a crash mid-run, is ✗. "Pause for a human" counts any durable or in-process pause: troupekit's is a human node in a workflow, where several others approve each tool call. A version after ✗ means troupekit plans it for that release. Each page explains its marks, including the conditions behind a ✓, such as a separate package or a setting you must turn on.
 
 ### Rust
 
@@ -56,13 +56,13 @@ This section puts troupekit next to the agent frameworks people use today: ten i
 | [AI SDK 7.0.184](ai-sdk.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
 | [LangChain.js 1.6.8](langchain-js.md) | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
 
-"No language runtime needed" means the agent compiles into your program; the Python and TypeScript frameworks need Python or Node installed. "iOS or Android" means the framework itself builds or runs there: troupekit's core builds for both in CI, and AutoAgents has an Android example.
+"No language runtime needed" means the agent compiles into your program; the Python and TypeScript frameworks need Python or Node installed. "iOS or Android" means the agent loop itself runs on the device: troupekit's core builds for both in CI, and AutoAgents has an Android example on llama.cpp. The AI SDK's Expo quickstart is ✗ because its model call runs in a server route.
 
 ## What the matrix does not show
 
 The marks are coarse on purpose, so read the page before you choose. Three differences matter most:
 
-- **When the cap is checked.** Troupekit checks a worst-case estimate before each model call, so the call that would cross the cap is not sent. Mastra calls its cap approximate, and yoagent and PydanticAI check after a response. See [Spend limits](../why/spend-limits.md).
+- **When the cap is checked.** Troupekit checks a worst-case estimate before each model call, so the call that would cross the cap is not sent. Mastra calls its cap approximate, PydanticAI checks after a response has been billed, and yoagent checks the spend so far before each request, so the request that crosses its limit still completes. See [Spend limits](../why/spend-limits.md).
 - **What a resume repeats.** Troupekit writes a checkpoint after every step, before the next one starts. LangGraph and ADK-Rust repeat the interrupted super-step, CrewAI the interrupted task by default, and Agno checkpoints mid-run only when you opt in. See [Durable runs](../why/durable-runs.md).
 - **Where others lead.** Almost every framework here has MCP tools today, and most have more providers, stores and integrations than troupekit. The pages name these plainly.
 

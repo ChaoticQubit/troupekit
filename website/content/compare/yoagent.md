@@ -5,7 +5,7 @@ description: yoagent 0.27.9 next to troupekit 0.3, with the same small agent in 
 
 # Troupekit and yoagent
 
-[yoagent](https://github.com/yologdev/yoagent) is a Rust agent loop with streaming events, tools, MCP and budgets. It came up in our searches for Rust agent frameworks on 2026-11-28. We compared release [`v0.27.9`](https://github.com/yologdev/yoagent/tree/0332b386c1525813f4bace6a471ba145dfcd237a) from 2026-11-15, checked on 2026-11-29.
+[yoagent](https://github.com/yologdev/yoagent) is a Rust agent loop with streaming events, tools, MCP and budgets. It came up in our searches for Rust agent frameworks on 2026-11-28. We compared release [`v0.27.9`](https://github.com/yologdev/yoagent/tree/0332b386c1525813f4bace6a471ba145dfcd237a) from 2026-11-15, checked on 2026-11-28.
 
 ## The same agent
 
@@ -89,7 +89,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 | | yoagent 0.27.9 | Troupekit 0.3 |
 |---|---|---|
 | Durability | Save and restore messages yourself; a crash is recorded, not resumed ([gasp.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/concepts/gasp.md#L56-L57)) | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | USD `Budget`, checked after each request, and a total-token cap ([context.rs](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/src/context.rs#L1176)) | USD per call, per run and per period, checked before each call on a worst-case estimate |
+| Spend limits | USD `Budget`, checked before each request on the spend so far, and a total-token cap ([context.rs](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/src/context.rs#L1176)) | USD per call, per run and per period, checked before each call on a worst-case estimate |
 | Tracing | `tracing` spans with tokens and cost per model stream ([telemetry.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/concepts/telemetry.md#L1-L12)) | Own tracer, JSONL and an HTML viewer |
 | Evals | None for users; a mock provider for tests | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama ([README](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md#L120)); no in-process model | llama.cpp in process, Ollama, and a route policy per call |
@@ -98,7 +98,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Where yoagent is better
 
-It runs in a Cloudflare Worker on wasm32 as well as natively, and ships MCP over stdio and HTTP ([mcp.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/guides/mcp.md#L1-L9)) and tool-call approval middleware today. Troupekit does neither yet.
+It runs in a Cloudflare Worker on wasm32 as well as natively, and ships MCP over stdio and HTTP ([mcp.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/guides/mcp.md#L1-L9)) and tool-call approval middleware today. Troupekit has neither wasm32 nor MCP yet, and it pauses for a person at a human node in a workflow, not on each tool call.
 
 ## Where troupekit is different
 

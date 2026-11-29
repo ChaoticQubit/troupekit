@@ -5,7 +5,7 @@ description: langchain-rust 8.0.0 next to troupekit 0.3, with the same small age
 
 # Troupekit and langchain-rust
 
-[langchain-rust](https://github.com/Abraxas-365/langchain-rust) brings LangChain's chains, agents, memory and vector stores to Rust. We compared release [`v8.0.0`](https://github.com/Abraxas-365/langchain-rust/tree/5fc3f5aca4380da48829f95d6e2fd0217b1f2013) from 2026-11-03, checked on 2026-11-29.
+[langchain-rust](https://github.com/Abraxas-365/langchain-rust) brings LangChain's chains, agents, memory and vector stores to Rust. We compared release [`v8.0.0`](https://github.com/Abraxas-365/langchain-rust/tree/5fc3f5aca4380da48829f95d6e2fd0217b1f2013) from 2026-11-03, checked on 2026-11-28.
 
 ## The same agent
 

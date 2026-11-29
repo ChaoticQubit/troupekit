@@ -5,7 +5,7 @@ description: LangGraph 1.2.24 next to troupekit 0.3, with the same small agent i
 
 # Troupekit and LangGraph
 
-[LangGraph](https://github.com/langchain-ai/langgraph) runs agents as stateful graphs with checkpoints, and is the closest Python design to troupekit's durable runs. We compared `langgraph` at [`1.2.24`](https://github.com/langchain-ai/langgraph/tree/58a6e1cc5b7dfc3619fc6e7e7573b040d554649b), checked on 2026-11-29. Its docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
+[LangGraph](https://github.com/langchain-ai/langgraph) runs agents as stateful graphs with checkpoints, and is the closest Python design to troupekit's durable runs. We compared `langgraph` at [`1.2.24`](https://github.com/langchain-ai/langgraph/tree/58a6e1cc5b7dfc3619fc6e7e7573b040d554649b), checked on 2026-11-28. Its docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
 
 ## The same agent
 

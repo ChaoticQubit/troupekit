@@ -5,7 +5,7 @@ description: The Vercel AI SDK 7.0.184 next to troupekit 0.3, with the same smal
 
 # Troupekit and the AI SDK
 
-The [AI SDK](https://github.com/vercel/ai) from Vercel is a TypeScript toolkit for model calls, agents and chat UIs. We compared the `ai` package at [`7.0.184`](https://github.com/vercel/ai/tree/71aa4dd03a840c9a98bc7426402a96fb9fe147c2), checked on 2026-11-29.
+The [AI SDK](https://github.com/vercel/ai) from Vercel is a TypeScript toolkit for model calls, agents and chat UIs. We compared the `ai` package at [`7.0.184`](https://github.com/vercel/ai/tree/71aa4dd03a840c9a98bc7426402a96fb9fe147c2), checked on 2026-11-28.
 
 ## The same agent
 
@@ -47,7 +47,7 @@ const codeAgent = new ToolLoopAgent({
 });
 ```
 
-A `ToolLoopAgent` does not survive a kill: "A standard `ToolLoopAgent` runs entirely in memory - if the process crashes, all progress is lost" ([workflow-agent.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/07-workflow-agent.mdx#L12)). For that you add `@ai-sdk/workflow` and the Workflow DevKit runtime, `workflow@5`, and mark each tool's `execute` with `'use step'`; tools without it run without durability ([workflow-agent.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/07-workflow-agent.mdx#L291-L321)). Outside Vercel the default store is a local one meant for development; to self-host you use its Postgres back end or write your own ([worlds.mdx](https://github.com/vercel/workflow/blob/b279f4a1895f9d9873fa9e59b3766edac64b24ab/docs/content/docs/v5/configuration/worlds.mdx#L58-L64)).
+A `ToolLoopAgent` does not survive a kill: its docs say a standard `ToolLoopAgent` runs entirely in memory, and if the process crashes, all progress is lost ([workflow-agent.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/07-workflow-agent.mdx#L12)). For that you add `@ai-sdk/workflow` and the Workflow DevKit runtime, `workflow@5`, and mark each tool's `execute` with `'use step'`; tools without it run without durability ([workflow-agent.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/07-workflow-agent.mdx#L291-L321)). Outside Vercel the default store is a local one meant for development; to self-host you use its Postgres back end or write your own ([worlds.mdx](https://github.com/vercel/workflow/blob/b279f4a1895f9d9873fa9e59b3766edac64b24ab/docs/content/docs/v5/configuration/worlds.mdx#L58-L64)).
 
 There is no built-in spend cap. The loop-control docs show a stop condition you write yourself, with prices typed in ([loop-control.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/04-loop-control.mdx#L169-L182)):
 
@@ -112,7 +112,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Where the AI SDK is better
 
-Web apps. Its UI hooks, `useChat`, `useCompletion` and `useObject`, stream answers into React, Svelte, Vue and more ([ui overview](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/04-ai-sdk-ui/01-overview.mdx#L10-L20)), and it has 51 first-party and 63 community provider pages, MCP tools and tool approval today. Troupekit has no TypeScript binding at all.
+Web apps. Its UI hooks, `useChat`, `useCompletion` and `useObject`, stream answers into React, Svelte, Vue and more ([ui overview](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/04-ai-sdk-ui/01-overview.mdx#L10-L20)), and it has 51 first-party and 63 community provider pages, MCP tools and per-tool approval today. Troupekit has no TypeScript binding at all, and pauses for a person only at a workflow's human node.
 
 ## Where troupekit is different
 

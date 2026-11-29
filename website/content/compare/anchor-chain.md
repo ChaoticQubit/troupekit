@@ -5,7 +5,7 @@ description: anchor-chain 0.4.2 next to troupekit 0.3, with the same small agent
 
 # Troupekit and anchor-chain
 
-[anchor-chain](https://github.com/emersonmde/anchor-chain) is a statically typed Rust framework for chaining prompts and model calls. We compared release [`v0.4.2`](https://github.com/emersonmde/anchor-chain/tree/17971c70c6379fb17d3d64c64328091e87c61014) from 2024-05-13, checked on 2026-11-29. The repository has had no push since 2024-06-23 and has 6 stars.
+[anchor-chain](https://github.com/emersonmde/anchor-chain) is a statically typed Rust framework for chaining prompts and model calls. We compared release [`v0.4.2`](https://github.com/emersonmde/anchor-chain/tree/17971c70c6379fb17d3d64c64328091e87c61014) from 2024-05-13, checked on 2026-11-28. The repository has had no push since 2024-06-23 and has 6 stars.
 
 ## The same agent
 

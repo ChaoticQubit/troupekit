@@ -5,7 +5,7 @@ description: PydanticAI 2.77.0 next to troupekit 0.3, with the same small agent 
 
 # Troupekit and PydanticAI
 
-[PydanticAI](https://github.com/pydantic/pydantic-ai) is the agent framework from the Pydantic team, for Python. We compared release [`v2.77.0`](https://github.com/pydantic/pydantic-ai/tree/435f94ca8864c5d7dea257b130b10744a64bf3ab), checked on 2026-11-29. Of the Python frameworks we looked at, it comes closest to troupekit on durability and spend limits, so this page is mostly about how the two get there.
+[PydanticAI](https://github.com/pydantic/pydantic-ai) is the agent framework from the Pydantic team, for Python. We compared release [`v2.77.0`](https://github.com/pydantic/pydantic-ai/tree/435f94ca8864c5d7dea257b130b10744a64bf3ab), checked on 2026-11-28. Of the Python frameworks we looked at, it comes closest to troupekit on durability and spend limits, so this page is mostly about how the two get there.
 
 ## The same agent
 

@@ -5,7 +5,7 @@ description: Swiftide 0.34.0 next to troupekit 0.3, with the same small agent in
 
 # Troupekit and Swiftide
 
-[Swiftide](https://github.com/bosun-ai/swiftide) is a Rust library for streaming indexing pipelines, retrieval, agents and typed task graphs. We compared release [`v0.34.0`](https://github.com/bosun-ai/swiftide/tree/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829), checked on 2026-11-29.
+[Swiftide](https://github.com/bosun-ai/swiftide) is a Rust library for streaming indexing pipelines, retrieval, agents and typed task graphs. We compared release [`v0.34.0`](https://github.com/bosun-ai/swiftide/tree/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829), checked on 2026-11-28.
 
 ## The same agent
 
@@ -134,7 +134,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Where Swiftide is better
 
-Indexing. Its streaming pipelines chunk code with tree-sitter and write to Qdrant, Redis, LanceDB, PgVector, DuckDB and Redb ([README](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/README.md#L310-L312)), and it ships MCP toolboxes and human approval with `ApprovalRequired` today. Troupekit has no external vector store until 2.0.
+Indexing. Its streaming pipelines chunk code with tree-sitter and write to Qdrant, Redis, LanceDB, PgVector, DuckDB and Redb ([README](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/README.md#L310-L312)), and it ships MCP toolboxes and per-tool approval with `ApprovalRequired` today. Troupekit has no external vector store until 2.0, and pauses for a person at a workflow's human node rather than per tool.
 
 ## Where troupekit is different
 

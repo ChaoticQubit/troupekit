@@ -5,7 +5,7 @@ description: CrewAI 1.15.45 next to troupekit 0.3, with the same small agent in 
 
 # Troupekit and CrewAI
 
-[CrewAI](https://github.com/crewAIInc/crewAI) is a Python framework for role-based crews of agents and event-driven flows. We compared `crewai` at [`1.15.45`](https://github.com/crewAIInc/crewAI/tree/29311aeb08c5ec0079d95d1fad05f3b227518f52), checked on 2026-11-29, with the docs versioned inside its repository at that tag.
+[CrewAI](https://github.com/crewAIInc/crewAI) is a Python framework for role-based crews of agents and event-driven flows. We compared `crewai` at [`1.15.45`](https://github.com/crewAIInc/crewAI/tree/29311aeb08c5ec0079d95d1fad05f3b227518f52), checked on 2026-11-28, with the docs versioned inside its repository at that tag.
 
 ## The same agent
 

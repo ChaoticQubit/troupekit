@@ -5,7 +5,7 @@ description: llm-chain 0.13.0 next to troupekit 0.3, with the same small agent i
 
 # Troupekit and llm-chain
 
-[llm-chain](https://github.com/sobelio/llm-chain) was one of the first Rust crates for prompt chains and agents, with llama.cpp bindings. Its last release on crates.io is 0.13.0 from 2023-11-15, which has no git tag, so we read the main branch at [`5d26adf`](https://github.com/sobelio/llm-chain/tree/5d26adf8fecdbc2ea5e4b233620fdf206bd36446), whose manifest reads 0.13.0. Checked on 2026-11-29. The repository has had no push since 2024-10-31.
+[llm-chain](https://github.com/sobelio/llm-chain) was one of the first Rust crates for prompt chains and agents, with llama.cpp bindings. Its last release on crates.io is 0.13.0 from 2023-11-15, which has no git tag, so we read the main branch at [`5d26adf`](https://github.com/sobelio/llm-chain/tree/5d26adf8fecdbc2ea5e4b233620fdf206bd36446), whose manifest reads 0.13.0. Checked on 2026-11-28. The repository has had no push since 2024-10-31.
 
 ## The same agent
 
@@ -111,4 +111,4 @@ Recognition and several local back ends in one workspace: 1,601 stars and three 
 
 ## Where troupekit is different
 
-It is maintained and covers what an agent needs in production today: durable runs, money caps, tracing and evals, with a current llama.cpp.
+It is maintained, and it has durable runs, money caps, tracing and evals, with a current llama.cpp.

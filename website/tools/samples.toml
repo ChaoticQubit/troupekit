@@ -649,7 +649,7 @@ url = "https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa4
 [[block]]
 page = "compare/rig.md"
 n = 2
-starts = "// DURABLE PAUSE. Persist the whole run, then reconstruct it from"
+starts = "std::fs::write(&state_path, serde_json::to_vec_pretty(&run)?)?;"
 url = "https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/examples/agent_with_durable_approval/src/main.rs"
 
 [[block]]

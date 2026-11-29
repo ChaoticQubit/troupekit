@@ -5,7 +5,7 @@ description: LangChain.js 1.6.8 and LangGraph.js 1.7.5 next to troupekit 0.3, wi
 
 # Troupekit and LangChain.js
 
-[LangChain.js](https://github.com/langchain-ai/langchainjs) builds agents in TypeScript on top of [LangGraph.js](https://github.com/langchain-ai/langgraphjs), which runs them as stateful graphs. We compared `langchain` at [`1.6.8`](https://github.com/langchain-ai/langchainjs/tree/a22d0d0c4cb8ec345c2650e1a8aaec8a6a751f74) and `@langchain/langgraph` at [`1.7.5`](https://github.com/langchain-ai/langgraphjs/tree/e58f0c6d21882af337bf4b7a652208e5c619b705), checked on 2026-11-29. Their docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
+[LangChain.js](https://github.com/langchain-ai/langchainjs) builds agents in TypeScript on top of [LangGraph.js](https://github.com/langchain-ai/langgraphjs), which runs them as stateful graphs. We compared `langchain` at [`1.6.8`](https://github.com/langchain-ai/langchainjs/tree/a22d0d0c4cb8ec345c2650e1a8aaec8a6a751f74) and `@langchain/langgraph` at [`1.7.5`](https://github.com/langchain-ai/langgraphjs/tree/e58f0c6d21882af337bf4b7a652208e5c619b705), checked on 2026-11-28. Their docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
 
 ## The same agent
 

@@ -5,7 +5,7 @@ description: Mastra 1.86.0 next to troupekit 0.3, with the same small agent in b
 
 # Troupekit and Mastra
 
-[Mastra](https://github.com/mastra-ai/mastra) is a TypeScript framework for agents and workflows. We compared `@mastra/core` at [`1.86.0`](https://github.com/mastra-ai/mastra/tree/05cad114ab838c3248e21dd8673203c636611cb1), checked on 2026-11-29. Of the TypeScript frameworks we looked at, Mastra overlaps with troupekit the most: durable runs, a USD cap, local tracing and evals are all there.
+[Mastra](https://github.com/mastra-ai/mastra) is a TypeScript framework for agents and workflows. We compared `@mastra/core` at [`1.86.0`](https://github.com/mastra-ai/mastra/tree/05cad114ab838c3248e21dd8673203c636611cb1), checked on 2026-11-28. Of the TypeScript frameworks we looked at, Mastra overlaps with troupekit the most: durable runs, a USD cap, local tracing and evals are all there.
 
 ## The same agent
 
@@ -127,7 +127,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Where Mastra is better
 
-Studio, a local UI for building, testing and managing agents and workflows ([studio](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/docs/studio/overview.mdx#L10)), and breadth: 328 provider pages in its docs at this tag, five storage back ends, and MCP as client and server. Troupekit has no visual tool and plans MCP for 0.6.
+Studio, a local UI for building, testing and managing agents and workflows ([studio](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/docs/studio/overview.mdx#L10)), and breadth: more than 300 provider pages in its docs at this tag, five storage back ends, and MCP as client and server. Troupekit has no visual tool and plans MCP for 0.6.
 
 ## Where troupekit is different
 

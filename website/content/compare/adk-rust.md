@@ -5,7 +5,7 @@ description: ADK-Rust 2.3.0 next to troupekit 0.3, with the same small agent in 
 
 # Troupekit and ADK-Rust
 
-[ADK-Rust](https://github.com/zavora-ai/adk-rust) is a Rust agent development kit with a very wide scope: agents, graphs, teams, MCP, A2A, voice, browser use and evals. We compared release [`v2.3.0`](https://github.com/zavora-ai/adk-rust/tree/7dd31e2571e0e50ee5039b3edcec1150c106bcc6) from 2026-10-09, checked on 2026-11-29. Its main branch is far ahead of that release, so newer features may be missing here.
+[ADK-Rust](https://github.com/zavora-ai/adk-rust) is a Rust agent development kit with a very wide scope: agents, graphs, teams, MCP, A2A, voice, browser use and evals. We compared release [`v2.3.0`](https://github.com/zavora-ai/adk-rust/tree/7dd31e2571e0e50ee5039b3edcec1150c106bcc6) from 2026-10-09, checked on 2026-11-28. Its main branch is far ahead of that release, so newer features may be missing here.
 
 ## The same agent
 
