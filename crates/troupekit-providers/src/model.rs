@@ -32,8 +32,9 @@ pub trait Model: Send + Sync {
     ) -> Result<CompletionResponse, ProviderError>;
 
     /// Reports whether each reply's `usage.cost_usd_micros` is already the
-    /// cost of the model that served it, as a routed model's is. A run then
-    /// bills that cost instead of its own price. Default false.
+    /// cost of the model that served it, as a routed or metered model's is.
+    /// A run then bills that cost instead of its own price, so a retry or
+    /// fallback that sums priced tries is billed that sum. Default false.
     fn prices_replies(&self) -> bool {
         false
     }

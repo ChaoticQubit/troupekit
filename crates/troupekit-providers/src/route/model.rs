@@ -678,7 +678,9 @@ impl RoutedModel {
 
     /// Prices a reply, or the usage a failed call reported, at the target
     /// that served it, so the run bills that target and not the view's
-    /// highest price, then charges remote spend and tells the probes.
+    /// highest price, then charges remote spend and tells the probes. A
+    /// target that prices its own replies keeps its cost, so a retried
+    /// target is billed the sum of its priced tries.
     /// Output: `result` with the cost set.
     async fn settle(
         &self,
@@ -687,6 +689,7 @@ impl RoutedModel {
     ) -> Result<CompletionResponse, FailedCall> {
         let shared = &self.shared;
         let remote = !b.target.is_on_device();
+        let own = b.model.prices_replies();
         let mut reply = match result {
             Ok(reply) => reply,
             Err(mut failed) => {
@@ -696,24 +699,28 @@ impl RoutedModel {
                         p.record_remote(true);
                     }
                 }
-                let cost = b.price.cost_usd_micros(&failed.usage);
-                failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
-                assert!(
-                    failed.usage.cost_usd_micros >= cost,
-                    "never bill a failed call below the target's price"
-                );
+                if !own {
+                    let cost = b.price.cost_usd_micros(&failed.usage);
+                    failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
+                    assert!(
+                        failed.usage.cost_usd_micros >= cost,
+                        "never bill a failed call below the target's price"
+                    );
+                }
                 if remote && failed.usage != Usage::default() {
                     self.charge(failed.usage).await;
                 }
                 return Err(failed);
             }
         };
-        let cost = b.price.reply_cost_usd_micros(&reply);
-        reply.usage.cost_usd_micros = reply.usage.cost_usd_micros.max(cost);
-        assert!(
-            reply.usage.cost_usd_micros >= cost,
-            "never bill below the target's price"
-        );
+        if !own {
+            let cost = b.price.reply_cost_usd_micros(&reply);
+            reply.usage.cost_usd_micros = reply.usage.cost_usd_micros.max(cost);
+            assert!(
+                reply.usage.cost_usd_micros >= cost,
+                "never bill below the target's price"
+            );
+        }
         if remote {
             shared.passive.record_remote(false);
             if let Some(p) = &shared.app_probe {

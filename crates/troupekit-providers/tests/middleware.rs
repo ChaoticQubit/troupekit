@@ -328,6 +328,19 @@ async fn meter_fills_in_the_cost() {
     );
 }
 
+#[test]
+fn metered_models_and_chains_of_them_price_their_own_replies() {
+    let metered = || MeteredModel::new(fake("m", vec![]).0, Price::FREE);
+    assert!(!fake("a", vec![]).0.prices_replies());
+    assert!(metered().prices_replies());
+    let (retry, _) = retrying(Box::new(metered()), policy());
+    assert!(retry.prices_replies());
+    let all = FallbackModel::new(Box::new(metered()), vec![Box::new(metered())]);
+    assert!(all.prices_replies());
+    let mixed = FallbackModel::new(Box::new(metered()), vec![fake("b", vec![]).0]);
+    assert!(!mixed.prices_replies());
+}
+
 /// A model that answers from a script of billed results: a reply, or a
 /// failure carrying the usage its provider reported.
 struct BilledFake(Mutex<VecDeque<Result<CompletionResponse, FailedCall>>>);
