@@ -527,28 +527,36 @@ const GATE_NEST: &str = "name = 'gate'\nstart = 'h'\n[state]\ngoal = 'string'\no
 
 const KID_CHANGED: &str = "name = 'kid'\nstart = 'k1'\n[state]\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k1'\nkind = 'tool'\ntool = 'slow'\nwrites = 'other'\n[[nodes]]\nid = 'k2'\nkind = 'tool'\ntool = 'fast'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k1'\nto = 'k2'\n[[edges]]\nfrom = 'k2'\nto = 'e'\n";
 
+/// Runs `GATE_NEST` over `io` to its approval, answers it, and crashes
+/// after the next step, which makes the child and runs its first tool,
+/// kept its writes but before its checkpoint was saved. Returns the run
+/// id and the step that crashed.
+async fn crash_in_a_new_child(s: &Stack, io: &WithKid) -> (RunId, u64) {
+    let store: &dyn CheckpointStore = s.checkpoints.as_ref();
+    let flow = troupekit_graph::Flow::parse("test/gate.toml", GATE_NEST).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let mut run = troupekit_graph::GraphRun::start(flow, input, Limits::default(), io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(io, store).await.unwrap();
+    assert!(matches!(out, troupekit_graph::GraphOutcome::Waiting(_)), "{out:?}");
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!(true)).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(io, store).await.unwrap();
+    assert_eq!(out, troupekit_graph::GraphOutcome::Continue, "the child is mid-flow");
+    (id, run.steps())
+}
+
 #[tokio::test]
 async fn enqueue_after_the_child_flow_is_restored_resumes_the_failed_job() {
     let (tools, fast, slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let old = Arc::new(WithKid(s.io.clone(), KID));
     let changed = Arc::new(WithKid(s.io.clone(), KID_CHANGED));
-    let store: &dyn CheckpointStore = s.checkpoints.as_ref();
-    let flow = troupekit_graph::Flow::parse("test/gate.toml", GATE_NEST).unwrap();
-    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
-    let mut run = troupekit_graph::GraphRun::start(flow, input, Limits::default(), old.as_ref())
-        .await
-        .unwrap();
-    let id = run.run_id();
-    store.save(run.checkpoint()).await.unwrap();
-    let out = run.step_durable(old.as_ref(), store).await.unwrap();
-    assert!(matches!(out, troupekit_graph::GraphOutcome::Waiting(_)), "{out:?}");
-    store.save(run.checkpoint()).await.unwrap();
-    run.resume("h", json!(true)).unwrap();
-    store.save(run.checkpoint()).await.unwrap();
-    let out = run.step_durable(old.as_ref(), store).await.unwrap();
-    assert_eq!(out, troupekit_graph::GraphOutcome::Continue, "the child is mid-flow");
-    drop(run);
+    let (id, _) = crash_in_a_new_child(&s, &old).await;
     assert_eq!(fast.lock().unwrap().len(), 1, "the child's first tool ran before the crash");
     let failing = Runner::new(s.queue.clone(), s.checkpoints.clone(), changed);
     failing.enqueue(&s.saved(id).await).await.unwrap();
@@ -566,4 +574,31 @@ async fn enqueue_after_the_child_flow_is_restored_resumes_the_failed_job() {
     assert_eq!(s.saved(id).await.state()["a"], json!("A"));
     assert_eq!(fast.lock().unwrap().len(), 2, "only the child's unfinished tool runs after the restore");
     assert!(slow.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_child_in_the_kept_attempt_fails_the_job_once() {
+    let (tools, fast, _slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let io = Arc::new(WithKid(s.io.clone(), KID));
+    let (id, step) = crash_in_a_new_child(&s, &io).await;
+    let store: &dyn CheckpointStore = s.checkpoints.as_ref();
+    let slot = 1_u32 << 31;
+    let made = store.branch_writes(id, step).await.unwrap();
+    assert!(made.iter().any(|w| w.node() == "#child" && w.branch() == slot), "the step kept its child: {made:?}");
+    store.drop_branch_writes(id, step + 1).await.unwrap();
+    let other = BranchWrite::new(slot, "#child", json!({"node": "g", "nth": 0}));
+    assert!(store.save_branch(id, step, other).await.unwrap(), "the kept attempt routed elsewhere");
+    let runner = Runner::new(s.queue.clone(), s.checkpoints.clone(), io.clone());
+    runner.enqueue(&s.saved(id).await).await.unwrap();
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    let child = RunId::derived(id, "f:child:0").to_string();
+    assert_eq!(report.lost, 0, "never a quiet lost-lease retry");
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains(&child) && report.errors[0].contains("`f`"), "{:?}", report.errors);
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })), "{:?}", s.queue.job(id));
+    s.clock.advance(10_000);
+    let again = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert_eq!(again.processed, 0, "a failed job is never claimed again");
+    assert_eq!(fast.lock().unwrap().len(), 1, "no tool runs again");
 }

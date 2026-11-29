@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use troupekit_agent::{compile_output, AgentRun, AgentTool, DelegateSettings, DelegationTools, Budget, Limits, Persona, RunState, StepOutcome};
+use troupekit_core::error::CoreError;
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
@@ -1652,7 +1653,13 @@ impl GraphRun {
                     let offset = u32::try_from(nth - base).ok().and_then(|o| CHILD_BRANCH.checked_add(o));
                     let branch = offset.ok_or_else(|| GraphError::Checkpoint(format!("step {step} made too many child runs")))?;
                     let value = serde_json::to_value(MadeChild { node: b.node.clone(), nth }).expect("a child write serializes");
-                    let _kept = store.save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value)).await?;
+                    let _kept = store
+                        .save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value))
+                        .await
+                        .map_err(|e| match e {
+                            CoreError::Conflict { expected, actual } if expected == actual => other_child(child.run_id, &b.node),
+                            e => GraphError::Store(e),
+                        })?;
                     mark_child(child, &b.node, store, true).await?;
                 }
             }
@@ -2987,6 +2994,15 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The error for child run `child` at parent node `node` when the kept
+/// attempt of the same step made a different child in its place, so the
+/// routing changed since: never a quiet retry, which could spend again.
+fn other_child(child: RunId, node: &str) -> GraphError {
+    GraphError::Checkpoint(format!(
+        "child run {child} at node `{node}`: the kept attempt of this step made a different child here, so its routing changed since; restore what it routed on and run the step again, or drop the run's kept writes, which runs the child again"
+    ))
 }
 
 /// The error for a kept write of child run `child` at parent node `node`
