@@ -156,10 +156,54 @@ fn required_mode_has_no_text_branch() {
     assert_eq!(auto_branches.len(), tools().len() + 1, "{}", auto.gbnf());
     assert_eq!(required_branches.len(), tools().len());
     let text = rule_body(auto.gbnf(), auto_branches.last().expect("text branch"));
-    assert!(text.starts_with(r"[^{ \t\r\n\x00]"), "{text}");
+    assert!(text.contains(r"([^{< \t\r\n\x00]"), "{text}");
     for branch in &required_branches {
-        assert!(!rule_body(required.gbnf(), branch).starts_with("[^{"));
+        assert!(!rule_body(required.gbnf(), branch).contains("[^{"));
     }
+}
+
+#[test]
+fn every_branch_may_follow_one_think_block() {
+    for mode in [ToolMode::Auto, ToolMode::Required] {
+        let grammar = tool_grammar(&tools(), mode).expect("grammar");
+        let gbnf = grammar.gbnf();
+        let branches = root_branches(gbnf);
+        let think = rule_body(gbnf, branches[0].as_str())
+            .split('?')
+            .next()
+            .expect("a think reference")
+            .to_string();
+        assert!(
+            rule_body(gbnf, &think).starts_with(r#""<think>""#),
+            "{gbnf}"
+        );
+        for branch in &branches {
+            let body = rule_body(gbnf, branch);
+            assert!(body.starts_with(&format!("{think}? ")), "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_leading_think_block_is_not_the_answer() {
+    let call = r#"{"tool":"get_weather","arguments":{"city":"Lisbon"}}"#;
+    for think in ["<think>\n\n</think>\n\n", "<think>x < 3, so call</think>", " <think></think>"] {
+        let parts = parse_reply(&format!("{think}{call}"), &tools()).expect(think);
+        assert!(
+            matches!(&parts[0], ContentPart::ToolCall { name, .. } if name == "get_weather"),
+            "{think:?}: {parts:?}"
+        );
+    }
+    let text = |reply: &str, tools: &[ToolSpec]| match &parse_reply(reply, tools).expect(reply)[..] {
+        [ContentPart::Text { text }] => text.clone(),
+        other => panic!("{reply:?}: {other:?}"),
+    };
+    assert_eq!(text("<think>\nhm\n</think>\n\nSunny.", &tools()), "Sunny.");
+    assert_eq!(text("<b>hi</b>", &tools()), "<b>hi</b>");
+    assert_eq!(text("<think>cut off", &tools()), "<think>cut off");
+    assert_eq!(text("<think></think>\n", &tools()), "<think></think>\n");
+    let bare = format!("<think></think>{call}");
+    assert_eq!(text(&bare, &[]), bare, "no tools, no stripping");
 }
 
 #[test]

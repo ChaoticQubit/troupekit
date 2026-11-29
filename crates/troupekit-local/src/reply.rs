@@ -11,7 +11,11 @@ use troupekit_core::tool::ToolSpec;
 /// Bounds memory on a runaway generation.
 pub const REPLY_MAX_BYTES: usize = 1024 * 1024;
 
-/// Turns a local model's reply into message parts. With tools, a reply
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+/// Turns a local model's reply into message parts. With tools, one
+/// leading `<think>...</think>` block is dropped first, then a reply
 /// that is exactly `{"tool":"<name>","arguments":{..}}` becomes one
 /// `ToolCall` with id `local-1`; anything else is one `Text` part.
 /// Errors: over 1 MiB, an unknown tool, or a malformed call object.
@@ -22,6 +26,7 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
             text.len()
         )));
     }
+    let text = if tools.is_empty() { text } else { answer_of(text) };
     let text_part = || {
         vec![ContentPart::Text {
             text: text.to_string(),
@@ -69,6 +74,33 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
         name: name.clone(),
         arguments: arguments.clone(),
     }])
+}
+
+/// The answer in a reply a tool turn produced: what follows one leading
+/// `<think>...</think>` block when the block is closed and something
+/// follows it, else the whole reply. Input: the reply. Output: a slice.
+pub(crate) fn answer_of(text: &str) -> &str {
+    match after_think(text) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => text,
+    }
+}
+
+/// Splits one leading `<think>...</think>` block, the reasoning a
+/// thinking model such as Qwen3 writes first, off a reply. Input: the
+/// reply. Output: what follows the block, start-trimmed, or `None` when
+/// the reply does not open with a closed block.
+pub(crate) fn after_think(text: &str) -> Option<&str> {
+    let body = text.trim_start().strip_prefix(THINK_OPEN)?;
+    let end = body.find(THINK_CLOSE)?;
+    Some(body[end + THINK_CLOSE.len()..].trim_start())
+}
+
+/// Tells whether `head`, a start-trimmed reply so far, may still become
+/// or already opens an unclosed `<think>` block. Input: the reply so far.
+/// Output: true while a stream must wait to see the answer.
+pub(crate) fn opens_think(head: &str) -> bool {
+    THINK_OPEN.starts_with(head) || (head.starts_with(THINK_OPEN) && after_think(head).is_none())
 }
 
 /// The top-level members of one JSON object, in source order with

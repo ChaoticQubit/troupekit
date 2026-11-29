@@ -1,6 +1,6 @@
 use crate::error::LocalError;
 use crate::model::{ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, LocalModel};
-use crate::reply::parse_reply;
+use crate::reply::{after_think, answer_of, opens_think, parse_reply};
 use crate::tools::{request_grammar, turn_prompt, ToolMode};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -435,6 +435,7 @@ fn server(e: LocalError) -> ProviderError {
 struct TextGate {
     buffer: String,
     state: GateState,
+    tools: bool,
 }
 
 #[derive(PartialEq)]
@@ -448,6 +449,7 @@ impl TextGate {
     fn new(tools: bool, hold_all: bool) -> Self {
         Self {
             buffer: String::new(),
+            tools,
             state: match (tools, hold_all) {
                 (_, true) => GateState::Held,
                 (true, false) => GateState::Deciding,
@@ -464,16 +466,24 @@ impl TextGate {
                 None
             }
             GateState::Deciding => {
+                assert!(self.tools, "only a turn with tools decides");
                 self.buffer.push_str(piece);
-                match self.buffer.trim_start().chars().next() {
+                let head = self.buffer.trim_start();
+                let answer = after_think(head);
+                if answer.is_none() && opens_think(head) {
+                    return None;
+                }
+                match answer.unwrap_or(head).chars().next() {
                     None => None,
                     Some('{') => {
                         self.state = GateState::Held;
                         None
                     }
                     Some(_) => {
+                        let out = answer.map(str::to_string);
                         self.state = GateState::Text;
-                        Some(std::mem::take(&mut self.buffer))
+                        let buffered = std::mem::take(&mut self.buffer);
+                        Some(out.unwrap_or(buffered))
                     }
                 }
             }
@@ -484,6 +494,10 @@ impl TextGate {
         let held = self.state != GateState::Text;
         self.state = GateState::Text;
         let text = std::mem::take(&mut self.buffer);
+        let text = match self.tools {
+            true => answer_of(&text).to_string(),
+            false => text,
+        };
         (held && !text.is_empty()).then_some(text)
     }
 }

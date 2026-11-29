@@ -246,6 +246,50 @@ async fn tools_add_the_tool_prompt_and_parse_a_call() {
         .any(|d| matches!(d, Delta::ToolCallArgs { .. })));
 }
 
+fn streamed_text(deltas: &[Delta]) -> String {
+    deltas
+        .iter()
+        .filter_map(|d| match d {
+            Delta::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_think_block_before_a_call_still_calls_the_tool() {
+    let model = Arc::new(Scripted::new(
+        "<think>\n\n</think>\n\n{\"tool\":\"get_weather\",\"arguments\":{\"city\":\"Lisbon\"}}",
+    ));
+    let mut req = CompletionRequest::user("weather?", 64);
+    req.tools = vec![weather()];
+    let (resp, deltas) = both(&chat(model), &req).await;
+    assert_eq!(resp.stop, StopReason::ToolUse);
+    assert!(
+        matches!(&resp.message.parts[0], ContentPart::ToolCall { name, .. } if name == "get_weather"),
+        "{:?}",
+        resp.message.parts
+    );
+    assert_eq!(streamed_text(&deltas), "", "no text before a tool call");
+}
+
+#[tokio::test]
+async fn a_think_block_before_text_is_left_out_of_the_answer() {
+    for (reply, answer) in [
+        ("<think>\nhm\n</think>\n\nSunny, 21 C.", "Sunny, 21 C."),
+        ("<b>Sunny</b>", "<b>Sunny</b>"),
+        ("<think>cut off", "<think>cut off"),
+        ("  Sunny.", "  Sunny."),
+    ] {
+        let mut req = CompletionRequest::user("weather?", 64);
+        req.tools = vec![weather()];
+        let (resp, deltas) = both(&chat(Arc::new(Scripted::new(reply))), &req).await;
+        assert_eq!(resp.stop, StopReason::EndTurn, "{reply:?}");
+        assert_eq!(resp.message.text_content(), answer, "{reply:?}");
+        assert_eq!(streamed_text(&deltas), answer, "{reply:?}");
+    }
+}
+
 #[tokio::test]
 async fn stream_and_complete_return_the_same_response() {
     let model = Arc::new(Scripted::new("Hello there, friend."));

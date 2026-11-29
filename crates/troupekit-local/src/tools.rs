@@ -4,7 +4,8 @@ use serde_json::Value;
 use troupekit_core::tool::ToolSpec;
 
 const MAX_TOOLS: usize = 64;
-const TEXT_RULE: &str = r"[^{ \t\r\n\x00] [^\x00]*";
+const TEXT_RULE: &str = r"[^{< \t\r\n\x00] [^\x00]*";
+const THINK_RULE: &str = r#""<think>" ([^<\x00] | "<" [^/\x00])* "</think>" [ \t\r\n]*"#;
 const ARGUMENT_ONLY: [&str; 4] = [
     "minLength",
     "minProperties",
@@ -62,8 +63,9 @@ pub(crate) fn turn_prompt(tools: &[ToolSpec], mode: ToolMode, output: Option<&Va
 
 /// Builds the grammar for a turn with tools: one root branch per tool,
 /// `{"tool":"<name>","arguments":<schema>}`, plus a plain-text branch in
-/// `ToolMode::Auto`. Errors: no tools, more than 64, a schema whose root
-/// is not `type: "object"`, or one the converter refuses.
+/// `ToolMode::Auto` that cannot open with `{` or `<`. Each branch may
+/// follow one `<think>...</think>` block, as a thinking model writes.
+/// Errors: no tools, more than 64, a root schema not `type: "object"`.
 pub fn tool_grammar(tools: &[ToolSpec], mode: ToolMode) -> Result<Grammar, LocalError> {
     turn_grammar(tools, mode, None)
 }
@@ -107,6 +109,7 @@ fn turn_grammar(
         )));
     }
     let mut builder = GbnfBuilder::new();
+    let think = builder.rule(THINK_RULE.to_string())?;
     let mut branches = Vec::with_capacity(tools.len() + 1);
     for tool in tools {
         let fail = |e: LocalError| LocalError::Grammar(format!("tool {:?}: {e}", tool.name));
@@ -120,7 +123,7 @@ fn turn_grammar(
             .map_err(fail)?;
         let name = serde_json::to_string(&tool.name).expect("a string serializes");
         let body = format!(
-            r#""{{" ws "\"tool\"" ws ":" ws {} ws "," ws "\"arguments\"" ws ":" ws {arguments} ws "}}""#,
+            r#"{think}? "{{" ws "\"tool\"" ws ":" ws {} ws "," ws "\"arguments\"" ws ":" ws {arguments} ws "}}""#,
             literal(&name)
         );
         branches.push(builder.rule(body)?);
@@ -137,7 +140,7 @@ fn turn_grammar(
                 builder.schema(schema)?
             }
         };
-        branches.push(builder.rule(last)?);
+        branches.push(builder.rule(format!("{think}? ({last})"))?);
     }
     assert_eq!(
         branches.len(),
