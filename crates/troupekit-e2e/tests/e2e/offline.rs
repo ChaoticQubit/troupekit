@@ -52,7 +52,7 @@ async fn local_agent_answers_offline() {
         return row.skip();
     };
     let outcome = Agent::new("pocket")
-        .instructions("Reply with one short greeting.")
+        .instructions("Reply with one short greeting. /no_think")
         .max_tokens(32)
         .local(path)
         .run_with("Hello!")
@@ -77,7 +77,7 @@ async fn private_agent_stays_on_device_without_a_key() {
         return row.skip();
     };
     let text = Agent::new("vault")
-        .instructions("Reply with one short greeting.")
+        .instructions("Reply with one short greeting. /no_think")
         .model("anthropic/claude-haiku-5-5")
         .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
         .max_tokens(32)
@@ -146,7 +146,7 @@ async fn route_falls_back_to_local_when_offline() {
     .expect("policy");
     let network = NetworkState::new();
     network.set(Some(false));
-    let router = Agent::new("router").instructions("Reply with one short greeting.");
+    let router = Agent::new("router").instructions("Reply with one short greeting. /no_think");
     let sink = Arc::new(MemorySink::new(10_000));
     let outcome = ANTHROPIC
         .agent(router, &spend)
@@ -206,7 +206,7 @@ async fn offline_routed_run_reports_no_cost() {
     network.set(Some(false));
     let outcome = ANTHROPIC
         .agent(
-            Agent::new("router").instructions("Reply with one short greeting."),
+            Agent::new("router").instructions("Reply with one short greeting. /no_think"),
             &spend,
         )
         .max_tokens(32)
@@ -231,7 +231,7 @@ async fn local_graph_pipeline_finishes() {
         return row.skip();
     };
     let writer = Agent::new("writer")
-        .instructions("Repeat the text back.")
+        .instructions("Repeat the text back. /no_think")
         .max_tokens(32)
         .local(path);
     let dir = tempfile::tempdir().expect("temp dir");
@@ -279,7 +279,7 @@ async fn local_knowledge_agent_answers() {
         .store(dir.path().join("kb.db"))
         .local_embedder(embed);
     let text = Agent::new("clerk")
-        .instructions("Answer from the documents.")
+        .instructions("Answer from the documents. /no_think")
         .max_tokens(48)
         .knowledge(knowledge)
         .local(chat)
@@ -340,7 +340,7 @@ async fn catalog_worker() {
         return;
     }
     let text = Agent::new("pocket")
-        .instructions("Reply with one short greeting.")
+        .instructions("Reply with one short greeting. /no_think")
         .max_tokens(32)
         .local(CATALOG_ID)
         .download(true)

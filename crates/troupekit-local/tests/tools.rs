@@ -187,23 +187,31 @@ fn every_branch_may_follow_one_think_block() {
 #[test]
 fn a_leading_think_block_is_not_the_answer() {
     let call = r#"{"tool":"get_weather","arguments":{"city":"Lisbon"}}"#;
-    for think in ["<think>\n\n</think>\n\n", "<think>x < 3, so call</think>", " <think></think>"] {
+    for think in [
+        "<think>\n\n</think>\n\n",
+        "<think>x < 3, so call</think>",
+        " <think></think>",
+    ] {
         let parts = parse_reply(&format!("{think}{call}"), &tools()).expect(think);
         assert!(
             matches!(&parts[0], ContentPart::ToolCall { name, .. } if name == "get_weather"),
             "{think:?}: {parts:?}"
         );
     }
-    let text = |reply: &str, tools: &[ToolSpec]| match &parse_reply(reply, tools).expect(reply)[..] {
+    let text = |reply: &str, tools: &[ToolSpec]| match &parse_reply(reply, tools).expect(reply)[..]
+    {
         [ContentPart::Text { text }] => text.clone(),
         other => panic!("{reply:?}: {other:?}"),
     };
     assert_eq!(text("<think>\nhm\n</think>\n\nSunny.", &tools()), "Sunny.");
     assert_eq!(text("<b>hi</b>", &tools()), "<b>hi</b>");
-    assert_eq!(text("<think>cut off", &tools()), "<think>cut off");
-    assert_eq!(text("<think></think>\n", &tools()), "<think></think>\n");
+    assert_eq!(text("<think></think>\n", &tools()), "");
     let bare = format!("<think></think>{call}");
-    assert_eq!(text(&bare, &[]), bare, "no tools, no stripping");
+    assert_eq!(text(&bare, &[]), call, "no tools: stripped, still text");
+    for tools in [vec![], tools()] {
+        let err = parse_reply(" <think>cut off", &tools).expect_err("no answer");
+        assert!(matches!(err, LocalError::Decode(_)), "{err:?}");
+    }
 }
 
 #[test]

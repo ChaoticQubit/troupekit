@@ -14,11 +14,12 @@ pub const REPLY_MAX_BYTES: usize = 1024 * 1024;
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
-/// Turns a local model's reply into message parts. With tools, one
-/// leading `<think>...</think>` block is dropped first, then a reply
+/// Turns a local model's reply into message parts. One leading
+/// `<think>...</think>` block is dropped first; with tools, a reply
 /// that is exactly `{"tool":"<name>","arguments":{..}}` becomes one
 /// `ToolCall` with id `local-1`; anything else is one `Text` part.
-/// Errors: over 1 MiB, an unknown tool, or a malformed call object.
+/// Errors: over 1 MiB, a reply that ends inside its `<think>` block,
+/// an unknown tool, or a malformed call object.
 pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, LocalError> {
     if text.len() > REPLY_MAX_BYTES {
         return Err(LocalError::Decode(format!(
@@ -26,7 +27,12 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
             text.len()
         )));
     }
-    let text = if tools.is_empty() { text } else { answer_of(text) };
+    if unclosed_think(text) {
+        return Err(LocalError::Decode(
+            "local reply ends inside its <think> block, so it holds no answer".into(),
+        ));
+    }
+    let text = answer_of(text);
     let text_part = || {
         vec![ContentPart::Text {
             text: text.to_string(),
@@ -76,14 +82,18 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
     }])
 }
 
-/// The answer in a reply a tool turn produced: what follows one leading
-/// `<think>...</think>` block when the block is closed and something
-/// follows it, else the whole reply. Input: the reply. Output: a slice.
+/// The answer in a local reply: what follows one leading closed
+/// `<think>...</think>` block, start-trimmed and possibly empty, else
+/// the whole reply. Input: the reply. Output: a slice of it.
 pub(crate) fn answer_of(text: &str) -> &str {
-    match after_think(text) {
-        Some(rest) if !rest.is_empty() => rest,
-        _ => text,
-    }
+    after_think(text).unwrap_or(text)
+}
+
+/// Tells whether a finished reply opens a `<think>` block it never
+/// closes, as when the output cap cuts the reasoning short. Input: the
+/// whole reply. Output: true when the reply holds no answer at all.
+pub(crate) fn unclosed_think(text: &str) -> bool {
+    text.trim_start().starts_with(THINK_OPEN) && after_think(text).is_none()
 }
 
 /// Splits one leading `<think>...</think>` block, the reasoning a

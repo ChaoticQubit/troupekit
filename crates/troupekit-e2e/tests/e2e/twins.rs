@@ -33,7 +33,7 @@ fn gguf() -> Option<PathBuf> {
 /// Input: the model file. Output: the builder.
 fn pocket(path: &Path) -> Agent {
     Agent::new("pocket")
-        .instructions("Reply with one short greeting.")
+        .instructions("Reply with one short greeting. /no_think")
         .max_tokens(32)
         .local(path.to_path_buf())
 }
@@ -268,11 +268,13 @@ async fn local_run_on_custom_storage_finishes() {
 
 static TWIN_CLUES: AtomicUsize = AtomicUsize::new(0);
 
-/// Returns the next clue of an endless hunt.
+/// Returns the next clue of an endless hunt. The clue ends with
+/// `/no_think` because Qwen3 reads its soft switch from the latest user
+/// turn, and a tool result is rendered as one.
 #[tool]
 fn twin_clue() -> String {
     let n = TWIN_CLUES.fetch_add(1, Ordering::SeqCst) + 1;
-    format!("Clue {n}: not done yet, call twin_clue again.")
+    format!("Clue {n}: not done yet, call twin_clue again. /no_think")
 }
 
 #[tokio::test]
@@ -288,7 +290,7 @@ async fn max_turns_stops_a_local_tool_loop() {
     let failed = Agent::new("hunter")
         .instructions("Call twin_clue. Whenever it says not done, call it again. /no_think")
         .tool(twin_clue)
-        .max_tokens(64)
+        .max_tokens(512)
         .max_turns(2)
         .local(path)
         .run_with("Start the hunt.")

@@ -1,6 +1,6 @@
 use crate::error::LocalError;
 use crate::model::{ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, LocalModel};
-use crate::reply::{after_think, answer_of, opens_think, parse_reply};
+use crate::reply::{after_think, answer_of, opens_think, parse_reply, unclosed_think};
 use crate::tools::{request_grammar, turn_prompt, ToolMode};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,12 +203,14 @@ impl LocalChat {
             for part in &message.parts {
                 match part {
                     ContentPart::Text { text } => lines.push(text.clone()),
-                    ContentPart::ToolCall { name, arguments, .. } => {
-                        lines.push(serde_json::json!({ "tool": name, "arguments": arguments }).to_string())
-                    }
-                    ContentPart::ToolResult { content, is_error, .. } => {
-                        lines.push(tool_response(content, *is_error))
-                    }
+                    ContentPart::ToolCall {
+                        name, arguments, ..
+                    } => lines.push(
+                        serde_json::json!({ "tool": name, "arguments": arguments }).to_string(),
+                    ),
+                    ContentPart::ToolResult {
+                        content, is_error, ..
+                    } => lines.push(tool_response(content, *is_error)),
                     ContentPart::Image { .. } => {
                         return Err(ProviderError::new(
                             ProviderErrorKind::BadRequest,
@@ -270,6 +272,7 @@ impl LocalChat {
         let mut gate = TextGate::new(!req.tools.is_empty(), hold_all);
         let generation = self.generate(prompt, params, &mut gate, on_delta).await?;
         self.check_confidence(&generation)?;
+        check_answered(&generation, max_tokens, !req.tools.is_empty())?;
         let call_id = next_call_id(&req.messages);
         let parts: Vec<ContentPart> = parse_reply(generation.text(), &req.tools)
             .map_err(server)?
@@ -441,6 +444,45 @@ fn tool_response(content: &str, is_error: bool) -> String {
     format!("<tool_response>\n{prefix}{body}\n{TOOL_RESPONSE_CLOSE}")
 }
 
+/// Refuses a local reply that holds no answer: one that ends inside its
+/// `<think>` block, or one the output cap cut before any answer text or
+/// inside a tool call. A seeded local run would repeat the same cut, so
+/// the error is a `Decode`, which no retry repeats. Input: the
+/// generation, the cap and whether the turn offered tools.
+fn check_answered(
+    generation: &Generation,
+    max_tokens: usize,
+    tools: bool,
+) -> Result<(), ProviderError> {
+    let text = generation.text();
+    let used = generation.tokens();
+    let refuse = |what: &str| {
+        Err(ProviderError::new(
+            ProviderErrorKind::Decode,
+            format!(
+                "local reply {what} after {used} of {max_tokens} output tokens, so it holds no answer; raise max_tokens"
+            ),
+        ))
+    };
+    if unclosed_think(text) {
+        return refuse("ended inside its <think> block");
+    }
+    if generation.stop() != GenStop::MaxTokens {
+        return Ok(());
+    }
+    let answer = answer_of(text).trim_start();
+    if answer.is_empty() {
+        return refuse("was cut by the output cap before any answer text");
+    }
+    if tools
+        && answer.starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(answer.trim_end()).is_err()
+    {
+        return refuse("was cut by the output cap inside a tool call");
+    }
+    Ok(())
+}
+
 fn server(e: LocalError) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Server, e.to_string())
 }
@@ -463,10 +505,9 @@ impl TextGate {
         Self {
             buffer: String::new(),
             tools,
-            state: match (tools, hold_all) {
-                (_, true) => GateState::Held,
-                (true, false) => GateState::Deciding,
-                (false, false) => GateState::Text,
+            state: match hold_all {
+                true => GateState::Held,
+                false => GateState::Deciding,
             },
         }
     }
@@ -479,7 +520,6 @@ impl TextGate {
                 None
             }
             GateState::Deciding => {
-                assert!(self.tools, "only a turn with tools decides");
                 self.buffer.push_str(piece);
                 let head = self.buffer.trim_start();
                 let answer = after_think(head);
@@ -488,7 +528,7 @@ impl TextGate {
                 }
                 match answer.unwrap_or(head).chars().next() {
                     None => None,
-                    Some('{') => {
+                    Some('{') if self.tools => {
                         self.state = GateState::Held;
                         None
                     }
@@ -507,10 +547,7 @@ impl TextGate {
         let held = self.state != GateState::Text;
         self.state = GateState::Text;
         let text = std::mem::take(&mut self.buffer);
-        let text = match self.tools {
-            true => answer_of(&text).to_string(),
-            false => text,
-        };
+        let text = answer_of(&text).to_string();
         (held && !text.is_empty()).then_some(text)
     }
 }
