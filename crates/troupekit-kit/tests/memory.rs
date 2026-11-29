@@ -264,6 +264,30 @@ async fn failed_documents_fail_build_unless_allowed() {
 }
 
 #[tokio::test]
+async fn emptied_folder_fails_build_unless_remove_all_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = docs(dir.path());
+    let reader = |allow: bool| {
+        Agent::new("reader")
+            .instructions("Read.")
+            .model("fake/m")
+            .model_client(echo_user_text())
+            .knowledge(
+                Knowledge::dir(&docs)
+                    .store(dir.path().join("kb.db"))
+                    .embedder(Arc::new(HashingEmbedder::new(32)))
+                    .allow_remove_all(allow),
+            )
+    };
+    reader(false).build().await.unwrap();
+    std::fs::remove_file(docs.join("refunds.md")).unwrap();
+    let text = build_error(reader(false)).await.to_string();
+    assert!(text.contains("with_allow_remove_all(true)"), "{text}");
+    let built = reader(true).build().await.unwrap();
+    assert_eq!(built.persona().tools, ["search_knowledge".to_string()]);
+}
+
+#[tokio::test]
 async fn knowledge_text_is_fenced_external() {
     let dir = tempfile::tempdir().unwrap();
     let knowledge = Knowledge::from(docs(dir.path()))

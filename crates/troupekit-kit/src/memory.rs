@@ -205,7 +205,8 @@ async fn open_knowledge(
     let settings = IngestSettings::default()
         .with_scope(k.index.clone())
         .with_chunk(k.chunk)
-        .with_load(k.load.clone());
+        .with_load(k.load.clone())
+        .with_allow_remove_all(k.allow_remove_all);
     let report = ingest_dir(&vectors, embedder.as_ref(), &k.dir, &settings).await?;
     if !report.failed.is_empty() && !k.allow_failed {
         return Err(KitError::config(name, failed_message(&report.failed)));
