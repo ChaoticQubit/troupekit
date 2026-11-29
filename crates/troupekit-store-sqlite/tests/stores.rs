@@ -173,7 +173,7 @@ async fn state_above_the_setting_is_rejected() {
     };
     let err = s.save(big).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_state_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_state_bytes")),
         "{err:?}"
     );
     assert!(s.latest(run).await.unwrap().is_none());
@@ -194,7 +194,7 @@ async fn history_above_the_setting_is_rejected() {
     save_steps(&s, run, 0..=2).await;
     let err = s.history(run).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_history_steps")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_history_steps")),
         "{err:?}"
     );
     s.prune(run, 2).await.unwrap();
@@ -400,7 +400,7 @@ async fn blob_above_the_setting_is_rejected() {
     b.put("old", vec![1]).await.unwrap();
     let err = b.put("old", vec![0; 9]).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_blob_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_blob_bytes")),
         "{err:?}"
     );
     assert_eq!(b.get("old").await.unwrap(), vec![1]);
@@ -553,7 +553,7 @@ async fn state_too_deep_to_read_back_is_rejected() {
         };
         let err = s.save(deep).await.unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(s.latest(run).await.unwrap(), Some(cp(run, 0)));
@@ -590,7 +590,7 @@ async fn message_too_deep_to_read_back_is_rejected() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(m.read("log").await.unwrap(), vec![first.clone()]);

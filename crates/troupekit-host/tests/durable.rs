@@ -255,6 +255,32 @@ async fn state_edit_after_crash_keeps_the_finished_branch() {
 }
 
 #[tokio::test]
+async fn drop_kept_reruns_the_finished_branch_and_finishes() {
+    let (tools, fast, _slow) = fork_tools(first_call_waits_on(Arc::new(Notify::new())));
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let id = s.start(FORK, "g").await;
+    let crashed = s.runner().with_lease_ms(1_000);
+    let hung = tokio::time::timeout(Duration::from_millis(200), crashed.tick(TickOptions::default())).await;
+    assert!(hung.is_err(), "the fan-out step hangs in the slow tool");
+    drop(crashed);
+    wait_for_write(&s, id, "left").await;
+    let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
+    let fresh = s.runner();
+    assert_eq!(fresh.drop_kept(id).await.unwrap(), vec!["left".to_string()]);
+    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
+    assert!(node_writes(&s, id, held + 1).await.is_empty(), "the dropped write is gone");
+    s.clock.advance(1_000);
+    let report = fresh.tick(TickOptions::default()).await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let done = s.saved(id).await;
+    assert_eq!(done.status(), &GraphStatus::Done);
+    assert_joined(done.state());
+    assert_eq!(fast.lock().unwrap().len(), 2, "the dropped branch ran again");
+    assert!(fresh.drop_kept(id).await.unwrap().is_empty(), "a finished run drops nothing");
+    assert!(matches!(fresh.drop_kept(RunId::new()).await, Err(HostError::NoCheckpoint(_))));
+}
+
+#[tokio::test]
 async fn lost_lease_leaves_one_write_per_branch_and_loser_is_lost() {
     let release = Arc::new(Notify::new());
     let (tools, fast, slow) = fork_tools(first_call_waits_on(release.clone()));
@@ -318,10 +344,10 @@ async fn fork_enqueues_a_new_run_from_any_step() {
 }
 
 /// Wraps an in-memory store and fails the `save_branch` of nodes `left`
-/// and `right` with a store error, like a full disk. Every other call,
-/// the engine's own seq reserve included, goes to the wrapped store.
-/// Used to prove a failed branch write reschedules without a save.
-struct FailingBranches(Arc<InMemCheckpoints>);
+/// and `right` with the given error, a full disk or a write above a size
+/// cap. Every other call, the engine's own seq reserve included, goes to
+/// the wrapped store. Used to prove how a failed branch write is queued.
+struct FailingBranches(Arc<InMemCheckpoints>, CoreError);
 
 #[async_trait::async_trait]
 impl CheckpointStore for FailingBranches {
@@ -336,7 +362,7 @@ impl CheckpointStore for FailingBranches {
     }
     async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
         if matches!(write.node(), "left" | "right") {
-            return Err(CoreError::Store("disk full".into()));
+            return Err(self.1.clone());
         }
         self.0.save_branch(run_id, step, write).await
     }
@@ -346,11 +372,32 @@ impl CheckpointStore for FailingBranches {
 }
 
 #[tokio::test]
+async fn branch_write_above_a_cap_fails_the_job_instead_of_looping() {
+    let (tools, fast, _slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let id = s.start(FORK, "g").await;
+    let too_large = CoreError::TooLarge("branch write is 9 bytes, above max_branch_write_bytes 1".into());
+    let failing = Runner::new(s.queue.clone(), Arc::new(FailingBranches(s.checkpoints.clone(), too_large)), s.io.clone());
+    let report = failing.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains("max_branch_write_bytes"), "{:?}", report.errors);
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })), "{:?}", s.queue.job(id));
+    s.clock.advance(10_000);
+    let report = failing.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.processed, 0, "a failed job is never claimed again");
+    assert_eq!(fast.lock().unwrap().len(), 1, "the step's work ran once");
+}
+
+#[tokio::test]
 async fn branch_write_error_reschedules_without_saving() {
     let (tools, fast, slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
-    let failing = Runner::new(s.queue.clone(), Arc::new(FailingBranches(s.checkpoints.clone())), s.io.clone());
+    let failing = Runner::new(
+        s.queue.clone(),
+        Arc::new(FailingBranches(s.checkpoints.clone(), CoreError::Store("disk full".into()))),
+        s.io.clone(),
+    );
     let report = failing.tick(TickOptions::default()).await.unwrap();
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
     assert!(report.errors[0].contains("disk full"), "{:?}", report.errors);

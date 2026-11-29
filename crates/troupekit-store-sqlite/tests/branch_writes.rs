@@ -126,25 +126,25 @@ async fn oversized_branch_write_is_refused() {
         let s = SqliteStore::builder(&t.path).max_branch_write_bytes(100).open().await.unwrap();
         save_steps(&s, run, 1).await;
         let err = s.save_branch(run, 1, big.clone()).await.unwrap_err();
-        assert!(matches!(&err, CoreError::Store(m) if m.contains("max_branch_write_bytes")), "{err:?}");
+        assert!(matches!(&err, CoreError::TooLarge(m) if m.contains("max_branch_write_bytes")), "{err:?}");
         assert!(!format!("{err}").contains("xxxx"), "the error never holds the write");
         assert!(s.save_branch(run, 1, BranchWrite::new(0, "a", json!("small"))).await.unwrap());
     }
     {
         let s = SqliteStore::builder(&t.path).max_state_bytes(100).open().await.unwrap();
         let err = s.save_branch(run, 1, BranchWrite::new(1, "b", json!("x".repeat(200)))).await.unwrap_err();
-        assert!(matches!(&err, CoreError::Store(m) if m.contains("max_branch_write_bytes")), "{err:?}");
+        assert!(matches!(&err, CoreError::TooLarge(m) if m.contains("max_branch_write_bytes")), "{err:?}");
         let mut deep = json!(1);
         for _ in 0..200 {
             deep = json!([deep]);
         }
         let err = s.save_branch(run, 1, BranchWrite::new(1, "b", deep)).await.unwrap_err();
-        assert!(matches!(&err, CoreError::Store(m) if m.contains("nests deeper")), "{err:?}");
+        assert!(matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")), "{err:?}");
     }
     assert_eq!(rows(&t.path, "SELECT COUNT(*) FROM branch_write"), 1);
     for bytes in [0, 1_000_000_001] {
         let err = SqliteStore::builder(&t.path).max_branch_write_bytes(bytes).open().await.unwrap_err();
-        assert!(matches!(&err, CoreError::Store(m) if m.contains("max_branch_write_bytes")), "{err:?}");
+        assert!(matches!(&err, CoreError::TooLarge(m) if m.contains("max_branch_write_bytes")), "{err:?}");
     }
 }
 

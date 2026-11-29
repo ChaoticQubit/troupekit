@@ -124,7 +124,8 @@ impl Runner {
     /// Processes one claimed `lease`: restore with its kept branch writes,
     /// step durably (timed as active work, or stopped once over its time
     /// limit), save when it moved, then queue the outcome. A conflict
-    /// returns `Lost`; store errors reschedule after one second, unsaved.
+    /// returns `Lost`; backend store errors reschedule after one second,
+    /// unsaved; an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         match self.checkpoints.latest(lease.run_id).await {
             Ok(Some(_)) => {}
@@ -194,11 +195,20 @@ impl Runner {
         self.step_failed(lease, e.into()).await
     }
 
+    /// Queues the outcome of a failed step or store call `e` on `lease`: a
+    /// backend error a retry can fix reschedules the job after one second;
+    /// any other error, such as a kept write refused or a value above a
+    /// store cap, fails the job, since every attempt would fail the same
+    /// way and run the step's paid work again. Returns the error.
     async fn step_failed(&self, lease: &Lease, e: GraphError) -> HostError {
-        let _ = self
-            .queue
-            .reschedule(lease, self.now() + STORE_RETRY_MS)
-            .await;
+        if matches!(&e, GraphError::Store(CoreError::Store(_))) {
+            let _ = self
+                .queue
+                .reschedule(lease, self.now() + STORE_RETRY_MS)
+                .await;
+        } else {
+            let _ = self.queue.fail(lease, &e.to_string()).await;
+        }
         e.into()
     }
 
@@ -276,6 +286,22 @@ impl Runner {
         let mut run = self.load(run_id).await?;
         run.update_state(key, value, as_node)?;
         self.save_and_enqueue(&run).await
+    }
+
+    /// Restores `run_id` without the kept branch results its next step
+    /// would apply, for a run whose job failed because a kept write is
+    /// refused on every attempt, then saves it and enqueues it now. The
+    /// dropped branches run again, so their side effects can repeat.
+    /// Returns the node of each dropped result; nothing changes when empty.
+    pub async fn drop_kept(&self, run_id: RunId) -> Result<Vec<String>, HostError> {
+        if self.checkpoints.latest(run_id).await?.is_none() {
+            return Err(HostError::NoCheckpoint(run_id));
+        }
+        let (run, dropped) = GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
+        if !dropped.is_empty() {
+            self.save_and_enqueue(&run).await?;
+        }
+        Ok(dropped)
     }
 
     /// Replaces the limits of `run_id` with `limits`, resumes its budget

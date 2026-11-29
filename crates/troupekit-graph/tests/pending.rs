@@ -811,6 +811,39 @@ async fn edit_of_a_key_a_kept_result_writes_is_refused() {
     run.update_state("seed", json!("edited"), None).unwrap();
 }
 
+#[tokio::test]
+async fn kept_write_refused_on_every_restore_has_an_escape() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    run.step_durable(&io, &store).await.unwrap();
+    let kept = store.take(id, 2, 0);
+    assert_eq!(kept.node(), "a");
+    store.put(id, 2, BranchWrite::new(0, "h", kept.write().clone()));
+    for attempt in 0..2 {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        let err = run.step_durable(&io, &store).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Checkpoint(m) if m.contains("`h`")),
+            "attempt {attempt}: {err}"
+        );
+    }
+    let (mut run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["h".to_string()]);
+    assert_eq!(run.steps(), 2, "the step moves past the dropped writes");
+    assert!(run.kept_writes_from() > 2);
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!("yes")).unwrap();
+    let mut run = restart(&store, &run).await;
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 2, "a dropped result runs again");
+    assert_eq!(state["y"], json!("yes"));
+    let (_, none) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert!(none.is_empty(), "a finished run drops nothing");
+}
+
 const HUMAN_FIRST: &str = "name = 'first'\nstart = 's'\n[state]\nseed = 'string'\nok = 'bool'\nx = 'string'\ny = 'string'\nc = 'string?'\nd = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 's'\nwrites = 'c'\n[[nodes]]\nid = 'd'\nkind = 'tool'\ntool = 's'\nwrites = 'd'\n[[nodes]]\nid = 'jh'\nkind = 'join'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'h'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'h'\nto = 'c'\n[[edges]]\nfrom = 'h'\nto = 'd'\n[[edges]]\nfrom = 'c'\nto = 'jh'\n[[edges]]\nfrom = 'd'\nto = 'jh'\n[[edges]]\nfrom = 'jh'\nto = 'j'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
 
 #[tokio::test]

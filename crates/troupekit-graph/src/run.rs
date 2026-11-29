@@ -1312,6 +1312,38 @@ impl GraphRun {
         Ok(run)
     }
 
+    /// Restores run `run_id` as `restore` does, then drops every kept
+    /// branch result it would apply, for a run whose next `step_durable`
+    /// refuses a kept write with `GraphError::Checkpoint` on every attempt.
+    /// The dropped branches run again, with new idempotency keys, so their
+    /// side effects can repeat: the operator's choice over a stuck run.
+    /// The step moves on by one, so the dropped writes are never read
+    /// again; save the run, then `drop_branch_writes`. Returns the run and
+    /// the node of each dropped result, empty when nothing was kept.
+    pub async fn restore_dropping_kept(
+        store: &dyn CheckpointStore,
+        run_id: RunId,
+    ) -> Result<(GraphRun, Vec<String>), GraphError> {
+        let mut run = GraphRun::restore(store, run_id).await?;
+        if matches!(run.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
+            return Ok((run, Vec::new()));
+        }
+        let Some(marks) = run.marks.take() else {
+            return Ok((run, Vec::new()));
+        };
+        let next = run.steps + 1;
+        assert_eq!(marks.step, next, "restore marks the step after the checkpoint");
+        let dropped: Vec<String> = marks.done.into_keys().map(|slot| slot.node).collect();
+        if let Some(r) = run.reserve.as_mut().filter(|r| r.step == next) {
+            r.step += 1;
+        }
+        run.recovered.clear();
+        run.steps = next;
+        run.status = GraphStatus::Queued;
+        assert!(run.kept_writes_from() > next, "no dropped write is read again");
+        Ok((run, dropped))
+    }
+
     async fn step_with(
         &mut self,
         io: &dyn GraphIo,
