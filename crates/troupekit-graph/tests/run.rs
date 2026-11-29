@@ -1373,6 +1373,26 @@ async fn tool_node_emits_tool_span() {
 }
 
 #[tokio::test]
+async fn tool_error_result_marks_the_tool_span_failed() {
+    let (f, w) = tool_only("x", "string", ToolOutput::error("boom"));
+    let mut run = GraphRun::new(w, Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    let (tracer, sink) = traced();
+    tracer.in_scope(drive(&mut run, &f.io)).await;
+    drop(tracer);
+    let records = trace_records(&sink);
+    let tool = named(&records, "tool.call");
+    assert_eq!(tool.len(), 1);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == tool[0]["span"])
+        .unwrap();
+    assert_eq!(end["ok"], false, "{end}");
+    assert_eq!(end["fields"]["is_error"], true);
+}
+
+#[tokio::test]
 async fn max_steps_law_event_is_emitted() {
     let mut tools = ToolRegistry::new();
     tools

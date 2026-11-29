@@ -411,7 +411,7 @@ impl GraphRun {
             return Err(bad("a checkpoint never holds a running step".into()));
         }
         if let Some(saved) = &run.trace {
-            saved.spec().map_err(bad)?;
+            saved.check_loaded().map_err(bad)?;
         }
         for b in &run.branches {
             if let At::Agent { run: agent, .. } = &b.at {
@@ -572,14 +572,17 @@ impl GraphRun {
     /// Runs one step: one unit of work (one agent step or one tool call)
     /// for every branch that can work, concurrently, with control nodes
     /// resolved before and after. Waiting and final runs change nothing.
-    /// With a trace spec the step nests in the active scope, or writes its file.
+    /// With a trace spec the step nests in the active scope, keeping content
+    /// only when both the scope and the spec keep it, or writes its file.
     pub async fn step(&mut self, io: &dyn GraphIo) -> GraphOutcome {
         let working = matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         let Some(spec) = self.trace().filter(|_| working) else {
             return self.step_once(io).await;
         };
         if let Some(scope) = troupekit_trace::current() {
-            let nested = scope.nest(spec.categories(), None);
+            let content = scope.content() && spec.content();
+            let nested = scope.nest(spec.categories(), Some(content));
+            assert!(!nested.content() || scope.content());
             return nested.in_scope(self.step_once(io)).await;
         }
         match open_trace(&spec, &self.workflow.name, self.run_id) {
@@ -1020,6 +1023,9 @@ async fn call_tool(
     let result = span.instrument(call).await;
     match &result {
         Ok(out) if span.is_enabled() => {
+            if out.is_error {
+                span.fail("tool returned an error");
+            }
             span.record("is_error", out.is_error);
             span.record("output", content(out.content.as_str()));
         }

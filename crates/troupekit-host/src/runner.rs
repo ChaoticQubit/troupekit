@@ -80,6 +80,7 @@ pub struct Runner {
     io: Arc<dyn GraphIo>,
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
+    trace_content: bool,
 }
 
 impl Runner {
@@ -97,6 +98,7 @@ impl Runner {
             io,
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
+            trace_content: false,
         }
     }
 
@@ -108,6 +110,14 @@ impl Runner {
         self
     }
 
+    /// Lets runs keep content in the trace sink when their spec also asks
+    /// for it; off by default, so a workflow file cannot turn content on
+    /// for the host's sink. Input: the flag. Returns the runner.
+    pub fn with_trace_content(mut self, content: bool) -> Self {
+        self.trace_content = content;
+        self
+    }
+
     async fn step(&self, run: &mut GraphRun) -> GraphOutcome {
         let io = self.io.as_ref();
         let scope = troupekit_trace::current();
@@ -116,7 +126,7 @@ impl Runner {
         };
         let tracer = Tracer::builder()
             .categories(spec.categories())
-            .content(spec.content())
+            .content(self.trace_content && spec.content())
             .name(&run.workflow().name)
             .sink(sink.clone())
             .build();

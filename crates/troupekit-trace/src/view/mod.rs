@@ -7,7 +7,7 @@ mod parse;
 mod terminal;
 mod tree;
 
-pub use html::render_html;
+pub use html::{render_html, render_html_only};
 pub use terminal::{render_terminal, TermOptions};
 pub use tree::{FieldValue, Node, NodeKind, SpanTree};
 
@@ -19,9 +19,11 @@ use std::io::{self, BufRead, Read};
 const LINE_BYTES_MAX_DEFAULT: usize = 1024 * 1024;
 const RECORDS_MAX_DEFAULT: u64 = 1_000_000;
 const DEPTH_MAX_DEFAULT: usize = 32;
+const BYTES_MAX_DEFAULT: u64 = 256 * 1024 * 1024;
 
 /// Bounds for reading a trace file. Defaults: lines up to 1 MiB, at most
-/// 1 000 000 records, JSON nesting at most 32 levels deep.
+/// 1 000 000 records, JSON nesting at most 32 levels deep, and about
+/// 256 MiB of kept tree data (names, fields and per-node overhead).
 /// Input: `with_*` setters. Output: passed to `read_jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -29,6 +31,7 @@ pub struct ViewLimits {
     line_bytes_max: usize,
     records_max: u64,
     depth_max: usize,
+    bytes_max: u64,
 }
 
 impl Default for ViewLimits {
@@ -37,6 +40,7 @@ impl Default for ViewLimits {
             line_bytes_max: LINE_BYTES_MAX_DEFAULT,
             records_max: RECORDS_MAX_DEFAULT,
             depth_max: DEPTH_MAX_DEFAULT,
+            bytes_max: BYTES_MAX_DEFAULT,
         }
     }
 }
@@ -51,6 +55,13 @@ impl ViewLimits {
     /// Sets the most records read before stopping.
     pub fn with_records_max(mut self, records: u64) -> ViewLimits {
         self.records_max = records;
+        self
+    }
+
+    /// Sets the memory budget of the tree in bytes, at least 1; reading
+    /// stops once the kept data passes it (`SpanTree::bytes_limit_hit`).
+    pub fn with_bytes_max(mut self, bytes: u64) -> ViewLimits {
+        self.bytes_max = bytes.max(1);
         self
     }
 
@@ -124,6 +135,10 @@ pub fn read_jsonl<R: BufRead>(mut reader: R, limits: ViewLimits) -> Result<SpanT
         }
         records += 1;
         read_line(&mut tree, &line, &limits);
+        if tree.kept_bytes > limits.bytes_max {
+            tree.bytes_limit_hit = true;
+            break;
+        }
     }
     assert!(records <= limits.records_max);
     Ok(tree)

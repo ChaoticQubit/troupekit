@@ -1287,8 +1287,28 @@ async fn set_trace_accepts_an_absolute_file() {
     let spec = troupekit_trace::TraceSpec::default().with_file("/tmp/app sandbox/run.jsonl");
     run.set_trace(spec.clone());
     assert_eq!(run.trace(), Some(spec.clone()));
-    let restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
-    assert_eq!(restored.trace(), Some(spec));
+    let cp = run.checkpoint();
+    assert!(cp.state["trace"]["file"].is_null(), "a code-set absolute path is not stored");
+    let restored = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(restored.trace(), Some(troupekit_trace::TraceSpec::default()));
+}
+
+#[tokio::test]
+async fn checkpoint_with_an_outside_trace_file_is_refused() {
+    let s = setup(vec![text("hi")], PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    run.set_trace(troupekit_trace::TraceSpec::default().with_file("traces/run.jsonl"));
+    for path in ["/tmp/x.jsonl", "../x.jsonl", "traces/../../x.jsonl"] {
+        let mut cp = run.checkpoint();
+        cp.state["trace"]["file"] = serde_json::json!(path);
+        let err = AgentRun::from_checkpoint(&cp).err().expect(path);
+        assert!(matches!(err, AgentError::Checkpoint(_)), "{path}: {err}");
+    }
+    let cp = run.checkpoint();
+    assert_eq!(cp.state["trace"]["file"], "traces/run.jsonl");
+    assert!(AgentRun::from_checkpoint(&cp).is_ok());
 }
 
 struct FailingLedger;
@@ -1349,4 +1369,22 @@ async fn ledger_error_detail_stays_out_of_a_trace_without_content() {
         lines.iter().any(|l| l.contains("sk-PRIVATE-42")),
         "{lines:?}"
     );
+}
+
+#[tokio::test]
+async fn step_keeps_content_only_when_scope_and_spec_both_keep_it() {
+    for (scope, spec, kept) in [(true, false, false), (false, true, false), (true, true, true)] {
+        let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
+        let (tracer, sink) = traced(scope);
+        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
+            .await
+            .unwrap();
+        run.set_trace(troupekit_trace::TraceSpec::default().with_content(spec));
+        tracer.in_scope(run_to_end(&mut run, &s.io)).await;
+        drop(tracer);
+        let records = trace_records(&sink);
+        let tool = starts(&records, "tool.call")[0];
+        let args = &tool["fields"]["args"];
+        assert_eq!(args.is_string(), kept, "scope {scope}, spec {spec}: {args}");
+    }
 }
