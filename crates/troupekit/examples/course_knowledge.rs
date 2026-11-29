@@ -24,7 +24,10 @@ async fn helpdesk(docs: &Path, db: &Path) -> Result<BuiltAgent, KitError> {
                 .embedder(Arc::new(HashingEmbedder::new(256))),
         )
         .max_turns(4)
-        .limits(Limits { run: Some(40_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(40_000),
+            ..Limits::default()
+        })
         .build()
         .await
 }

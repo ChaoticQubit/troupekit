@@ -87,13 +87,19 @@ fn child(mode: &str, folder: &Path, run: Option<&str>) -> Result<bool, Box<dyn E
 async fn main() -> Result<(), Box<dyn Error>> {
     match std::env::var(MODE).as_deref() {
         Ok("crash") => {
-            pipeline(&dir().join("runs.db")).await?.run("durable agents").await?;
+            pipeline(&dir().join("runs.db"))
+                .await?
+                .run("durable agents")
+                .await?;
             Err("the crash child was meant to die in condense".into())
         }
         Ok("resume") => {
             let id = std::env::var(RUN)?;
             let run_id: RunId = serde_json::from_value(serde_json::Value::String(id))?;
-            let output = pipeline(&dir().join("runs.db")).await?.resume(run_id).await?;
+            let output = pipeline(&dir().join("runs.db"))
+                .await?
+                .resume(run_id)
+                .await?;
             println!("resumed: {}", output.as_str().unwrap_or_default());
             Ok(())
         }
@@ -108,7 +114,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             let log = std::fs::read_to_string(folder.path().join("steps.log"))?;
             for step in ["gather", "condense", "publish"] {
-                println!("{step} ran {} time(s)", log.lines().filter(|l| *l == step).count());
+                println!(
+                    "{step} ran {} time(s)",
+                    log.lines().filter(|l| *l == step).count()
+                );
             }
             Ok(())
         }

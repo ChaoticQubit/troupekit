@@ -18,7 +18,10 @@ async fn concierge(db: &Path, user: &str, session: &str) -> Result<BuiltAgent, K
         )
         .memory(AgentMemory::new(user, session).sqlite(db))
         .max_turns(4)
-        .limits(Limits { run: Some(30_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(30_000),
+            ..Limits::default()
+        })
         .build()
         .await
 }
@@ -31,7 +34,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("memory.db");
     let monday = concierge(&db, "ada", "monday").await?;
-    let told = monday.run("I am vegetarian and I never take flights before 9 am. Please remember that.").await?;
+    let told = monday
+        .run("I am vegetarian and I never take flights before 9 am. Please remember that.")
+        .await?;
     println!("ada, monday:\n{told}\n");
     drop(monday);
     let question = "Plan dinner and the flight for my trip to Lisbon on Friday.";

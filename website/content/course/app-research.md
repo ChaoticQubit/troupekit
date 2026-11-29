@@ -1,9 +1,9 @@
 ---
-title: Build it: a research pipeline that survives a kill
+title: Build a research pipeline that survives a kill
 description: Two agents in a checkpointed graph write a report; the process is killed between them, and a new process finishes without asking the first agent again.
 ---
 
-# Build it: a research pipeline that survives a kill
+# Build a research pipeline that survives a kill
 
 In the advanced level we killed a pipeline of plain functions. Real pipelines are made of agents, and agents are where the money and the minutes go. If a process dies after the first agent has done its work, paying for that work again is the expensive kind of waste.
 
@@ -28,7 +28,8 @@ The drafter looks the same, with its own instructions and a larger `max_tokens`.
 ```rust
 #[tool]
 fn hold(outline: String, ctx: ToolContext) -> String {
-    std::fs::write(dir().join(format!("outline-{}.txt", mode())), &outline).expect("write outline copy");
+    std::fs::write(dir().join(format!("outline-{}.txt", mode())), &outline)
+        .expect("write outline copy");
     if mode() == "crash" {
         let run_id = ctx.run_id.expect("graph steps carry their run id");
         std::fs::write(dir().join("run-id"), run_id.to_string()).expect("write run-id");
@@ -50,7 +51,10 @@ async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {
         .agent("draft", drafter())
         .step("save", save)
         .checkpoints(Storage::sqlite(db))
-        .limits(Limits { run: Some(30_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(30_000),
+            ..Limits::default()
+        })
         .build()
         .await
 }
@@ -87,4 +91,4 @@ A job that runs many agents in a row, such as research, document processing or a
 
 For hosted runs on a job queue, with workers that claim and resume runs on their own, see [Workflows and graphs](../concepts/workflows.md#hosting-runs).
 
-Next: [Build it: a spend-capped team of agents](app-team.md).
+Next: [Build a spend-capped team of agents](app-team.md).

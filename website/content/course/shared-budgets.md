@@ -20,7 +20,10 @@ async fn helper(store: Arc<SqliteStore>) -> Result<BuiltAgent, KitError> {
         .max_turns(2)
         .limits(Limits {
             run: Some(5_000),
-            user: Some(PeriodLimit { key: ADA.into(), max_usd_micros: CAP }),
+            user: Some(PeriodLimit {
+                key: ADA.into(),
+                max_usd_micros: CAP,
+            }),
             ..Limits::default()
         })
         .ledger(store)
@@ -45,7 +48,9 @@ Each turn of the loop reads ada's total from the ledger, then runs the agent onc
 
 ```rust
 Err(KitError::Paused { reason, .. }) => {
-    println!("run {run}: ada had spent {spent} of {CAP}; paused before the call: {reason:?}");
+    println!(
+        "run {run}: ada had spent {spent} of {CAP}; paused before the call: {reason:?}"
+    );
     return Ok(());
 }
 ```
@@ -68,4 +73,4 @@ Several agents can share one ledger and one key, which is how you cap a whole te
 
 This is the end of the advanced level. You can now build an agent whose runs survive a crash and whose spend is capped per user across restarts. The last level puts it all together in applications.
 
-Next: [Build it: a support agent with knowledge](app-support.md).
+Next: [Build a support agent with knowledge](app-support.md).

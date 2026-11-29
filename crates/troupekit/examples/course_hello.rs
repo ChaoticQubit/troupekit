@@ -14,7 +14,9 @@ fn explainer() {}
 /// Input: ANTHROPIC_API_KEY in the environment. Output: the answer on stdout.
 #[tokio::main]
 async fn main() -> Result<(), KitError> {
-    let answer = explainer().run("What is an agent, and when would I want one?").await?;
+    let answer = explainer()
+        .run("What is an agent, and when would I want one?")
+        .await?;
     println!("{answer}");
     Ok(())
 }

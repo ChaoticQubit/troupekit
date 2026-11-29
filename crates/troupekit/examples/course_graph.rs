@@ -28,11 +28,18 @@ async fn main() -> Result<(), KitError> {
         .step("clean", clean)
         .agent("reply", writer)
         .step("ticket", ticket)
-        .limits(Limits { run: Some(20_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(20_000),
+            ..Limits::default()
+        })
         .run_with("   my parcel   is late   and nobody answers   ")
         .await?;
     println!("ticket: {}", report.output().as_str().unwrap_or_default());
     println!("clean:  {}", report.state()["clean"]);
-    println!("steps:  {}, cost: {} millionths of a dollar", report.steps(), report.usage().cost_usd_micros);
+    println!(
+        "steps:  {}, cost: {} millionths of a dollar",
+        report.steps(),
+        report.usage().cost_usd_micros
+    );
     Ok(())
 }

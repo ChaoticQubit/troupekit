@@ -1,9 +1,9 @@
 ---
-title: Build it: an offline assistant
+title: Build an offline assistant
 description: A help assistant whose model runs on the device through llama.cpp, kept private so no request can reach a cloud model; on-device platform models are coming in 0.4.
 ---
 
-# Build it: an offline assistant
+# Build an offline assistant
 
 Every application so far sent its prompts to a hosted model. Sometimes that is not allowed, or not possible. The data is private. The app has to work on a train. Or every call costing money is the wrong deal for a feature people use all day.
 

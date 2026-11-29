@@ -7,7 +7,9 @@ fn order_status(order: String) -> Result<String, String> {
     match order.trim() {
         "A-1001" => Ok("shipped on 2026-11-20, arriving in 2 to 4 business days".to_string()),
         "A-1002" => Ok("packed and waiting for the courier".to_string()),
-        other => Err(format!("no order {other}; the number is on the confirmation email")),
+        other => Err(format!(
+            "no order {other}; the number is on the confirmation email"
+        )),
     }
 }
 
@@ -46,7 +48,11 @@ async fn main() -> Result<(), KitError> {
         "Where is order B-77?",
     ] {
         let outcome = agent.run_with(question).await?;
-        println!("> {question}\n{}\n({} model calls)\n", outcome.text(), outcome.model_calls());
+        println!(
+            "> {question}\n{}\n({} model calls)\n",
+            outcome.text(),
+            outcome.model_calls()
+        );
     }
     Ok(())
 }

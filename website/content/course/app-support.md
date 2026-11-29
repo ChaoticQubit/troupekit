@@ -1,9 +1,9 @@
 ---
-title: Build it: a support agent with knowledge
+title: Build a support agent with knowledge
 description: A support agent that answers from your help articles, remembers each customer between conversations, and stays under a per-customer spend cap.
 ---
 
-# Build it: a support agent with knowledge
+# Build a support agent with knowledge
 
 This is the first application of the course, and it is the one most teams build first: a support agent. It needs three things you have already learned, working together.
 
@@ -36,7 +36,10 @@ async fn support(desk: Desk<'_>) -> Result<BuiltAgent, KitError> {
         .max_tokens(600)
         .limits(Limits {
             run: Some(20_000),
-            user: Some(PeriodLimit { key: format!("user:{}", desk.user), max_usd_micros: USER_CAP }),
+            user: Some(PeriodLimit {
+                key: format!("user:{}", desk.user),
+                max_usd_micros: USER_CAP,
+            }),
             ..Limits::default()
         })
         .ledger(desk.ledger)
@@ -55,11 +58,23 @@ Then the pieces. `.knowledge(..)` indexes the help folder into `desk.db` and giv
 
 ```rust
 let conversations = [
-    ("monday", "Hi, I live in France. Can I still return a jacket I got three weeks ago?"),
-    ("tuesday", "How much is shipping to me, and how long does it take?"),
+    (
+        "monday",
+        "Hi, I live in France. Can I still return a jacket I got three weeks ago?",
+    ),
+    (
+        "tuesday",
+        "How much is shipping to me, and how long does it take?",
+    ),
 ];
 for (session, question) in conversations {
-    let desk = Desk { docs: &docs, db: &db, ledger: ledger.clone(), user: "ada", session };
+    let desk = Desk {
+        docs: &docs,
+        db: &db,
+        ledger: ledger.clone(),
+        user: "ada",
+        session,
+    };
     let agent = support(desk).await?;
     let outcome = agent.run_with(question).await?;
     println!("[{session}] > {question}\n{}\n", outcome.text());
@@ -85,4 +100,4 @@ The parts you would change are the ones the example keeps simple on purpose.
 - Keep the store file and the ledger file somewhere that survives deploys.
 - Turn on tracing for the first weeks, with `trace_content` off, so you can explain any answer without writing customer messages to disk.
 
-Next: [Build it: a research pipeline that survives a kill](app-research.md).
+Next: [Build a research pipeline that survives a kill](app-research.md).

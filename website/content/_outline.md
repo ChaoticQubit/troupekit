@@ -50,7 +50,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Page | File | Source example |
 |---|---|---|
 | The course | `course/index.md` | the lesson pages below |
-| Level 0: why agents, why Rust | `course/why.md` | `crates/troupekit/examples/course_hello.rs` |
+| Level 0, why agents and why Rust | `course/why.md` | `crates/troupekit/examples/course_hello.rs` |
 | Your first agent | `course/first-agent.md` | `crates/troupekit/examples/course_first_agent.rs` |
 | Tools | `course/tools.md` | `crates/troupekit/examples/course_tools.rs` |
 | Spend limits | `course/spend-limits.md` | `crates/troupekit/examples/course_spend_cap.rs` |
@@ -60,10 +60,10 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Tracing | `course/tracing.md` | `crates/troupekit/examples/course_tracing.rs` |
 | Runs that survive a kill | `course/resume.md` | `crates/troupekit/examples/course_resume.rs` |
 | Budgets across runs | `course/shared-budgets.md` | `crates/troupekit/examples/course_shared_budget.rs` |
-| Build it: a support agent with knowledge | `course/app-support.md` | `crates/troupekit/examples/course_app_support.rs` |
-| Build it: a research pipeline that survives a kill | `course/app-research.md` | `crates/troupekit/examples/course_app_research.rs` |
-| Build it: a spend-capped team of agents | `course/app-team.md` | `crates/troupekit/examples/course_app_team.rs` |
-| Build it: an offline assistant | `course/app-offline.md` | `crates/troupekit/examples/course_app_offline.rs` |
+| Build a support agent with knowledge | `course/app-support.md` | `crates/troupekit/examples/course_app_support.rs` |
+| Build a research pipeline that survives a kill | `course/app-research.md` | `crates/troupekit/examples/course_app_research.rs` |
+| Build a spend-capped team of agents | `course/app-team.md` | `crates/troupekit/examples/course_app_team.rs` |
+| Build an offline assistant | `course/app-offline.md` | `crates/troupekit/examples/course_app_offline.rs` |
 
 ## Reference
 

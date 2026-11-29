@@ -20,7 +20,10 @@ async fn helper(store: Arc<SqliteStore>) -> Result<BuiltAgent, KitError> {
         .max_turns(2)
         .limits(Limits {
             run: Some(5_000),
-            user: Some(PeriodLimit { key: ADA.into(), max_usd_micros: CAP }),
+            user: Some(PeriodLimit {
+                key: ADA.into(),
+                max_usd_micros: CAP,
+            }),
             ..Limits::default()
         })
         .ledger(store)
@@ -46,7 +49,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 outcome.usage().cost_usd_micros
             ),
             Err(KitError::Paused { reason, .. }) => {
-                println!("run {run}: ada had spent {spent} of {CAP}; paused before the call: {reason:?}");
+                println!(
+                    "run {run}: ada had spent {spent} of {CAP}; paused before the call: {reason:?}"
+                );
                 return Ok(());
             }
             Err(other) => return Err(other.into()),

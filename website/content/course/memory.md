@@ -35,7 +35,9 @@ The example plays three scenes. On Monday, ada tells the agent two things about 
 
 ```rust
 let monday = concierge(&db, "ada", "monday").await?;
-let told = monday.run("I am vegetarian and I never take flights before 9 am. Please remember that.").await?;
+let told = monday
+    .run("I am vegetarian and I never take flights before 9 am. Please remember that.")
+    .await?;
 println!("ada, monday:\n{told}\n");
 drop(monday);
 ```

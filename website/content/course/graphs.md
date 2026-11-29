@@ -38,7 +38,10 @@ let report = Graph::new("triage")
     .step("clean", clean)
     .agent("reply", writer)
     .step("ticket", ticket)
-    .limits(Limits { run: Some(20_000), ..Limits::default() })
+    .limits(Limits {
+        run: Some(20_000),
+        ..Limits::default()
+    })
     .run_with("   my parcel   is late   and nobody answers   ")
     .await?;
 ```
@@ -52,7 +55,11 @@ The spend limit sits on the graph, not on the agent. That is deliberate. An agen
 ```rust
 println!("ticket: {}", report.output().as_str().unwrap_or_default());
 println!("clean:  {}", report.state()["clean"]);
-println!("steps:  {}, cost: {} millionths of a dollar", report.steps(), report.usage().cost_usd_micros);
+println!(
+    "steps:  {}, cost: {} millionths of a dollar",
+    report.steps(),
+    report.usage().cost_usd_micros
+);
 ```
 
 `output()` is what the last node wrote. `state()` keeps the output of every node by its id, so you can read what `clean` produced after the run has finished. `steps()` and `usage()` tell you how much work it was.

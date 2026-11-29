@@ -289,7 +289,7 @@ files = ["crates/troupekit/examples/course_hello.rs"]
 [[block]]
 page = "course/why.md"
 n = 2
-starts = "let answer = explainer().run(\"What is an agent, and when would I want one?\").await?;"
+starts = "let answer = explainer()"
 files = ["crates/troupekit/examples/course_hello.rs"]
 
 [[block]]

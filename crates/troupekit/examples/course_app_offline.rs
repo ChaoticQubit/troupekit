@@ -17,7 +17,8 @@ fn lookup(input: String) -> Result<String, String> {
         .collect();
     let mut best: Option<(usize, String)> = None;
     for entry in std::fs::read_dir(&docs).map_err(|e| e.to_string())? {
-        let text = std::fs::read_to_string(entry.map_err(|e| e.to_string())?.path()).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(entry.map_err(|e| e.to_string())?.path())
+            .map_err(|e| e.to_string())?;
         let lower = text.to_lowercase();
         let score = words.iter().filter(|w| lower.contains(w.as_str())).count();
         if best.as_ref().map_or(true, |(top, _)| score > *top) {
@@ -56,7 +57,11 @@ async fn assistant(gguf: Option<&Path>) -> Result<BuiltGraph, KitError> {
 async fn main() -> Result<(), Box<dyn Error>> {
     let gguf = std::env::var_os("TROUPEKIT_TEST_GGUF").map(PathBuf::from);
     let question = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let question = if question.trim().is_empty() { "How long do I have to return an item?".to_string() } else { question };
+    let question = if question.trim().is_empty() {
+        "How long do I have to return an item?".to_string()
+    } else {
+        question
+    };
     let graph = assistant(gguf.as_deref()).await?;
     let output = graph.run(question).await?;
     println!("{}", output.as_str().unwrap_or_default());

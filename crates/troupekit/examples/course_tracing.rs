@@ -20,7 +20,9 @@ fn stock_level(sku: String) -> Result<u32, String> {
 fn span_counts(text: &str) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for line in text.lines() {
-        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         if record["t"] == "start" {
             if let Some(name) = record["name"].as_str() {
                 *counts.entry(name.to_string()).or_insert(0) += 1;
@@ -41,12 +43,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .instructions("Answer stock questions with the stock_level tool, in one sentence.")
         .tool(stock_level)
         .max_turns(4)
-        .limits(Limits { run: Some(20_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(20_000),
+            ..Limits::default()
+        })
         .tracing(true)
         .trace_file(&path)
         .build()
         .await?;
-    let outcome = agent.run_with("Do you have SKU-7 and SKU-9 in stock?").await?;
+    let outcome = agent
+        .run_with("Do you have SKU-7 and SKU-9 in stock?")
+        .await?;
     println!("{}\n", outcome.text());
     println!("trace: {}", path.display());
     for (name, n) in span_counts(&std::fs::read_to_string(&path)?) {

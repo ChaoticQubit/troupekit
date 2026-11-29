@@ -38,7 +38,9 @@ fn outliner() -> Agent {
 fn drafter() -> Agent {
     Agent::new("drafter")
         .model(MODEL)
-        .instructions("Answer each question in two sentences, with the question as a Markdown heading.")
+        .instructions(
+            "Answer each question in two sentences, with the question as a Markdown heading.",
+        )
         .max_turns(2)
         .max_tokens(900)
 }
@@ -48,7 +50,8 @@ fn drafter() -> Agent {
 /// after the outline agent's step was checkpointed.
 #[tool]
 fn hold(outline: String, ctx: ToolContext) -> String {
-    std::fs::write(dir().join(format!("outline-{}.txt", mode())), &outline).expect("write outline copy");
+    std::fs::write(dir().join(format!("outline-{}.txt", mode())), &outline)
+        .expect("write outline copy");
     if mode() == "crash" {
         let run_id = ctx.run_id.expect("graph steps carry their run id");
         std::fs::write(dir().join("run-id"), run_id.to_string()).expect("write run-id");
@@ -60,7 +63,8 @@ fn hold(outline: String, ctx: ToolContext) -> String {
 /// Saves the drafted report as report.md in the run folder.
 #[tool]
 fn save(draft: String) -> Result<String, String> {
-    std::fs::write(dir().join("report.md"), &draft).map_err(|e| format!("could not save the report: {e}"))?;
+    std::fs::write(dir().join("report.md"), &draft)
+        .map_err(|e| format!("could not save the report: {e}"))?;
     Ok(format!("saved {} bytes to report.md", draft.len()))
 }
 
@@ -74,7 +78,10 @@ async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {
         .agent("draft", drafter())
         .step("save", save)
         .checkpoints(Storage::sqlite(db))
-        .limits(Limits { run: Some(30_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(30_000),
+            ..Limits::default()
+        })
         .build()
         .await
 }
@@ -103,14 +110,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Err("the crash child was meant to die in hold".into())
         }
         "resume" => {
-            let run_id: RunId = serde_json::from_value(serde_json::Value::String(std::env::var(RUN)?))?;
-            let output = pipeline(&dir().join("runs.db")).await?.resume(run_id).await?;
+            let run_id: RunId =
+                serde_json::from_value(serde_json::Value::String(std::env::var(RUN)?))?;
+            let output = pipeline(&dir().join("runs.db"))
+                .await?
+                .resume(run_id)
+                .await?;
             println!("resumed: {}", output.as_str().unwrap_or_default());
             Ok(())
         }
         _ => {
             let folder = tempfile::tempdir()?;
-            println!("first process finished cleanly: {}", child("crash", folder.path(), None)?);
+            println!(
+                "first process finished cleanly: {}",
+                child("crash", folder.path(), None)?
+            );
             let run = std::fs::read_to_string(folder.path().join("run-id"))?;
             if !child("resume", folder.path(), Some(&run))? {
                 return Err("the resume child failed".into());
@@ -118,7 +132,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let before = std::fs::read_to_string(folder.path().join("outline-crash.txt"))?;
             let after = std::fs::read_to_string(folder.path().join("outline-resume.txt"))?;
             println!("outline identical in both processes: {}", before == after);
-            println!("\n{}", std::fs::read_to_string(folder.path().join("report.md"))?);
+            println!(
+                "\n{}",
+                std::fs::read_to_string(folder.path().join("report.md"))?
+            );
             Ok(())
         }
     }

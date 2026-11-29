@@ -17,7 +17,10 @@ async fn explainer() -> Result<BuiltAgent, KitError> {
         .model(MODEL)
         .instructions("Explain the user's topic to a new programmer in three short sentences.")
         .max_turns(2)
-        .limits(Limits { run: Some(20_000), ..Limits::default() })
+        .limits(Limits {
+            run: Some(20_000),
+            ..Limits::default()
+        })
         .build()
         .await
 }

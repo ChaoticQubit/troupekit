@@ -44,7 +44,10 @@ async fn support(desk: Desk<'_>) -> Result<BuiltAgent, KitError> {
         .max_tokens(600)
         .limits(Limits {
             run: Some(20_000),
-            user: Some(PeriodLimit { key: format!("user:{}", desk.user), max_usd_micros: USER_CAP }),
+            user: Some(PeriodLimit {
+                key: format!("user:{}", desk.user),
+                max_usd_micros: USER_CAP,
+            }),
             ..Limits::default()
         })
         .ledger(desk.ledger)
@@ -62,11 +65,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let db = dir.path().join("support.db");
     let ledger = Arc::new(SqliteStore::open(dir.path().join("usage.db")).await?);
     let conversations = [
-        ("monday", "Hi, I live in France. Can I still return a jacket I got three weeks ago?"),
-        ("tuesday", "How much is shipping to me, and how long does it take?"),
+        (
+            "monday",
+            "Hi, I live in France. Can I still return a jacket I got three weeks ago?",
+        ),
+        (
+            "tuesday",
+            "How much is shipping to me, and how long does it take?",
+        ),
     ];
     for (session, question) in conversations {
-        let desk = Desk { docs: &docs, db: &db, ledger: ledger.clone(), user: "ada", session };
+        let desk = Desk {
+            docs: &docs,
+            db: &db,
+            ledger: ledger.clone(),
+            user: "ada",
+            session,
+        };
         let agent = support(desk).await?;
         let outcome = agent.run_with(question).await?;
         println!("[{session}] > {question}\n{}\n", outcome.text());

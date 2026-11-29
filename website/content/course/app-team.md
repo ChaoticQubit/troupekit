@@ -1,9 +1,9 @@
 ---
-title: Build it: a spend-capped team of agents
+title: Build a spend-capped team of agents
 description: Three agents work as a team in one graph, under a cap per run and a cap for the whole team across runs, counted in one SQLite ledger.
 ---
 
-# Build it: a spend-capped team of agents
+# Build a spend-capped team of agents
 
 One agent is easy to keep an eye on. A team of them is not. Three agents passing work along means three times the model calls, and a cap on each agent does not tell you what the team as a whole has spent this week. What you want is one budget for the team.
 
@@ -73,4 +73,4 @@ The first changes come back as short release notes, each with its step count and
 
 Team, crew and handoff patterns in TOML are planned for 0.5. Until then a graph of agents, as here, is how you build a team.
 
-Next: [Build it: an offline assistant](app-offline.md).
+Next: [Build an offline assistant](app-offline.md).

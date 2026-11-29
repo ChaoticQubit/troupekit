@@ -71,7 +71,10 @@ The program starts itself twice. The first child runs the pipeline and dies in `
 Ok("resume") => {
     let id = std::env::var(RUN)?;
     let run_id: RunId = serde_json::from_value(serde_json::Value::String(id))?;
-    let output = pipeline(&dir().join("runs.db")).await?.resume(run_id).await?;
+    let output = pipeline(&dir().join("runs.db"))
+        .await?
+        .resume(run_id)
+        .await?;
     println!("resumed: {}", output.as_str().unwrap_or_default());
     Ok(())
 }

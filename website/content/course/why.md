@@ -1,9 +1,9 @@
 ---
-title: Level 0: why agents, why Rust
+title: Level 0, why agents and why Rust
 description: What an LLM agent is, when you want one instead of a single prompt, and why troupekit builds agents in Rust.
 ---
 
-# Level 0: why agents, why Rust
+# Level 0, why agents and why Rust
 
 Before any code, let's be clear about what we are building and why.
 
@@ -59,7 +59,9 @@ That empty function is the whole agent. The `#[agent]` macro reads the doc comme
 Running it is one line:
 
 ```rust
-let answer = explainer().run("What is an agent, and when would I want one?").await?;
+let answer = explainer()
+    .run("What is an agent, and when would I want one?")
+    .await?;
 println!("{answer}");
 ```
 

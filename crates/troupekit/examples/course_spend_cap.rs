@@ -12,7 +12,11 @@ async fn capped(max_tokens: u32) -> Result<BuiltAgent, KitError> {
         .instructions("Answer in one sentence.")
         .max_tokens(max_tokens)
         .max_turns(2)
-        .limits(Limits { call: Some(1_000), run: Some(5_000), ..Limits::default() })
+        .limits(Limits {
+            call: Some(1_000),
+            run: Some(5_000),
+            ..Limits::default()
+        })
         .build()
         .await
 }
