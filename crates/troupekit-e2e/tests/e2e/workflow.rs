@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
+use crate::harness::{child, is_role, run_id, Mode, Spend, ANTHROPIC};
 use crate::row;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -210,11 +210,7 @@ async fn approve_across_processes(spend: &Spend, local: Option<PathBuf>) {
         .status()
         .expect("run the first worker");
     assert!(first.success(), "the first worker failed: {first}");
-    let id: RunId = std::fs::read_to_string(&out)
-        .expect("run id")
-        .trim()
-        .parse()
-        .expect("a run id");
+    let id = run_id(&std::fs::read_to_string(&out).expect("run id"));
     let paused = saved(&db, id).await;
     assert_eq!(
         paused.status(),
@@ -280,11 +276,7 @@ async fn workflow_worker() {
         drain(&troupe, io, &db, run.run_id()).await;
         return;
     }
-    let id: RunId = std::fs::read_to_string(&out)
-        .expect("run id")
-        .trim()
-        .parse()
-        .expect("a run id");
+    let id = run_id(&std::fs::read_to_string(&out).expect("run id"));
     troupe
         .runner(io.clone())
         .resume(id, "approve", json!(true))

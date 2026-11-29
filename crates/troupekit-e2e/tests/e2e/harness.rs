@@ -287,3 +287,10 @@ macro_rules! row {
         $crate::harness::Row::new($id, $test, file!(), line!(), $mode)
     };
 }
+
+/// Reads back a run id a worker saved as text, through serde, the only
+/// parse 0.3 offers. Input: the `Display` text, trimmed here. Output: the
+/// id; panics on text that is not one.
+pub fn run_id(text: &str) -> troupekit::core::ids::RunId {
+    serde_json::from_value(serde_json::Value::String(text.trim().to_string())).expect("a run id")
+}

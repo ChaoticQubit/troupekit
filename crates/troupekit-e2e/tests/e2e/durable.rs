@@ -1,8 +1,7 @@
-use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
+use crate::harness::{child, is_role, run_id, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
 use troupekit::ToolContext;
 
@@ -212,8 +211,7 @@ async fn durable_worker() {
         let _ = built.run_with("the sea").await;
         panic!("the gate should have held the run");
     }
-    let text = std::env::var("E2E_DURABLE_RUN").expect("run id");
-    let run_id: RunId = serde_json::from_value(serde_json::Value::String(text)).expect("a run id");
+    let run_id = run_id(&std::env::var("E2E_DURABLE_RUN").expect("run id"));
     let answer = built.resume(run_id).await.expect("resume finishes the run");
     std::fs::write(&out, answer.as_str().expect("a text answer")).expect("write the answer");
 }
