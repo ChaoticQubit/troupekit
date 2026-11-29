@@ -3,6 +3,11 @@
 //! so a run survives a process kill and resumes from its last saved step.
 //! `SqliteStore::vectors` opens named vector indexes in the same file.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 mod queue;
 mod schema;
 mod stores;

@@ -7,10 +7,13 @@ const ANDROID_PLATFORM: &str = "android-28";
 
 /// Everything the build script learned about its environment: features,
 /// override variables, whether the llama.cpp source and `cmake` exist,
-/// and the target triple parts. `decide` turns it into a `Plan`.
+/// and the target triple parts. `docs_rs` is set when docs.rs builds the
+/// documentation, where no native library is needed or reachable.
+/// `decide` turns it into a `Plan`.
 #[derive(Debug, Clone)]
 pub struct Probe {
     pub llama: bool,
+    pub docs_rs: bool,
     pub vulkan: bool,
     pub lib_dir: Option<PathBuf>,
     pub src: PathBuf,
@@ -39,8 +42,8 @@ pub struct Link {
     pub frameworks: Vec<String>,
 }
 
-/// What the build script does: nothing without the `llama` feature,
-/// link a prebuilt library folder, or configure and build with `cmake`
+/// What the build script does: nothing without the `llama` feature or
+/// on docs.rs, link a prebuilt library folder, or configure and build with `cmake`
 /// using `cmake_args` and then link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
@@ -60,7 +63,7 @@ pub enum Plan {
 /// Input: the probe. Output: the plan, or one line naming the fix
 /// (the fetch script and both override variables) when a tool is missing.
 pub fn decide(p: &Probe) -> Result<Plan, String> {
-    if !p.llama {
+    if !p.llama || p.docs_rs {
         return Ok(Plan::Skip);
     }
     let apple = p.target_os == "macos" || p.target_os == "ios";

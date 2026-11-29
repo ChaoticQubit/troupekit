@@ -2,7 +2,7 @@ use troupekit_core::event::Usage;
 use troupekit_providers::catalog::{Catalog, CatalogError, Price};
 use troupekit_providers::wire::{AuthStyle, MaxTokensField, Protocol, SchemaMode};
 
-const CATALOG: &str = include_str!("../../../catalog/providers.toml");
+const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
 
 fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
     Usage {

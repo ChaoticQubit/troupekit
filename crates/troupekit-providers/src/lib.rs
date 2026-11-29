@@ -2,6 +2,11 @@
 //! catalog, injected transports and middleware behind one `Model` trait.
 //! Start with `Catalog::load` and `Catalog::connect("vendor/model", key)`.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 pub mod catalog;
 #[cfg(feature = "embeddings")]
 pub mod embed;
@@ -17,7 +22,7 @@ pub mod status;
 pub mod transport;
 pub mod wire;
 
-pub use catalog::{Catalog, CatalogError, EmbeddingSpec, Price};
+pub use catalog::{Catalog, CatalogError, EmbeddingSpec, Price, BUILTIN_CATALOG};
 #[cfg(feature = "embeddings")]
 pub use embed::HttpEmbedder;
 pub use middleware::{FallbackModel, MeteredModel, RetryModel, RetryPolicy};

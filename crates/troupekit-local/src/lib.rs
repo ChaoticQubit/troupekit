@@ -2,6 +2,11 @@
 //! a checked model catalog and cache, and llama.cpp behind the `llama`
 //! feature. The default build compiles no C or C++ code.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 mod cache;
 mod catalog;
 mod chat;

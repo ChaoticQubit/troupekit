@@ -6,7 +6,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ENVS: [&str; 9] = [
+const ENVS: [&str; 10] = [
+    "DOCS_RS",
     "TROUPEKIT_LLAMA_SRC",
     "TROUPEKIT_LLAMA_LIB_DIR",
     "TROUPEKIT_LLAMA_METAL",
@@ -62,13 +63,15 @@ fn probe() -> Probe {
         .unwrap_or_else(|| manifest.join("llama.cpp"));
     let var = |name: &str| env::var(name).unwrap_or_default();
     let llama = env::var_os("CARGO_FEATURE_LLAMA").is_some();
+    let docs_rs = env::var_os("DOCS_RS").is_some();
     Probe {
         llama,
+        docs_rs,
         vulkan: env::var_os("CARGO_FEATURE_LLAMA_VULKAN").is_some(),
         lib_dir: env::var_os("TROUPEKIT_LLAMA_LIB_DIR").map(PathBuf::from),
         src_exists: src.join("CMakeLists.txt").is_file() && src.join("include/llama.h").is_file(),
         src,
-        cmake_found: llama && cmake_found(),
+        cmake_found: llama && !docs_rs && cmake_found(),
         target_os: var("CARGO_CFG_TARGET_OS"),
         target_arch: var("CARGO_CFG_TARGET_ARCH"),
         target_env: var("CARGO_CFG_TARGET_ENV"),

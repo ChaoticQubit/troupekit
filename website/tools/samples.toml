@@ -1,0 +1,281 @@
+[[block]]
+page = "concepts/agents-and-personas.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "concepts/agents-and-personas.md"
+n = 2
+starts = "let outcome = Agent::new(\"calc\")"
+files = ["crates/troupekit-kit/tests/agent.rs", "crates/troupekit-kit/tests/common.rs"]
+
+[[block]]
+page = "concepts/agents-and-personas.md"
+n = 3
+starts = "name = \"researcher\""
+files = ["crates/troupekit-agent/personas/researcher.toml"]
+
+[[block]]
+page = "concepts/knowledge.md"
+n = 1
+starts = "let reader = || {"
+files = ["crates/troupekit-kit/tests/memory.rs"]
+
+[[block]]
+page = "concepts/knowledge.md"
+n = 2
+starts = "pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {"
+files = ["crates/troupekit/examples/support/agent.rs"]
+
+[[block]]
+page = "concepts/knowledge.md"
+n = 3
+starts = "usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8]"
+files = ["crates/troupekit-cli/src/args.rs"]
+
+[[block]]
+page = "concepts/local.md"
+n = 1
+starts = "[[model]]"
+files = ["crates/troupekit-local/catalog/local.toml"]
+
+[[block]]
+page = "concepts/local.md"
+n = 2
+starts = "async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {"
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "concepts/local.md"
+n = 3
+starts = "let both = RoutePolicy::parse("
+files = ["crates/troupekit-kit/tests/local.rs"]
+
+[[block]]
+page = "concepts/memory.md"
+n = 1
+starts = "let dir = tempfile::tempdir().unwrap();"
+files = ["crates/troupekit-kit/tests/memory.rs"]
+
+[[block]]
+page = "concepts/models.md"
+n = 1
+starts = "[[vendor.model]]"
+files = ["crates/troupekit-providers/catalog/providers.toml"]
+
+[[block]]
+page = "concepts/tools.md"
+n = 1
+starts = "use troupekit::prelude::*;"
+files = ["crates/troupekit/examples/tool_agent/tools.rs"]
+
+[[block]]
+page = "concepts/tools.md"
+n = 2
+starts = "#[derive(Deserialize, schemars::JsonSchema)]"
+files = ["crates/troupekit-kit/tests/output.rs"]
+
+[[block]]
+page = "concepts/tools.md"
+n = 3
+starts = "#[tokio::test]"
+files = ["crates/troupekit-kit/tests/output.rs"]
+
+[[block]]
+page = "concepts/tools.md"
+n = 4
+starts = "[[instance]]"
+files = ["crates/troupekit-tools/catalog/search.toml", "crates/troupekit-tools/src/search.rs"]
+
+[[block]]
+page = "concepts/tools.md"
+n = 5
+starts = "[[tool]]"
+files = ["crates/troupekit-tools/src/declarative.rs"]
+
+[[block]]
+page = "concepts/tracing.md"
+n = 1
+starts = "/// Echo the user."
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "concepts/tracing.md"
+n = 2
+starts = "usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]"
+files = ["crates/troupekit-cli/src/args.rs"]
+
+[[block]]
+page = "concepts/tracing.md"
+n = 3
+starts = "let capped = troupekit_agent::Limits {"
+files = ["crates/troupekit-kit/tests/graph.rs"]
+
+[[block]]
+page = "concepts/workflows.md"
+n = 1
+starts = "/// Trims the input."
+files = ["crates/troupekit-kit/tests/graph.rs"]
+
+[[block]]
+page = "concepts/workflows.md"
+n = 2
+starts = "let report = Graph::new(\"lab3\")"
+files = ["crates/troupekit-kit/tests/graph.rs"]
+
+[[block]]
+page = "concepts/workflows.md"
+n = 3
+starts = "name = \"plan-week\""
+files = ["crates/troupekit-graph/tests/workflow.rs"]
+
+[[block]]
+page = "concepts/workflows.md"
+n = 4
+starts = "async fn start(troupe: &Troupe) -> RunId {"
+files = ["crates/troupekit/examples/kill_resume.rs"]
+
+[[block]]
+page = "guides/benchmarks.md"
+n = 1
+starts = "usage: local_bench <model.gguf> [--runs N] [--prompt-tokens N] [--gen-tokens N] [--context N]"
+files = ["crates/troupekit-local/examples/local_bench.rs"]
+
+[[block]]
+page = "guides/hello.md"
+n = 1
+starts = "use troupekit::prelude::*;"
+files = ["crates/troupekit/examples/hello.rs"]
+
+[[block]]
+page = "guides/hybrid-latency.md"
+n = 1
+starts = "chunks={chunks} dims={DIMS} queries={queries} top_k={TOP_K}"
+files = ["crates/troupekit/examples/hybrid_latency.rs"]
+
+[[block]]
+page = "guides/kill-model-call.md"
+n = 1
+starts = "usage: kill_model_call start <db> <gguf> | resume <db> <gguf> <run id>"
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "guides/kill-model-call.md"
+n = 2
+starts = "async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {"
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "guides/kill-resume.md"
+n = 1
+starts = "name = \"three\""
+files = ["crates/troupekit/examples/kill_resume.rs"]
+
+[[block]]
+page = "guides/kill-resume.md"
+n = 2
+starts = "async fn start(troupe: &Troupe) -> RunId {"
+files = ["crates/troupekit/examples/kill_resume.rs"]
+
+[[block]]
+page = "guides/kill-resume.md"
+n = 3
+starts = "async fn work(path: &Path, id: RunId, gate: bool) {"
+files = ["crates/troupekit/examples/kill_resume.rs"]
+
+[[block]]
+page = "guides/support-agent-offline.md"
+n = 1
+starts = "/// Runs the support agent on a local model with the network off."
+files = ["crates/troupekit/examples/support_agent_offline.rs"]
+
+[[block]]
+page = "guides/support-agent.md"
+n = 1
+starts = "name = \"support\""
+files = ["crates/troupekit/examples/support/support.toml"]
+
+[[block]]
+page = "guides/support-agent.md"
+n = 2
+starts = "pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {"
+files = ["crates/troupekit/examples/support/agent.rs"]
+
+[[block]]
+page = "guides/support-agent.md"
+n = 3
+starts = "pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn Embedder>, user: &str, session: &str) -> Outcome<KnowledgeKit> {"
+files = ["crates/troupekit/examples/support/agent.rs"]
+
+[[block]]
+page = "guides/support-agent.md"
+n = 4
+starts = "pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, model: Arc<dyn Model>, price: Price, question: &str) -> Outcome<String> {"
+files = ["crates/troupekit/examples/support/agent.rs"]
+
+[[block]]
+page = "guides/tool-agent.md"
+n = 1
+starts = "use troupekit::prelude::*;"
+files = ["crates/troupekit/examples/tool_agent/tools.rs"]
+
+[[block]]
+page = "guides/tool-agent.md"
+n = 2
+starts = "mod tools;"
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "index.md"
+n = 1
+starts = "use troupekit::prelude::*;"
+files = ["crates/troupekit/examples/hello.rs"]
+
+[[block]]
+page = "install.md"
+n = 1
+starts = "[dependencies]"
+composed = true
+
+[[block]]
+page = "install.md"
+n = 2
+starts = "troupekit = { version = \"0.3.1\", features = [\"knowledge\"] }"
+composed = true
+
+[[block]]
+page = "quick-start.md"
+n = 1
+starts = "[dependencies]"
+composed = true
+
+[[block]]
+page = "quick-start.md"
+n = 2
+starts = "use troupekit::prelude::*;"
+files = ["crates/troupekit/examples/hello.rs"]
+
+[[block]]
+page = "quick-start.md"
+n = 3
+starts = "use troupekit::prelude::*;"
+files = ["crates/troupekit/examples/tool_agent/tools.rs"]
+
+[[block]]
+page = "quick-start.md"
+n = 4
+starts = "mod tools;"
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "reference/configuration.md"
+n = 1
+starts = "name = \"coach\""
+files = ["crates/troupekit-agent/src/persona.rs"]
+
+[[block]]
+page = "reference/configuration.md"
+n = 2
+starts = "[[vendor]]"
+files = ["crates/troupekit-providers/catalog/providers.toml"]

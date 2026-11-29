@@ -3,6 +3,11 @@
 //! and checkpoints, with concurrent allowed tools, typed output, evals with
 //! one repair round, layered budgets and core events.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 pub mod budget;
 pub mod dsl;
 pub mod error;
