@@ -122,6 +122,15 @@ pub struct AgentRun {
     steps: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<SavedTrace>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    retries: u32,
+}
+
+/// Tells serde to leave a zero retry count out of the checkpoint, so a
+/// run that never retried saves the same state as before the count.
+/// Input: the count. Output: whether it is zero.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl AgentRun {
@@ -177,6 +186,7 @@ impl AgentRun {
             seq: 0,
             steps: 0,
             trace: None,
+            retries: 0,
         })
     }
 
@@ -247,6 +257,27 @@ impl AgentRun {
     /// judge calls do not.
     pub fn model_calls(&self) -> u32 {
         self.model_calls
+    }
+
+    /// Returns the persona name the run was started with.
+    /// Hosts compare it before resuming a checkpoint.
+    /// It never changes.
+    pub fn persona(&self) -> &str {
+        &self.spec.persona
+    }
+
+    /// Returns how many steps ended in `Retry` so far. It is saved in the
+    /// checkpoint, so a resumed run keeps counting and a host retry budget
+    /// holds across resumes. Input: none. Output: the count.
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
+    /// Tightens the run's limits with `limits`, each layer the stricter
+    /// of the two; neither side can loosen the other (see
+    /// `Limits::stricter`). Input: the limits. Output: none.
+    pub fn tighten(&mut self, limits: &Limits) {
+        self.limits = self.limits.clone().stricter(limits);
     }
 
     /// Leaves a pause with new `limits` (for example after an owner raised
@@ -373,7 +404,8 @@ impl AgentRun {
                     error: error.clone(),
                 },
             ),
-            StepOutcome::Continue | StepOutcome::Retry { .. } => {}
+            StepOutcome::Retry { .. } => self.retries = self.retries.saturating_add(1),
+            StepOutcome::Continue => {}
         }
         outcome
     }

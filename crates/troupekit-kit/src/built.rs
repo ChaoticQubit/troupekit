@@ -244,6 +244,8 @@ impl BuiltAgent {
     /// Continues run `run_id` from its latest checkpoint, after a crash
     /// or restart, and returns the answer. A finished run returns its
     /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
+    /// Refuses another agent's run; limits become the stricter of the
+    /// run's and this agent's, and the retry budget counts across resumes.
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -264,6 +266,17 @@ impl BuiltAgent {
             ));
         };
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
+        if run.persona() != name {
+            return Err(KitError::config(
+                name,
+                format!(
+                    "run {run_id} was started by agent `{}`; resume it with that agent",
+                    run.persona()
+                ),
+            ));
+        }
+        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        run.tighten(&current);
         Ok(self.finish(&mut run, store.as_ref()).await?.text)
     }
 
@@ -303,7 +316,14 @@ impl BuiltAgent {
             }
             _ => {}
         }
-        let mut attempts = 0u32;
+        let budget = self.inner.retries;
+        if run.retries() > budget {
+            return Err(KitError::Retries {
+                run_id: run.run_id(),
+                attempts: budget,
+                last_error: String::from("the retry budget was used up before this resume"),
+            });
+        }
         loop {
             match drive(run, io, store).await? {
                 StepOutcome::Done(output) => return Ok(self.outcome(run, output)),
@@ -311,7 +331,8 @@ impl BuiltAgent {
                     error,
                     retry_after_ms,
                 } => {
-                    if attempts >= self.inner.retries {
+                    let attempts = run.retries() - 1;
+                    if attempts >= budget {
                         return Err(KitError::Retries {
                             run_id: run.run_id(),
                             attempts,
@@ -319,7 +340,6 @@ impl BuiltAgent {
                         });
                     }
                     tokio::time::sleep(retry_delay(attempts, retry_after_ms)).await;
-                    attempts += 1;
                 }
                 StepOutcome::Paused(reason) => {
                     return Err(KitError::Paused {
@@ -337,7 +357,7 @@ impl BuiltAgent {
                     unreachable!("drive returns only a final, paused or retry outcome")
                 }
             }
-            assert!(attempts <= self.inner.retries);
+            assert!(run.retries() <= budget, "a run past its retry budget stops");
         }
     }
 

@@ -914,6 +914,35 @@ async fn retryable_error_keeps_state() {
 }
 
 #[tokio::test]
+async fn retry_count_survives_the_checkpoint() {
+    let limited = Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"));
+    let s = setup(vec![limited, text("hi")], PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    assert!(run.checkpoint().state.get("retries").is_none());
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.retries(), 1);
+    let restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_eq!(restored.retries(), 1);
+    assert_eq!(restored.persona(), run.persona());
+}
+
+#[test]
+fn stricter_limits_never_loosen_either_side() {
+    let period = |key: &str, max: u64| Some(PeriodLimit { key: key.into(), max_usd_micros: max });
+    let saved = Limits { call: Some(5), run: None, scope: period("goal:1", 100), user: period("u1", 50) };
+    let current = Limits { call: Some(9), run: Some(30), scope: period("goal:1", 40), user: period("u2", 70) };
+    let combined = saved.stricter(&current);
+    assert_eq!(combined.call, Some(5));
+    assert_eq!(combined.run, Some(30));
+    assert_eq!(combined.scope, period("goal:1", 40));
+    assert_eq!(combined.user, period("u2", 70));
+    let kept = Limits { user: period("u1", 50), ..Limits::default() }.stricter(&Limits::default());
+    assert_eq!(kept.user, period("u1", 50));
+}
+
+#[tokio::test]
 async fn unknown_tool_or_eval_fails_at_new() {
     let s = setup(vec![], PRICE);
     for extra in [
