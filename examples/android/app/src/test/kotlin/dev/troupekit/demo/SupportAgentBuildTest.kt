@@ -12,9 +12,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /**
- * JVM tests of the non-scripted agent build against the host troupekit library: the cloud path
- * (persona model, a key, the platform transport and `HashEmbedder`) builds and ingests the real
- * support articles offline, and a build with neither a model nor a key fails with a clear message.
+ * JVM tests of the agent build against the host troupekit library on the real support articles:
+ * the cloud path builds offline, the scripted host model streams the cited answer end to end,
+ * and a build with neither a model nor a key fails with a clear message.
  */
 class SupportAgentBuildTest {
     private val support = File(checkNotNull(System.getProperty("troupekit.repo")), "crates/troupekit/examples/support")
@@ -38,6 +38,20 @@ class SupportAgentBuildTest {
     fun cloudPathWithKeyBuilds() {
         val handle = await { SupportAgent.build(persona, docs, database(), model = null, apiKey = "test-key") }
         handle.close()
+    }
+
+    @Test
+    fun scriptedPathStreamsTheAnswer() {
+        val handle = await {
+            SupportAgent.build(persona, docs, database(), model = ScriptedModel(holdMs = 0, gapMs = 0), apiKey = null)
+        }
+        val answer = await {
+            val stream = handle.stream("How do I reset my password?")
+            while (stream.next() != null) Unit
+            stream.result().text
+        }
+        handle.close()
+        assertTrue(answer.startsWith("Open Settings") && answer.contains("account-password-reset.md"), answer)
     }
 
     @Test

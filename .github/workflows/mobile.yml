@@ -160,6 +160,7 @@ jobs:
             tail -n 80 "$log"
             exit 1
           fi
+          "$adb" logcat -G 16M
           "$adb" shell settings put global window_animation_scale 0
           "$adb" shell settings put global transition_animation_scale 0
           "$adb" shell settings put global animator_duration_scale 0
@@ -169,14 +170,21 @@ jobs:
         run: |
           set -euo pipefail
           ../../bindings/kotlin/gradlew --no-daemon :e2e:connectedAndroidTest
+      - name: dump the emulator logcat
+        if: always()
+        shell: bash
+        run: timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d -v threadtime > "$RUNNER_TEMP/logcat.txt" 2>&1 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: example-android-e2e-reports
           path: |
             examples/android/app/build/reports/tests/
+            examples/android/app/build/test-results/
             examples/android/e2e/build/reports/androidTests/
+            examples/android/e2e/build/outputs/androidTest-results/
             ${{ runner.temp }}/emulator.log
+            ${{ runner.temp }}/logcat.txt
           if-no-files-found: warn
 
   ios-build:

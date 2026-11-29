@@ -3,6 +3,7 @@ package dev.troupekit.demo
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import dev.troupekit.AgentBuilder
 import dev.troupekit.AgentHandle
 import dev.troupekit.EventKind
@@ -185,6 +186,7 @@ object AgentHost {
     }
 
     private fun report(error: Throwable) {
+        Log.e("TroupekitDemo", "run failed", error)
         if (error is TroupekitException.Failure) {
             state.fail(error.detail, resumable = error.runId != null)
         } else {

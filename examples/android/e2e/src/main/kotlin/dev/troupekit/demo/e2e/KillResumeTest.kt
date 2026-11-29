@@ -58,7 +58,19 @@ class KillResumeTest {
             if (check()) return
             SystemClock.sleep(200)
         }
-        throw AssertionError("timed out waiting for $what")
+        throw AssertionError("timed out waiting for $what; screen: ${screen()}")
+    }
+
+    /** Collects every text on the active window, for a failure message. Output: the texts, joined by " | ". */
+    private fun screen(): String {
+        val texts = mutableListOf<String>()
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            node.text?.let { texts.add(it.toString()) }
+            for (index in 0 until node.childCount) walk(node.getChild(index))
+        }
+        walk(automation.rootInActiveWindow)
+        return texts.joinToString(" | ").ifEmpty { "no window" }
     }
 
     private fun ask(question: String) {
