@@ -88,6 +88,10 @@ required-features = ["knowledge"]
 name = "course_knowledge"
 required-features = ["knowledge"]
 
+[[example]]
+name = "course_graph"
+required-features = ["kit"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"

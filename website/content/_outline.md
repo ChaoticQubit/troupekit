@@ -56,6 +56,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Spend limits | `course/spend-limits.md` | `crates/troupekit/examples/course_spend_cap.rs` |
 | Memory | `course/memory.md` | `crates/troupekit/examples/course_memory.rs` |
 | Knowledge | `course/knowledge.md` | `crates/troupekit/examples/course_knowledge.rs` |
+| Graphs | `course/graphs.md` | `crates/troupekit/examples/course_graph.rs` |
 
 ## Reference
 

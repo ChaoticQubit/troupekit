@@ -381,3 +381,21 @@ page = "course/knowledge.md"
 n = 2
 starts = "for question in ["
 files = ["crates/troupekit/examples/course_knowledge.rs"]
+
+[[block]]
+page = "course/graphs.md"
+n = 1
+starts = "/// Collapses runs of spaces and trims the customer's message."
+files = ["crates/troupekit/examples/course_graph.rs"]
+
+[[block]]
+page = "course/graphs.md"
+n = 2
+starts = "let writer = Agent::new(\"reply\")"
+files = ["crates/troupekit/examples/course_graph.rs"]
+
+[[block]]
+page = "course/graphs.md"
+n = 3
+starts = "println!(\"ticket: {}\", report.output().as_str().unwrap_or_default());"
+files = ["crates/troupekit/examples/course_graph.rs"]

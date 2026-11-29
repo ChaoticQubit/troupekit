@@ -31,5 +31,6 @@ and run any lesson from a clone of the repository with `cargo run -p troupekit -
 | Beginner | [Spend limits](spend-limits.md) | an agent that stops before it overspends |
 | Intermediate | [Memory](memory.md) | an agent that remembers each user across restarts |
 | Intermediate | [Knowledge](knowledge.md) | an agent that answers from your documents |
+| Intermediate | [Graphs](graphs.md) | a fixed chain of Rust steps and an agent |
 
 More lessons follow: runs that survive a kill, budgets shared across runs, and then whole applications.
