@@ -569,7 +569,9 @@ impl AgentRun {
             }
             Err(e) => return Err(self.fail(e.to_string())),
         };
-        reply.usage.cost_usd_micros = handle.price.cost_usd_micros(&reply.usage);
+        if !handle.model.prices_replies() {
+            reply.usage.cost_usd_micros = handle.price.cost_usd_micros(&reply.usage);
+        }
         if span.is_enabled() {
             span.record("input_tokens", reply.usage.input_tokens);
             span.record("output_tokens", reply.usage.output_tokens);

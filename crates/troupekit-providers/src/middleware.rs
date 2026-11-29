@@ -123,6 +123,10 @@ impl Model for RetryModel {
         self.inner.id()
     }
 
+    fn prices_replies(&self) -> bool {
+        self.inner.prices_replies()
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         let mut failures = 0;
         loop {

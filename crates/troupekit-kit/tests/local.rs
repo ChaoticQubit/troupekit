@@ -227,6 +227,15 @@ async fn local_without_llama_feature_names_it() {
 }
 
 #[tokio::test]
+async fn empty_name_with_local_file_is_a_config_error() {
+    let agent = Agent::new("")
+        .instructions("Answer.")
+        .local(PathBuf::from("missing.gguf"));
+    let text = config_error(agent).await;
+    assert!(text.contains("name must be"), "{text}");
+}
+
+#[tokio::test]
 async fn route_file_binds_local_and_cloud() {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str, default: &str| {
@@ -260,6 +269,40 @@ async fn route_file_binds_local_and_cloud() {
         .route_file(path("solo.toml", "local"));
     let text = config_error(solo).await;
     assert!(text.contains("cloud model"), "{text}");
+}
+
+#[tokio::test]
+async fn routed_run_bills_the_target_that_served() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"local\"\n[[target]]\nid = \"local\"\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        output_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let out = Agent::new("routed")
+        .instructions("Echo the user.")
+        .model("fake/m")
+        .model_client(echo_model())
+        .price(paid)
+        .local(on_device("from the device", 0))
+        .route(policy)
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(out.text(), "from the device");
+    assert!(
+        out.usage().input_tokens > 0,
+        "the device reply reports tokens"
+    );
+    assert_eq!(
+        out.usage().cost_usd_micros,
+        0,
+        "the device served it for free"
+    );
 }
 
 #[tokio::test]
