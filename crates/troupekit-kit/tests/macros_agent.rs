@@ -250,7 +250,7 @@ async fn macro_members_and_team_keys_reach_builder() {
 }
 
 /// Brief every desk with a raw string team mode.
-#[agent(model = "fake/m", members = [echo_researcher], team = r"broadcast")]
+#[agent(model = "fake/m", members = [echo_researcher, crew::echo_checker], team = r"broadcast")]
 fn raw_desk() {}
 
 #[tokio::test]
@@ -265,7 +265,7 @@ async fn macro_team_takes_a_raw_string() {
         .unwrap();
     assert_eq!(
         out.output().as_array().map(Vec::len),
-        Some(1),
+        Some(2),
         "{:?}",
         out.output()
     );
