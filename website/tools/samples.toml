@@ -369,3 +369,15 @@ page = "course/memory.md"
 n = 4
 starts = "let bob = concierge(&db, \"bob\", \"tuesday\").await?;"
 files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/knowledge.md"
+n = 1
+starts = "async fn helpdesk(docs: &Path, db: &Path) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_knowledge.rs"]
+
+[[block]]
+page = "course/knowledge.md"
+n = 2
+starts = "for question in ["
+files = ["crates/troupekit/examples/course_knowledge.rs"]
