@@ -188,3 +188,101 @@ async fn persona_file_with_instructions_file_answers() {
     row.spent(outcome.usage().cost_usd_micros);
     assert!(outcome.text().contains("SHELVED"), "{}", outcome.text());
 }
+
+/// Trims the run input.
+#[tool]
+fn neat(input: String) -> String {
+    input.trim().to_string()
+}
+
+#[tokio::test]
+async fn graph_stream_sees_both_nodes() {
+    let row = row!(
+        "graph.stream",
+        "features::graph_stream_sees_both_nodes",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let writer = ANTHROPIC.agent(
+        Agent::new("writer")
+            .instructions("Reply with the user's text in upper case and nothing else."),
+        &spend,
+    );
+    let built = Graph::new("streamed")
+        .step("neat", neat)
+        .agent("writer", writer)
+        .edge("neat", "writer")
+        .ledger(spend.ledger.clone())
+        .limits(spend.limits.clone())
+        .build()
+        .await
+        .expect("build");
+    let stream = built.stream("  calm sea  ").await.expect("stream");
+    let mut steps = Vec::new();
+    let mut deltas = 0usize;
+    while let Some(event) = stream.next().await {
+        match &event.body {
+            EventBody::StepStarted { step, .. } => steps.push(step.clone()),
+            EventBody::TextDelta { .. } => deltas += 1,
+            _ => {}
+        }
+    }
+    let report = stream.finish().await.expect("finish");
+    row.spent(report.usage().cost_usd_micros);
+    assert!(
+        steps.iter().any(|n| n == "neat") && steps.iter().any(|n| n == "writer"),
+        "{steps:?}"
+    );
+    assert!(deltas >= 1, "the agent node streamed no text");
+    assert!(
+        report
+            .output()
+            .as_str()
+            .is_some_and(|s| s.contains("CALM SEA")),
+        "{:?}",
+        report.output()
+    );
+}
+
+#[tokio::test]
+async fn custom_storage_and_catalog_run_the_agent() {
+    let rows = [
+        row!(
+            "storage.custom",
+            "features::custom_storage_and_catalog_run_the_agent",
+            Mode::Online
+        ),
+        row!(
+            "agent.catalog.custom",
+            "features::custom_storage_and_catalog_run_the_agent",
+            Mode::Online
+        ),
+    ];
+    if !ANTHROPIC.ready() {
+        return rows.iter().for_each(|r| r.skip());
+    }
+    let spend = Spend::open().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = troupekit::SqliteStore::open(dir.path().join("own.db"))
+        .await
+        .expect("open my own store");
+    let catalog =
+        troupekit::providers::Catalog::load(include_str!("../../../../catalog/providers.toml"))
+            .expect("my catalog");
+    let price = catalog.price(ANTHROPIC.model).expect("a priced model");
+    let (built, run_id) = spend
+        .cap(
+            host()
+                .catalog(catalog)
+                .price(price)
+                .checkpoints(Storage::custom(Arc::new(store))),
+        )
+        .start("Hi, I am Ada.")
+        .await
+        .expect("start on my store");
+    let answer = built.resume(run_id).await.expect("resume to the answer");
+    assert!(answer.contains("Ada"), "{answer}");
+}
