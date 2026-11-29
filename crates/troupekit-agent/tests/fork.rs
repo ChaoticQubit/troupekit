@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use troupekit_agent::run::{AgentRun, RunState, StepOutcome};
 use troupekit_agent::{AgentError, Limits};
 use troupekit_core::ids::RunId;
-use troupekit_core::message::{Message, Role};
+use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::Checkpoint;
 use troupekit_tools::{typed_tool, ToolContext, ToolOutput};
 
@@ -141,6 +141,44 @@ async fn fork_at_message_inside_tool_exchange_is_refused() {
     assert!(role.contains("user message"), "{role}");
     let ok = AgentRun::fork_at_message(&cp, 1, None).unwrap();
     assert_eq!(ok.messages().len(), 1);
+}
+
+#[tokio::test]
+async fn fork_at_message_between_split_tool_results_is_refused() {
+    let call = |id: &str| ContentPart::ToolCall {
+        id: id.into(),
+        name: "echo".into(),
+        arguments: json!({"q": "x"}),
+    };
+    let result = |id: &str| {
+        let part = ContentPart::ToolResult {
+            call_id: id.into(),
+            content: "got x".into(),
+            is_error: false,
+        };
+        Message::new(Role::Tool, vec![part]).unwrap()
+    };
+    let input = vec![
+        Message::text(Role::User, "Plan my week"),
+        Message::new(Role::Assistant, vec![call("c2")]).unwrap(),
+        result("c2"),
+        Message::new(Role::Assistant, vec![call("c1"), call("c2")]).unwrap(),
+        result("c1"),
+        result("c2"),
+    ];
+    let s = setup(vec![], PRICE);
+    let run = AgentRun::new(&persona(""), input, Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let cp = run.checkpoint();
+    let earlier = AgentRun::fork_at_message(&cp, 3, None).unwrap();
+    assert_eq!(earlier.messages().len(), 3);
+    match AgentRun::fork_at_message(&cp, 5, None) {
+        Err(AgentError::Setup(m)) => assert!(m.contains("`c2` without a result"), "{m}"),
+        other => panic!("expected a setup error, got {other:?}"),
+    }
+    let ok = AgentRun::fork_at_message(&cp, 6, None).unwrap();
+    assert_eq!(ok.messages().len(), 6);
 }
 
 #[tokio::test]

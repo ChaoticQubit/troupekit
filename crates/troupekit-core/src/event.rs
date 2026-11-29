@@ -4,7 +4,7 @@ use std::ops::{Add, AddAssign};
 
 /// Token and cost totals for a step or a run.
 /// Cost is in millionths of a US dollar so sums stay exact.
-/// Totals combine with `+` and `+=`.
+/// Totals combine with `+` and `+=`, which saturate at `u64::MAX`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -16,9 +16,9 @@ impl Add for Usage {
     type Output = Usage;
     fn add(self, o: Usage) -> Usage {
         Usage {
-            input_tokens: self.input_tokens + o.input_tokens,
-            output_tokens: self.output_tokens + o.output_tokens,
-            cost_usd_micros: self.cost_usd_micros + o.cost_usd_micros,
+            input_tokens: self.input_tokens.saturating_add(o.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(o.output_tokens),
+            cost_usd_micros: self.cost_usd_micros.saturating_add(o.cost_usd_micros),
         }
     }
 }
@@ -96,6 +96,14 @@ pub struct Event {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usage_sums_saturate() {
+        let top = Usage { input_tokens: u64::MAX, output_tokens: 1, cost_usd_micros: u64::MAX };
+        let one = Usage { input_tokens: 1, output_tokens: 1, cost_usd_micros: 1 };
+        let sum = Usage { input_tokens: u64::MAX, output_tokens: 2, cost_usd_micros: u64::MAX };
+        assert_eq!(top + one, sum);
+    }
 
     #[test]
     fn usage_adds() {

@@ -352,14 +352,10 @@ fn agent_paths(arg: &Arg, method: &'static str, shape: Shape) -> Result<Vec<Call
 /// returns its `TeamMode` variant name. Returns the team error for any
 /// other value.
 fn team_mode(arg: &Arg) -> Result<&'static str, Error> {
-    let text = match arg.value.as_slice() {
-        [Tok::Lit(l, _)] if l.starts_with('"') && l.ends_with('"') && l.len() >= 2 => {
-            &l[1..l.len() - 1]
-        }
-        _ => return Err(Error::new(arg.value_span(), TEAM_MESSAGE)),
-    };
+    let fail = || Error::new(arg.value_span(), TEAM_MESSAGE);
+    let text = arg.string("team").map_err(|_| fail())?;
     let Some((_, variant)) = TEAM_MODES.iter().find(|(name, _)| *name == text) else {
-        return Err(Error::new(arg.value_span(), TEAM_MESSAGE));
+        return Err(fail());
     };
     assert!(variant
         .chars()
@@ -596,6 +592,11 @@ mod tests {
         let mode = "team = takes one of route, coordinate, collaborate, broadcast, tasks";
         rejects("members = [a], team = \"solo\"", &item, mode);
         rejects("members = [a], team = route", &item, mode);
+        let raw = parse("members = [a], team = r\"route\"", &item).unwrap();
+        assert_eq!(raw.calls[0].shape, Shape::Members("Route"));
+        let escaped = parse("members = [a], team = \"rou\\u{74}e\"", &item).unwrap();
+        assert_eq!(escaped.calls[0].shape, Shape::Members("Route"));
+        rejects("members = [a], team = 5", &item, mode);
         rejects(
             "team = \"route\"",
             &item,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit::{Agent, AsTool, KitError, Storage, TeamMode, Tool, ToolContext};
 use troupekit_agent::Limits;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
@@ -138,6 +139,12 @@ async fn delegates_adds_delegate_work_and_ask_question() {
         .await
         .unwrap_err();
     assert!(format!("{twice}").contains("listed twice"), "{twice}");
+    let empty = lead(echo_model())
+        .delegates(Vec::<Agent>::new())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(format!("{empty}").contains("empty"), "{empty}");
     let clash = lead(echo_model())
         .agent_tool(member("researcher"))
         .agent_tool(member("researcher"))
@@ -534,6 +541,21 @@ async fn team_build_refusals() {
         "{message}"
     );
     assert!(message.contains("on the leader"), "{message}");
+    let stored = team_agent("a", echo0())
+        .checkpoints(Storage::custom(Arc::new(InMemCheckpoints::default())));
+    let own = team_agent("lead", echo0()).members([stored], TeamMode::Route);
+    let message = team_config(own.build().await.unwrap_err());
+    assert!(
+        message.contains("member `a` sets its own checkpoint storage"),
+        "{message}"
+    );
+    let leader_store = Storage::custom(Arc::new(InMemCheckpoints::default()));
+    team_agent("lead", echo0())
+        .checkpoints(leader_store)
+        .members([team_agent("a", echo0())], TeamMode::Route)
+        .build()
+        .await
+        .unwrap();
     let team = team_agent("inner", echo0()).members([team_agent("a", echo0())], TeamMode::Route);
     let outer = team_agent("lead", echo0()).agent_tool(team.clone());
     let message = team_config(outer.build().await.unwrap_err());
@@ -542,4 +564,118 @@ async fn team_build_refusals() {
     let ctx = ToolContext::for_call(RunId::new(), 1, 0);
     let refused = built.call(json!({"task": "x"}), &ctx).await.unwrap_err();
     assert!(refused.to_string().contains("leads a team"), "{refused}");
+}
+
+fn busy_first(calls: Arc<AtomicUsize>, busy: usize) -> Arc<dyn Model> {
+    Arc::new(FnModel::new("fake/m", move |_req| {
+        if calls.fetch_add(1, Ordering::SeqCst) < busy {
+            Err(ProviderError::new(ProviderErrorKind::Server, "busy").with_retry_after(1))
+        } else {
+            text_reply("fixed", 10)
+        }
+    }))
+}
+
+async fn route_to_busy_tech(
+    retries: Option<u32>,
+    busy: usize,
+) -> (Result<String, KitError>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = Arc::new(FnModel::new("fake/m", |_req| {
+        text_reply(r#"{"next":"tech","reason":"broken device"}"#, 10)
+    }));
+    let mut desk = team_agent("desk", router);
+    if let Some(r) = retries {
+        desk = desk.retries(r);
+    }
+    let built = desk
+        .members(
+            [team_agent("tech", busy_first(calls.clone(), busy))],
+            TeamMode::Route,
+        )
+        .build()
+        .await
+        .unwrap();
+    let out = built.run("My laptop broke").await;
+    (out, calls.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn team_flow_takes_the_leader_retries() {
+    let (out, calls) = route_to_busy_tech(Some(0), 1).await;
+    assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
+    assert_eq!(calls, 1, "retries(0) never retries the member");
+    let (out, calls) = route_to_busy_tech(Some(1), 2).await;
+    assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
+    assert_eq!(calls, 2, "retries(1) retries the member once");
+}
+
+#[tokio::test]
+async fn team_flow_keeps_five_retries_when_the_leader_sets_none() {
+    let (out, calls) = route_to_busy_tech(None, 4).await;
+    assert_eq!(
+        out.unwrap(),
+        "fixed",
+        "four failures fit the team default of 5"
+    );
+    assert_eq!(calls, 5);
+    let (out, calls) = route_to_busy_tech(None, 6).await;
+    assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
+    assert_eq!(calls, 6, "the sixth failure is past the default of 5");
+}
+
+const PAID: troupekit_providers::Price = troupekit_providers::Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+};
+
+#[tokio::test]
+async fn team_members_stay_within_the_leader_run_cap() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let member = team_agent("tech", counted_echo(tech.clone()))
+        .price(PAID)
+        .max_tokens(8192);
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(Limits {
+            run: Some(12_000),
+            ..Limits::default()
+        })
+        .manages([member])
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(
+        tech.load(Ordering::SeqCst),
+        0,
+        "the member estimate is above what the manager has left"
+    );
+    assert!(out.text().contains("paused"), "{}", out.text());
+    assert!(out.usage().cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn team_usage_includes_member_spend() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(Limits {
+            run: Some(100_000),
+            ..Limits::default()
+        })
+        .manages([team_agent("tech", counted_echo(tech.clone())).price(PAID)])
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(tech.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        out.usage().cost_usd_micros,
+        60,
+        "two manager calls and one member call, 20 micros each"
+    );
 }

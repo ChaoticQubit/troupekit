@@ -28,6 +28,7 @@ const NEST_MAX: u32 = 16;
 pub(crate) struct Members {
     agent_tools: Vec<Agent>,
     delegates: Vec<Agent>,
+    delegating: bool,
     tool_names: Vec<String>,
     nest: u32,
     team: Option<(TeamMode, Vec<Agent>)>,
@@ -39,7 +40,7 @@ pub(crate) struct Members {
 /// their answers, `Broadcast` briefs all and keeps every answer. `Tasks`
 /// delegates in passes until the leader says it is done, at most
 /// `max_iterations` passes (5); a run still not done after the last pass
-/// fails. Member spend through delegation is not counted in the run caps.
+/// fails. Member spend through delegation counts in the leader's run caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TeamMode {
     Route,
@@ -76,7 +77,7 @@ impl Members {
     /// They build before a team does, as tools of the leader.
     /// False for an agent without them.
     pub(crate) fn has_tools(&self) -> bool {
-        !self.agent_tools.is_empty() || !self.delegates.is_empty()
+        !self.agent_tools.is_empty() || self.delegating
     }
 
     /// Returns true when the agent leads a team of `members` or hands
@@ -109,6 +110,7 @@ impl Agent {
     /// and more than 64 members.
     pub fn delegates(mut self, coworkers: impl IntoIterator<Item = Agent>) -> Self {
         self.members.delegates.extend(coworkers);
+        self.members.delegating = true;
         self
     }
 
@@ -164,7 +166,7 @@ impl Agent {
             names.push(built.persona().name.clone());
             self = self.tool_arc(built.agent_tool().clone());
         }
-        if !members.delegates.is_empty() {
+        if members.delegating {
             let mut coworkers = Vec::with_capacity(members.delegates.len());
             for member in members.delegates {
                 let built = build_member(member, members.nest, &leader).await?;
@@ -280,6 +282,13 @@ impl Agent {
                     format!("member `{}` sets its own {what}", m.name()),
                 ));
             }
+            if !m.storage.is_memory() {
+                let what = "checkpoint storage; set it on the leader";
+                return Err(KitError::config(
+                    &name,
+                    format!("member `{}` sets its own {what}", m.name()),
+                ));
+            }
         }
         let leader = Box::pin(self.clone().build()).await?;
         if leader.has_preamble() {
@@ -289,7 +298,8 @@ impl Agent {
         let mut all: Vec<&Agent> = vec![&self];
         all.extend(members.iter());
         let io = team_io(&name, &all, &leader)?;
-        let flow = patterns::load(&format!("agent:{name}"), &text)?;
+        let retries = self.retries_set.then_some(self.retries);
+        let flow = team_flow(&format!("agent:{name}"), &text, retries)?;
         let probe = input_state("build check");
         GraphRun::start(flow.clone(), probe, leader.limits().clone(), &io).await?;
         assert!(!flow.workflow().nodes.is_empty());
@@ -327,6 +337,29 @@ impl Agent {
             (None, true) => panic!("build_team runs for a team or handoffs"),
         }
     }
+}
+
+/// Compiles the team or handoff pattern `text` into its flow, with the
+/// leader's `retries`, when set, as the flow's `max_retries`, the run's
+/// budget for transient node failures; unset keeps the flow default.
+/// Returns the flow, or the pattern error.
+fn team_flow(file: &str, text: &str, retries: Option<u32>) -> Result<Flow, KitError> {
+    let mut table = patterns::compile(file, text)?;
+    assert!(
+        !table.contains_key("max_retries"),
+        "patterns leave retries to the builder"
+    );
+    if let Some(r) = retries {
+        table.insert("max_retries".into(), Toml::Integer(i64::from(r)));
+    }
+    let flow_text = toml::to_string(&table)
+        .map_err(|e| KitError::config(file, format!("team flow does not serialize: {e}")))?;
+    let flow = Flow::parse(file, &flow_text)?;
+    assert!(
+        retries.is_none_or(|r| flow.max_retries() == r),
+        "the flow keeps the leader's retries"
+    );
+    Ok(flow)
 }
 
 fn handoff_text(name: &str, agents: &[Agent]) -> Result<String, KitError> {

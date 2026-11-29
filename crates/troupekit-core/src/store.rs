@@ -306,6 +306,22 @@ pub trait UsageLedger: Send + Sync {
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 }
 
+/// Names one ledger object by its address, so a caller run and a member
+/// run can tell whether they write the same ledger. Only equality means
+/// anything, and only while both ledgers live; two zero-sized ledgers of
+/// one type compare equal. Build it with `LedgerId::of`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LedgerId(usize);
+
+impl LedgerId {
+    /// Returns the id of `ledger`, the address of the object behind it.
+    /// The same object behind any wrapper that forwards the reference
+    /// gives the same id.
+    pub fn of(ledger: &dyn UsageLedger) -> LedgerId {
+        LedgerId(std::ptr::from_ref(ledger).cast::<()>() as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +340,30 @@ mod tests {
         async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
             Ok(self.0.lock().unwrap().clone().filter(|cp| cp.run_id == run_id))
         }
+    }
+
+    #[derive(Default)]
+    struct Book(Mutex<u64>);
+
+    #[async_trait]
+    impl UsageLedger for Book {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            Ok(*self.0.lock().unwrap())
+        }
+
+        async fn record(&self, _key: &str, usage: Usage) -> Result<(), CoreError> {
+            *self.0.lock().unwrap() += usage.cost_usd_micros;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ledger_id_tells_one_ledger_from_another() {
+        let shared: std::sync::Arc<dyn UsageLedger> = std::sync::Arc::new(Book::default());
+        let again = shared.clone();
+        let other = Book::default();
+        assert_eq!(LedgerId::of(shared.as_ref()), LedgerId::of(again.as_ref()));
+        assert_ne!(LedgerId::of(shared.as_ref()), LedgerId::of(&other));
     }
 
     #[tokio::test]

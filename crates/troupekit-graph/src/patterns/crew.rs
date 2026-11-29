@@ -162,6 +162,10 @@ fn check_spans(file: &str, tasks: &[Task]) -> Result<Vec<Option<usize>>, Workflo
         if inside && t.when.is_some() {
             return err(i, "when", "a task inside an async span cannot have `when`");
         }
+        if inside && t.human_input {
+            let m = "a task inside an async span cannot have `human_input`";
+            return err(i, "human_input", m);
+        }
         if !t.run_async {
             continue;
         }

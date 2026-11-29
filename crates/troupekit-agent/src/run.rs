@@ -11,7 +11,7 @@ use serde_json::Value;
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::{Checkpoint, CheckpointStore};
+use troupekit_core::store::{Checkpoint, CheckpointStore, LedgerId};
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 
@@ -199,15 +199,18 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
-        assert_eq!(child.messages, self.messages, "a fork keeps the conversation");
+        assert_eq!(
+            child.messages, self.messages,
+            "a fork keeps the conversation"
+        );
         child
     }
 
     /// Forks the run saved in `cp`, keeps its first `index` messages, adds
-    /// `input` and leaves the fork ready for a model call. The cut must
-    /// follow a user or tool message, so it never splits a tool exchange,
-    /// and `input` must be a user message. Returns the fork, or `Setup`
-    /// for a bad cut and `Checkpoint` for a bad checkpoint.
+    /// the user message `input` and leaves the fork ready for a model call.
+    /// The cut follows a user or tool message with every earlier tool call
+    /// answered, so it never splits a tool exchange. Returns the fork, or
+    /// `Setup` for a bad cut or input and `Checkpoint` for a bad checkpoint.
     pub fn fork_at_message(
         cp: &Checkpoint,
         index: usize,
@@ -222,6 +225,9 @@ impl AgentRun {
         if !matches!(source.messages[index - 1].role, Role::User | Role::Tool) {
             return bad("the cut must follow a user or tool message");
         }
+        if let Some(id) = unanswered_call(&source.messages[..index]) {
+            return bad(&format!("the cut leaves tool call `{id}` without a result"));
+        }
         if input.as_ref().is_some_and(|m| m.role != Role::User) {
             return bad("input must be a user message");
         }
@@ -231,8 +237,26 @@ impl AgentRun {
         child.state = RunState::CallModel;
         child.repaired = false;
         assert!(child.messages.len() >= index, "the fork keeps the cut");
-        assert!(child.messages.len() <= index + 1, "the fork adds at most one message");
+        assert!(
+            child.messages.len() <= index + 1,
+            "the fork adds at most one message"
+        );
         Ok(child)
+    }
+
+    /// Returns the period keys this run records its spend under.
+    /// Empty without scope and user limits.
+    /// A member tool reports these when it shares its caller's ledger.
+    pub(crate) fn period_keys(&self) -> Vec<String> {
+        budget::period_keys(&self.limits)
+    }
+
+    /// Tightens the run cap to at most `max`, such as a restored member
+    /// run under a caller with less budget left. Never loosens the cap.
+    /// Returns nothing; the next model call checks the new cap.
+    pub(crate) fn cap_run(&mut self, max: u64) {
+        self.limits.run = Some(self.limits.run.map_or(max, |r| r.min(max)));
+        assert!(self.limits.run <= Some(max), "the cap only tightens");
     }
 
     /// Returns the run and step this run was forked from, if any.
@@ -553,8 +577,19 @@ impl AgentRun {
         Ok(reply)
     }
 
+    /// Runs the step's tool `calls` at once, each allowed an even part of
+    /// the remaining run budget, then adds the spend they report to the run
+    /// and to each ledger key the tool did not record already. Returns
+    /// `Continue`, or `Failed` when the ledger refuses the spend.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
+        let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
+        let each = self
+            .limits
+            .run
+            .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
+        let ledger = LedgerId::of(io.ledger());
+        let keys = budget::period_keys(&self.limits);
         for c in calls {
             self.emit(
                 io,
@@ -567,7 +602,9 @@ impl AgentRun {
         let (run_id, step) = (self.run_id, self.steps);
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
-            let ctx = ToolContext::for_call(run_id, step, i);
+            let ctx = ToolContext::for_call(run_id, step, i)
+                .with_max_usd_micros(each)
+                .with_ledger(ledger, keys.clone());
             async move {
                 if !allowed.contains(&c.name) {
                     return ToolOutput::error(format!(
@@ -580,6 +617,18 @@ impl AgentRun {
         }))
         .await;
         assert_eq!(outputs.len(), calls.len());
+        let spent = outputs
+            .iter()
+            .fold(Usage::default(), |acc, o| acc + o.usage);
+        let before = self.usage.cost_usd_micros;
+        self.usage += spent;
+        assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
+        for out in outputs.iter().filter(|o| o.usage != Usage::default()) {
+            let skip = &out.recorded_keys;
+            if let Err(e) = budget::record_except(&self.limits, io.ledger(), out.usage, skip).await {
+                return self.fail(format!("usage ledger: {e}"));
+            }
+        }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
             self.emit(
@@ -699,4 +748,23 @@ pub async fn drive(
             return Ok(outcome);
         }
     }
+}
+
+/// Finds a call of the last assistant message in `messages` that no tool
+/// message after it answers. Takes the messages before a cut; returns the
+/// first unanswered call id, or `None` when that exchange is complete.
+fn unanswered_call(messages: &[Message]) -> Option<&str> {
+    let last = messages.iter().rposition(|m| m.role == Role::Assistant)?;
+    let answered: std::collections::HashSet<&str> = messages[last + 1..]
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            ContentPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    messages[last]
+        .tool_calls()
+        .map(|(id, _, _)| id)
+        .find(|id| !answered.contains(id))
 }

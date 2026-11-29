@@ -13,7 +13,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use std::collections::{BTreeMap, BTreeSet};
 use troupekit_core::error::CoreError;
-use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId};
 use troupekit_tools::{fence_untrusted, ToolContext, ToolError, ToolRegistry};
 
 /// Version of the serialized graph run of a 0.1 workflow.
@@ -202,17 +202,20 @@ enum Work {
     Idle,
     Flow(GraphOutcome),
     Agent(StepOutcome),
-    Tool(Result<Value, ToolFailure>),
+    Tool(Result<Value, ToolFailure>, Usage),
 }
 
 /// The durable result of one finished branch unit, kept as a branch write:
-/// a tool's output, or an agent's stepped run and its outcome. Only
-/// successes are kept; a failed or retried unit runs again, as in 0.1.
+/// a tool's output and the spend it reported, or an agent's stepped run and
+/// its outcome. Only successes are kept; a failed or retried unit runs
+/// again, as in 0.1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Finished {
     Tool {
         output: Value,
+        #[serde(default)]
+        usage: Usage,
     },
     Agent {
         run: Box<AgentRun>,
@@ -1255,6 +1258,11 @@ impl GraphRun {
     async fn apply(&mut self, io: &dyn GraphIo, results: Vec<Work>) -> GraphOutcome {
         let mut retry: Option<(String, Option<u64>)> = None;
         let mut reduced: Vec<Reduced> = Vec::new();
+        for w in &results {
+            if let Work::Tool(_, spent) = w {
+                self.usage += *spent;
+            }
+        }
         for (i, w) in results.into_iter().enumerate() {
             let node = self.node(&self.branches[i].node).clone();
             match w {
@@ -1287,7 +1295,7 @@ impl GraphRun {
                 Work::Agent(StepOutcome::Failed(e)) => {
                     return self.fail_after(reduced, format!("node `{}`: {e}", node.id));
                 }
-                Work::Tool(Err(f)) => {
+                Work::Tool(Err(f), _) => {
                     if f.transient {
                         self.failure = Some(Failure::Tool);
                     }
@@ -1316,7 +1324,7 @@ impl GraphRun {
                         self.branches[i] = Branch::enter(&t);
                     }
                 }
-                Work::Tool(Ok(output)) => {
+                Work::Tool(Ok(output), _) => {
                     self.branches[i].at = At::Left;
                     if let Err(e) = self.write(&node, i, output, &mut reduced) {
                         return GraphOutcome::Failed(e);
@@ -1719,6 +1727,15 @@ impl GraphRun {
         mut done: BTreeMap<usize, Finished>,
     ) -> (Vec<Work>, Option<CoreError>) {
         let workers = self.workers();
+        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
+            .expect("a step has far fewer than 2^64 branches");
+        let tool_cap = self
+            .limits
+            .run
+            .map(|max| max.saturating_sub(self.usage().cost_usd_micros) / working);
+        let ledger = LedgerId::of(io.agent().ledger());
+        let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
+        let ledger_keys = &ledger_keys;
         let merged = (!self.scratch.is_empty()).then(|| {
             let mut m = self.state.clone();
             m.extend(self.scratch.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1760,12 +1777,15 @@ impl GraphRun {
                         }
                         (At::Enter, NodeKind::Tool { tool }) => {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
-                            let ctx = ToolContext::for_call(run_id, key.step, key.index);
-                            let result = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx).await;
+                            let ctx = ToolContext::for_call(run_id, key.step, key.index)
+                                .with_max_usd_micros(tool_cap)
+                                .with_ledger(ledger, ledger_keys.clone());
+                            let (result, spent) = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx).await;
                             let finished = result.as_ref().ok().map(|output| Finished::Tool {
                                 output: output.clone(),
+                                usage: spent,
                             });
-                            (Work::Tool(result), finished)
+                            (Work::Tool(result, spent), finished)
                         }
                         _ => unreachable!("only agent and tool branches work"),
                     };
@@ -2124,9 +2144,9 @@ impl GraphRun {
 
 fn apply_finished(b: &mut Branch, finished: Finished) -> Work {
     match finished {
-        Finished::Tool { output } => {
+        Finished::Tool { output, usage } => {
             assert_eq!(b.at, At::Enter, "kept tool results apply to branches at their tool");
-            Work::Tool(Ok(output))
+            Work::Tool(Ok(output), usage)
         }
         Finished::Agent { run: kept, outcome } => {
             let At::Agent { run, .. } = &mut b.at else {
@@ -2378,6 +2398,10 @@ fn agent_input(prompt: Option<&str>, data: Map<String, Value>) -> Message {
     Message::text(Role::User, parts.join("\n\n"))
 }
 
+/// Calls tool node `node`'s `tool` on its reads with `ctx`, capped at the
+/// branch's part of the run budget, and records the spend it reports under
+/// each of `ctx.ledger_keys` it did not record. Returns the output or the
+/// failure, and the spend, which the run charges.
 async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
@@ -2387,11 +2411,17 @@ async fn call_tool(
     state: &Map<String, Value>,
     item: Option<&Item>,
     ctx: ToolContext,
-) -> Result<Value, ToolFailure> {
-    let args = reads(workflow, state, &node.reads, item).map_err(|message| ToolFailure {
-        message,
-        transient: false,
-    })?;
+) -> (Result<Value, ToolFailure>, Usage) {
+    let args = match reads(workflow, state, &node.reads, item) {
+        Ok(args) => args,
+        Err(message) => {
+            let failure = ToolFailure {
+                message,
+                transient: false,
+            };
+            return (Err(failure), Usage::default());
+        }
+    };
     let key = ctx.idempotency_key.clone().expect("for_call sets the key");
     let step = format!("{}/tool", node.id);
     em.emit(EventBody::StepStarted { step: step.clone(), persona: None });
@@ -2412,7 +2442,19 @@ async fn call_tool(
         step,
         usage: Usage::default(),
     });
-    match result {
+    let spent = result.as_ref().map_or(Usage::default(), |o| o.usage);
+    let recorded = result.as_ref().map_or(&[][..], |o| o.recorded_keys.as_slice());
+    let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
+    for k in unrecorded.filter(|_| spent != Usage::default()) {
+        if let Err(e) = io.agent().ledger().record(k, spent).await {
+            let failure = ToolFailure {
+                message: format!("usage ledger: {e}"),
+                transient: false,
+            };
+            return (Err(failure), spent);
+        }
+    }
+    let result = match result {
         Ok(out) if !out.is_error => {
             Ok(serde_json::from_str(&out.content).unwrap_or(Value::String(out.content)))
         }
@@ -2424,7 +2466,8 @@ async fn call_tool(
             message: format!("tool `{tool}`: {e}"),
             transient: matches!(e, ToolError::Failed(_) | ToolError::Http(_)),
         }),
-    }
+    };
+    (result, spent)
 }
 
 fn windows(branches: &[Branch], cap: impl Fn(&str) -> usize) -> Vec<bool> {

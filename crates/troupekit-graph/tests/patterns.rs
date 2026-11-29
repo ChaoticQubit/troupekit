@@ -247,6 +247,18 @@ fn persona_names_map_to_node_ids_and_collisions_are_refused() {
         "team.members[1]",
         "node id `p_1` is already used",
     );
+    let long = format!("1{}", "a".repeat(63));
+    refused(
+        &text.replace("'2fa'", &format!("'{long}'")),
+        "team.members[0]",
+        "longer than 64 characters",
+    );
+    let fits = format!("1{}", "a".repeat(61));
+    let table = compile(FILE, &text.replace("'2fa'", &format!("'{fits}'"))).unwrap();
+    assert_eq!(
+        node(&table, &format!("p_{fits}"))["persona"].as_str(),
+        Some(fits.as_str())
+    );
     refused(
         &COORDINATE.replace("leader = 'lead'", "leader = 'end'"),
         "team",
@@ -404,6 +416,27 @@ fn async_tasks_compile_to_a_fan_out_joined_before_first_reader() {
         compile(FILE, REPORT).unwrap(),
         golden("crew_sequential.toml")
     );
+}
+
+#[test]
+fn human_input_inside_an_async_span_is_refused() {
+    refused(
+        &crew(&[
+            &task("draft", ""),
+            &task("facts", "async = true"),
+            &task("review", "human_input = true"),
+            &task("write", "context = ['facts']"),
+        ]),
+        "crew.tasks[2].human_input",
+        "inside an async span",
+    );
+    let closer = crew(&[
+        &task("draft", ""),
+        &task("facts", "async = true"),
+        &task("write", "context = ['facts']\nhuman_input = true"),
+        &task("final", ""),
+    ]);
+    compile(FILE, &closer).unwrap();
 }
 
 #[test]
@@ -627,6 +660,15 @@ fn loop_and_after_steps_wait_for_the_pattern_ir() {
     refused(
         "name = 'p'\n[[steps]]\nid = 'a'\nagent = 'x'\nafter = ['b']\ntrigger = 'all'\n",
         "steps[0].after",
+        "not built yet",
+    );
+}
+
+#[test]
+fn trigger_only_step_reports_its_trigger_field() {
+    refused(
+        "name = 'p'\n[[steps]]\nid = 'a'\nagent = 'x'\ntrigger = 'all'\n",
+        "steps[0].trigger",
         "not built yet",
     );
 }
