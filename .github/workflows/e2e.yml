@@ -77,6 +77,23 @@ jobs:
           "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        if: always()
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+        if: always()
+      - name: kotlin binding rows
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -eu
+          cargo build -p troupekit-ffi --release --locked
+          test -f bindings/kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt
+          cd bindings/kotlin
+          ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.contract.RealModelTest
       - name: examples
         id: examples
         if: always()
