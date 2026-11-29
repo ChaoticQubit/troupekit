@@ -1,0 +1,228 @@
+use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
+use crate::row;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use troupekit::agent::{MemorySource, PersonaLoader, SimpleIo};
+use troupekit::core::clock::SystemClock;
+use troupekit::core::event::PauseReason;
+use troupekit::core::ids::RunId;
+use troupekit::core::secret::Secret;
+use troupekit::core::store::JobState;
+use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
+use troupekit::host::TickOptions;
+use troupekit::providers::Catalog;
+use troupekit::tools::ToolRegistry;
+use troupekit::{tool, AsTool, Json, SqliteStore, Troupe};
+
+const CATALOG: &str = include_str!("../../../../catalog/providers.toml");
+const DB: &str = "E2E_WF_DB";
+const RUN: &str = "E2E_WF_RUN";
+const DEADLINE: Duration = Duration::from_secs(180);
+
+const WORKFLOW: &str = r#"
+name = "release-note"
+start = "draft"
+[state]
+goal = "string"
+draft = "string"
+approved = "bool"
+published = "string"
+[[nodes]]
+id = "draft"
+kind = "agent"
+persona = "writer"
+prompt = "Write the release note."
+reads = ["goal"]
+writes = "draft"
+[[nodes]]
+id = "approve"
+kind = "human"
+ask = "approval"
+prompt = "Publish this note?"
+reads = ["draft"]
+writes = "approved"
+[[nodes]]
+id = "publish"
+kind = "tool"
+tool = "publish"
+reads = ["draft"]
+writes = "published"
+[[nodes]]
+id = "done"
+kind = "end"
+[[edges]]
+from = "draft"
+to = "approve"
+[[edges]]
+from = "approve"
+to = "publish"
+[[edges]]
+from = "publish"
+to = "done"
+"#;
+
+const WRITER: &str = "name = 'writer'\ndisplay_name = 'Writer'\nrole = 'Writes release notes.'\ngoal = 'One sentence.'\ninstructions = 'Write a one-sentence release note for the goal. Plain text only.'\nmodel = 'anthropic/claude-haiku-5-5'\nmax_tokens = 200\n";
+
+/// Publishes an approved release note.
+#[tool]
+fn publish(draft: String) -> Json<String> {
+    Json(format!("published: {}", draft.trim()))
+}
+
+/// Wires the engine the way a host app does: the built-in catalog
+/// connects the writer's model, the registry holds `publish`, and the
+/// suite's shared ledger meters spend. Output: the graph io.
+fn io(spend: &Spend) -> Arc<SimpleGraphIo> {
+    let catalog = Catalog::load(CATALOG).expect("the built-in catalog parses");
+    let key = std::env::var(ANTHROPIC.key_env).expect("the key is set");
+    let model = catalog
+        .connect(
+            ANTHROPIC.model,
+            Some(Secret::new(key).expect("a usable key")),
+        )
+        .expect("connect the model");
+    let price = catalog.price(ANTHROPIC.model).expect("a priced model");
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(publish.into_arc())
+        .expect("register publish");
+    let mut agent = SimpleIo::new(tools).with_model(ANTHROPIC.model, Arc::from(model), price);
+    agent.ledger = spend.ledger.clone();
+    agent.clock = Arc::new(SystemClock);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "personas",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+/// Ticks `troupe`'s runner until job `id` is done or the deadline
+/// passes. Input: the troupe, its io and the run. Output: none.
+async fn drain(troupe: &Troupe, io: Arc<SimpleGraphIo>, path: &Path, id: RunId) {
+    let runner = troupe.runner(io);
+    let store = SqliteStore::open(path).await.expect("open");
+    let start = Instant::now();
+    while store.job(id).await.expect("job") != Some(JobState::Done) {
+        assert!(start.elapsed() < DEADLINE, "the job did not finish in time");
+        runner.tick(TickOptions::default()).await.expect("tick");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Reads run `id`'s latest saved state from the SQLite file.
+/// Input: the file and the run. Output: the restored run.
+async fn saved(path: &Path, id: RunId) -> GraphRun {
+    let troupe = Troupe::builder().sqlite(path).build().await.expect("open");
+    let cp = troupe
+        .checkpoints()
+        .latest(id)
+        .await
+        .expect("read")
+        .expect("a checkpoint");
+    GraphRun::from_checkpoint(&cp).expect("restore")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_pauses_then_resumes_in_a_new_process() {
+    let row = row!(
+        "workflow.approval",
+        "workflow::approval_pauses_then_resumes_in_a_new_process",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = dir.path().join("wf.db");
+    let out = dir.path().join("run-id");
+    let first = child("workflow::workflow_worker", "wf-first", &spend)
+        .env(DB, &db)
+        .env(RUN, &out)
+        .status()
+        .expect("run the first worker");
+    assert!(first.success(), "the first worker failed: {first}");
+    let id: RunId = std::fs::read_to_string(&out)
+        .expect("run id")
+        .trim()
+        .parse()
+        .expect("a run id");
+    let paused = saved(&db, id).await;
+    assert_eq!(
+        paused.status(),
+        &GraphStatus::WaitingHuman {
+            reason: PauseReason::Approval {
+                node: "approve".into()
+            }
+        }
+    );
+    let draft = paused.state()["draft"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !draft.trim().is_empty(),
+        "the model wrote a draft before the pause"
+    );
+    assert!(
+        paused.state().get("published").is_none_or(Value::is_null),
+        "nothing published before approval"
+    );
+    let second = child("workflow::workflow_worker", "wf-second", &spend)
+        .env(DB, &db)
+        .env(RUN, &out)
+        .status()
+        .expect("run the second worker");
+    assert!(second.success(), "the second worker failed: {second}");
+    let done = saved(&db, id).await;
+    assert_eq!(done.status(), &GraphStatus::Done);
+    assert_eq!(done.state()["approved"], json!(true));
+    assert_eq!(
+        done.state()["published"],
+        json!(format!("published: {}", draft.trim()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "worker process of approval_pauses_then_resumes_in_a_new_process"]
+async fn workflow_worker() {
+    let first = is_role("wf-first");
+    if !first && !is_role("wf-second") {
+        return;
+    }
+    let spend = Spend::open().await;
+    let db = PathBuf::from(std::env::var(DB).expect("db path"));
+    let out = PathBuf::from(std::env::var(RUN).expect("run id path"));
+    let troupe = Troupe::builder().sqlite(&db).build().await.expect("open");
+    let io = io(&spend);
+    if first {
+        let wf = Workflow::parse("release-note.toml", WORKFLOW).expect("valid workflow");
+        let input: Map<String, Value> = [("goal".to_string(), json!("faster startup in 0.4"))]
+            .into_iter()
+            .collect();
+        let run = GraphRun::new(wf, input, spend.limits.clone(), io.as_ref())
+            .await
+            .expect("new run");
+        troupe
+            .runner(io.clone())
+            .enqueue(&run)
+            .await
+            .expect("enqueue");
+        std::fs::write(&out, run.run_id().to_string()).expect("save the run id");
+        drain(&troupe, io, &db, run.run_id()).await;
+        return;
+    }
+    let id: RunId = std::fs::read_to_string(&out)
+        .expect("run id")
+        .trim()
+        .parse()
+        .expect("a run id");
+    troupe
+        .runner(io.clone())
+        .resume(id, "approve", json!(true))
+        .await
+        .expect("approve the paused run");
+    drain(&troupe, io, &db, id).await;
+}

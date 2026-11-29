@@ -1,0 +1,246 @@
+use crate::harness::{ready, Mode};
+use crate::row;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use troupekit::core::event::EventBody;
+use troupekit::prelude::*;
+use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};
+
+const CHAT: &str = "TROUPEKIT_TEST_GGUF";
+const EMBED: &str = "TROUPEKIT_TEST_EMBED_GGUF";
+const FETCH: &str = "run sh scripts/fetch-test-model.sh (chat) or sh scripts/fetch-test-model.sh embed and set the printed path";
+
+static LOCAL_TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns a model file named by `env`, or skips the row when unset.
+/// Panics when unset and `gguf` is listed in `E2E_REQUIRE`.
+/// Output: the GGUF path, or none to skip.
+fn gguf(env: &str) -> Option<PathBuf> {
+    let path = std::env::var_os(env)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    ready(
+        "gguf",
+        path.is_some(),
+        &format!("{env} is not set: {FETCH}"),
+    )
+    .then(|| path.expect("checked above"))
+}
+
+/// Returns today's weather for a city.
+#[tool]
+fn local_weather(city: String) -> String {
+    LOCAL_TOOL_CALLS.fetch_add(1, Ordering::SeqCst);
+    format!("Sunny in {}", city.trim())
+}
+
+/// Trims the run input.
+#[tool]
+fn tidy(input: String) -> String {
+    input.trim().to_string()
+}
+
+#[tokio::test]
+async fn local_agent_answers_offline() {
+    let row = row!(
+        "local.agent",
+        "offline::local_agent_answers_offline",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let outcome = Agent::new("pocket")
+        .instructions("Reply with one short greeting.")
+        .max_tokens(32)
+        .local(path)
+        .run_with("Hello!")
+        .await
+        .expect("the local model answers");
+    assert!(!outcome.text().trim().is_empty(), "an empty local answer");
+    assert_eq!(
+        outcome.usage().cost_usd_micros,
+        0,
+        "on-device runs cost nothing"
+    );
+}
+
+#[tokio::test]
+async fn private_agent_stays_on_device_without_a_key() {
+    let row = row!(
+        "local.private",
+        "offline::private_agent_stays_on_device_without_a_key",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let text = Agent::new("vault")
+        .instructions("Reply with one short greeting.")
+        .model("anthropic/claude-haiku-5-5")
+        .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
+        .max_tokens(32)
+        .local(path)
+        .private(true)
+        .run("Hello!")
+        .await
+        .expect("a private agent runs on the device with no cloud key");
+    assert!(!text.trim().is_empty());
+}
+
+#[tokio::test]
+async fn local_tool_call_runs_the_tool() {
+    let row = row!(
+        "local.tool",
+        "offline::local_tool_call_runs_the_tool",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let outcome = Agent::new("forecaster")
+        .instructions("Call local_weather for the city the user names, then answer.")
+        .tool(local_weather)
+        .max_tokens(96)
+        .max_turns(3)
+        .local(path)
+        .run_with("What is the weather in Oslo?")
+        .await
+        .expect("the local tool run finishes");
+    assert!(
+        LOCAL_TOOL_CALLS.load(Ordering::SeqCst) >= 1,
+        "the local model never called the tool"
+    );
+    assert!(outcome.model_calls() >= 2, "the model saw the tool result");
+}
+
+#[tokio::test]
+async fn local_stream_delivers_deltas() {
+    let row = row!(
+        "local.stream",
+        "offline::local_stream_delivers_deltas",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let built = Agent::new("pocket")
+        .instructions("Reply with one short greeting.")
+        .max_tokens(32)
+        .local(path)
+        .build()
+        .await
+        .expect("build");
+    let stream = built.stream("Hello!").await.expect("stream");
+    let mut deltas = 0usize;
+    while let Some(event) = stream.next().await {
+        if matches!(event.body, EventBody::TextDelta { .. }) {
+            deltas += 1;
+        }
+    }
+    let outcome = stream.finish().await.expect("finish");
+    assert!(deltas >= 1, "no delta from the local model");
+    assert!(!outcome.text().trim().is_empty());
+}
+
+#[tokio::test]
+async fn route_falls_back_to_local_when_offline() {
+    let row = row!(
+        "route.offline",
+        "offline::route_falls_back_to_local_when_offline",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n",
+    )
+    .expect("policy");
+    let network = NetworkState::new();
+    network.set(Some(false));
+    let outcome = Agent::new("router")
+        .instructions("Reply with one short greeting.")
+        .model("anthropic/claude-haiku-5-5")
+        .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
+        .max_tokens(32)
+        .local(path)
+        .route(policy)
+        .network(network)
+        .device(DeviceState::new())
+        .run_with("Hello!")
+        .await
+        .expect("with the network down the run goes to the device");
+    assert!(!outcome.text().trim().is_empty());
+    assert_eq!(outcome.usage().cost_usd_micros, 0);
+}
+
+#[tokio::test]
+async fn local_graph_pipeline_finishes() {
+    let row = row!(
+        "local.graph",
+        "offline::local_graph_pipeline_finishes",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let writer = Agent::new("writer")
+        .instructions("Repeat the text back.")
+        .max_tokens(32)
+        .local(path);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let report = Graph::new("offline")
+        .step("clean", tidy)
+        .agent("writer", writer)
+        .edge("clean", "writer")
+        .checkpoints(Storage::sqlite(dir.path().join("graph.db")))
+        .run_with("   hello there   ")
+        .await
+        .expect("the offline pipeline finishes");
+    assert!(
+        report
+            .output()
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "{:?}",
+        report.output()
+    );
+    assert!(report.steps() >= 2);
+}
+
+#[tokio::test]
+async fn local_knowledge_agent_answers() {
+    let row = row!(
+        "local.knowledge",
+        "offline::local_knowledge_agent_answers",
+        Mode::Offline
+    );
+    let Some(chat) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let Some(embed) = gguf(EMBED) else {
+        return row.skip();
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let docs = dir.path().join("docs");
+    std::fs::create_dir(&docs).expect("docs dir");
+    std::fs::write(
+        docs.join("hours.md"),
+        "# Hours\n\nThe shop opens at nine.\n",
+    )
+    .expect("write a doc");
+    let knowledge = Knowledge::dir(&docs)
+        .store(dir.path().join("kb.db"))
+        .local_embedder(embed);
+    let text = Agent::new("clerk")
+        .instructions("Answer from the documents.")
+        .max_tokens(48)
+        .knowledge(knowledge)
+        .local(chat)
+        .run("When does the shop open?")
+        .await
+        .expect("the offline knowledge agent answers");
+    assert!(!text.trim().is_empty());
+}
