@@ -346,7 +346,8 @@ async fn local_graph_stream_sees_both_nodes() {
     }
     let report = stream.finish().await.expect("finish");
     assert!(
-        steps.iter().any(|n| n == "neat") && steps.iter().any(|n| n == "writer"),
+        steps.iter().any(|n| n.starts_with("neat/"))
+            && steps.iter().any(|n| n.starts_with("writer/")),
         "{steps:?}"
     );
     assert_eq!(report.usage().cost_usd_micros, 0);

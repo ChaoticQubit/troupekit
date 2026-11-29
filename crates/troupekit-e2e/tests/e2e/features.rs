@@ -238,7 +238,8 @@ async fn graph_stream_sees_both_nodes() {
     let report = stream.finish().await.expect("finish");
     row.spent(report.usage().cost_usd_micros);
     assert!(
-        steps.iter().any(|n| n == "neat") && steps.iter().any(|n| n == "writer"),
+        steps.iter().any(|n| n.starts_with("neat/"))
+            && steps.iter().any(|n| n.starts_with("writer/")),
         "{steps:?}"
     );
     assert!(deltas >= 1, "the agent node streamed no text");
