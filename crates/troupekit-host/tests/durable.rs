@@ -416,3 +416,85 @@ async fn branch_write_error_reschedules_without_saving() {
     assert_joined(done.state());
     assert_eq!(fast.lock().unwrap().len(), ran.0 + 1, "a branch whose write failed runs again");
 }
+
+const NEST: &str = "name = 'nest'\nstart = 'seed'\n[state]\ngoal = 'string'\na = 'string?'\n[[nodes]]\nid = 'seed'\nkind = 'tool'\ntool = 'seed'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'a'\n[[nodes]]\nid = 'done'\nkind = 'end'\n[[edges]]\nfrom = 'seed'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'done'\n";
+
+const KID: &str = "name = 'kid'\nstart = 'k1'\n[state]\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k1'\nkind = 'tool'\ntool = 'fast'\nwrites = 'other'\n[[nodes]]\nid = 'k2'\nkind = 'tool'\ntool = 'fast'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k1'\nto = 'k2'\n[[edges]]\nfrom = 'k2'\nto = 'e'\n";
+
+/// Serves the stack's graph io and the flow `kid` for subflow nodes.
+struct WithKid(Arc<troupekit_graph::SimpleGraphIo>);
+
+#[async_trait::async_trait]
+impl troupekit_graph::GraphIo for WithKid {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.0.agent()
+    }
+
+    async fn persona(&self, name: &str) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.0.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.0.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, troupekit_graph::GraphError> {
+        assert_eq!(name, "kid");
+        troupekit_graph::Flow::parse("test/kid.toml", KID).map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
+    }
+}
+
+/// Wraps an in-memory store and records the run and step of every kept
+/// branch write, so a test can check each one is dropped later. Every
+/// call goes to the wrapped store.
+struct Recording(Arc<InMemCheckpoints>, Mutex<Vec<(RunId, u64)>>);
+
+#[async_trait::async_trait]
+impl CheckpointStore for Recording {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.0.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.0.latest(run_id).await
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.0.history(run_id).await
+    }
+    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+        self.1.lock().unwrap().push((run_id, step));
+        self.0.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.0.branch_writes(run_id, step).await
+    }
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.0.drop_branch_writes(run_id, below).await
+    }
+}
+
+#[tokio::test]
+async fn finished_subflow_leaves_no_branch_writes() {
+    let (tools, fast, _slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let store = Arc::new(Recording(s.checkpoints.clone(), Mutex::default()));
+    let io = Arc::new(WithKid(s.io.clone()));
+    let runner = Runner::new(s.queue.clone(), store.clone(), io.clone());
+    let flow = troupekit_graph::Flow::parse("test/nest.toml", NEST).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::start(flow, input, Limits::default(), io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    runner.enqueue(&run).await.unwrap();
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(s.queue.job(id), Some(JobState::Done));
+    assert_eq!(s.saved(id).await.state()["a"], json!("A"));
+    assert_eq!(fast.lock().unwrap().len(), 2, "both child steps ran once");
+    let written = store.1.lock().unwrap().clone();
+    assert!(written.iter().any(|(run, _)| *run != id), "the child kept its own writes: {written:?}");
+    for (run, step) in written {
+        let left = s.checkpoints.branch_writes(run, step).await.unwrap();
+        assert!(left.is_empty(), "run {run} step {step} keeps {left:?}");
+    }
+}

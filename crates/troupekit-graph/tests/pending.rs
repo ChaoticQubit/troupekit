@@ -124,6 +124,13 @@ impl CheckpointStore for Store {
             .map(|(_, w)| w.clone())
             .collect())
     }
+
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        let mut writes = self.writes.lock().unwrap();
+        let before = writes.len();
+        writes.retain(|(r, s, _), _| *r != run_id || *s >= below);
+        Ok((before - writes.len()) as u64)
+    }
 }
 
 const FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
@@ -959,4 +966,106 @@ async fn kept_write_survives_a_human_fan_out_before_it() {
     );
     assert_eq!(state["x"], json!("a1"));
     assert_eq!(state["c"], json!("seeded"));
+}
+
+#[tokio::test]
+async fn child_made_in_a_re_run_step_keeps_its_finished_branch() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID,
+    };
+    let flow = troupekit_graph::Flow::parse("test/fan.toml", SUB_FAN).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("a");
+    let child_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(run, step, _)| *run != id && *step == 1)
+    };
+    let report = || format!("a finished: {:?}", gates.finished());
+    bounded("the child's durable mark", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = async {
+                while !child_kept() || !store.has(id, 2, 0) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await;
+    drop(run);
+    let _parent_write = store.take(id, 2, 0);
+    assert!(child_kept(), "only the child's own write survives the crash");
+    assert_eq!(gates.calls("a").len(), 1, "the child's tool ran before the crash");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let state = done(out);
+    assert_eq!(gates.calls("a").len(), 1, "the new child applies its kept write");
+    assert_eq!(state["x"], json!("a1"));
+}
+
+#[tokio::test]
+async fn saved_parent_settles_every_child_write() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_FAN,
+    };
+    let flow = troupekit_graph::Flow::parse("test/line.toml", SUB_LINE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    for tool in ["s", "a", "b"] {
+        gates.open(tool);
+    }
+    let mut child_writes = 0;
+    let mut live_child_steps = 0;
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        child_writes += store.writes.lock().unwrap().keys().filter(|(r, _, _)| *r != id).count();
+        let children = run.child_writes();
+        live_child_steps += children.iter().filter(|(_, below)| *below != i64::MAX.unsigned_abs()).count();
+        store.drop_branch_writes(id, run.kept_writes_from()).await.unwrap();
+        for (child, below) in children {
+            assert!(below <= i64::MAX.unsigned_abs(), "every store takes the bound");
+            store.drop_branch_writes(child, below).await.unwrap();
+        }
+        let left: Vec<_> = store.writes.lock().unwrap().keys().copied().collect();
+        assert!(left.is_empty(), "the saved parent settles every write: {left:?}");
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let state = done(out);
+    assert_eq!(state["x"], json!("a1"));
+    assert!(child_writes >= 3, "the child kept a write per branch: {child_writes}");
+    assert!(live_child_steps >= 2, "the child lived across parent steps: {live_child_steps}");
 }

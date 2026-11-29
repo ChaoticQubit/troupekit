@@ -351,7 +351,8 @@ impl Runner {
     }
 
     /// Saves `run`'s checkpoint, then drops the branch writes below the
-    /// lowest step the saved run still reads. Input: a run between steps.
+    /// lowest step the saved run still reads, and the writes of its child
+    /// runs the saved state settles. Input: a run between steps.
     /// Output: the save error, or the drop error after a durable save.
     async fn save_run(&self, run: &GraphRun) -> Result<(), CoreError> {
         self.checkpoints.save(run.checkpoint()).await?;
@@ -359,6 +360,9 @@ impl Runner {
             .checkpoints
             .drop_branch_writes(run.run_id(), run.kept_writes_from())
             .await?;
+        for (child, below) in run.child_writes() {
+            let _dropped = self.checkpoints.drop_branch_writes(child, below).await?;
+        }
         Ok(())
     }
 
