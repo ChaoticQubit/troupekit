@@ -238,3 +238,19 @@ async fn cancelled_fetch_removes_its_part_file() {
         .collect();
     assert!(left.is_empty(), "part file left behind: {left:?}");
 }
+
+#[test]
+fn a_same_size_file_with_other_bytes_is_not_a_cache_hit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = ModelCache::new(dir.path());
+    let spec = spec_for(BODY);
+    let forged = vec![b'x'; BODY.len()];
+    std::fs::write(dir.path().join(file_name(&spec)), &forged).expect("write");
+    assert!(
+        cache.path(&spec).is_none(),
+        "the hash is checked, not only the size"
+    );
+    std::fs::remove_file(dir.path().join(file_name(&spec))).expect("remove");
+    std::fs::write(dir.path().join(file_name(&spec)), BODY).expect("write");
+    assert!(cache.path(&spec).is_some());
+}
