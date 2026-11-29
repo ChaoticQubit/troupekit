@@ -80,6 +80,14 @@ impl AgentBuilder {
         self.clone()
     }
 
+    /// Reports whether the builder still takes settings, so host code
+    /// runs only for a builder that is neither built nor broken. The
+    /// lock is released before the caller runs host code. Output: the flag.
+    fn is_open(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(*state, State::Open(_))
+    }
+
     pub(crate) fn take(&self) -> Result<Agent, FfiError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let transport = self
@@ -175,6 +183,9 @@ impl AgentBuilder {
     /// Name and schema are checked at build; two tools may not share a name.
     /// Output: the same builder, for chaining.
     pub fn tool(self: &Arc<Self>, tool: Arc<dyn HostTool>) -> Arc<Self> {
+        if !self.is_open() {
+            return self.clone();
+        }
         let wrapped = crate::host::guarded("tool", || crate::host::wrap_tool(tool));
         self.update(|agent| Ok(agent.tool_arc(wrapped?)))
     }
@@ -287,6 +298,9 @@ impl AgentBuilder {
     }
 
     fn with_host_model(self: &Arc<Self>, model: Arc<dyn HostModel>, price: Price) -> Arc<Self> {
+        if !self.is_open() {
+            return self.clone();
+        }
         let wrapped = crate::host::guarded("model", || crate::host_model::wrap_model(model));
         self.update(|agent| {
             let (client, id) = wrapped?;
@@ -298,10 +312,14 @@ impl AgentBuilder {
     /// Only the resolved vendor's origin is allowed; tools never use it.
     /// Output: the same builder, for chaining.
     pub fn host_transport(self: &Arc<Self>, transport: Arc<dyn HostTransport>) -> Arc<Self> {
-        *self
-            .transport
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(transport);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, State::Open(_)) {
+            *self
+                .transport
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(transport);
+        }
+        drop(state);
         self.clone()
     }
 
@@ -375,6 +393,9 @@ impl AgentBuilder {
         config: KnowledgeConfig,
         embedder: Option<Arc<dyn HostEmbedder>>,
     ) -> Arc<Self> {
+        if !self.is_open() {
+            return self.clone();
+        }
         let wrapped = embedder
             .map(|host| crate::host::guarded("embedder", || crate::host::wrap_embedder(host)))
             .transpose();
