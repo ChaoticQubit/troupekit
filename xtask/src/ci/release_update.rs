@@ -89,14 +89,25 @@ fn release_ref(reference: &str) -> bool {
 }
 
 /// The update config: release-plz.toml with git_only and git_tag_name set
-/// under [workspace]. Input: the file text. Output: the new text.
+/// under [workspace], and git_only = false in every [[package]] table with
+/// release = false, so release-plz drops those packages instead of looking
+/// them up at the last tag, where a new one does not exist.
+/// Input: the file text. Output: the new text.
 fn update_config(text: &str) -> String {
     let mut out = String::new();
+    let mut in_package = false;
     for line in text.lines() {
         out.push_str(line);
         out.push('\n');
+        let bare: String = line.split_whitespace().collect();
+        if bare.starts_with('[') {
+            in_package = bare == "[[package]]";
+        }
         if line == "[workspace]" {
             out.push_str("git_only = true\ngit_tag_name = \"v{{ version }}\"\n");
+        }
+        if in_package && bare == "release=false" {
+            out.push_str("git_only = false\n");
         }
     }
     out
@@ -344,6 +355,26 @@ mod tests {
             !own.contains("git_only") && !own.contains("git_tag_name"),
             "release-plz.toml itself was changed"
         );
+    }
+
+    #[test]
+    fn unreleased_packages_skip_the_git_only_tag_lookup() {
+        let text = "[workspace]\nrelease_always = true\n\n[[package]]\nname = \"troupekit\"\nchangelog_update = true\n\n[[package]]\nname = \"xtask\"\nrelease = false\n\n[[package]]\nname = \"troupekit-e2e\"\nrelease = false\n\n[changelog]\nheader = \"h\"\n";
+        let config: toml::Table = update_config(text).parse().unwrap();
+        assert_eq!(config["workspace"]["git_only"].as_bool(), Some(true));
+        let packages = config["package"].as_array().unwrap();
+        let git_only = |name: &str| {
+            packages
+                .iter()
+                .find(|p| p["name"].as_str() == Some(name))
+                .unwrap()
+                .get("git_only")
+                .and_then(toml::Value::as_bool)
+        };
+        assert_eq!(git_only("xtask"), Some(false));
+        assert_eq!(git_only("troupekit-e2e"), Some(false));
+        assert_eq!(git_only("troupekit"), None);
+        assert!(config["changelog"].get("git_only").is_none());
     }
 
     #[test]
