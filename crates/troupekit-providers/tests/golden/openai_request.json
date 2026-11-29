@@ -29,7 +29,6 @@
       }
     }
   ],
-  "reasoning_effort": "none",
   "response_format": {
     "type": "json_schema",
     "json_schema": {"name": "output", "schema": {"type": "object", "properties": {"plan": {"type": "string"}}}}

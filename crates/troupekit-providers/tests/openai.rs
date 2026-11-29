@@ -31,7 +31,7 @@ fn encodes_the_golden_request() {
 }
 
 #[test]
-fn gpt_6_tool_requests_turn_reasoning_off() {
+fn luna_and_terra_tool_requests_turn_reasoning_off() {
     let quirks = openai_quirks();
     let with_tools = encode(Protocol::OpenAi, &quirks, "gpt-6-luna", &rich_request(), false).unwrap();
     assert_eq!(with_tools["reasoning_effort"], json!("none"));
@@ -41,6 +41,10 @@ fn gpt_6_tool_requests_turn_reasoning_off() {
     assert!(without.get("reasoning_effort").is_none());
     let compatible = encode(Protocol::OpenAiCompatible, &Quirks::default(), "gpt-6-luna", &rich_request(), false).unwrap();
     assert!(compatible.get("reasoning_effort").is_none());
+    let terra = encode(Protocol::OpenAi, &quirks, "gpt-6.1-terra", &rich_request(), false).unwrap();
+    assert_eq!(terra["reasoning_effort"], json!("none"));
+    let sol = encode(Protocol::OpenAi, &quirks, "gpt-6.2-sol", &rich_request(), false).unwrap();
+    assert!(sol.get("reasoning_effort").is_none());
 }
 
 #[test]
