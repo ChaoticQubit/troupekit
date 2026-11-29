@@ -57,6 +57,8 @@ impl JsonlOptions {
     /// Appends to an existing file instead of refusing it. The file must be
     /// empty or start with a trace header line, and must not be a symlink;
     /// it is made private (mode 0600 on Unix) before the first write.
+    /// A file already at or over the byte limit opens stopped: nothing more
+    /// is written to it.
     /// Input: the flag. Output: the options.
     pub fn with_append(mut self, append: bool) -> JsonlOptions {
         self.append = append;
@@ -117,7 +119,7 @@ impl JsonlSink {
             out: BufWriter::new(file),
             written,
             pending: 0,
-            stopped: false,
+            stopped: written >= options.max_bytes,
         };
         Ok(JsonlSink {
             state: Mutex::new(state),

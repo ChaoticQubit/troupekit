@@ -227,6 +227,26 @@ fn append_separates_a_last_line_without_newline() {
 }
 
 #[test]
+fn append_to_a_file_over_the_limit_stops_without_panicking() {
+    let dir = scratch_dir("over");
+    let path = dir.join("t.jsonl");
+    let old = format!("{HEADER}\n{}\n", "{\"n\":1}\n".repeat(30).trim_end());
+    std::fs::write(&path, &old).unwrap();
+    let size = old.len() as u64;
+    for max in [size / 2, size] {
+        let sink = JsonlSink::with_options(&path, append().with_max_bytes(max)).unwrap();
+        for _ in 0..3 {
+            sink.write("{\"n\":2}");
+        }
+        assert_eq!(sink.bytes_written(), size);
+        assert_eq!(sink.errors(), 0);
+        drop(sink);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn append_refuses_a_file_that_is_not_a_trace() {
     let dir = scratch_dir("foreign");
     let path = dir.join(".env");
