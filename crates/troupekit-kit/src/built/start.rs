@@ -1,4 +1,4 @@
-use super::{outcome, retry_delay, BuiltAgent, Input};
+use super::{note_retry, outcome, retry_left, BuiltAgent, Input};
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +37,8 @@ impl BuiltAgent {
     /// Continues run `run_id` for about `budget`, saving after every step.
     /// A step in flight finishes, so leave one model call of slack in a
     /// background window. Fails with `Failed`, `Paused` or `Retries` as
-    /// `resume` does; a retry wait that would pass the budget is `Pending`.
+    /// `resume` does; a retry wait that would pass the budget is `Pending`
+    /// and is saved, so the next window waits out what is left of it.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let deadline = Instant::now().checked_add(budget);
         let spent = |extra: Duration| match deadline {
@@ -65,9 +66,17 @@ impl BuiltAgent {
         }
         self.refuse_exhausted(&run)?;
         let io: &dyn AgentIo = &self.inner.io;
+        let saved_wait = retry_left(&run, io.clock().now_ms());
+        if !saved_wait.is_zero() {
+            if spent(saved_wait) {
+                return Ok(Progress::Pending { run_id });
+            }
+            tokio::time::sleep(saved_wait).await;
+        }
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && !spent(Duration::ZERO) {
             let step = run.step(io).await;
+            let wait = note_retry(&mut run, &step, io.clock().now_ms());
             store
                 .save(run.checkpoint())
                 .await
@@ -76,10 +85,7 @@ impl BuiltAgent {
             match step {
                 StepOutcome::Continue => {}
                 StepOutcome::Done(output) => return Ok(Progress::Done(outcome(&run, output).text)),
-                StepOutcome::Retry {
-                    error,
-                    retry_after_ms,
-                } => {
+                StepOutcome::Retry { error, .. } => {
                     assert!(run.retries() > 0);
                     let attempts = run.retries() - 1;
                     if attempts >= self.inner.retries {
@@ -89,7 +95,7 @@ impl BuiltAgent {
                             last_error: error,
                         });
                     }
-                    let wait = retry_delay(attempts, retry_after_ms);
+                    let wait = wait.expect("a retry step has a wait");
                     if spent(wait) {
                         return Ok(Progress::Pending { run_id });
                     }
