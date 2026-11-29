@@ -91,6 +91,17 @@ cd "$(repo nolog)"
 if RELEASE_PLZ="$nolog" sh "$script" release/0.3 >/dev/null 2>&1; then fail "bump without changelog accepted"; fi
 [ "$(git rev-list --count HEAD)" = 1 ] || fail "bump without changelog was committed"
 
+same="$(fake same 'printf "\\n## [0.3.0] - 2026-11-28\\n\\n### Fixed\\n\\n- A fix\\n" >> CHANGELOG.md')"
+cd "$(repo same)"
+if RELEASE_PLZ="$same" sh "$script" release/0.3 >/dev/null 2>&1; then fail "changelog without a version bump accepted"; fi
+[ "$(git rev-list --count HEAD)" = 1 ] || fail "changelog without a version bump was committed"
+[ -z "$(git status --porcelain)" ] || fail "changelog without a version bump left a dirty tree"
+
+down="$(fake down 'sed -i.bak "s/0.3.0/0.2.9/" Cargo.toml && rm Cargo.toml.bak; printf "\\n## [0.2.9] - 2026-11-28\\n" >> CHANGELOG.md')"
+cd "$(repo down)"
+if RELEASE_PLZ="$down" sh "$script" release/0.3 >/dev/null 2>&1; then fail "version downgrade accepted"; fi
+[ "$(git rev-list --count HEAD)" = 1 ] || fail "version downgrade was committed"
+
 noop="$(fake noop ":")"
 cd "$(repo noop)"
 out="$(RELEASE_PLZ="$noop" sh "$script" release/0.3)" || fail "no-op run exited non-zero"

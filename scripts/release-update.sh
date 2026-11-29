@@ -11,6 +11,9 @@ if grep -qE '^[[:space:]]*(git_only|git_tag_name)[[:space:]]*=' release-plz.toml
   echo "release-plz.toml must not set git_only or git_tag_name; the update config adds them" >&2
   exit 1
 fi
+workspace_version() { sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' | head -n 1; }
+before="$(git show HEAD:Cargo.toml | workspace_version)"
+printf '%s' "$before" | grep -qxE '0\.[0-9]+\.[0-9]+' || { echo "unreadable workspace version '$before' at HEAD" >&2; exit 1; }
 config="$(mktemp)"
 trap 'rm -f "$config"' EXIT
 awk '{ print } $0 == "[workspace]" { print "git_only = true"; print "git_tag_name = \"v{{ version }}\"" }' release-plz.toml > "$config"
@@ -34,8 +37,15 @@ printf '%s\n' "$changed" | grep -qx 'CHANGELOG.md' || {
   exit 1
 }
 
-version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+version="$(workspace_version < Cargo.toml)"
 printf '%s' "$version" | grep -qxE '0\.[0-9]+\.[0-9]+' || { echo "unreadable workspace version '$version'" >&2; git reset -q --hard; exit 1; }
+highest="$(printf '%s\n%s\n' "$before" "$version" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+if [ "$version" = "$before" ] || [ "$highest" != "$version" ]; then
+  echo "workspace version $before -> $version does not increase" >&2
+  git reset -q --hard
+  git clean -qfd
+  exit 1
+fi
 grep -qF "## [$version]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $version" >&2; git reset -q --hard; exit 1; }
 
 branch="release-update/$version"
