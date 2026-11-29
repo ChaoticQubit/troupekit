@@ -311,17 +311,22 @@ fn text_mode_replay_keeps_assistant_text_before_calls() {
         },
         add_call("call_0"),
     ]));
+    let envelope = json!({"tool": "add", "arguments": {"a": 1}});
     let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    let (said, call) = rendered.messages[1].text.split_once('\n').unwrap();
+    assert_eq!(said, "Let me add.");
     assert_eq!(
-        rendered.messages[1].text,
-        "Let me add.\n{\"arguments\":{\"a\":1},\"tool\":\"add\"}"
+        serde_json::from_str::<serde_json::Value>(call).unwrap(),
+        envelope
     );
     let mut bare = CompletionRequest::user("1 + 2", 100);
     bare.messages.push(assistant(vec![add_call("call_0")]));
     let rendered = render(&bare, &HostModelCaps::default()).unwrap();
+    let text = &rendered.messages[1].text;
+    assert!(!text.contains('\n'), "{text}");
     assert_eq!(
-        rendered.messages[1].text,
-        "{\"arguments\":{\"a\":1},\"tool\":\"add\"}"
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        envelope
     );
 }
 
