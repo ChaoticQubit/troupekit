@@ -1400,3 +1400,44 @@ async fn tool_node_spend_is_recorded_once_per_ledger_key() {
     assert_eq!(total(&f).await, 0, "the tool already recorded it in this ledger");
     assert_eq!(run.usage().cost_usd_micros, 700);
 }
+
+#[tokio::test]
+async fn a_failed_fan_out_still_charges_every_tool_branch() {
+    let spend = |cost_usd_micros| troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros,
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("seed", |_, _| async {
+            Ok(ToolOutput::text("{}"))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("left", move |_, _| async move {
+            Ok(ToolOutput::error("left broke").with_usage(spend(300)))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("right", move |_, _| async move {
+            Ok(ToolOutput::error("right broke").with_usage(spend(400)))
+        }))
+        .unwrap();
+    let text = FAN_OUT
+        .replacen("tool = \"meet\"", "tool = \"left\"", 1)
+        .replacen("tool = \"meet\"", "tool = \"right\"", 1);
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let mut run = GraphRun::new(wf(&text), Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "every branch that ran charges its spend"
+    );
+}

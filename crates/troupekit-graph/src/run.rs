@@ -1258,6 +1258,11 @@ impl GraphRun {
     async fn apply(&mut self, io: &dyn GraphIo, results: Vec<Work>) -> GraphOutcome {
         let mut retry: Option<(String, Option<u64>)> = None;
         let mut reduced: Vec<Reduced> = Vec::new();
+        for w in &results {
+            if let Work::Tool(_, spent) = w {
+                self.usage += *spent;
+            }
+        }
         for (i, w) in results.into_iter().enumerate() {
             let node = self.node(&self.branches[i].node).clone();
             match w {
@@ -1290,8 +1295,7 @@ impl GraphRun {
                 Work::Agent(StepOutcome::Failed(e)) => {
                     return self.fail_after(reduced, format!("node `{}`: {e}", node.id));
                 }
-                Work::Tool(Err(f), spent) => {
-                    self.usage += spent;
+                Work::Tool(Err(f), _) => {
                     if f.transient {
                         self.failure = Some(Failure::Tool);
                     }
@@ -1320,8 +1324,7 @@ impl GraphRun {
                         self.branches[i] = Branch::enter(&t);
                     }
                 }
-                Work::Tool(Ok(output), spent) => {
-                    self.usage += spent;
+                Work::Tool(Ok(output), _) => {
                     self.branches[i].at = At::Left;
                     if let Err(e) = self.write(&node, i, output, &mut reduced) {
                         return GraphOutcome::Failed(e);
