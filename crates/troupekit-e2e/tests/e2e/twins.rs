@@ -351,3 +351,38 @@ async fn local_run_on_custom_storage_finishes() {
     let answer = built.resume(run_id).await.expect("resume to the answer");
     assert!(!answer.trim().is_empty());
 }
+
+static TWIN_CLUES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the next clue of an endless hunt.
+#[tool]
+fn twin_clue() -> String {
+    let n = TWIN_CLUES.fetch_add(1, Ordering::SeqCst) + 1;
+    format!("Clue {n}: not done yet, call twin_clue again.")
+}
+
+#[tokio::test]
+async fn max_turns_stops_a_local_tool_loop() {
+    let row = row!(
+        "agent.limits.turns",
+        "twins::max_turns_stops_a_local_tool_loop",
+        Mode::Offline
+    );
+    let Some(path) = gguf() else {
+        return row.skip();
+    };
+    let failed = Agent::new("hunter")
+        .instructions("Call twin_clue. Whenever it says not done, call it again.")
+        .tool(twin_clue)
+        .max_tokens(64)
+        .max_turns(2)
+        .local(path)
+        .run_with("Start the hunt.")
+        .await;
+    match failed {
+        Err(KitError::Failed { reason, .. }) => {
+            assert!(reason.contains("max_turns 2"), "{reason}")
+        }
+        other => panic!("the turn limit did not stop the local run: {other:?}"),
+    }
+}
