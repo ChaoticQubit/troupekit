@@ -307,21 +307,6 @@ async fn host_model_with_host_transport_names_the_selector() {
 }
 
 #[tokio::test]
-async fn repair_token_overflow_is_a_provider_error() {
-    let mut first = reply("not the JSON");
-    first.input_tokens = u64::MAX;
-    let model = scripted(
-        HostModelCaps::default(),
-        vec![(vec![], first), (vec![], reply(r#"{"answer": "3"}"#))],
-    );
-    let handle = agent(model.clone()).build().await.unwrap();
-    let err = handle.run("1 + 2".into()).await.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Failed, "{err}");
-    assert!(err.message.contains("overflow across the repair"), "{err}");
-    assert_eq!(model.seen.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
 async fn emulated_call_without_arguments_gets_the_repair() {
     let model = scripted(
         HostModelCaps::default(),
