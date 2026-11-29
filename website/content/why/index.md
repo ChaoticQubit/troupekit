@@ -13,7 +13,7 @@ So I built the framework inside that app, and it gave better results there than 
 
 The ideas were taken in the open. The provider layer follows the design of Rig 0.47: wire encoding with no I/O in it, and one path for streaming and non-streaming calls. Middleware ideas come from AutoAgents, and features from Agno, LangChain and LangGraph.
 
-Rig has moved on since then. Its current release has resumable sessions, and the [Rig comparison](../compare/rig.md) says exactly what it offers today.
+Rig has moved on since then. Its library now has a run you can serialize, store yourself and resume, its coding agent resumes sessions after a crash, and the [Rig comparison](../compare/rig.md) says exactly what it offers today.
 
 ## Who it is for
 

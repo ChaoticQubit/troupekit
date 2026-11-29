@@ -56,4 +56,4 @@ A hosted graph run that paused on its budget continues once you raise it with `R
 
 ## Elsewhere
 
-Rig, langchain-rust and PydanticAI have caps of their own, some in tokens. The [comparison](../compare/index.md) lists which framework caps what.
+Some others cap spend too: PydanticAI and Mastra in USD, yoagent in USD after each request, ADK-Rust for team runs, AutoGen in tokens. The [comparison](../compare/index.md) lists which framework caps what, and when the check happens.
