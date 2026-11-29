@@ -1,0 +1,92 @@
+name: e2e
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  e2e:
+    name: real end-to-end suite and examples
+    if: >-
+      github.event_name != 'pull_request' ||
+      (startsWith(github.head_ref, 'release/') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    environment: e2e
+    timeout-minutes: 120
+    env:
+      E2E_REQUIRE: anthropic,gguf
+      E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: run files
+        run: |
+          echo "E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db" >> "$GITHUB_ENV"
+          echo "E2E_RESULTS=$RUNNER_TEMP/e2e-results.jsonl" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-e2e-${{ hashFiles('Cargo.lock', 'scripts/fetch-llama.sh') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/troupekit/models
+          key: test-models-${{ hashFiles('scripts/fetch-test-model.sh') }}
+      - name: fetch llama.cpp
+        run: sh scripts/fetch-llama.sh
+      - name: fetch test models
+        run: |
+          echo "TROUPEKIT_TEST_GGUF=$(sh scripts/fetch-test-model.sh)" >> "$GITHUB_ENV"
+          echo "TROUPEKIT_TEST_EMBED_GGUF=$(sh scripts/fetch-test-model.sh embed)" >> "$GITHUB_ENV"
+      - name: every example is listed
+        run: sh scripts/run-examples.sh --check
+      - name: e2e suite
+        id: suite
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: cargo test -p troupekit-e2e --features llama --locked --test e2e -- --nocapture --test-threads=4
+      - name: examples
+        id: examples
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: sh scripts/run-examples.sh
+      - name: results file
+        if: always()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT: ${{ github.sha }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          touch "$E2E_RESULTS"
+          jq -s --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
+            --arg cap_usd_micros 5000000 \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), cost_usd_micros: (map(.cost_usd_micros // 0) | add // 0), results: .}' \
+            "$E2E_RESULTS" > e2e-results.json
+          jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
+          echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: e2e-results
+          path: e2e-results.json
+          if-no-files-found: error
