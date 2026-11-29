@@ -1,3 +1,4 @@
+use crate::catalog::Price;
 use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
@@ -37,6 +38,14 @@ pub trait Model: Send + Sync {
     /// fallback that sums priced tries is billed that sum. Default false.
     fn prices_replies(&self) -> bool {
         false
+    }
+
+    /// Returns the price that meters each try when every reply is priced
+    /// at one price, as a metered model and a retry over one are.
+    /// A caller trusts the reply cost only when it equals its own declared
+    /// price. Default `None`.
+    fn meter_price(&self) -> Option<Price> {
+        None
     }
 
     /// Runs `complete` and, when the call fails, keeps the usage the

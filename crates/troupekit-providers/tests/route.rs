@@ -1441,3 +1441,121 @@ async fn a_reply_carries_the_cost_of_the_target_that_served_it() {
         "the device served the stream"
     );
 }
+
+use troupekit_providers::catalog::LongContextPrice;
+use troupekit_providers::middleware::{MeteredModel, RetryModel, RetryPolicy};
+
+/// Fails its first try after its provider reported 10 input and 10
+/// output tokens, then answers with the same tokens, as a cut reply
+/// retried by the same target does.
+struct FailsOnceThenAnswers(AtomicUsize);
+
+impl FailsOnceThenAnswers {
+    fn next(&self) -> Result<CompletionResponse, FailedCall> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(cut_after_usage());
+        }
+        Ok(answer("cloud", 0))
+    }
+}
+
+#[async_trait]
+impl Model for FailsOnceThenAnswers {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+}
+
+fn retried_at(price: Price) -> Arc<dyn Model> {
+    let tries = FailsOnceThenAnswers(AtomicUsize::new(0));
+    let metered = MeteredModel::new(Box::new(tries), price);
+    let policy = RetryPolicy {
+        max_attempts: 2,
+        base_delay_ms: 0,
+        max_delay_ms: 0,
+    };
+    Arc::new(RetryModel::new(Box::new(metered), policy).unwrap())
+}
+
+fn declared_cloud(
+    extra: &str,
+    cloud: Arc<dyn Model>,
+    price: Price,
+) -> (RoutedModel, Arc<RecordingLedger>) {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![]);
+    let model = RoutedModel::builder(pair_policy(extra))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    (model, ledger)
+}
+
+#[tokio::test]
+async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_price() {
+    let declared = price(1_000_000, 2_000_000);
+    let lower = price(1, 1);
+    let cloud: Arc<dyn Model> = Arc::new(MeteredModel::new(Box::new(FailsBilled("cloud")), lower));
+    let (model, ledger) = declared_cloud("[fallback]\non_error = false\n", cloud, declared);
+    let failed = model.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
+    assert_eq!(ledger.costs(), [30]);
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let reply = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&reply), "cloud");
+    assert_eq!(reply.usage.cost_usd_micros, 60, "two tries of 30 at the declared price");
+    assert_eq!(ledger.costs(), [60]);
+}
+
+#[tokio::test]
+async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tries() {
+    let declared = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 15,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 8_000_000,
+        }),
+        ..price(1_000_000, 2_000_000)
+    };
+    let summed = Usage {
+        input_tokens: 20,
+        output_tokens: 20,
+        cost_usd_micros: 0,
+    };
+    assert_eq!(declared.cost_usd_micros(&summed), 240, "the sum priced as one long call");
+    let (model, ledger) = declared_cloud("", retried_at(declared), declared);
+    let reply = model.complete(&req()).await.unwrap();
+    assert_eq!(reply.usage.cost_usd_micros, 60, "two short tries of 30");
+    assert_eq!(ledger.costs(), [60]);
+}

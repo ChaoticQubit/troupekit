@@ -104,6 +104,7 @@ pub struct RoutedModelBuilder {
 impl RoutedModelBuilder {
     /// Binds target `id` to `model`, declared as running on the device.
     /// `price` prices its replies for views and the spend ledger.
+    /// A model metered at another price never bills below it.
     /// Private and offline requests may reach it.
     pub fn on_device(mut self, id: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.bound.push(Bound {
@@ -116,6 +117,8 @@ impl RoutedModelBuilder {
 
     /// Binds target `id` to `model`, declared as remote.
     /// Its spend counts against the daily cap.
+    /// `price` bills each reply; a model metered at another price never
+    /// bills below it.
     /// Private and offline requests never reach it.
     pub fn remote(mut self, id: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.bound.push(Bound {
@@ -679,8 +682,9 @@ impl RoutedModel {
     /// Prices a reply, or the usage a failed call reported, at the target
     /// that served it, so the run bills that target and not the view's
     /// highest price, then charges remote spend and tells the probes. A
-    /// target that prices its own replies keeps its cost, so a retried
-    /// target is billed the sum of its priced tries.
+    /// target metered at its declared price keeps its cost, so a retried
+    /// target is billed the sum of its tries at that price; any other
+    /// target is never billed below its declared price.
     /// Output: `result` with the cost set.
     async fn settle(
         &self,
@@ -689,7 +693,7 @@ impl RoutedModel {
     ) -> Result<CompletionResponse, FailedCall> {
         let shared = &self.shared;
         let remote = !b.target.is_on_device();
-        let own = b.model.prices_replies();
+        let own = b.model.meter_price() == Some(b.price);
         let mut reply = match result {
             Ok(reply) => reply,
             Err(mut failed) => {

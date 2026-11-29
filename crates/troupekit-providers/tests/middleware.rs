@@ -448,3 +448,25 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
     assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
     assert_eq!(model.complete(&req()).await.unwrap_err(), err(ProviderErrorKind::Server));
 }
+
+#[test]
+fn a_meter_price_is_known_only_when_every_try_meters_at_one_price() {
+    let other = Price {
+        input_usd_micros_per_mtok: 1,
+        ..Price::FREE
+    };
+    let metered = |price| MeteredModel::new(fake("m", vec![]).0, price);
+    assert_eq!(fake("a", vec![]).0.meter_price(), None);
+    assert_eq!(metered(other).meter_price(), Some(other));
+    let (retry, _) = retrying(Box::new(metered(other)), policy());
+    assert_eq!(retry.meter_price(), Some(other));
+    let same = FallbackModel::new(Box::new(metered(other)), vec![Box::new(metered(other))]);
+    assert_eq!(same.meter_price(), Some(other));
+    let split = FallbackModel::new(
+        Box::new(metered(other)),
+        vec![Box::new(metered(Price::FREE))],
+    );
+    assert_eq!(split.meter_price(), None);
+    let mixed = FallbackModel::new(Box::new(metered(other)), vec![fake("b", vec![]).0]);
+    assert_eq!(mixed.meter_price(), None);
+}

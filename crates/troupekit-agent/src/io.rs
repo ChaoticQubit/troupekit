@@ -10,9 +10,9 @@ use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;
 
 /// A model ready to call plus the price its replies are charged at,
-/// unless the model prices its own replies, as a metered or routed one
-/// does. The price travels with the model because a type-erased model
-/// hides it, and budgets need it before the call.
+/// unless the model prices its own replies, as a routed one or one
+/// metered at this price does. The price travels with the model because
+/// a type-erased model hides it, and budgets need it before the call.
 #[derive(Clone)]
 pub struct ModelHandle {
     pub model: Arc<dyn Model>,

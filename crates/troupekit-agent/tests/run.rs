@@ -1183,6 +1183,30 @@ async fn a_single_metered_call_is_billed_as_before() {
 }
 
 #[tokio::test]
+async fn a_model_metered_at_another_price_is_billed_at_the_handle_price() {
+    let lower = Price {
+        input_usd_micros_per_mtok: 1,
+        output_usd_micros_per_mtok: 1,
+        ..PRICE
+    };
+    let s = setup(vec![], PRICE);
+    let inner = FakeModel::new(vec![text("hi")]);
+    let model = MeteredModel::new(Box::new(SelfPriced(inner)), lower);
+    let io = s.io.with_model("fake/m", Arc::new(model), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        PRICE.cost_usd_micros(&usage(10, 5))
+    );
+}
+
+#[tokio::test]
 async fn retry_count_survives_the_checkpoint() {
     let limited = Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"));
     let s = setup(vec![limited, text("hi")], PRICE);
