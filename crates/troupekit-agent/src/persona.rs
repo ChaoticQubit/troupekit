@@ -305,10 +305,12 @@ pub fn trace_keys(
     };
     let mut spec = TraceSpec::parse_value(names).map_err(|e| ("trace", e.to_string()))?;
     if let Some(path) = file {
-        if !valid_relative_path(path) {
+        if !valid_relative_path(path) || !path.ends_with(".jsonl") {
             return Err((
                 "trace_file",
-                format!("`{path}` must be a relative path of [A-Za-z0-9_./-] without `..`"),
+                format!(
+                    "`{path}` must be a relative `.jsonl` path of [A-Za-z0-9_./-] without `..`"
+                ),
             ));
         }
         spec = spec.with_file(path);
@@ -327,7 +329,17 @@ pub fn trace_keys(
 pub struct SavedTrace {
     categories: Vec<String>,
     content: bool,
+    #[serde(serialize_with = "persisted_file")]
     file: Option<String>,
+}
+
+/// Writes the trace file of a checkpoint: only a path `valid_relative_path`
+/// accepts, so a path set in code outside the working folder is never
+/// stored. Input: the file and the serializer. Output: the serializer result.
+fn persisted_file<S: serde::Serializer>(file: &Option<String>, out: S) -> Result<S::Ok, S::Error> {
+    file.as_deref()
+        .filter(|path| valid_relative_path(path))
+        .serialize(out)
 }
 
 impl SavedTrace {
@@ -346,9 +358,24 @@ impl SavedTrace {
         }
     }
 
+    /// Checks a saved trace read back from a checkpoint: known categories
+    /// and a file path `valid_relative_path` accepts, since checkpoint data
+    /// must not name a file outside the working folder.
+    /// Input: none. Output: `Ok`, or the reason.
+    pub fn check_loaded(&self) -> Result<(), String> {
+        self.spec()?;
+        match &self.file {
+            Some(path) if !valid_relative_path(path) => {
+                Err(format!("trace file `{path}` must be a relative path without `..`"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Rebuilds the spec. The file path is kept as set: a path from TOML
-    /// was checked by `trace_keys`, one set in code may be absolute.
-    /// Input: none. Output: the spec, or the unknown category name.
+    /// was checked by `trace_keys`, one set in code may be absolute and is
+    /// kept in memory only. Input: none. Output: the spec, or the unknown
+    /// category name.
     pub fn spec(&self) -> Result<TraceSpec, String> {
         let mut spec = TraceSpec::parse_value(&self.categories).map_err(|e| e.to_string())?;
         if let Some(path) = &self.file {
@@ -712,4 +739,12 @@ actions = "list<{name, minutes: int}>"
         }
     }
 
+    #[test]
+    fn trace_file_must_be_a_jsonl_file() {
+        for path in [".env", "agent.db", ".git/config", "Cargo.toml", "traces/run.json"] {
+            let keys = format!("trace = true\ntrace_file = '{path}'\n");
+            let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
+            assert_eq!(err.field, "trace_file", "{path}");
+        }
+    }
 }

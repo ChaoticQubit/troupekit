@@ -198,7 +198,7 @@ impl AgentRun {
             ));
         }
         if let Some(saved) = &run.trace {
-            saved.spec().map_err(AgentError::Checkpoint)?;
+            saved.check_loaded().map_err(AgentError::Checkpoint)?;
         }
         Ok(run)
     }

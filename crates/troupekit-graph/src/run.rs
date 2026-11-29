@@ -411,7 +411,7 @@ impl GraphRun {
             return Err(bad("a checkpoint never holds a running step".into()));
         }
         if let Some(saved) = &run.trace {
-            saved.spec().map_err(bad)?;
+            saved.check_loaded().map_err(bad)?;
         }
         for b in &run.branches {
             if let At::Agent { run: agent, .. } = &b.at {

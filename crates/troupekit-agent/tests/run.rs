@@ -1287,8 +1287,28 @@ async fn set_trace_accepts_an_absolute_file() {
     let spec = troupekit_trace::TraceSpec::default().with_file("/tmp/app sandbox/run.jsonl");
     run.set_trace(spec.clone());
     assert_eq!(run.trace(), Some(spec.clone()));
-    let restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
-    assert_eq!(restored.trace(), Some(spec));
+    let cp = run.checkpoint();
+    assert!(cp.state["trace"]["file"].is_null(), "a code-set absolute path is not stored");
+    let restored = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(restored.trace(), Some(troupekit_trace::TraceSpec::default()));
+}
+
+#[tokio::test]
+async fn checkpoint_with_an_outside_trace_file_is_refused() {
+    let s = setup(vec![text("hi")], PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    run.set_trace(troupekit_trace::TraceSpec::default().with_file("traces/run.jsonl"));
+    for path in ["/tmp/x.jsonl", "../x.jsonl", "traces/../../x.jsonl"] {
+        let mut cp = run.checkpoint();
+        cp.state["trace"]["file"] = serde_json::json!(path);
+        let err = AgentRun::from_checkpoint(&cp).err().expect(path);
+        assert!(matches!(err, AgentError::Checkpoint(_)), "{path}: {err}");
+    }
+    let cp = run.checkpoint();
+    assert_eq!(cp.state["trace"]["file"], "traces/run.jsonl");
+    assert!(AgentRun::from_checkpoint(&cp).is_ok());
 }
 
 struct FailingLedger;
