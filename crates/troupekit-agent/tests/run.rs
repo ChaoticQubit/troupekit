@@ -1495,7 +1495,7 @@ async fn checkpoint_with_an_outside_trace_file_is_refused() {
     for path in ["/tmp/x.jsonl", "../x.jsonl", "traces/../../x.jsonl"] {
         let mut cp = run.checkpoint();
         cp.state["trace"]["file"] = serde_json::json!(path);
-        let err = AgentRun::from_checkpoint(&cp).err().expect(path);
+        let err = AgentRun::from_checkpoint(&cp).expect_err(path);
         assert!(matches!(err, AgentError::Checkpoint(_)), "{path}: {err}");
     }
     let cp = run.checkpoint();
