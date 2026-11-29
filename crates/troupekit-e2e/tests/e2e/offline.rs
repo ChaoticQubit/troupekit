@@ -91,7 +91,6 @@ async fn private_agent_stays_on_device_without_a_key() {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E6: the local Auto tool grammar lets a Qwen3 <think> block open the reply, so parse_reply reads it as text"]
 async fn local_tool_call_runs_the_tool() {
     let row = row!(
         "local.tool",
@@ -112,7 +111,8 @@ async fn local_tool_call_runs_the_tool() {
         .expect("the local tool run finishes");
     assert!(
         LOCAL_TOOL_CALLS.load(Ordering::SeqCst) >= 1,
-        "the local model never called the tool"
+        "the local model never called the tool: {:?}",
+        outcome.text()
     );
     assert!(outcome.model_calls() >= 2, "the model saw the tool result");
 }
