@@ -968,53 +968,47 @@ async fn kept_write_survives_a_human_fan_out_before_it() {
     assert_eq!(state["c"], json!("seeded"));
 }
 
-#[tokio::test]
-async fn child_made_in_a_re_run_step_keeps_its_finished_branch() {
+const HUMAN_SUB: &str = "name = 'gate'\nstart = 'h'\n[state]\nok = 'bool'\nx = 'string?'\nnote = 'string?'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'e'\n";
+
+/// Runs a human answer into a subflow, whose child is made at the start
+/// of the next step, and crashes after that step kept its writes but
+/// before its checkpoint was saved. With `keep_parent` false the parent's
+/// own write is lost too; with `edit` the restored run gets a state edit,
+/// a step bump, before it runs again. Returns the final state and how
+/// often the child's tool ran.
+async fn child_after_an_answer(keep_parent: bool, edit: bool) -> (Map<String, Value>, usize) {
     let (store, gates) = (Store::default(), GatedTool::new());
     let io = WithFlows {
         inner: io(&gates, model()),
         kid: KID,
     };
-    let flow = troupekit_graph::Flow::parse("test/fan.toml", SUB_FAN).unwrap();
+    let flow = troupekit_graph::Flow::parse("test/gate.toml", HUMAN_SUB).unwrap();
     let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
         .await
         .unwrap();
     let id = run.run_id();
     store.save(run.checkpoint()).await.unwrap();
-    gates.open("s");
-    assert_eq!(
-        run.step_durable(&io, &store).await.unwrap(),
-        GraphOutcome::Continue
-    );
+    let out = run.step_durable(&io, &store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Waiting(_)), "{out:?}");
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!(true)).unwrap();
     store.save(run.checkpoint()).await.unwrap();
     gates.open("a");
-    let child_kept = || {
-        store
-            .writes
-            .lock()
-            .unwrap()
-            .keys()
-            .any(|(run, step, _)| *run != id && *step == 1)
-    };
-    let report = || format!("a finished: {:?}", gates.finished());
-    bounded("the child's durable mark", report, async {
-        tokio::select! {
-            biased;
-            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
-            () = async {
-                while !child_kept() || !store.has(id, 2, 0) {
-                    tokio::task::yield_now().await;
-                }
-            } => {}
-        }
-    })
-    .await;
+    let out = run.step_durable(&io, &store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Continue | GraphOutcome::Done(_)), "{out:?}");
+    let step = run.steps();
     drop(run);
-    let _parent_write = store.take(id, 2, 0);
-    assert!(child_kept(), "only the child's own write survives the crash");
+    let child_kept = store.writes.lock().unwrap().keys().any(|(r, s, _)| *r != id && *s == 1);
+    assert!(child_kept, "the child kept its first step's write");
+    if !keep_parent {
+        store.writes.lock().unwrap().retain(|(r, s, _), _| *r != id || *s != step);
+    }
     assert_eq!(gates.calls("a").len(), 1, "the child's tool ran before the crash");
     let mut run = GraphRun::restore(&store, id).await.unwrap();
-    gates.open("b");
+    if edit {
+        run.update_state("note", json!("edited"), None).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+    }
     let mut out = GraphOutcome::Continue;
     for _ in 0..30 {
         out = run.step_durable(&io, &store).await.unwrap();
@@ -1023,9 +1017,30 @@ async fn child_made_in_a_re_run_step_keeps_its_finished_branch() {
             break;
         }
     }
-    let state = done(out);
-    assert_eq!(gates.calls("a").len(), 1, "the new child applies its kept write");
+    (done(out), gates.calls("a").len())
+}
+
+#[tokio::test]
+async fn child_made_in_a_re_run_step_keeps_its_finished_branch() {
+    let (state, calls) = child_after_an_answer(false, false).await;
+    assert_eq!(calls, 1, "the new child applies its kept write");
     assert_eq!(state["x"], json!("a1"));
+}
+
+#[tokio::test]
+async fn step_bump_before_the_re_run_keeps_the_kept_child_result() {
+    let (state, calls) = child_after_an_answer(true, true).await;
+    assert_eq!(calls, 1, "the kept child result matches the re-made child");
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["note"], json!("edited"));
+}
+
+#[tokio::test]
+async fn step_bump_before_the_re_run_keeps_the_child_s_own_write() {
+    let (state, calls) = child_after_an_answer(false, true).await;
+    assert_eq!(calls, 1, "the re-made child keeps its id and reads its write");
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["note"], json!("edited"));
 }
 
 #[tokio::test]

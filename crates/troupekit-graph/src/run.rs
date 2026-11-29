@@ -405,6 +405,8 @@ pub struct GraphRun {
     parent: Option<(RunId, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovered: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    children: u64,
     #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
@@ -511,6 +513,7 @@ impl GraphRun {
             split: None,
             parent: None,
             recovered: Vec::new(),
+            children: 0,
         })
     }
 
@@ -2432,7 +2435,8 @@ impl GraphRun {
                         None => node_limits(&self.limits, self.usage().cost_usd_micros, None, None),
                     };
                     let mut child = GraphRun::start_child(child, input, limits, io).await.map_err(|e| fail(e.to_string()))?;
-                    child.run_id = RunId::derived(self.run_id, &format!("{}:{}:{i}", node.id, self.steps));
+                    child.run_id = RunId::derived(self.run_id, &format!("{}:child:{}", node.id, self.children));
+                    self.children = self.children.checked_add(1).ok_or_else(|| fail("the run made too many child runs".into()))?;
                     self.branches[i].at = At::Flow { run: Box::new(child) };
                     changed = true;
                     continue;
@@ -2826,6 +2830,12 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether count `n` is zero, so a run that never made a child run
+/// serializes as before child counts existed.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The `below` bound that drops every kept write of a run: `i64::MAX`,
