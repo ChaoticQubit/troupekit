@@ -114,8 +114,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | AutoGen 0.7.5 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Manual `save_state()` and `load_state()` to your own storage; no per-step checkpoint ([state.ipynb](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/docs/src/user-guide/agentchat-user-guide/tutorial/state.ipynb)) | Checkpoint after every step, resume by run id |
-| Spend limits | Token counts, as a termination condition ([source](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/autogen-agentchat/src/autogen_agentchat/conditions/_terminations.py#L229-L244)) | USD per call, per run and per period, checked before each call |
+| Durability | Manual `save_state()` and `load_state()` to your own storage; no per-step checkpoint ([state.ipynb](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/docs/src/user-guide/agentchat-user-guide/tutorial/state.ipynb)) | Checkpoint after every step and resume by run id, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | Token counts, as a termination condition ([source](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/autogen-agentchat/src/autogen_agentchat/conditions/_terminations.py#L229-L244)) | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | OpenTelemetry, to any compatible backend ([tracing.ipynb](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/docs/src/user-guide/agentchat-user-guide/tracing.ipynb)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | AutoGenBench works with the 0.1 and 0.2 APIs only ([README](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/agbench/README.md#L3-L5)) | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp in process through `LlamaCppChatCompletionClient` ([source](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/autogen-ext/src/autogen_ext/models/llama_cpp/_llama_cpp_completion_client.py#L168)), and Ollama | llama.cpp in process, Ollama, and a route policy per call |
@@ -128,4 +128,4 @@ It ships multi-agent team patterns (round robin, swarm and an experimental `Grap
 
 ## Where troupekit is different
 
-A run is checkpointed for you after every step, and the cap is in money and checked before a call is made, not after the tokens are spent. And it is maintained.
+Once you set `Storage::sqlite` checkpoints, a run is checkpointed for you after every step, and a cap you set is in money and checked before a call is made, not after the tokens are spent. And it is maintained.

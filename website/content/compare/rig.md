@@ -93,8 +93,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | Rig 0.47.1 | Troupekit 0.3 |
 |---|---|---|
-| Durability | A serializable `AgentRun` and `Agent::resume`; you store the state. The `rig` coding agent resumes sessions after a crash on its own ([agent.md](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/docs/agent.md#L369-L370)) | The framework writes a checkpoint after every step to the SQLite store |
-| Spend limits | Library: a token-cap hook you write. Coding agent: `BudgetPlugin` in USD or tokens | USD per call, per run and per period, checked before each call, in the library |
+| Durability | A serializable `AgentRun` and `Agent::resume`; you store the state. The `rig` coding agent resumes sessions after a crash on its own ([agent.md](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/docs/agent.md#L369-L370)) | The framework writes a checkpoint after every step, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | Library: a token-cap hook you write. Coding agent: `BudgetPlugin` in USD or tokens | USD per call, per run and per period, when you set them; checked before each call, in the library |
 | Tracing | `tracing` spans following the OpenTelemetry GenAI conventions ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/README.md#L72-L73)) | Own tracer with no third-party dependencies, JSONL and an HTML viewer |
 | Evals | None found; `rig-typesafeai` is experimental typed judgments | Evals on the persona, checked on every run |
 | Offline and on-device | Candle in process through `rig-candle` ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/crates/rig-candle/README.md#L3-L4)), and Ollama and llama.cpp-server providers | llama.cpp in process, Ollama, and a route policy that picks device or cloud per call |
@@ -107,4 +107,4 @@ Breadth and maturity. Rig "puts over 20 model providers and a dozen vector store
 
 ## Where troupekit is different
 
-Persistence and the money cap are the framework's job, not yours: every step is checkpointed for you and every call is checked against a USD limit. Agents can be persona TOML files as well as code, graph workflows are built in, and a route policy can move each call between the device and the cloud.
+Persistence and the money cap are the framework's job, not yours: once you set `Storage::sqlite` checkpoints, every step is checkpointed for you, and every call is checked against the USD limits you set. Agents can be persona TOML files as well as code, graph workflows are built in, and a route policy can move each call between the device and the cloud.

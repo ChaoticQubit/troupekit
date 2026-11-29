@@ -101,8 +101,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | LangChain 1.5.2 | Troupekit 0.3 |
 |---|---|---|
-| Durability | LangGraph checkpoints through a saver package and a `thread_id` | Checkpoint after every step in the SQLite store, built in |
-| Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, checked before each call |
+| Durability | LangGraph checkpoints through a saver package and a `thread_id` | Checkpoint after every step, built in, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/observability.mdx?plain=1#L2)), which needs an account | Own tracer, JSONL and an HTML viewer |
 | Evals | The separate `agentevals` package, and LangSmith ([evals.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/test/evals.mdx?plain=1#L3)) | Evals on the persona, checked on every run |
 | Offline and on-device | `langchain-ollama`, and `ChatLlamaCpp` in `langchain-community` ([llamacpp.py](https://github.com/langchain-ai/langchain-community/blob/7c10a5fa327f6aaaf7c932822a9e5d144891406e/libs/community/langchain_community/chat_models/llamacpp.py#L61)) | llama.cpp in process, Ollama, and a route policy per call |

@@ -87,8 +87,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | anchor-chain 0.4.2 | Troupekit 0.3 |
 |---|---|---|
-| Durability | None found | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | None found | USD per call, per run and per period, checked before each call |
+| Durability | None found | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | None found | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | An optional `tracing` feature with spans on chain nodes and model calls ([Cargo.toml](https://github.com/emersonmde/anchor-chain/blob/17971c70c6379fb17d3d64c64328091e87c61014/Cargo.toml#L30)) | Own tracer, JSONL and an HTML viewer |
 | Evals | None found | Evals on the persona, checked on every run |
 | Offline and on-device | An Ollama client ([ollama.rs](https://github.com/emersonmde/anchor-chain/blob/17971c70c6379fb17d3d64c64328091e87c61014/src/models/ollama.rs#L15)); no in-process model | llama.cpp in process, Ollama, and a route policy per call |

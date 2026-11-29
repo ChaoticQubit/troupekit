@@ -99,8 +99,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | AutoAgents 0.4.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | None found; memory is in-process | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | None; a turn cap | USD per call, per run and per period, checked before each call |
+| Durability | None found; memory is in-process | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | None; a turn cap | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | Optional OpenTelemetry crate with tool-call events, and Langfuse ([telemetry.md](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/docs/content/core-concepts/telemetry.md#L1-L9)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Runs one prompt through several models and scores them with your function ([evaluator](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/crates/autoagents-llm/src/evaluator/mod.rs#L1-L4)) | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp and mistral.rs in process, and Ollama ([README](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/README.md#L71-L73)) | llama.cpp in process, Ollama, and a route policy per call |

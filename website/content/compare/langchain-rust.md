@@ -100,8 +100,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | langchain-rust 8.0.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Chat history in SQLite or Postgres; no run checkpoints | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | None released; an iteration cap. A token hook is on main | USD per call, per run and per period, checked before each call |
+| Durability | Chat history in SQLite or Postgres; no run checkpoints | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | None released; an iteration cap. A token hook is on main | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | `tracing` spans for model and tool calls ([observability.rs](https://github.com/Abraxas-365/langchain-rust/blob/5fc3f5aca4380da48829f95d6e2fd0217b1f2013/src/observability.rs#L28-L30)) | Own tracer, JSONL and an HTML viewer |
 | Evals | None found | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama ([Cargo.toml](https://github.com/Abraxas-365/langchain-rust/blob/5fc3f5aca4380da48829f95d6e2fd0217b1f2013/Cargo.toml#L119)); no in-process chat model | llama.cpp in process, Ollama, and a route policy per call |

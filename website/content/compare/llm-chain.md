@@ -97,8 +97,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | llm-chain 0.13.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | None found | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | None; iteration and time caps | USD per call, per run and per period, checked before each call |
+| Durability | None found | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Spend limits | None; iteration and time caps | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | None found | Own tracer, JSONL and an HTML viewer |
 | Evals | None found | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp bindings, the rustformers `llm` backend and Gemma in process ([llama-sys](https://github.com/sobelio/llm-chain/blob/5d26adf8fecdbc2ea5e4b233620fdf206bd36446/crates/llm-chain-llama-sys/Cargo.toml#L3)), all from 2024 or earlier; no Ollama | llama.cpp in process, Ollama, and a route policy per call |
