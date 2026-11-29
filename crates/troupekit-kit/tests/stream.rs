@@ -72,6 +72,12 @@ async fn graph_start_then_resume_for() {
         panic!("expected Done, got {done:?}");
     };
     assert!(text.starts_with("HELLO! YOU SAID:"), "{text}");
+    let finished = built.resume_for(run_id, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        finished,
+        Progress::Done(text),
+        "a finished run is done whatever the budget"
+    );
     let in_memory = Graph::new("pipeline")
         .agent("draft", drafter())
         .step("upper", upper_draft)
