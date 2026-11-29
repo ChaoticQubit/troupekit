@@ -5,11 +5,11 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.Continuation
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.Dispatchers
 
 /**
  * JVM tests of the agent build against the host troupekit library on the real support articles:
@@ -26,7 +26,7 @@ class SupportAgentBuildTest {
     private fun <T> await(block: suspend () -> T): T {
         val latch = CountDownLatch(1)
         var outcome: Result<T>? = null
-        block.startCoroutine(Continuation(EmptyCoroutineContext) {
+        block.startCoroutine(Continuation(Dispatchers.Default) {
             outcome = it
             latch.countDown()
         })

@@ -17,10 +17,10 @@ import dev.troupekit.android.OnDeviceModel
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.Continuation
-import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.Dispatchers
 
 /**
  * Launch options from the activity's extras: scripted mode (debug builds only) and the test budget.
@@ -202,7 +202,7 @@ object AgentHost {
     }
 
     private fun <T> call(block: suspend () -> T, done: (Result<T>) -> Unit) {
-        block.startCoroutine(Continuation(EmptyCoroutineContext) { result ->
+        block.startCoroutine(Continuation(Dispatchers.Default) { result ->
             main.post {
                 try {
                     done(result)
