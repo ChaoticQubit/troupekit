@@ -12,7 +12,7 @@ import sys
 
 ROW = re.compile(r"^\| (?P<title>[^|]+?) \| `(?P<file>[^`]+\.md)` \|")
 FRONT = re.compile(r"\A---\n(?P<body>.*?)\n---\n\n?", re.S)
-SECTIONS = ("Start here", "Concepts", "Guides", "Reference", "Project")
+SECTIONS = ("Start here", "Concepts", "Why troupekit", "Compare", "Guides", "Reference", "Project")
 
 
 def outline(path):
@@ -53,8 +53,9 @@ def split_page(path):
 def summary(rows, titles):
     """Builds SUMMARY.md. Input: outline rows and a file-to-title map.
     Output: the SUMMARY.md text: the first page as a prefix chapter, the rest
-    of Start here numbered, Concepts nested under a draft chapter, Guides and
-    Reference as parts, and Project as suffix chapters after a separator."""
+    of Start here numbered, Concepts nested under a draft chapter, Why troupekit,
+    Compare, Guides and Reference as parts, and Project as suffix chapters
+    after a separator."""
     by = {s: [f for sec, f in rows if sec == s] for s in SECTIONS}
     assert all(by[s] for s in SECTIONS), "an outline section is empty"
     first, *start = by["Start here"]
@@ -62,7 +63,7 @@ def summary(rows, titles):
     out += [f"- [{titles[f]}]({f})" for f in start]
     out.append("- [Concepts]()")
     out += [f"    - [{titles[f]}]({f})" for f in by["Concepts"]]
-    for part in ("Guides", "Reference"):
+    for part in ("Why troupekit", "Compare", "Guides", "Reference"):
         out += ["", f"# {part}", ""]
         out += [f"- [{titles[f]}]({f})" for f in by[part]]
     out += ["", "---", ""]

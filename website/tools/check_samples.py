@@ -1,6 +1,8 @@
 """Checks every rust, toml and text code block under website/content against
 the files website/tools/samples.toml names for it: the block's non-empty lines,
 stripped, must appear as one contiguous run in one named file or folder.
+A block copied from another project names `url` instead: a GitHub permalink
+pinned to a full commit SHA, checked for that shape only.
 Input: repo root as argv[1]. Output: one line per bad block, exit 1 on any."""
 import pathlib
 import re
@@ -9,6 +11,7 @@ import tomllib
 
 CHECKED = ("rust", "toml", "text")
 FENCE = re.compile(r"^```(\w*)\n(.*?)^```", re.S | re.M)
+PINNED = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/blob/[0-9a-f]{40}/\S+$")
 
 
 def candidates(root, paths):
@@ -68,6 +71,11 @@ def main():
                 bad += 1
                 continue
             if e.get("composed"):
+                continue
+            if "url" in e:
+                if not PINNED.match(e["url"]):
+                    print(f"URL {page}:{line}: {e['url']!r} is not a GitHub permalink at a commit")
+                    bad += 1
                 continue
             files = candidates(root, e["files"])
             if not found(m.group(1), m.group(2), files):
