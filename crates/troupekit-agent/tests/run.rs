@@ -1222,7 +1222,7 @@ async fn retry_count_survives_the_checkpoint() {
 }
 
 #[test]
-fn stricter_limits_never_loosen_either_side() {
+fn stricter_limits_tighten_a_shared_key_and_a_new_period_key_replaces_the_saved_one() {
     let period = |key: &str, max: u64| Some(PeriodLimit { key: key.into(), max_usd_micros: max });
     let saved = Limits { call: Some(5), run: None, scope: period("goal:1", 100), user: period("u1", 50) };
     let current = Limits { call: Some(9), run: Some(30), scope: period("goal:1", 40), user: period("u2", 70) };

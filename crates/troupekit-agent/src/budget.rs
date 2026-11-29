@@ -47,8 +47,9 @@ impl Limits {
 
     /// Combines two limit sets, each layer the stricter: the lower `call`
     /// and `run`, and per period the lower amount when both name the same
-    /// key. With different keys `other`'s period wins, as the host's
-    /// current ledger. Input: the other set. Output: the combined limits.
+    /// key. A period whose key differs is replaced by `other`'s, the host's
+    /// current ledger (for example a new day): a replacement, not a
+    /// tightening. Input: the other set. Output: the combined limits.
     pub fn stricter(self, other: &Limits) -> Limits {
         let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),

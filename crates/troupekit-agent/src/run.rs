@@ -274,8 +274,9 @@ impl AgentRun {
     }
 
     /// Tightens the run's limits with `limits`, each layer the stricter
-    /// of the two; neither side can loosen the other (see
-    /// `Limits::stricter`). Input: the limits. Output: none.
+    /// of the two (see `Limits::stricter`). A period limit with a different
+    /// key replaces the saved one, moving the run to the host's current
+    /// ledger, and is not a tightening. Input: the limits. Output: none.
     pub fn tighten(&mut self, limits: &Limits) {
         self.limits = self.limits.clone().stricter(limits);
     }
