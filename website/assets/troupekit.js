@@ -75,8 +75,8 @@ function troupekitThemeSwitch() {
 
 /**
  * Adds a Download PDF link to the right of the print button. The PDF is
- * troupekit.pdf at the site root, built in CI from print.html.
- * Input: none. Output: none; one link is added to the menu bar.
+ * troupekit.pdf at the site root, built in CI from print.html, and opens
+ * in a new tab. Input: none. Output: none; one link is added to the menu bar.
  */
 function troupekitPdfLink() {
     const right = document.querySelector('#mdbook-menu-bar .right-buttons');
@@ -84,6 +84,8 @@ function troupekitPdfLink() {
     const link = document.createElement('a');
     link.className = 'troupekit-pdf';
     link.href = path_to_root + 'troupekit.pdf';
+    link.target = '_blank';
+    link.rel = 'noopener';
     link.title = 'Download PDF';
     link.setAttribute('aria-label', 'Download PDF');
     link.innerHTML = TROUPEKIT_PDF_ICON;

@@ -1,19 +1,18 @@
 [package]
 name = "troupekit-core"
-description = "Core types and storage traits for the Troupekit agent framework."
+description = "Core types and storage traits for the Troupekit LLM agent framework."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "framework", "traits", "storage"]
+categories = ["development-tools"]
 rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

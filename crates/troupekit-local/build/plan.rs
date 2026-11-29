@@ -140,7 +140,7 @@ pub fn decide(p: &Probe) -> Result<Plan, String> {
             let visual_studio = p
                 .cmake_generator
                 .as_deref()
-                .map_or(true, |g| g.starts_with("Visual Studio"));
+                .is_none_or(|g| g.starts_with("Visual Studio"));
             if visual_studio {
                 args.push("-A".to_string());
                 args.push(platform.to_string());

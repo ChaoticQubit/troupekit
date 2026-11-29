@@ -1,28 +1,27 @@
 [package]
 name = "troupekit-kit"
-description = "Ergonomic Troupekit API: one builder or one macro per agent, tool and graph, on top of the Troupekit engine."
+description = "Ergonomic API for the Troupekit LLM agent framework: one builder or one macro per agent, tool and graph."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "ai-agents", "builder", "tools"]
+categories = ["asynchronous", "development-tools"]
 rust-version = "1.89"
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.3.1", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.3.1", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.3.1", default-features = false }
-troupekit-graph = { path = "../troupekit-graph", version = "0.3.1", default-features = false }
-troupekit-macros = { path = "../troupekit-macros", version = "0.3.1" }
-troupekit-context = { path = "../troupekit-context", version = "0.3.1", optional = true }
-troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.3.1", optional = true }
-troupekit-local = { path = "../troupekit-local", version = "0.3.1", default-features = false, optional = true }
+troupekit-agent = { path = "../troupekit-agent", version = "0.3.2", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.3.2", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.3.2", default-features = false }
+troupekit-graph = { path = "../troupekit-graph", version = "0.3.2", default-features = false }
+troupekit-macros = { path = "../troupekit-macros", version = "0.3.2" }
+troupekit-context = { path = "../troupekit-context", version = "0.3.2", optional = true }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.3.2", optional = true }
+troupekit-local = { path = "../troupekit-local", version = "0.3.2", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 schemars = "1"
@@ -40,7 +39,7 @@ llama = ["local", "troupekit-local/llama"]
 reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest", "troupekit-providers/reqwest"]
 
 [dev-dependencies]
-troupekit-local = { path = "../troupekit-local", version = "0.3.1", default-features = false }
+troupekit-local = { path = "../troupekit-local", version = "0.3.2", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tempfile = "3"
 

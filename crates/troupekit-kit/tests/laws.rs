@@ -91,7 +91,7 @@ async fn laws_are_stored_and_run_ignores_them() {
         .build()
         .await
         .unwrap();
-    assert_eq!(built.laws().paths(), [file.clone()]);
+    assert_eq!(built.laws().paths(), std::slice::from_ref(&file));
     assert_eq!(built.laws().inline(), ["def main = 1".to_string()]);
     assert_eq!(built.run("x").await.unwrap(), "Hello! You said: x");
 }

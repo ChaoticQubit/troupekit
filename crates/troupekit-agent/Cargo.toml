@@ -1,22 +1,21 @@
 [package]
 name = "troupekit-agent"
-description = "Persona TOML agents for the Troupekit agent framework: loader, checkpointable run state machine, typed output, evals and budgets."
+description = "Persona TOML agents for the Troupekit LLM agent framework: loader, checkpointable run state machine, typed output, evals and budgets."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "persona", "toml", "evals"]
+categories = ["asynchronous", "development-tools"]
 rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 troupekit-core.workspace = true
-troupekit-providers = { path = "../troupekit-providers", version = "0.3.1", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.3.1", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.3.2", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.3.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

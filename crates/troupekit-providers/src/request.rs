@@ -98,7 +98,7 @@ impl CompletionRequest {
                         other => other,
                     })
                     .collect();
-                (!parts.is_empty()).then(|| Message {
+                (!parts.is_empty()).then_some(Message {
                     role: m.role,
                     parts,
                 })

@@ -1,5 +1,5 @@
 extern crate troupekit_kit as troupekit;
-use troupekit::{agent, tool};
+use troupekit::agent;
 
 mod tools {
     use troupekit::tool;
