@@ -704,6 +704,144 @@ async fn budget_counts_remote_spend() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
 }
 
+/// A spend ledger that returns its scripted totals in order and, when
+/// given a clock, moves it 1 ms forward on each read, so a read can
+/// straddle UTC midnight. Writes are dropped.
+struct ScriptedLedger {
+    totals: Mutex<VecDeque<u64>>,
+    clock: Option<Arc<FixedClock>>,
+}
+
+impl ScriptedLedger {
+    fn new(totals: Vec<u64>, clock: Option<Arc<FixedClock>>) -> Arc<Self> {
+        Arc::new(Self {
+            totals: Mutex::new(totals.into()),
+            clock,
+        })
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for ScriptedLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        if let Some(clock) = &self.clock {
+            clock.advance(1);
+        }
+        Ok(self
+            .totals
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("ledger script ran out"))
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        Ok(())
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+#[tokio::test]
+async fn spend_read_across_midnight_uses_the_new_day() {
+    let clock = Arc::new(FixedClock::new(20_000 * DAY_MS - 1));
+    let ledger = ScriptedLedger::new(vec![1_000_000, 0], Some(clock.clone()));
+    let (local, local_calls) = scripted("local", vec![]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(clock)
+        .ledger(ledger)
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+}
+
+const LOCAL_FIRST: &str = r#"
+name = "office"
+default = "local"
+order = ["local", "cloud"]
+[[target]]
+id = "local"
+[[target]]
+id = "cloud"
+[budget]
+cloud_usd_per_day = 1.0
+"#;
+
+#[tokio::test]
+async fn remote_fallback_rechecks_the_cap() {
+    let ledger = ScriptedLedger::new(vec![0, 1_000_000, 0, 1_000_000], None);
+    let (local, local_calls) = scripted(
+        "local",
+        vec![
+            Step::Fail(ProviderErrorKind::Server),
+            Step::Fail(ProviderErrorKind::Server),
+        ],
+    );
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(RoutePolicy::parse("office.toml", LOCAL_FIRST).unwrap())
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger)
+        .build()
+        .unwrap();
+    let err = model.complete(&req()).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+    let err = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0, "the cap was reached");
+}
+
+#[tokio::test]
+async fn last_failure_emits_no_fallback() {
+    let (local, _) = scripted("local", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let model = routed(pair_policy(""), local, cloud);
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    assert!(tracer.in_scope(model.complete(&req())).await.is_err());
+    drop(tracer);
+    let fallbacks: Vec<_> = traced_records(&sink)
+        .into_iter()
+        .filter(|r| r["t"] == "event" && r["name"] == "route.fallback")
+        .collect();
+    assert_eq!(fallbacks.len(), 1, "only the attempt that followed");
+    assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
+}
+
+#[tokio::test]
+async fn uncapped_route_omits_spend_field() {
+    let end_fields = |policy: RoutePolicy| async move {
+        let (local, _) = scripted("local", vec![Step::Reply(0)]);
+        let (cloud, _) = scripted("cloud", vec![]);
+        let model = routed(policy, local, cloud).view(RouteTags::default().with_tier("small"));
+        let sink = Arc::new(troupekit_trace::MemorySink::default());
+        let tracer = tracer_into(&sink);
+        tracer.in_scope(model.complete(&req())).await.unwrap();
+        drop(tracer);
+        traced_records(&sink)
+            .into_iter()
+            .find(|r| r["t"] == "end" && r["fields"]["plan"].is_string())
+            .expect("the route.decide span ends")["fields"]
+            .clone()
+    };
+    let uncapped = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\n[[target]]\nid = \"local\"\ntiers = [\"small\"]\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let fields = end_fields(uncapped).await;
+    assert!(fields.get("spent_today_usd_micros").is_none(), "{fields}");
+    let fields = end_fields(pair_policy("")).await;
+    assert_eq!(fields["spent_today_usd_micros"], 0);
+}
+
 #[test]
 fn views_cover_private_and_tiers() {
     let (local, _) = scripted("local", vec![]);

@@ -318,6 +318,47 @@ impl RoutedModel {
         format!("route/{}/remote/{day}", self.shared.policy.name())
     }
 
+    /// Reads today's remote spend from the ledger. When the UTC day
+    /// changes during the read, the new day's total is read instead, so
+    /// yesterday's spend never routes today. A failed read is `u64::MAX`.
+    async fn spent_today(&self) -> u64 {
+        let ledger = &self.shared.ledger;
+        let key = self.day_key();
+        let spent = ledger.period_total(&key).await.unwrap_or(u64::MAX);
+        let now = self.day_key();
+        if now == key {
+            return spent;
+        }
+        ledger.period_total(&now).await.unwrap_or(u64::MAX)
+    }
+
+    /// Decides whether planned target `at` runs. A remote target after the
+    /// first attempt is skipped once today's spend reached the cap; when the
+    /// target runs after a failure, `route.fallback` is emitted for it.
+    async fn starts(
+        &self,
+        at: usize,
+        target: &BoundTarget,
+        failed: Option<&(&BoundTarget, ProviderError)>,
+    ) -> bool {
+        assert_eq!(
+            at == 0,
+            failed.is_none(),
+            "only a fallback follows a failure"
+        );
+        if at > 0 && !target.is_on_device() {
+            if let Some(cap) = self.shared.policy.budget().cloud_usd_micros_per_day() {
+                if self.spent_today().await >= cap {
+                    return false;
+                }
+            }
+        }
+        if let Some((from, err)) = failed {
+            trace_fallback(from, err);
+        }
+        true
+    }
+
     fn online(&self) -> Option<bool> {
         let shared = &self.shared;
         match shared.policy.network().mode() {
@@ -338,16 +379,13 @@ impl RoutedModel {
     ) -> Result<RoutePlan, ProviderError> {
         let shared = &self.shared;
         let spent = match shared.policy.budget().cloud_usd_micros_per_day() {
-            None => 0,
-            Some(_) => shared
-                .ledger
-                .period_total(&self.day_key())
-                .await
-                .unwrap_or(u64::MAX),
+            None => None,
+            Some(_) => Some(self.spent_today().await),
         };
+        stats.spent_read = spent.is_some();
         let mut signals = Signals::default()
             .with_online(self.online())
-            .with_cloud_spent_today_usd_micros(spent)
+            .with_cloud_spent_today_usd_micros(spent.unwrap_or(0))
             .with_prompt_tokens(estimate_prompt_tokens(req))
             .with_max_tokens(u64::from(req.max_tokens));
         if let Some(device) = &shared.device {
@@ -395,7 +433,10 @@ impl RoutedModel {
         let plan = self.plan(req, stats).await?;
         let fallback = self.shared.policy.fallback().on_error();
         let mut last = None;
-        for target in plan.targets() {
+        for (at, target) in plan.targets().iter().enumerate() {
+            if !self.starts(at, target, last.as_ref()).await {
+                continue;
+            }
             let b = self.bound(target);
             let result = b.model.complete(req).await;
             self.settle(b, &result).await;
@@ -405,13 +446,10 @@ impl RoutedModel {
                     return Ok(reply);
                 }
                 Err(err) if !fallback => return Err(err),
-                Err(err) => {
-                    trace_fallback(target, &err);
-                    last = Some(err);
-                }
+                Err(err) => last = Some((target, err)),
             }
         }
-        Err(last.expect("a non-empty plan tried a target"))
+        Err(last.expect("a non-empty plan tried a target").1)
     }
 
     async fn stream_routed(
@@ -423,7 +461,10 @@ impl RoutedModel {
         let plan = self.plan(req, stats).await?;
         let fallback = self.shared.policy.fallback().on_error();
         let mut last = None;
-        for target in plan.targets() {
+        for (at, target) in plan.targets().iter().enumerate() {
+            if !self.starts(at, target, last.as_ref()).await {
+                continue;
+            }
             let b = self.bound(target);
             let mut emitted = false;
             let result = b
@@ -440,13 +481,10 @@ impl RoutedModel {
                     return Ok(reply);
                 }
                 Err(err) if emitted || !fallback => return Err(err),
-                Err(err) => {
-                    trace_fallback(target, &err);
-                    last = Some(err);
-                }
+                Err(err) => last = Some((target, err)),
             }
         }
-        Err(last.expect("a non-empty plan tried a target"))
+        Err(last.expect("a non-empty plan tried a target").1)
     }
 
     fn bound(&self, target: &BoundTarget) -> &Bound {
@@ -515,6 +553,7 @@ struct RouteStats {
     plan: String,
     reason: String,
     signals: Option<Signals>,
+    spent_read: bool,
     chosen: Option<String>,
 }
 
@@ -542,10 +581,12 @@ impl RouteStats {
             if let Some(thermal) = signals.thermal {
                 span.record("thermal", format!("{thermal:?}").to_ascii_lowercase());
             }
-            span.record(
-                "spent_today_usd_micros",
-                signals.cloud_spent_today_usd_micros,
-            );
+            if self.spent_read {
+                span.record(
+                    "spent_today_usd_micros",
+                    signals.cloud_spent_today_usd_micros,
+                );
+            }
             span.record("prompt_tokens", signals.prompt_tokens);
             span.record("max_tokens", signals.max_tokens);
         }
