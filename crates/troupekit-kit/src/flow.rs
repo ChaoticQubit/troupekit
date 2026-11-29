@@ -534,7 +534,7 @@ impl Graph {
     pub(crate) fn flow(&self, topo: &Topology) -> Result<Flow, KitError> {
         let owner = format!("graph:{}", self.name);
         let mut state = toml::Table::new();
-        state.insert(INPUT.into(), text(INPUT));
+        state.insert(INPUT.into(), text("string"));
         let mut nodes = Vec::with_capacity(topo.order.len() + 1);
         let mut edges = Vec::with_capacity(topo.edges.len());
         let human = |id: &str| {
