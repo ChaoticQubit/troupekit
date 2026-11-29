@@ -34,7 +34,7 @@ fn gguf() -> Option<PathBuf> {
 /// Input: the model file. Output: the builder.
 fn pocket(path: &Path) -> Agent {
     Agent::new("pocket")
-        .instructions("Reply with one short greeting.")
+        .instructions("Reply with one short greeting. /no_think")
         .max_tokens(32)
         .local(path.to_path_buf())
 }
@@ -194,14 +194,14 @@ async fn closure_tool_runs_on_the_device() {
         "Returns today's weather for a city.",
         |t: Town| async move {
             TWIN_CLOSURE_CALLS.fetch_add(1, Ordering::SeqCst);
-            format!("Sunny in {}", t.city.trim())
+            format!("Sunny in {}. /no_think", t.city.trim())
         },
     );
     let sink = Arc::new(MemorySink::new(10_000));
     let outcome = Agent::new("forecaster")
         .instructions("Call town_weather for the city the user names, then answer. /no_think")
         .tool(weather)
-        .max_tokens(96)
+        .max_tokens(512)
         .max_turns(3)
         .local(path)
         .tracing(true)
@@ -380,7 +380,7 @@ static TWIN_CLUES: AtomicUsize = AtomicUsize::new(0);
 #[tool]
 fn twin_clue() -> String {
     let n = TWIN_CLUES.fetch_add(1, Ordering::SeqCst) + 1;
-    format!("Clue {n}: not done yet, call twin_clue again.")
+    format!("Clue {n}: not done yet, call twin_clue again. /no_think")
 }
 
 #[tokio::test]
@@ -396,14 +396,14 @@ async fn max_turns_stops_a_local_tool_loop() {
     let failed = Agent::new("hunter")
         .instructions("Call twin_clue. Whenever it says not done, call it again. /no_think")
         .tool(twin_clue)
-        .max_tokens(64)
-        .max_turns(1)
+        .max_tokens(512)
+        .max_turns(2)
         .local(path)
         .run_with("Start the hunt.")
         .await;
     match failed {
         Err(KitError::Failed { reason, .. }) => {
-            assert!(reason.contains("max_turns 1"), "{reason}");
+            assert!(reason.contains("max_turns 2"), "{reason}");
             assert!(
                 TWIN_CLUES.load(Ordering::SeqCst) >= 1,
                 "the run stopped before the tool ran"

@@ -69,8 +69,8 @@ fn seal(keep: String) -> String {
 /// is set, else on the cloud model.
 /// Input: the file and the spend. Output: the graph.
 fn pipeline(db: &Path, spend: &Spend) -> Graph {
-    let writer =
-        Agent::new("draft").instructions("Write one short sentence about the sea. No preamble.");
+    let writer = Agent::new("draft")
+        .instructions("Write one short sentence about the sea. No preamble. /no_think");
     let draft = match std::env::var_os(LOCAL) {
         Some(path) => local_draft(writer, PathBuf::from(path)),
         None => ANTHROPIC.node(writer),
