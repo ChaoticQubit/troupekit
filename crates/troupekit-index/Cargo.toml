@@ -5,15 +5,14 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["vector-search", "hnsw", "quantization", "embeddings", "ann"]
+categories = ["data-structures", "algorithms"]
 rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 thiserror.workspace = true
 
 [[test]]

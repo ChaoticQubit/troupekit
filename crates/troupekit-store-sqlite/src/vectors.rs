@@ -425,6 +425,13 @@ impl SqliteVectors {
             .await
     }
 
+    /// Returns whether the index holds no live ids, after the same
+    /// freshness check as `len`. Input: none. Output: `true` when empty,
+    /// or `CoreError::Store`.
+    pub async fn is_empty(&self) -> Result<bool, CoreError> {
+        Ok(self.len().await? == 0)
+    }
+
     /// Replaces every chunk of one source in one transaction: deletes
     /// the old rows, keyword rows and index entries, writes `records` and
     /// marks the source `done` with `content_hash`. Every record's meta
@@ -1567,10 +1574,7 @@ fn decode(bytes: &[u8], dims: usize) -> Result<Vec<f32>, CoreError> {
             dims * 4
         )));
     }
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+    Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
 /// Converts a stored chunk key or page number to an index id.

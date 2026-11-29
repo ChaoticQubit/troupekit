@@ -226,7 +226,7 @@ pub fn contract(new: Factory) {
 fn new_index_rejects_zero_and_oversized_dims() {
     for kind in [IndexKind::BruteForce, IndexKind::Hnsw(HnswParams::default())] {
         for dims in [0, MAX_DIMS + 1] {
-            let err = new_index(&kind, dims, Quantization::F32).err().expect("dims out of range must fail");
+            let err = new_index(&kind, dims, Quantization::F32).expect_err("dims out of range must fail");
             assert!(matches!(err, IndexError::Invalid(_)), "dims {dims}: {err:?}");
         }
     }

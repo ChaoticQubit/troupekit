@@ -1,4 +1,9 @@
-//! Troupekit entry crate. `use troupekit::prelude::*;` gives the `#[agent]`
+//! Troupekit is an open-source Rust framework for LLM agents that run inside
+//! your own program. Write an agent as a Rust function with `#[agent]` or as a
+//! persona TOML file, give it tools, memory and documents, and run it in graph
+//! workflows that survive a restart. Guide: <https://chaoticqubit.github.io/troupekit/>.
+//!
+//! This is the entry crate. `use troupekit::prelude::*;` gives the `#[agent]`
 //! and `#[tool]` macros and the `Agent` and `Graph` builders (feature `kit`,
 //! on by default). `Troupe::builder()` wires the five stores, in memory by
 //! default or in one SQLite file with `sqlite(path)`, and hands out a

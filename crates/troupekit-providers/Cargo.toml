@@ -1,14 +1,13 @@
 [package]
 name = "troupekit-providers"
-description = "Model providers for the Troupekit agent framework: wire protocols, catalog, transports and middleware."
+description = "Model providers for the Troupekit LLM agent framework: wire protocols, catalog, transports and middleware."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "openai", "anthropic", "gemini", "ai"]
+categories = ["api-bindings", "web-programming::http-client"]
 rust-version.workspace = true
 autotests = false
 
@@ -18,7 +17,7 @@ reqwest = ["dep:reqwest"]
 embeddings = ["dep:troupekit-context"]
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 troupekit-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,7 +26,7 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 reqwest = { workspace = true, optional = true }
-troupekit-context = { path = "../troupekit-context", version = "0.3.1", optional = true }
+troupekit-context = { path = "../troupekit-context", version = "0.3.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -1,14 +1,13 @@
 [package]
 name = "troupekit-local"
-description = "On-device models for the Troupekit agent framework: the LocalModel trait, model catalog and llama.cpp."
+description = "On-device models for the Troupekit LLM agent framework: the LocalModel trait, model catalog and llama.cpp."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "llama-cpp", "gguf", "on-device", "local-llm"]
+categories = ["asynchronous"]
 rust-version.workspace = true
 autotests = false
 
@@ -20,9 +19,9 @@ embed = ["dep:troupekit-context"]
 
 [dependencies]
 troupekit-core.workspace = true
-troupekit-providers = { path = "../troupekit-providers", version = "0.3.1", default-features = false }
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
-troupekit-context = { path = "../troupekit-context", version = "0.3.1", optional = true }
+troupekit-providers = { path = "../troupekit-providers", version = "0.3.2", default-features = false }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
+troupekit-context = { path = "../troupekit-context", version = "0.3.2", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

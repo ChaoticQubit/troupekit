@@ -2,10 +2,12 @@ name: ci
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -13,6 +15,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BEND_NO_TELEMETRY: "1"
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
 
 jobs:
   build:
@@ -62,16 +66,20 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - name: build workspace
         if: '!matrix.cross'
-        run: cargo build --workspace --locked
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build --workspace --locked
       - name: build workspace for target
         if: matrix.cross
-        run: cargo build --workspace --locked --target ${{ matrix.target }}
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build --workspace --locked --target ${{ matrix.target }}
       - name: build without the TLS stack
         if: matrix.phone
-        run: cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
       - name: store test on Windows
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: "cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
+        shell: bash
+        run: "bash scripts/no-warnings.sh cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
@@ -97,10 +105,10 @@ jobs:
       - name: test changed crates
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -111,7 +119,7 @@ jobs:
             echo "changed-crates.sh failed with exit $code"
             exit "$code"
           fi
-          cargo test --locked $pkgs
+          bash scripts/no-warnings.sh cargo test --locked $pkgs
 
   llama:
     name: llama embed
@@ -124,7 +132,7 @@ jobs:
         id: gate
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
           if [[ "$HEAD_REF" == release/* ]]; then
@@ -132,7 +140,7 @@ jobs:
             exit 0
           fi
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
           code=$?
           set -e
           if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
@@ -170,7 +178,8 @@ jobs:
           echo "TROUPEKIT_TEST_EMBED_GGUF=$path" >> "$GITHUB_ENV"
       - name: embed test
         if: steps.gate.outputs.run == 'true'
-        run: cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
 
   cipher:
     name: cipher ${{ matrix.feature }}
@@ -192,7 +201,8 @@ jobs:
         if: matrix.feature == 'sqlcipher-system'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: test
-        run: cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
 
   cipher-build:
     name: cipher-build ${{ matrix.target }}
@@ -225,7 +235,8 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build
-        run: cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
 
   macos:
     name: macos
@@ -245,16 +256,20 @@ jobs:
         run: rustup target add aarch64-apple-ios
       - name: build workspace
         if: ${{ !cancelled() }}
-        run: cargo build --workspace --locked
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build --workspace --locked
       - name: build workspace for ios
         if: ${{ !cancelled() }}
-        run: cargo build --workspace --exclude troupekit-cli --locked --target aarch64-apple-ios
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build --workspace --exclude troupekit-cli --locked --target aarch64-apple-ios
       - name: build ios without the TLS stack
         if: ${{ !cancelled() }}
-        run: cargo build -p troupekit --no-default-features --features sqlite --locked --target aarch64-apple-ios
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build -p troupekit --no-default-features --features sqlite --locked --target aarch64-apple-ios
       - name: cipher build for ios
         if: ${{ !cancelled() }}
-        run: cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target aarch64-apple-ios
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target aarch64-apple-ios
       - name: boundary
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
         run: sh scripts/check-boundary.sh
@@ -262,10 +277,10 @@ jobs:
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -276,12 +291,32 @@ jobs:
             echo "changed-crates.sh failed with exit $code"
             exit "$code"
           fi
-          cargo test --locked $pkgs
+          bash scripts/no-warnings.sh cargo test --locked $pkgs
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
           TROUPEKIT_E2E_RUNS: "100"
-        run: cargo test --workspace --locked
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo test --workspace --locked
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-clippy-${{ hashFiles('Cargo.lock') }}
+      - name: warnings check test
+        run: sh scripts/no-warnings-test.sh
+      - name: clippy component
+        run: rustup component add clippy
+      - name: clippy
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
   deny:
     runs-on: ubuntu-latest
@@ -346,7 +381,8 @@ jobs:
       - name: full suite
         env:
           TROUPEKIT_E2E_RUNS: "100"
-        run: cargo test --workspace --locked
+        shell: bash
+        run: bash scripts/no-warnings.sh cargo test --workspace --locked
 
   publish-dry-run:
     name: publish dry run

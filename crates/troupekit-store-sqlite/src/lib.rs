@@ -170,7 +170,7 @@ impl SqliteStoreBuilder {
         let settings = self.clone();
         let conn = tokio::task::spawn_blocking(move || open_retrying(&settings))
             .await
-            .unwrap_or_else(|e| join_failed(e))?;
+            .unwrap_or_else(join_failed)?;
         Ok(SqliteStore {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),

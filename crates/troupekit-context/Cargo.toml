@@ -1,21 +1,20 @@
 [package]
 name = "troupekit-context"
-description = "Memory scopes, chunking, embeddings and hybrid retrieval for the Troupekit agent framework."
+description = "Memory scopes, chunking, embeddings and hybrid retrieval for the Troupekit LLM agent framework."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["rag", "embeddings", "hybrid-search", "memory", "llm"]
+categories = ["text-processing"]
 rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 troupekit-core.workspace = true
-troupekit-tools = { path = "../troupekit-tools", version = "0.3.1", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.3.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,7 +28,7 @@ onnx = ["dep:fastembed", "dep:tokenizers"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.3.1" }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.3.2" }
 tempfile = "3"
 
 [[test]]

@@ -41,6 +41,12 @@ def rules(text):
     build = block(block(text, "jobs", 0), "build", 2)
     yield "ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}" in build, "build checks out main on workflow_run, not the tag"
     yield "github.event.workflow_run.conclusion == 'success'" in build, "build skips a failed release"
+    steps = block(build, "steps", 4)
+    yield "python3 website/tools/pdf_front.py ." in steps, "the PDF gets its cover and contents page"
+    yield "--generate-pdf-document-outline" in steps, "the PDF gets bookmarks"
+    yield "python3 website/tools/check_pdf.py ." in steps, "the built PDF is checked"
+    order = [steps.find(k) for k in ("pdf_front.py", "--print-to-pdf", "check_pdf.py")]
+    yield -1 not in order and order == sorted(order), "cover, then PDF, then the PDF check"
     conc = block(text, "concurrency", 0)
     yield "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in conc, "only pull_request runs cancel each other"
 

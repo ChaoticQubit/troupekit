@@ -1,23 +1,22 @@
 [package]
 name = "troupekit-graph"
-description = "Durable TOML workflows for the Troupekit agent framework: agent, tool, human, router, join and end nodes run by a checkpointable graph run."
+description = "Durable TOML workflows for the Troupekit LLM agent framework: agent, tool, human, router, join and end nodes run by a checkpointable graph run."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["workflow", "llm", "agents", "durable", "human-in-the-loop"]
+categories = ["asynchronous"]
 rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.3.1", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.3.1", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.3.1", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.3.2", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.3.2", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.3.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

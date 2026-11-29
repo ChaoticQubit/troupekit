@@ -1,7 +1,9 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -15,6 +17,7 @@ use troupekit_store_sqlite::{
 
 const DIMS: usize = 8;
 const CHILD_DB: &str = "TROUPEKIT_VECTORS_CHILD_DB";
+#[cfg(unix)]
 const DEADLINE: Duration = Duration::from_secs(30);
 
 struct Temp {
@@ -142,6 +145,7 @@ async fn upsert_then_search_matches_brute_force_in_memory() {
         }
     }
     assert_eq!(vectors.len().await.unwrap(), 2000);
+    assert!(!vectors.is_empty().await.unwrap());
 }
 
 #[tokio::test]
@@ -201,18 +205,11 @@ async fn dims_mismatch_on_reopen_is_refused() {
     drop(vectors);
     drop(store);
     let store = SqliteStore::open(&t.path).await.unwrap();
-    let err = store
-        .vectors("docs", VectorSettings::new(16))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CoreError::DimensionMismatch {
-            expected: DIMS,
-            actual: 16
-        }
-    );
-    assert_eq!(docs(&store).await.len().await.unwrap(), 0);
+    let err = store.vectors("docs", VectorSettings::new(16)).await.unwrap_err();
+    assert_eq!(err, CoreError::DimensionMismatch { expected: DIMS, actual: 16 });
+    let vectors = docs(&store).await;
+    assert_eq!(vectors.len().await.unwrap(), 0);
+    assert!(vectors.is_empty().await.unwrap());
 }
 
 #[tokio::test]
@@ -270,8 +267,10 @@ async fn upsert_is_atomic_across_rows_fts_and_pages() {
     );
 }
 
+#[cfg(unix)]
 struct Worker(Child);
 
+#[cfg(unix)]
 impl Drop for Worker {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {

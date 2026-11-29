@@ -2,7 +2,7 @@ use std::future::{ready, Future};
 use std::hint::black_box;
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 use troupekit_trace::{trace, trace_span, MemorySink, Trace, TraceSet, Tracer};
 
@@ -20,18 +20,11 @@ fn one_run() -> f64 {
     started.elapsed().as_nanos() as f64 / CALLS as f64
 }
 
-struct Noop;
-
-impl Wake for Noop {
-    fn wake(self: Arc<Self>) {}
-}
-
 /// Times `CALLS` disabled `trace_span!` plus `Span::instrument` around a
 /// ready future, polled once each. Input: none. Output: ns per call.
 /// Shows whether a disabled span costs an allocation.
 fn one_span_run() -> f64 {
-    let waker = Waker::from(Arc::new(Noop));
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let started = Instant::now();
     for i in 0..CALLS {
         let span = trace_span!(Trace::Models, "model.call", n = black_box(i));
