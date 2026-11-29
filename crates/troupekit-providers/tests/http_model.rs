@@ -391,3 +391,42 @@ async fn status_errors_redact_a_key_crossing_the_detail_cut() {
         }
     }
 }
+
+#[tokio::test]
+async fn status_errors_redact_a_key_inside_the_status_prefix() {
+    let transport = Arc::new(ScriptedTransport::new(vec![Scripted::body(401, "")]));
+    let key = troupekit_core::secret::Secret::new("40".into()).unwrap();
+    let model = HttpModel::new(
+        "vendor/m-1",
+        "m-1",
+        endpoint(Protocol::OpenAi, AuthStyle::Bearer),
+        Some(key),
+        transport,
+    )
+    .unwrap();
+    let err = model
+        .complete(&CompletionRequest::user("hi", 10))
+        .await
+        .unwrap_err();
+    assert!(!err.message.contains("40"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn in_band_errors_never_echo_the_api_key() {
+    let error = r#"{"error":{"message":"bad header Authorization: Bearer test-key-123"}}"#;
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![
+            Scripted::body(200, error),
+            Scripted::body(200, format!("data: {error}\n\n")),
+        ],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let unary = model.complete(&req).await.unwrap_err();
+    let mut sink = |_: &Delta| {};
+    let streamed = model.stream(&req, &mut sink).await.unwrap_err();
+    for err in [unary, streamed] {
+        assert!(!err.message.contains("test-key-123"), "{}", err.message);
+        assert!(err.message.contains("[redacted]"), "{}", err.message);
+    }
+}
