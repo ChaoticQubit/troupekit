@@ -128,7 +128,7 @@ impl Graph {
     /// Sets the usage ledger that period limits (`scope`, `user`) and the
     /// agent nodes' route daily cloud spend count in. Default: limits count
     /// in memory per build; route spend goes to the `Storage::sqlite` file,
-    /// else in memory per process.
+    /// else in memory per build.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self

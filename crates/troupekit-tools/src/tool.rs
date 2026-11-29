@@ -185,6 +185,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosted_stand_in_reports_the_network() {
+        let inner = crate::typed::typed_tool(
+            "web_search",
+            "Search.",
+            |_a: serde_json::Value, _c: ToolContext| async { Ok(ToolOutput::text("x")) },
+        );
+        let inner: Arc<dyn Tool> = Arc::new(inner);
+        assert!(!inner.uses_network(), "a plain tool stays local by default");
+        assert!(hosted(inner, HostedTool::WebSearch { max_uses: 1 }).uses_network());
+    }
+
+    #[test]
     fn for_call_builds_stable_keys() {
         let run = RunId::new();
         let a = ToolContext::for_call(run, 3, 1);

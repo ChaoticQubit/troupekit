@@ -323,7 +323,7 @@ impl Agent {
 
     /// Records usage in `ledger` for period limits and a route's daily
     /// cloud spend. Default: limits count in memory per built agent; route
-    /// spend goes to the `Storage::sqlite` file, else in memory per process.
+    /// spend goes to the `Storage::sqlite` file, else in memory per built agent.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self

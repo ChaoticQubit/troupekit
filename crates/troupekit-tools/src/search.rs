@@ -780,6 +780,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn web_search_reports_the_network() {
+        let (a, _) = fake_provider("a", vec![]);
+        let kit = SearchToolkit::new(vec![a]).unwrap().into_toolkit();
+        assert!(kit.tools()[0].uses_network());
+    }
+
     #[tokio::test]
     async fn web_search_output_is_capped() {
         let huge = "s".repeat(crate::text::MAX_TEXT_CHARS + 10);
