@@ -26,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
       - name: guard test
         run: sh scripts/check-dev-deps-test.sh
       - name: versioned path dependencies

@@ -16,6 +16,9 @@ printf '[workspace.package]\nversion = "0.3.0"\n' > Cargo.toml
 echo '# Changelog' > CHANGELOG.md
 git add -A
 g commit -q -m "chore: seed"
+seed="$(git rev-parse HEAD)"
+echo '## [Unreleased]' >> CHANGELOG.md
+g commit -qam "docs: unreleased"
 g push -q origin HEAD:refs/heads/release/0.3
 base="$(git rev-parse HEAD)"
 
@@ -31,6 +34,10 @@ good() { sed -i.bak 's/0.3.0/0.3.1/' Cargo.toml && rm Cargo.toml.bak && echo '##
 wide() { good; echo x > build.rs && git add build.rs && g commit -q --amend --no-edit; }
 two() { good; echo more >> CHANGELOG.md && g commit -qam "chore: second"; }
 bundle release-update/0.3.1 good
+git switch -q -c release-update/0.3.4 "$seed"
+sed -i.bak 's/0.3.0/0.3.4/' Cargo.toml && rm Cargo.toml.bak && g commit -qam "chore(release): stale bump"
+git bundle create -q "$work/release-update/0.3.4.bundle" "$seed..release-update/0.3.4" 2>/dev/null
+git switch -q --detach "$base"
 bundle release-update/0.3.2 wide
 bundle release-update/0.3.3 two
 
@@ -42,6 +49,7 @@ run "$work/release-update/0.3.2.bundle" release-update/0.3.2 "$base" && fail "bu
 run "$work/release-update/0.3.3.bundle" release-update/0.3.3 "$base" && fail "bundle with two commits pushed"
 run "$work/release-update/0.3.1.bundle" main "$base" && fail "branch main accepted"
 run "$work/release-update/0.3.1.bundle" release/0.3 "$base" && fail "branch release/0.3 accepted"
+run "$work/release-update/0.3.4.bundle" release-update/0.3.4 "$base" && fail "commit not on the dispatched SHA pushed"
 other="$(git -C "$work/src" rev-parse release-update/0.3.1)"
 run "$work/release-update/0.3.1.bundle" release-update/0.3.1 "$other" && fail "wrong base accepted"
 [ -z "$(git ls-remote --heads origin 'release-update/*')" ] || fail "a refused bundle reached origin"
