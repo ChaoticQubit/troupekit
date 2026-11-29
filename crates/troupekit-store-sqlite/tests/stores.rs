@@ -201,6 +201,22 @@ async fn history_above_the_setting_is_rejected() {
     assert_eq!(s.history(run).await.unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn history_above_the_byte_setting_is_rejected() {
+    let t = temp();
+    let one = serde_json::to_vec(&cp(RunId::new(), 0).state).unwrap().len() as u64;
+    let s = t.with(|b| b.max_history_bytes(2 * one + 1)).await;
+    let run = RunId::new();
+    save_steps(&s, run, 0..=2).await;
+    let err = s.history(run).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Store(m) if m.contains("max_history_bytes")),
+        "{err:?}"
+    );
+    s.prune(run, 2).await.unwrap();
+    assert_eq!(s.history(run).await.unwrap().len(), 2);
+}
+
 use std::sync::Arc;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 
@@ -282,6 +298,33 @@ async fn unknown_log_reads_empty() {
     let m = t.open().await;
     assert!(m.read("nobody").await.unwrap().is_empty());
     assert_eq!(m.append("fresh", 0, Vec::new()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn append_reads_the_length_from_the_last_index() {
+    let t = temp();
+    let m = t.open().await;
+    m.append("gap", 0, vec![Message::text(Role::User, "a")])
+        .await
+        .unwrap();
+    drop(m);
+    {
+        let conn = rusqlite::Connection::open(&t.path).unwrap();
+        conn.execute(
+            "INSERT INTO memory_entry (log, idx, message_json) SELECT log, 4, message_json \
+             FROM memory_entry WHERE log = 'gap' AND idx = 0",
+            [],
+        )
+        .unwrap();
+    }
+    let m = t.open().await;
+    let more = vec![Message::text(Role::User, "b")];
+    assert_eq!(m.append("gap", 5, more).await.unwrap(), 6);
+    let err = m.append("gap", 2, Vec::new()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Conflict { expected: 2, actual: 6 }),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]

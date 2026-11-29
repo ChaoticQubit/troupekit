@@ -136,6 +136,16 @@ async fn memory_tools_are_registered_and_bound() {
 }
 
 #[tokio::test]
+async fn memory_without_knowledge_creates_no_vector_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = AgentMemory::new("u1", "s1").sqlite(db(&dir));
+    rememberer(echo_user_text(), memory).build().await.unwrap();
+    let store = troupekit_store_sqlite::SqliteStore::open(db(&dir)).await.unwrap();
+    let settings = troupekit_store_sqlite::VectorSettings::new(16);
+    assert!(store.vectors("troupekit_memory", settings).await.is_ok());
+}
+
+#[tokio::test]
 async fn two_users_never_share_memory() {
     let dir = tempfile::tempdir().unwrap();
     let remember = calling("remember_fact", json!({"key": "color", "value": "blue"}));
@@ -259,6 +269,30 @@ async fn failed_documents_fail_build_unless_allowed() {
         text.ends_with("; fix the files or call Knowledge::allow_failed(true)"),
         "{text}"
     );
+    let built = reader(true).build().await.unwrap();
+    assert_eq!(built.persona().tools, ["search_knowledge".to_string()]);
+}
+
+#[tokio::test]
+async fn emptied_folder_fails_build_unless_remove_all_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = docs(dir.path());
+    let reader = |allow: bool| {
+        Agent::new("reader")
+            .instructions("Read.")
+            .model("fake/m")
+            .model_client(echo_user_text())
+            .knowledge(
+                Knowledge::dir(&docs)
+                    .store(dir.path().join("kb.db"))
+                    .embedder(Arc::new(HashingEmbedder::new(32)))
+                    .allow_remove_all(allow),
+            )
+    };
+    reader(false).build().await.unwrap();
+    std::fs::remove_file(docs.join("refunds.md")).unwrap();
+    let text = build_error(reader(false)).await.to_string();
+    assert!(text.contains("with_allow_remove_all(true)"), "{text}");
     let built = reader(true).build().await.unwrap();
     assert_eq!(built.persona().tools, ["search_knowledge".to_string()]);
 }

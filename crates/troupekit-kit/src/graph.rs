@@ -635,7 +635,8 @@ impl BuiltGraph {
 
     /// Continues graph run `run_id` from its latest checkpoint and returns
     /// the last node's output; a finished run returns it again. Needs
-    /// durable storage and a run this same workflow started.
+    /// durable storage and a run this same workflow started. Limits become
+    /// the stricter of the run's and this graph's.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -664,6 +665,7 @@ impl BuiltGraph {
                 ),
             ));
         }
+        run.tighten(&inner.limits);
         Ok(self.finish(&mut run, store.as_ref()).await?.output)
     }
 
