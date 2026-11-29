@@ -1682,3 +1682,55 @@ async fn a_flush_during_a_spend_read_never_counts_parked_spend_twice() {
         "600_000 counted once stays under the 1_000_000 cap"
     );
 }
+
+/// A spend ledger whose first write commits and then waits until
+/// released, as a blocking database write whose caller stopped waiting.
+#[derive(Default)]
+struct SlowFirstCommit {
+    total: Mutex<u64>,
+    writes: AtomicUsize,
+    committed: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowFirstCommit {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.committed.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_cancelled_during_its_spend_write_is_written_once() {
+    let ledger = Arc::new(SlowFirstCommit::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(600_000), Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let request = req();
+    tokio::select! {
+        _ = model.complete(&request) => panic!("the first write is still waiting"),
+        () = ledger.committed.notified() => {}
+    }
+    ledger.release.notify_one();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        600_000,
+        "the committed write is not written again"
+    );
+}

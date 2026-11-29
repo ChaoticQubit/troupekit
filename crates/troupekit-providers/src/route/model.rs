@@ -51,7 +51,7 @@ struct Shared {
     unrecorded: Mutex<HashMap<String, Usage>>,
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
-    ledger_io: tokio::sync::Mutex<()>,
+    ledger_io: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -196,7 +196,7 @@ impl RoutedModelBuilder {
             unrecorded: Mutex::new(HashMap::new()),
             reserved: Mutex::new(0),
             admit: tokio::sync::Mutex::new(()),
-            ledger_io: tokio::sync::Mutex::new(()),
+            ledger_io: Arc::new(tokio::sync::Mutex::new(())),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -412,52 +412,74 @@ impl RoutedModel {
     }
 
     /// Writes every parked total to the ledger under the ledger lock, and
-    /// returns at once while a write or a read holds it. An amount leaves
-    /// the parked map only after its write succeeds; a failed write stays
-    /// parked, is retried on the next read or charge, and traces
-    /// `law.check route_spend_recorded held=false`.
+    /// returns at once while a write or a read holds it. The writes run in
+    /// their own task, so a cancelled caller never leaves a written amount
+    /// parked to be written again. Output: none.
     async fn flush(&self) {
-        let shared = &self.shared;
-        let Ok(_busy) = shared.ledger_io.try_lock() else {
+        let Ok(busy) = Arc::clone(&self.shared.ledger_io).try_lock_owned() else {
             return;
         };
-        let parked: Vec<(String, Usage)> = shared
-            .unrecorded
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|(k, u)| (k.clone(), *u))
-            .collect();
-        for (key, usage) in parked {
-            if shared.ledger.record(&key, usage).await.is_err() {
-                trace!(
-                    Trace::Laws,
-                    "law.check",
-                    law = "route_spend_recorded",
-                    held = false,
-                    owed_usd_micros = usage.cost_usd_micros,
-                );
-                continue;
+        let shared = Arc::clone(&self.shared);
+        let scope = troupekit_trace::current();
+        let write = tokio::spawn(async move {
+            let parked = write_parked(&shared);
+            match scope {
+                Some(scope) => scope.in_scope(parked).await,
+                None => parked.await,
             }
-            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-            let left = owed.get(&key).copied().unwrap_or_default();
-            assert!(
-                left.cost_usd_micros >= usage.cost_usd_micros,
-                "only the flush removes parked spend"
-            );
-            let rest = Usage {
-                input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
-                output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
-                cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
-            };
-            if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
-                owed.remove(&key);
-            } else {
-                owed.insert(key, rest);
+            drop(busy);
+        });
+        if let Err(e) = write.await {
+            if e.is_panic() {
+                std::panic::resume_unwind(e.into_panic());
             }
         }
     }
+}
 
+/// Writes every parked total in `shared` to its ledger. An amount leaves
+/// the parked map only after its write succeeds; a failed write stays
+/// parked, is retried on the next read or charge, and traces
+/// `law.check route_spend_recorded held=false`. Output: none.
+async fn write_parked(shared: &Shared) {
+    let parked: Vec<(String, Usage)> = shared
+        .unrecorded
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(k, u)| (k.clone(), *u))
+        .collect();
+    for (key, usage) in parked {
+        if shared.ledger.record(&key, usage).await.is_err() {
+            trace!(
+                Trace::Laws,
+                "law.check",
+                law = "route_spend_recorded",
+                held = false,
+                owed_usd_micros = usage.cost_usd_micros,
+            );
+            continue;
+        }
+        let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+        let left = owed.get(&key).copied().unwrap_or_default();
+        assert!(
+            left.cost_usd_micros >= usage.cost_usd_micros,
+            "only the flush removes parked spend"
+        );
+        let rest = Usage {
+            input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
+            output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
+            cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+        };
+        if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
+            owed.remove(&key);
+        } else {
+            owed.insert(key, rest);
+        }
+    }
+}
+
+impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
     /// reserves its worst-case cost. The spend is read under the admission
