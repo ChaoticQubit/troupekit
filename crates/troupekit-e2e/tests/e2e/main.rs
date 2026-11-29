@@ -1,4 +1,6 @@
 mod agents;
+#[cfg(feature = "cipher")]
+mod cipher;
 mod durable;
 mod engine;
 mod features;
