@@ -847,6 +847,69 @@ async fn failed_spend_write_still_counts_and_is_retried() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
 }
 
+/// A remote model that signals when a call starts and answers only once
+/// released, so a test can hold one call in flight.
+#[derive(Default)]
+struct Gated {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Model for Gated {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(answer("cloud", 0))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn in_flight_remote_call_holds_the_cap() {
+    let gate = Arc::new(Gated::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let costly = price(0, 100_000_000_000);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), costly)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = req();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&req())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second = second.expect("the second call never waited on the cloud");
+    assert_eq!(
+        text(&second.unwrap()),
+        "local",
+        "the reservation held the cap"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
 const LOCAL_FIRST: &str = r#"
 name = "office"
 default = "local"

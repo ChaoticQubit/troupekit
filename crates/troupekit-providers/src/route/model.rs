@@ -49,7 +49,31 @@ struct Shared {
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
     unrecorded: Mutex<HashMap<String, Usage>>,
+    reserved: Mutex<u64>,
     clock: Arc<dyn Clock>,
+}
+
+/// Worst-case spend of one in-flight remote call, held against the daily
+/// cap from dispatch until its reply is charged, so concurrent requests
+/// see it. Dropping it releases the amount.
+struct Reservation<'a> {
+    shared: &'a Shared,
+    amount: u64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut reserved = self
+            .shared
+            .reserved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            *reserved >= self.amount,
+            "a release never exceeds the reservations"
+        );
+        *reserved -= self.amount;
+    }
 }
 
 /// Builds a `RoutedModel`: bind every policy target to a model, on the
@@ -163,6 +187,7 @@ impl RoutedModelBuilder {
                 .ledger
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
             unrecorded: Mutex::new(HashMap::new()),
+            reserved: Mutex::new(0),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -380,31 +405,50 @@ impl RoutedModel {
         );
     }
 
-    /// Decides whether planned target `at` runs. A remote target after the
-    /// first attempt is skipped once today's spend reached the cap; when the
-    /// target runs after a failure, `route.fallback` is emitted for it.
+    /// Admits planned target `at`. Under a cap, a remote target is skipped
+    /// when today's spend plus in-flight reservations reached it, and else
+    /// reserves its worst-case cost. `planned` is the spend `plan` read, used
+    /// for the first attempt. Emits `route.fallback` after a failure.
+    /// Output: the reservation to hold until the reply is charged, or `None`.
     async fn starts(
         &self,
         at: usize,
-        target: &BoundTarget,
+        b: &Bound,
+        req: &CompletionRequest,
+        planned: u64,
         failed: Option<&(&BoundTarget, ProviderError)>,
-    ) -> bool {
-        assert_eq!(
-            at == 0,
-            failed.is_none(),
+    ) -> Option<Reservation<'_>> {
+        assert!(
+            at > 0 || failed.is_none(),
             "only a fallback follows a failure"
         );
-        if at > 0 && !target.is_on_device() {
-            if let Some(cap) = self.shared.policy.budget().cloud_usd_micros_per_day() {
-                if self.spent_today().await >= cap {
-                    return false;
-                }
+        let shared = &self.shared;
+        let mut amount = 0;
+        if let (false, Some(cap)) = (
+            b.target.is_on_device(),
+            shared.policy.budget().cloud_usd_micros_per_day(),
+        ) {
+            let spent = if at == 0 {
+                planned
+            } else {
+                self.spent_today().await
+            };
+            let worst = Usage {
+                input_tokens: estimate_prompt_tokens(req),
+                output_tokens: u64::from(req.max_tokens),
+                cost_usd_micros: 0,
+            };
+            let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            if spent.saturating_add(*reserved) >= cap {
+                return None;
             }
+            amount = b.price.cost_usd_micros(&worst);
+            *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {
             trace_fallback(from, err);
         }
-        true
+        Some(Reservation { shared, amount })
     }
 
     fn online(&self) -> Option<bool> {
@@ -479,14 +523,19 @@ impl RoutedModel {
         stats: &mut RouteStats,
     ) -> Result<CompletionResponse, ProviderError> {
         let plan = self.plan(req, stats).await?;
+        let planned = stats
+            .signals
+            .as_ref()
+            .map_or(0, |s| s.cloud_spent_today_usd_micros);
         let fallback = self.shared.policy.fallback().on_error();
         let mut last = None;
         for (at, target) in plan.targets().iter().enumerate() {
-            if !self.starts(at, target, last.as_ref()).await {
-                continue;
-            }
             let b = self.bound(target);
+            let Some(held) = self.starts(at, b, req, planned, last.as_ref()).await else {
+                continue;
+            };
             let result = self.settle(b, b.model.complete(req).await).await;
+            drop(held);
             match result {
                 Ok(reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -496,7 +545,7 @@ impl RoutedModel {
                 Err(err) => last = Some((target, err)),
             }
         }
-        Err(last.expect("a non-empty plan tried a target").1)
+        Err(last.map_or_else(over_cap, |(_, err)| err))
     }
 
     async fn stream_routed(
@@ -506,13 +555,17 @@ impl RoutedModel {
         stats: &mut RouteStats,
     ) -> Result<CompletionResponse, ProviderError> {
         let plan = self.plan(req, stats).await?;
+        let planned = stats
+            .signals
+            .as_ref()
+            .map_or(0, |s| s.cloud_spent_today_usd_micros);
         let fallback = self.shared.policy.fallback().on_error();
         let mut last = None;
         for (at, target) in plan.targets().iter().enumerate() {
-            if !self.starts(at, target, last.as_ref()).await {
-                continue;
-            }
             let b = self.bound(target);
+            let Some(held) = self.starts(at, b, req, planned, last.as_ref()).await else {
+                continue;
+            };
             let mut emitted = false;
             let result = b
                 .model
@@ -522,6 +575,7 @@ impl RoutedModel {
                 })
                 .await;
             let result = self.settle(b, result).await;
+            drop(held);
             match result {
                 Ok(reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -531,7 +585,7 @@ impl RoutedModel {
                 Err(err) => last = Some((target, err)),
             }
         }
-        Err(last.expect("a non-empty plan tried a target").1)
+        Err(last.map_or_else(over_cap, |(_, err)| err))
     }
 
     fn bound(&self, target: &BoundTarget) -> &Bound {
@@ -590,6 +644,13 @@ impl RoutedModel {
         }
         Ok(reply)
     }
+}
+
+fn over_cap() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::Network,
+        "no route: budget, in-flight remote calls hold the cap",
+    )
 }
 
 fn trace_fallback(target: &BoundTarget, err: &ProviderError) {
