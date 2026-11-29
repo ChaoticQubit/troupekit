@@ -179,6 +179,9 @@ struct Capital {
 
 const CAPITAL_TOML: &str = r#"
 name = "geo"
+display_name = "Geo"
+role = "Geography helper."
+goal = "Name a capital and its country."
 instructions = "Answer geography questions with the capital and its country."
 model = "anthropic/claude-haiku-5-5"
 
@@ -212,6 +215,9 @@ async fn toml_agent_returns_typed_output() {
 
 const LIST_TOML: &str = r#"
 name = "lister"
+display_name = "Lister"
+role = "List maker."
+goal = "List what the user asks for."
 instructions = "List what the user asks for, one item per entry."
 model = "anthropic/claude-haiku-5-5"
 evals = ["min_items(items, 3)"]
