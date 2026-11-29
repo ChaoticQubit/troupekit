@@ -413,6 +413,8 @@ pub struct GraphRun {
     #[serde(skip)]
     reserve: Option<Reserve>,
     #[serde(skip)]
+    unread_kept: bool,
+    #[serde(skip)]
     registries: NodeTools,
     #[serde(skip)]
     scratch: Map<String, Value>,
@@ -501,6 +503,7 @@ impl GraphRun {
             marks: None,
             merged: BTreeMap::new(),
             reserve: None,
+            unread_kept: false,
             registries: NodeTools::default(),
             scratch: Map::new(),
             split: None,
@@ -709,6 +712,7 @@ impl GraphRun {
             }
         }
         loaded_shape(&run, 0).map_err(bad)?;
+        run.unread_kept = true;
         if let (GraphStatus::Failed { error }, None, None) = (&run.status, &run.stopped, run.failure) {
             run.failure = Some(Failure::of_error(error));
         }
@@ -790,6 +794,7 @@ impl GraphRun {
         self.recovered.clear();
         self.marks = None;
         self.reserve = None;
+        self.unread_kept = false;
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -1250,6 +1255,7 @@ impl GraphRun {
             .await?
             .ok_or_else(|| GraphError::Resume(format!("run {run_id} has no checkpoint")))?;
         let mut run = GraphRun::from_checkpoint(&cp)?;
+        run.unread_kept = false;
         let step = cp.step + 1;
         let mut sources = std::mem::take(&mut run.recovered);
         if sources.len() >= MAX_SEQ_RANGES || sources.windows(2).any(|w| w[0] >= w[1]) || sources.last().is_some_and(|s| *s >= step) {
@@ -1320,6 +1326,7 @@ impl GraphRun {
             GraphStatus::Running => unreachable!("a step never starts inside another"),
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
         }
+        self.unread_kept = false;
         let marks = self.marks.take();
         let reserve = self.reserve.take();
         self.recovered.clear();
@@ -1393,12 +1400,20 @@ impl GraphRun {
         Ok(outcome)
     }
 
+    /// Moves the branch writes the next step would read past a step bump:
+    /// loaded marks move with their origins, and a run loaded with
+    /// `from_checkpoint`, which never read its writes, records the next
+    /// step as recovered so a later `restore` still reads it.
     fn carry_recovered(&mut self) {
         let next = self.steps + 1;
         if let Some(m) = self.marks.as_mut().filter(|m| m.step == next) {
             m.step += 1;
             self.recovered.clone_from(&m.origins);
+        } else if self.unread_kept {
+            assert!(self.recovered.last().is_none_or(|s| *s < next), "recovered steps precede the next step");
+            self.recovered.push(next);
         }
+        self.unread_kept = false;
         if let Some(r) = self.reserve.as_mut().filter(|r| r.step == next) {
             r.step += 1;
         }

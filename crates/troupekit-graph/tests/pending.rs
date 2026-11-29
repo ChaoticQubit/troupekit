@@ -707,10 +707,18 @@ async fn restart(store: &Store, run: &GraphRun) -> GraphRun {
 }
 
 async fn kept_once(change: impl FnOnce(&mut GraphRun)) {
+    kept_once_loaded(true, change).await;
+}
+
+async fn kept_once_loaded(restored: bool, change: impl FnOnce(&mut GraphRun)) {
     let (store, gates) = (Store::default(), GatedTool::new());
     let io = io(&gates, model());
     let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
-    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let mut run = if restored {
+        GraphRun::restore(&store, id).await.unwrap()
+    } else {
+        GraphRun::from_checkpoint(&store.latest(id).await.unwrap().unwrap()).unwrap()
+    };
     change(&mut run);
     let mut run = restart(&store, &run).await;
     if run.stopped().is_some() {
@@ -734,6 +742,16 @@ async fn kept_once(change: impl FnOnce(&mut GraphRun)) {
 #[tokio::test]
 async fn kept_write_survives_edit_save_and_restart() {
     kept_once(|run| run.update_state("seed", json!("edited"), None).unwrap()).await;
+}
+
+#[tokio::test]
+async fn kept_write_survives_an_edit_on_a_run_loaded_without_restore() {
+    kept_once_loaded(false, |run| run.update_state("seed", json!("edited"), None).unwrap()).await;
+}
+
+#[tokio::test]
+async fn kept_write_survives_a_budget_raise_on_a_run_loaded_without_restore() {
+    kept_once_loaded(false, |run| run.raise_budget(Limits::default()).unwrap()).await;
 }
 
 #[tokio::test]

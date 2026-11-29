@@ -225,6 +225,36 @@ async fn budget_raise_after_crash_keeps_the_finished_branch() {
 }
 
 #[tokio::test]
+async fn state_edit_after_crash_keeps_the_finished_branch() {
+    let (tools, fast, slow) = fork_tools(first_call_waits_on(Arc::new(Notify::new())));
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let id = s.start(FORK, "g").await;
+    let crashed = s.runner().with_lease_ms(1_000);
+    let hung = tokio::time::timeout(Duration::from_millis(200), crashed.tick(TickOptions::default())).await;
+    assert!(hung.is_err(), "the fan-out step hangs in the slow tool");
+    drop(crashed);
+    let writes = wait_for_write(&s, id, "left").await;
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
+    let fresh = s.runner();
+    let refused = fresh.update_state(id, "a", json!("edited"), None).await.unwrap_err();
+    assert!(matches!(refused, HostError::Graph(_)), "{refused}");
+    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a refused edit saves nothing");
+    fresh.update_state(id, "goal", json!("edited"), None).await.unwrap();
+    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
+    assert_eq!(node_writes(&s, id, held + 1).await, writes, "the bump keeps the carried write");
+    s.clock.advance(1_000);
+    let report = fresh.tick(TickOptions::default()).await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let done = s.saved(id).await;
+    assert_eq!(done.status(), &GraphStatus::Done);
+    assert_joined(done.state());
+    assert_eq!(done.state()["goal"], json!("edited"));
+    assert_eq!(fast.lock().unwrap().len(), 1, "the finished branch never runs again");
+    assert_eq!(slow.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn lost_lease_leaves_one_write_per_branch_and_loser_is_lost() {
     let release = Arc::new(Notify::new());
     let (tools, fast, slow) = fork_tools(first_call_waits_on(release.clone()));

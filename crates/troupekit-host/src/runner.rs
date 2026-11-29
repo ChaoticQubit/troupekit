@@ -261,6 +261,23 @@ impl Runner {
         self.save_and_enqueue(&run).await
     }
 
+    /// Writes `value` to state key `key` of `run_id` as node `as_node`
+    /// would, between steps, saves the run under the next-step rule and
+    /// enqueues it now. The run is loaded with its kept branch writes, so
+    /// a finished branch is never run again. Returns `Resume` on a refused
+    /// edit, or the store or queue error.
+    pub async fn update_state(
+        &self,
+        run_id: RunId,
+        key: &str,
+        value: Value,
+        as_node: Option<&str>,
+    ) -> Result<(), HostError> {
+        let mut run = self.load(run_id).await?;
+        run.update_state(key, value, as_node)?;
+        self.save_and_enqueue(&run).await
+    }
+
     /// Replaces the limits of `run_id` with `limits`, resumes its budget
     /// pauses, saves it under the next-step rule and enqueues it now.
     /// Returns the graph, store or queue error.
