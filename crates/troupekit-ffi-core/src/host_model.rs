@@ -11,9 +11,10 @@ use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, StopReason};
 
-/// Starts the message of every host model failure, so the run's
-/// `Failed` reason maps to `ErrorCode::HostCallback`.
-pub(crate) const HOST_CALLBACK: &str = "host model callback failed: ";
+/// Starts the message of every host model failure, for people reading it.
+/// The error code comes from the `ProviderErrorKind::Host` kind, never
+/// from this text.
+const HOST_CALLBACK: &str = "host model callback failed: ";
 
 const REPAIR: &str = "Your last reply was not valid. Reply again with only one JSON object: \
 {\"tool\": \"<name>\", \"arguments\": {...}} to call a tool, or {\"answer\": ...} to answer.";
@@ -74,7 +75,7 @@ impl Model for HostModelAdapter {
                     .push(host_message("assistant", &first.text));
                 request.messages.push(host_message("user", REPAIR));
                 let second = self.generate(request, false, on_delta).await?;
-                usage = add_usage(usage, &second)?;
+                usage += usage_of(&second);
                 parse(&req, &caps, &second).ok_or_else(|| {
                     decode("host model reply is not the tool JSON after one repair")
                 })?
@@ -163,10 +164,7 @@ impl HostModelAdapter {
 }
 
 fn failed(message: String) -> ProviderError {
-    ProviderError::new(
-        ProviderErrorKind::BadRequest,
-        format!("{HOST_CALLBACK}{message}"),
-    )
+    ProviderError::new(ProviderErrorKind::Host, format!("{HOST_CALLBACK}{message}"))
 }
 
 fn decode(message: &str) -> ProviderError {
@@ -179,24 +177,6 @@ fn usage_of(reply: &HostReply) -> Usage {
         output_tokens: reply.output_tokens,
         cost_usd_micros: 0,
     }
-}
-
-/// Adds the token counts of repair reply `reply` to `usage`.
-/// Output: the summed usage, or a `Decode` error, which is not
-/// retried, when either total does not fit in a `u64`.
-pub(crate) fn add_usage(usage: Usage, reply: &HostReply) -> Result<Usage, ProviderError> {
-    let overflow = || decode("host model token counts overflow across the repair");
-    Ok(Usage {
-        input_tokens: usage
-            .input_tokens
-            .checked_add(reply.input_tokens)
-            .ok_or_else(overflow)?,
-        output_tokens: usage
-            .output_tokens
-            .checked_add(reply.output_tokens)
-            .ok_or_else(overflow)?,
-        cost_usd_micros: usage.cost_usd_micros,
-    })
 }
 
 fn host_message(role: &str, text: &str) -> HostMessage {

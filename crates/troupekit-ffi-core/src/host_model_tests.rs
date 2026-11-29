@@ -1,9 +1,7 @@
 use crate::host::TokenSink;
-use crate::host_model::{add_usage, parse, render};
+use crate::host_model::{parse, render};
 use crate::records::{HostModelCaps, HostReply};
 use serde_json::json;
-use troupekit_core::error::ProviderErrorKind;
-use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_providers::CompletionRequest;
@@ -246,34 +244,6 @@ fn add_call(id: &str) -> ContentPart {
         name: "add".into(),
         arguments: json!({"a": 1}),
     }
-}
-
-#[test]
-fn repair_usage_adds_and_refuses_overflow() {
-    let mut reply = text_reply("x");
-    reply.input_tokens = 3;
-    reply.output_tokens = 4;
-    let usage = Usage {
-        input_tokens: 10,
-        output_tokens: 20,
-        cost_usd_micros: 0,
-    };
-    let sum = add_usage(usage, &reply).unwrap();
-    assert_eq!((sum.input_tokens, sum.output_tokens), (13, 24));
-    let full = Usage {
-        input_tokens: u64::MAX,
-        output_tokens: 0,
-        cost_usd_micros: 0,
-    };
-    let err = add_usage(full, &reply).unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Decode);
-    assert!(!err.is_retryable());
-    let full = Usage {
-        input_tokens: 0,
-        output_tokens: u64::MAX,
-        cost_usd_micros: 0,
-    };
-    assert!(add_usage(full, &reply).is_err());
 }
 
 #[test]

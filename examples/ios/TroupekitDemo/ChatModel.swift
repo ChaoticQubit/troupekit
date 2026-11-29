@@ -28,6 +28,7 @@ final class ChatModel: ObservableObject {
     @Published private(set) var runId: String?
     @Published private(set) var steps = 0
     @Published private(set) var progress: String?
+    @Published private(set) var builds: Int?
 
     private let defaults: UserDefaults
 
@@ -35,6 +36,12 @@ final class ChatModel: ObservableObject {
     /// Input: the store holding the pending run id. Output: an idle model.
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+    }
+
+    /// Counts one more agent built in this process, shown on scripted launches for the UI tests.
+    /// Input: none. Output: none.
+    func agentBuilt() {
+        builds = (builds ?? 0) + 1
     }
 
     /// The run id of a run started and not yet finished, if any.
