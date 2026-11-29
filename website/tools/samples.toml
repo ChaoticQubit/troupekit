@@ -489,3 +489,21 @@ page = "course/app-research.md"
 n = 4
 starts = "let before = std::fs::read_to_string(folder.path().join(\"outline-crash.txt\"))?;"
 files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-team.md"
+n = 1
+starts = "fn member(name: &str, instructions: &str) -> Agent {"
+files = ["crates/troupekit/examples/course_app_team.rs"]
+
+[[block]]
+page = "course/app-team.md"
+n = 2
+starts = "async fn team(ledger: Arc<SqliteStore>) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_app_team.rs"]
+
+[[block]]
+page = "course/app-team.md"
+n = 3
+starts = "for change in changes {"
+files = ["crates/troupekit/examples/course_app_team.rs"]

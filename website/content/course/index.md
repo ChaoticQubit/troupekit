@@ -37,5 +37,6 @@ and run any lesson from a clone of the repository with `cargo run -p troupekit -
 | Advanced | [Budgets across runs](shared-budgets.md) | a per-user cap that holds across restarts |
 | Applications | [A support agent with knowledge](app-support.md) | answers from your articles, remembers customers, capped per customer |
 | Applications | [A research pipeline that survives a kill](app-research.md) | two agents in a graph that finishes after its process dies |
+| Applications | [A spend-capped team of agents](app-team.md) | three agents under one team budget |
 
 The applications level puts the pieces together. Every application is a complete program you can run and change.
