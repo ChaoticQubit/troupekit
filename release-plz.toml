@@ -31,6 +31,10 @@ changelog_include = [
 name = "xtask"
 release = false
 
+[[package]]
+name = "troupekit-e2e"
+release = false
+
 [changelog]
 header = """
 # Changelog
