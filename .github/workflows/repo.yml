@@ -21,6 +21,16 @@ jobs:
       - name: no internal files
         run: sh scripts/check-leaks.sh
 
+  manifests:
+    name: manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: guard test
+        run: sh scripts/check-dev-deps-test.sh
+      - name: versioned path dependencies
+        run: sh scripts/check-dev-deps.sh
+
   commits:
     name: commits
     runs-on: ubuntu-latest
