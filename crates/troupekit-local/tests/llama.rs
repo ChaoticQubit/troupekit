@@ -180,6 +180,43 @@ fn a_rendered_prompt_over_64_mib_is_refused_even_when_it_fits_the_buffer() {
 }
 
 #[test]
+fn callback_stop_keeps_only_the_text_it_saw() {
+    let model = load();
+    let p = prompt(&model, "Write a long story.");
+    let params = greedy(8)
+        .with_ban_eos(true)
+        .with_stop(vec!["\u{1}\u{1}\u{1}\u{1}".to_string()]);
+    let mut seen = String::new();
+    let out = model
+        .generate(&p, &params, &mut |piece| {
+            seen.push_str(piece);
+            Flow::Stop
+        })
+        .expect("generates");
+    assert_eq!(out.stop(), GenStop::Stop);
+    assert!(!seen.is_empty(), "the callback saw text");
+    assert_eq!(out.text(), seen, "held text past the stop is dropped");
+}
+
+#[test]
+fn callback_stop_on_the_last_flush_reports_stop() {
+    let model = load();
+    let p = prompt(&model, "Say hi.");
+    let params = greedy(1)
+        .with_ban_eos(true)
+        .with_stop(vec!["\u{1}".repeat(64)]);
+    let mut calls = 0;
+    let out = model
+        .generate(&p, &params, &mut |_| {
+            calls += 1;
+            Flow::Stop
+        })
+        .expect("generates");
+    assert_eq!(calls, 1, "the one token is held until the final flush");
+    assert_eq!(out.stop(), GenStop::Stop);
+}
+
+#[test]
 fn reset_clears_the_cache() {
     let model = load();
     let p = prompt(&model, "Hello.");
@@ -421,5 +458,25 @@ fn pooled_embedding_gguf_gives_meaningful_vectors() {
     assert!(
         cosine(&v[0], &v[1]) > cosine(&v[0], &v[2]),
         "a paraphrase must be closer than an unrelated text"
+    );
+}
+
+#[test]
+fn rank_pooled_gguf_is_refused_for_embeddings() {
+    let path = std::env::var_os("TROUPEKIT_TEST_RANK_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("TROUPEKIT_TEST_RANK_GGUF is not set: a reranker GGUF (rank pooling)")
+        });
+    let err = LlamaModel::load(
+        &path,
+        LlamaSettings::default()
+            .with_context(512)
+            .with_embeddings(true),
+    )
+    .expect_err("a reranker gives scores, not embedding vectors");
+    assert!(
+        matches!(&err, LocalError::Load(m) if m.contains("pooling")),
+        "{err:?}"
     );
 }
