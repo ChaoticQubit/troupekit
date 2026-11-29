@@ -12,7 +12,7 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.2" }
 thiserror.workspace = true
 
 [[test]]

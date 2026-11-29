@@ -198,3 +198,22 @@ fn disabled_span_instrument_keeps_the_caller_scope() {
     drop(t);
     assert_eq!(num(&sink.named("tool.inside"), "parent"), 0);
 }
+
+#[test]
+fn macros_evaluate_the_category_once() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let t = tracer(&sink, TraceSet::none().with(Trace::Models));
+    t.enter(|| {
+        let mut cats = [Trace::Models, Trace::Tools].into_iter();
+        trace!(cats.next().unwrap(), "point.once");
+        assert_eq!(cats.next(), Some(Trace::Tools));
+        let mut cats = [Trace::Models, Trace::Tools].into_iter();
+        let span = trace_span!(cats.next().unwrap(), "span.once");
+        assert_eq!(cats.next(), Some(Trace::Tools));
+        drop(span);
+    });
+    drop(t);
+    assert_eq!(sink.named("point.once")["cat"], "models");
+    assert_eq!(sink.named("span.once")["cat"], "models");
+}

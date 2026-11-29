@@ -241,7 +241,7 @@ async fn private_request_never_reaches_the_network() {
         .store(dir.path().join("k.db"))
         .local_embedder(gguf.clone());
     let answer = Agent::new("private")
-        .instructions("Answer in one sentence.")
+        .instructions("Answer in one sentence. /no_think")
         .model("openai/gpt-6-luna")
         .api_key(Secret::new(CANARY.into()).unwrap())
         .transport(transport.clone())

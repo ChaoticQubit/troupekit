@@ -5,7 +5,7 @@ description: The targets CI builds and tests troupekit 0.3 on.
 
 # Platform support
 
-Troupekit is meant to run wherever your program runs, so CI builds the whole workspace for six targets on every pull request. You need Rust 1.89 or newer for `troupekit` and `troupekit-cli`, and Rust 1.85 or newer for the other crates, all on edition 2021.
+Troupekit is meant to run wherever your program runs, so CI builds the whole workspace for six targets on every pull request. You need Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite` and `troupekit-cli`, and Rust 1.85 or newer for the other crates, all on edition 2021.
 
 The targets, and what CI checks on each beyond the build:
 

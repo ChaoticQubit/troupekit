@@ -335,6 +335,10 @@ impl Tool for HttpTool {
             Ok(ToolOutput::error(format!("HTTP {}\n{fenced}", res.status)))
         }
     }
+
+    fn uses_network(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +382,13 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
         r.register_toolkit(http_toolkit_from_toml("example", WEATHER, &secrets(), fake).unwrap())
             .unwrap();
         r
+    }
+
+    #[test]
+    fn http_tools_report_the_network() {
+        let kit = http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
+        assert!(!kit.tools().is_empty());
+        assert!(kit.tools().iter().all(|t| t.uses_network()));
     }
 
     #[tokio::test]

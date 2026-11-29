@@ -26,14 +26,16 @@ fn gguf() -> PathBuf {
 
 fn example() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().and_then(|deps| deps.parent()).unwrap();
-    let path = profile.join("examples").join("kill_model_call");
-    assert!(
-        path.is_file(),
-        "{} is missing: build the example",
-        path.display()
-    );
-    path
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples").join("kill_model_call"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no examples/kill_model_call above {}: build the example",
+                exe.display()
+            )
+        })
 }
 
 /// Kills and reaps the child when dropped, so a failed assertion never
@@ -105,7 +107,7 @@ fn killed_mid_model_call_resumes_from_checkpoint() {
             "round {round}: the killed run exits uncleanly"
         );
         assert!(
-            first.lines.try_iter().all(|l| !l.starts_with("DONE")),
+            first.lines.iter().all(|l| !l.starts_with("DONE")),
             "round {round}: the kill landed after the model call"
         );
 

@@ -73,6 +73,8 @@ pub struct Agent {
     pub(crate) local: Option<crate::local::LocalChoice>,
     #[cfg(feature = "local")]
     pub(crate) download: bool,
+    #[cfg(feature = "local")]
+    pub(crate) local_settings: troupekit_local::LocalChatSettings,
 }
 
 impl Agent {
@@ -116,6 +118,8 @@ impl Agent {
             local: None,
             #[cfg(feature = "local")]
             download: false,
+            #[cfg(feature = "local")]
+            local_settings: troupekit_local::LocalChatSettings::default(),
         }
     }
 
@@ -322,8 +326,8 @@ impl Agent {
     }
 
     /// Records usage in `ledger` for period limits and a route's daily
-    /// cloud spend. Default: in memory per built agent, lost on restart;
-    /// pass one durable ledger to agents that share a route's cap.
+    /// cloud spend. Default: limits count in memory per built agent; route
+    /// spend goes to the `Storage::sqlite` file, else in memory per built agent.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -398,16 +402,22 @@ impl Agent {
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
         let this = self;
+        let (store, durable) = this.storage.open().await?;
         let ledger = this
             .ledger
             .clone()
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
+        let route_ledger = this
+            .ledger
+            .clone()
+            .or(durable)
+            .unwrap_or_else(|| ledger.clone());
         #[cfg(feature = "knowledge")]
         let (this, preamble) = {
-            this.prepare(None, &ledger)?;
+            this.prepare(None, &route_ledger)?;
             crate::memory::attach(this).await?
         };
-        let prepared = this.prepare(None, &ledger)?;
+        let prepared = this.prepare(None, &route_ledger)?;
         let mut io = SimpleIo::new(prepared.registry);
         io.models
             .insert(prepared.persona.model.clone(), prepared.handle);
@@ -418,7 +428,6 @@ impl Agent {
         io.ledger = ledger;
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
-        let store = this.storage.open().await?;
         let built = BuiltAgent::new(
             prepared.persona,
             io,
@@ -470,6 +479,29 @@ impl Agent {
     #[cfg(not(feature = "knowledge"))]
     fn check_private_knowledge(&self) -> Result<(), KitError> {
         Ok(())
+    }
+
+    /// Refuses a private agent any tool whose calls go over the network:
+    /// one that reports `uses_network` or names a hosted tool.
+    /// Output: `Ok`, or a `Config` error naming the first such tool.
+    fn check_private_tools(&self) -> Result<(), KitError> {
+        if !self.route.private {
+            return Ok(());
+        }
+        let networked = self
+            .tools
+            .iter()
+            .find(|t| t.uses_network() || t.spec().hosted.is_some());
+        match networked {
+            Some(tool) => Err(KitError::config(
+                &self.name,
+                format!(
+                    "a private agent cannot use network tool `{}`: drop it or turn private off",
+                    tool.spec().name
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     #[cfg(feature = "knowledge")]
@@ -583,13 +615,14 @@ impl Agent {
             ));
         };
         #[cfg(not(feature = "local"))]
-        if selector.starts_with("local/") {
+        if selector.starts_with("local/") && self.model_client.is_none() {
             return Err(KitError::config(
                 name,
                 format!("model `{selector}` needs the `local` feature"),
             ));
         }
         self.check_private_knowledge()?;
+        self.check_private_tools()?;
         let mut registry = ToolRegistry::new();
         for tool in &self.tools {
             registry.register(tool.clone())?;

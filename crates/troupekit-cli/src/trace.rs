@@ -3,7 +3,7 @@ use std::io::{BufReader, Write};
 use std::path::Path;
 
 use troupekit_trace::view::{
-    read_jsonl, render_html, render_terminal, SpanTree, TermOptions, ViewLimits,
+    read_jsonl, render_html_only, render_terminal, SpanTree, TermOptions, ViewLimits,
 };
 
 use crate::args::TraceArgs;
@@ -15,7 +15,7 @@ pub fn run(call: &TraceArgs, tty: bool) -> Result<String, String> {
     let tree = read(&call.file)?;
     match &call.html {
         Some(out) => {
-            write_page(out, &render_html(&tree))?;
+            write_page(out, &render_html_only(&tree, call.only))?;
             Ok(format!("wrote {}", out.display()))
         }
         None => {

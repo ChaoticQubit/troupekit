@@ -1,4 +1,5 @@
 use super::tree::{FieldValue, Node, NodeKind, SpanTree};
+use crate::category::TraceSet;
 use crate::json::{push_key, push_str, push_u64};
 
 const PAGE: &str = include_str!("page.html");
@@ -8,8 +9,15 @@ const SLOT: &str = "__TROUPEKIT_TRACE_DATA__";
 /// interactive timeline. The trace sits as JSON in a data script with
 /// `<`, `>` and `&` escaped, and the page script builds text nodes only.
 pub fn render_html(tree: &SpanTree) -> String {
+    render_html_only(tree, TraceSet::all())
+}
+
+/// Renders the page like `render_html`, with only the categories in
+/// `only` selected when it opens; the others stay one click away.
+/// Input: the tree and the categories to show. Output: the page.
+pub fn render_html_only(tree: &SpanTree, only: TraceSet) -> String {
     assert_eq!(PAGE.matches(SLOT).count(), 1, "the page has one data slot");
-    let data = data_json(tree);
+    let data = data_json(tree, only);
     let safe = data
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
@@ -20,7 +28,7 @@ pub fn render_html(tree: &SpanTree) -> String {
     page
 }
 
-fn data_json(tree: &SpanTree) -> String {
+fn data_json(tree: &SpanTree, only: TraceSet) -> String {
     let mut out = String::with_capacity(256 + tree.nodes().len() * 160);
     out.push('{');
     push_key(&mut out, "name", true);
@@ -42,11 +50,20 @@ fn data_json(tree: &SpanTree) -> String {
         tree.bad_lines() + tree.oversized_lines() + tree.deep_lines(),
     );
     push_key(&mut out, "truncated", false);
-    out.push_str(if tree.truncated() || tree.record_limit_hit() {
+    out.push_str(if tree.truncated() || tree.record_limit_hit() || tree.bytes_limit_hit() {
         "true"
     } else {
         "false"
     });
+    push_key(&mut out, "only", false);
+    out.push('[');
+    for (i, t) in only.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_str(&mut out, t.as_str());
+    }
+    out.push(']');
     push_key(&mut out, "roots", false);
     push_indexes(&mut out, tree.roots());
     push_key(&mut out, "nodes", false);

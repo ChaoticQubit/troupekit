@@ -183,8 +183,63 @@ fn url_for_trace_drops_query_and_userinfo() {
         ("\nhttps://user:pw@host/", "https://host/"),
         ("user@a:/b@c/d", "a://c/d"),
         ("", ""),
+        ("https://user:pa?ss@host/x", "https://[redacted]"),
+        ("https://user:pa#ss@host/x", "https://[redacted]"),
+        ("https://user:pa/ss@host/x", "https://[redacted]"),
+        ("https://user:12/ss@host/x", "https://[redacted]"),
+        ("https://[::1]:8080/v1", "https://[::1]:8080/v1"),
+        ("https://example.com:/v1", "https://example.com:/v1"),
+        ("https://registry.example.com/@scope/pkg", "https://registry.example.com/@scope/pkg"),
     ];
     for (input, expected) in cases {
         assert_eq!(url_for_trace(input), expected, "{input}");
     }
+}
+
+#[test]
+fn trace_name_is_scrubbed_before_the_cut() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let name = format!("{}{SECRET}", "a".repeat(120));
+    let t = Tracer::builder()
+        .scrub(SECRET)
+        .sink(sink.clone())
+        .name(&name)
+        .build()
+        .unwrap();
+    drop(t);
+    let header = &sink.of("header")[0];
+    let written = header["name"].as_str().unwrap();
+    assert!(written.len() <= 128, "{written}");
+    assert!(!written.contains("sk-can"), "{written}");
+    assert!(written.starts_with(&"a".repeat(120)));
+}
+
+#[test]
+fn field_names_stay_unique_after_the_cut() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let t = tracer(&sink, false);
+    let long = "n".repeat(64);
+    t.enter(|| {
+        let mut span = trace_span!(Trace::Graphs, "graph.step");
+        span.record(&format!("{long}a"), 1u64);
+        span.record(&format!("{long}b"), 2u64);
+        span.record("same", 3u64);
+        span.record("same", 4u64);
+    });
+    drop(t);
+    let line = sink
+        .lines()
+        .into_iter()
+        .find(|l| l.contains("\"t\":\"end\""))
+        .unwrap();
+    let end: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let fields = end["fields"].as_object().unwrap();
+    assert_eq!(fields.len(), 4, "{line}");
+    assert!(fields.keys().all(|k| k.len() <= 64));
+    assert_eq!(line.matches("\"same").count(), 2);
+    assert_eq!(fields["same"], 3);
+    assert_eq!(fields["same~2"], 4);
+    assert_eq!(fields[&long], 1);
 }

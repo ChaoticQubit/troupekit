@@ -5,10 +5,12 @@ base="$1"
 head="$2"
 revert_pattern='^Revert ".+"$'
 pattern='^(feat|fix|docs|chore|ci|test|refactor|perf|build|style|revert)(\([a-z0-9][a-z0-9._/,-]*\))?!?: [^ ]'
-tools='(claude( code)?|anthropic|(github )?copilot|cursor( agent)?|codex|chatgpt|devin|aider|windsurf)'
-trailer="^[[:space:]]*(co-authored-by|assisted-by|generated-by|co-developed-by):.*($tools([^a-z]|$)|@anthropic\\.com|@openai\\.com|@cursor\\.com)"
+tools='(claude( code)?|anthropic|(github )?copilot|cursor( agent)?|codex|chatgpt|devin|aider|windsurf|gemini( code assist)?|tabnine|amazon q( developer)?)'
+botmail='<(no-?reply|[^>@]*(claude|copilot|codex|cursor|gemini)[^>@]*)@(anthropic|openai|cursor|google)\.com>'
+bot='[^<]*(claude|copilot|codex|cursor|devin|gemini|jules)[^<]*\[bot\] <'
+trailer="^[[:space:]]*(co-authored-by|assisted-by|generated-by|co-developed-by):(([^<]*[^a-z])?$tools([^a-z]|$)|$bot|.*$botmail)"
 credit="(generated|written|authored|coded|drafted|assisted) (with|by|using|via) (the help of )?\\[?$tools([^a-z]|$)"
-author="^$tools(\\[bot\\])? <|<[^>]*@(anthropic|openai|cursor)\\.com>|<[^>]*copilot[^>]*@"
+author="^$tools(\\[bot\\])? <|^$bot|$botmail|<[^>]*copilot[^>]*@"
 shas="$(git rev-list --no-merges "$base..$head")"
 bad=0
 for sha in $shas; do

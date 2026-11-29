@@ -206,6 +206,22 @@ fn categories(value: &str) -> Result<TraceSet, String> {
     Ok(only)
 }
 
+/// Reports whether an input operand follows `from`: an argument that is
+/// not a flag and not the value of `--only`. Lets `--html` know whether
+/// the next path is its output or the input file.
+/// Input: the trace arguments and a start index. Output: true when one does.
+fn operand_after(args: &[String], from: usize) -> bool {
+    let mut i = from;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--only" => i += 2,
+            flag if flag.starts_with("--") => i += 1,
+            _ => return true,
+        }
+    }
+    false
+}
+
 fn trace(args: &[String]) -> Result<TraceArgs, String> {
     let mut file = None;
     let mut html: Option<Option<PathBuf>> = None;
@@ -218,7 +234,7 @@ fn trace(args: &[String]) -> Result<TraceArgs, String> {
         let repeated = match arg {
             "--html" => {
                 let out = args.get(i).filter(|next| !next.starts_with("--")).map(PathBuf::from);
-                let takes_value = out.is_some() && (file.is_some() || args.len() - i > 1);
+                let takes_value = out.is_some() && (file.is_some() || operand_after(args, i + 1));
                 if takes_value {
                     i += 1;
                     html.replace(out).is_some()
@@ -337,6 +353,17 @@ mod tests {
             html,
             Command::Trace(TraceArgs { file: "dir/t.jsonl".into(), html: Some("dir/t.html".into()), only: TraceSet::all(), color: true })
         );
+        for list in [
+            &["trace", "--html", "run.jsonl", "--no-color"][..],
+            &["trace", "--html", "run.jsonl", "--only", "tools"][..],
+        ] {
+            let Command::Trace(t) = command(&args(list)).unwrap() else { panic!("{list:?}") };
+            assert_eq!((t.file, t.html), ("run.jsonl".into(), Some("run.html".into())), "{list:?}");
+        }
+        let Command::Trace(named) = command(&args(&["trace", "--html", "o.html", "--no-color", "run.jsonl"])).unwrap() else {
+            panic!("trace")
+        };
+        assert_eq!((named.file, named.html), ("run.jsonl".into(), Some("o.html".into())));
         let ingest = command(&args(&["ingest", "d", "--embedder", "hashing:8"])).unwrap();
         assert_eq!(ingest, Command::Ingest(parse(&args(&["ingest", "d", "--embedder", "hashing:8"])).unwrap()));
     }

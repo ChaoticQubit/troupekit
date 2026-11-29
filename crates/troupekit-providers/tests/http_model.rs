@@ -4,6 +4,7 @@ use common::*;
 use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
+use troupekit_core::event::Usage;
 use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model};
 use troupekit_providers::request::{CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
@@ -215,6 +216,48 @@ async fn stream_maps_statuses_and_truncation() {
 }
 
 #[tokio::test]
+async fn a_failed_call_keeps_the_usage_it_reported() {
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![
+        Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n", 4),
+        Scripted::body(503, "upstream down"),
+    ]);
+    let req = CompletionRequest::user("hi", 10);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: 7,
+            output_tokens: 0,
+            cost_usd_micros: 0
+        }
+    );
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Server);
+    assert_eq!(failed.usage, Usage::default(), "no usage arrived");
+
+    let bad_args = r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{bad"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![Scripted::body(200, bad_args), Scripted::body(200, bad_args)],
+    );
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Decode);
+    assert_eq!((failed.usage.input_tokens, failed.usage.output_tokens), (7, 3));
+    assert_eq!(
+        model.complete(&req).await.unwrap_err(),
+        failed.error,
+        "complete returns the same error"
+    );
+}
+
+#[tokio::test]
 async fn rejects_invalid_or_mismatched_requests_before_sending() {
     let (model, transport) = scripted_model(Protocol::OpenAi, vec![]);
     let mut req = CompletionRequest::user("hi", 0);
@@ -305,5 +348,22 @@ async fn http_model_span_has_no_headers_or_query() {
                 "header leaked: {line}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn status_errors_never_echo_the_api_key() {
+    let echo = r#"{"error":{"message":"bad header Authorization: Bearer test-key-123"}}"#;
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![Scripted::body(401, echo), Scripted::body(400, echo)],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let unary = model.complete(&req).await.unwrap_err();
+    let mut sink = |_: &Delta| {};
+    let streamed = model.stream(&req, &mut sink).await.unwrap_err();
+    for err in [unary, streamed] {
+        assert!(!err.message.contains("test-key-123"), "{}", err.message);
+        assert!(err.message.contains("[redacted]"), "{}", err.message);
     }
 }

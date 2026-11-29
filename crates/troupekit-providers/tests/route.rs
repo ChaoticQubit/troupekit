@@ -406,6 +406,45 @@ fn passive_probe_marks_offline_then_retries() {
     assert_eq!(shared.online(), Some(true));
 }
 
+/// A clock that returns its scripted readings in order, so a test can
+/// replay two failures whose clock samples arrive out of order.
+struct ScriptedClock(std::sync::Mutex<std::collections::VecDeque<i64>>);
+
+impl troupekit_core::clock::Clock for ScriptedClock {
+    fn now_ms(&self) -> i64 {
+        self.0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("clock script ran out")
+    }
+}
+
+#[test]
+fn older_failure_keeps_the_later_offline_start() {
+    let policy = RoutePolicy::parse(
+        "p.toml",
+        "name = \"p\"\n[[target]]\nid = \"a\"\n[network]\noffline_after_failures = 1\nretry_online_after_ms = 1000\n",
+    )
+    .unwrap();
+    let clock = Arc::new(ScriptedClock(std::sync::Mutex::new(
+        [2_000, 1_000, 2_999, 3_000].into(),
+    )));
+    let probe = PassiveProbe::new(policy.network()).with_clock(clock);
+    probe.record_remote(true);
+    probe.record_remote(true);
+    assert_eq!(
+        probe.online(),
+        Some(false),
+        "the newer failure's delay holds"
+    );
+    assert_eq!(
+        probe.online(),
+        None,
+        "the delay ends from the newer failure"
+    );
+}
+
 #[test]
 #[should_panic(expected = "private plan names a remote target")]
 fn private_assert_fires_on_forged_plan() {
@@ -665,6 +704,463 @@ async fn budget_counts_remote_spend() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
 }
 
+/// A spend ledger that returns its scripted totals in order and, when
+/// given a clock, moves it 1 ms forward on each read, so a read can
+/// straddle UTC midnight. Writes are dropped.
+struct ScriptedLedger {
+    totals: Mutex<VecDeque<u64>>,
+    clock: Option<Arc<FixedClock>>,
+}
+
+impl ScriptedLedger {
+    fn new(totals: Vec<u64>, clock: Option<Arc<FixedClock>>) -> Arc<Self> {
+        Arc::new(Self {
+            totals: Mutex::new(totals.into()),
+            clock,
+        })
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for ScriptedLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        if let Some(clock) = &self.clock {
+            clock.advance(1);
+        }
+        Ok(self
+            .totals
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("ledger script ran out"))
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        Ok(())
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+#[tokio::test]
+async fn spend_read_across_midnight_uses_the_new_day() {
+    let clock = Arc::new(FixedClock::new(20_000 * DAY_MS - 1));
+    let ledger = ScriptedLedger::new(vec![1_000_000, 0], Some(clock.clone()));
+    let (local, local_calls) = scripted("local", vec![]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(clock)
+        .ledger(ledger)
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn reply_is_billed_at_the_target_that_served() {
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(0), Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    assert!(model.prices_replies());
+    let cloud_reply = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&cloud_reply), "cloud");
+    assert_eq!(
+        cloud_reply.usage.cost_usd_micros, 30,
+        "10 in at 1, 10 out at 2"
+    );
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed.usage.cost_usd_micros, 30);
+    let small = model.view(RouteTags::default().with_tier("small"));
+    let local_reply = small.complete(&req()).await.unwrap();
+    assert_eq!(text(&local_reply), "local");
+    assert_eq!(local_reply.usage.cost_usd_micros, 0);
+}
+
+use troupekit_providers::model::FailedCall;
+
+/// A model whose every call fails after its provider reported 10 input
+/// and 10 output tokens, as a stream cut after its usage does.
+struct FailsBilled(&'static str);
+
+fn cut_after_usage() -> FailedCall {
+    FailedCall {
+        error: ProviderError::new(ProviderErrorKind::Server, "cut after usage"),
+        usage: Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_usd_micros: 0,
+        },
+    }
+}
+
+#[async_trait]
+impl Model for FailsBilled {
+    fn id(&self) -> &str {
+        self.0
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        Err(cut_after_usage().error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        Err(cut_after_usage().error)
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(cut_after_usage())
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(cut_after_usage())
+    }
+}
+
+/// A spend ledger that keeps every write; reads return the costs so far.
+#[derive(Default)]
+struct RecordingLedger(Mutex<Vec<Usage>>);
+
+impl RecordingLedger {
+    fn costs(&self) -> Vec<u64> {
+        self.0.lock().unwrap().iter().map(|u| u.cost_usd_micros).collect()
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for RecordingLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.costs().iter().sum())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.lock().unwrap().push(usage);
+        Ok(())
+    }
+}
+
+fn billed_pair(
+    extra: &str,
+    local: Arc<dyn Model>,
+    cloud: Arc<dyn Model>,
+    ledger: Arc<RecordingLedger>,
+) -> RoutedModel {
+    RoutedModel::builder(pair_policy(extra))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_remote_call_that_reported_usage_is_charged_once() {
+    for stream in [false, true] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let (local, local_calls) = scripted("local", vec![]);
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
+        let failed = if stream {
+            model.stream_billed(&req(), &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&req()).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.error.message, "cut after usage");
+        assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
+        assert_eq!(ledger.costs(), [30], "stream {stream}");
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_remote_call_before_a_fallback_is_charged_and_billed() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let reply = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&reply), "local");
+    assert_eq!(
+        reply.usage,
+        Usage {
+            input_tokens: 20,
+            output_tokens: 20,
+            cost_usd_micros: 30
+        },
+        "the reply bills the failed cloud try too"
+    );
+    assert_eq!(ledger.costs(), [30], "only the remote try is charged");
+}
+
+#[tokio::test]
+async fn failed_calls_without_usage_or_on_device_charge_nothing() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
+    let failed = model.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage, Usage::default());
+    let local: Arc<dyn Model> = Arc::new(FailsBilled("local"));
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let private = billed_pair("", local, cloud, ledger.clone())
+        .view(RouteTags::default().with_private(true));
+    let failed = private.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 0, "the device is free");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+    assert!(ledger.costs().is_empty(), "{:?}", ledger.costs());
+}
+
+/// A spend ledger whose first write fails; later writes add up. Reads
+/// return what was written.
+#[derive(Default)]
+struct FlakyLedger {
+    writes: AtomicUsize,
+    total: Mutex<u64>,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for FlakyLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn failed_spend_write_still_counts_and_is_retried() {
+    let ledger = Arc::new(FlakyLedger::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(600_000), Step::Reply(600_000)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    assert_eq!(
+        text(&tracer.in_scope(model.complete(&req())).await.unwrap()),
+        "cloud"
+    );
+    drop(tracer);
+    let law = traced_records(&sink)
+        .into_iter()
+        .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_spend_recorded")
+        .expect("the failed write is traced");
+    assert_eq!(law["fields"]["held"], false);
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        1_200_000,
+        "the retry wrote both"
+    );
+    assert_eq!(
+        text(&model.complete(&req()).await.unwrap()),
+        "local",
+        "cap reached"
+    );
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn parked_spend_is_written_by_the_next_read() {
+    let ledger = Arc::new(FlakyLedger::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(1_000_000)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(*ledger.total.lock().unwrap(), 0, "the first write failed");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "local");
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        1_000_000,
+        "the cap read wrote the parked spend"
+    );
+}
+
+/// A remote model that signals when a call starts and answers only once
+/// released, so a test can hold one call in flight.
+#[derive(Default)]
+struct Gated {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Model for Gated {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(answer("cloud", 0))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn in_flight_remote_call_holds_the_cap() {
+    let gate = Arc::new(Gated::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let costly = price(0, 100_000_000_000);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), costly)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = req();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&req())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second = second.expect("the second call never waited on the cloud");
+    assert_eq!(
+        text(&second.unwrap()),
+        "local",
+        "the reservation held the cap"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+const LOCAL_FIRST: &str = r#"
+name = "office"
+default = "local"
+order = ["local", "cloud"]
+[[target]]
+id = "local"
+[[target]]
+id = "cloud"
+[budget]
+cloud_usd_per_day = 1.0
+"#;
+
+#[tokio::test]
+async fn remote_fallback_rechecks_the_cap() {
+    let ledger = ScriptedLedger::new(vec![0, 1_000_000, 0, 1_000_000], None);
+    let (local, local_calls) = scripted(
+        "local",
+        vec![
+            Step::Fail(ProviderErrorKind::Server),
+            Step::Fail(ProviderErrorKind::Server),
+        ],
+    );
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(RoutePolicy::parse("office.toml", LOCAL_FIRST).unwrap())
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger)
+        .build()
+        .unwrap();
+    let err = model.complete(&req()).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+    let err = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0, "the cap was reached");
+}
+
+#[tokio::test]
+async fn last_failure_emits_no_fallback() {
+    let (local, _) = scripted("local", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let model = routed(pair_policy(""), local, cloud);
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    assert!(tracer.in_scope(model.complete(&req())).await.is_err());
+    drop(tracer);
+    let fallbacks: Vec<_> = traced_records(&sink)
+        .into_iter()
+        .filter(|r| r["t"] == "event" && r["name"] == "route.fallback")
+        .collect();
+    assert_eq!(fallbacks.len(), 1, "only the attempt that followed");
+    assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
+}
+
+#[tokio::test]
+async fn uncapped_route_omits_spend_field() {
+    let end_fields = |policy: RoutePolicy| async move {
+        let (local, _) = scripted("local", vec![Step::Reply(0)]);
+        let (cloud, _) = scripted("cloud", vec![]);
+        let model = routed(policy, local, cloud).view(RouteTags::default().with_tier("small"));
+        let sink = Arc::new(troupekit_trace::MemorySink::default());
+        let tracer = tracer_into(&sink);
+        tracer.in_scope(model.complete(&req())).await.unwrap();
+        drop(tracer);
+        traced_records(&sink)
+            .into_iter()
+            .find(|r| r["t"] == "end" && r["fields"]["plan"].is_string())
+            .expect("the route.decide span ends")["fields"]
+            .clone()
+    };
+    let uncapped = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\n[[target]]\nid = \"local\"\ntiers = [\"small\"]\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let fields = end_fields(uncapped).await;
+    assert!(fields.get("spent_today_usd_micros").is_none(), "{fields}");
+    let fields = end_fields(pair_policy("")).await;
+    assert_eq!(fields["spent_today_usd_micros"], 0);
+}
+
 #[test]
 fn views_cover_private_and_tiers() {
     let (local, _) = scripted("local", vec![]);
@@ -903,5 +1399,45 @@ fn context_limit_applies_to_remote_targets() {
     assert_eq!(
         ids(&decide(&policy, &bound, &tags, &exact)),
         ["small", "big", "open"]
+    );
+}
+
+fn priced(local: Arc<dyn Model>, cloud: Arc<dyn Model>) -> RoutedModel {
+    RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_reply_carries_the_cost_of_the_target_that_served_it() {
+    let (local, _) = scripted("local", vec![Step::Reply(0), Step::Reply(0)]);
+    let (cloud, _) = scripted(
+        "cloud",
+        vec![
+            Step::Reply(0),
+            Step::Fail(ProviderErrorKind::Server),
+            Step::Fail(ProviderErrorKind::Server),
+        ],
+    );
+    let model = priced(local, cloud);
+    assert!(model.prices_replies());
+    assert_eq!(model.price(), price(1_000_000, 2_000_000));
+    let from_cloud = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&from_cloud), "cloud");
+    assert_eq!(
+        from_cloud.usage.cost_usd_micros, 30,
+        "10 in at 1 USD/Mtok, 10 out at 2"
+    );
+    let from_device = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&from_device), "local");
+    assert_eq!(from_device.usage.cost_usd_micros, 0, "the device served it");
+    let streamed = model.stream(&req(), &mut |_| {}).await.unwrap();
+    assert_eq!(text(&streamed), "local");
+    assert_eq!(
+        streamed.usage.cost_usd_micros, 0,
+        "the device served the stream"
     );
 }

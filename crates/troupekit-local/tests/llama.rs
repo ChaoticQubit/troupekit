@@ -149,6 +149,74 @@ fn prefix_reuse_skips_shared_tokens() {
 }
 
 #[test]
+fn a_caught_callback_panic_clears_the_cache_once() {
+    let model = load();
+    let p = prompt(&model, "Hello.");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model.generate(&p, &greedy(2), &mut |_| panic!("callback fails"))
+    }));
+    assert!(caught.is_err(), "the callback panic reaches the caller");
+    let recovered = model
+        .generate(&p, &greedy(2), &mut |_| Flow::Continue)
+        .expect("first call after the panic");
+    assert_eq!(recovered.metrics().reused_prefix_tokens(), 0);
+    let again = model
+        .generate(&p, &greedy(2), &mut |_| Flow::Continue)
+        .expect("second call after the panic");
+    assert!(
+        again.metrics().reused_prefix_tokens() > 0,
+        "the cache was cleared again: the lock is still poisoned"
+    );
+}
+
+#[test]
+fn a_rendered_prompt_over_64_mib_is_refused_even_when_it_fits_the_buffer() {
+    let model = load();
+    let msgs = vec![ChatMessage::new(ChatRole::User, ""); 2_500_000];
+    let err = model
+        .render_chat(&msgs, false)
+        .expect_err("over 64 MiB of template output");
+    assert!(matches!(err, LocalError::Tokenize(_)), "{err:?}");
+}
+
+#[test]
+fn callback_stop_keeps_only_the_text_it_saw() {
+    let model = load();
+    let p = prompt(&model, "Write a long story.");
+    let params = greedy(8)
+        .with_ban_eos(true)
+        .with_stop(vec!["\u{1}\u{1}\u{1}\u{1}".to_string()]);
+    let mut seen = String::new();
+    let out = model
+        .generate(&p, &params, &mut |piece| {
+            seen.push_str(piece);
+            Flow::Stop
+        })
+        .expect("generates");
+    assert_eq!(out.stop(), GenStop::Stop);
+    assert!(!seen.is_empty(), "the callback saw text");
+    assert_eq!(out.text(), seen, "held text past the stop is dropped");
+}
+
+#[test]
+fn callback_stop_on_the_last_flush_reports_stop() {
+    let model = load();
+    let p = prompt(&model, "Say hi.");
+    let params = greedy(1)
+        .with_ban_eos(true)
+        .with_stop(vec!["\u{1}".repeat(64)]);
+    let mut calls = 0;
+    let out = model
+        .generate(&p, &params, &mut |_| {
+            calls += 1;
+            Flow::Stop
+        })
+        .expect("generates");
+    assert_eq!(calls, 1, "the one token is held until the final flush");
+    assert_eq!(out.stop(), GenStop::Stop);
+}
+
+#[test]
 fn reset_clears_the_cache() {
     let model = load();
     let p = prompt(&model, "Hello.");
@@ -275,9 +343,11 @@ fn reset_from_the_token_callback_does_not_deadlock() {
 #[test]
 fn end_of_text_is_left_out_of_the_confidence_mean() {
     let model = load();
-    let p = prompt(&model, "Say hi.");
+    let p = prompt(&model, "Say hi. /no_think");
     let ended = model
-        .generate(&p, &greedy(64).with_confidence(true), &mut |_| Flow::Continue)
+        .generate(&p, &greedy(64).with_confidence(true), &mut |_| {
+            Flow::Continue
+        })
         .expect("generates");
     assert_eq!(ended.stop(), GenStop::EndOfText, "pick a prompt that ends");
     assert!(ended.tokens() > 0);
@@ -291,7 +361,10 @@ fn end_of_text_is_left_out_of_the_confidence_mean() {
         .expect("generates");
     assert_eq!(capped.stop(), GenStop::MaxTokens);
     assert_eq!(capped.text(), ended.text());
-    let (a, b) = (ended.mean_logprob().unwrap(), capped.mean_logprob().unwrap());
+    let (a, b) = (
+        ended.mean_logprob().unwrap(),
+        capped.mean_logprob().unwrap(),
+    );
     assert!((a - b).abs() < 1e-4, "EOG counted in the mean: {a} vs {b}");
 }
 
@@ -340,7 +413,9 @@ fn model_call_from_its_own_token_callback_is_refused_not_deadlocked() {
     let (nested, after) = rx
         .recv_timeout(std::time::Duration::from_secs(120))
         .expect("a nested call must not deadlock");
-    let err = nested.expect("callback ran").expect_err("nested call refused");
+    let err = nested
+        .expect("callback ran")
+        .expect_err("nested call refused");
     assert!(matches!(err, LocalError::Unsupported(_)), "{err:?}");
     assert!(err.to_string().contains("token callback"), "{err}");
     assert!(after, "the model works again once generate returns");
@@ -360,7 +435,9 @@ fn pooled_embedding_gguf_gives_meaningful_vectors() {
         .unwrap_or_else(|| panic!("TROUPEKIT_TEST_EMBED_GGUF is not set: {FETCH_EMBED}"));
     let model = LlamaModel::load(
         &path,
-        LlamaSettings::default().with_context(512).with_embeddings(true),
+        LlamaSettings::default()
+            .with_context(512)
+            .with_embeddings(true),
     )
     .expect("embedding GGUF loads");
     let texts = [
@@ -374,9 +451,57 @@ fn pooled_embedding_gguf_gives_meaningful_vectors() {
         let norm = cosine(row, row).sqrt();
         assert!((norm - 1.0).abs() < 1e-3, "not a unit vector: {norm}");
     }
-    assert!((cosine(&v[0], &v[3]) - 1.0).abs() < 1e-4, "same text, same vector");
+    assert!(
+        (cosine(&v[0], &v[3]) - 1.0).abs() < 1e-4,
+        "same text, same vector"
+    );
     assert!(
         cosine(&v[0], &v[1]) > cosine(&v[0], &v[2]),
         "a paraphrase must be closer than an unrelated text"
     );
+}
+
+#[test]
+fn rank_pooled_gguf_is_refused_for_embeddings() {
+    let path = std::env::var_os("TROUPEKIT_TEST_RANK_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("TROUPEKIT_TEST_RANK_GGUF is not set: a reranker GGUF (rank pooling)")
+        });
+    let err = LlamaModel::load(
+        &path,
+        LlamaSettings::default()
+            .with_context(512)
+            .with_embeddings(true),
+    )
+    .expect_err("a reranker gives scores, not embedding vectors");
+    assert!(
+        matches!(&err, LocalError::Load(m) if m.contains("pooling")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn same_input_and_seed_give_the_same_reply() {
+    let first = load();
+    let p = prompt(&first, "Describe the sea in two sentences.");
+    let reply = |model: &LlamaModel, params: &GenParams| {
+        model
+            .generate(&p, params, &mut |_| Flow::Continue)
+            .expect("generates")
+            .text()
+            .to_string()
+    };
+    let sampled = GenParams::default()
+        .with_temperature(0.7)
+        .with_seed(7)
+        .with_max_tokens(48);
+    for params in [greedy(48), sampled] {
+        let fresh = reply(&first, &params);
+        let reused = reply(&first, &params);
+        let other = reply(&load(), &params);
+        assert!(!fresh.is_empty());
+        assert_eq!(fresh, reused, "a reused prefix changed the reply");
+        assert_eq!(fresh, other, "a second load changed the reply");
+    }
 }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
+use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{trace_span, url_for_trace, Span, Trace};
 
@@ -29,6 +30,53 @@ pub trait Model: Send + Sync {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError>;
+
+    /// Reports whether each reply's `usage.cost_usd_micros` is already the
+    /// cost of the model that served it, as a routed model's is. A run then
+    /// bills that cost instead of its own price. Default false.
+    fn prices_replies(&self) -> bool {
+        false
+    }
+
+    /// Runs `complete` and, when the call fails, keeps the usage the
+    /// provider reported before it failed, so a caller can bill it.
+    /// Default: `complete` with zero usage. A model that sees usage
+    /// overrides it, and a wrapper forwards it to its inner model.
+    async fn complete_billed(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.complete(req).await.map_err(FailedCall::from)
+    }
+
+    /// Runs `stream` and, when the call fails, keeps the usage the
+    /// provider reported before it failed, as `complete_billed` does.
+    /// Default: `stream` with zero usage.
+    async fn stream_billed(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.stream(req, on_delta).await.map_err(FailedCall::from)
+    }
+}
+
+/// A failed model call and the usage its provider reported before it
+/// failed, zero when none arrived. `cost_usd_micros` is set by whatever
+/// prices the call, as for a reply. Returned by the `*_billed` calls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailedCall {
+    pub error: ProviderError,
+    pub usage: Usage,
+}
+
+impl From<ProviderError> for FailedCall {
+    fn from(error: ProviderError) -> Self {
+        Self {
+            error,
+            usage: Usage::default(),
+        }
+    }
 }
 
 /// Where and how to reach one vendor: protocol, base URL, auth style and
@@ -142,6 +190,18 @@ impl HttpModel {
         })
     }
 
+    /// Builds the error for a non-success reply with this model's API key
+    /// replaced by `[redacted]`, since error bodies can echo the request.
+    /// Input: status, headers and body. Output: the error.
+    fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
+        let mut err = status_error(status, headers, body);
+        if let Some(key) = self.key.as_ref().map(Secret::expose).filter(|k| !k.is_empty()) {
+            err.message = err.message.replace(key, "[redacted]");
+            assert!(!err.message.contains(key) || "[redacted]".contains(key));
+        }
+        err
+    }
+
     fn prepare(&self, req: &CompletionRequest, stream: bool) -> Result<HttpRequest, ProviderError> {
         req.validate()?;
         if let Some(asked) = req.model.as_deref().filter(|m| *m != self.model) {
@@ -162,11 +222,7 @@ impl Model for HttpModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        let mut span = self.http_span(false);
-        let mut stats = HttpStats::default();
-        let result = span.instrument(self.complete_http(req, &mut stats)).await;
-        stats.finish(&mut span, &result);
-        result
+        self.complete_billed(req).await.map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -174,12 +230,33 @@ impl Model for HttpModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
+        self.stream_billed(req, on_delta)
+            .await
+            .map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        let mut span = self.http_span(false);
+        let mut stats = HttpStats::default();
+        let result = span.instrument(self.complete_http(req, &mut stats)).await;
+        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
+        result
+    }
+
+    async fn stream_billed(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
         let mut span = self.http_span(true);
         let mut stats = HttpStats::default();
         let result = span
             .instrument(self.stream_http(req, on_delta, &mut stats))
             .await;
-        stats.finish(&mut span, &result);
+        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
         result
     }
 }
@@ -191,7 +268,7 @@ struct HttpStats {
 }
 
 impl HttpStats {
-    fn finish(&self, span: &mut Span, result: &Result<CompletionResponse, ProviderError>) {
+    fn finish(&self, span: &mut Span, error: Option<&ProviderError>) {
         if !span.is_enabled() {
             return;
         }
@@ -199,7 +276,7 @@ impl HttpStats {
             span.record("status", status);
         }
         span.record("reply_bytes", self.reply_bytes);
-        if let Err(e) = result {
+        if let Some(e) = error {
             span.fail("http call failed");
             span.record("kind", format!("{:?}", e.kind));
         }
@@ -221,22 +298,24 @@ impl HttpModel {
         &self,
         req: &CompletionRequest,
         stats: &mut HttpStats,
-    ) -> Result<CompletionResponse, ProviderError> {
+    ) -> Result<CompletionResponse, FailedCall> {
         let request = self.prepare(req, false)?;
-        let mut reply = self.transport.send(request).await?;
+        let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
         stats.status = Some(reply.status);
         let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await?;
         stats.reply_bytes = body.len();
         if !(200..300).contains(&reply.status) {
-            return Err(status_error(reply.status, &reply.headers, &body));
+            return Err(self.status_error(reply.status, &reply.headers, &body).into());
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| decode_error(format!("reply is not JSON: {e}")))?;
+        let deltas = wire::decode_body(self.endpoint.protocol, &value)?;
+        let usage = reported(&deltas);
         let mut fold = Fold::new();
-        for delta in wire::decode_body(self.endpoint.protocol, &value)? {
-            fold.push(&delta)?;
-        }
-        fold.finish()
+        let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
+        folded
+            .and_then(|()| fold.finish())
+            .map_err(|error| FailedCall { error, usage })
     }
 
     async fn stream_http(
@@ -244,32 +323,48 @@ impl HttpModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
         stats: &mut HttpStats,
-    ) -> Result<CompletionResponse, ProviderError> {
+    ) -> Result<CompletionResponse, FailedCall> {
         let request = self.prepare(req, true)?;
-        let mut reply = self.transport.send(request).await?;
+        let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
         stats.status = Some(reply.status);
         if !(200..300).contains(&reply.status) {
             let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES)
                 .await
                 .unwrap_or_default();
             stats.reply_bytes = body.len();
-            return Err(status_error(reply.status, &reply.headers, &body));
+            return Err(self.status_error(reply.status, &reply.headers, &body).into());
         }
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
         let mut fold = Fold::new();
-        let mut received = 0usize;
-        while let Some(chunk) = reply.body.chunk().await? {
-            received += chunk.len();
-            stats.reply_bytes = received;
-            if received > MAX_REPLY_BYTES {
-                return Err(decode_error("reply stream is too large"));
+        let read: Result<(), ProviderError> = async {
+            let mut received = 0usize;
+            while let Some(chunk) = reply.body.chunk().await? {
+                received += chunk.len();
+                stats.reply_bytes = received;
+                if received > MAX_REPLY_BYTES {
+                    return Err(decode_error("reply stream is too large"));
+                }
+                apply(parser.push(&chunk)?, &mut decoder, &mut fold, on_delta)?;
             }
-            apply(parser.push(&chunk)?, &mut decoder, &mut fold, on_delta)?;
+            apply(parser.finish()?, &mut decoder, &mut fold, on_delta)
         }
-        apply(parser.finish()?, &mut decoder, &mut fold, on_delta)?;
-        fold.finish()
+        .await;
+        let usage = fold.usage();
+        read.and_then(|()| fold.finish())
+            .map_err(|error| FailedCall { error, usage })
     }
+}
+
+/// The usage the deltas of one reply report, totalled as a fold totals
+/// it. Input: the decoded deltas. Output: the usage, zero cost, so a
+/// unary reply that fails to fold is still billed for what it reported.
+fn reported(deltas: &[Delta]) -> Usage {
+    let mut fold = Fold::new();
+    for delta in deltas.iter().filter(|d| matches!(d, Delta::Usage { .. })) {
+        fold.push(delta).expect("a usage delta always folds");
+    }
+    fold.usage()
 }
 
 fn apply(

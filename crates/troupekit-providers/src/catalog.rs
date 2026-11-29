@@ -466,7 +466,8 @@ impl Catalog {
                     e.vendor, e.id
                 ));
             }
-            if e.price_verified && e.input_usd_micros_per_mtok > 0 && vendor.price_source.is_none() {
+            if e.price_verified && e.input_usd_micros_per_mtok > 0 && vendor.price_source.is_none()
+            {
                 return invalid(format!(
                     "embedding {}/{} has a verified price but its vendor has no price_source",
                     e.vendor, e.id

@@ -141,8 +141,18 @@ async fn v1_file_migrates_to_v2_and_keeps_rows() {
     assert_eq!(pragma_i64(&path, "user_version"), 2);
     assert_eq!(v1_rows(&path), before);
     let tables = table_names(&path);
-    for table in ["vector_index", "chunk", "chunk_meta", "chunk_fts", "index_page", "ingest_source"] {
-        assert!(tables.iter().any(|t| t == table), "{table} missing: {tables:?}");
+    for table in [
+        "vector_index",
+        "chunk",
+        "chunk_meta",
+        "chunk_fts",
+        "index_page",
+        "ingest_source",
+    ] {
+        assert!(
+            tables.iter().any(|t| t == table),
+            "{table} missing: {tables:?}"
+        );
     }
 }
 
@@ -165,8 +175,17 @@ async fn failing_step_2_leaves_version_1() {
     assert_eq!(pragma_i64(&path, "user_version"), 1);
     assert_eq!(v1_rows(&path), before);
     let tables = table_names(&path);
-    for table in ["vector_index", "chunk", "chunk_meta", "chunk_fts", "index_page"] {
-        assert!(!tables.iter().any(|t| t == table), "{table} left behind: {tables:?}");
+    for table in [
+        "vector_index",
+        "chunk",
+        "chunk_meta",
+        "chunk_fts",
+        "index_page",
+    ] {
+        assert!(
+            !tables.iter().any(|t| t == table),
+            "{table} left behind: {tables:?}"
+        );
     }
 }
 

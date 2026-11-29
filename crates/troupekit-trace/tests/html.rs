@@ -105,5 +105,40 @@ fn html_lays_out_events_as_points() {
     let page = render_html(&tree_with_hostile());
     assert!(page.contains("function endOf(node) {"), "one interval rule for bars and rows");
     assert!(page.contains("if (node.k === \"e\") { return node.s + 1; }"), "events end at their start");
-    assert_eq!(page.matches("node.e === null ? last").count(), 0, "no layout path extends events to the trace end");
+    assert!(
+        page.contains("\"min(\" + left + \"%, calc(100% - 3px))\""),
+        "an event at the trace end stays inside the track"
+    );
+}
+
+#[test]
+fn html_controls_work_from_the_keyboard() {
+    let page = render_html(&tree_with_hostile());
+    assert!(page.contains("node.tabIndex = 0;"));
+    assert!(page.contains("node.addEventListener(\"keydown\""));
+    assert!(page.contains("ev.key !== \"Enter\" && ev.key !== \" \""));
+    assert!(page.contains("toggle.setAttribute(\"aria-expanded\""));
+    for target in ["activate(b, ", "activate(toggle, ", "activate(row, "] {
+        assert!(page.contains(target), "{target} is keyboard-operable");
+    }
+}
+
+#[test]
+fn html_tree_walks_through_filtered_parents() {
+    let page = render_html(&tree_with_hostile());
+    assert!(!page.contains("if (hiddenCats[node.c]) { continue; }"));
+    assert!(page.contains("var depth = filtered ? top[1] : top[1] + 1;"));
+}
+
+#[test]
+fn html_opens_with_the_selected_categories() {
+    use troupekit_trace::view::render_html_only;
+    use troupekit_trace::{Trace, TraceSet};
+    let tree = tree_with_hostile();
+    let page = render_html_only(&tree, TraceSet::none().with(Trace::Tools));
+    let parsed: serde_json::Value = serde_json::from_str(data_block(&page)).unwrap();
+    assert_eq!(parsed["only"], serde_json::json!(["tools"]));
+    let all: serde_json::Value = serde_json::from_str(data_block(&render_html(&tree))).unwrap();
+    assert_eq!(all["only"].as_array().unwrap().len(), Trace::ALL.len());
+    assert!(page.contains("hiddenCats[cat] = data.only.indexOf(cat) < 0;"));
 }

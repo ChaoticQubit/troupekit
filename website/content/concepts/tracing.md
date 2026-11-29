@@ -94,5 +94,7 @@ assert!(
 
 > [!WARNING]
 > An agent's default ledger lives in memory and is lost on restart. If several agents share a cap, or the cap must hold across restarts, pass them one durable ledger, such as the SQLite store's.
+>
+> A shared cap is not a hard limit for runs at the same time. Each run reads the ledger total before a call and records the spend after it, so runs that call at once can each pass the check and together go past the cap by up to one call each.
 
 Limits can also come from other places. A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` is combined with the limits set in code, and for `call` and `run` the stricter of the two wins. A route policy's `[budget] cloud_usd_per_day` caps remote spend per day: once it is reached, the policy skips the remote targets and stays local. And a hosted graph run that paused on its budget continues once you call `Runner::raise_budget(run_id, limits)`.

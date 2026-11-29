@@ -44,6 +44,7 @@ extern "C" {
         n_batch: u32,
         threads: i32,
         embeddings: i32,
+        model_pooling: i32,
     ) -> *mut TkCtx;
     pub(crate) fn tk_ctx_free(ctx: *mut TkCtx);
     pub(crate) fn tk_ctx_n_ctx(ctx: *const TkCtx) -> u32;
@@ -101,6 +102,8 @@ extern "C" {
     pub(crate) fn tk_logits(ctx: *mut TkCtx, idx: i32) -> *const f32;
     pub(crate) fn tk_embeddings(ctx: *mut TkCtx, idx: i32) -> *const f32;
     pub(crate) fn tk_set_embeddings(ctx: *mut TkCtx, on: i32);
+    pub(crate) fn tk_pooling_type(ctx: *const TkCtx) -> i32;
+    pub(crate) fn tk_embeddings_seq(ctx: *mut TkCtx) -> *const f32;
     pub(crate) fn tk_kv_clear(ctx: *mut TkCtx);
     pub(crate) fn tk_kv_trim(ctx: *mut TkCtx, n_keep: i32) -> i32;
     pub(crate) fn tk_perf(

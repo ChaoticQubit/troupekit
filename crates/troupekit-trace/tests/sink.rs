@@ -6,6 +6,16 @@ use troupekit_trace::{
     TraceSet, TraceSink, Tracer,
 };
 
+const HEADER: &str = "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000ab\"}";
+
+/// Bytes the JSONL sink keeps free for its `truncated` record: the
+/// longest marker plus its newline, as `MARKER_BYTES_MAX + 1` in the sink.
+const MARKER_RESERVE: usize = 81;
+
+fn append() -> JsonlOptions {
+    JsonlOptions::default().with_append(true)
+}
+
 #[cfg(unix)]
 #[test]
 fn jsonl_file_is_private() {
@@ -27,15 +37,15 @@ fn jsonl_refuses_existing_file_without_append() {
     let dir = scratch_dir("existing");
     let path = dir.join("t.jsonl");
     let first = JsonlSink::create(&path).unwrap();
-    first.write("{\"n\":1}");
+    first.write(HEADER);
     drop(first);
     assert!(JsonlSink::create(&path).is_err());
-    let again = JsonlSink::with_options(&path, JsonlOptions::default().with_append(true)).unwrap();
+    let again = JsonlSink::with_options(&path, append()).unwrap();
     again.write("{\"n\":2}");
     drop(again);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "{\"n\":1}\n{\"n\":2}\n"
+        format!("{HEADER}\n{{\"n\":2}}\n")
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -66,8 +76,9 @@ fn jsonl_stops_at_max_bytes_with_one_truncated_record() {
     assert_eq!(record["trace"], "00000000000000ab");
     assert!(record["ts_us"].is_u64());
     let body: usize = lines[..lines.len() - 1].iter().map(|l| l.len() + 1).sum();
-    assert!(body <= 1_000);
-    assert!(body + line.len() + 1 > 1_000);
+    assert!(text.len() <= 1_000, "the marker is inside the limit");
+    assert!(body + MARKER_RESERVE <= 1_000);
+    assert!(body + line.len() + 1 + MARKER_RESERVE > 1_000);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -145,4 +156,150 @@ fn default_path_sanitizes_name() {
         long.file_name().unwrap().len(),
         64 + "-0000000000000001.jsonl".len()
     );
+}
+
+#[test]
+fn tracer_built_inside_a_sink_write_is_refused() {
+    let _guard = lock();
+    let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = results.clone();
+    let sink = Arc::new(CallbackSink::new(move |_line: &str| {
+        let built = Tracer::builder()
+            .sink(Arc::new(MemorySink::default()))
+            .build()
+            .map(|_| ());
+        seen.lock().unwrap().push(built);
+    }));
+    let t = Tracer::builder().sink(sink).build().unwrap();
+    drop(t);
+    let results = results.lock().unwrap();
+    assert!(!results.is_empty());
+    assert!(results
+        .iter()
+        .all(|r| *r == Err(troupekit_trace::TraceError::InsideSink)));
+}
+
+struct TracingFlush {
+    flushes: AtomicU32,
+}
+
+impl TraceSink for TracingFlush {
+    fn write(&self, _line: &str) {}
+
+    fn flush(&self) {
+        let depth = self.flushes.fetch_add(1, Ordering::SeqCst);
+        assert!(depth < 100, "flush re-entered itself");
+        drop(trace_span!(Trace::Tools, "inside.flush"));
+    }
+}
+
+#[test]
+fn a_sink_flush_that_traces_does_not_flush_again() {
+    let _guard = lock();
+    let sink = Arc::new(TracingFlush {
+        flushes: AtomicU32::new(0),
+    });
+    let t = Tracer::builder()
+        .categories(TraceSet::all())
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    t.enter(|| drop(trace_span!(Trace::Tools, "root")));
+    assert_eq!(sink.flushes.load(Ordering::SeqCst), 1);
+    drop(t);
+    assert_eq!(sink.flushes.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn append_separates_a_last_line_without_newline() {
+    let dir = scratch_dir("tail");
+    let path = dir.join("t.jsonl");
+    std::fs::write(&path, format!("{HEADER}\n{{\"n\":1}}")).unwrap();
+    let sink = JsonlSink::with_options(&path, append()).unwrap();
+    sink.write("{\"n\":2}");
+    drop(sink);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, format!("{HEADER}\n{{\"n\":1}}\n{{\"n\":2}}\n"));
+    std::fs::write(&path, format!("{HEADER}\n")).unwrap();
+    drop(JsonlSink::with_options(&path, append()).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{HEADER}\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn append_refuses_a_file_that_is_not_a_trace() {
+    let dir = scratch_dir("foreign");
+    let path = dir.join(".env");
+    std::fs::write(&path, "KEY=value\n").unwrap();
+    assert!(JsonlSink::with_options(&path, append()).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=value\n");
+    let empty = dir.join("empty.jsonl");
+    std::fs::write(&empty, "").unwrap();
+    assert!(JsonlSink::with_options(&empty, append()).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn append_refuses_a_symlink_and_makes_the_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("link");
+    let target = dir.join("target.jsonl");
+    std::fs::write(&target, format!("{HEADER}\n")).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = dir.join("link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(JsonlSink::with_options(&link, append()).is_err());
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&target), 0o644);
+    drop(JsonlSink::with_options(&target, append()).unwrap());
+    assert_eq!(mode(&target), 0o600);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn file_limit_counts_the_truncated_record() {
+    let dir = scratch_dir("tiny");
+    let path = dir.join("t.jsonl");
+    let sink = JsonlSink::with_options(&path, JsonlOptions::default().with_max_bytes(1)).unwrap();
+    sink.write(HEADER);
+    assert_eq!(sink.bytes_written(), 0);
+    drop(sink);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    let path = dir.join("u.jsonl");
+    let sink = JsonlSink::with_options(&path, JsonlOptions::default().with_max_bytes(300)).unwrap();
+    for _ in 0..10 {
+        sink.write(HEADER);
+    }
+    let written = sink.bytes_written();
+    drop(sink);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.len() as u64, written);
+    assert!(written <= 300);
+    assert!(text.lines().last().unwrap().contains("\"t\":\"truncated\""));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_write_stops_the_sink_without_charging_bytes() {
+    let sink = JsonlSink::with_options("/dev/full", append()).unwrap();
+    sink.write(&"x".repeat(64 * 1024));
+    assert!(sink.errors() >= 1);
+    assert_eq!(sink.bytes_written(), 0);
+    sink.write("{}");
+    assert_eq!(sink.bytes_written(), 0);
+}
+
+#[test]
+fn memory_sink_drops_oldest_past_its_byte_limit() {
+    let sink = MemorySink::new(100).with_max_bytes(10);
+    for line in ["aaaa", "bbbb", "cccc"] {
+        sink.write(line);
+    }
+    assert_eq!(sink.lines(), ["bbbb", "cccc"]);
+    sink.write(&"z".repeat(11));
+    assert_eq!(sink.lines(), ["bbbb", "cccc"]);
+    assert_eq!(sink.dropped(), 2);
+    assert_eq!(MemorySink::default().max_bytes(), 64 * 1024 * 1024);
 }

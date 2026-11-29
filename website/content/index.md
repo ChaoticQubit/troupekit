@@ -1,6 +1,6 @@
 ---
 title: Introduction
-description: What troupekit is, who it is for, what ships in 0.3.1, what comes next, and how it compares with other Rust agent frameworks.
+description: What troupekit is, who it is for, what ships today, what comes next, and how it compares with other Rust agent frameworks.
 ---
 
 # Introduction
@@ -35,9 +35,9 @@ async fn main() -> Result<(), KitError> {
 
 `#[agent]` turns the empty fn into one that returns a configured `Agent`, named `greeter` after the fn. `run` checks the settings, reads `OPENAI_API_KEY`, makes the model call and returns the answer as a `String`. The [Quick start](quick-start.md) runs this program and then gives the agent a tool.
 
-## What ships in 0.3.1
+## What ships today
 
-Version 0.3.1 has the same runtime as 0.3.0; it adds this documentation and the open-source project files. Everything below is in the code today.
+Everything below is in the published 0.3 crates on crates.io today.
 
 | Area | What you get |
 |---|---|
