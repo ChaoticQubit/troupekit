@@ -321,12 +321,11 @@ async fn setup_mistakes_come_back_as_named_errors() {
         "engine::setup_mistakes_come_back_as_named_errors",
         Mode::Offline
     );
-    let persona = troupekit::Agent::from_toml(
-        "name = 'x'\ndisplay_name = 'X'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'not a model'\n",
-    )
-    .build()
-    .await;
-    let error = persona.expect_err("a persona with a bad model selector never builds");
+    let persona = troupekit::Agent::new("x")
+        .model("not a model")
+        .build()
+        .await;
+    let error = persona.expect_err("an agent with a bad model selector never builds");
     assert!(
         error.to_string().contains("not a model"),
         "the error names the bad selector: {error}"

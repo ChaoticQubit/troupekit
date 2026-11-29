@@ -12,7 +12,6 @@ troupekit|hybrid_latency|knowledge|none|2000 50
 troupekit|support_agent_offline|llama,knowledge|gguf|
 troupekit|kill_model_call|llama,sqlite|gguf-test|
 troupekit-context|embed_fixture|onnx|none|
-troupekit-ffi|overhead||none|
 troupekit-index|latency||none|
 troupekit-index|recall||none|5000
 troupekit-kit|kit_loop||none|

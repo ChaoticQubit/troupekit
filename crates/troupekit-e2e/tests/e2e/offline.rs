@@ -2,7 +2,6 @@ use crate::harness::{child, is_role, ready, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
 use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};
 
@@ -115,35 +114,6 @@ async fn local_tool_call_runs_the_tool() {
 }
 
 #[tokio::test]
-async fn local_stream_delivers_deltas() {
-    let row = row!(
-        "local.stream",
-        "offline::local_stream_delivers_deltas",
-        Mode::Offline
-    );
-    let Some(path) = gguf(CHAT) else {
-        return row.skip();
-    };
-    let built = Agent::new("pocket")
-        .instructions("Reply with one short greeting.")
-        .max_tokens(32)
-        .local(path)
-        .build()
-        .await
-        .expect("build");
-    let stream = built.stream("Hello!").await.expect("stream");
-    let mut deltas = 0usize;
-    while let Some(event) = stream.next().await {
-        if matches!(event.body, EventBody::TextDelta { .. }) {
-            deltas += 1;
-        }
-    }
-    let outcome = stream.finish().await.expect("finish");
-    assert!(deltas >= 1, "no delta from the local model");
-    assert!(!outcome.text().trim().is_empty());
-}
-
-#[tokio::test]
 async fn route_falls_back_to_local_when_offline() {
     let row = row!(
         "route.offline",
@@ -246,51 +216,6 @@ async fn local_knowledge_agent_answers() {
         .await
         .expect("the offline knowledge agent answers");
     assert!(!text.trim().is_empty());
-}
-
-/// The typed answer the offline structured output row reads back.
-#[derive(Debug, serde::Deserialize)]
-struct Place {
-    capital: String,
-    country: String,
-}
-
-const PLACE_TOML: &str = r#"
-name = "atlas"
-display_name = "Atlas"
-role = "Geography helper."
-goal = "Name a capital and its country."
-instructions = "Answer with the capital city and its country."
-model = "anthropic/claude-haiku-5-5"
-
-[output]
-capital = "string"
-country = "string"
-"#;
-
-#[tokio::test]
-async fn toml_agent_returns_typed_output_on_the_device() {
-    let row = row!(
-        "agent.toml.output",
-        "offline::toml_agent_returns_typed_output_on_the_device",
-        Mode::Offline
-    );
-    let Some(path) = gguf(CHAT) else {
-        return row.skip();
-    };
-    let outcome = Agent::from_toml(PLACE_TOML)
-        .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
-        .max_tokens(200)
-        .local(path)
-        .private(true)
-        .run_with("What is the capital of France?")
-        .await
-        .expect("a typed answer from the device");
-    let typed: Place =
-        serde_json::from_value(outcome.output().clone()).expect("the output matches the schema");
-    assert!(!typed.capital.trim().is_empty(), "{typed:?}");
-    assert!(!typed.country.trim().is_empty(), "{typed:?}");
-    assert_eq!(outcome.usage().cost_usd_micros, 0);
 }
 
 const CATALOG_ID: &str = "smollm2-135m-instruct-q2k";

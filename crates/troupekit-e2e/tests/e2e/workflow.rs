@@ -16,7 +16,7 @@ use troupekit::providers::Catalog;
 use troupekit::tools::ToolRegistry;
 use troupekit::{tool, AsTool, Json, SqliteStore, Troupe};
 
-const CATALOG: &str = include_str!("../../../../catalog/providers.toml");
+const CATALOG: &str = include_str!("../../../troupekit-providers/catalog/providers.toml");
 const DB: &str = "E2E_WF_DB";
 const LOCAL: &str = "E2E_WF_LOCAL";
 const LOCAL_SELECTOR: &str = "local/pocket";
