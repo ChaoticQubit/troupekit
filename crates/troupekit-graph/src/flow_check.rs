@@ -856,7 +856,9 @@ impl<'a> Graph<'a> {
             if self.spec(&e.to).is_none() {
                 return Err((field("to"), format!("unknown node `{}`", e.to)));
             }
-            if !seen.insert((e.from.as_str(), e.to.as_str())) {
+            let to_join = matches!(self.spec(&e.to).map(|s| &s.kind), Some(FlowKind::Join { .. }));
+            let shared_label = matches!(from.kind, FlowKind::Switch { .. }) && e.when.is_some() && !to_join;
+            if !seen.insert((e.from.as_str(), e.to.as_str())) && !shared_label {
                 return Err((
                     format!("edges[{i}]"),
                     format!("duplicate edge `{}` to `{}`", e.from, e.to),

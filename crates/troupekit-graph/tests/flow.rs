@@ -298,6 +298,28 @@ fn switch_edges_need_labels_and_cover_enum_values() {
     );
 }
 
+#[test]
+fn distinct_switch_labels_may_share_a_destination() {
+    let both = format!(
+        "{}{}{}{}",
+        head("s", ""),
+        nodes(&["id = 's'\nkind = 'switch'\non = 'ok'", END]),
+        routed("s", "e", "true"),
+        routed("s", "e", "false")
+    );
+    let flow = parse(&both).unwrap();
+    assert_eq!(flow.workflow().next("s").len(), 2);
+    let repeated = format!("{both}{}", routed("s", "e", "true"));
+    refused(&repeated, "edges[2].when", "label `true` repeats");
+    let plain_twice = format!(
+        "{}{}{}",
+        head("a", ""),
+        nodes(&[TOOL_A, END]),
+        edges(&[("a", "e"), ("a", "e")])
+    );
+    refused(&plain_twice, "edges[1]", "duplicate edge");
+}
+
 fn goto_flow(targets: &str, extra_edges: &str) -> String {
     format!(
         "{}{}{}{extra_edges}",
