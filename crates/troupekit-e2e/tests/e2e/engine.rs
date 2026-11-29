@@ -4,10 +4,10 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use troupekit::agent::{PersonaLoader, SimpleIo};
-use troupekit::core::event::PauseReason;
+use troupekit::core::event::{EventBody, PauseReason};
 use troupekit::core::ids::RunId;
 use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
-use troupekit::host::{TickOptions, WorkOptions};
+use troupekit::host::{EventLog, TickOptions, WorkOptions};
 use troupekit::tools::ToolRegistry;
 use troupekit::{tool, AsTool, Json, Troupe};
 
@@ -135,8 +135,9 @@ fn file_away(tagged: String) -> Json<String> {
 }
 
 /// Builds the engine io a host app writes for a tool-only workflow:
-/// every node tool in one registry, no models. Output: the graph io.
-fn io() -> Arc<SimpleGraphIo> {
+/// every node tool in one registry, no models, events kept in an
+/// `EventLog`. Output: the graph io and its event log.
+fn io() -> (Arc<SimpleGraphIo>, Arc<EventLog>) {
     let mut tools = ToolRegistry::new();
     for t in [
         judge.into_arc(),
@@ -147,10 +148,14 @@ fn io() -> Arc<SimpleGraphIo> {
     ] {
         tools.register(t).expect("register a tool");
     }
-    Arc::new(SimpleGraphIo::new(
-        Arc::new(SimpleIo::new(tools)),
+    let log = Arc::new(EventLog::default());
+    let mut agent_io = SimpleIo::new(tools);
+    agent_io.events = log.clone();
+    let io = Arc::new(SimpleGraphIo::new(
+        Arc::new(agent_io),
         PersonaLoader::new(Vec::new()),
-    ))
+    ));
+    (io, log)
 }
 
 /// Waits until run `id`'s saved status matches `want`, the way a host
@@ -178,7 +183,7 @@ async fn wait_for(troupe: &Troupe, id: RunId, want: impl Fn(&GraphStatus) -> boo
 /// and stops the loop. Input: the answer. Output: the final reply.
 async fn triage(answer: &str) -> String {
     let troupe = Troupe::builder().build().await.expect("in-memory troupe");
-    let io = io();
+    let (io, log) = io();
     let runner = troupe.runner(io.clone());
     let wf = Workflow::parse("triage.toml", TRIAGE).expect("valid workflow");
     let input: Map<String, Value> = [("ticket".to_string(), json!(" printer on fire "))]
@@ -216,6 +221,24 @@ async fn triage(answer: &str) -> String {
         .expect("the worker task");
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_eq!(done.state()["answer"], json!(answer));
+    let events = log.events(id);
+    assert_eq!(
+        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        (0..events.len() as u64).collect::<Vec<_>>(),
+        "one event per seq, in order, across the pause"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::RunPaused { .. })),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::RunFinished { .. })),
+        "{events:?}"
+    );
     done.state()["reply"].as_str().expect("a reply").to_string()
 }
 
@@ -239,6 +262,11 @@ async fn urgent_answer_escalates_after_both_branches() {
         ),
         row!(
             "host.work",
+            "engine::urgent_answer_escalates_after_both_branches",
+            Mode::Offline
+        ),
+        row!(
+            "host.event_log",
             "engine::urgent_answer_escalates_after_both_branches",
             Mode::Offline
         ),

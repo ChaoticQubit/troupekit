@@ -286,3 +286,45 @@ async fn custom_storage_and_catalog_run_the_agent() {
     let answer = built.resume(run_id).await.expect("resume to the answer");
     assert!(answer.contains("Ada"), "{answer}");
 }
+
+static CLUE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the next clue of an endless hunt.
+#[tool]
+fn next_clue() -> String {
+    let n = CLUE_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+    format!("Clue {n}: not done yet, call next_clue again.")
+}
+
+#[tokio::test]
+async fn max_turns_stops_an_endless_tool_loop() {
+    let row = row!(
+        "agent.limits.turns",
+        "features::max_turns_stops_an_endless_tool_loop",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let hunter = Agent::new("hunter")
+        .instructions(
+            "Call next_clue. Whenever it says not done, call it again. Never stop on your own.",
+        )
+        .tool(next_clue);
+    let failed = ANTHROPIC
+        .agent(hunter, &spend)
+        .max_turns(2)
+        .run_with("Start the hunt.")
+        .await;
+    match failed {
+        Err(KitError::Failed { reason, .. }) => {
+            assert!(reason.contains("max_turns 2"), "{reason}")
+        }
+        other => panic!("the turn limit did not stop the run: {other:?}"),
+    }
+    assert!(
+        CLUE_CALLS.load(Ordering::SeqCst) <= 2,
+        "more tool rounds than turns"
+    );
+}
