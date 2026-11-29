@@ -12,6 +12,7 @@ autotests = false
 [features]
 local = ["troupekit/local"]
 llama = ["local", "troupekit/llama"]
+cipher = ["troupekit/sqlcipher"]
 
 [dev-dependencies]
 troupekit = { path = "../troupekit", features = ["knowledge"] }
