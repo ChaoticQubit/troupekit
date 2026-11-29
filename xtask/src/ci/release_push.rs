@@ -338,6 +338,10 @@ mod tests {
             tools.contains("sha256="),
             "tools job does not output the xtask hash"
         );
+        assert!(
+            !update.contains("-p xtask"),
+            "update job builds xtask again instead of using the tools binary"
+        );
         assert!(push.contains("contents: write"), "push job cannot push");
         assert!(
             push.contains("needs: [tools, update]"),

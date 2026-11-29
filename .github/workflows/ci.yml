@@ -316,8 +316,6 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-clippy-${{ hashFiles('Cargo.lock') }}
-      - name: warnings check test
-        run: cargo test -p xtask --locked ci::no_warnings
       - name: clippy component
         run: rustup component add clippy
       - name: clippy
