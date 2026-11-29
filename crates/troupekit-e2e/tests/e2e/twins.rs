@@ -180,7 +180,7 @@ struct Town {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E5: SmolLM2-135M answers in prose instead of calling the tool; needs a tool-capable test model"]
+#[ignore = "backlog 0.3 E2E6: the local Auto tool grammar lets a Qwen3 <think> block open the reply, so parse_reply reads it as text"]
 async fn closure_tool_runs_on_the_device() {
     let row = row!(
         "tool.fn",
@@ -199,7 +199,7 @@ async fn closure_tool_runs_on_the_device() {
         },
     );
     let outcome = Agent::new("forecaster")
-        .instructions("Call town_weather for the city the user names, then answer.")
+        .instructions("Call town_weather for the city the user names, then answer. /no_think")
         .tool(weather)
         .max_tokens(96)
         .max_turns(3)
@@ -370,7 +370,7 @@ fn twin_clue() -> String {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E5: SmolLM2-135M answers in prose instead of calling the tool; needs a tool-capable test model"]
+#[ignore = "backlog 0.3 E2E6: the local Auto tool grammar lets a Qwen3 <think> block open the reply, so parse_reply reads it as text"]
 async fn max_turns_stops_a_local_tool_loop() {
     let row = row!(
         "agent.limits.turns",
@@ -381,7 +381,7 @@ async fn max_turns_stops_a_local_tool_loop() {
         return row.skip();
     };
     let failed = Agent::new("hunter")
-        .instructions("Call twin_clue. Whenever it says not done, call it again.")
+        .instructions("Call twin_clue. Whenever it says not done, call it again. /no_think")
         .tool(twin_clue)
         .max_tokens(64)
         .max_turns(2)

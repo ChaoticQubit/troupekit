@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 
-ID=smollm2-135m-instruct-q2k
-BYTES=88202080
-SHA256=741ad12b64088fedc17c33aacb22e48be1972ef36a39f03666dd68bd15614fb9
-URL="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q2_K.gguf"
+ID=qwen3-0.6b-q4-k-m
+BYTES=396705472
+SHA256=ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a
+URL="https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf"
 
 case "${1:-chat}" in
   chat) ;;
