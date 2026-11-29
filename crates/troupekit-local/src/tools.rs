@@ -1,10 +1,16 @@
-use crate::gbnf::{literal, schema_to_gbnf, GbnfBuilder};
+use crate::gbnf::{literal, schema_to_gbnf, GbnfBuilder, MAX_LENGTH};
 use crate::{Grammar, LocalError};
 use serde_json::Value;
 use troupekit_core::tool::ToolSpec;
 
 const MAX_TOOLS: usize = 64;
 const TEXT_RULE: &str = r"[^{ \t\r\n\x00] [^\x00]*";
+const ARGUMENT_ONLY: [&str; 4] = [
+    "minLength",
+    "minProperties",
+    "maxProperties",
+    "propertyNames",
+];
 
 /// Whether a local model may answer in text when tools are offered.
 /// `Auto` allows text or one tool call; `Required` allows only a call.
@@ -109,7 +115,9 @@ fn turn_grammar(
                 "its schema must have `type: \"object\"` at the root".into(),
             )));
         }
-        let arguments = builder.schema(&tool.schema).map_err(fail)?;
+        let arguments = builder
+            .schema(&arguments_schema(&tool.schema))
+            .map_err(fail)?;
         let name = serde_json::to_string(&tool.name).expect("a string serializes");
         let body = format!(
             r#""{{" ws "\"tool\"" ws ":" ws {} ws "," ws "\"arguments\"" ws ":" ws {arguments} ws "}}""#,
@@ -153,4 +161,87 @@ fn may_hold_tool_key(schema: &Value) -> bool {
             .get("enum")
             .and_then(Value::as_array)
             .is_some_and(|values| values.iter().any(holds))
+}
+
+/// Returns the tool argument `schema` without the checks a grammar cannot
+/// express: `minLength`, `minProperties`, `maxProperties`,
+/// `propertyNames`, and `minimum` or `maximum` on a non-integer number;
+/// a `maxLength` above the grammar's cap is narrowed to it.
+/// The registry still checks every argument against the full schema
+/// before the tool runs, so the grammar only shapes generation. A map
+/// whose keys are a `propertyNames` enum becomes one optional property per
+/// key. Walks schema positions only, so a property named like a keyword
+/// stays.
+fn arguments_schema(schema: &Value) -> Value {
+    let Value::Object(obj) = schema else {
+        return schema.clone();
+    };
+    let fractional = match obj.get("type") {
+        Some(Value::String(t)) => t == "number",
+        Some(Value::Array(ts)) => {
+            ts.iter().any(|t| t == "number") && !ts.iter().any(|t| t == "integer")
+        }
+        _ => false,
+    };
+    if let Some(closed) = closed_map(obj) {
+        return arguments_schema(&closed);
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in obj {
+        if ARGUMENT_ONLY.contains(&key.as_str())
+            || (fractional && (key == "minimum" || key == "maximum"))
+        {
+            continue;
+        }
+        let kept = match key.as_str() {
+            "properties" | "$defs" => match value {
+                Value::Object(map) => Value::Object(
+                    map.iter()
+                        .map(|(name, sub)| (name.clone(), arguments_schema(sub)))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "maxLength" => match value.as_u64() {
+                Some(n) if n > MAX_LENGTH => Value::from(MAX_LENGTH),
+                _ => value.clone(),
+            },
+            "items" | "additionalProperties" => arguments_schema(value),
+            "anyOf" | "oneOf" => match value {
+                Value::Array(list) => Value::Array(list.iter().map(arguments_schema).collect()),
+                other => other.clone(),
+            },
+            _ => value.clone(),
+        };
+        out.insert(key.clone(), kept);
+    }
+    assert_eq!(
+        out.get("type"),
+        obj.get("type"),
+        "the type is never dropped"
+    );
+    Value::Object(out)
+}
+
+/// Rewrites an object whose keys come from a `propertyNames` enum and
+/// whose values share one `additionalProperties` schema as the same object
+/// with one optional property per key and no others. Output: `None` for
+/// any other object.
+fn closed_map(obj: &serde_json::Map<String, Value>) -> Option<Value> {
+    let names = obj.get("propertyNames")?.get("enum")?.as_array()?;
+    let values = obj.get("additionalProperties").filter(|v| v.is_object())?;
+    if obj.contains_key("properties") || names.iter().any(|n| !n.is_string()) {
+        return None;
+    }
+    let mut out = obj.clone();
+    out.remove("propertyNames");
+    let properties: serde_json::Map<String, Value> = names
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|n| (n.to_string(), values.clone()))
+        .collect();
+    assert_eq!(properties.len(), names.len(), "every enum name is a string");
+    out.insert("properties".into(), Value::Object(properties));
+    out.insert("additionalProperties".into(), Value::Bool(false));
+    Some(Value::Object(out))
 }

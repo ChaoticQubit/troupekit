@@ -162,7 +162,9 @@ pub async fn check(
         estimate = estimate,
         run_spent = run_spent,
     );
-    let result = span.instrument(crossed(limits, price, run_spent, estimate, ledger)).await;
+    let result = span
+        .instrument(crossed(limits, price, run_spent, estimate, ledger))
+        .await;
     match &result {
         Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
         Err(e) => {

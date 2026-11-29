@@ -343,7 +343,7 @@ fn reset_from_the_token_callback_does_not_deadlock() {
 #[test]
 fn end_of_text_is_left_out_of_the_confidence_mean() {
     let model = load();
-    let p = prompt(&model, "Say hi.");
+    let p = prompt(&model, "Say hi. /no_think");
     let ended = model
         .generate(&p, &greedy(64).with_confidence(true), &mut |_| {
             Flow::Continue

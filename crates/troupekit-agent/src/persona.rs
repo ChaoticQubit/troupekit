@@ -189,8 +189,12 @@ impl Persona {
                 run_usd_micros: usd_micros(b.run_usd).map_err(|e| err("budget.run_usd", e))?,
             },
         };
-        trace_keys(raw.trace.as_ref(), raw.trace_content, raw.trace_file.as_deref())
-            .map_err(|(field, msg)| err(field, msg))?;
+        trace_keys(
+            raw.trace.as_ref(),
+            raw.trace_content,
+            raw.trace_file.as_deref(),
+        )
+        .map_err(|(field, msg)| err(field, msg))?;
         Ok(Persona {
             name: raw.name,
             display_name: raw.display_name,
@@ -264,8 +268,12 @@ impl Persona {
 /// validated here; `Persona::parse` checks the whole file.
 pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, PersonaError> {
     let raw: PersonaFile = toml::from_str(text).map_err(|e| toml_error(file, text, &e))?;
-    trace_keys(raw.trace.as_ref(), raw.trace_content, raw.trace_file.as_deref())
-        .map_err(|(field, msg)| PersonaError::new(file, field, msg))
+    trace_keys(
+        raw.trace.as_ref(),
+        raw.trace_content,
+        raw.trace_file.as_deref(),
+    )
+    .map_err(|(field, msg)| PersonaError::new(file, field, msg))
 }
 
 /// Validates the `trace`, `trace_content` and `trace_file` keys shared by
@@ -701,19 +709,32 @@ actions = "list<{name, minutes: int}>"
     fn persona_trace_keys_parse_and_validate() {
         use troupekit_trace::{Trace, TraceSet};
         assert_eq!(trace_spec("p.toml", &traced("")).unwrap(), None);
-        assert_eq!(trace_spec("p.toml", &traced("trace = false\n")).unwrap(), None);
-        let all = trace_spec("p.toml", &traced("trace = true\n")).unwrap().unwrap();
-        assert_eq!((all.categories(), all.content(), all.file()), (TraceSet::all(), false, None));
+        assert_eq!(
+            trace_spec("p.toml", &traced("trace = false\n")).unwrap(),
+            None
+        );
+        let all = trace_spec("p.toml", &traced("trace = true\n"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (all.categories(), all.content(), all.file()),
+            (TraceSet::all(), false, None)
+        );
         let some = trace_spec(
             "p.toml",
             &traced("trace = ['tools', 'laws']\ntrace_content = true\ntrace_file = 'traces/coach.jsonl'\n"),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(some.categories(), TraceSet::none().with(Trace::Tools).with(Trace::Laws));
+        assert_eq!(
+            some.categories(),
+            TraceSet::none().with(Trace::Tools).with(Trace::Laws)
+        );
         assert!(some.content());
         assert_eq!(some.file(), Some("traces/coach.jsonl"));
-        let one = trace_spec("p.toml", &traced("trace = 'models'\n")).unwrap().unwrap();
+        let one = trace_spec("p.toml", &traced("trace = 'models'\n"))
+            .unwrap()
+            .unwrap();
         assert_eq!(one.categories(), TraceSet::none().with(Trace::Models));
         for (keys, field) in [
             ("trace = ['nope']\n", "trace"),
@@ -724,15 +745,27 @@ actions = "list<{name, minutes: int}>"
         ] {
             let err = Persona::parse("p.toml", &traced(keys)).unwrap_err();
             assert_eq!(err.field, field, "{keys}");
-            assert_eq!(trace_spec("p.toml", &traced(keys)).unwrap_err().field, field);
+            assert_eq!(
+                trace_spec("p.toml", &traced(keys)).unwrap_err().field,
+                field
+            );
         }
         let plain = Persona::parse("p.toml", &traced("")).unwrap();
-        assert_eq!(Persona::parse("p.toml", &traced("trace = true\n")).unwrap(), plain);
+        assert_eq!(
+            Persona::parse("p.toml", &traced("trace = true\n")).unwrap(),
+            plain
+        );
     }
 
     #[test]
     fn trace_file_with_dotdot_is_refused() {
-        for path in ["../x.jsonl", "traces/../../x.jsonl", "/tmp/x.jsonl", "a b.jsonl", ""] {
+        for path in [
+            "../x.jsonl",
+            "traces/../../x.jsonl",
+            "/tmp/x.jsonl",
+            "a b.jsonl",
+            "",
+        ] {
             let keys = format!("trace = true\ntrace_file = '{path}'\n");
             let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
             assert_eq!(err.field, "trace_file", "{path}");

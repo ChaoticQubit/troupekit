@@ -13,6 +13,8 @@ const PART_TRIES: usize = 64;
 const HASH_CHUNK: usize = 1024 * 1024;
 
 static VERIFIED: Mutex<BTreeMap<PathBuf, Identity>> = Mutex::new(BTreeMap::new());
+
+const MAX_REDIRECTS: u32 = 5;
 use troupekit_core::http::{HttpRequest, Transport};
 
 /// A folder of downloaded model files, one `<id>-<sha256>.gguf` per row,
@@ -101,7 +103,7 @@ impl ModelCache {
     }
 
     /// Downloads a row through `transport` unless `path` already finds
-    /// it: into a part file of its own (created exclusively, 0600), refused
+    /// it, following up to 5 redirects that stay on https: into a part file of its own (created exclusively, 0600), refused
     /// past the declared size or on a hash mismatch, then renamed. Output: the path.
     pub async fn fetch(
         &self,
@@ -142,10 +144,26 @@ impl ModelCache {
         mut file: File,
     ) -> Result<(), LocalError> {
         let id = spec.id();
-        let mut response = transport
-            .send(HttpRequest::get(spec.url()))
-            .await
-            .map_err(|e| LocalError::Cache(format!("model {id}: download failed: {e}")))?;
+        let mut url = spec.url().to_string();
+        let mut redirects = 0;
+        let mut response = loop {
+            let response = transport
+                .send(HttpRequest::get(url.as_str()))
+                .await
+                .map_err(|e| LocalError::Cache(format!("model {id}: download failed: {e}")))?;
+            if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                break response;
+            }
+            if redirects == MAX_REDIRECTS {
+                return Err(LocalError::Cache(format!(
+                    "model {id}: more than {MAX_REDIRECTS} redirects"
+                )));
+            }
+            redirects += 1;
+            url = redirect_target(&url, response.header("location"))
+                .map_err(|why| LocalError::Cache(format!("model {id}: {why}")))?;
+        };
+        assert!(url.starts_with("https://"), "every followed URL is https");
         if response.status != 200 {
             return Err(LocalError::Cache(format!(
                 "model {id}: server answered {}",
@@ -238,6 +256,28 @@ fn hash_file(file: &mut File) -> std::io::Result<String> {
     let hex = to_hex(&hasher.finish());
     assert_eq!(hex.len(), 64, "a SHA-256 is 64 hex digits");
     Ok(hex)
+}
+
+/// Resolves the `Location` of a redirect from `from`: an absolute https
+/// URL as is, a path starting with one `/` on the same origin. Anything
+/// else, plain http included, is refused so a download never leaves https.
+/// Input: the current URL and the header. Output: the next URL or why not.
+fn redirect_target(from: &str, location: Option<&str>) -> Result<String, String> {
+    let Some(location) = location.map(str::trim).filter(|l| !l.is_empty()) else {
+        return Err("redirect without a Location".into());
+    };
+    if location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') && !location.starts_with("//") {
+        let rest = from
+            .strip_prefix("https://")
+            .expect("only https URLs are fetched");
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        assert!(!host.is_empty(), "an https URL names a host");
+        return Ok(format!("https://{host}{location}"));
+    }
+    Err("refusing a redirect that leaves https".into())
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), LocalError> {

@@ -1195,7 +1195,10 @@ async fn model_call_span_has_tokens_and_no_content_by_default() {
     assert!(end["fields"]["ttft_us"].is_u64());
     assert!(end["fields"]["reply"]["bytes"].is_u64());
     for line in sink.lines() {
-        assert!(!line.contains("hello there") && !line.contains("Plan my week"), "{line}");
+        assert!(
+            !line.contains("hello there") && !line.contains("Plan my week"),
+            "{line}"
+        );
     }
 }
 
@@ -1204,9 +1207,14 @@ async fn tool_arguments_are_content() {
     for content in [false, true] {
         let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
         let (tracer, sink) = traced(content);
-        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-            .await
-            .unwrap();
+        let mut run = AgentRun::new(
+            &persona("tools = ['echo']"),
+            ask(),
+            Limits::default(),
+            &s.io,
+        )
+        .await
+        .unwrap();
         tracer.in_scope(run_to_end(&mut run, &s.io)).await;
         drop(tracer);
         let records = trace_records(&sink);
@@ -1238,9 +1246,14 @@ async fn max_turns_law_event_is_emitted() {
         .collect();
     let s = setup(replies, PRICE);
     let (tracer, sink) = traced(false);
-    let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-        .await
-        .unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
     tracer.in_scope(run_to_end(&mut run, &s.io)).await;
     drop(tracer);
     let records = trace_records(&sink);
@@ -1249,8 +1262,14 @@ async fn max_turns_law_event_is_emitted() {
     assert!(laws
         .iter()
         .all(|r| r["fields"]["law"] == "step_keeps_model_calls_within_max_turns"));
-    assert_eq!(laws.iter().filter(|r| r["fields"]["held"] == true).count(), 8);
-    assert_eq!(laws.iter().filter(|r| r["fields"]["held"] == false).count(), 1);
+    assert_eq!(
+        laws.iter().filter(|r| r["fields"]["held"] == true).count(),
+        8
+    );
+    assert_eq!(
+        laws.iter().filter(|r| r["fields"]["held"] == false).count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1339,13 +1358,21 @@ async fn resumed_run_keeps_its_trace_spec() {
     let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
     let store = InMemCheckpoints::default();
     let spec = TraceSpec::new(TraceSet::none().with(Trace::Tools)).with_file("traces/coach.jsonl");
-    let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-        .await
-        .unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
     run.set_trace(spec.clone());
     store.save(run.checkpoint()).await.unwrap();
     let (tracer, sink) = traced(false);
-    assert_eq!(tracer.in_scope(run.step(&s.io)).await, StepOutcome::Continue);
+    assert_eq!(
+        tracer.in_scope(run.step(&s.io)).await,
+        StepOutcome::Continue
+    );
     store.save(run.checkpoint()).await.unwrap();
     let cp = store.latest(run.run_id()).await.unwrap().unwrap();
     let mut resumed = AgentRun::from_checkpoint(&cp).unwrap();
@@ -1353,7 +1380,11 @@ async fn resumed_run_keeps_its_trace_spec() {
     tracer.in_scope(step_to_end(&mut resumed, &s.io)).await;
     drop(tracer);
     let records = trace_records(&sink);
-    assert_eq!(starts(&records, "tool.call").len(), 1, "the resumed run still traces tools");
+    assert_eq!(
+        starts(&records, "tool.call").len(),
+        1,
+        "the resumed run still traces tools"
+    );
 }
 
 #[tokio::test]
@@ -1464,5 +1495,33 @@ async fn step_keeps_content_only_when_scope_and_spec_both_keep_it() {
         let tool = starts(&records, "tool.call")[0];
         let args = &tool["fields"]["args"];
         assert_eq!(args.is_string(), kept, "scope {scope}, spec {spec}: {args}");
+    }
+}
+
+fn text_costing(s: &str, cost_usd_micros: u64) -> Reply {
+    let mut reply = text(s)?;
+    reply.usage.cost_usd_micros = cost_usd_micros;
+    Ok(reply)
+}
+
+#[tokio::test]
+async fn a_self_priced_reply_is_billed_at_its_own_cost() {
+    for cost in [0, 7] {
+        let s = setup(vec![], PRICE);
+        let model = Arc::new(SelfPriced(FakeModel::new(vec![text_costing("hi", cost)])));
+        let io = s.io.with_model("fake/m", model, PRICE);
+        let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+            .await
+            .unwrap();
+        assert_eq!(
+            run_to_end(&mut run, &io).await,
+            StepOutcome::Done(json!("hi"))
+        );
+        assert_eq!(
+            run.usage().cost_usd_micros,
+            cost,
+            "billed the reply's own cost, not the handle price"
+        );
+        assert_ne!(PRICE.cost_usd_micros(&usage(10, 5)), cost);
     }
 }

@@ -579,12 +579,16 @@ impl AgentRun {
                     *seq += 1;
                 }
             };
-            span.instrument(handle.model.stream(req, &mut on_delta)).await
+            span.instrument(handle.model.stream(req, &mut on_delta))
+                .await
         } else {
             span.instrument(handle.model.complete(req)).await
         };
         if let (Some(started), Some(at)) = (started, first_delta) {
-            span.record("ttft_us", at.saturating_duration_since(started).as_micros() as u64);
+            span.record(
+                "ttft_us",
+                at.saturating_duration_since(started).as_micros() as u64,
+            );
         }
         if let Err(e) = &result {
             span.fail("model call failed");
@@ -766,7 +770,10 @@ impl AgentRun {
         let resume = RunState::Check {
             answer: answer.to_string(),
         };
-        let reply = match span.instrument(self.call(io, &handle, &req, false, used, resume)).await {
+        let reply = match span
+            .instrument(self.call(io, &handle, &req, false, used, resume))
+            .await
+        {
             Ok(reply) => reply,
             Err(outcome) => {
                 span.fail("judge call did not complete");

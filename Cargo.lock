@@ -2825,6 +2825,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "troupekit-e2e"
+version = "0.3.1"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "troupekit",
+]
+
+[[package]]
 name = "troupekit-graph"
 version = "0.3.1"
 dependencies = [

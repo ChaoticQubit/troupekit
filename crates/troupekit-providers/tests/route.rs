@@ -1255,3 +1255,43 @@ fn context_limit_applies_to_remote_targets() {
         ["small", "big", "open"]
     );
 }
+
+fn priced(local: Arc<dyn Model>, cloud: Arc<dyn Model>) -> RoutedModel {
+    RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_reply_carries_the_cost_of_the_target_that_served_it() {
+    let (local, _) = scripted("local", vec![Step::Reply(0), Step::Reply(0)]);
+    let (cloud, _) = scripted(
+        "cloud",
+        vec![
+            Step::Reply(0),
+            Step::Fail(ProviderErrorKind::Server),
+            Step::Fail(ProviderErrorKind::Server),
+        ],
+    );
+    let model = priced(local, cloud);
+    assert!(model.prices_replies());
+    assert_eq!(model.price(), price(1_000_000, 2_000_000));
+    let from_cloud = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&from_cloud), "cloud");
+    assert_eq!(
+        from_cloud.usage.cost_usd_micros, 30,
+        "10 in at 1 USD/Mtok, 10 out at 2"
+    );
+    let from_device = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&from_device), "local");
+    assert_eq!(from_device.usage.cost_usd_micros, 0, "the device served it");
+    let streamed = model.stream(&req(), &mut |_| {}).await.unwrap();
+    assert_eq!(text(&streamed), "local");
+    assert_eq!(
+        streamed.usage.cost_usd_micros, 0,
+        "the device served the stream"
+    );
+}
