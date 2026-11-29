@@ -5,7 +5,7 @@
 use crate::block::{neutralise, render, FENCE_CLOSE, FENCE_OPEN};
 use crate::embed::Embedder;
 use crate::error::ContextError;
-use crate::facts::{Fact, FactBook};
+use crate::facts::{Fact, FactBook, FactCaps};
 use crate::hybrid::{hybrid_search, HybridConfig};
 use crate::ingest::META_SCOPE;
 use crate::retrieve::Hit;
@@ -404,11 +404,12 @@ impl KnowledgeKit {
             lines.push(String::from("Facts:"));
             lines.extend(facts.iter().map(fact_line));
         }
+        let whole = lines.len();
         if let Some(text) = summary.filter(|t| !t.trim().is_empty()) {
             lines.push(String::from("Session summary:"));
             lines.push(neutralise(&text));
         }
-        Ok(fenced(&lines, self.inner.settings.preamble_budget_tokens))
+        Ok(fenced(&lines, whole, self.inner.settings.preamble_budget_tokens))
     }
 
     /// Returns the scopes every search covers.
@@ -632,14 +633,10 @@ async fn remember(k: &Inner, args: RememberArgs, ctx: &ToolContext) -> Result<St
     if bytes > s.max_fact_bytes {
         return Err(ToolError::InvalidArgs(format!("fact is {bytes} bytes, above max_fact_bytes {}", s.max_fact_bytes)));
     }
-    check_log_room(k).await?;
-    let facts = k.facts.list(&k.subject).await.map_err(tool_err)?;
-    if facts.len() >= s.max_facts && !facts.iter().any(|f| f.key == args.key) {
-        return Err(ToolError::InvalidArgs(format!("subject already has max_facts {} facts; forget one first", s.max_facts)));
-    }
     let source = ctx.run_id.map_or_else(|| FACT_SOURCE.to_string(), |run| format!("run:{run}"));
     let fact = Fact { key: args.key.clone(), value: args.value, source, at_ms: k.clock.now_ms(), confidence: args.confidence.unwrap_or(1.0) };
-    k.facts.put(&k.subject, fact).await.map_err(tool_err)?;
+    let caps = FactCaps { max_facts: s.max_facts, max_log_entries: s.max_fact_log_entries };
+    k.facts.put_capped(&k.subject, fact, caps).await.map_err(tool_err)?;
     Ok(format!("Remembered {}.", one_line(&args.key, 64)))
 }
 
@@ -650,23 +647,9 @@ async fn forget(k: &Inner, args: ForgetArgs) -> Result<String, ToolError> {
     if args.key.len() > k.settings.max_fact_bytes {
         return Err(ToolError::InvalidArgs(format!("key above max_fact_bytes {}", k.settings.max_fact_bytes)));
     }
-    check_log_room(k).await?;
-    k.facts.remove(&k.subject, &args.key, k.clock.now_ms()).await.map_err(tool_err)?;
+    let max_entries = k.settings.max_fact_log_entries;
+    k.facts.remove_capped(&k.subject, &args.key, k.clock.now_ms(), max_entries).await.map_err(tool_err)?;
     Ok(format!("Forgot {}.", one_line(&args.key, 64)))
-}
-
-/// Refuses a fact write once the subject's log holds
-/// `max_fact_log_entries` edits. Input: the kit. Output: `Ok` while
-/// there is room, else `ToolError::InvalidArgs`.
-async fn check_log_room(k: &Inner) -> Result<(), ToolError> {
-    let entries = k.facts.entries(&k.subject).await.map_err(tool_err)?;
-    if entries >= k.settings.max_fact_log_entries {
-        return Err(ToolError::InvalidArgs(format!(
-            "fact log holds max_fact_log_entries {} edits; no more fact writes for this subject",
-            k.settings.max_fact_log_entries
-        )));
-    }
-    Ok(())
 }
 
 /// Runs `recall_facts`: the bound subject's facts as a fenced list
@@ -679,7 +662,7 @@ async fn recall(k: &Inner) -> Result<String, ToolError> {
     }
     let mut lines = vec![String::from("Facts:")];
     lines.extend(facts.iter().map(fact_line));
-    Ok(fenced(&lines, k.settings.result_budget_tokens))
+    Ok(fenced(&lines, 0, k.settings.result_budget_tokens))
 }
 
 /// Runs `update_session_summary` for the bound session after the byte
@@ -697,7 +680,7 @@ async fn update_summary(k: &Inner, args: SummaryArgs) -> Result<String, ToolErro
 /// note when no summary was set.
 async fn read_summary(k: &Inner) -> Result<String, ToolError> {
     match k.summary.get(&k.session).await.map_err(tool_err)? {
-        Some(text) if !text.trim().is_empty() => Ok(fenced(&[String::from("Session summary:"), neutralise(&text)], k.settings.result_budget_tokens)),
+        Some(text) if !text.trim().is_empty() => Ok(fenced(&[String::from("Session summary:"), neutralise(&text)], 0, k.settings.result_budget_tokens)),
         _ => Ok(String::from("No session summary yet.")),
     }
 }
@@ -716,16 +699,20 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Wraps `lines` in the memory note and one untrusted-content fence,
-/// within `budget` tokens: whole lines are kept while they fit, and the
-/// first line that does not fit is cut to the room left. Input: lines
-/// and budget. Output: the block, or "" when no line fits.
-fn fenced(lines: &[String], budget: usize) -> String {
+/// within `budget` tokens: lines are kept while they fit. The first
+/// `whole` lines are never cut, one that does not fit is left out; the
+/// first later line that does not fit is cut to the room left. Input:
+/// lines, `whole` and budget. Output: the block, or "" when none fits.
+fn fenced(lines: &[String], whole: usize, budget: usize) -> String {
     let wrap = |body: &str| format!("{MEMORY_NOTE}\n{FENCE_OPEN}\n{body}\n{FENCE_CLOSE}\n");
     let mut body = String::new();
-    for line in lines {
+    for (position, line) in lines.iter().enumerate() {
         let candidate = if body.is_empty() { line.clone() } else { format!("{body}\n{line}") };
         if estimate_tokens(&wrap(&candidate)) <= budget {
             body = candidate;
+            continue;
+        }
+        if position < whole {
             continue;
         }
         let prefix = if body.is_empty() { String::new() } else { format!("{body}\n") };
