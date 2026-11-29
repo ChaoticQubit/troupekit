@@ -225,9 +225,9 @@ mod tests {
         fs::write(src.join("SUMMARY.md"), "").unwrap();
         fs::write(html.join("print.html"), "").unwrap();
         let r = root.display().to_string();
-        assert_eq!(main(&[r.clone()]).unwrap(), 0);
+        assert_eq!(main(std::slice::from_ref(&r)).unwrap(), 0);
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
-        assert!(main(&[r.clone()])
+        assert!(main(std::slice::from_ref(&r))
             .unwrap_err()
             .ends_with("already has a canonical link"));
         fs::write(html.join("c/b.html"), "<head></head>").unwrap();

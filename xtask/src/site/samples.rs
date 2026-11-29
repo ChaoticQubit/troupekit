@@ -284,7 +284,12 @@ mod tests {
         assert!(!found("rust", "fn a() {\nx\n", &files).unwrap());
         let g = dir.path().join("b.rs");
         fs::write(&g, "println!(\"usage: run \\\"x\\\"\\nnext line\");\n").unwrap();
-        assert!(found("text", "usage: run \"x\"\nnext line\n", &[g.clone()]).unwrap());
+        assert!(found(
+            "text",
+            "usage: run \"x\"\nnext line\n",
+            std::slice::from_ref(&g)
+        )
+        .unwrap());
         assert!(!found("rust", "usage: run \"x\"\nnext line\n", &[g]).unwrap());
     }
 

@@ -50,6 +50,44 @@ const TABLE: &[Row] = &[
         "gguf-test",
         "",
     ),
+    ("troupekit", "course_hello", "kit", "anthropic", ""),
+    ("troupekit", "course_first_agent", "kit", "anthropic", ""),
+    ("troupekit", "course_tools", "kit", "anthropic", ""),
+    ("troupekit", "course_spend_cap", "kit", "anthropic", ""),
+    ("troupekit", "course_memory", "knowledge", "anthropic", ""),
+    (
+        "troupekit",
+        "course_knowledge",
+        "knowledge",
+        "anthropic",
+        "",
+    ),
+    ("troupekit", "course_graph", "kit", "anthropic", ""),
+    ("troupekit", "course_tracing", "kit", "anthropic", ""),
+    ("troupekit", "course_resume", "sqlite", "none", ""),
+    (
+        "troupekit",
+        "course_shared_budget",
+        "sqlite",
+        "anthropic",
+        "",
+    ),
+    (
+        "troupekit",
+        "course_app_support",
+        "knowledge",
+        "anthropic",
+        "",
+    ),
+    (
+        "troupekit",
+        "course_app_research",
+        "sqlite",
+        "anthropic",
+        "",
+    ),
+    ("troupekit", "course_app_team", "sqlite", "anthropic", ""),
+    ("troupekit", "course_app_offline", "llama", "gguf", ""),
     ("troupekit-context", "embed_fixture", "onnx", "none", ""),
     ("troupekit-index", "latency", "", "none", ""),
     ("troupekit-index", "recall", "", "none", "5000"),
@@ -324,6 +362,9 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
                 )
                 .env("TROUPEKIT_DB", scratch().join("support.db"))
                 .arg(rest);
+        }
+        "course_shared_budget" => {
+            cmd.env("COURSE_LEDGER_DB", scratch().join("course-ledger.db"));
         }
         "local_bench" => {
             cmd.arg(std::env::var("TROUPEKIT_TEST_GGUF").unwrap_or_default())
