@@ -1,22 +1,18 @@
 package dev.troupekit.demo
 
-import dev.troupekit.HostEmbedder
 import dev.troupekit.HostModel
 import dev.troupekit.HostModelCaps
 import dev.troupekit.HostReply
 import dev.troupekit.HostRequest
 import dev.troupekit.TokenSink
-import kotlin.math.sqrt
 
 /**
- * Debug build: the scripted model and word-hash embedder the end-to-end tests run on.
- * The release build has the same object returning null, so neither ships.
- * Output: a new model or embedder per call.
+ * Debug build: the scripted model the end-to-end tests run on.
+ * The release build has the same object returning null, so it never ships.
+ * Output: a new model per call.
  */
 object ScriptedParts {
     fun model(): HostModel? = ScriptedModel()
-
-    fun embedder(): HostEmbedder? = HashEmbedder()
 }
 
 /**
@@ -57,37 +53,5 @@ class ScriptedModel(private val holdMs: Long = 4_000, private val gapMs: Long = 
             "We email you a link that works for one hour. ",
             "Source: account-password-reset.md",
         )
-    }
-}
-
-/**
- * Embedder that hashes lowercase words into a `SIZE`-long unit vector: deterministic and offline.
- * A text with no words maps to the first basis vector. Input: texts. Output: one vector per text.
- */
-class HashEmbedder : HostEmbedder {
-    override fun dims(): UInt = SIZE.toUInt()
-
-    override fun embed(texts: List<String>): List<List<Float>> = texts.map(::vector)
-
-    companion object {
-        const val SIZE = 64
-
-        fun vector(text: String): List<Float> {
-            val vector = FloatArray(SIZE)
-            for (word in text.lowercase().split(Regex("[^\\p{L}\\p{N}]+"))) {
-                if (word.isEmpty()) continue
-                var hash = 2_166_136_261u
-                for (byte in word.encodeToByteArray()) {
-                    hash = (hash xor byte.toUByte().toUInt()) * 16_777_619u
-                }
-                vector[(hash % SIZE.toUInt()).toInt()] += 1f
-            }
-            val norm = sqrt(vector.sumOf { (it * it).toDouble() }).toFloat()
-            if (norm == 0f) {
-                vector[0] = 1f
-                return vector.toList()
-            }
-            return vector.map { it / norm }.also { check(it.size == SIZE) }
-        }
     }
 }

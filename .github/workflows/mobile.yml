@@ -108,11 +108,13 @@ jobs:
           name: example-android-e2e-verification-metadata-dryrun
           path: examples/android/gradle/verification-metadata.dryrun.xml
           if-no-files-found: warn
-      - name: app unit tests
+      - name: app unit tests against the host library
         shell: bash
-        working-directory: examples/android
         run: |
           set -euo pipefail
+          cargo build -p troupekit-ffi --release --locked
+          test -f target/release/libtroupekit_ffi.so
+          cd examples/android
           ../../bindings/kotlin/gradlew --no-daemon :app:testDebugUnitTest
       - name: enable KVM
         run: |

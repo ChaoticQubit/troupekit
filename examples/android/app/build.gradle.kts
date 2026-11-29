@@ -28,6 +28,14 @@ android {
         getByName("test").java.srcDirs("src/test/kotlin")
     }
 
+    testOptions {
+        unitTests.all {
+            val repo = rootDir.resolve("../..").canonicalFile
+            it.systemProperty("troupekit.repo", repo.path)
+            it.systemProperty("jna.library.path", repo.resolve("target/release").path)
+        }
+    }
+
     androidResources {
         ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!*.rs"
     }
@@ -40,4 +48,5 @@ kotlin {
 dependencies {
     implementation("dev.troupekit:troupekit-android")
     testImplementation(kotlin("test"))
+    testImplementation("net.java.dev.jna:jna:5.19.1")
 }

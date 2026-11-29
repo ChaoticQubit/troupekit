@@ -10,7 +10,7 @@ A support agent built on troupekit with platform Android views: it answers from 
 
 End-to-end tests: build the AAR with `sh scripts/build-aar.sh --emulator` for an x86_64 emulator, then `./gradlew :e2e:connectedAndroidTest`. They run from a separate test APK that drives the app through the accessibility tree. That way `am force-stop` of the app does not stop the test. They use a scripted model, so they need no model file and no network.
 
-The tests launch the app with the `scripted` extra. In debug builds that swaps in a scripted model, which looks up the articles and then streams a fixed answer, and a word-hash embedder. Release builds do not contain either. With the `resumeForBudgetMs` extra, Send starts the run and leaves it to the job window, which runs for that many milliseconds.
+The tests launch the app with the `scripted` extra. In debug builds that swaps in a scripted model, which looks up the articles and then streams a fixed answer. Release builds do not contain it. With the `resumeForBudgetMs` extra, Send starts the run and leaves it to the job window, which runs for that many milliseconds.
 
 ## What the app uses
 
@@ -33,4 +33,4 @@ A `JobScheduler` job (id 1) resumes an unfinished run for up to 25 seconds once 
 
 ## Knowledge embedder
 
-Android ships no on-device text embedder. The demo uses the catalog embedder (cloud) for its articles until an on-device one is approved.
+Android ships no on-device text embedder, and the persona's cloud vendor has none in the catalog. The demo indexes its articles with `HashEmbedder`, a word-hash embedder that runs offline, on every model path. It finds articles by shared words, not by meaning.

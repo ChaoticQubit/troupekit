@@ -6,7 +6,7 @@ import android.os.Looper
 import dev.troupekit.AgentBuilder
 import dev.troupekit.AgentHandle
 import dev.troupekit.EventKind
-import dev.troupekit.HostEmbedder
+import dev.troupekit.HostModel
 import dev.troupekit.KnowledgeConfig
 import dev.troupekit.MemoryConfig
 import dev.troupekit.Progress
@@ -30,44 +30,43 @@ data class LaunchSettings(val scripted: Boolean = false, val resumeForBudgetMs: 
 /**
  * Builds the support agent from the persona and articles in the app's assets.
  * The model is the debug scripted one when asked for, else a `.litertlm` file in the files folder,
- * else the persona's cloud model with the Keystore-sealed key. Each embedder gets its own index.
+ * else the persona's cloud model with the Keystore-sealed key. Articles use `HashEmbedder` always.
  */
 object SupportAgent {
     const val USER = "demo-user"
     const val SESSION = "demo-session"
+    const val INDEX = "docs_hash"
 
-    /** Builds the agent. Input: app context, launch options, key vault. Output: the handle, or a named error. */
+    /** Builds the agent for the app. Input: app context, launch options, key vault. Output: the handle, or a named error. */
     suspend fun build(context: Context, settings: LaunchSettings, vault: KeyVault): AgentHandle {
         val persona = context.assets.open("support.toml").use { it.readBytes().decodeToString() }
         val docs = copyDocs(context)
         val database = File(context.filesDir, "troupekit.db").path
+        val modelFile = context.filesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".litertlm") }?.minByOrNull { it.name }
+        val model = (if (settings.scripted) ScriptedParts.model() else null)
+            ?: modelFile?.let { OnDeviceModel(it.path, cacheDir = context.cacheDir.path) }
+        return build(persona, docs, database, model, if (model == null) vault.load() else null)
+    }
+
+    /**
+     * Builds the agent from plain inputs: a host model, or else the cloud model with `apiKey`
+     * over the platform transport, never both. Input: persona TOML, articles folder, database path,
+     * model, key. Output: the handle; fails when neither a model nor a key is given.
+     */
+    suspend fun build(persona: String, docs: File, database: String, model: HostModel?, apiKey: String?): AgentHandle {
+        check(model != null || apiKey != null) {
+            "No model available: tap Key and paste a cloud API key, or put a .litertlm model file in the app's files folder."
+        }
         var builder = AgentBuilder.fromToml(persona)
             .sqlite(database)
             .memory(MemoryConfig(user = USER, session = SESSION, sqlite = database, preamble = true))
-        val scripted = if (settings.scripted) ScriptedParts.model() else null
-        val embedder: HostEmbedder?
-        val index: String
-        if (scripted != null) {
-            builder = builder.hostModel(scripted)
-            embedder = ScriptedParts.embedder()
-            index = "docs_scripted"
+        builder = if (model != null) {
+            builder.hostModel(model)
         } else {
-            val modelFile = context.filesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".litertlm") }?.minByOrNull { it.name }
-            val key = vault.load()
-            check(modelFile != null || key != null) {
-                "No model available: tap Key and paste a cloud API key, or put a .litertlm model file in the app's files folder."
-            }
-            if (modelFile != null) {
-                builder = builder.hostModel(OnDeviceModel(modelFile.path, cacheDir = context.cacheDir.path))
-            }
-            if (key != null) {
-                builder = builder.apiKey(key).hostTransport(HttpUrlConnectionTransport())
-            }
-            embedder = null
-            index = "docs_cloud"
+            builder.apiKey(checkNotNull(apiKey)).hostTransport(HttpUrlConnectionTransport())
         }
-        val knowledge = KnowledgeConfig(dir = docs.path, index = index, store = database, allowFailed = false)
-        return builder.knowledge(knowledge, embedder).build()
+        val knowledge = KnowledgeConfig(dir = docs.path, index = INDEX, store = database, allowFailed = false)
+        return builder.knowledge(knowledge, HashEmbedder()).build()
     }
 
     private fun copyDocs(context: Context): File {
