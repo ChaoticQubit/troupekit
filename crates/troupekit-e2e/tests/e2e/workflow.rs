@@ -226,3 +226,102 @@ async fn workflow_worker() {
         .expect("approve the paused run");
     drain(&troupe, io, &db, id).await;
 }
+
+const DRAFT_ONLY: &str = r#"
+name = "draft-only"
+start = "draft"
+[state]
+goal = "string"
+draft = "string"
+[[nodes]]
+id = "draft"
+kind = "agent"
+persona = "writer"
+prompt = "Write the release note."
+reads = ["goal"]
+writes = "draft"
+[[nodes]]
+id = "done"
+kind = "end"
+[[edges]]
+from = "draft"
+to = "done"
+"#;
+
+/// Ticks the runner until run `id`'s saved status matches `want`.
+/// Input: the troupe, its runner, the run and the check.
+/// Output: the saved run.
+async fn tick_until(
+    troupe: &Troupe,
+    runner: &troupekit::host::Runner,
+    id: RunId,
+    want: impl Fn(&GraphStatus) -> bool,
+) -> GraphRun {
+    let start = Instant::now();
+    loop {
+        runner.tick(TickOptions::default()).await.expect("tick");
+        if let Some(cp) = troupe.checkpoints().latest(id).await.expect("read") {
+            let run = GraphRun::from_checkpoint(&cp).expect("restore");
+            if want(run.status()) {
+                return run;
+            }
+        }
+        assert!(
+            start.elapsed() < DEADLINE,
+            "run {id} never reached the wanted status"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_pause_then_raise_budget_finishes() {
+    let row = row!(
+        "host.raise_budget",
+        "workflow::budget_pause_then_raise_budget_finishes",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let troupe = Troupe::builder()
+        .sqlite(dir.path().join("budget.db"))
+        .build()
+        .await
+        .expect("open");
+    let io = io(&spend);
+    let runner = troupe.runner(io.clone());
+    let wf = Workflow::parse("draft-only.toml", DRAFT_ONLY).expect("valid workflow");
+    let input: Map<String, Value> = [("goal".to_string(), json!("smaller binaries"))]
+        .into_iter()
+        .collect();
+    let tight = troupekit::agent::Limits {
+        run: Some(1),
+        ..spend.limits.clone()
+    };
+    let run = GraphRun::new(wf, input, tight, io.as_ref())
+        .await
+        .expect("new run");
+    let id = run.run_id();
+    runner.enqueue(&run).await.expect("enqueue");
+    let paused = tick_until(&troupe, &runner, id, |s| {
+        matches!(s, GraphStatus::WaitingBudget { .. })
+    })
+    .await;
+    assert!(
+        paused.state().get("draft").is_none_or(Value::is_null),
+        "no draft before the raise"
+    );
+    runner
+        .raise_budget(id, spend.limits.clone())
+        .await
+        .expect("raise the budget");
+    let done = tick_until(&troupe, &runner, id, |s| *s == GraphStatus::Done).await;
+    let draft = done.state()["draft"].as_str().unwrap_or_default();
+    assert!(
+        !draft.trim().is_empty(),
+        "the model wrote the draft after the raise"
+    );
+}

@@ -20,7 +20,9 @@ troupekit-kit|kit_loop_traced||none|
 troupekit-kit|kit_overhead||none|
 troupekit-local|local_bench|llama|gguf|--runs 1 --gen-tokens 8
 troupekit-store-sqlite|bench_checkpoint||none|normal
-troupekit-trace|point_cost||none|'
+troupekit-trace|point_cost||none|
+troupekit-cli|ingest||none|
+troupekit-cli|trace||none|'
 
 failed=0
 results=${E2E_RESULTS:-}
@@ -32,10 +34,14 @@ required() {
   return 1
 }
 
+feature_prefix() {
+  if [ "$1" = troupekit-cli ]; then echo cli; else echo "example.$1"; fi
+}
+
 record() {
   [ -n "$results" ] || return 0
-  printf '{"feature":"example.%s.%s","test":"scripts/run-examples.sh %s/%s","source":"crates/%s/examples","mode":"%s","status":"%s","duration_ms":%s,"cost_usd_micros":null}\n' \
-    "$1" "$2" "$1" "$2" "$1" "$3" "$4" "$5" >> "$results"
+  printf '{"feature":"%s.%s","test":"scripts/run-examples.sh %s/%s","source":"scripts/run-examples.sh","mode":"%s","status":"%s","duration_ms":%s,"cost_usd_micros":null}\n' \
+    "$(feature_prefix "$1")" "$2" "$1" "$2" "$3" "$4" "$5" >> "$results"
 }
 
 on_disk() {
@@ -81,8 +87,28 @@ ready() {
   return 1
 }
 
+run_cli() {
+  out=$(mktemp)
+  case "$1" in
+    ingest)
+      cargo run --release --locked -q -p troupekit-cli -- ingest crates/troupekit/examples/support/docs \
+        --db "$(mktemp -d)/kb.db" --embedder hashing:256 > "$out" || return 1
+      grep -q ' added, 0 replaced, 0 unchanged, 0 failed' "$out"
+      ;;
+    trace)
+      cargo run --release --locked -q -p troupekit-cli -- trace crates/troupekit-trace/tests/data/sample.jsonl > "$out" || return 1
+      grep -q 'tool.call' "$out"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 run_one() {
   crate=$1 name=$2 features=$3 need=$4 args=$5
+  if [ "$crate" = troupekit-cli ]; then
+    run_cli "$name"
+    return
+  fi
   set -- --release --locked -q -p "$crate"
   [ -n "$features" ] && set -- "$@" --features "$features"
   case "$need" in

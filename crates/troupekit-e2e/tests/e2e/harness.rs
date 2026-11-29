@@ -178,7 +178,6 @@ pub const RESULTS: &str = "E2E_RESULTS";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Online,
-    #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Offline,
 }
 

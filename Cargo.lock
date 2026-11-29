@@ -3136,6 +3136,7 @@ dependencies = [
 name = "troupekit-e2e"
 version = "0.3.0"
 dependencies = [
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
