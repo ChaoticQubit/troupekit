@@ -152,11 +152,19 @@ async fn route_falls_back_to_local_when_offline() {
         .await
         .expect("with the network down the run goes to the device");
     assert!(!outcome.text().trim().is_empty());
-    let chosen: Vec<String> = sink
+    let records: Vec<serde_json::Value> = sink
         .lines()
         .iter()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|r| r["name"] == "route.decide")
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let decide: Vec<(&serde_json::Value, &serde_json::Value)> = records
+        .iter()
+        .filter(|r| r["t"] == "start" && r["name"] == "route.decide")
+        .map(|r| (&r["trace"], &r["span"]))
+        .collect();
+    let chosen: Vec<String> = records
+        .iter()
+        .filter(|r| r["t"] == "end" && decide.contains(&(&r["trace"], &r["span"])))
         .filter_map(|r| r["fields"]["chosen"].as_str().map(str::to_string))
         .collect();
     assert!(!chosen.is_empty(), "no route.decide span named a target");
