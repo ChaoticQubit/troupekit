@@ -92,7 +92,7 @@ fn generate_stops_at_max_tokens() {
 #[test]
 fn ban_eos_reaches_max_tokens() {
     let model = load();
-    let p = prompt(&model, "Say hi.");
+    let p = prompt(&model, "Say hi. /no_think");
     let params = greedy(24).with_ban_eos(true);
     let out = model
         .generate(&p, &params, &mut |_| Flow::Continue)
@@ -275,7 +275,7 @@ fn reset_from_the_token_callback_does_not_deadlock() {
 #[test]
 fn end_of_text_is_left_out_of_the_confidence_mean() {
     let model = load();
-    let p = prompt(&model, "Say hi.");
+    let p = prompt(&model, "Say hi. /no_think");
     let ended = model
         .generate(&p, &greedy(64).with_confidence(true), &mut |_| {
             Flow::Continue
