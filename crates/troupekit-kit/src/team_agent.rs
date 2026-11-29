@@ -28,6 +28,7 @@ const NEST_MAX: u32 = 16;
 pub(crate) struct Members {
     agent_tools: Vec<Agent>,
     delegates: Vec<Agent>,
+    delegating: bool,
     tool_names: Vec<String>,
     nest: u32,
     team: Option<(TeamMode, Vec<Agent>)>,
@@ -76,7 +77,7 @@ impl Members {
     /// They build before a team does, as tools of the leader.
     /// False for an agent without them.
     pub(crate) fn has_tools(&self) -> bool {
-        !self.agent_tools.is_empty() || !self.delegates.is_empty()
+        !self.agent_tools.is_empty() || self.delegating
     }
 
     /// Returns true when the agent leads a team of `members` or hands
@@ -109,6 +110,7 @@ impl Agent {
     /// and more than 64 members.
     pub fn delegates(mut self, coworkers: impl IntoIterator<Item = Agent>) -> Self {
         self.members.delegates.extend(coworkers);
+        self.members.delegating = true;
         self
     }
 
@@ -164,7 +166,7 @@ impl Agent {
             names.push(built.persona().name.clone());
             self = self.tool_arc(built.agent_tool().clone());
         }
-        if !members.delegates.is_empty() {
+        if members.delegating {
             let mut coworkers = Vec::with_capacity(members.delegates.len());
             for member in members.delegates {
                 let built = build_member(member, members.nest, &leader).await?;

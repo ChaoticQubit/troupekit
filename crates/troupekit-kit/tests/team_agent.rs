@@ -139,6 +139,12 @@ async fn delegates_adds_delegate_work_and_ask_question() {
         .await
         .unwrap_err();
     assert!(format!("{twice}").contains("listed twice"), "{twice}");
+    let empty = lead(echo_model())
+        .delegates(Vec::<Agent>::new())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(format!("{empty}").contains("empty"), "{empty}");
     let clash = lead(echo_model())
         .agent_tool(member("researcher"))
         .agent_tool(member("researcher"))
