@@ -28,6 +28,19 @@ Every page is tool-neutral Markdown with front matter `title` and `description` 
 | Workflows and graphs | `concepts/workflows.md` | `crates/troupekit-kit/src/graph.rs`, `crates/troupekit-graph/`, `crates/troupekit-host/` |
 | Tracing and budgets | `concepts/tracing.md` | `crates/troupekit-trace/`, `crates/troupekit-kit/src/trace.rs`, `crates/troupekit-agent/src/budget.rs` |
 
+## Why troupekit
+
+| Page | File | Sources |
+|---|---|---|
+| Only in troupekit | `why/index.md` | the owner's account of the project history, the pages below |
+| Durable runs | `why/durable-runs.md` | `crates/troupekit/examples/kill_model_call.rs`, `crates/troupekit/examples/kill_resume.rs`, `crates/troupekit-store-sqlite/src/lib.rs` |
+| Spend limits | `why/spend-limits.md` | `crates/troupekit-agent/src/budget.rs`, `crates/troupekit-kit/tests/macros_agent.rs` |
+| Proofs and laws | `why/proofs.md` | `proofs/`, `.github/workflows/ci.yml`, `crates/troupekit-kit/src/laws.rs` |
+| Assertions | `why/assertions.md` | `crates/troupekit-agent/src/run.rs`, `crates/troupekit-store-sqlite/src/lib.rs` |
+| On-device models | `why/on-device.md` | `crates/troupekit-local/`, `crates/troupekit-kit/src/route.rs` |
+| One core | `why/one-core.md` | `.github/workflows/ci.yml`, the 0.4 release branch |
+| Tested end to end | `why/tested-end-to-end.md` | `crates/troupekit-e2e/` at a6144a0 (pull request #54) |
+
 ## Guides
 
 One page per example of the `troupekit` crate, plus one page for the benchmark examples of the other crates.

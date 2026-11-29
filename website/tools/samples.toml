@@ -279,3 +279,33 @@ page = "reference/configuration.md"
 n = 2
 starts = "[[vendor]]"
 files = ["crates/troupekit-providers/catalog/providers.toml"]
+
+[[block]]
+page = "why/durable-runs.md"
+n = 1
+starts = 'let built = Agent::new("storyteller")'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "why/durable-runs.md"
+n = 2
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "why/spend-limits.md"
+n = 1
+starts = "/// Answer briefly."
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "why/proofs.md"
+n = 1
+starts = "law step_keeps_model_calls_within_max_turns:"
+files = ["proofs/agent-run/LAWS.bend"]
+
+[[block]]
+page = "why/proofs.md"
+n = 2
+starts = "law private_plan_has_only_on_device_targets:"
+files = ["proofs/route/LAWS.bend"]

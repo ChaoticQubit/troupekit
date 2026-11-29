@@ -1,0 +1,59 @@
+---
+title: Spend limits
+description: How troupekit stops a run before it overspends, in US dollars per call, per run and per period, and what the usage ledger records.
+---
+
+# Spend limits
+
+An agent that loops on a tool can burn through a budget in minutes, and a turn cap does not help much: ten turns on a large model with a long context cost far more than ten turns on a small one. Troupekit caps money, not turns.
+
+## How it works
+
+Before every model call, a run estimates the worst-case cost of that call and checks it against its limits. If the call would cross one, the run pauses or fails instead of making the call. The check lives in [`budget::check`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L127).
+
+- **The estimate never under-counts output.** It counts the input as a quarter of the JSON bytes of the system text, messages and tool specs, rounded up, plus the full `max_tokens` of output and every web search the hosted tools allow ([`estimate`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L95-L99)).
+- **Four layers.** `Limits` holds a cap for one call, for the whole run, and two period caps that count spend across runs: one for a scope, such as a goal's month, and one for a user. Amounts are in millionths of a US dollar.
+- **The ledger.** Period caps read their totals from a usage ledger. The SQLite store has one, so a cap holds across restarts and across agents that share the file.
+- **Unknown prices stop the run.** If a model's price is not verified and the run has limits, the check reports `unverified_price` and the run pauses, rather than guessing.
+- **Personas only tighten.** A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` combines with limits set in code, and the stricter of the two wins.
+- **Routing respects money too.** A route policy's `[budget] cloud_usd_per_day` caps remote spend per day; at the cap, remote targets are skipped and the agent stays on the device.
+
+Here is an agent with a run cap of 5 000 millionths of a dollar, half a cent, set on the `#[agent]` macro in a test of the kit:
+
+```rust
+/// Answer briefly.
+/// Never guess.
+#[agent(
+    model = "fake/m",
+    role = "Checks facts.",
+    goal = "A short answer.",
+    display_name = "Fact Checker",
+    evals = ["min_items(items, 1)"],
+    limits = Limits { run: Some(5_000), ..Limits::default() },
+    checkpoints = Storage::memory(),
+    max_turns = 3,
+    max_tokens = 256,
+    retries = 1,
+    laws = "tests/fixtures/rules.bend",
+    auto_laws = false,
+)]
+pub(crate) fn fact_checker() {}
+```
+
+A hosted graph run that paused on its budget continues once you raise it with `Runner::raise_budget(run_id, limits)`. [Tracing and budgets](../concepts/tracing.md#spend-limits) has the full API.
+
+## What it does not guarantee
+
+- The caps are in US dollars, not tokens. Token counts are recorded in the usage of every call, but no limit reads them.
+- The estimate is worst case, so a call that would have fit can be refused near the cap.
+- The cost recorded after a call is what the provider reported, priced by the catalog. A wrong catalog price gives a wrong total. One known gap in 0.3.1: a routed agent bills every call at the highest price it can reach, so a call served on the device reports the cloud cost. That over-counts, never under-counts, and the fix is on the way in a 0.3 patch release.
+- An agent's default ledger lives in memory and is lost on restart. Pass the SQLite store's ledger when a cap must hold across restarts.
+
+## Proof
+
+- Unit tests next to the code, such as `each_layer_pauses_by_name` and `persona_budget_only_tightens` in [`budget.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs).
+- End-to-end tests, in review in pull request #54: [`run_limit_stops_before_the_call`](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c09183415e648680c28460b8364b8/crates/troupekit-e2e/tests/e2e/spend.rs#L23) and [`scope_limit_on_a_shared_ledger_stops_new_runs`](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c09183415e648680c28460b8364b8/crates/troupekit-e2e/tests/e2e/spend.rs#L45).
+
+## Elsewhere
+
+Rig, langchain-rust and PydanticAI have caps of their own, some in tokens. The [comparison](../compare/index.md) lists which framework caps what.
