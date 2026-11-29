@@ -1422,3 +1422,34 @@ async fn agent_node_applies_persona_trace_keys() {
     assert!(named(&records, "graph.step").is_empty(), "the host scope keeps graphs off");
     assert!(named(&records, "tool.call").is_empty());
 }
+
+#[tokio::test]
+async fn only_a_host_kind_marks_the_graph_host_failed() {
+    for (kind, host) in [
+        (ProviderErrorKind::Host, true),
+        (ProviderErrorKind::BadRequest, false),
+        (ProviderErrorKind::Auth, false),
+    ] {
+        let model = FnModel::new("fake/m", move |_| {
+            Err(ProviderError::new(kind, "host model callback failed: offline"))
+        });
+        let tools = saving_tool(Arc::new(Mutex::new(Vec::new())));
+        let f = fixture(model, tools, Conditions::new());
+        let mut run = GraphRun::new(
+            wf(LINEAR),
+            input(&[("goal", json!("run 5k"))]),
+            Limits::default(),
+            &f.io,
+        )
+        .await
+        .unwrap();
+        let GraphOutcome::Failed(error) = drive(&mut run, &f.io).await else {
+            panic!("the plan node fails for {kind:?}");
+        };
+        assert!(error.contains("host model callback failed"), "{error}");
+        assert_eq!(run.host_failed(), host, "{kind:?}");
+        assert!(!run.retryable(), "{kind:?}");
+        let back = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(back.host_failed(), host, "{kind:?}");
+    }
+}

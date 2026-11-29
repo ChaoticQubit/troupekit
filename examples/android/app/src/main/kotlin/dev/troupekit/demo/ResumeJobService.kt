@@ -9,12 +9,13 @@ import android.content.Context
 
 /**
  * Background window of the demo: resumes a stored, unfinished run for at most `BUDGET_MS`.
- * Platform JobScheduler, no WorkManager. The shell finishes at once; the agent wiring adds
- * `resumeFor(runId, budgetMs)` on a worker thread and reports pending or done to the app.
+ * Platform JobScheduler, no WorkManager. `AgentHost.runWindow` calls `resumeFor(runId, budgetMs)`
+ * and reports pending or done on the chat state; the job finishes when that call returns.
  */
 class ResumeJobService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
-        return false
+        AgentHost.attach(applicationContext)
+        return AgentHost.runWindow { jobFinished(params, false) }
     }
 
     override fun onStopJob(params: JobParameters): Boolean {

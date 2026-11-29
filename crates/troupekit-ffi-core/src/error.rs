@@ -56,7 +56,8 @@ impl From<troupekit_kit::KitError> for FfiError {
     /// Maps every kit error to its stable code, with the kit's message
     /// (which never holds a key) and the run id for run outcomes. An
     /// `InRun` failure takes its inner error's code and its own run id.
-    /// A run failed by a host model is `HostCallback`. A kit variant
+    /// A run failed by a host model (`HostFailed`, set from the typed
+    /// error kind, never the message text) is `HostCallback`. A kit variant
     /// added later maps to `Internal` until it gets its own code.
     fn from(err: troupekit_kit::KitError) -> FfiError {
         use troupekit_kit::KitError as K;
@@ -81,9 +82,7 @@ impl From<troupekit_kit::KitError> for FfiError {
             K::Store(_) => (ErrorCode::Store, None),
             #[cfg(feature = "knowledge")]
             K::Context(_) => (ErrorCode::Context, None),
-            K::Failed { run_id, reason } if reason.contains(crate::host_model::HOST_CALLBACK) => {
-                (ErrorCode::HostCallback, Some(run_id.to_string()))
-            }
+            K::HostFailed { run_id, .. } => (ErrorCode::HostCallback, Some(run_id.to_string())),
             K::Failed { run_id, .. } => (ErrorCode::Failed, Some(run_id.to_string())),
             K::Paused { run_id, .. } => (ErrorCode::Paused, Some(run_id.to_string())),
             K::Retries { run_id, .. } => (ErrorCode::Retries, Some(run_id.to_string())),

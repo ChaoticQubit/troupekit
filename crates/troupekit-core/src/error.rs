@@ -19,7 +19,8 @@ pub enum CoreError {
 
 /// Kind of a failed model or provider call.
 /// The kind alone decides whether a retry middleware may repeat the call;
-/// see `ProviderError::is_retryable`.
+/// see `ProviderError::is_retryable`. `Host`: a model supplied by a binding
+/// host failed in its own callback; it is never retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderErrorKind {
     RateLimited,
@@ -29,6 +30,7 @@ pub enum ProviderErrorKind {
     Network,
     Stalled,
     Decode,
+    Host,
 }
 
 /// A failed provider call: its kind, a human-readable message and an
@@ -78,7 +80,7 @@ mod tests {
         for k in [ProviderErrorKind::RateLimited, ProviderErrorKind::Server, ProviderErrorKind::Network, ProviderErrorKind::Stalled] {
             assert!(ProviderError::new(k, "x").is_retryable());
         }
-        for k in [ProviderErrorKind::Auth, ProviderErrorKind::BadRequest, ProviderErrorKind::Decode] {
+        for k in [ProviderErrorKind::Auth, ProviderErrorKind::BadRequest, ProviderErrorKind::Decode, ProviderErrorKind::Host] {
             assert!(!ProviderError::new(k, "x").is_retryable());
         }
     }

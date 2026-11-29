@@ -34,6 +34,9 @@ struct ChatView: View {
                     HStack(spacing: 12) {
                         Text("run \(runId)").accessibilityIdentifier("runId")
                         Text("steps \(model.steps)").accessibilityIdentifier("steps")
+                        if let builds = model.builds {
+                            Text("builds \(builds)").accessibilityIdentifier("builds")
+                        }
                         if let progress = model.progress {
                             Text(progress).accessibilityIdentifier("progress")
                         }

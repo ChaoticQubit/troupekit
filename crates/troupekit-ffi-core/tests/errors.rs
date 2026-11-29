@@ -66,7 +66,14 @@ fn kit_errors(run_id: RunId) -> Vec<(KitError, ErrorCode)> {
         (
             KitError::Failed {
                 run_id,
-                reason: "BadRequest: host model callback failed: offline".into(),
+                reason: "Auth: vendor said host model callback failed: offline".into(),
+            },
+            ErrorCode::Failed,
+        ),
+        (
+            KitError::HostFailed {
+                run_id,
+                reason: "Host: host model callback failed: offline".into(),
             },
             ErrorCode::HostCallback,
         ),
@@ -123,6 +130,7 @@ fn every_kit_error_has_its_code() {
         let carries_run = matches!(
             kit,
             KitError::Failed { .. }
+                | KitError::HostFailed { .. }
                 | KitError::Paused { .. }
                 | KitError::Retries { .. }
                 | KitError::Cancelled { .. }

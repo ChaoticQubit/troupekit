@@ -19,8 +19,8 @@ import android.widget.TextView
 
 /**
  * The demo's single screen, built from platform views: conversation, streaming answer,
- * run id, step count, window progress, and the input row. Agent wiring lands in the next M5 step;
- * the launch extras `resetState`, `scripted` and `resumeForBudgetMs` drive the end-to-end tests.
+ * run id, step count, window progress, and the input row. `AgentHost` runs the agent; the launch
+ * extras `resetState`, `scripted` and `resumeForBudgetMs` drive the end-to-end tests.
  */
 class MainActivity : Activity() {
     private lateinit var state: ChatState
@@ -34,14 +34,32 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         title = "Support"
-        state = ChatState(PrefsRunIdStore(applicationContext))
-        vault = KeyVault(applicationContext)
+        AgentHost.attach(applicationContext)
+        AgentHost.settings = LaunchSettings(
+            scripted = intent.getBooleanExtra("scripted", false),
+            resumeForBudgetMs = if (intent.hasExtra("resumeForBudgetMs")) intent.getLongExtra("resumeForBudgetMs", 0L) else null,
+        )
+        state = AgentHost.state
+        vault = AgentHost.vault
         setContentView(buildLayout())
         state.onChange = { render() }
         if (intent.getBooleanExtra("resetState", false)) {
             state.reset()
         }
         render()
+        AgentHost.resumePending()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (state.pendingRunId != null && AgentHost.settings.resumeForBudgetMs == null) {
+            ResumeJobService.schedule(applicationContext)
+        }
+    }
+
+    override fun onDestroy() {
+        state.onChange = {}
+        super.onDestroy()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -56,7 +74,7 @@ class MainActivity : Activity() {
     }
 
     private fun onSend(text: String) {
-        state.fail("The agent is not wired yet.", resumable = false)
+        AgentHost.send(text)
     }
 
     private fun buildLayout(): View {
@@ -109,6 +127,7 @@ class MainActivity : Activity() {
         state.runId?.let { runId ->
             status.addView(caption("run $runId", R.id.runId))
             status.addView(caption("steps ${state.steps}", R.id.steps))
+            if (AgentHost.settings.scripted) status.addView(caption("builds ${AgentHost.builds}", R.id.builds))
             state.progress?.let { status.addView(caption(it, R.id.progress)) }
         }
         send.isEnabled = !state.isRunning
@@ -151,8 +170,12 @@ class MainActivity : Activity() {
                 if (!vault.save(field.text.toString())) {
                     state.fail("The key could not be saved.", resumable = true)
                 }
+                AgentHost.keyChanged()
             }
-            .setNeutralButton("Remove saved key") { _, _ -> vault.delete() }
+            .setNeutralButton("Remove saved key") { _, _ ->
+                vault.delete()
+                AgentHost.keyChanged()
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }
