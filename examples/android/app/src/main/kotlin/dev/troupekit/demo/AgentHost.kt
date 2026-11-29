@@ -16,6 +16,7 @@ import dev.troupekit.android.HttpUrlConnectionTransport
 import dev.troupekit.android.OnDeviceModel
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
 import kotlin.coroutines.startCoroutine
@@ -93,13 +94,19 @@ object AgentHost {
     private val main = Handler(Looper.getMainLooper())
     private val busy = AtomicBoolean(false)
     private lateinit var context: Context
+    private val agentBuilds = AtomicInteger(0)
     @Volatile private var agent: AgentHandle? = null
+    private var keyStale = false
 
     lateinit var state: ChatState
         private set
     lateinit var vault: KeyVault
         private set
     @Volatile var settings = LaunchSettings()
+
+    /** Number of agents built in this process, shown on scripted launches for the end-to-end tests. */
+    val builds: Int
+        get() = agentBuilds.get()
 
     /** Creates the state once per process. Input: any context. Output: none; later calls are no-ops. */
     fun attach(context: Context) {
@@ -150,9 +157,17 @@ object AgentHost {
         return true
     }
 
-    /** Drops the built agent so the next call uses a changed key. Output: none; kept while busy. */
+    /**
+     * Drops the built agent so the next call uses a changed key. Runs on the main thread.
+     * Output: none; while a call is in flight the agent is marked stale and dropped when it ends.
+     */
     fun keyChanged() {
-        if (!busy.get()) agent = null
+        check(Looper.myLooper() == Looper.getMainLooper()) { "keyChanged runs on the main thread" }
+        if (busy.get()) {
+            keyStale = true
+        } else {
+            agent = null
+        }
     }
 
     private suspend fun stream(question: String): String {
@@ -172,7 +187,10 @@ object AgentHost {
 
     private suspend fun handle(): AgentHandle {
         agent?.let { return it }
-        return SupportAgent.build(context, settings, vault).also { agent = it }
+        return SupportAgent.build(context, settings, vault).also {
+            agent = it
+            agentBuilds.incrementAndGet()
+        }
     }
 
     private fun apply(progress: Progress) {
@@ -207,6 +225,10 @@ object AgentHost {
                 try {
                     done(result)
                 } finally {
+                    if (keyStale) {
+                        agent = null
+                        keyStale = false
+                    }
                     busy.set(false)
                 }
             }

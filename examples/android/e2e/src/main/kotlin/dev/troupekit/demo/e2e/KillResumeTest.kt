@@ -83,6 +83,35 @@ class KillResumeTest {
         assertTrue(nodes("send").first().performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
+    /** Finds nodes on the active window whose whole text is `label`, ignoring case. Output: the matching nodes. */
+    private fun labelled(label: String): List<AccessibilityNodeInfo> {
+        val root = automation.rootInActiveWindow ?: return emptyList()
+        return root.findAccessibilityNodeInfosByText(label).filter { it.text?.toString().equals(label, ignoreCase = true) }
+    }
+
+    private fun tap(label: String) {
+        waitUntil("'$label'") { labelled(label).isNotEmpty() }
+        assertTrue("'$label' did not take the click", labelled(label).first().performAction(AccessibilityNodeInfo.ACTION_CLICK))
+    }
+
+    @Test
+    fun android_key_changed_mid_run_rebuilds_next_call() {
+        launch(reset = true)
+        ask("How do I reset my password?")
+        waitUntil("run in flight") { text("builds") != null && nodes("streaming").isNotEmpty() }
+        assertEquals("builds 1", text("builds"))
+        val firstRun = text("runId")
+        tap("Key")
+        tap("Remove saved key")
+        waitUntil("chat screen") { nodes("runId").isNotEmpty() }
+        assertTrue("run ended before the key change: ${screen()}", nodes("streaming").isNotEmpty())
+        waitUntil("answer") { nodes("answer").any { it.text?.contains("account-password-reset.md") == true } }
+
+        ask("How do I reset my password?")
+        waitUntil("second run id") { text("runId").let { it != null && it != firstRun } }
+        assertEquals("builds 2", text("builds"))
+    }
+
     @Test
     fun android_force_stop_mid_run_resumes() {
         launch(reset = true)

@@ -48,6 +48,28 @@ final class KillResumeTests: XCTestCase {
         XCTAssertEqual(answers.count, 1)
     }
 
+    func test_ios_key_changed_mid_run_rebuilds_next_call() {
+        let app = launch(reset: true, extra: ["-scriptedHoldSeconds", "20"])
+        ask(app, "How do I reset my password?")
+        let streaming = app.staticTexts["streaming"]
+        let builds = app.staticTexts["builds"]
+        XCTAssertTrue(streaming.waitForExistence(timeout: timeout))
+        XCTAssertTrue(builds.waitForExistence(timeout: timeout))
+        XCTAssertEqual(builds.label, "builds 1")
+        let firstRun = app.staticTexts["runId"].label
+        app.buttons["Cloud API key"].tap()
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: timeout))
+        cancel.tap()
+        XCTAssertTrue(streaming.waitForExistence(timeout: timeout), "run ended before the key change")
+        let answers = app.staticTexts.matching(identifier: "answer")
+        waitFor(answers.firstMatch, label: "label CONTAINS 'account-password-reset.md'")
+
+        ask(app, "How do I reset my password?")
+        waitFor(app.staticTexts["runId"], label: "label != '\(firstRun)'")
+        XCTAssertEqual(builds.label, "builds 2")
+    }
+
     func test_ios_stream_shows_deltas() {
         let app = launch(reset: true)
         ask(app, "How do I reset my password?")

@@ -3,11 +3,11 @@ import Foundation
 import Troupekit
 
 /// Debug-only stand-in for a real model, used by the UI tests through `TROUPEKIT_SCRIPTED=1`.
-/// Turn one asks for `search_knowledge`; once a tool result is in the request it holds, then
-/// streams a fixed answer in timed deltas. It keeps no state, so a resumed run gets the same reply.
-/// Input: the host request. Output: a tool call or the streamed answer.
+/// Turn one asks for `search_knowledge`; once a tool result is in the request it holds for
+/// `holdSeconds`, then streams a fixed answer in timed deltas. It keeps no per-run state, so a
+/// resumed run gets the same reply. Input: the host request. Output: a tool call or the streamed answer.
 final class ScriptedModel: HostModel, @unchecked Sendable {
-    static let holdSeconds: TimeInterval = 4
+    let holdSeconds: TimeInterval
     static let deltaGapSeconds: TimeInterval = 0.8
     static let answerDeltas = [
         "Open Settings, ",
@@ -17,6 +17,11 @@ final class ScriptedModel: HostModel, @unchecked Sendable {
         "Source: account-password-reset.md",
     ]
     static let toolCall = #"[{"name":"search_knowledge","arguments":{"query":"reset password","limit":3}}]"#
+
+    /// Creates the model. Input: the hold before the answer, in seconds, bounded by `LaunchSettings`. Output: the model.
+    init(holdSeconds: TimeInterval) {
+        self.holdSeconds = holdSeconds
+    }
 
     func id() -> String {
         "scripted/support"
@@ -31,7 +36,7 @@ final class ScriptedModel: HostModel, @unchecked Sendable {
         guard hasToolResult else {
             return HostReply(text: "", inputTokens: 0, outputTokens: 0, toolCallsJson: Self.toolCall)
         }
-        Thread.sleep(forTimeInterval: Self.holdSeconds)
+        Thread.sleep(forTimeInterval: holdSeconds)
         for delta in Self.answerDeltas {
             sink.delta(text: delta)
             Thread.sleep(forTimeInterval: Self.deltaGapSeconds)
