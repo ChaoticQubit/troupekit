@@ -1370,3 +1370,21 @@ async fn ledger_error_detail_stays_out_of_a_trace_without_content() {
         "{lines:?}"
     );
 }
+
+#[tokio::test]
+async fn step_keeps_content_only_when_scope_and_spec_both_keep_it() {
+    for (scope, spec, kept) in [(true, false, false), (false, true, false), (true, true, true)] {
+        let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
+        let (tracer, sink) = traced(scope);
+        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
+            .await
+            .unwrap();
+        run.set_trace(troupekit_trace::TraceSpec::default().with_content(spec));
+        tracer.in_scope(run_to_end(&mut run, &s.io)).await;
+        drop(tracer);
+        let records = trace_records(&sink);
+        let tool = starts(&records, "tool.call")[0];
+        let args = &tool["fields"]["args"];
+        assert_eq!(args.is_string(), kept, "scope {scope}, spec {spec}: {args}");
+    }
+}

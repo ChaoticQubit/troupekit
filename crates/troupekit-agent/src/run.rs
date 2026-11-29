@@ -280,7 +280,8 @@ impl AgentRun {
     /// Runs one step: one model call, one tool batch, one output check or
     /// one repair prompt, emitting its events through `io`. Final and paused
     /// runs return their outcome again and change nothing. With a trace
-    /// spec the step nests in the active scope, or writes its trace file.
+    /// spec the step nests in the active scope, keeping content only when
+    /// both the scope and the spec keep it, or writes its trace file.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -290,7 +291,9 @@ impl AgentRun {
             return self.step_once(io).await;
         };
         if let Some(scope) = troupekit_trace::current() {
-            let nested = scope.nest(spec.categories(), None);
+            let content = scope.content() && spec.content();
+            let nested = scope.nest(spec.categories(), Some(content));
+            assert!(!nested.content() || scope.content());
             return nested.in_scope(self.step_once(io)).await;
         }
         match open_trace(&spec, &self.spec.persona, self.run_id) {
