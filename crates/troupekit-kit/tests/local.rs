@@ -11,6 +11,7 @@ use troupekit_providers::route::RoutePolicy;
 struct Scripted {
     info: LocalInfo,
     reply: String,
+    saw_sampling: std::sync::Mutex<Vec<(f32, u32)>>,
 }
 
 impl LocalModel for Scripted {
@@ -37,9 +38,13 @@ impl LocalModel for Scripted {
     fn generate(
         &self,
         _prompt: &[u32],
-        _params: &GenParams,
+        params: &GenParams,
         on_token: &mut dyn FnMut(&str) -> Flow,
     ) -> Result<Generation, LocalError> {
+        self.saw_sampling
+            .lock()
+            .expect("lock")
+            .push((params.temperature(), params.seed()));
         on_token(&self.reply);
         Ok(Generation::new(
             self.reply.clone(),
@@ -73,9 +78,14 @@ impl LocalModel for Scripted {
 }
 
 fn on_device(reply: &str, dims: usize) -> Arc<dyn LocalModel> {
+    scripted_device(reply, dims)
+}
+
+fn scripted_device(reply: &str, dims: usize) -> Arc<Scripted> {
     Arc::new(Scripted {
         info: LocalInfo::new(4_096, 256, dims, true),
         reply: reply.to_string(),
+        saw_sampling: std::sync::Mutex::new(Vec::new()),
     })
 }
 
@@ -365,4 +375,23 @@ async fn private_route_needs_no_cloud_key() {
         .await
         .unwrap_err();
     assert!(matches!(err, KitError::MissingKey { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn local_settings_reach_the_on_device_sampler() {
+    let device = scripted_device("from the device", 0);
+    let greedy = troupekit_local::LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(42);
+    let text = Agent::new("solo")
+        .instructions("Answer.")
+        .local(device.clone() as Arc<dyn LocalModel>)
+        .local_settings(greedy)
+        .run("hi")
+        .await
+        .unwrap();
+    assert_eq!(text, "from the device");
+    let saw = device.saw_sampling.lock().expect("lock").clone();
+    assert!(!saw.is_empty(), "the device model was called");
+    assert!(saw.iter().all(|s| *s == (0.0, 42)), "{saw:?}");
 }

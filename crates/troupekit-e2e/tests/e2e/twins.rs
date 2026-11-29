@@ -1,4 +1,4 @@
-use crate::harness::{model_turns, ready, Mode};
+use crate::harness::{greedy, model_turns, ready, Mode, LOCAL_MAX_TOKENS};
 use crate::row;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -34,8 +34,9 @@ fn gguf() -> Option<PathBuf> {
 fn pocket(path: &Path) -> Agent {
     Agent::new("pocket")
         .instructions("Reply with one short greeting. /no_think")
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path.to_path_buf())
+        .local_settings(greedy())
 }
 
 #[tokio::test]
@@ -101,7 +102,10 @@ async fn event_sink_sees_the_local_run() {
             .any(|e| matches!(e.body, EventBody::RunFinished { .. })),
         "{events:?}"
     );
-    assert!(events.iter().all(|e| e.run_id == outcome.run_id()));
+    assert!(
+        events.iter().all(|e| e.run_id == outcome.run_id()),
+        "{outcome:?}; {events:?}"
+    );
 }
 
 /// The arguments of the offline closure tool row.
@@ -132,9 +136,10 @@ async fn closure_tool_runs_on_the_device() {
     let outcome = Agent::new("forecaster")
         .instructions("Call town_weather for the city the user names, then answer. /no_think")
         .tool(weather)
-        .max_tokens(512)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .max_turns(3)
         .local(path)
+        .local_settings(greedy())
         .tracing(true)
         .trace_to(sink.clone())
         .trace_content(true)
@@ -148,10 +153,14 @@ async fn closure_tool_runs_on_the_device() {
         });
     assert!(
         TWIN_CLOSURE_CALLS.load(Ordering::SeqCst) >= 1,
-        "the local model never called the closure tool: {:?}",
-        outcome.text()
+        "the local model never called the closure tool: {outcome:?}; turns: {:#?}",
+        model_turns(&sink)
     );
-    assert!(outcome.model_calls() >= 2, "the model saw the tool result");
+    assert!(
+        outcome.model_calls() >= 2,
+        "the model never saw the tool result: {outcome:?}; turns: {:#?}",
+        model_turns(&sink)
+    );
 }
 
 #[tokio::test]
@@ -169,7 +178,7 @@ async fn memory_is_kept_on_the_device() {
     let agent = || {
         pocket(&path)
             .instructions("You are a friendly assistant. Keep answers short. /no_think")
-            .max_tokens(1024)
+            .max_tokens(LOCAL_MAX_TOKENS)
             .memory(AgentMemory::new("ada", "chat").sqlite(&db))
     };
     let first = Arc::new(MemorySink::new(10_000));
@@ -187,14 +196,18 @@ async fn memory_is_kept_on_the_device() {
         .trace_content(true)
         .run_with("What is my favorite color?")
         .await
-        .expect("second run reads the saved memory");
-    assert!(!second.text().trim().is_empty());
+        .unwrap_or_else(|e| panic!("second run: {e:?}; turns: {:#?}", model_turns(&sink)));
+    assert!(
+        !second.text().trim().is_empty(),
+        "an empty second answer: {second:?}; turns: {:#?}",
+        model_turns(&sink)
+    );
     assert!(
         sink.lines()
             .iter()
             .any(|l| l.contains("model.call") && l.contains("teal")),
-        "the second run's model call did not get the saved message: {:?}",
-        second.text()
+        "the second run's model call did not get the saved message: {second:?}; turns: {:#?}",
+        model_turns(&sink)
     );
 }
 
@@ -264,7 +277,7 @@ async fn local_run_on_custom_storage_finishes() {
         .run("Hello!")
         .await
         .expect("run on my store");
-    assert!(!answer.trim().is_empty());
+    assert!(!answer.trim().is_empty(), "an empty answer: {answer:?}");
 }
 
 static TWIN_CLUES: AtomicUsize = AtomicUsize::new(0);
@@ -282,9 +295,9 @@ fn twin_clue() -> String {
 #[cfg(feature = "llama")]
 fn calls_every_turn(path: &Path) -> Arc<dyn troupekit::providers::Model> {
     use troupekit::local::llama::{LlamaModel, LlamaSettings};
-    use troupekit::local::{LocalChat, LocalChatSettings, ToolMode};
+    use troupekit::local::{LocalChat, ToolMode};
     let model = LlamaModel::load(path, LlamaSettings::default()).expect("load the GGUF");
-    let settings = LocalChatSettings::default().with_tool_mode(ToolMode::Required);
+    let settings = greedy().with_tool_mode(ToolMode::Required);
     Arc::new(LocalChat::new(Arc::new(model), "local/hunter").with_settings(settings))
 }
 
@@ -305,23 +318,31 @@ async fn max_turns_stops_a_local_tool_loop() {
     let Some(path) = gguf() else {
         return row.skip();
     };
+    let sink = Arc::new(MemorySink::new(10_000));
     let failed = Agent::new("hunter")
         .instructions("Call twin_clue. Whenever it says not done, call it again. /no_think")
         .tool(twin_clue)
-        .max_tokens(512)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .max_turns(2)
         .model("local/hunter")
         .model_client(calls_every_turn(&path))
+        .tracing(true)
+        .trace_to(sink.clone())
+        .trace_content(true)
         .run_with("Start the hunt.")
         .await;
-    match failed {
+    let turns = model_turns(&sink);
+    match &failed {
         Err(KitError::Failed { reason, .. }) => {
-            assert!(reason.contains("max_turns 2"), "{reason}");
+            assert!(
+                reason.contains("max_turns 2"),
+                "{failed:?}; turns: {turns:#?}"
+            );
             assert!(
                 TWIN_CLUES.load(Ordering::SeqCst) >= 1,
-                "the run stopped before the tool ran"
+                "the run stopped before the tool ran: {failed:?}; turns: {turns:#?}"
             );
         }
-        other => panic!("the turn limit did not stop the local run: {other:?}"),
+        other => panic!("the turn limit did not stop the local run: {other:?}; turns: {turns:#?}"),
     }
 }

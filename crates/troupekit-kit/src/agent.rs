@@ -73,6 +73,8 @@ pub struct Agent {
     pub(crate) local: Option<crate::local::LocalChoice>,
     #[cfg(feature = "local")]
     pub(crate) download: bool,
+    #[cfg(feature = "local")]
+    pub(crate) local_settings: troupekit_local::LocalChatSettings,
 }
 
 impl Agent {
@@ -116,6 +118,8 @@ impl Agent {
             local: None,
             #[cfg(feature = "local")]
             download: false,
+            #[cfg(feature = "local")]
+            local_settings: troupekit_local::LocalChatSettings::default(),
         }
     }
 

@@ -25,6 +25,7 @@ struct Scripted {
     block_until_cancel: bool,
     saw_messages: Mutex<Vec<ChatMessage>>,
     saw_max_tokens: Mutex<Option<usize>>,
+    saw_sampling: Mutex<Option<(f32, u32)>>,
     saw_grammar: Mutex<Option<Grammar>>,
     generate_calls: Mutex<usize>,
     saw_cancel: AtomicBool,
@@ -40,6 +41,7 @@ impl Scripted {
             block_until_cancel: false,
             saw_messages: Mutex::new(Vec::new()),
             saw_max_tokens: Mutex::new(None),
+            saw_sampling: Mutex::new(None),
             saw_grammar: Mutex::new(None),
             generate_calls: Mutex::new(0),
             saw_cancel: AtomicBool::new(false),
@@ -84,6 +86,7 @@ impl LocalModel for Scripted {
     ) -> Result<Generation, LocalError> {
         *self.generate_calls.lock().expect("lock") += 1;
         *self.saw_max_tokens.lock().expect("lock") = Some(params.max_tokens());
+        *self.saw_sampling.lock().expect("lock") = Some((params.temperature(), params.seed()));
         *self.saw_grammar.lock().expect("lock") = params.grammar().cloned();
         if self.block_until_cancel {
             let start = Instant::now();
@@ -877,4 +880,19 @@ async fn low_confidence_stream_emits_nothing_so_the_router_can_fall_back() {
         texts > 1,
         "unset min_confidence still streams pieces: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn temperature_and_seed_settings_reach_the_sampler() {
+    let model = Arc::new(Scripted::new("Sunny."));
+    let settings = LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(42);
+    let chat = chat(model.clone()).with_settings(settings);
+    let mut req = CompletionRequest::user("weather?", 64);
+    chat.complete(&req).await.expect("complete");
+    assert_eq!(*model.saw_sampling.lock().expect("lock"), Some((0.0, 42)));
+    req.temperature = Some(0.5);
+    chat.complete(&req).await.expect("complete");
+    assert_eq!(*model.saw_sampling.lock().expect("lock"), Some((0.5, 42)));
 }

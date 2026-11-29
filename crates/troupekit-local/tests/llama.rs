@@ -480,3 +480,28 @@ fn rank_pooled_gguf_is_refused_for_embeddings() {
         "{err:?}"
     );
 }
+
+#[test]
+fn same_input_and_seed_give_the_same_reply() {
+    let first = load();
+    let p = prompt(&first, "Describe the sea in two sentences.");
+    let reply = |model: &LlamaModel, params: &GenParams| {
+        model
+            .generate(&p, params, &mut |_| Flow::Continue)
+            .expect("generates")
+            .text()
+            .to_string()
+    };
+    let sampled = GenParams::default()
+        .with_temperature(0.7)
+        .with_seed(7)
+        .with_max_tokens(48);
+    for params in [greedy(48), sampled] {
+        let fresh = reply(&first, &params);
+        let reused = reply(&first, &params);
+        let other = reply(&load(), &params);
+        assert!(!fresh.is_empty());
+        assert_eq!(fresh, reused, "a reused prefix changed the reply");
+        assert_eq!(fresh, other, "a second load changed the reply");
+    }
+}

@@ -117,10 +117,10 @@ fn io(spend: &Spend) -> Arc<SimpleGraphIo> {
 fn local_chat(path: PathBuf) -> Arc<dyn troupekit::providers::Model> {
     use troupekit::local::llama::{LlamaModel, LlamaSettings};
     let model = LlamaModel::load(&path, LlamaSettings::default()).expect("load the GGUF");
-    Arc::new(troupekit::local::LocalChat::new(
-        Arc::new(model),
-        LOCAL_SELECTOR,
-    ))
+    Arc::new(
+        troupekit::local::LocalChat::new(Arc::new(model), LOCAL_SELECTOR)
+            .with_settings(crate::harness::greedy()),
+    )
 }
 
 /// Without feature `llama` no worker is started with `E2E_WF_LOCAL`.
