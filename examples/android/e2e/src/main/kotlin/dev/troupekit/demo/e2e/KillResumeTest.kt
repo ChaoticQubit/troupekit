@@ -15,7 +15,8 @@ import org.junit.Test
 /**
  * End-to-end tests of the Android demo on an emulator, run from a separate test APK so that
  * `am force-stop` of the app does not stop the test. The app runs its debug-only scripted model;
- * the UI is read and driven through the platform `UiAutomation` accessibility tree.
+ * the UI is read and driven through the platform `UiAutomation` accessibility tree. Every reset
+ * launch force-stops the app first, so each test starts in a fresh process with no scheduled job.
  */
 class KillResumeTest {
     private val pkg = "dev.troupekit.demo"
@@ -35,6 +36,7 @@ class KillResumeTest {
     }
 
     private fun launch(reset: Boolean, budgetMs: Long? = null) {
+        if (reset) shell("am force-stop $pkg")
         val extras = buildString {
             append(" --ez scripted true")
             if (reset) append(" --ez resetState true")

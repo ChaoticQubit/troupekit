@@ -22,7 +22,14 @@ android {
 
     sourceSets {
         getByName("main").java.srcDirs("src/main/kotlin")
+        getByName("main").assets.srcDirs("../../../crates/troupekit/examples/support")
+        getByName("debug").java.srcDirs("src/debug/kotlin")
+        getByName("release").java.srcDirs("src/release/kotlin")
         getByName("test").java.srcDirs("src/test/kotlin")
+    }
+
+    androidResources {
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!*.rs"
     }
 }
 

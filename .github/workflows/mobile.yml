@@ -85,6 +85,84 @@ jobs:
           path: examples/android/gradle/verification-metadata.dryrun.xml
           if-no-files-found: warn
 
+  android-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - name: dependency checksums for review
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon --dry-run --write-verification-metadata sha256 :app:testDebugUnitTest :e2e:connectedAndroidTest
+          test -f gradle/verification-metadata.dryrun.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: example-android-e2e-verification-metadata-dryrun
+          path: examples/android/gradle/verification-metadata.dryrun.xml
+          if-no-files-found: warn
+      - name: app unit tests
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon :app:testDebugUnitTest
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: build the AAR with the emulator ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android x86_64-linux-android
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh scripts/build-aar.sh --emulator
+      - name: start an x86_64 emulator with the SDK tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image='system-images;android-34;google_apis;x86_64'
+          yes | "$tools/sdkmanager" --licenses > /dev/null || true
+          "$tools/sdkmanager" --install emulator platform-tools "$image" > /dev/null
+          echo no | "$tools/avdmanager" create avd --force -n e2e -k "$image"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" wait-for-device
+          for _ in $(seq 120); do
+            if [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then
+              break
+            fi
+            sleep 5
+          done
+          test "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1"
+          "$adb" shell settings put global window_animation_scale 0
+          "$adb" shell settings put global transition_animation_scale 0
+          "$adb" shell settings put global animator_duration_scale 0
+      - name: kill-resume and streaming tests on the emulator
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon :e2e:connectedAndroidTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: example-android-e2e-reports
+          path: |
+            examples/android/app/build/reports/tests/
+            examples/android/e2e/build/reports/androidTests/
+            ${{ runner.temp }}/emulator.log
+          if-no-files-found: warn
+
   ios-build:
     runs-on: macos-latest
     steps:
