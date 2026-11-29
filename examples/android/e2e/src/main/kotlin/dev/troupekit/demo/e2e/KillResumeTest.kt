@@ -15,7 +15,8 @@ import org.junit.Test
 /**
  * End-to-end tests of the Android demo on an emulator, run from a separate test APK so that
  * `am force-stop` of the app does not stop the test. The app runs its debug-only scripted model;
- * the UI is read and driven through the platform `UiAutomation` accessibility tree.
+ * the UI is read and driven through the platform `UiAutomation` accessibility tree. Every reset
+ * launch force-stops the app first, so each test starts in a fresh process with no scheduled job.
  */
 class KillResumeTest {
     private val pkg = "dev.troupekit.demo"
@@ -35,6 +36,7 @@ class KillResumeTest {
     }
 
     private fun launch(reset: Boolean, budgetMs: Long? = null) {
+        if (reset) shell("am force-stop $pkg")
         val extras = buildString {
             append(" --ez scripted true")
             if (reset) append(" --ez resetState true")
@@ -56,7 +58,19 @@ class KillResumeTest {
             if (check()) return
             SystemClock.sleep(200)
         }
-        throw AssertionError("timed out waiting for $what")
+        throw AssertionError("timed out waiting for $what; screen: ${screen()}")
+    }
+
+    /** Collects every text on the active window, for a failure message. Output: the texts, joined by " | ". */
+    private fun screen(): String {
+        val texts = mutableListOf<String>()
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            node.text?.let { texts.add(it.toString()) }
+            for (index in 0 until node.childCount) walk(node.getChild(index))
+        }
+        walk(automation.rootInActiveWindow)
+        return texts.joinToString(" | ").ifEmpty { "no window" }
     }
 
     private fun ask(question: String) {

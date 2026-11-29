@@ -7,6 +7,8 @@ on:
       - 'bindings/swift/**'
       - 'examples/ios/**'
       - 'examples/android/**'
+      - 'crates/troupekit/examples/support/**'
+      - 'Package.swift'
       - '.github/workflows/mobile.yml'
 
 concurrency:
@@ -50,4 +52,186 @@ jobs:
         with:
           name: android-adapter-test-reports
           path: bindings/kotlin/troupekit-android/build/reports/tests/
+          if-no-files-found: warn
+
+  android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - name: debug APK against troupekit-android
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon :app:assembleDebug
+          test -f app/build/outputs/apk/debug/app-debug.apk
+      - name: dependency checksums for review
+        if: always()
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon --dry-run --write-verification-metadata sha256 :app:assembleDebug
+          test -f gradle/verification-metadata.dryrun.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: example-android-verification-metadata-dryrun
+          path: examples/android/gradle/verification-metadata.dryrun.xml
+          if-no-files-found: warn
+
+  android-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - name: dependency checksums for review
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon --dry-run --write-verification-metadata sha256 :app:testDebugUnitTest :e2e:connectedAndroidTest
+          test -f gradle/verification-metadata.dryrun.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: example-android-e2e-verification-metadata-dryrun
+          path: examples/android/gradle/verification-metadata.dryrun.xml
+          if-no-files-found: warn
+      - name: app unit tests against the host library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p troupekit-ffi --release --locked
+          test -f target/release/libtroupekit_ffi.so
+          cd examples/android
+          ../../bindings/kotlin/gradlew --no-daemon :app:testDebugUnitTest
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: build the AAR with the emulator ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android x86_64-linux-android
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh scripts/build-aar.sh --emulator
+      - name: start an x86_64 emulator with the SDK tools
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image='system-images;android-34;google_apis;x86_64'
+          log="$RUNNER_TEMP/emulator.log"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ls -l /dev/kvm
+          yes | "$tools/sdkmanager" --licenses > /dev/null || true
+          "$tools/sdkmanager" --install emulator platform-tools "$image" > /dev/null
+          echo no | "$tools/avdmanager" create avd --force -n e2e -k "$image"
+          test -f "$ANDROID_AVD_HOME/e2e.ini"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          nohup "$ANDROID_HOME/emulator/emulator" -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$log" 2>&1 &
+          pid=$!
+          adb="$ANDROID_HOME/platform-tools/adb"
+          booted=no
+          deadline=$((SECONDS + 600))
+          while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$pid" 2> /dev/null; do
+            if [ "$(timeout 10 "$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = "1" ]; then
+              booted=yes
+              break
+            fi
+            sleep 5
+          done
+          if [ "$booted" != yes ]; then
+            echo "::error::the emulator did not boot within 10 minutes or exited early"
+            tail -n 80 "$log"
+            exit 1
+          fi
+          "$adb" logcat -G 16M
+          "$adb" shell settings put global window_animation_scale 0
+          "$adb" shell settings put global transition_animation_scale 0
+          "$adb" shell settings put global animator_duration_scale 0
+      - name: kill-resume and streaming tests on the emulator
+        shell: bash
+        working-directory: examples/android
+        run: |
+          set -euo pipefail
+          ../../bindings/kotlin/gradlew --no-daemon :e2e:connectedAndroidTest
+      - name: dump the emulator logcat
+        if: always()
+        shell: bash
+        run: timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d -v threadtime > "$RUNNER_TEMP/logcat.txt" 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: example-android-e2e-reports
+          path: |
+            examples/android/app/build/reports/tests/
+            examples/android/app/build/test-results/
+            examples/android/e2e/build/reports/androidTests/
+            examples/android/e2e/build/outputs/androidTest-results/
+            ${{ runner.temp }}/emulator.log
+            ${{ runner.temp }}/logcat.txt
+          if-no-files-found: warn
+
+  ios-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: build the XCFramework
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          sh scripts/build-xcframework.sh
+      - name: build the demo app and its UI tests
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          status=0
+          xcodebuild build-for-testing \
+            -project examples/ios/TroupekitDemo.xcodeproj \
+            -scheme TroupekitDemo \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/ios-demo \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO > build/ios-demo.log 2>&1 || status=$?
+          tail -n 40 build/ios-demo.log
+          grep -E ' error: |^error: ' build/ios-demo.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
+          exit "$status"
+      - name: run the UI tests on an iPhone simulator
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | python3 -I -c 'import json, sys; d = json.load(sys.stdin)["devices"]; print(next(x["udid"] for r, v in sorted(d.items(), reverse=True) if ".iOS-" in r for x in v if x["name"].startswith("iPhone")))')
+          echo "simulator $udid"
+          status=0
+          xcodebuild test-without-building \
+            -project examples/ios/TroupekitDemo.xcodeproj \
+            -scheme TroupekitDemo \
+            -destination "id=$udid" \
+            -derivedDataPath build/ios-demo \
+            -resultBundlePath build/ios-demo-tests.xcresult > build/ios-demo-tests.log 2>&1 || status=$?
+          tail -n 60 build/ios-demo-tests.log
+          grep -E 'error: |failed \(' build/ios-demo-tests.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ios-demo-test-results
+          path: |
+            build/ios-demo.log
+            build/ios-demo-tests.log
+            build/ios-demo-tests.xcresult
           if-no-files-found: warn
