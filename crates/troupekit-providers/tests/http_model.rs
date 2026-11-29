@@ -307,3 +307,20 @@ async fn http_model_span_has_no_headers_or_query() {
         }
     }
 }
+
+#[tokio::test]
+async fn status_errors_never_echo_the_api_key() {
+    let echo = r#"{"error":{"message":"bad header Authorization: Bearer test-key-123"}}"#;
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![Scripted::body(401, echo), Scripted::body(400, echo)],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let unary = model.complete(&req).await.unwrap_err();
+    let mut sink = |_: &Delta| {};
+    let streamed = model.stream(&req, &mut sink).await.unwrap_err();
+    for err in [unary, streamed] {
+        assert!(!err.message.contains("test-key-123"), "{}", err.message);
+        assert!(err.message.contains("[redacted]"), "{}", err.message);
+    }
+}

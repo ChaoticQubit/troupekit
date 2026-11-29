@@ -142,6 +142,18 @@ impl HttpModel {
         })
     }
 
+    /// Builds the error for a non-success reply with this model's API key
+    /// replaced by `[redacted]`, since error bodies can echo the request.
+    /// Input: status, headers and body. Output: the error.
+    fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
+        let mut err = status_error(status, headers, body);
+        if let Some(key) = self.key.as_ref().map(Secret::expose).filter(|k| !k.is_empty()) {
+            err.message = err.message.replace(key, "[redacted]");
+            assert!(!err.message.contains(key) || "[redacted]".contains(key));
+        }
+        err
+    }
+
     fn prepare(&self, req: &CompletionRequest, stream: bool) -> Result<HttpRequest, ProviderError> {
         req.validate()?;
         if let Some(asked) = req.model.as_deref().filter(|m| *m != self.model) {
@@ -228,7 +240,7 @@ impl HttpModel {
         let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await?;
         stats.reply_bytes = body.len();
         if !(200..300).contains(&reply.status) {
-            return Err(status_error(reply.status, &reply.headers, &body));
+            return Err(self.status_error(reply.status, &reply.headers, &body));
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| decode_error(format!("reply is not JSON: {e}")))?;
@@ -253,7 +265,7 @@ impl HttpModel {
                 .await
                 .unwrap_or_default();
             stats.reply_bytes = body.len();
-            return Err(status_error(reply.status, &reply.headers, &body));
+            return Err(self.status_error(reply.status, &reply.headers, &body));
         }
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
