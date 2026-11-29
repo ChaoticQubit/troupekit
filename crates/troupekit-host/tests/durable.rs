@@ -498,3 +498,26 @@ async fn finished_subflow_leaves_no_branch_writes() {
         assert!(left.is_empty(), "run {run} step {step} keeps {left:?}");
     }
 }
+
+#[tokio::test]
+async fn drop_kept_moves_a_queued_subflow_run_on_without_parent_results() {
+    let (tools, fast, _slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let io = Arc::new(WithKid(s.io.clone()));
+    let runner = Runner::new(s.queue.clone(), s.checkpoints.clone(), io.clone());
+    let flow = troupekit_graph::Flow::parse("test/nest.toml", NEST).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::start(flow, input, Limits::default(), io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    runner.enqueue(&run).await.unwrap();
+    assert!(runner.drop_kept(id).await.unwrap().is_empty(), "the run kept no parent result");
+    let step = s.checkpoints.latest(id).await.unwrap().unwrap().step;
+    assert_eq!(step, 1, "the run moves on, so the children it makes next get new ids");
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(s.queue.job(id), Some(JobState::Done));
+    assert_eq!(s.saved(id).await.state()["a"], json!("A"));
+    assert_eq!(fast.lock().unwrap().len(), 2);
+}

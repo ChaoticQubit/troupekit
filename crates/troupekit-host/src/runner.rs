@@ -291,14 +291,16 @@ impl Runner {
     /// Restores `run_id` without the kept branch results its next step
     /// would apply, for a run whose job failed because a kept write is
     /// refused on every attempt, then saves it and enqueues it now. The
-    /// dropped branches run again, so their side effects can repeat.
-    /// Returns the node of each dropped result; nothing changes when empty.
+    /// dropped branches run again, so their side effects can repeat; so do
+    /// the children a queued run with subflow nodes makes next, such as
+    /// one whose flow changed since its kept write. Returns the node of
+    /// each dropped parent result; nothing changes when the step stays put.
     pub async fn drop_kept(&self, run_id: RunId) -> Result<Vec<String>, HostError> {
-        if self.checkpoints.latest(run_id).await?.is_none() {
+        let Some(cp) = self.checkpoints.latest(run_id).await? else {
             return Err(HostError::NoCheckpoint(run_id));
-        }
+        };
         let (run, dropped) = GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
-        if !dropped.is_empty() {
+        if run.steps() != cp.step {
             self.save_and_enqueue(&run).await?;
         }
         Ok(dropped)

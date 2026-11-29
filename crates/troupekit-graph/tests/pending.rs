@@ -970,53 +970,83 @@ async fn kept_write_survives_a_human_fan_out_before_it() {
 
 const HUMAN_SUB: &str = "name = 'gate'\nstart = 'h'\n[state]\nok = 'bool'\nx = 'string?'\nnote = 'string?'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'e'\n";
 
-/// Runs a human answer into a subflow, whose child is made at the start
-/// of the next step, and crashes after that step kept its writes but
+/// Runs a human answer into a subflow, whose child `io` makes at the
+/// start of the next step, and crashes after that step kept its writes but
 /// before its checkpoint was saved. With `keep_parent` false the parent's
-/// own write is lost too; with `edit` the restored run gets a state edit,
-/// a step bump, before it runs again. Returns the final state and how
-/// often the child's tool ran.
+/// own write is lost too, with `keep_child` false the child's. Returns the
+/// run id and the child run id.
+async fn crash_after_an_answer(
+    io: &WithFlows,
+    store: &Store,
+    gates: &GatedTool,
+    keep_parent: bool,
+    keep_child: bool,
+) -> (RunId, RunId) {
+    let flow = troupekit_graph::Flow::parse("test/gate.toml", HUMAN_SUB).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(io, store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Waiting(_)), "{out:?}");
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!(true)).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("a");
+    let out = run.step_durable(io, store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Continue | GraphOutcome::Done(_)), "{out:?}");
+    let step = run.steps();
+    drop(run);
+    let child = store
+        .writes
+        .lock()
+        .unwrap()
+        .keys()
+        .find(|(r, s, _)| *r != id && *s == 1)
+        .map(|(r, _, _)| *r)
+        .expect("the child kept its first step's write");
+    let mut writes = store.writes.lock().unwrap();
+    if !keep_parent {
+        writes.retain(|(r, s, _), _| *r != id || *s != step);
+    }
+    if !keep_child {
+        writes.retain(|(r, _, _), _| *r != child);
+    }
+    drop(writes);
+    assert_eq!(gates.calls("a").len(), 1, "the child's tool ran before the crash");
+    (id, child)
+}
+
+/// Steps restored run `run` with `io` until it stops, saving each step.
+/// Returns the final outcome.
+async fn finish(run: &mut GraphRun, io: &WithFlows, store: &Store) -> GraphOutcome {
+    for _ in 0..30 {
+        let out = run.step_durable(io, store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            return out;
+        }
+    }
+    panic!("run did not settle in 30 steps");
+}
+
+/// Crashes as `crash_after_an_answer` does, then restores the run, with a
+/// state edit first when `edit`, and finishes it. Returns the final state
+/// and how often the child's tool ran.
 async fn child_after_an_answer(keep_parent: bool, edit: bool) -> (Map<String, Value>, usize) {
     let (store, gates) = (Store::default(), GatedTool::new());
     let io = WithFlows {
         inner: io(&gates, model()),
         kid: KID,
     };
-    let flow = troupekit_graph::Flow::parse("test/gate.toml", HUMAN_SUB).unwrap();
-    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
-        .await
-        .unwrap();
-    let id = run.run_id();
-    store.save(run.checkpoint()).await.unwrap();
-    let out = run.step_durable(&io, &store).await.unwrap();
-    assert!(matches!(out, GraphOutcome::Waiting(_)), "{out:?}");
-    store.save(run.checkpoint()).await.unwrap();
-    run.resume("h", json!(true)).unwrap();
-    store.save(run.checkpoint()).await.unwrap();
-    gates.open("a");
-    let out = run.step_durable(&io, &store).await.unwrap();
-    assert!(matches!(out, GraphOutcome::Continue | GraphOutcome::Done(_)), "{out:?}");
-    let step = run.steps();
-    drop(run);
-    let child_kept = store.writes.lock().unwrap().keys().any(|(r, s, _)| *r != id && *s == 1);
-    assert!(child_kept, "the child kept its first step's write");
-    if !keep_parent {
-        store.writes.lock().unwrap().retain(|(r, s, _), _| *r != id || *s != step);
-    }
-    assert_eq!(gates.calls("a").len(), 1, "the child's tool ran before the crash");
+    let (id, _) = crash_after_an_answer(&io, &store, &gates, keep_parent, true).await;
     let mut run = GraphRun::restore(&store, id).await.unwrap();
     if edit {
         run.update_state("note", json!("edited"), None).unwrap();
         store.save(run.checkpoint()).await.unwrap();
     }
-    let mut out = GraphOutcome::Continue;
-    for _ in 0..30 {
-        out = run.step_durable(&io, &store).await.unwrap();
-        store.save(run.checkpoint()).await.unwrap();
-        if out != GraphOutcome::Continue {
-            break;
-        }
-    }
+    let out = finish(&mut run, &io, &store).await;
     (done(out), gates.calls("a").len())
 }
 
@@ -1083,4 +1113,66 @@ async fn saved_parent_settles_every_child_write() {
     assert_eq!(state["x"], json!("a1"));
     assert!(child_writes >= 3, "the child kept a write per branch: {child_writes}");
     assert!(live_child_steps >= 2, "the child lived across parent steps: {live_child_steps}");
+}
+
+const KID_CHANGED: &str = "name = 'kid'\nstart = 'k'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'b'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'e'\n";
+
+/// Crashes a human answer into a subflow, changes the child's flow, and
+/// checks that two retries each fail naming the child run, the node and
+/// the changed flow while no tool runs; then that the run finishes with
+/// the flow reverted (`revert`) or after its kept writes are dropped.
+/// Returns the final state and the tool calls of the old and new flow.
+async fn changed_child_flow(keep_parent: bool, keep_child: bool, revert: bool) -> (Map<String, Value>, usize, usize) {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let old = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID,
+    };
+    let new = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_CHANGED,
+    };
+    gates.open("b");
+    let (id, child) = crash_after_an_answer(&old, &store, &gates, keep_parent, keep_child).await;
+    for attempt in 0..2 {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        let err = run.step_durable(&new, &store).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Checkpoint(m) if m.contains(&child.to_string()) && m.contains("`f`") && m.contains("flow changed")),
+            "attempt {attempt}: {err}"
+        );
+        assert_eq!(gates.calls("a").len(), 1, "attempt {attempt}: the old tool never runs again");
+        assert!(gates.calls("b").is_empty(), "attempt {attempt}: the new flow never runs");
+    }
+    let out = if revert {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        finish(&mut run, &old, &store).await
+    } else {
+        let (mut run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+        let expected: Vec<String> = if keep_parent { vec!["f".into()] } else { Vec::new() };
+        assert_eq!(dropped, expected);
+        store.save(run.checkpoint()).await.unwrap();
+        finish(&mut run, &new, &store).await
+    };
+    (done(out), gates.calls("a").len(), gates.calls("b").len())
+}
+
+#[tokio::test]
+async fn changed_child_flow_fails_the_retry_until_reverted() {
+    for (keep_parent, keep_child) in [(false, true), (true, true), (true, false)] {
+        let (state, old, new) = changed_child_flow(keep_parent, keep_child, true).await;
+        let case = format!("parent kept {keep_parent}, child kept {keep_child}");
+        assert_eq!((old, new), (1, 0), "{case}: nothing runs twice");
+        assert_eq!(state["x"], json!("a1"), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn changed_child_flow_runs_again_once_its_kept_writes_are_dropped() {
+    for (keep_parent, keep_child) in [(false, true), (true, true), (true, false)] {
+        let (state, old, new) = changed_child_flow(keep_parent, keep_child, false).await;
+        let case = format!("parent kept {keep_parent}, child kept {keep_child}");
+        assert_eq!((old, new), (1, 1), "{case}: the operator's drop runs the new flow once");
+        assert_eq!(state["x"], json!("b"), "{case}");
+    }
 }
