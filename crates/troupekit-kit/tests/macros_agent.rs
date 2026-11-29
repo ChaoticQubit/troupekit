@@ -248,3 +248,25 @@ async fn macro_members_and_team_keys_reach_builder() {
         .unwrap();
     assert!(text.starts_with("Hello! You said: "), "{text}");
 }
+
+/// Brief every desk with a raw string team mode.
+#[agent(model = "fake/m", members = [echo_researcher], team = r"broadcast")]
+fn raw_desk() {}
+
+#[tokio::test]
+async fn macro_team_takes_a_raw_string() {
+    let out = raw_desk()
+        .model_client(echo_model())
+        .build()
+        .await
+        .unwrap()
+        .run_with("Hi")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.output().as_array().map(Vec::len),
+        Some(1),
+        "{:?}",
+        out.output()
+    );
+}
