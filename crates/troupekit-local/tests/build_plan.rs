@@ -1,5 +1,5 @@
-use crate::build_plan_src::{decide, Plan, Probe};
-use std::path::PathBuf;
+use crate::build_plan_src::{decide, first_set, source_dir, watched, Plan, Probe};
+use std::path::{Path, PathBuf};
 
 fn probe() -> Probe {
     Probe {
@@ -275,5 +275,54 @@ fn every_unix_target_links_a_cpp_runtime() {
             }
             other => panic!("{os}: expected a build, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn relative_source_override_resolves_against_the_package_folder() {
+    let manifest = Path::new("/pkg");
+    assert_eq!(
+        source_dir(manifest, Some(PathBuf::from("llama.cpp"))),
+        PathBuf::from("/pkg/llama.cpp")
+    );
+    assert_eq!(
+        source_dir(manifest, Some(PathBuf::from("/abs/llama"))),
+        PathBuf::from("/abs/llama")
+    );
+    assert_eq!(source_dir(manifest, None), PathBuf::from("/pkg/llama.cpp"));
+    assert_eq!(
+        source_dir(manifest, Some(PathBuf::new())),
+        PathBuf::from("/pkg/llama.cpp")
+    );
+}
+
+#[test]
+fn empty_target_compiler_falls_back_to_the_generic_one() {
+    let generic = Some("aarch64-linux-gnu-gcc".to_string());
+    assert_eq!(first_set(Some(String::new()), generic.clone()), generic);
+    assert_eq!(
+        first_set(Some("clang".into()), generic.clone()),
+        Some("clang".to_string())
+    );
+    assert_eq!(first_set(Some(String::new()), Some(String::new())), None);
+    assert_eq!(first_set(None, None), None);
+}
+
+#[test]
+fn source_build_reruns_on_any_checkout_edit() {
+    let src = Path::new("/x/llama.cpp");
+    let paths = watched(src);
+    for edited in [
+        "CMakeLists.txt",
+        "src/llama.cpp",
+        "ggml/src/ggml.c",
+        "ggml/CMakeLists.txt",
+        "include/llama.h",
+    ] {
+        let file = src.join(edited);
+        assert!(
+            paths.iter().any(|w| file.starts_with(w)),
+            "an edit to {edited} is not watched: {paths:?}"
+        );
     }
 }

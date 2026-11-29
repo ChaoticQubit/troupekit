@@ -269,12 +269,7 @@ impl LocalChat {
         let mut gate = TextGate::new(!req.tools.is_empty(), hold_all);
         let generation = self.generate(prompt, params, &mut gate, on_delta).await?;
         self.check_confidence(&generation)?;
-        let earlier_calls = req
-            .messages
-            .iter()
-            .flat_map(|m| &m.parts)
-            .filter(|p| matches!(p, ContentPart::ToolCall { .. }))
-            .count();
+        let call_id = next_call_id(&req.messages);
         let parts: Vec<ContentPart> = parse_reply(generation.text(), &req.tools)
             .map_err(server)?
             .into_iter()
@@ -282,7 +277,7 @@ impl LocalChat {
                 ContentPart::ToolCall {
                     name, arguments, ..
                 } => ContentPart::ToolCall {
-                    id: format!("local-{}", earlier_calls + 1),
+                    id: call_id.clone(),
                     name,
                     arguments,
                 },
@@ -414,6 +409,23 @@ impl LocalChat {
             })?
             .map_err(server)
     }
+}
+
+/// Names the next local tool call. Input: the request history. Output:
+/// `local-N` with N one above the highest `local-N` call id kept in the
+/// history (1 when there is none), so a history that dropped earlier
+/// calls still gets an id no kept call uses.
+fn next_call_id(messages: &[Message]) -> String {
+    let highest = messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            ContentPart::ToolCall { id, .. } => id.strip_prefix("local-")?.parse::<u64>().ok(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    format!("local-{}", highest.saturating_add(1))
 }
 
 fn server(e: LocalError) -> ProviderError {

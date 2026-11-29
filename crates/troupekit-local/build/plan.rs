@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const IOS_MIN: &str = "16.4";
 const ANDROID_PLATFORM: &str = "android-28";
@@ -271,4 +271,33 @@ fn android_abi(arch: &str) -> Result<&'static str, String> {
             "Android target arch {other} has no NDK ABI name; build for aarch64 or x86_64"
         )),
     }
+}
+
+/// Resolves the llama.cpp source folder the build uses. Input: the
+/// package folder and the `TROUPEKIT_LLAMA_SRC` value, if set. Output:
+/// an absolute override kept as is, a relative one joined to the package
+/// folder (Cargo's working folder, not cmake's), or `llama.cpp` under it.
+pub fn source_dir(manifest: &Path, source_override: Option<PathBuf>) -> PathBuf {
+    match source_override.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => manifest.join(p),
+        None => manifest.join("llama.cpp"),
+    }
+}
+
+/// Picks a compiler setting. Input: the target-specific value
+/// (`CC_<target>`) and the generic one (`TARGET_CC`). Output: the first
+/// non-empty value, target-specific first, or `None` when both are unset
+/// or empty.
+pub fn first_set(specific: Option<String>, generic: Option<String>) -> Option<String> {
+    specific
+        .filter(|v| !v.is_empty())
+        .or_else(|| generic.filter(|v| !v.is_empty()))
+}
+
+/// The paths whose change reruns the build script for a source build.
+/// Input: the llama.cpp source folder. Output: the folder itself, so an
+/// edit to any CMake file or source under it rebuilds the library.
+pub fn watched(src: &Path) -> Vec<PathBuf> {
+    vec![src.to_path_buf()]
 }

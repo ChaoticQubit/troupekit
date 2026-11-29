@@ -1,5 +1,8 @@
 use crate::error::LocalError;
-use serde_json::Value;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use std::fmt;
 use troupekit_core::message::ContentPart;
 use troupekit_core::tool::ToolSpec;
 
@@ -27,12 +30,20 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
     if tools.is_empty() || !text.trim_start().starts_with('{') {
         return Ok(text_part());
     }
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text.trim()) else {
+    let Ok(Members(members)) = serde_json::from_str::<Members>(text.trim()) else {
         return Ok(text_part());
     };
+    let mut seen = BTreeSet::new();
+    let unique = members.iter().all(|(key, _)| seen.insert(key.as_str()));
+    let map: Map<String, Value> = members.into_iter().collect();
     let Some(tool) = map.get("tool") else {
         return Ok(text_part());
     };
+    if !unique {
+        return Err(LocalError::Decode(
+            "local tool call repeats a member".into(),
+        ));
+    }
     let Value::String(name) = tool else {
         return Err(LocalError::Decode(
             "local tool call has a non-string tool name".into(),
@@ -58,4 +69,30 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
         name: name.clone(),
         arguments: arguments.clone(),
     }])
+}
+
+/// The top-level members of one JSON object, in source order with
+/// repeated keys kept. Input: JSON text. Output: the pairs, or an error
+/// when the text is not an object. `Value` merges repeated keys, which
+/// would hide a malformed call.
+struct Members(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MembersVisitor;
+        impl<'de> Visitor<'de> for MembersVisitor {
+            type Value = Members;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(pair) = access.next_entry::<String, Value>()? {
+                    members.push(pair);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(MembersVisitor)
+    }
 }

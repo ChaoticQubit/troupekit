@@ -406,6 +406,44 @@ async fn template_control_tokens_in_content_are_refused() {
 }
 
 #[tokio::test]
+async fn tool_call_id_is_above_the_highest_kept_id() {
+    let model = Arc::new(Scripted::new(
+        r#"{"tool":"get_weather","arguments":{"city":"Porto"}}"#,
+    ));
+    let chat = chat(model);
+    let mut req = CompletionRequest::user("weather?", 64);
+    req.tools = vec![weather()];
+    req.messages.push(
+        Message::new(
+            Role::Assistant,
+            vec![ContentPart::ToolCall {
+                id: "local-2".into(),
+                name: "get_weather".into(),
+                arguments: json!({"city":"Lisbon"}),
+            }],
+        )
+        .expect("assistant"),
+    );
+    req.messages.push(
+        Message::new(
+            Role::Tool,
+            vec![ContentPart::ToolResult {
+                call_id: "local-2".into(),
+                content: "sunny".into(),
+                is_error: false,
+            }],
+        )
+        .expect("tool"),
+    );
+    let (resp, _) = both(&chat, &req).await;
+    assert!(
+        matches!(&resp.message.parts[0], ContentPart::ToolCall { id, .. } if id == "local-3"),
+        "{:?}",
+        resp.message.parts
+    );
+}
+
+#[tokio::test]
 async fn tool_call_ids_are_unique_across_turns() {
     let model = Arc::new(Scripted::new(
         r#"{"tool":"get_weather","arguments":{"city":"Porto"}}"#,
@@ -653,10 +691,17 @@ async fn low_confidence_stream_emits_nothing_so_the_router_can_fall_back() {
     assert!(ok);
     assert_eq!(
         seen,
-        vec!["text:plain answer text".to_string(), "usage".into(), "stop".into()]
+        vec![
+            "text:plain answer text".to_string(),
+            "usage".into(),
+            "stop".into()
+        ]
     );
     let (ok, seen) = streamed(None, None).await;
     assert!(ok);
     let texts = seen.iter().filter(|s| s.starts_with("text:")).count();
-    assert!(texts > 1, "unset min_confidence still streams pieces: {seen:?}");
+    assert!(
+        texts > 1,
+        "unset min_confidence still streams pieces: {seen:?}"
+    );
 }
