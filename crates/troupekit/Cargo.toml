@@ -68,6 +68,10 @@ required-features = ["llama", "sqlite"]
 name = "course_hello"
 required-features = ["kit"]
 
+[[example]]
+name = "course_first_agent"
+required-features = ["kit"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"
