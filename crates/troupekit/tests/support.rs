@@ -1,5 +1,5 @@
 #[path = "../examples/support/agent.rs"]
-mod agent;
+pub mod agent;
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
