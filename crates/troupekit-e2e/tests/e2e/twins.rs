@@ -111,7 +111,6 @@ struct Town {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E6: the local Auto tool grammar lets a Qwen3 <think> block open the reply, so parse_reply reads it as text"]
 async fn closure_tool_runs_on_the_device() {
     let row = row!(
         "tool.fn",
@@ -140,13 +139,13 @@ async fn closure_tool_runs_on_the_device() {
         .expect("the local tool run finishes");
     assert!(
         TWIN_CLOSURE_CALLS.load(Ordering::SeqCst) >= 1,
-        "the local model never called the closure tool"
+        "the local model never called the closure tool: {:?}",
+        outcome.text()
     );
     assert!(outcome.model_calls() >= 2, "the model saw the tool result");
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E6: the fact is saved only by a remember_fact call, and the local Auto tool grammar lets a Qwen3 <think> block open the reply, so parse_reply reads it as text"]
 async fn memory_is_kept_on_the_device() {
     let row = row!(
         "memory.sqlite",
@@ -180,7 +179,8 @@ async fn memory_is_kept_on_the_device() {
         sink.lines()
             .iter()
             .any(|l| l.contains("model.call") && l.contains("teal")),
-        "the second run's model call did not get the saved message"
+        "the second run's model call did not get the saved message: {:?}",
+        second.text()
     );
 }
 
@@ -263,7 +263,6 @@ fn twin_clue() -> String {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E6: the local Auto tool grammar lets a Qwen3 <think> block open the reply, so parse_reply reads it as text"]
 async fn max_turns_stops_a_local_tool_loop() {
     let row = row!(
         "agent.limits.turns",

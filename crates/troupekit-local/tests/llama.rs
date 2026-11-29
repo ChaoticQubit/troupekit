@@ -92,7 +92,7 @@ fn generate_stops_at_max_tokens() {
 #[test]
 fn ban_eos_reaches_max_tokens() {
     let model = load();
-    let p = prompt(&model, "Say hi. /no_think");
+    let p = prompt(&model, "Say hi.");
     let params = greedy(24).with_ban_eos(true);
     let out = model
         .generate(&p, &params, &mut |_| Flow::Continue)
