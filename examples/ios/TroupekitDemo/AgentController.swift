@@ -6,13 +6,18 @@ import TroupekitApple
 import FoundationModels
 #endif
 
-/// Launch options read once from the process: scripted mode, state reset, and the test budget.
+/// Launch options read once from the process: scripted mode, state reset, the test budget,
+/// and the scripted model's hold before it answers (`-scriptedHoldSeconds`, 0 to 120, default 4).
 /// `resumeForBudgetMs` set means a send uses `start` plus one `resumeFor` window instead of `stream`.
 /// Input: the process info. Output: the parsed options.
 struct LaunchSettings {
+    static let defaultHoldSeconds: TimeInterval = 4
+    static let maxHoldSeconds: TimeInterval = 120
+
     let scripted: Bool
     let resetState: Bool
     let resumeForBudgetMs: UInt64?
+    let scriptedHoldSeconds: TimeInterval
 
     init(process: ProcessInfo = .processInfo) {
         let arguments = process.arguments
@@ -26,6 +31,12 @@ struct LaunchSettings {
             resumeForBudgetMs = UInt64(arguments[flag + 1])
         } else {
             resumeForBudgetMs = nil
+        }
+        if let flag = arguments.firstIndex(of: "-scriptedHoldSeconds"), flag + 1 < arguments.count,
+           let hold = TimeInterval(arguments[flag + 1]), (0...Self.maxHoldSeconds).contains(hold) {
+            scriptedHoldSeconds = hold
+        } else {
+            scriptedHoldSeconds = Self.defaultHoldSeconds
         }
     }
 }
@@ -60,7 +71,7 @@ enum SupportAgent {
         var index: String
         if settings.scripted {
             #if DEBUG
-            builder = builder.hostModel(model: ScriptedModel())
+            builder = builder.hostModel(model: ScriptedModel(holdSeconds: settings.scriptedHoldSeconds))
             embedder = HashEmbedder()
             #endif
             index = "docs_scripted"

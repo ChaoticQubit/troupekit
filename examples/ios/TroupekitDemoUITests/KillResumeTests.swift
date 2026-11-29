@@ -49,7 +49,7 @@ final class KillResumeTests: XCTestCase {
     }
 
     func test_ios_key_changed_mid_run_rebuilds_next_call() {
-        let app = launch(reset: true)
+        let app = launch(reset: true, extra: ["-scriptedHoldSeconds", "20"])
         ask(app, "How do I reset my password?")
         let streaming = app.staticTexts["streaming"]
         let builds = app.staticTexts["builds"]
