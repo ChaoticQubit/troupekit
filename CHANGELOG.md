@@ -3,6 +3,155 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.3.3](https://github.com/ChaoticQubit/troupekit/compare/v0.3.2...v0.3.3) - 2026-11-29
+
+### Added
+
+- K24 Knowledge::allow_remove_all forwards to the ingest guard
+
+### Fixed
+
+- Evaluate the category once in trace macros
+- Scrub trace names before the cut, refuse tracers built inside a sink, guard sink flushes
+- Keep field names unique after redaction and the cut
+- Check existing files before appending, keep the marker inside the file limit, stop on a failed write, cap memory sink bytes
+- Bound viewer memory, validate JSON numbers and whole headers, mark partial and combined traces, cap rows before formatting, measure labels in columns
+- Open an appended trace already over its byte limit stopped
+- Redact malformed URL authorities, trace the HTTP tool path as content
+- B4 B5 B6 B7 CK20 preflight, log length, timeout, history bytes
+- Q30 vector open rollback, query checks, combining marks, crash test
+- Wait for a concurrent first open instead of failing
+- Read the store header in one snapshot
+- Keep the later offline start on out-of-order failures
+- Reread spend across midnight, recheck the cap before a remote fallback, trace fallback and spend only when real (CR4 CR5 CR6 CR7)
+- Redact the API key from HTTP status error text
+- Reserve an in-flight remote call's worst-case cost against the daily cap (S8 L1)
+- Resolve llama source override, watch the whole checkout, skip empty compiler vars
+- Number a local tool call above the highest kept local id
+- Refuse a local tool call that repeats a member
+- Fix(local): clear lock poison, cap every rendered prompt, keep split UTF-8, honour callback stops
+The token stream moves to llama/text.rs so its tests run without the
+llama feature.
+- Fix(local): bound oneOf checks, share literals behind $ref, validate type lists
+- type lists are checked whole before a const or enum literal
+- oneOf checks its length first, compares literals by canonical set,
+  caps enum at 1024 values and reads anyOf/oneOf children as a union
+- a $ref that resolves to a literal becomes one shared rule, and
+  required names are a set
+- Fix(local): hash a cached model once per process before trusting it
+A cache hit needed only the declared size, so any same-size file in
+the model folder was loaded into llama.cpp. path() now checks the
+SHA-256 on first use and remembers the verified file's identity.
+- Fix(local): embed with the pooling the model declares
+An embedding load keeps the GGUF's pooling and reads the pooled
+sequence vector for mean, CLS and last pooling; a model with no
+pooling still averages its token rows, and rank pooling is refused.
+Chat-only loads keep pooling off.
+- Follow https redirects when downloading a catalog model
+- Build tool grammars for the knowledge and memory tools
+- Fix(local): read a tool call after a leading think block
+A thinking model such as Qwen3 opens every reply with a
+<think>...</think> block, empty under /no_think. The Auto tool grammar
+let a reply start with '<' on its plain-text branch, so the whole reply,
+the call JSON after the block included, was free text, and parse_reply
+saw a call only when the reply started with '{'. No local tool ran on
+the Qwen3 test model.
+
+The tool grammar now lets every branch follow one optional think block
+and the plain-text branch can no longer open with '<', so a call after
+the block is still held to its schema. parse_reply drops one closed
+leading think block on a tool turn before it looks for a call, and the
+stream gate waits while a think block is open, then decides on what
+follows it, so a call after the block streams no text and a text answer
+streams without the block. A turn without tools is unchanged.
+
+Tests (written to fail before the fix, run on CI):
+tools::a_leading_think_block_is_not_the_answer,
+tools::every_branch_may_follow_one_think_block,
+chat::a_think_block_before_a_call_still_calls_the_tool,
+chat::a_think_block_before_text_is_left_out_of_the_answer; the text
+branch assertion in tools::required_mode_has_no_text_branch follows the
+new rule.
+- Fix(local): send tool results as tool_response blocks
+On the Qwen3 test model a local tool run never finished: after each tool
+result the model called the tool again until max_turns (e2e run
+46229694455, three rows). The kit rendered a tool result as a user turn
+reading "Tool output, JSON encoded: {call_id, content, is_error}".
+
+The chat template in the pinned GGUF (unsloth/Qwen3-0.6B-GGUF rev
+50968a4, tokenizer.chat_template) renders a tool message as a user turn
+holding exactly "<tool_response>\n...\n</tool_response>", and it treats
+any user turn not wrapped that way as the latest query. So every tool
+result reached the model as a new question, not as the answer to its
+call.
+
+LocalChat now renders each tool result in that form, one block per
+result in one user turn, as the template does for consecutive tool
+messages. A failed call's content starts with "error: ", and a closing
+tag inside tool output is escaped so a tool cannot end its block early.
+The tool prompt says results arrive in that block and to call again only
+when the results lack something. In the GGUF vocabulary <tool_response>
+and </tool_response> are user-defined tokens (type 4), so the
+control-token guard, which refuses only control tokens such as
+<|im_start|>, lets them through.
+
+Tests (run on CI): chat::tool_results_render_as_tool_response_blocks;
+chat::renders_messages_through_template now asserts the exact tool turn
+instead of the old call_id text.
+- Fix(local): refuse a reply cut off inside its think block
+A local reply that ended inside its <think> block, or that the output
+cap cut before any answer text or inside a tool call, became a
+successful answer holding the raw reasoning. LocalChat now refuses it
+with a non-retryable Decode error naming the tokens used and the cap,
+since a seeded run would repeat the same cut. A capped reply with
+answer text after a closed think block stays Ok with stop MaxTokens,
+like a cloud max_tokens stop.
+
+The leading think block is now stripped on every turn, not only turns
+with tools, and the stream gate holds it back on every turn too.
+
+The e2e twins max_turns row runs at max_tokens 512 and its tool result
+ends with /no_think, since Qwen3 reads the soft switch from the latest
+user turn and a tool result is rendered as one. Local rows without the
+switch gain it in their instructions.
+- Explicit client runs a local selector without the local feature, empty name is a config error before a local load (CR10 CR11)
+- Keep route spend in the Storage::sqlite file by default (CRR35 S8)
+- Private agent refuses network tools at build, tools report uses_network
+- K10 law files read once and bounded, drive-relative paths resolved
+- Fix(kit,e2e): pin on-device sampling with Agent::local_settings
+The on-device e2e rows flipped from run to run because none pinned
+sampling: .local(..) built its LocalChat with default settings, so every
+local row sampled at temperature 0.7, and the agent sends no temperature
+of its own. The sampler itself is sound: temperature 0 builds a greedy
+chain and the seed reaches the dist sampler.
+
+Agent::local_settings(LocalChatSettings) now sets the settings of the
+.local(..) chat model. Every local e2e row, the durable and workflow
+local helpers and the turn-limit row run greedy with a fixed seed and
+a 1024-token cap so a think block can close, and each assert prints the
+full outcome and the model turns.
+
+Unit tests: the kit passes the settings to the device sampler,
+LocalChat passes the default temperature and seed to GenParams, and the
+llama backend repeats a reply for the same input and seed, across a
+reused prefix and a second load.
+- Check a law path without blocking on a named pipe
+- Mark the tool span failed when the tool returns an error result
+- K12 graph resume tightens limits like agent resume
+- Keep the store-sqlite dev-dependency in the published manifest
+- Q30 fact caps race-free and whole facts in the preamble
+- Q41 CK12 no-follow open on Windows, FIFO test on known targets
+- K16 memory without knowledge needs no placeholder vector index
+- Keyboard-operable viewer, tree walks filtered parents, events stay in view, --only and trailing flags work with --html
+- Refuse checkpoint trace paths outside the working folder, require .jsonl trace files
+- Keep content in nested and runner scopes only when the host and the spec both allow it
+- K12 resume keeps the retry budget, checks the agent, tightens limits
+- Bill each call at the target that served it, keep and retry a failed spend write (E2E2 CRR36)
+- Bill a routed call at the target that served it
+- Write parked spend on the next read with one writer, cap a reservation at the daily cap, bill-at-served-target unit test on default features (CRR36 E2E2 S8)
+- Bill failed calls that reported usage (S8 L1)
+- Re-export the tools crate and LocalChoice
+- Give the offline course agent room to finish its thinking
 ## [0.3.2](https://github.com/ChaoticQubit/troupekit/compare/v0.3.1...v0.3.2) - 2026-11-29
 
 ### Fixed
