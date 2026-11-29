@@ -701,6 +701,75 @@ async fn child_progress_in_a_durable_step_is_kept_across_a_crash() {
     assert_eq!(state["x"], json!("a1"));
 }
 
+const SUB_LINE: &str = "name = 'line'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'e'\n";
+
+const KID_FAN: &str = "name = 'kid'\nstart = 'p'\n[state]\nseed = 'string?'\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'ka'\nkind = 'tool'\ntool = 'a'\nwrites = 'out'\n[[nodes]]\nid = 'kb'\nkind = 'tool'\ntool = 'b'\nwrites = 'other'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'p'\nto = 'ka'\n[[edges]]\nfrom = 'p'\nto = 'kb'\n[[edges]]\nfrom = 'ka'\nto = 'j'\n[[edges]]\nfrom = 'kb'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+#[tokio::test]
+async fn finished_branch_of_a_multi_branch_child_step_is_kept_across_a_crash() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_FAN,
+    };
+    let flow = troupekit_graph::Flow::parse("test/line.toml", SUB_LINE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    for _ in 0..4 {
+        let out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(out, GraphOutcome::Continue);
+        if gates.calls("s").len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(gates.calls("s").len(), 2, "the parent and the child seed ran");
+    gates.open("a");
+    let child_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((run, _, _), w)| *run != id && w.node() == "ka")
+    };
+    let report = || format!("a finished: {:?}", gates.finished());
+    bounded("the child branch's durable mark", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while kb waits: {out:?}"),
+            () = async {
+                while !child_kept() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(gates.calls("a").len(), 1, "the child's ka ran before the crash");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let GraphOutcome::Done(state) = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(gates.calls("a").len(), 1, "the child's finished branch does not re-run");
+    assert_eq!(gates.calls("b").len(), 2, "the child's cut branch runs again");
+    assert_eq!(state["x"], json!("a1"));
+}
+
 async fn restart(store: &Store, run: &GraphRun) -> GraphRun {
     store.save(run.checkpoint()).await.unwrap();
     GraphRun::restore(store, run.run_id()).await.unwrap()

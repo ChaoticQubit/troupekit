@@ -12,7 +12,6 @@ use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use std::collections::{BTreeMap, BTreeSet};
-use troupekit_core::error::CoreError;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_tools::{fence_untrusted, ToolContext, ToolError, ToolRegistry};
 
@@ -1275,12 +1274,7 @@ impl GraphRun {
                     ranges.push(range.from);
                     continue;
                 }
-                let write: KeptWrite = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
-                let (item, nth, finished) = match write {
-                    KeptWrite::Slotted { item, nth, finished } => (item, nth, finished),
-                    KeptWrite::Plain(finished) => (None, 0, finished),
-                };
-                let slot = Slot { node: w.node().to_string(), item, nth };
+                let (slot, finished) = decode_kept(&w).map_err(bad)?;
                 if kept.insert(index, (slot, finished)).is_some() {
                     return Err(bad("the branch has two writes".into()));
                 }
@@ -1309,7 +1303,45 @@ impl GraphRun {
         if !done.is_empty() {
             run.marks = Some(Marks { step, origins, done });
         }
+        run.mark_children(store).await?;
         Ok(run)
+    }
+
+    /// Loads the kept branch writes of each child run this run holds, for
+    /// the child step it runs next, and the same for their children, so a
+    /// crash inside a durable child step never runs that child's finished
+    /// branches again. Returns the store or checkpoint error.
+    fn mark_children<'a>(
+        &'a mut self,
+        store: &'a dyn CheckpointStore,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>> {
+        Box::pin(async move {
+            for b in &mut self.branches {
+                let At::Flow { run: child } = &mut b.at else {
+                    continue;
+                };
+                let step = child.steps + 1;
+                let mut kept = BTreeMap::new();
+                for w in store.branch_writes(child.run_id, step).await? {
+                    if w.node() == SEQ_NODE {
+                        continue;
+                    }
+                    let bad = |m: String| {
+                        GraphError::Checkpoint(format!("branch write {} of child step {step} of node `{}`: {m}", w.branch(), b.node))
+                    };
+                    let (slot, finished) = decode_kept(&w).map_err(bad)?;
+                    if kept.insert(w.branch(), (slot, finished)).is_some() {
+                        return Err(bad("the branch has two writes".into()));
+                    }
+                }
+                if !kept.is_empty() {
+                    let done: BTreeMap<Slot, Finished> = kept.into_values().collect();
+                    child.marks = Some(Marks { step, origins: vec![step], done });
+                }
+                child.mark_children(store).await?;
+            }
+            Ok(())
+        })
     }
 
     /// Restores run `run_id` as `restore` does, then drops every kept
@@ -1490,7 +1522,7 @@ impl GraphRun {
         };
         let (results, failed_save) = self.run_branches(io, em, store, done).await;
         if let Some(e) = failed_save {
-            return Err(GraphError::Store(e));
+            return Err(e);
         }
         Ok(self.apply(io, results).await)
     }
@@ -2033,7 +2065,7 @@ impl GraphRun {
         em: &Emitter<'_>,
         store: Option<&dyn CheckpointStore>,
         mut done: BTreeMap<usize, Finished>,
-    ) -> (Vec<Work>, Option<CoreError>) {
+    ) -> (Vec<Work>, Option<GraphError>) {
         let workers = self.workers();
         let live = slots(&self.branches);
         let merged = (!self.scratch.is_empty()).then(|| {
@@ -2065,7 +2097,13 @@ impl GraphRun {
                     let node = wf.node(&b.node).expect("branches sit at workflow nodes");
                     let (work, finished) = match (&mut b.at, &node.kind) {
                         (At::Flow { run }, _) => {
-                            let out = Box::pin(run.step(io)).await;
+                            let out = match store {
+                                Some(store) => match Box::pin(run.step_with(io, Some(store))).await {
+                                    Ok(out) => out,
+                                    Err(e) => return (Work::Idle, Some(e)),
+                                },
+                                None => Box::pin(run.step(io)).await,
+                            };
                             let finished = FlowDone::of(&out).filter(|_| keep).map(|outcome| Finished::Flow {
                                 run: run.clone(),
                                 outcome,
@@ -2105,7 +2143,7 @@ impl GraphRun {
                     };
                     let value = serde_json::to_value(&write).expect("a finished unit serializes");
                     let saved = store.save_branch(run_id, step, BranchWrite::new(branch, &node.id, value)).await;
-                    (work, saved.err())
+                    (work, saved.err().map(GraphError::Store))
                 }
             });
         let results = join_all(futures).await;
@@ -2727,6 +2765,17 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Reads one kept branch write `w`: the slot of the branch it belongs to
+/// and its finished unit. Returns the decode error as text.
+fn decode_kept(w: &BranchWrite) -> Result<(Slot, Finished), String> {
+    let write: KeptWrite = serde_json::from_value(w.write().clone()).map_err(|e| e.to_string())?;
+    let (item, nth, finished) = match write {
+        KeptWrite::Slotted { item, nth, finished } => (item, nth, finished),
+        KeptWrite::Plain(finished) => (None, 0, finished),
+    };
+    Ok((Slot { node: w.node().to_string(), item, nth }, finished))
 }
 
 fn untracked_misuse(flow: &Flow) -> Option<String> {
