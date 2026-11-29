@@ -39,7 +39,7 @@ async fn assistant(gguf: Option<&Path>) -> Result<BuiltGraph, KitError> {
         .instructions("Answer the question in two sentences, using only the help article.")
         .private(true)
         .max_turns(2)
-        .max_tokens(160);
+        .max_tokens(1024);
     let answer = match gguf {
         Some(file) => answer.local(file.to_path_buf()),
         None => answer.local(CATALOG_MODEL).download(true),
@@ -66,7 +66,7 @@ This lesson needs the `llama` feature, which builds llama.cpp, so the first buil
 cargo run -p troupekit --features llama --example course_app_offline -- "How long do I have to return an item?"
 ```
 
-The first run downloads the 88 MB model into the cache; after that it starts from the cache and needs no network at all. To use a GGUF file you already have, set `TROUPEKIT_TEST_GGUF` to its path. The answer should be two sentences drawn from the return window article. Expect plain wording from a 135M model; the facts come from the article `lookup` found.
+The first run downloads the 88 MB model into the cache; after that it starts from the cache and needs no network at all. To use a GGUF file you already have, set `TROUPEKIT_TEST_GGUF` to its path. A reasoning model such as Qwen3 thinks before it answers, which is why the agent leaves room for 1024 output tokens: a reply cut off inside its thinking is refused, not returned as an answer. The answer should be two sentences drawn from the return window article. Expect plain wording from a 135M model; the facts come from the article `lookup` found.
 
 ## Where this goes next
 

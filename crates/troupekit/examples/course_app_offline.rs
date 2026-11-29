@@ -37,7 +37,7 @@ async fn assistant(gguf: Option<&Path>) -> Result<BuiltGraph, KitError> {
         .instructions("Answer the question in two sentences, using only the help article.")
         .private(true)
         .max_turns(2)
-        .max_tokens(160);
+        .max_tokens(1024);
     let answer = match gguf {
         Some(file) => answer.local(file.to_path_buf()),
         None => answer.local(CATALOG_MODEL).download(true),
