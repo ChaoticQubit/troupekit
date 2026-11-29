@@ -19,9 +19,11 @@ static FRONT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\A---\n(?P<body>.*?)\n---\n\n?").unwrap());
 
 /// The outline sections that hold pages, in book order.
-pub const SECTIONS: [&str; 6] = [
+pub const SECTIONS: [&str; 8] = [
     "Start here",
     "Concepts",
+    "Why troupekit",
+    "Compare",
     "Guides",
     "Course",
     "Reference",
@@ -29,7 +31,7 @@ pub const SECTIONS: [&str; 6] = [
 ];
 
 /// The sections SUMMARY.md shows as numbered parts, in book order.
-const PARTS: [&str; 3] = ["Guides", "Course", "Reference"];
+const PARTS: [&str; 5] = ["Why troupekit", "Compare", "Guides", "Course", "Reference"];
 
 /// Reads _outline.md. Input: its path. Output: (section, file) pairs in page
 /// order for the sections in SECTIONS, or an error when none or a duplicate.
@@ -170,6 +172,8 @@ mod tests {
             ("Start here", "index.md"),
             ("Start here", "install.md"),
             ("Concepts", "c/a.md"),
+            ("Why troupekit", "w.md"),
+            ("Compare", "x.md"),
             ("Guides", "g.md"),
             ("Course", "k.md"),
             ("Reference", "r.md"),
@@ -187,6 +191,8 @@ mod tests {
             ("index.md", "Home"),
             ("install.md", "Install"),
             ("c/a.md", "A"),
+            ("w.md", "W"),
+            ("x.md", "X"),
             ("g.md", "G"),
             ("k.md", "K"),
             ("r.md", "R"),
@@ -196,7 +202,7 @@ mod tests {
         .iter()
         .map(|(f, t)| (f.to_string(), t.to_string()))
         .collect();
-        let want = "# Summary\n\n[Home](index.md)\n\n- [Install](install.md)\n- [Concepts]()\n    - [A](c/a.md)\n\n# Guides\n\n- [G](g.md)\n\n# Course\n\n- [K](k.md)\n\n# Reference\n\n- [R](r.md)\n\n---\n\n[P](p.md)\n\n[Q](q.md)\n";
+        let want = "# Summary\n\n[Home](index.md)\n\n- [Install](install.md)\n- [Concepts]()\n    - [A](c/a.md)\n\n# Why troupekit\n\n- [W](w.md)\n\n# Compare\n\n- [X](x.md)\n\n# Guides\n\n- [G](g.md)\n\n# Course\n\n- [K](k.md)\n\n# Reference\n\n- [R](r.md)\n\n---\n\n[P](p.md)\n\n[Q](q.md)\n";
         assert_eq!(summary(&rows(), &titles).unwrap(), want);
         let no_course: Vec<_> = rows().into_iter().filter(|(s, _)| s != "Course").collect();
         assert_eq!(
