@@ -1,4 +1,4 @@
-use crate::harness::{ready, Mode, Spend, ANTHROPIC};
+use crate::harness::{child, is_role, ready, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -246,4 +246,111 @@ async fn local_knowledge_agent_answers() {
         .await
         .expect("the offline knowledge agent answers");
     assert!(!text.trim().is_empty());
+}
+
+/// The typed answer the offline structured output row reads back.
+#[derive(Debug, serde::Deserialize)]
+struct Place {
+    capital: String,
+    country: String,
+}
+
+const PLACE_TOML: &str = r#"
+name = "atlas"
+display_name = "Atlas"
+role = "Geography helper."
+goal = "Name a capital and its country."
+instructions = "Answer with the capital city and its country."
+model = "anthropic/claude-haiku-5-5"
+
+[output]
+capital = "string"
+country = "string"
+"#;
+
+#[tokio::test]
+async fn toml_agent_returns_typed_output_on_the_device() {
+    let row = row!(
+        "agent.toml.output",
+        "offline::toml_agent_returns_typed_output_on_the_device",
+        Mode::Offline
+    );
+    let Some(path) = gguf(CHAT) else {
+        return row.skip();
+    };
+    let outcome = Agent::from_toml(PLACE_TOML)
+        .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
+        .max_tokens(64)
+        .local(path)
+        .private(true)
+        .run_with("What is the capital of France?")
+        .await
+        .expect("a typed answer from the device");
+    let typed: Place =
+        serde_json::from_value(outcome.output().clone()).expect("the output matches the schema");
+    assert!(!typed.capital.trim().is_empty(), "{typed:?}");
+    assert!(!typed.country.trim().is_empty(), "{typed:?}");
+    assert_eq!(outcome.usage().cost_usd_micros, 0);
+}
+
+const CATALOG_ID: &str = "smollm2-135m-instruct-q2k";
+const CATALOG_BYTES: u64 = 88_202_080;
+const ANSWER_FILE: &str = "E2E_CATALOG_ANSWER";
+
+#[tokio::test]
+async fn catalog_model_downloads_and_answers() {
+    let row = row!(
+        "local.catalog",
+        "offline::catalog_model_downloads_and_answers",
+        Mode::Offline
+    );
+    if gguf(CHAT).is_none() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let models = dir.path().join("models");
+    let answer = dir.path().join("answer");
+    let mut worker = child("offline::catalog_worker", "catalog", &spend);
+    worker
+        .env("TROUPEKIT_MODEL_DIR", &models)
+        .env(ANSWER_FILE, &answer);
+    let status = tokio::task::spawn_blocking(move || worker.status())
+        .await
+        .expect("the worker thread")
+        .expect("run the worker");
+    assert!(status.success(), "the catalog worker failed: {status}");
+    let text = std::fs::read_to_string(&answer).expect("the worker wrote the answer");
+    assert!(!text.trim().is_empty(), "empty answer");
+    let fetched: Vec<u64> = std::fs::read_dir(&models)
+        .expect("the model folder was created")
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .collect();
+    assert!(
+        fetched.contains(&CATALOG_BYTES),
+        "no {CATALOG_BYTES}-byte model in {fetched:?}"
+    );
+}
+
+/// Worker for `catalog_model_downloads_and_answers`: with an empty model
+/// folder, builds an agent on a catalog id with downloads on, so `build`
+/// fetches and verifies the model, then writes the answer to a file.
+#[tokio::test]
+#[ignore]
+async fn catalog_worker() {
+    if !is_role("catalog") {
+        return;
+    }
+    let text = Agent::new("pocket")
+        .instructions("Reply with one short greeting.")
+        .max_tokens(32)
+        .local(CATALOG_ID)
+        .download(true)
+        .run("Hello!")
+        .await
+        .expect("the catalog model downloads and answers");
+    std::fs::write(std::env::var(ANSWER_FILE).expect("answer path"), text)
+        .expect("write the answer");
 }
