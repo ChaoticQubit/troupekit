@@ -19,7 +19,9 @@ website commands:
 /// Dispatches one command. Input: the arguments after `cargo xtask`.
 /// Output: the command's exit code, or an error message.
 fn run(args: &[String]) -> Result<u8, String> {
-    let Some((cmd, rest)) = args.split_first() else { return Err(USAGE.into()) };
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(USAGE.into());
+    };
     match cmd.as_str() {
         "convert" => site::convert::main(rest),
         "samples" => site::samples::main(rest),

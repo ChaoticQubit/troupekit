@@ -11,14 +11,19 @@ use regex::Regex;
 use super::compat::{read, repr, rglob};
 use super::pdf_front;
 
-static PIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?m)^\s*troupekit\s*=\s*(?:\{[^}]*?version\s*=\s*)?"([^"]+)""#).unwrap());
+static PIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*troupekit\s*=\s*(?:\{[^}]*?version\s*=\s*)?"([^"]+)""#).unwrap()
+});
 
 /// The version docs must name. Input: the workspace version. Output:
 /// "MAJOR.MINOR", or an error unless it is three dot-separated numbers.
 fn wanted(version: &str) -> Result<String, String> {
     let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(format!("version {}", repr(version)));
     }
     Ok(parts[..2].join("."))
@@ -75,8 +80,14 @@ mod tests {
         let text = "# x\n\n```toml\n[dependencies]\ntroupekit = \"0.3.1\"\ntroupekit = { version = \"0.3\", features = [\"knowledge\"] }\ntroupekit = { version = \"0.2.0\" }\n```\n\n`troupekit = { git = \"https://x\", branch = \"main\" }`\n";
         assert_eq!(
             stale_in("install.md", text, "0.3"),
-            vec!["install.md:5: \"0.3.1\", want \"0.3\"", "install.md:7: \"0.2.0\", want \"0.3\""]
+            vec![
+                "install.md:5: \"0.3.1\", want \"0.3\"",
+                "install.md:7: \"0.2.0\", want \"0.3\""
+            ]
         );
-        assert_eq!(stale_in("a.md", "\n\ntroupekit = \"0.2\"", "0.3"), vec!["a.md:1: \"0.2\", want \"0.3\""]);
+        assert_eq!(
+            stale_in("a.md", "\n\ntroupekit = \"0.2\"", "0.3"),
+            vec!["a.md:1: \"0.2\", want \"0.3\""]
+        );
     }
 }

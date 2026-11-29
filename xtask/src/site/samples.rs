@@ -13,6 +13,9 @@ use super::compat::{posix, read, repr, repr_list, rglob, splitlines, strip};
 
 const CHECKED: [&str; 3] = ["rust", "toml", "text"];
 static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?ms)^```(\w*)\n(.*?)^```").unwrap());
+static PINNED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://github\.com/[\w.-]+/[\w.-]+/blob/[0-9a-f]{40}/\S+$").unwrap()
+});
 
 /// One `[[block]]` row of samples.toml.
 struct Entry {
@@ -20,6 +23,7 @@ struct Entry {
     n: i64,
     starts: String,
     files: Option<Vec<String>>,
+    url: Option<String>,
     composed: bool,
 }
 
@@ -27,26 +31,48 @@ struct Entry {
 /// an error naming the first row that lacks a field.
 fn entries(text: &str) -> Result<Vec<Entry>, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("samples.toml: {e}"))?;
-    let blocks = table.get("block").and_then(|b| b.as_array()).ok_or("samples.toml: no [[block]] rows")?;
+    let blocks = table
+        .get("block")
+        .and_then(|b| b.as_array())
+        .ok_or("samples.toml: no [[block]] rows")?;
     let mut out = Vec::with_capacity(blocks.len());
     for (k, b) in blocks.iter().enumerate() {
-        let field = |name: &str| b.get(name).ok_or_else(|| format!("samples.toml block {}: no {name}", k + 1));
+        let field = |name: &str| {
+            b.get(name)
+                .ok_or_else(|| format!("samples.toml block {}: no {name}", k + 1))
+        };
         let text_of = |name: &str| -> Result<String, String> {
-            field(name)?.as_str().map(str::to_string).ok_or_else(|| format!("samples.toml block {}: {name} is not a string", k + 1))
+            field(name)?
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("samples.toml block {}: {name} is not a string", k + 1))
         };
         let files = match b.get("files") {
             None => None,
             Some(v) => {
-                let list = v.as_array().ok_or_else(|| format!("samples.toml block {}: files is not a list", k + 1))?;
-                let names: Option<Vec<String>> = list.iter().map(|f| f.as_str().map(str::to_string)).collect();
-                Some(names.ok_or_else(|| format!("samples.toml block {}: a file is not a string", k + 1))?)
+                let list = v
+                    .as_array()
+                    .ok_or_else(|| format!("samples.toml block {}: files is not a list", k + 1))?;
+                let names: Option<Vec<String>> = list
+                    .iter()
+                    .map(|f| f.as_str().map(str::to_string))
+                    .collect();
+                Some(names.ok_or_else(|| {
+                    format!("samples.toml block {}: a file is not a string", k + 1)
+                })?)
             }
         };
         out.push(Entry {
             page: text_of("page")?,
-            n: field("n")?.as_integer().ok_or_else(|| format!("samples.toml block {}: n is not an integer", k + 1))?,
+            n: field("n")?
+                .as_integer()
+                .ok_or_else(|| format!("samples.toml block {}: n is not an integer", k + 1))?,
             starts: text_of("starts")?,
             files,
+            url: match b.get("url") {
+                None => None,
+                Some(_) => Some(text_of("url")?),
+            },
             composed: b.get("composed").and_then(|c| c.as_bool()).unwrap_or(false),
         });
     }
@@ -91,7 +117,10 @@ fn candidates(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, String> {
         } else if f.is_file() {
             files.push(f);
         } else if p.contains('*') {
-            let fixed: Vec<&str> = p.split('/').take_while(|part| !part.contains(['*', '?'])).collect();
+            let fixed: Vec<&str> = p
+                .split('/')
+                .take_while(|part| !part.contains(['*', '?']))
+                .collect();
             let base = root.join(fixed.join("/"));
             if base.is_dir() {
                 let re = glob_regex(p)?;
@@ -108,14 +137,21 @@ fn candidates(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>, String> {
 
 /// Stripped, non-empty lines of a text. Input: text. Output: the lines.
 fn kept(text: &str) -> Vec<&str> {
-    splitlines(text).into_iter().map(strip).filter(|l| !l.is_empty()).collect()
+    splitlines(text)
+        .into_iter()
+        .map(strip)
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// Whether the block appears in one of the files. Input: the fence language,
 /// the block text and the candidate files. Output: true when found.
 fn found(lang: &str, body: &str, files: &[PathBuf]) -> Result<bool, String> {
     let want = kept(body);
-    assert!(!want.is_empty(), "found() is only called for a block with a first line");
+    assert!(
+        !want.is_empty(),
+        "found() is only called for a block with a first line"
+    );
     for f in files {
         let bytes = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
         let raw: String = bytes.utf8_chunks().map(|c| c.valid()).collect();
@@ -125,13 +161,24 @@ fn found(lang: &str, body: &str, files: &[PathBuf]) -> Result<bool, String> {
         }
         if lang == "text" {
             let unescaped = raw.replace("\\n", "\n");
-            let esc: Vec<String> = kept(&unescaped).iter().map(|l| l.replace("\\\"", "\"")).collect();
-            if want.iter().all(|w| esc.iter().any(|h| h.contains(w))) {
+            let esc: Vec<String> = kept(&unescaped)
+                .iter()
+                .map(|l| l.replace("\\\"", "\""))
+                .collect();
+            if in_order(&want, &esc) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Whether each wanted line is part of a line of `have`, in the same order.
+/// Input: wanted lines and file lines. Output: true when all are found in
+/// order; a swapped pair is false.
+fn in_order<H: AsRef<str>>(want: &[&str], have: &[H]) -> bool {
+    let mut rest = have.iter();
+    want.iter().all(|w| rest.any(|h| h.as_ref().contains(w)))
 }
 
 /// Runs the check. Input: the repo root (default "."). Output: one line per
@@ -151,29 +198,55 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     for md in &pages {
         let page = posix(md, &content)?;
         let text = read(md)?;
-        let blocks: Vec<regex::Captures> = FENCE.captures_iter(&text).filter(|m| CHECKED.contains(&&m[1])).collect();
+        let blocks: Vec<regex::Captures> = FENCE
+            .captures_iter(&text)
+            .filter(|m| CHECKED.contains(&&m[1]))
+            .collect();
         let listed = match by_page.iter().position(|(p, _)| *p == page) {
             Some(i) => by_page.remove(i).1,
             None => Vec::new(),
         };
         if listed.len() != blocks.len() {
-            println!("COUNT {page}: {} blocks, {} in samples.toml", blocks.len(), listed.len());
+            println!(
+                "COUNT {page}: {} blocks, {} in samples.toml",
+                blocks.len(),
+                listed.len()
+            );
             bad += 1;
             continue;
         }
         for (i, (m, e)) in blocks.iter().zip(&listed).enumerate() {
             let at = m.get(0).map_or(0, |all| all.start());
             let line = text[..at].matches('\n').count() + 1;
-            let starts = *kept(&m[2]).first().ok_or_else(|| format!("{page}:{line}: block has no lines"))?;
+            let starts = *kept(&m[2])
+                .first()
+                .ok_or_else(|| format!("{page}:{line}: block has no lines"))?;
             if e.n != i as i64 + 1 || e.starts != starts {
-                println!("ORDER {page}:{line}: samples.toml entry {} starts {}", e.n, repr(&e.starts));
+                println!(
+                    "ORDER {page}:{line}: samples.toml entry {} starts {}",
+                    e.n,
+                    repr(&e.starts)
+                );
                 bad += 1;
                 continue;
             }
             if e.composed {
                 continue;
             }
-            let names = e.files.as_ref().ok_or_else(|| format!("samples.toml entry {} of {page} has no files", e.n))?;
+            if let Some(url) = &e.url {
+                if !PINNED.is_match(url) {
+                    println!(
+                        "URL {page}:{line}: {} is not a GitHub permalink at a commit",
+                        repr(url)
+                    );
+                    bad += 1;
+                }
+                continue;
+            }
+            let names = e
+                .files
+                .as_ref()
+                .ok_or_else(|| format!("samples.toml entry {} of {page} has no files", e.n))?;
             let files = candidates(root, names)?;
             if !found(&m[1], &m[2], &files)? {
                 let mut shown = Vec::new();
@@ -216,6 +289,47 @@ mod tests {
     }
 
     #[test]
+    fn text_blocks_keep_their_line_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("out.rs");
+        fs::write(
+            &src,
+            "println!(\"| name | score |\");\nprintln!(\"|---|---|\");\n",
+        )
+        .unwrap();
+        let files = vec![src];
+        assert!(found("text", "| name | score |\n|---|---|\n", &files).unwrap());
+        assert!(!found("text", "|---|---|\n| name | score |\n", &files).unwrap());
+        assert!(in_order(&["a", "c"], &["xa", "b", "cx"]));
+        assert!(!in_order(&["c", "a"], &["xa", "b", "cx"]));
+    }
+
+    #[test]
+    fn url_rows_must_be_commit_permalinks() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert!(PINNED.is_match(&format!("https://github.com/o-1/r.s/blob/{sha}/src/lib.rs")));
+        assert!(!PINNED.is_match("https://github.com/o/r/blob/main/src/lib.rs"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("website/content")).unwrap();
+        fs::create_dir_all(root.join("website/tools")).unwrap();
+        fs::write(
+            root.join("website/content/p.md"),
+            "```rust\nfn x() {}\n```\n",
+        )
+        .unwrap();
+        let run = |url: &str| {
+            let row = format!(
+                "[[block]]\npage = \"p.md\"\nn = 1\nstarts = \"fn x() {{}}\"\nurl = \"{url}\"\n"
+            );
+            fs::write(root.join("website/tools/samples.toml"), row).unwrap();
+            main(&[root.display().to_string()]).unwrap()
+        };
+        assert_eq!(run(&format!("https://github.com/o/r/blob/{sha}/a.rs")), 0);
+        assert_eq!(run("https://github.com/o/r/blob/main/a.rs"), 1);
+    }
+
+    #[test]
     fn candidates_expand_folders_and_globs() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("d/e")).unwrap();
@@ -223,7 +337,11 @@ mod tests {
         fs::write(dir.path().join("d/y.toml"), "").unwrap();
         let rel = |paths: &[&str]| -> Vec<String> {
             let names: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-            candidates(dir.path(), &names).unwrap().iter().map(|p| posix(p, dir.path()).unwrap()).collect()
+            candidates(dir.path(), &names)
+                .unwrap()
+                .iter()
+                .map(|p| posix(p, dir.path()).unwrap())
+                .collect()
         };
         assert_eq!(rel(&["d"]), vec!["d/e/x.rs", "d/y.toml"]);
         assert_eq!(rel(&["d/**/*.rs"]), vec!["d/e/x.rs"]);
@@ -237,7 +355,11 @@ mod tests {
         fs::create_dir_all(root.join("website/content")).unwrap();
         fs::create_dir_all(root.join("website/tools")).unwrap();
         fs::write(root.join("src.rs"), "let a = 1;\n").unwrap();
-        fs::write(root.join("website/content/p.md"), "# P\n\n```rust\nlet a = 1;\n```\n\n```sh\nls\n```\n").unwrap();
+        fs::write(
+            root.join("website/content/p.md"),
+            "# P\n\n```rust\nlet a = 1;\n```\n\n```sh\nls\n```\n",
+        )
+        .unwrap();
         let toml = |starts: &str, extra: &str| {
             format!("[[block]]\npage = \"p.md\"\nn = 1\nstarts = \"{starts}\"\nfiles = [\"src.rs\"]\n{extra}")
         };
@@ -247,7 +369,13 @@ mod tests {
         };
         assert_eq!(run(toml("let a = 1;", "")), 0);
         assert_eq!(run(toml("let b = 1;", "")), 1);
-        assert_eq!(run(toml("let a = 1;", "\n[[block]]\npage = \"gone.md\"\nn = 1\nstarts = \"x\"\ncomposed = true\n")), 1);
+        assert_eq!(
+            run(toml(
+                "let a = 1;",
+                "\n[[block]]\npage = \"gone.md\"\nn = 1\nstarts = \"x\"\ncomposed = true\n"
+            )),
+            1
+        );
         fs::write(root.join("src.rs"), "let b = 2;\n").unwrap();
         assert_eq!(run(toml("let a = 1;", "")), 1);
     }

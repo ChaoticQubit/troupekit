@@ -57,12 +57,15 @@ const STYLE: &str = r#"<style>
 }
 </style>"#;
 
-static H1: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)\A\s*<h1 id="(?P<id>[^"]+)"[^>]*>(?P<inner>.*?)</h1>"#).unwrap());
+static H1: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)\A\s*<h1 id="(?P<id>[^"]+)"[^>]*>(?P<inner>.*?)</h1>"#).unwrap()
+});
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
-static ENTITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]*);)").unwrap());
-static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[0-9]+\.[0-9]+\.[0-9]+\z").unwrap());
+static ENTITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"&(?:#([0-9]+);?|#[xX]([0-9a-fA-F]+);?|([A-Za-z][A-Za-z0-9]*);)").unwrap()
+});
+static VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[0-9]+\.[0-9]+\.[0-9]+\z").unwrap());
 
 /// One print-page chapter: its h1 id and its plain-text title.
 pub type Chapter = (String, String);
@@ -112,7 +115,11 @@ fn unescape(s: &str) -> Result<String, String> {
             }
             _ => unreachable!("ENTITY always captures one of its three groups"),
         };
-        out.push(code.filter(|&c| c != 0).and_then(char::from_u32).unwrap_or('\u{fffd}'));
+        out.push(
+            code.filter(|&c| c != 0)
+                .and_then(char::from_u32)
+                .unwrap_or('\u{fffd}'),
+        );
     }
     out.push_str(&s[last..]);
     Ok(out)
@@ -139,7 +146,10 @@ pub fn chapters(page: &str) -> Result<Vec<Chapter>, String> {
     let (start, end) = main_html(page)?;
     let mut body = &page[start..end];
     if body.contains(FRONT_START) {
-        let cut = body.find(FRONT_END).ok_or("front matter has no end marker")? + FRONT_END.len();
+        let cut = body
+            .find(FRONT_END)
+            .ok_or("front matter has no end marker")?
+            + FRONT_END.len();
         body = &body[cut..];
     }
     let mut out = Vec::new();
@@ -167,9 +177,16 @@ pub fn chapters(page: &str) -> Result<Vec<Chapter>, String> {
 fn front(version: &str, parts: &[(String, Vec<Chapter>)]) -> String {
     let mut toc = String::new();
     for (name, rows) in parts {
-        toc.push_str(&format!(r#"<p class="troupekit-toc-part">{}</p><ol>"#, escape(name)));
+        toc.push_str(&format!(
+            r#"<p class="troupekit-toc-part">{}</p><ol>"#,
+            escape(name)
+        ));
         for (i, t) in rows {
-            toc.push_str(&format!(r##"<li><a href="#{}">{}</a></li>"##, escape(i), escape(t)));
+            toc.push_str(&format!(
+                r##"<li><a href="#{}">{}</a></li>"##,
+                escape(i),
+                escape(t)
+            ));
         }
         toc.push_str("</ol>");
     }
@@ -194,9 +211,16 @@ fn front(version: &str, parts: &[(String, Vec<Chapter>)]) -> String {
 
 /// Groups chapters under the outline's sections. Input: outline rows and the
 /// print chapters in the same order. Output: (section, chapters) in book order.
-fn parts_of(rows: &[(String, String)], found: &[Chapter]) -> Result<Vec<(String, Vec<Chapter>)>, String> {
+fn parts_of(
+    rows: &[(String, String)],
+    found: &[Chapter],
+) -> Result<Vec<(String, Vec<Chapter>)>, String> {
     if rows.len() != found.len() {
-        return Err(format!("{} outline pages but {} print chapters", rows.len(), found.len()));
+        return Err(format!(
+            "{} outline pages but {} print chapters",
+            rows.len(),
+            found.len()
+        ));
     }
     let mut parts: Vec<(String, Vec<Chapter>)> = Vec::new();
     for ((section, _), chapter) in rows.iter().zip(found) {
@@ -205,13 +229,18 @@ fn parts_of(rows: &[(String, String)], found: &[Chapter]) -> Result<Vec<(String,
             _ => parts.push((section.clone(), vec![chapter.clone()])),
         }
     }
-    assert_eq!(parts.iter().map(|(_, c)| c.len()).sum::<usize>(), found.len());
+    assert_eq!(
+        parts.iter().map(|(_, c)| c.len()).sum::<usize>(),
+        found.len()
+    );
     Ok(parts)
 }
 
 /// Reads the workspace version. Input: the repo root. Output: e.g. "0.3.1".
 pub fn version_of(root: &Path) -> Result<String, String> {
-    let meta: toml::Table = read(&root.join("Cargo.toml"))?.parse().map_err(|e| format!("Cargo.toml: {e}"))?;
+    let meta: toml::Table = read(&root.join("Cargo.toml"))?
+        .parse()
+        .map_err(|e| format!("Cargo.toml: {e}"))?;
     let version = meta
         .get("workspace")
         .and_then(|w| w.get("package"))
@@ -235,9 +264,17 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         return Err("print.html already has front matter".into());
     }
     let found = chapters(&page)?;
-    let parts = parts_of(&convert::outline(&root.join("website/content/_outline.md"))?, &found)?;
+    let parts = parts_of(
+        &convert::outline(&root.join("website/content/_outline.md"))?,
+        &found,
+    )?;
     let (start, _) = main_html(&page)?;
-    let page = [&page[..start], &front(&version_of(root)?, &parts), &page[start..]].concat();
+    let page = [
+        &page[..start],
+        &front(&version_of(root)?, &parts),
+        &page[start..],
+    ]
+    .concat();
     write(&path, &page)?;
     let logo = root.join("assets/brand/logo-light.svg");
     fs::copy(&logo, out.join(LOGO)).map_err(|e| format!("{}: {e}", logo.display()))?;
@@ -261,8 +298,17 @@ mod tests {
     #[test]
     fn chapters_and_front_match_python() {
         let ch = chapters(&page()).unwrap();
-        assert_eq!(ch, vec![("a".into(), "A & B".into()), ("b".into(), "It's \"C\" <now>".into())]);
-        let parts = vec![("Start here".to_string(), vec![ch[0].clone()]), ("Guides".to_string(), vec![ch[1].clone()])];
+        assert_eq!(
+            ch,
+            vec![
+                ("a".into(), "A & B".into()),
+                ("b".into(), "It's \"C\" <now>".into())
+            ]
+        );
+        let parts = vec![
+            ("Start here".to_string(), vec![ch[0].clone()]),
+            ("Guides".to_string(), vec![ch[1].clone()]),
+        ];
         let html = front("0.3.1", &parts);
         assert_eq!(html.len(), 2315);
         let toc = &html[html.find(r#"<div class="troupekit-toc-parts">"#).unwrap()..];
@@ -278,21 +324,54 @@ mod tests {
 
     #[test]
     fn bad_pages_name_the_problem() {
-        assert_eq!(chapters("<main></main><main>").unwrap_err(), "print.html has one <main>");
-        assert_eq!(chapters("<main><p>hi</p></main>").unwrap_err(), "chapter does not open with an h1: '<p>hi</p>'");
-        assert_eq!(chapters("<main><h1 id=\"x\"> </h1></main>").unwrap_err(), "chapter x has an empty h1");
-        assert_eq!(chapters(&format!("<main><h1 id=\"x\">a</h1>{BREAK}<h1 id=\"x\">b</h1></main>")).unwrap_err(), "two chapters share an id");
-        assert_eq!(unescape("&hellip;").unwrap_err(), "unknown HTML entity &hellip;");
+        assert_eq!(
+            chapters("<main></main><main>").unwrap_err(),
+            "print.html has one <main>"
+        );
+        assert_eq!(
+            chapters("<main><p>hi</p></main>").unwrap_err(),
+            "chapter does not open with an h1: '<p>hi</p>'"
+        );
+        assert_eq!(
+            chapters("<main><h1 id=\"x\"> </h1></main>").unwrap_err(),
+            "chapter x has an empty h1"
+        );
+        assert_eq!(
+            chapters(&format!(
+                "<main><h1 id=\"x\">a</h1>{BREAK}<h1 id=\"x\">b</h1></main>"
+            ))
+            .unwrap_err(),
+            "two chapters share an id"
+        );
+        assert_eq!(
+            unescape("&hellip;").unwrap_err(),
+            "unknown HTML entity &hellip;"
+        );
         assert_eq!(unescape("R&D &#x41;&#66; &nbsp;").unwrap(), "R&D AB \u{a0}");
     }
 
     #[test]
     fn parts_follow_outline_sections() {
-        let rows: Vec<(String, String)> = [("S", "a.md"), ("S", "b.md"), ("G", "c.md")].iter().map(|(s, f)| (s.to_string(), f.to_string())).collect();
-        let found: Vec<Chapter> = ["a", "b", "c"].iter().map(|i| (i.to_string(), i.to_uppercase())).collect();
+        let rows: Vec<(String, String)> = [("S", "a.md"), ("S", "b.md"), ("G", "c.md")]
+            .iter()
+            .map(|(s, f)| (s.to_string(), f.to_string()))
+            .collect();
+        let found: Vec<Chapter> = ["a", "b", "c"]
+            .iter()
+            .map(|i| (i.to_string(), i.to_uppercase()))
+            .collect();
         let parts = parts_of(&rows, &found).unwrap();
-        assert_eq!(parts.iter().map(|(s, c)| (s.as_str(), c.len())).collect::<Vec<_>>(), vec![("S", 2), ("G", 1)]);
-        assert_eq!(parts_of(&rows[..2], &found).unwrap_err(), "2 outline pages but 3 print chapters");
+        assert_eq!(
+            parts
+                .iter()
+                .map(|(s, c)| (s.as_str(), c.len()))
+                .collect::<Vec<_>>(),
+            vec![("S", 2), ("G", 1)]
+        );
+        assert_eq!(
+            parts_of(&rows[..2], &found).unwrap_err(),
+            "2 outline pages but 3 print chapters"
+        );
     }
 
     #[test]

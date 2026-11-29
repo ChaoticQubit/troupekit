@@ -55,7 +55,11 @@ pub fn splitlines(s: &str) -> Vec<&str> {
 /// Python's `repr` of a str. Input: text. Output: the quoted literal Python
 /// prints, single quotes unless the text holds a single quote and no double.
 pub fn repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut out = String::with_capacity(s.len() + 2);
     out.push(quote);
     for c in s.chars() {
@@ -118,7 +122,10 @@ pub fn posix(path: &Path, base: &Path) -> Result<String, String> {
     let rel = path
         .strip_prefix(base)
         .map_err(|_| format!("{} is not under {}", path.display(), base.display()))?;
-    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
     Ok(parts.join("/"))
 }
 
@@ -128,7 +135,10 @@ mod tests {
 
     #[test]
     fn splitlines_matches_python() {
-        assert_eq!(splitlines("a\nb\r\nc\rd\u{0c}e\n"), vec!["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            splitlines("a\nb\r\nc\rd\u{0c}e\n"),
+            vec!["a", "b", "c", "d", "e"]
+        );
         assert_eq!(splitlines(""), Vec::<&str>::new());
         assert_eq!(splitlines("\n\nx"), vec!["", "", "x"]);
     }
@@ -146,7 +156,10 @@ mod tests {
     #[test]
     fn whitespace_matches_python() {
         assert_eq!(strip("\u{1c} x\u{a0}"), "x");
-        assert_eq!(split_ws(" a\u{3000}b  c ").collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(
+            split_ws(" a\u{3000}b  c ").collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
     }
 
     #[test]
@@ -158,7 +171,10 @@ mod tests {
         fs::write(dir.path().join("a-b/x.md"), "").unwrap();
         fs::write(dir.path().join("a/y.txt"), "").unwrap();
         let found = rglob(dir.path(), ".md").unwrap();
-        let rel: Vec<String> = found.iter().map(|p| posix(p, dir.path()).unwrap()).collect();
+        let rel: Vec<String> = found
+            .iter()
+            .map(|p| posix(p, dir.path()).unwrap())
+            .collect();
         assert_eq!(rel, vec!["a/x.md", "a-b/x.md"]);
     }
 }

@@ -10,8 +10,10 @@ use regex::Regex;
 use super::compat::{is_space, read, splitlines, strip};
 
 static ON_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^  ([a-z_]+):").unwrap());
-static RUN_WORKFLOWS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^    workflows: \[release\]$").unwrap());
-static RUN_TYPES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^    types: \[completed\]$").unwrap());
+static RUN_WORKFLOWS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^    workflows: \[release\]$").unwrap());
+static RUN_TYPES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^    types: \[completed\]$").unwrap());
 static DEPLOY_IF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^    if: (.+)$").unwrap());
 
 /// The lines under `key:` at an indent, up to the next key at that indent.
@@ -20,7 +22,9 @@ static DEPLOY_IF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^    if: (
 fn block(text: &str, key: &str, indent: usize) -> String {
     let lines = splitlines(text);
     let head = format!("{}{key}:", " ".repeat(indent));
-    let Some(start) = lines.iter().position(|l| *l == head) else { return String::new() };
+    let Some(start) = lines.iter().position(|l| *l == head) else {
+        return String::new();
+    };
     let mut out = Vec::new();
     for l in &lines[start + 1..] {
         let lead = l.chars().take_while(|&c| is_space(c)).count();
@@ -40,19 +44,33 @@ fn at(hay: &str, needle: &str) -> i64 {
 /// Checks every rule docs.yml must keep. Input: its text. Output: (ok, message) per rule.
 fn rules(text: &str) -> Vec<(bool, &'static str)> {
     let on = block(text, "on", 0);
-    let keys: Vec<&str> = ON_KEY.captures_iter(&on).filter_map(|m| m.get(1)).map(|m| m.as_str()).collect();
+    let keys: Vec<&str> = ON_KEY
+        .captures_iter(&on)
+        .filter_map(|m| m.get(1))
+        .map(|m| m.as_str())
+        .collect();
     let count = |k: &str| keys.iter().filter(|x| **x == k).count();
     let run = block(&on, "workflow_run", 2);
     let jobs = block(text, "jobs", 0);
     let deploy = block(&jobs, "deploy", 2);
-    let cond = DEPLOY_IF.captures(&deploy).and_then(|m| m.get(1)).map_or("", |m| m.as_str());
+    let cond = DEPLOY_IF
+        .captures(&deploy)
+        .and_then(|m| m.get(1))
+        .map_or("", |m| m.as_str());
     let build = block(&jobs, "build", 2);
     let seo = at(&build, "run: cargo xtask seo .\n");
     let seo_check = at(&build, "run: cargo xtask seo . --check");
     let links = at(&build, "uses: lycheeverse/lychee-action@");
     let upload = at(&build, "uses: actions/upload-pages-artifact@");
     let steps = block(&build, "steps", 4);
-    let order: Vec<i64> = ["cargo xtask pdf-front", "--print-to-pdf", "cargo xtask pdf-check"].iter().map(|k| at(&steps, k)).collect();
+    let order: Vec<i64> = [
+        "cargo xtask pdf-front",
+        "--print-to-pdf",
+        "cargo xtask pdf-check",
+    ]
+    .iter()
+    .map(|k| at(&steps, k))
+    .collect();
     let conc = block(text, "concurrency", 0);
     vec![
         (!keys.contains(&"push"), "no push trigger: a push to main runs before the tag and the publish"),
@@ -83,7 +101,11 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
 pub fn main(args: &[String]) -> Result<u8, String> {
     let root = Path::new(args.first().map_or(".", String::as_str));
     let text = read(&root.join(".github/workflows/docs.yml"))?;
-    let bad: Vec<&str> = rules(&text).into_iter().filter(|(ok, _)| !ok).map(|(_, m)| m).collect();
+    let bad: Vec<&str> = rules(&text)
+        .into_iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, m)| m)
+        .collect();
     for m in &bad {
         println!("FAIL: {m}");
     }
@@ -101,7 +123,11 @@ mod tests {
     const DOCS_YML: &str = include_str!("../../../.github/workflows/docs.yml");
 
     fn failures(text: &str) -> Vec<&'static str> {
-        rules(text).into_iter().filter(|(ok, _)| !ok).map(|(_, m)| m).collect()
+        rules(text)
+            .into_iter()
+            .filter(|(ok, _)| !ok)
+            .map(|(_, m)| m)
+            .collect()
     }
 
     #[test]
@@ -112,11 +138,20 @@ mod tests {
     #[test]
     fn each_broken_rule_is_reported() {
         let push = DOCS_YML.replacen("on:\n", "on:\n  push:\n", 1);
-        assert_eq!(failures(&push), vec!["no push trigger: a push to main runs before the tag and the publish"]);
+        assert_eq!(
+            failures(&push),
+            vec!["no push trigger: a push to main runs before the tag and the publish"]
+        );
         let python = DOCS_YML.replacen("cargo xtask samples", "python3 check_samples.py", 1);
         assert_eq!(failures(&python), vec!["the docs workflow runs no Python"]);
         let unordered = DOCS_YML.replacen("cargo xtask pdf-front .", "true", 1);
-        assert_eq!(failures(&unordered), vec!["the PDF gets its cover and contents page", "cover, then PDF, then the PDF check"]);
+        assert_eq!(
+            failures(&unordered),
+            vec![
+                "the PDF gets its cover and contents page",
+                "cover, then PDF, then the PDF check"
+            ]
+        );
         assert!(failures("").len() > 10);
     }
 

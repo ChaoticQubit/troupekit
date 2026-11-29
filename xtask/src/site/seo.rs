@@ -19,7 +19,10 @@ static LOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<loc>([^<]+)</loc>")
 /// Python's `xml.sax.saxutils.escape`. Input: text and whether to escape
 /// double quotes too. Output: the escaped text.
 fn escape(s: &str, quote: bool) -> String {
-    let out = s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let out = s
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     if quote {
         out.replace('"', "&quot;")
     } else {
@@ -33,7 +36,11 @@ fn url_of(rel: &str) -> Result<String, String> {
     if !rel.ends_with(".html") || rel.starts_with('/') {
         return Err(rel.to_string());
     }
-    Ok(if rel == "index.html" { BASE.to_string() } else { format!("{BASE}{rel}") })
+    Ok(if rel == "index.html" {
+        BASE.to_string()
+    } else {
+        format!("{BASE}{rel}")
+    })
 }
 
 /// The pages mdBook built from the converted source. Input: repo root.
@@ -89,7 +96,10 @@ fn add_head(path: &Path, url: &str) -> Result<(), String> {
 
 /// Builds sitemap.xml. Input: the page URLs. Output: the XML text.
 fn sitemap(urls: &[String]) -> String {
-    let rows: String = urls.iter().map(|u| format!("  <url><loc>{}</loc></url>\n", escape(u, false))).collect();
+    let rows: String = urls
+        .iter()
+        .map(|u| format!("  <url><loc>{}</loc></url>\n", escape(u, false)))
+        .collect();
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{rows}</urlset>\n")
 }
 
@@ -112,7 +122,10 @@ fn write_mode(root: &Path) -> Result<u8, String> {
         return Err("two pages share a URL".into());
     }
     write(&html.join("sitemap.xml"), &sitemap(&urls))?;
-    write(&html.join("robots.txt"), &format!("User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n"))?;
+    write(
+        &html.join("robots.txt"),
+        &format!("User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n"),
+    )?;
     println!("sitemap.xml lists {} pages", urls.len());
     Ok(0)
 }
@@ -127,7 +140,11 @@ fn check_mode(root: &Path) -> Result<u8, String> {
         return Ok(1);
     }
     let text = read(&smap)?;
-    let listed: HashSet<&str> = LOC.captures_iter(&text).filter_map(|m| m.get(1)).map(|m| m.as_str()).collect();
+    let listed: HashSet<&str> = LOC
+        .captures_iter(&text)
+        .filter_map(|m| m.get(1))
+        .map(|m| m.as_str())
+        .collect();
     let mut bad = Vec::new();
     let pages = built_pages(&html)?;
     for rel in &pages {
@@ -177,7 +194,10 @@ mod tests {
             "<link rel=\"canonical\" href=\"https://chaoticqubit.github.io/troupekit/concepts/tools.html\">\n<meta property=\"og:url\" content=\"https://chaoticqubit.github.io/troupekit/concepts/tools.html\">\n"
         );
         assert_eq!(tag("https://x/a&\"b.html"), "<link rel=\"canonical\" href=\"https://x/a&amp;&quot;b.html\">\n<meta property=\"og:url\" content=\"https://x/a&amp;&quot;b.html\">\n");
-        let urls = vec![url_of("index.html").unwrap(), "https://x/a&b<c>.html".to_string()];
+        let urls = vec![
+            url_of("index.html").unwrap(),
+            "https://x/a&b<c>.html".to_string(),
+        ];
         assert_eq!(
             sitemap(&urls),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://chaoticqubit.github.io/troupekit/</loc></url>\n  <url><loc>https://x/a&amp;b&lt;c&gt;.html</loc></url>\n</urlset>\n"
@@ -196,14 +216,20 @@ mod tests {
         fs::create_dir_all(html.join("c")).unwrap();
         for rel in ["index", "c/a"] {
             fs::write(src.join(format!("{rel}.md")), "# x").unwrap();
-            fs::write(html.join(format!("{rel}.html")), "<html><head></head></html>").unwrap();
+            fs::write(
+                html.join(format!("{rel}.html")),
+                "<html><head></head></html>",
+            )
+            .unwrap();
         }
         fs::write(src.join("SUMMARY.md"), "").unwrap();
         fs::write(html.join("print.html"), "").unwrap();
         let r = root.display().to_string();
         assert_eq!(main(&[r.clone()]).unwrap(), 0);
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
-        assert!(main(&[r.clone()]).unwrap_err().ends_with("already has a canonical link"));
+        assert!(main(&[r.clone()])
+            .unwrap_err()
+            .ends_with("already has a canonical link"));
         fs::write(html.join("c/b.html"), "<head></head>").unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         assert_eq!(main(&[r, "--chek".into()]).unwrap_err(), "--chek");

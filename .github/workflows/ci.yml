@@ -263,7 +263,7 @@ jobs:
       - name: build workspace for ios
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build --workspace --exclude troupekit-cli --locked --target aarch64-apple-ios
+        run: bash scripts/no-warnings.sh cargo build --workspace --exclude troupekit-cli --exclude xtask --locked --target aarch64-apple-ios
       - name: build ios without the TLS stack
         if: ${{ !cancelled() }}
         shell: bash
