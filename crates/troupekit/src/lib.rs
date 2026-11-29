@@ -9,6 +9,7 @@ pub use troupekit_core as core;
 pub use troupekit_graph as graph;
 pub use troupekit_host as host;
 pub use troupekit_providers as providers;
+pub use troupekit_tools as tools;
 pub use troupekit_trace as trace;
 #[cfg(feature = "local")]
 pub use troupekit_local as local;
@@ -18,8 +19,11 @@ pub use troupekit_kit::__private;
 #[cfg(feature = "kit")]
 pub use troupekit_kit::{
     agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Graph, GraphReport, Input,
-    IntoToolOutput, Json, KitError, Laws, RunOutcome, Storage, Tool, ToolContext, ToolOutput,
+    IntoToolOutput, Json, KitError, Laws, Progress, RunOutcome, RunStream, Storage, StreamSettings,
+    Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES, MAX_STEPS_PER_WINDOW,
 };
+#[cfg(feature = "local")]
+pub use troupekit_kit::LocalChoice;
 #[cfg(feature = "knowledge")]
 pub use troupekit_kit::{knowledge, AgentMemory, Knowledge};
 
