@@ -10,6 +10,21 @@ const MARKER: &str = "E2E_DURABLE_MARKER";
 const OUT: &str = "E2E_DURABLE_OUT";
 const GATE: &str = "E2E_DURABLE_GATE";
 const STAMP: &str = "E2E_DURABLE_STAMP";
+const LOCAL: &str = "E2E_DURABLE_LOCAL";
+
+/// Puts the draft agent on the device model at `path`.
+/// Input: the agent and the GGUF. Output: the agent.
+#[cfg(feature = "local")]
+fn local_draft(agent: Agent, path: PathBuf) -> Agent {
+    agent.max_tokens(48).local(path)
+}
+
+/// Without feature `local` no worker is started with `E2E_DURABLE_LOCAL`.
+/// Input: the agent and the path. Output: never returns.
+#[cfg(not(feature = "local"))]
+fn local_draft(_agent: Agent, _path: PathBuf) -> Agent {
+    unreachable!("E2E_DURABLE_LOCAL needs feature local")
+}
 const DEADLINE: Duration = Duration::from_secs(180);
 
 /// Appends one line to the stamp file and passes the input on, so the
@@ -50,12 +65,16 @@ fn seal(keep: String) -> String {
 /// Builds the graph a developer would write for a durable pipeline:
 /// `note` stamps, a model drafts, step `keep` (tool `hold`) passes the
 /// draft on and `seal` wraps it, all saved to one SQLite file.
+/// The draft agent runs on the GGUF named by `E2E_DURABLE_LOCAL` when it
+/// is set, else on the cloud model.
 /// Input: the file and the spend. Output: the graph.
 fn pipeline(db: &Path, spend: &Spend) -> Graph {
-    let draft = ANTHROPIC.agent(
-        Agent::new("draft").instructions("Write one short sentence about the sea. No preamble."),
-        spend,
-    );
+    let writer =
+        Agent::new("draft").instructions("Write one short sentence about the sea. No preamble.");
+    let draft = match std::env::var_os(LOCAL) {
+        Some(path) => local_draft(writer, PathBuf::from(path)),
+        None => ANTHROPIC.agent(writer, spend),
+    };
     Graph::new("durable")
         .step("note", stamp)
         .agent("draft", draft)
@@ -92,13 +111,47 @@ async fn killed_graph_resumes_in_a_new_process() {
     if !ANTHROPIC.ready() {
         return row.skip();
     }
-    let spend = Spend::open().await;
+    kill_then_resume(&Spend::open().await, None).await;
+}
+
+#[cfg(feature = "local")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_local_graph_resumes_in_a_new_process() {
+    let row = row!(
+        "graph.kill_resume",
+        "durable::killed_local_graph_resumes_in_a_new_process",
+        Mode::Offline
+    );
+    let path = std::env::var_os("TROUPEKIT_TEST_GGUF")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    if !crate::harness::ready(
+        "gguf",
+        path.is_some(),
+        "TROUPEKIT_TEST_GGUF is not set: run scripts/fetch-test-model.sh",
+    ) {
+        return row.skip();
+    }
+    kill_then_resume(&Spend::open().await, path).await;
+}
+
+/// Starts the durable pipeline in one worker, kills it inside `hold`,
+/// resumes it in a second worker and checks the run went on from the
+/// saved draft. Input: the spend and the GGUF for the draft agent, if
+/// local. Output: none; panics on a broken resume.
+async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = dir.path().join("durable.db");
     let marker = dir.path().join("marker");
     let out = dir.path().join("out");
     let stamps = dir.path().join("stamps");
-    let mut first = child("durable::durable_worker", "durable-first", &spend)
+    let mut first = child("durable::durable_worker", "durable-first", spend);
+    let mut second = child("durable::durable_worker", "durable-second", spend);
+    if let Some(path) = &local {
+        first.env(LOCAL, path);
+        second.env(LOCAL, path);
+    }
+    let mut first = first
         .env(DB, &db)
         .env(MARKER, &marker)
         .env(OUT, &out)
@@ -112,7 +165,7 @@ async fn killed_graph_resumes_in_a_new_process() {
     assert!(inside, "the first worker never reached `hold`");
     let run_id = std::fs::read_to_string(&out).expect("the first worker saved its run id");
     std::fs::remove_file(&out).expect("clear the out file");
-    let status = child("durable::durable_worker", "durable-second", &spend)
+    let status = second
         .env(DB, &db)
         .env(OUT, &out)
         .env(STAMP, &stamps)
