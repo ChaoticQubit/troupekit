@@ -1,7 +1,7 @@
 use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
-use crate::status::{bad_request, decode_error, status_error};
+use crate::status::{bad_request, decode_error, redacted_status_error};
 use crate::transport::{read_body, HttpRequest, Transport};
 use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
 use async_trait::async_trait;
@@ -194,9 +194,13 @@ impl HttpModel {
     /// replaced by `[redacted]`, since error bodies can echo the request.
     /// Input: status, headers and body. Output: the error.
     fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
-        let mut err = status_error(status, headers, body);
-        if let Some(key) = self.key.as_ref().map(Secret::expose).filter(|k| !k.is_empty()) {
-            err.message = err.message.replace(key, "[redacted]");
+        let key = self
+            .key
+            .as_ref()
+            .map(Secret::expose)
+            .filter(|k| !k.is_empty());
+        let err = redacted_status_error(status, headers, body, key);
+        if let Some(key) = key {
             assert!(!err.message.contains(key) || "[redacted]".contains(key));
         }
         err
