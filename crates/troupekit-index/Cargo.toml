@@ -7,8 +7,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["vector-search", "hnsw", "quantization", "embeddings", "ann"]
+categories = ["data-structures", "algorithms"]
 rust-version.workspace = true
 autotests = false
 

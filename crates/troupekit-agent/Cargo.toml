@@ -1,14 +1,14 @@
 [package]
 name = "troupekit-agent"
-description = "Persona TOML agents for the Troupekit agent framework: loader, checkpointable run state machine, typed output, evals and budgets."
+description = "Persona TOML agents for the Troupekit LLM agent framework: loader, checkpointable run state machine, typed output, evals and budgets."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "persona", "toml", "evals"]
+categories = ["asynchronous", "development-tools"]
 rust-version.workspace = true
 autotests = false
 

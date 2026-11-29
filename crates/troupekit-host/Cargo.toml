@@ -7,8 +7,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["job-queue", "workflow", "serverless", "llm", "agents"]
+categories = ["asynchronous"]
 rust-version.workspace = true
 autotests = false
 

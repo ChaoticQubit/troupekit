@@ -1,14 +1,14 @@
 [package]
 name = "troupekit-local"
-description = "On-device models for the Troupekit agent framework: the LocalModel trait, model catalog and llama.cpp."
+description = "On-device models for the Troupekit LLM agent framework: the LocalModel trait, model catalog and llama.cpp."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "llama-cpp", "gguf", "on-device", "local-llm"]
+categories = ["asynchronous"]
 rust-version.workspace = true
 autotests = false
 

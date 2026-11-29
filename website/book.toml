@@ -1,6 +1,6 @@
 [book]
-title = "Troupekit Documentation"
-description = "Troupekit 0.3, a Rust framework for building LLM agents from persona TOML files."
+title = "Troupekit: Rust framework for LLM agents"
+description = "Troupekit is an open-source Rust framework for LLM agents that run inside your own program, with tools, memory, document search and graph workflows that survive a restart."
 language = "en"
 src = "build/src"
 
@@ -15,4 +15,4 @@ smart-punctuation = false
 additional-css = ["assets/rust-dark.css"]
 additional-js = ["assets/troupekit.js"]
 git-repository-url = "https://github.com/ChaoticQubit/troupekit"
-site-url = "/troupekit/"
+site-url = "https://chaoticqubit.github.io/troupekit/"

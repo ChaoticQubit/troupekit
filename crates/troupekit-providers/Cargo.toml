@@ -1,14 +1,14 @@
 [package]
 name = "troupekit-providers"
-description = "Model providers for the Troupekit agent framework: wire protocols, catalog, transports and middleware."
+description = "Model providers for the Troupekit LLM agent framework: wire protocols, catalog, transports and middleware."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "openai", "anthropic", "gemini", "ai"]
+categories = ["api-bindings", "web-programming::http-client"]
 rust-version.workspace = true
 autotests = false
 
