@@ -404,12 +404,11 @@ impl RoutedModel {
         owed.get(key).copied().unwrap_or_default()
     }
 
-    /// Parks one remote reply's `usage` under today's key, writes the
-    /// parked totals to the ledger, then releases `held`, all under the
-    /// admission lock, so an admission sees the charge or the reservation.
-    /// Reads count parked spend until its write succeeds.
+    /// Parks one remote reply's `usage` under today's key before any await,
+    /// so a cancelled call never drops it, then writes the parked totals and
+    /// releases `held` under the admission lock, so an admission sees the
+    /// charge or the reservation. Reads count parked spend until written.
     async fn charge(&self, usage: Usage, held: Reservation<'_>) {
-        let _admit = self.shared.admit.lock().await;
         let key = self.day_key();
         *self
             .shared
@@ -418,6 +417,7 @@ impl RoutedModel {
             .unwrap_or_else(|p| p.into_inner())
             .entry(key)
             .or_default() += usage;
+        let _admit = self.shared.admit.lock().await;
         self.flush().await;
         drop(held);
     }
