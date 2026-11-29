@@ -37,7 +37,9 @@ pub trait LocalModel: Send + Sync {
     /// Generates from a token prompt, calling `on_token` with each piece
     /// of text; `Flow::Stop` ends the run. Stops at end of text, the
     /// token limit, a stop string or the cancel flag in `params`.
-    /// Output: the `Generation`, or `ContextFull` before decoding.
+    /// Output: the `Generation`, or `ContextFull`: either the prompt is
+    /// refused before decoding, or the context fills mid-run, after
+    /// `on_token` has already seen part of the reply.
     fn generate(
         &self,
         prompt: &[u32],
