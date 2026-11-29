@@ -277,7 +277,9 @@ fn end_of_text_is_left_out_of_the_confidence_mean() {
     let model = load();
     let p = prompt(&model, "Say hi.");
     let ended = model
-        .generate(&p, &greedy(64).with_confidence(true), &mut |_| Flow::Continue)
+        .generate(&p, &greedy(64).with_confidence(true), &mut |_| {
+            Flow::Continue
+        })
         .expect("generates");
     assert_eq!(ended.stop(), GenStop::EndOfText, "pick a prompt that ends");
     assert!(ended.tokens() > 0);
@@ -291,7 +293,10 @@ fn end_of_text_is_left_out_of_the_confidence_mean() {
         .expect("generates");
     assert_eq!(capped.stop(), GenStop::MaxTokens);
     assert_eq!(capped.text(), ended.text());
-    let (a, b) = (ended.mean_logprob().unwrap(), capped.mean_logprob().unwrap());
+    let (a, b) = (
+        ended.mean_logprob().unwrap(),
+        capped.mean_logprob().unwrap(),
+    );
     assert!((a - b).abs() < 1e-4, "EOG counted in the mean: {a} vs {b}");
 }
 
@@ -340,7 +345,9 @@ fn model_call_from_its_own_token_callback_is_refused_not_deadlocked() {
     let (nested, after) = rx
         .recv_timeout(std::time::Duration::from_secs(120))
         .expect("a nested call must not deadlock");
-    let err = nested.expect("callback ran").expect_err("nested call refused");
+    let err = nested
+        .expect("callback ran")
+        .expect_err("nested call refused");
     assert!(matches!(err, LocalError::Unsupported(_)), "{err:?}");
     assert!(err.to_string().contains("token callback"), "{err}");
     assert!(after, "the model works again once generate returns");
@@ -360,7 +367,9 @@ fn pooled_embedding_gguf_gives_meaningful_vectors() {
         .unwrap_or_else(|| panic!("TROUPEKIT_TEST_EMBED_GGUF is not set: {FETCH_EMBED}"));
     let model = LlamaModel::load(
         &path,
-        LlamaSettings::default().with_context(512).with_embeddings(true),
+        LlamaSettings::default()
+            .with_context(512)
+            .with_embeddings(true),
     )
     .expect("embedding GGUF loads");
     let texts = [
@@ -374,7 +383,10 @@ fn pooled_embedding_gguf_gives_meaningful_vectors() {
         let norm = cosine(row, row).sqrt();
         assert!((norm - 1.0).abs() < 1e-3, "not a unit vector: {norm}");
     }
-    assert!((cosine(&v[0], &v[3]) - 1.0).abs() < 1e-4, "same text, same vector");
+    assert!(
+        (cosine(&v[0], &v[3]) - 1.0).abs() < 1e-4,
+        "same text, same vector"
+    );
     assert!(
         cosine(&v[0], &v[1]) > cosine(&v[0], &v[2]),
         "a paraphrase must be closer than an unrelated text"
