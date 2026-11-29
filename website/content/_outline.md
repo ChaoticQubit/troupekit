@@ -54,6 +54,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Your first agent | `course/first-agent.md` | `crates/troupekit/examples/course_first_agent.rs` |
 | Tools | `course/tools.md` | `crates/troupekit/examples/course_tools.rs` |
 | Spend limits | `course/spend-limits.md` | `crates/troupekit/examples/course_spend_cap.rs` |
+| Memory | `course/memory.md` | `crates/troupekit/examples/course_memory.rs` |
 
 ## Reference
 

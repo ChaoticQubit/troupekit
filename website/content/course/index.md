@@ -29,5 +29,6 @@ and run any lesson from a clone of the repository with `cargo run -p troupekit -
 | Beginner | [Your first agent](first-agent.md) | an agent you build once and run many times |
 | Beginner | [Tools](tools.md) | an agent that looks things up instead of guessing |
 | Beginner | [Spend limits](spend-limits.md) | an agent that stops before it overspends |
+| Intermediate | [Memory](memory.md) | an agent that remembers each user across restarts |
 
-More lessons follow: memory, knowledge, graphs, tracing, runs that survive a kill, budgets shared across runs, and then whole applications.
+More lessons follow: runs that survive a kill, budgets shared across runs, and then whole applications.

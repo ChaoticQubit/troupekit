@@ -345,3 +345,27 @@ page = "course/spend-limits.md"
 n = 3
 starts = "Err(KitError::Paused { run_id, reason }) => {"
 files = ["crates/troupekit/examples/course_spend_cap.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 1
+starts = "async fn concierge(db: &Path, user: &str, session: &str) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 2
+starts = "let monday = concierge(&db, \"ada\", \"monday\").await?;"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 3
+starts = "let question = \"Plan dinner and the flight for my trip to Lisbon on Friday.\";"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 4
+starts = "let bob = concierge(&db, \"bob\", \"tuesday\").await?;"
+files = ["crates/troupekit/examples/course_memory.rs"]

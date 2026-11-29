@@ -63,3 +63,5 @@ The first line should say the run paused on the `call` limit. The second should 
 Set `max_tokens` to what the answer really needs. It is the number the worst case is built on, so a generous default makes your caps bite sooner than you expect. And treat the cap as a fence, not a forecast: the real cost of the second run is far below its estimate, and that is the point.
 
 Limits come in two more layers, `scope` and `user`, which count spend across many runs. They need a record of past spend that survives a restart, and they get their own lesson later in the course.
+
+Next: [Memory](memory.md).
