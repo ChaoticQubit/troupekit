@@ -153,7 +153,9 @@ pub(crate) fn value(name: &str, value: Value, policy: &Policy<'_>) -> (Clean, bo
 /// and fragment are dropped. The text is first cleaned as URL parsers do
 /// (C0 controls and spaces trimmed at both ends, tab, LF and CR removed),
 /// then reduced until a further pass changes nothing, so no reading of
-/// the result holds userinfo. Use it for every URL written to a trace.
+/// the result holds userinfo. A malformed authority, such as a password
+/// cut by `/`, `?` or `#` before its `@`, becomes `[redacted]` with the
+/// path dropped. Use it for every URL written to a trace.
 pub fn url_for_trace(url: &str) -> String {
     let mut out: String = url
         .trim_matches(|c: char| c <= ' ')
@@ -162,7 +164,7 @@ pub fn url_for_trace(url: &str) -> String {
         .collect();
     loop {
         let next = reduce_once(&out);
-        assert!(next.len() <= out.len() + 1);
+        assert!(next.len() <= out.len() + REDACTED.len());
         if next == out {
             break;
         }
@@ -190,7 +192,31 @@ fn reduce_once(url: &str) -> String {
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
+    let cut_userinfo = match port_of(host) {
+        None => true,
+        Some(port) => !port.is_empty() && path.contains('@'),
+    };
+    if cut_userinfo {
+        return format!("{scheme}{lead}{REDACTED}");
+    }
     format!("{scheme}{lead}{host}{path}")
+}
+
+/// Returns the port text of `host` when it reads as a host with an
+/// optional port: a bracketed IPv6 literal or text without `:`, then at
+/// most one `:` and digits (empty when there is no port). `None` means a
+/// cut userinfo, such as `user:pa` from `user:pa?ss@host`.
+/// Input: the authority after its last `@`. Output: the port or `None`.
+fn port_of(host: &str) -> Option<&str> {
+    let rest = match host.strip_prefix('[') {
+        Some(inner) => inner.split_once(']')?.1,
+        None => host.find(':').map_or("", |at| &host[at..]),
+    };
+    if rest.is_empty() {
+        return Some("");
+    }
+    let port = rest.strip_prefix(':')?;
+    port.bytes().all(|b| b.is_ascii_digit()).then_some(port)
 }
 
 /// Splits `url` into `scheme:` and the rest when it starts with a scheme

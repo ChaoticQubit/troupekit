@@ -183,6 +183,13 @@ fn url_for_trace_drops_query_and_userinfo() {
         ("\nhttps://user:pw@host/", "https://host/"),
         ("user@a:/b@c/d", "a://c/d"),
         ("", ""),
+        ("https://user:pa?ss@host/x", "https://[redacted]"),
+        ("https://user:pa#ss@host/x", "https://[redacted]"),
+        ("https://user:pa/ss@host/x", "https://[redacted]"),
+        ("https://user:12/ss@host/x", "https://[redacted]"),
+        ("https://[::1]:8080/v1", "https://[::1]:8080/v1"),
+        ("https://example.com:/v1", "https://example.com:/v1"),
+        ("https://registry.example.com/@scope/pkg", "https://registry.example.com/@scope/pkg"),
     ];
     for (input, expected) in cases {
         assert_eq!(url_for_trace(input), expected, "{input}");
