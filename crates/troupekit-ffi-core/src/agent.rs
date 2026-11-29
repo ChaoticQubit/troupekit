@@ -100,9 +100,9 @@ impl AgentBuilder {
         }
     }
 
-    /// Starts a builder for an agent named `name`: lowercase letters,
-    /// digits and `_`. Input: the name. Output: a new builder.
-    /// The name keys the agent in graphs and events.
+    /// Starts a builder for an agent named `name`: 1 to 64 lowercase
+    /// letters, digits and `-`, not starting with `-`; `build` checks it.
+    /// Output: a new builder. The name keys the agent in graphs and events.
     pub fn new(name: String) -> Arc<Self> {
         AgentBuilder::start("name", &name, || Agent::new(name.clone()))
     }
