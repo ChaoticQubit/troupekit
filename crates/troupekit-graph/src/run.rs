@@ -257,11 +257,21 @@ const CHILD_NODE: &str = "#child";
 /// branch and below the seq writes, which count down from `u32::MAX`.
 const CHILD_BRANCH: u32 = 1 << 31;
 
-/// The value of a `CHILD_NODE` write: the run id of the child made.
+/// The value of a `CHILD_NODE` write: the subflow node and the child
+/// count the child was made with, from which `restore` derives its id,
+/// so a write can only name a child this run would make; `restore` skips
+/// one that names any other.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MadeChild {
-    run: RunId,
+    node: String,
+    nth: u64,
+}
+
+/// Returns the run id of the child that run `parent` makes at subflow
+/// node `node` with child count `nth`.
+fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:child:{nth}"))
 }
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
@@ -1362,7 +1372,11 @@ impl GraphRun {
                 }
                 if w.node() == CHILD_NODE {
                     let child: MadeChild = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
-                    made.insert(child.run);
+                    let subflow = matches!(run.flow_kind(&child.node), Some(FlowKind::Flow { .. }));
+                    let ahead = child.nth.checked_sub(run.children).is_some_and(|d| d < CHILD_STRIDE);
+                    if subflow && ahead {
+                        made.insert(child_id(run_id, &child.node, child.nth));
+                    }
                     continue;
                 }
                 let (slot, finished, _) = decode_kept(&w).map_err(bad)?;
@@ -1621,22 +1635,25 @@ impl GraphRun {
                 _ => None,
             })
             .collect();
+        let base = self.children;
         let settled = self.settle(io).await;
         self.child_ids(true, seen);
         if let (Ok(false), Some(store)) = (&settled, store) {
-            let (run_id, step) = (self.run_id, self.steps);
-            let mut nth: u32 = 0;
+            let (run_id, step, made) = (self.run_id, self.steps, base..self.children);
             for b in &mut self.branches {
                 if let At::Flow { run: child } = &mut b.at {
-                    if !had.contains(&child.run_id) {
-                        let branch = CHILD_BRANCH
-                            .checked_add(nth)
-                            .ok_or_else(|| GraphError::Checkpoint(format!("step {step} made too many child runs")))?;
-                        let value = serde_json::to_value(MadeChild { run: child.run_id }).expect("a child id serializes");
-                        let _kept = store.save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value)).await?;
-                        nth += 1;
-                        mark_child(child, &b.node, store, true).await?;
+                    if had.contains(&child.run_id) {
+                        continue;
                     }
+                    let nth = made
+                        .clone()
+                        .find(|n| child_id(run_id, &b.node, *n) == child.run_id)
+                        .expect("a child the settle made has an id from its count");
+                    let offset = u32::try_from(nth - base).ok().and_then(|o| CHILD_BRANCH.checked_add(o));
+                    let branch = offset.ok_or_else(|| GraphError::Checkpoint(format!("step {step} made too many child runs")))?;
+                    let value = serde_json::to_value(MadeChild { node: b.node.clone(), nth }).expect("a child write serializes");
+                    let _kept = store.save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value)).await?;
+                    mark_child(child, &b.node, store, true).await?;
                 }
             }
         }
@@ -2510,7 +2527,7 @@ impl GraphRun {
                         None => node_limits(&self.limits, self.usage().cost_usd_micros, None, None),
                     };
                     let mut child = GraphRun::start_child(child, input, limits, io).await.map_err(|e| fail(e.to_string()))?;
-                    child.run_id = RunId::derived(self.run_id, &format!("{}:child:{}", node.id, self.children));
+                    child.run_id = child_id(self.run_id, &node.id, self.children);
                     self.children = self.children.checked_add(1).ok_or_else(|| fail("the run made too many child runs".into()))?;
                     self.branches[i].at = At::Flow { run: Box::new(child) };
                     changed = true;
