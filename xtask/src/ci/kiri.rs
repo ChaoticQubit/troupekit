@@ -5,7 +5,7 @@
 
 use std::process::{Command, Stdio};
 
-use super::{code, fail, quiet_ok, repo_root, run, sha256};
+use super::{code, quiet_ok, repo_root, run, sha256};
 
 /// Runs the command. Input: the command for the container. Output: the
 /// container's exit code.
@@ -45,7 +45,7 @@ fn kiri(args: &[String]) -> Result<(), u8> {
     {
         use std::os::unix::process::CommandExt;
         let e = cmd.exec();
-        Err(fail(127, &format!("kiri: {e}")))
+        Err(super::fail(127, &format!("kiri: {e}")))
     }
     #[cfg(not(unix))]
     run(&mut cmd)
