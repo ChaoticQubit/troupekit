@@ -41,6 +41,11 @@ def rules(text):
     build = block(block(text, "jobs", 0), "build", 2)
     yield "ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}" in build, "build checks out main on workflow_run, not the tag"
     yield "github.event.workflow_run.conclusion == 'success'" in build, "build skips a failed release"
+    seo = build.find("run: python3 website/tools/seo_pages.py .\n")
+    seo_check = build.find("run: python3 website/tools/seo_pages.py . --check")
+    links = build.find("uses: lycheeverse/lychee-action@")
+    upload = build.find("uses: actions/upload-pages-artifact@")
+    yield -1 < links < seo < seo_check < upload, "sitemap and canonical step, then its check, after the link check and before the upload"
     conc = block(text, "concurrency", 0)
     yield "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in conc, "only pull_request runs cancel each other"
 
