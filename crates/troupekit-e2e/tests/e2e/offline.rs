@@ -1,4 +1,4 @@
-use crate::harness::{ready, Mode};
+use crate::harness::{ready, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -153,6 +153,10 @@ async fn route_falls_back_to_local_when_offline() {
     let Some(path) = gguf(CHAT) else {
         return row.skip();
     };
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
     let policy = RoutePolicy::parse(
         "office.toml",
         "name = \"office\"\ndefault = \"cloud\"\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n",
@@ -160,10 +164,9 @@ async fn route_falls_back_to_local_when_offline() {
     .expect("policy");
     let network = NetworkState::new();
     network.set(Some(false));
-    let outcome = Agent::new("router")
-        .instructions("Reply with one short greeting.")
-        .model("anthropic/claude-haiku-5-5")
-        .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
+    let router = Agent::new("router").instructions("Reply with one short greeting.");
+    let outcome = ANTHROPIC
+        .agent(router, &spend)
         .max_tokens(32)
         .local(path)
         .route(policy)

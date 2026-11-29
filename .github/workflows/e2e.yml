@@ -78,9 +78,15 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           touch "$E2E_RESULTS"
-          jq -s --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
+          ledger=$(python3 -c 'import os, sqlite3, sys
+          path = os.environ["E2E_SPEND_DB"]
+          if not os.path.exists(path):
+              print(0); sys.exit()
+          row = sqlite3.connect(path).execute("select cost_usd_micros from usage_total where ledger_key = ?", (os.environ["E2E_RUN_KEY"],)).fetchone()
+          print(row[0] if row else 0)')
+          jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
-            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), cost_usd_micros: (map(.cost_usd_micros // 0) | add // 0), results: .}' \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, results: .}' \
             "$E2E_RESULTS" > e2e-results.json
           jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
           echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
