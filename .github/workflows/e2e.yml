@@ -118,7 +118,7 @@ jobs:
           print(row[0] if row else 0)')
           jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
-            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8) and the Python rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8) and the Python and Kotlin rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
             "$E2E_RESULTS" > e2e-results.json
           jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
           echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
