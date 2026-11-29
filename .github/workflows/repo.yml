@@ -31,6 +31,16 @@ jobs:
       - name: versioned path dependencies
         run: sh scripts/check-dev-deps.sh
 
+  release-scripts:
+    name: release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: release update test
+        run: sh scripts/release-update-test.sh
+      - name: release push test
+        run: sh scripts/release-push-test.sh
+
   commits:
     name: commits
     runs-on: ubuntu-latest
