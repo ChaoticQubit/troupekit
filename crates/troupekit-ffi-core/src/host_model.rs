@@ -231,10 +231,11 @@ pub(crate) fn render(
 }
 
 /// Reports whether an emulated answer under output schema `schema` is
-/// stored as JSON text: a schema is set and does not ask for a string,
-/// so `parse_envelope` kept the answer value as its JSON. Output: the flag.
+/// stored as JSON text. With any schema set, `parse_envelope` keeps every
+/// answer, strings with their quotes, as its JSON, so the agent's output
+/// check and the replay read back the exact value. Output: the flag.
 fn typed_answer(schema: Option<&Value>) -> bool {
-    schema.is_some_and(|s| s.get("type") != Some(&json!("string")))
+    schema.is_some()
 }
 
 fn render_message(
@@ -516,12 +517,9 @@ fn parse_envelope(req: &CompletionRequest, text: &str, ids: &mut CallIds) -> Opt
             arguments,
         });
     }
-    match object.get("answer")? {
-        Value::String(answer) => Some(ContentPart::Text {
-            text: answer.clone(),
-        }),
-        other => Some(ContentPart::Text {
-            text: other.to_string(),
-        }),
-    }
+    let text = match object.get("answer")? {
+        Value::String(answer) if !typed_answer(req.output_schema.as_ref()) => answer.clone(),
+        other => other.to_string(),
+    };
+    Some(ContentPart::Text { text })
 }

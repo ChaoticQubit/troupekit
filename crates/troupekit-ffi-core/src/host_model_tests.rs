@@ -260,15 +260,51 @@ fn typed_answer_replays_as_json_value() {
 
 #[test]
 fn text_answer_replays_as_string() {
-    for schema in [None, Some(json!({"type": "string"}))] {
-        let mut req = with_tool();
-        req.output_schema = schema;
-        req.messages.push(assistant(vec![ContentPart::Text {
-            text: r#"{"n":3}"#.into(),
-        }]));
-        let rendered = render(&req, &HostModelCaps::default()).unwrap();
-        let replayed: serde_json::Value = serde_json::from_str(&rendered.messages[1].text).unwrap();
-        assert_eq!(replayed, json!({"answer": r#"{"n":3}"#}));
+    let mut req = with_tool();
+    req.messages.push(assistant(vec![ContentPart::Text {
+        text: r#"{"n":3}"#.into(),
+    }]));
+    let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(&rendered.messages[1].text).unwrap();
+    assert_eq!(replayed, json!({"answer": r#"{"n":3}"#}));
+}
+
+#[test]
+fn typed_answers_keep_their_json_type_for_every_schema_shape() {
+    let strings = json!({"type": "string"});
+    let values = ["true", "3", r#"{"n":3}"#];
+    let shapes = [
+        (
+            "$ref",
+            json!({"$ref": "#/$defs/s", "$defs": {"s": {"type": "string"}}}),
+        ),
+        (
+            "anyOf",
+            json!({"anyOf": [strings.clone(), {"type": "integer"}]}),
+        ),
+        ("enum", json!({"enum": values})),
+        ("type array", json!({"type": ["string", "integer"]})),
+        ("type string", strings),
+    ];
+    let caps = HostModelCaps::default();
+    for (shape, schema) in shapes {
+        for answer in values.map(|v| json!(v)).into_iter().chain([json!(3)]) {
+            let mut req = with_tool();
+            req.output_schema = Some(schema.clone());
+            let reply = text_reply(&json!({ "answer": answer }).to_string());
+            let parts = parse(&req, &caps, &reply).unwrap();
+            let [ContentPart::Text { text }] = parts.as_slice() else {
+                panic!("{shape}: {parts:?}");
+            };
+            let checked: Option<serde_json::Value> = serde_json::from_str(text).ok();
+            assert_eq!(checked.as_ref(), Some(&answer), "{shape}: {text}");
+            req.messages.push(assistant(parts.clone()));
+            let rendered = render(&req, &caps).unwrap();
+            let last = rendered.messages.last().unwrap();
+            assert_eq!(last.role, "assistant", "{shape}");
+            let replayed: serde_json::Value = serde_json::from_str(&last.text).unwrap();
+            assert_eq!(replayed, json!({ "answer": answer }), "{shape}");
+        }
     }
 }
 
