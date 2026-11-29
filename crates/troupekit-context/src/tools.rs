@@ -105,8 +105,9 @@ impl Default for KitSettings {
 }
 
 /// Builder of a `KnowledgeKit`. The subject and session are fixed when
-/// it starts; the stores and the embedder are required; every cap has a
-/// safe default. `build` checks the whole configuration.
+/// it starts; the log and blobs are required, the search stores and the
+/// embedder only with `search_knowledge`; every cap has a safe default.
+/// `build` checks the whole configuration.
 pub struct KnowledgeKitBuilder {
     subject: String,
     session: String,
@@ -124,7 +125,7 @@ pub struct KnowledgeKitBuilder {
 impl KnowledgeKitBuilder {
     /// Sets the vector store searched by `search_knowledge`.
     /// Its dimension must equal the embedder's.
-    /// Required.
+    /// Required when the tools include `search_knowledge`.
     pub fn vectors(mut self, vectors: Arc<dyn VectorStore>) -> Self {
         self.vectors = Some(vectors);
         self
@@ -132,7 +133,7 @@ impl KnowledgeKitBuilder {
 
     /// Sets the keyword store searched by `search_knowledge`.
     /// Usually the same store as `vectors`.
-    /// Required.
+    /// Required when the tools include `search_knowledge`.
     pub fn keywords(mut self, keywords: Arc<dyn KeywordStore>) -> Self {
         self.keywords = Some(keywords);
         self
@@ -140,7 +141,7 @@ impl KnowledgeKitBuilder {
 
     /// Sets the embedder that turns a query into a vector.
     /// Its dimension must equal the vector store's.
-    /// Required.
+    /// Required when the tools include `search_knowledge`.
     pub fn embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.embedder = Some(embedder);
         self
@@ -271,14 +272,23 @@ impl KnowledgeKitBuilder {
     /// could widen the base filter, an unknown tool or a zero cap.
     pub fn build(self) -> Result<KnowledgeKit, ContextError> {
         let missing = |what: &str| ContextError::Invalid(format!("knowledge kit needs {what}"));
-        let vectors = self.vectors.ok_or_else(|| missing("vectors"))?;
-        let keywords = self.keywords.ok_or_else(|| missing("keywords"))?;
-        let embedder = self.embedder.ok_or_else(|| missing("an embedder"))?;
+        let searches = self.settings.tools.iter().any(|t| t == SEARCH_KNOWLEDGE);
+        let search = match (self.vectors, self.keywords, self.embedder) {
+            (Some(vectors), Some(keywords), Some(embedder)) => Some(Search { vectors, keywords, embedder }),
+            (vectors, keywords, _) if searches => {
+                let what = if vectors.is_none() { "vectors" } else if keywords.is_none() { "keywords" } else { "an embedder" };
+                return Err(missing(what));
+            }
+            _ => None,
+        };
         let log = self.log.ok_or_else(|| missing("a memory log"))?;
         let blobs = self.blobs.ok_or_else(|| missing("a blob store"))?;
-        if embedder.dims() != vectors.dims() {
-            return Err(ContextError::Invalid(format!("embedder has {} dimensions, store has {}", embedder.dims(), vectors.dims())));
+        if let Some(search) = &search {
+            if search.embedder.dims() != search.vectors.dims() {
+                return Err(ContextError::Invalid(format!("embedder has {} dimensions, store has {}", search.embedder.dims(), search.vectors.dims())));
+            }
         }
+        assert!(search.is_some() || !searches, "search_knowledge needs its stores");
         for (what, value) in [("subject", &self.subject), ("session", &self.session)] {
             if value.trim().is_empty() || value.len() > IDENTITY_BYTES_MAX {
                 return Err(ContextError::Invalid(format!("{what} must be 1 to {IDENTITY_BYTES_MAX} bytes")));
@@ -317,9 +327,7 @@ impl KnowledgeKitBuilder {
             inner: Arc::new(Inner {
                 subject: self.subject,
                 session: self.session,
-                vectors,
-                keywords,
-                embedder,
+                search,
                 facts: FactBook::new(log),
                 summary: SessionSummary::new(blobs),
                 clock: self.clock,
@@ -331,12 +339,17 @@ impl KnowledgeKitBuilder {
     }
 }
 
-struct Inner {
-    subject: String,
-    session: String,
+/// The stores and embedder `search_knowledge` uses, all three or none.
+struct Search {
     vectors: Arc<dyn VectorStore>,
     keywords: Arc<dyn KeywordStore>,
     embedder: Arc<dyn Embedder>,
+}
+
+struct Inner {
+    subject: String,
+    session: String,
+    search: Option<Search>,
     facts: FactBook,
     summary: SessionSummary,
     clock: Arc<dyn Clock>,
@@ -613,7 +626,8 @@ async fn search(k: &Inner, args: SearchArgs) -> Result<String, ToolError> {
     let candidates = k.hybrid.candidates().max(limit);
     let cfg = k.hybrid.clone().with_candidates(candidates).with_top_k(limit);
     let scopes: Vec<&str> = s.scopes.iter().map(String::as_str).collect();
-    let hits = hybrid_search(k.vectors.as_ref(), k.keywords.as_ref(), k.embedder.as_ref(), &args.query, &scopes, &base, &cfg)
+    let stores = k.search.as_ref().expect("build requires the stores when search_knowledge is listed");
+    let hits = hybrid_search(stores.vectors.as_ref(), stores.keywords.as_ref(), stores.embedder.as_ref(), &args.query, &scopes, &base, &cfg)
         .await
         .map_err(tool_err)?;
     let hits: Vec<Hit> = hits.into_iter().map(|h| Hit { record: h.record, score: h.score, keyword: 0.0, recency: 0.0 }).collect();

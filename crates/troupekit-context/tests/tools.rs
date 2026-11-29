@@ -339,6 +339,23 @@ async fn live_fact_cap_holds_against_a_concurrent_writer() {
 }
 
 #[tokio::test]
+async fn memory_tools_need_no_search_stores() {
+    let w = world().await;
+    let memory = [REMEMBER_FACT, FORGET_FACT, RECALL_FACTS, UPDATE_SESSION_SUMMARY, READ_SESSION_SUMMARY];
+    let kit = KnowledgeKit::builder("u1", "s1")
+        .log(Arc::new(w.store.clone()))
+        .blobs(Arc::new(w.store.clone()))
+        .tools(memory)
+        .build()
+        .unwrap();
+    let r = registry(&kit);
+    call(&r, REMEMBER_FACT, json!({ "key": "diet", "value": "vegan" })).await.unwrap();
+    assert!(call(&r, RECALL_FACTS, json!({})).await.unwrap().contains("vegan"));
+    let searching = KnowledgeKit::builder("u1", "s1").log(Arc::new(w.store.clone())).blobs(Arc::new(w.store.clone())).build();
+    assert!(matches!(searching, Err(ContextError::Invalid(m)) if m.contains("vectors")));
+}
+
+#[tokio::test]
 async fn defaults_are_the_safe_values() {
     let w = world().await;
     let kit = w.builder("u1", "s1").build().unwrap();
