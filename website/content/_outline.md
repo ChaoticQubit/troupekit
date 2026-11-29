@@ -52,6 +52,19 @@ One page per example of the `troupekit` crate, plus one page for the benchmark e
 | Platform support | `reference/platforms.md` | `.github/workflows/ci.yml`, `Cargo.toml` |
 | API reference | `reference/api.md` | docs.rs links, one per published crate |
 
+## Blog
+
+Posts from the content program, one page per post.
+
+| Page | File | Sources |
+|---|---|---|
+| Blog | `blog/index.md` | the posts below |
+| The run that started from zero | `blog/troupekit-0-4.md` | the 0.4 launch post |
+| Your agent works in Python. Now it has to ship inside an app. | `blog/python-agent-in-an-app.md` | the post for Python agent developers |
+| Ten Rust agent frameworks, one small agent, read at their releases | `blog/rust-agent-frameworks-compared.md` | the Rust framework comparison post |
+| LangGraph, CrewAI, Agno, PydanticAI and a Rust framework, built the same way | `blog/python-agent-frameworks-compared.md` | the Python framework comparison post |
+| Mastra, the AI SDK and LangGraph.js next to a Rust agent framework | `blog/typescript-agent-frameworks-compared.md` | the TypeScript framework comparison post |
+
 ## Project
 
 | Page | File | Sources |
