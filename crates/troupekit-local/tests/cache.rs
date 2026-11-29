@@ -238,3 +238,61 @@ async fn cancelled_fetch_removes_its_part_file() {
         .collect();
     assert!(left.is_empty(), "part file left behind: {left:?}");
 }
+
+#[tokio::test]
+async fn fetch_follows_https_redirects_to_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = ModelCache::new(dir.path());
+    let spec = spec_for(BODY);
+    let transport = ScriptedTransport::new(vec![
+        Scripted::body(302, "").with_header("Location", "https://cdn.example.org/a/tiny.gguf"),
+        Scripted::body(307, "").with_header("location", "/b/tiny.gguf?sig=1"),
+        Scripted::body(200, BODY),
+    ]);
+    let path = cache
+        .fetch(&spec, &transport)
+        .await
+        .expect("follows redirects");
+    assert_eq!(std::fs::read(&path).expect("read"), BODY);
+    let urls: Vec<String> = transport.sent().into_iter().map(|r| r.url).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://example.org/tiny.gguf",
+            "https://cdn.example.org/a/tiny.gguf",
+            "https://cdn.example.org/b/tiny.gguf?sig=1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fetch_refuses_a_redirect_off_https_or_without_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = ModelCache::new(dir.path());
+    let plain = ScriptedTransport::new(vec![
+        Scripted::body(302, "").with_header("Location", "http://example.org/tiny.gguf")
+    ]);
+    let err = cache
+        .fetch(&spec_for(BODY), &plain)
+        .await
+        .expect_err("plain http");
+    assert!(matches!(err, LocalError::Cache(_)), "{err:?}");
+    let missing = ScriptedTransport::new(vec![Scripted::body(302, "")]);
+    let err = cache
+        .fetch(&spec_for(BODY), &missing)
+        .await
+        .expect_err("no location");
+    assert!(matches!(err, LocalError::Cache(_)), "{err:?}");
+    let endless = ScriptedTransport::new(
+        (0..20)
+            .map(|_| Scripted::body(302, "").with_header("Location", "https://example.org/again"))
+            .collect(),
+    );
+    let err = cache
+        .fetch(&spec_for(BODY), &endless)
+        .await
+        .expect_err("redirect loop");
+    assert!(err.to_string().contains("redirects"), "{err}");
+    assert!(endless.sent().len() <= 6, "{}", endless.sent().len());
+    assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
+}

@@ -653,10 +653,17 @@ async fn low_confidence_stream_emits_nothing_so_the_router_can_fall_back() {
     assert!(ok);
     assert_eq!(
         seen,
-        vec!["text:plain answer text".to_string(), "usage".into(), "stop".into()]
+        vec![
+            "text:plain answer text".to_string(),
+            "usage".into(),
+            "stop".into()
+        ]
     );
     let (ok, seen) = streamed(None, None).await;
     assert!(ok);
     let texts = seen.iter().filter(|s| s.starts_with("text:")).count();
-    assert!(texts > 1, "unset min_confidence still streams pieces: {seen:?}");
+    assert!(
+        texts > 1,
+        "unset min_confidence still streams pieces: {seen:?}"
+    );
 }
