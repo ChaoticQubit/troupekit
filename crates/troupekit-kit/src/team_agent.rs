@@ -40,7 +40,7 @@ pub(crate) struct Members {
 /// their answers, `Broadcast` briefs all and keeps every answer. `Tasks`
 /// delegates in passes until the leader says it is done, at most
 /// `max_iterations` passes (5); a run still not done after the last pass
-/// fails. Member spend through delegation is not counted in the run caps.
+/// fails. Member spend through delegation counts in the leader's run caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TeamMode {
     Route,

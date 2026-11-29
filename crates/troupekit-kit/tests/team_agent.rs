@@ -606,3 +606,59 @@ async fn team_flow_takes_the_leader_retries() {
     assert_eq!(out.unwrap(), "fixed");
     assert_eq!(calls, 2);
 }
+
+const PAID: troupekit_providers::Price = troupekit_providers::Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+};
+
+#[tokio::test]
+async fn team_members_stay_within_the_leader_run_cap() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let member = team_agent("tech", counted_echo(tech.clone()))
+        .price(PAID)
+        .max_tokens(8192);
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(Limits {
+            run: Some(12_000),
+            ..Limits::default()
+        })
+        .manages([member])
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(
+        tech.load(Ordering::SeqCst),
+        0,
+        "the member estimate is above what the manager has left"
+    );
+    assert!(out.text().contains("paused"), "{}", out.text());
+    assert!(out.usage().cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn team_usage_includes_member_spend() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(Limits {
+            run: Some(100_000),
+            ..Limits::default()
+        })
+        .manages([team_agent("tech", counted_echo(tech.clone())).price(PAID)])
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(tech.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        out.usage().cost_usd_micros,
+        60,
+        "two manager calls and one member call, 20 micros each"
+    );
+}
