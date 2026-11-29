@@ -46,6 +46,12 @@ def rules(text):
     links = build.find("uses: lycheeverse/lychee-action@")
     upload = build.find("uses: actions/upload-pages-artifact@")
     yield -1 < links < seo < seo_check < upload, "sitemap and canonical step, then its check, after the link check and before the upload"
+    steps = block(build, "steps", 4)
+    yield "python3 website/tools/pdf_front.py ." in steps, "the PDF gets its cover and contents page"
+    yield "--generate-pdf-document-outline" in steps, "the PDF gets bookmarks"
+    yield "python3 website/tools/check_pdf.py ." in steps, "the built PDF is checked"
+    order = [steps.find(k) for k in ("pdf_front.py", "--print-to-pdf", "check_pdf.py")]
+    yield -1 not in order and order == sorted(order), "cover, then PDF, then the PDF check"
     conc = block(text, "concurrency", 0)
     yield "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in conc, "only pull_request runs cancel each other"
 

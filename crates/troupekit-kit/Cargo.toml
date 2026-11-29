@@ -1,14 +1,14 @@
 [package]
 name = "troupekit-kit"
-description = "Ergonomic Troupekit API: one builder or one macro per agent, tool and graph, on top of the Troupekit engine."
+description = "Ergonomic API for the Troupekit LLM agent framework: one builder or one macro per agent, tool and graph."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "ai-agents", "builder", "tools"]
+categories = ["asynchronous", "development-tools"]
 rust-version = "1.89"
 autotests = false
 

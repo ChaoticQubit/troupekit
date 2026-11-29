@@ -1,14 +1,14 @@
 [package]
 name = "troupekit-context"
-description = "Memory scopes, chunking, embeddings and hybrid retrieval for the Troupekit agent framework."
+description = "Memory scopes, chunking, embeddings and hybrid retrieval for the Troupekit LLM agent framework."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["rag", "embeddings", "hybrid-search", "memory", "llm"]
+categories = ["text-processing"]
 rust-version.workspace = true
 autotests = false
 

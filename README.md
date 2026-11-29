@@ -5,13 +5,20 @@
   </picture>
 </p>
 
-# Troupekit
+<h3 align="center"><a href="https://chaoticqubit.github.io/troupekit/">Docs</a> · <a href="https://chaoticqubit.github.io/troupekit/install.html">Install</a> · <a href="https://github.com/ChaoticQubit/troupekit/tree/main/crates/troupekit/examples">Examples</a> · <a href="https://docs.rs/troupekit">API reference</a> · <a href="https://crates.io/crates/troupekit">crates.io</a></h3>
 
-[![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs.rs](https://img.shields.io/docsrs/troupekit?labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
+```sh
+cargo add troupekit
+cargo add tokio --features rt-multi-thread,macros
+```
+
+# Troupekit: a Rust framework for LLM agents
+
+[![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs](https://img.shields.io/badge/docs-guide-2A7058?labelColor=231A2C)](https://chaoticqubit.github.io/troupekit/) [![API](https://img.shields.io/docsrs/troupekit?label=API&labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml?query=branch%3Amain) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
 
 Troupekit is an open-source Rust framework for LLM agents that run inside your own program. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file. You give it tools, memory and documents, and you can run it in graph workflows that survive a restart.
 
-<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-workflow.gif" alt="Animated diagram of a workflow run through plan, approve, route, save and done steps, each checkpointed. The code below parses the workflow with Workflow::parse, creates a GraphRun, enqueues it on troupe.runner and answers the human approval step with runner.resume(run_id, "approve", json!(true))." width="720"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-workflow.gif" alt="Animated diagram of a workflow run through plan, approve, route and save steps, each checkpointed, to done. The code below parses the workflow with Workflow::parse, creates a GraphRun, enqueues it on troupe.runner and answers the human approval step with runner.resume(run_id, &quot;approve&quot;, json!(true))." width="720"></p>
 
 ## Why Troupekit
 
@@ -54,14 +61,7 @@ The doc comment becomes the agent's instructions. The model is a `vendor/model` 
 
 `crates/troupekit/examples/` has more to try. `tool_agent` gives an agent a `#[tool]`. `kill_resume` runs a SQLite-backed workflow that resumes after its process is killed. `support_agent` answers customer questions from a folder of Markdown articles; it needs `--features knowledge`.
 
-To use it in your own project, add it from crates.io:
-
-```sh
-cargo add troupekit
-cargo add tokio --features rt-multi-thread,macros
-```
-
-or in `Cargo.toml`:
+To use it in your own project, add it with the `cargo add` lines at the top, or in `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -134,10 +134,6 @@ Troupekit is at 0.3, before 1.0: the API can change between minor versions.
 | 0.6 | Plugs in anywhere | Use MCP tools, and expose Troupekit as an MCP server |
 | 0.7 | Proven | Prove workflow properties with Bend, replay runs deterministically and run evals |
 | 1.0 | On-device core | Meet the 1.0 acceptance criteria on Linux, Windows, macOS, Android and iOS |
-
-## Documentation
-
-The guide, concepts and reference live at [chaoticqubit.github.io/troupekit](https://chaoticqubit.github.io/troupekit/), with a PDF of the whole book. For the API, build the crate docs with `cargo doc --open -p troupekit`.
 
 ## Contributing
 

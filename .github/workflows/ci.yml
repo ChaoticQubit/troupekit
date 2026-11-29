@@ -2,10 +2,12 @@ name: ci
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -97,10 +99,10 @@ jobs:
       - name: test changed crates
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -126,7 +128,7 @@ jobs:
         id: gate
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
           if [[ "$HEAD_REF" == release/* ]]; then
@@ -134,7 +136,7 @@ jobs:
             exit 0
           fi
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
           code=$?
           set -e
           if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
@@ -263,10 +265,10 @@ jobs:
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
