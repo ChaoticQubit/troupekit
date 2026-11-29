@@ -406,6 +406,45 @@ fn passive_probe_marks_offline_then_retries() {
     assert_eq!(shared.online(), Some(true));
 }
 
+/// A clock that returns its scripted readings in order, so a test can
+/// replay two failures whose clock samples arrive out of order.
+struct ScriptedClock(std::sync::Mutex<std::collections::VecDeque<i64>>);
+
+impl troupekit_core::clock::Clock for ScriptedClock {
+    fn now_ms(&self) -> i64 {
+        self.0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("clock script ran out")
+    }
+}
+
+#[test]
+fn older_failure_keeps_the_later_offline_start() {
+    let policy = RoutePolicy::parse(
+        "p.toml",
+        "name = \"p\"\n[[target]]\nid = \"a\"\n[network]\noffline_after_failures = 1\nretry_online_after_ms = 1000\n",
+    )
+    .unwrap();
+    let clock = Arc::new(ScriptedClock(std::sync::Mutex::new(
+        [2_000, 1_000, 2_999, 3_000].into(),
+    )));
+    let probe = PassiveProbe::new(policy.network()).with_clock(clock);
+    probe.record_remote(true);
+    probe.record_remote(true);
+    assert_eq!(
+        probe.online(),
+        Some(false),
+        "the newer failure's delay holds"
+    );
+    assert_eq!(
+        probe.online(),
+        None,
+        "the delay ends from the newer failure"
+    );
+}
+
 #[test]
 #[should_panic(expected = "private plan names a remote target")]
 fn private_assert_fires_on_forged_plan() {
