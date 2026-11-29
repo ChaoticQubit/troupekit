@@ -77,7 +77,7 @@ pub fn decide(p: &Probe) -> Result<Plan, String> {
     }
     if !p.src_exists {
         return Err(format!(
-            "llama.cpp source not found at {}: run scripts/fetch-llama.sh, or set TROUPEKIT_LLAMA_SRC to a llama.cpp checkout, or set TROUPEKIT_LLAMA_LIB_DIR to a folder with a prebuilt libllama and tk_llama",
+            "llama.cpp source not found at {}: run cargo xtask fetch-llama, or set TROUPEKIT_LLAMA_SRC to a llama.cpp checkout, or set TROUPEKIT_LLAMA_LIB_DIR to a folder with a prebuilt libllama and tk_llama",
             p.src.display()
         ));
     }

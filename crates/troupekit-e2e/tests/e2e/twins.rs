@@ -24,7 +24,7 @@ fn gguf() -> Option<PathBuf> {
     ready(
         "gguf",
         path.is_some(),
-        &format!("{CHAT} is not set: run scripts/fetch-test-model.sh"),
+        &format!("{CHAT} is not set: run cargo xtask fetch-test-model"),
     )
     .then(|| path.expect("checked above"))
 }

@@ -11,7 +11,7 @@ use troupekit::trace::MemorySink;
 
 const CHAT: &str = "TROUPEKIT_TEST_GGUF";
 const EMBED: &str = "TROUPEKIT_TEST_EMBED_GGUF";
-const FETCH: &str = "run sh scripts/fetch-test-model.sh (chat) or sh scripts/fetch-test-model.sh embed and set the printed path";
+const FETCH: &str = "run cargo xtask fetch-test-model (chat) or cargo xtask fetch-test-model embed and set the printed path";
 
 static LOCAL_TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
 

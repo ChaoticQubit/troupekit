@@ -60,7 +60,7 @@ With `cargo add`, that is `cargo add troupekit --features knowledge`.
 With the `llama` feature, the build script compiles llama.cpp from source, so it needs that source on disk. In a clone of the repository, fetch it with:
 
 ```sh
-sh scripts/fetch-llama.sh
+cargo xtask fetch-llama
 ```
 
 The script downloads one pinned llama.cpp release, checks its SHA-256 and unpacks it into `crates/troupekit-local/llama.cpp`. In your own project there is no such script, so point the build at llama.cpp with one of two variables. `TROUPEKIT_LLAMA_SRC` names a llama.cpp checkout to build. `TROUPEKIT_LLAMA_LIB_DIR` names a folder with a prebuilt `libllama` and `tk_llama`, which skips the C++ build.

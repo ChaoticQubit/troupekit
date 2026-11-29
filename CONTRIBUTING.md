@@ -13,7 +13,7 @@ Thanks for helping. This page covers setup, branches, commits, pull requests and
    cargo build --workspace
    ```
 
-3. Optional, for the `llama` feature of `troupekit-local`: install CMake, then fetch the pinned llama.cpp source with `sh scripts/fetch-llama.sh`.
+3. Optional, for the `llama` feature of `troupekit-local`: install CMake, then fetch the pinned llama.cpp source with `cargo xtask fetch-llama`.
 
 ## Branches
 
@@ -32,10 +32,10 @@ type(scope)!: subject
 - `!` marks a breaking change. Explain the break in the commit body.
 - The subject starts right after `: ` and says what the change does.
 
-CI runs `scripts/check-commits.sh` on every pull request and fails on any subject that does not match. Merge commits are skipped, and the `Revert "..."` subject that GitHub's Revert button and `git revert` write is accepted. Messages credit people only: the check also fails on a trailer such as `Co-Authored-By` that credits a coding tool, a "generated with" line that names one, or an author or committer that is a coding tool or its bot account. Trailers that credit people, such as `Co-Authored-By` or `Signed-off-by`, pass, whatever their email domain. Check your branch before you push:
+CI runs `cargo xtask check-commits` on every pull request and fails on any subject that does not match. Merge commits are skipped, and the `Revert "..."` subject that GitHub's Revert button and `git revert` write is accepted. Messages credit people only: the check also fails on a trailer such as `Co-Authored-By` that credits a coding tool, a "generated with" line that names one, or an author or committer that is a coding tool or its bot account. Trailers that credit people, such as `Co-Authored-By` or `Signed-off-by`, pass, whatever their email domain. Check your branch before you push:
 
 ```sh
-sh scripts/check-commits.sh origin/main HEAD
+cargo xtask check-commits origin/main HEAD
 ```
 
 ## Pull requests
@@ -50,7 +50,7 @@ sh scripts/check-commits.sh origin/main HEAD
 
 - Run the tests of the crates you changed: `cargo test -p <crate>`. CI does the same for the crates a pull request touches, and runs the whole workspace on release pull requests.
 - Add a test with every fix and every feature. Prefer real code over mocks.
-- Shell scripts under `scripts/` have a test beside them, run with `sh scripts/<name>-test.sh`.
+- Repository tooling is Rust, in the `xtask` crate, run as `cargo xtask <command>`; its guards have unit tests, run with `cargo test -p xtask`.
 - Dependency licenses and advisories are checked with `cargo deny check`.
 
 ## Code style

@@ -36,7 +36,7 @@ fn missing_source_or_cmake_error_names_the_fix() {
     let mut p = probe();
     p.src_exists = false;
     let e = decide(&p).expect_err("no source");
-    assert!(e.contains("scripts/fetch-llama.sh"), "{e}");
+    assert!(e.contains("cargo xtask fetch-llama"), "{e}");
     assert!(
         e.contains("TROUPEKIT_LLAMA_SRC") && e.contains("TROUPEKIT_LLAMA_LIB_DIR"),
         "{e}"

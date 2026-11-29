@@ -3405,6 +3405,8 @@ dependencies = [
  "flate2",
  "icu_normalizer",
  "regex",
+ "rusqlite",
+ "serde_json",
  "tempfile",
  "toml",
  "walkdir",

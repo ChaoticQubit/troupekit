@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const START_DEADLINE: Duration = Duration::from_secs(120);
 const RESUME_DEADLINE: Duration = Duration::from_secs(600);
 const FETCH: &str =
-    "sh scripts/fetch-test-model.sh, then set TROUPEKIT_TEST_GGUF to the printed path";
+    "cargo xtask fetch-test-model, then set TROUPEKIT_TEST_GGUF to the printed path";
 
 fn runs() -> usize {
     std::env::var("TROUPEKIT_E2E_RUNS")

@@ -183,7 +183,7 @@ async fn local_approval_pauses_then_resumes_in_a_new_process() {
     if !crate::harness::ready(
         "gguf",
         path.is_some(),
-        "TROUPEKIT_TEST_GGUF is not set: run scripts/fetch-test-model.sh",
+        "TROUPEKIT_TEST_GGUF is not set: run cargo xtask fetch-test-model",
     ) {
         return row.skip();
     }

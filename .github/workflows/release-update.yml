@@ -13,6 +13,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tools:
+    if: ${{ startsWith(github.ref, 'refs/heads/release/0.') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: build xtask
+        run: cargo build --locked --release -p xtask
+      - name: hash xtask
+        id: hash
+        run: echo "sha256=$(sha256sum target/release/xtask | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xtask
+          path: target/release/xtask
+          if-no-files-found: error
+          retention-days: 1
+
   update:
     if: ${{ startsWith(github.ref, 'refs/heads/release/0.') }}
     runs-on: ubuntu-latest
@@ -35,15 +60,15 @@ jobs:
       - name: install release-plz
         if: steps.release-plz-cache.outputs.cache-hit != 'true'
         run: cargo install release-plz --version 0.4.3 --locked
-      - name: script test
-        run: sh scripts/release-update-test.sh
+      - name: release update test
+        run: cargo test -p xtask --locked ci::release_update
       - name: release-plz update
         id: update
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          branch="$(sh scripts/release-update.sh "$GITHUB_REF_NAME")"
+          branch="$(cargo xtask release-update "$GITHUB_REF_NAME")"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           if [ -n "$branch" ]; then
             git bundle create "$RUNNER_TEMP/release-update.bundle" "$GITHUB_SHA..$branch"
@@ -60,7 +85,7 @@ jobs:
         run: echo "release-plz update found nothing to release on $GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
 
   push:
-    needs: update
+    needs: [tools, update]
     if: ${{ needs.update.outputs.branch != '' }}
     runs-on: ubuntu-latest
     permissions:
@@ -71,13 +96,23 @@ jobs:
         with:
           name: release-update-bundle
           path: ${{ runner.temp }}/bundle
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xtask
+          path: ${{ runner.temp }}/xtask
+      - name: check xtask hash
+        env:
+          SHA256: ${{ needs.tools.outputs.sha256 }}
+        run: |
+          echo "$SHA256  $RUNNER_TEMP/xtask/xtask" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/xtask/xtask"
       - name: push branch
         shell: bash
         env:
           BRANCH: ${{ needs.update.outputs.branch }}
           REPO: ${{ github.repository }}
         run: |
-          sh scripts/release-push.sh "$RUNNER_TEMP/bundle/release-update.bundle" "$BRANCH" "$GITHUB_SHA"
+          "$RUNNER_TEMP/xtask/xtask" release-push "$RUNNER_TEMP/bundle/release-update.bundle" "$BRANCH" "$GITHUB_SHA"
           {
             echo "Pushed \`$BRANCH\`. Open the PR into \`$GITHUB_REF_NAME\`:"
             echo "https://github.com/$REPO/compare/$GITHUB_REF_NAME...$BRANCH?expand=1"

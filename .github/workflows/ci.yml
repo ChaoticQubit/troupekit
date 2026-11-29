@@ -67,19 +67,19 @@ jobs:
       - name: build workspace
         if: '!matrix.cross'
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build --workspace --locked
+        run: cargo xtask no-warnings cargo build --workspace --locked
       - name: build workspace for target
         if: matrix.cross
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build --workspace --locked --target ${{ matrix.target }}
+        run: cargo xtask no-warnings cargo build --workspace --locked --target ${{ matrix.target }}
       - name: build without the TLS stack
         if: matrix.phone
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
+        run: cargo xtask no-warnings cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
       - name: store test on Windows
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
-        run: "bash scripts/no-warnings.sh cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
+        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
@@ -101,14 +101,14 @@ jobs:
             target
           key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
       - name: boundary
-        run: sh scripts/check-boundary.sh
+        run: cargo xtask check-boundary
       - name: test changed crates
         shell: bash
         env:
           BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
+          pkgs="$(cargo xtask changed-crates "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -116,12 +116,12 @@ jobs:
             exit 0
           fi
           if [ "$code" -ne 0 ]; then
-            echo "changed-crates.sh failed with exit $code"
+            echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          bash scripts/no-warnings.sh cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked $pkgs
       - name: check every troupekit example
-        run: bash scripts/no-warnings.sh cargo check --locked -p troupekit --features knowledge --examples
+        run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
 
   llama:
     name: llama embed
@@ -142,11 +142,11 @@ jobs:
             exit 0
           fi
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
+          pkgs="$(cargo xtask changed-crates "$BASE")"
           code=$?
           set -e
           if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
-            echo "changed-crates.sh failed with exit $code"
+            echo "changed-crates failed with exit $code"
             exit "$code"
           fi
           case " $pkgs " in
@@ -164,28 +164,28 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-llama-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'scripts/fetch-llama.sh') }}
+          key: ${{ runner.os }}-llama-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'xtask/src/ci/fetch_llama.rs') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.gate.outputs.run == 'true'
         with:
           path: ~/.cache/troupekit/models
-          key: test-models-${{ hashFiles('scripts/fetch-test-model.sh') }}
+          key: test-models-${{ hashFiles('xtask/src/ci/fetch_test_model.rs') }}
       - name: fetch llama.cpp
         if: steps.gate.outputs.run == 'true'
-        run: sh scripts/fetch-llama.sh
+        run: cargo xtask fetch-llama
       - name: fetch embedding model
         if: steps.gate.outputs.run == 'true'
         run: |
-          path="$(sh scripts/fetch-test-model.sh embed)"
+          path="$(cargo xtask fetch-test-model embed)"
           echo "TROUPEKIT_TEST_EMBED_GGUF=$path" >> "$GITHUB_ENV"
       - name: embed test
         if: steps.gate.outputs.run == 'true'
         shell: bash
-        run: bash scripts/no-warnings.sh cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
+        run: cargo xtask no-warnings cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
       - name: check the llama examples
         if: steps.gate.outputs.run == 'true'
         shell: bash
-        run: bash scripts/no-warnings.sh cargo check --locked -p troupekit --features llama,knowledge --examples
+        run: cargo xtask no-warnings cargo check --locked -p troupekit --features llama,knowledge --examples
 
   cipher:
     name: cipher ${{ matrix.feature }}
@@ -208,7 +208,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: test
         shell: bash
-        run: bash scripts/no-warnings.sh cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
+        run: cargo xtask no-warnings cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
 
   cipher-build:
     name: cipher-build ${{ matrix.target }}
@@ -242,7 +242,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - name: build
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
+        run: cargo xtask no-warnings cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
 
   macos:
     name: macos
@@ -263,22 +263,22 @@ jobs:
       - name: build workspace
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build --workspace --locked
+        run: cargo xtask no-warnings cargo build --workspace --locked
       - name: build workspace for ios
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build --workspace --exclude troupekit-cli --exclude xtask --locked --target aarch64-apple-ios
+        run: cargo xtask no-warnings cargo build --workspace --exclude troupekit-cli --exclude xtask --locked --target aarch64-apple-ios
       - name: build ios without the TLS stack
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build -p troupekit --no-default-features --features sqlite --locked --target aarch64-apple-ios
+        run: cargo xtask no-warnings cargo build -p troupekit --no-default-features --features sqlite --locked --target aarch64-apple-ios
       - name: cipher build for ios
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/no-warnings.sh cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target aarch64-apple-ios
+        run: cargo xtask no-warnings cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target aarch64-apple-ios
       - name: boundary
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
-        run: sh scripts/check-boundary.sh
+        run: cargo xtask check-boundary
       - name: test changed crates
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
         shell: bash
@@ -286,7 +286,7 @@ jobs:
           BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "$BASE")"
+          pkgs="$(cargo xtask changed-crates "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -294,16 +294,16 @@ jobs:
             exit 0
           fi
           if [ "$code" -ne 0 ]; then
-            echo "changed-crates.sh failed with exit $code"
+            echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          bash scripts/no-warnings.sh cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked $pkgs
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: bash scripts/no-warnings.sh cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked
 
   clippy:
     runs-on: ubuntu-latest
@@ -317,12 +317,12 @@ jobs:
             target
           key: ${{ runner.os }}-clippy-${{ hashFiles('Cargo.lock') }}
       - name: warnings check test
-        run: sh scripts/no-warnings-test.sh
+        run: cargo test -p xtask --locked ci::no_warnings
       - name: clippy component
         run: rustup component add clippy
       - name: clippy
         shell: bash
-        run: bash scripts/no-warnings.sh cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
+        run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
   deny:
     runs-on: ubuntu-latest
@@ -388,7 +388,7 @@ jobs:
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: bash scripts/no-warnings.sh cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked
 
   publish-dry-run:
     name: publish dry run

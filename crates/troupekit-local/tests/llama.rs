@@ -8,7 +8,7 @@ use troupekit_local::{
 };
 
 const FETCH: &str =
-    "sh scripts/fetch-test-model.sh, then set TROUPEKIT_TEST_GGUF to the printed path";
+    "cargo xtask fetch-test-model, then set TROUPEKIT_TEST_GGUF to the printed path";
 
 fn test_gguf() -> PathBuf {
     let path = std::env::var_os("TROUPEKIT_TEST_GGUF")
@@ -422,7 +422,7 @@ fn model_call_from_its_own_token_callback_is_refused_not_deadlocked() {
 }
 
 const FETCH_EMBED: &str =
-    "sh scripts/fetch-test-model.sh embed, then set TROUPEKIT_TEST_EMBED_GGUF to the printed path";
+    "cargo xtask fetch-test-model embed, then set TROUPEKIT_TEST_EMBED_GGUF to the printed path";
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()

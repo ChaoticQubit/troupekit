@@ -14,8 +14,8 @@ The `kill_model_call` example runs an agent on a local GGUF model with its check
 You need the `llama` and `sqlite` features. First fetch llama.cpp and the test model:
 
 ```sh
-sh scripts/fetch-llama.sh
-sh scripts/fetch-test-model.sh
+cargo xtask fetch-llama
+cargo xtask fetch-test-model
 ```
 
 `fetch-test-model.sh` downloads `smollm2-135m-instruct-q2k`, checks its SHA-256 and prints its path in the model folder. The example itself has two commands:

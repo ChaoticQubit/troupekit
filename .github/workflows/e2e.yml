@@ -46,19 +46,19 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'scripts/fetch-llama.sh') }}
+          key: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'xtask/src/ci/fetch_llama.rs') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/troupekit/models
-          key: test-models-${{ hashFiles('scripts/fetch-test-model.sh') }}
+          key: test-models-${{ hashFiles('xtask/src/ci/fetch_test_model.rs') }}
       - name: fetch llama.cpp
-        run: sh scripts/fetch-llama.sh
+        run: cargo xtask fetch-llama
       - name: fetch test models
         run: |
-          echo "TROUPEKIT_TEST_GGUF=$(sh scripts/fetch-test-model.sh)" >> "$GITHUB_ENV"
-          echo "TROUPEKIT_TEST_EMBED_GGUF=$(sh scripts/fetch-test-model.sh embed)" >> "$GITHUB_ENV"
+          echo "TROUPEKIT_TEST_GGUF=$(cargo xtask fetch-test-model)" >> "$GITHUB_ENV"
+          echo "TROUPEKIT_TEST_EMBED_GGUF=$(cargo xtask fetch-test-model embed)" >> "$GITHUB_ENV"
       - name: every example is listed
-        run: sh scripts/run-examples.sh --check
+        run: cargo xtask run-examples --check
       - name: e2e suite
         id: suite
         env:
@@ -77,7 +77,10 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: sh scripts/run-examples.sh
+        run: cargo xtask run-examples
+      - name: ledger reader test
+        if: always()
+        run: cargo test -p xtask --locked --features ledger ci::e2e_ledger
       - name: results file
         if: always()
         env:
@@ -87,12 +90,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           touch "$E2E_RESULTS"
-          ledger=$(python3 -c 'import os, sqlite3, sys
-          path = os.environ["E2E_SPEND_DB"]
-          if not os.path.exists(path):
-              print(0); sys.exit()
-          row = sqlite3.connect(path).execute("select cost_usd_micros from usage_total where ledger_key = ?", (os.environ["E2E_RUN_KEY"],)).fetchone()
-          print(row[0] if row else 0)')
+          ledger="$(cargo run --locked -q -p xtask --features ledger -- e2e-ledger)"
           jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
             '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8) spends outside this ledger", results: .}' \

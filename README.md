@@ -114,7 +114,7 @@ Features of the `troupekit` crate:
 | `sqlcipher` | no | Encrypted SQLite with a vendored OpenSSL |
 | `sqlcipher-system` | no | Encrypted SQLite with the system OpenSSL |
 | `local` | no | The `LocalModel` trait and model catalog |
-| `llama` | no | llama.cpp models. Needs CMake and the llama.cpp source: run `sh scripts/fetch-llama.sh` or set `TROUPEKIT_LLAMA_SRC` |
+| `llama` | no | llama.cpp models. Needs CMake and the llama.cpp source: run `cargo xtask fetch-llama` or set `TROUPEKIT_LLAMA_SRC` |
 
 ## Supported Rust
 

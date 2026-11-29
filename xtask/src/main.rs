@@ -31,7 +31,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         "seo" => site::seo::main(rest),
         "workflow-test" => site::workflow::main(rest),
         "versions" => site::versions::main(rest),
-        _ => Err(USAGE.into()),
+        other => ci::main(other, rest).unwrap_or_else(|| Err(format!("{USAGE}\n{}", ci::USAGE))),
     }
 }
 
