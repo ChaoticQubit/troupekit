@@ -59,6 +59,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Graphs | `course/graphs.md` | `crates/troupekit/examples/course_graph.rs` |
 | Tracing | `course/tracing.md` | `crates/troupekit/examples/course_tracing.rs` |
 | Runs that survive a kill | `course/resume.md` | `crates/troupekit/examples/course_resume.rs` |
+| Budgets across runs | `course/shared-budgets.md` | `crates/troupekit/examples/course_shared_budget.rs` |
 
 ## Reference
 

@@ -435,3 +435,21 @@ page = "course/resume.md"
 n = 4
 starts = "Ok(\"resume\") => {"
 files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/shared-budgets.md"
+n = 1
+starts = "async fn helper(store: Arc<SqliteStore>) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_shared_budget.rs"]
+
+[[block]]
+page = "course/shared-budgets.md"
+n = 2
+starts = "for run in 1..=12 {"
+files = ["crates/troupekit/examples/course_shared_budget.rs"]
+
+[[block]]
+page = "course/shared-budgets.md"
+n = 3
+starts = "Err(KitError::Paused { reason, .. }) => {"
+files = ["crates/troupekit/examples/course_shared_budget.rs"]
