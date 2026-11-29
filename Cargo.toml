@@ -7,7 +7,6 @@ edition = "2021"
 version = "0.3.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ChaoticQubit/troupekit"
-homepage = "https://github.com/ChaoticQubit/troupekit"
 readme = "README.md"
 rust-version = "1.85"
 

@@ -2,7 +2,7 @@ use serde_json::Value as Json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use troupekit_trace::TraceSink;
 
 static GLOBAL: Mutex<()> = Mutex::new(());
@@ -79,18 +79,11 @@ impl TraceSink for Collect {
     }
 }
 
-struct Noop;
-
-impl Wake for Noop {
-    fn wake(self: Arc<Self>) {}
-}
-
 /// Polls `fut` once with a waker that does nothing.
 /// Input: the pinned future. Output: its poll result.
 /// Lets a test move one future between threads between polls.
 pub fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Poll<F::Output> {
-    let waker = Waker::from(Arc::new(Noop));
-    fut.poll(&mut Context::from_waker(&waker))
+    fut.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// A future that is pending on its first poll and ready on the second.

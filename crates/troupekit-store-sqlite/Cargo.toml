@@ -5,7 +5,6 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords = ["sqlite", "checkpoint", "job-queue", "vector-search", "llm"]
 categories = ["database"]

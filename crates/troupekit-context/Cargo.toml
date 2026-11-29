@@ -5,7 +5,6 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords = ["rag", "embeddings", "hybrid-search", "memory", "llm"]
 categories = ["text-processing"]
