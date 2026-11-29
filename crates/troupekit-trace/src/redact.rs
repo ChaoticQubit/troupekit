@@ -109,6 +109,26 @@ pub(crate) fn name(raw: &str, secrets: &[String]) -> String {
     clean
 }
 
+/// Returns `name`, or when `taken` already holds it, the name cut to make
+/// room for a `~N` suffix that no taken name has, so the JSON object never
+/// repeats a member. Input: the clean name and the names written so far,
+/// at most `FIELDS_MAX`. Output: a unique name of at most 64 bytes.
+pub(crate) fn unique_name(name: String, taken: &[String]) -> String {
+    assert!(taken.len() <= FIELDS_MAX);
+    if !taken.contains(&name) {
+        return name;
+    }
+    for n in 2..=FIELDS_MAX + 1 {
+        let suffix = format!("~{n}");
+        let candidate = format!("{}{suffix}", cut_to(&name, NAME_BYTES_MAX - suffix.len()));
+        assert!(candidate.len() <= NAME_BYTES_MAX);
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("at most {FIELDS_MAX} names are taken")
+}
+
 /// Redacts one field value in the fixed order: scrub secrets, deny by
 /// field name, withhold content, then cut long strings.
 /// Input: field name, value and policy. Output: the clean value and cut flag.
