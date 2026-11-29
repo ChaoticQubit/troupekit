@@ -317,13 +317,13 @@ impl SqliteStore {
                         kind != wanted_kind || params != wanted_params
                     }
                 };
-                let state = {
+                let (state, inserted) = {
                     let mut map = match store.inner.vectors.lock() {
                         Ok(map) => map,
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     match map.get(&name) {
-                        Some(state) => Arc::clone(state),
+                        Some(state) => (Arc::clone(state), false),
                         None => {
                             let placeholder = new_index(&IndexKind::BruteForce, settings.dims, Quantization::F32).map_err(index_err)?;
                             let state = Arc::new(IndexState {
@@ -338,27 +338,35 @@ impl SqliteStore {
                                 }),
                             });
                             map.insert(name.clone(), Arc::clone(&state));
-                            state
+                            (state, true)
                         }
                     }
                 };
                 assert_eq!(state.dims, settings.dims, "cached dims differ from the stored row");
                 let mut cached = write_cached(&state);
+                let previous = cached.settings.clone();
                 if cached.settings != settings {
                     cached.settings = settings;
                     cached.stale = true;
                 }
-                let rebuilt_at = if kind_changed {
+                let loaded = if kind_changed {
                     cached.stale = true;
-                    Some(rebuild_kind(&tx, &state, &mut cached)?)
+                    rebuild_kind(&tx, &state, &mut cached).map(Some)
                 } else {
-                    reload_if_needed(&tx, &state, &mut cached)?;
-                    None
+                    reload_if_needed(&tx, &state, &mut cached).map(|()| None)
                 };
-                if let Err(e) = tx.commit() {
-                    cached.stale = true;
-                    return Err(db(e));
-                }
+                let rebuilt_at = match loaded.and_then(|at| tx.commit().map(|()| at).map_err(db)) {
+                    Ok(at) => at,
+                    Err(e) => {
+                        cached.settings = previous;
+                        cached.stale = true;
+                        drop(cached);
+                        if inserted {
+                            forget_state(&store, &state);
+                        }
+                        return Err(e);
+                    }
+                };
                 if let Some(generation) = rebuilt_at {
                     cached.generation = generation;
                     cached.stale = false;
@@ -370,6 +378,20 @@ impl SqliteStore {
             .await?;
         Ok(SqliteVectors { store: self.clone(), state })
     }
+}
+
+/// Removes the cache entry of `state` that a failed first open put in,
+/// so a later open with other dims or settings starts clean. Only the
+/// same `Arc` is removed. Input: the store and the state. Output: none.
+fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
+    let mut map = match store.inner.vectors.lock() {
+        Ok(map) => map,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if map.get(&state.name).is_some_and(|cached| Arc::ptr_eq(cached, state)) {
+        map.remove(&state.name);
+    }
+    assert!(map.get(&state.name).is_none_or(|cached| !Arc::ptr_eq(cached, state)));
 }
 
 impl SqliteVectors {
@@ -610,6 +632,12 @@ impl VectorStore for SqliteVectors {
     async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError> {
         if query.len() != self.state.dims {
             return Err(CoreError::DimensionMismatch { expected: self.state.dims, actual: query.len() });
+        }
+        if !query.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::Store("query vector must be finite".into()));
+        }
+        if k > MAX_K {
+            return Err(CoreError::Store(format!("k must be at most {MAX_K}, got {k}")));
         }
         let settings = read_cached(&self.state).settings.clone();
         if filter.0.len() > settings.max_meta_pairs {
@@ -1060,9 +1088,20 @@ fn meta_clauses(column: &str, pairs: usize, first: usize) -> String {
 /// No operator, column filter, prefix or `NEAR` survives. Input: the
 /// text. Output: the terms and the query, empty when no term is left.
 fn fts_query(text: &str) -> (Vec<String>, String) {
-    let terms: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect();
+    let terms: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(str::to_lowercase)
+        .collect();
     let quoted: Vec<String> = terms.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect();
     (terms, quoted.join(" OR "))
+}
+
+/// Tells whether `c` is in a combining diacritical mark block, so a
+/// decomposed `e` plus U+0301 stays one term and the unicode61 tokenizer
+/// folds it like the composed form. Input: a char. Output: the answer.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
 }
 
 /// Reads the generation of index `name`. Input: a connection and the
@@ -1321,6 +1360,8 @@ mod tests {
         assert_eq!(fts_query("text:secret a*").1, "\"text\" OR \"secret\" OR \"a\"");
         assert_eq!(fts_query("\" ^ * ()").0.len(), 0);
         assert_eq!(fts_query("Café-au-lait").0, ["café", "au", "lait"]);
+        assert_eq!(fts_query("Re\u{301}sume\u{301} x").0, ["re\u{301}sume\u{301}", "x"]);
+        assert_eq!(fts_query("a \u{301} b").0, ["a", "b"]);
     }
 
     #[test]
