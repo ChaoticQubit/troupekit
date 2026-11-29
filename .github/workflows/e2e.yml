@@ -2,7 +2,7 @@ name: e2e
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -22,7 +22,8 @@ jobs:
     name: real end-to-end suite and examples
     if: >-
       github.event_name != 'pull_request' ||
-      (startsWith(github.head_ref, 'release/') &&
+      ((startsWith(github.head_ref, 'release/') ||
+        startsWith(github.base_ref, 'release/')) &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     environment: e2e
