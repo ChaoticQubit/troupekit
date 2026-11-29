@@ -745,7 +745,7 @@ const DAY_MS: i64 = 86_400_000;
 #[tokio::test]
 async fn spend_read_across_midnight_uses_the_new_day() {
     let clock = Arc::new(FixedClock::new(20_000 * DAY_MS - 1));
-    let ledger = ScriptedLedger::new(vec![1_000_000, 0], Some(clock.clone()));
+    let ledger = ScriptedLedger::new(vec![1_000_000, 0, 0], Some(clock.clone()));
     let (local, local_calls) = scripted("local", vec![]);
     let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0)]);
     let model = RoutedModel::builder(pair_policy(""))
@@ -1558,4 +1558,69 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
     let reply = model.complete(&req()).await.unwrap();
     assert_eq!(reply.usage.cost_usd_micros, 60, "two short tries of 30");
     assert_eq!(ledger.costs(), [60]);
+}
+
+/// A spend ledger that holds its first read, with the total it read,
+/// until released, so a test can settle another call between a plan's
+/// spend read and its admission.
+#[derive(Default)]
+struct HeldFirstRead {
+    spend: RecordingLedger,
+    reads: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for HeldFirstRead {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        let total = self.spend.period_total(key).await;
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        total
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.spend.record(key, usage).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_settled_after_a_plan_read_its_spend_still_holds_the_cap() {
+    let ledger = Arc::new(HeldFirstRead::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0), Step::Reply(0)]);
+    let cap = 1_000_000;
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(100_000_000_000, 0))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let request = req();
+    let first = model.complete(&request);
+    let second = async {
+        ledger.entered.notified().await;
+        let reply = model.complete(&req()).await;
+        ledger.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&second.unwrap()), "cloud");
+    assert_eq!(ledger.spend.costs(), [cap], "10 in at the price is the cap");
+    assert_eq!(
+        text(&first.unwrap()),
+        "local",
+        "the planned call read the spend again at admission"
+    );
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert!(ledger.spend.costs().iter().sum::<u64>() <= cap);
 }
