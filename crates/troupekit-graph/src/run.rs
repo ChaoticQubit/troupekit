@@ -1968,6 +1968,7 @@ impl GraphRun {
         let regs = &self.registries.0;
         let untracked: &[String] = self.flow.as_ref().map_or(&[], |f| f.untracked());
         let flow = self.flow.as_deref();
+        let keep = store.is_some();
         let futures = self
             .branches
             .iter_mut()
@@ -1987,7 +1988,7 @@ impl GraphRun {
                     let (work, finished) = match (&mut b.at, &node.kind) {
                         (At::Flow { run }, _) => {
                             let out = Box::pin(run.step(io)).await;
-                            let finished = FlowDone::of(&out).map(|outcome| Finished::Flow {
+                            let finished = FlowDone::of(&out).filter(|_| keep).map(|outcome| Finished::Flow {
                                 run: run.clone(),
                                 outcome,
                             });
@@ -1996,7 +1997,7 @@ impl GraphRun {
                         (At::Agent { run, .. }, NodeKind::Agent { persona, .. }) => {
                             let nio = NodeIo::new(em, &node.id, persona).with_tools(regs.get(&node.id).map(|r| r.as_ref()));
                             let outcome = run.step(&nio).await;
-                            let finished = AgentDone::of(&outcome).map(|outcome| Finished::Agent {
+                            let finished = AgentDone::of(&outcome).filter(|_| keep).map(|outcome| Finished::Agent {
                                 run: run.clone(),
                                 outcome,
                             });
@@ -2006,7 +2007,7 @@ impl GraphRun {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index);
                             let result = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx).await;
-                            let finished = result.as_ref().ok().map(|output| Finished::Tool {
+                            let finished = result.as_ref().ok().filter(|_| keep).map(|output| Finished::Tool {
                                 output: output.clone(),
                             });
                             (Work::Tool(result), finished)
