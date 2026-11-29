@@ -18,6 +18,8 @@ use troupekit::{tool, AsTool, Json, SqliteStore, Troupe};
 
 const CATALOG: &str = include_str!("../../../../catalog/providers.toml");
 const DB: &str = "E2E_WF_DB";
+const LOCAL: &str = "E2E_WF_LOCAL";
+const LOCAL_SELECTOR: &str = "local/pocket";
 const RUN: &str = "E2E_WF_RUN";
 const DEADLINE: Duration = Duration::from_secs(180);
 
@@ -75,27 +77,57 @@ fn publish(draft: String) -> Json<String> {
 /// connects the writer's model, the registry holds `publish`, and the
 /// suite's shared ledger meters spend. Output: the graph io.
 fn io(spend: &Spend) -> Arc<SimpleGraphIo> {
-    let catalog = Catalog::load(CATALOG).expect("the built-in catalog parses");
-    let key = std::env::var(ANTHROPIC.key_env).expect("the key is set");
-    let model = catalog
-        .connect(
-            ANTHROPIC.model,
-            Some(Secret::new(key).expect("a usable key")),
-        )
-        .expect("connect the model");
-    let price = catalog.price(ANTHROPIC.model).expect("a priced model");
+    let (selector, model, price, writer) = match std::env::var_os(LOCAL) {
+        Some(path) => (
+            LOCAL_SELECTOR,
+            local_chat(PathBuf::from(path)),
+            troupekit::providers::Price::FREE,
+            WRITER.replace(ANTHROPIC.model, LOCAL_SELECTOR),
+        ),
+        None => {
+            let catalog = Catalog::load(CATALOG).expect("the built-in catalog parses");
+            let key = std::env::var(ANTHROPIC.key_env).expect("the key is set");
+            let model = catalog
+                .connect(
+                    ANTHROPIC.model,
+                    Some(Secret::new(key).expect("a usable key")),
+                )
+                .expect("connect the model");
+            let price = catalog.price(ANTHROPIC.model).expect("a priced model");
+            (ANTHROPIC.model, Arc::from(model), price, WRITER.to_string())
+        }
+    };
     let mut tools = ToolRegistry::new();
     tools
         .register(publish.into_arc())
         .expect("register publish");
-    let mut agent = SimpleIo::new(tools).with_model(ANTHROPIC.model, Arc::from(model), price);
+    let mut agent = SimpleIo::new(tools).with_model(selector, model, price);
     agent.ledger = spend.ledger.clone();
     agent.clock = Arc::new(SystemClock);
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "personas",
-        [("writer.toml".to_string(), WRITER.to_string())],
+        [("writer.toml".to_string(), writer)],
     ))]);
     Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+/// Loads the GGUF at `path` as the chat model a host app registers for
+/// its personas. Input: the file. Output: the model.
+#[cfg(feature = "llama")]
+fn local_chat(path: PathBuf) -> Arc<dyn troupekit::providers::Model> {
+    use troupekit::local::llama::{LlamaModel, LlamaSettings};
+    let model = LlamaModel::load(&path, LlamaSettings::default()).expect("load the GGUF");
+    Arc::new(troupekit::local::LocalChat::new(
+        Arc::new(model),
+        LOCAL_SELECTOR,
+    ))
+}
+
+/// Without feature `llama` no worker is started with `E2E_WF_LOCAL`.
+/// Input: the path. Output: never returns.
+#[cfg(not(feature = "llama"))]
+fn local_chat(_path: PathBuf) -> Arc<dyn troupekit::providers::Model> {
+    unreachable!("E2E_WF_LOCAL needs feature llama")
 }
 
 /// Ticks `troupe`'s runner until job `id` is done or the deadline
@@ -134,11 +166,45 @@ async fn approval_pauses_then_resumes_in_a_new_process() {
     if !ANTHROPIC.ready() {
         return row.skip();
     }
-    let spend = Spend::open().await;
+    approve_across_processes(&Spend::open().await, None).await;
+}
+
+#[cfg(feature = "llama")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_approval_pauses_then_resumes_in_a_new_process() {
+    let row = row!(
+        "workflow.approval",
+        "workflow::local_approval_pauses_then_resumes_in_a_new_process",
+        Mode::Offline
+    );
+    let path = std::env::var_os("TROUPEKIT_TEST_GGUF")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    if !crate::harness::ready(
+        "gguf",
+        path.is_some(),
+        "TROUPEKIT_TEST_GGUF is not set: run scripts/fetch-test-model.sh",
+    ) {
+        return row.skip();
+    }
+    approve_across_processes(&Spend::open().await, path).await;
+}
+
+/// Runs the release-note workflow to its approval pause in one worker,
+/// approves it in a second and checks the publish step used the draft.
+/// Input: the spend and the GGUF for the writer persona, if local.
+/// Output: none; panics on a broken pause or resume.
+async fn approve_across_processes(spend: &Spend, local: Option<PathBuf>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = dir.path().join("wf.db");
     let out = dir.path().join("run-id");
-    let first = child("workflow::workflow_worker", "wf-first", &spend)
+    let mut first = child("workflow::workflow_worker", "wf-first", spend);
+    let mut second = child("workflow::workflow_worker", "wf-second", spend);
+    if let Some(path) = &local {
+        first.env(LOCAL, path);
+        second.env(LOCAL, path);
+    }
+    let first = first
         .env(DB, &db)
         .env(RUN, &out)
         .status()
@@ -170,7 +236,7 @@ async fn approval_pauses_then_resumes_in_a_new_process() {
         paused.state().get("published").is_none_or(Value::is_null),
         "nothing published before approval"
     );
-    let second = child("workflow::workflow_worker", "wf-second", &spend)
+    let second = second
         .env(DB, &db)
         .env(RUN, &out)
         .status()
