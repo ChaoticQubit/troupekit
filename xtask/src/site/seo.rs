@@ -1,0 +1,211 @@
+//! `cargo xtask seo <root> [--check]`: adds search-engine files to the built
+//! docs site. Write mode gives every page from website/build/src a canonical
+//! link and an og:url in its head, and writes sitemap.xml and robots.txt.
+//! Check mode exits 1 unless every built HTML page is in sitemap.xml with a
+//! canonical link to its own URL.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::compat::{posix, read, rglob, write};
+
+const BASE: &str = "https://chaoticqubit.github.io/troupekit/";
+const NOT_PAGES: [&str; 3] = ["print.html", "404.html", "toc.html"];
+static LOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<loc>([^<]+)</loc>").unwrap());
+
+/// Python's `xml.sax.saxutils.escape`. Input: text and whether to escape
+/// double quotes too. Output: the escaped text.
+fn escape(s: &str, quote: bool) -> String {
+    let out = s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    if quote {
+        out.replace('"', "&quot;")
+    } else {
+        out
+    }
+}
+
+/// Maps an output path to its public URL. Input: e.g. "concepts/tools.html".
+/// Output: the absolute URL; index.html is the base.
+fn url_of(rel: &str) -> Result<String, String> {
+    if !rel.ends_with(".html") || rel.starts_with('/') {
+        return Err(rel.to_string());
+    }
+    Ok(if rel == "index.html" { BASE.to_string() } else { format!("{BASE}{rel}") })
+}
+
+/// The pages mdBook built from the converted source. Input: repo root.
+/// Output: sorted output paths, one per source .md except SUMMARY.md.
+fn source_pages(root: &Path) -> Result<Vec<String>, String> {
+    let src = root.join("website/build/src");
+    let mut pages = Vec::new();
+    for p in rglob(&src, ".md")? {
+        if p.file_name().is_some_and(|n| n == "SUMMARY.md") {
+            continue;
+        }
+        pages.push(posix(&p.with_extension("html"), &src)?);
+    }
+    pages.sort();
+    if pages.is_empty() {
+        return Err(format!("no source pages under {}", src.display()));
+    }
+    Ok(pages)
+}
+
+/// The HTML pages a reader can land on. Input: the build folder. Output:
+/// sorted output paths without the print, 404 and toc pages.
+fn built_pages(html: &Path) -> Result<Vec<String>, String> {
+    let mut pages = Vec::new();
+    for p in rglob(html, ".html")? {
+        let rel = posix(&p, html)?;
+        if !NOT_PAGES.contains(&rel.as_str()) {
+            pages.push(rel);
+        }
+    }
+    pages.sort();
+    Ok(pages)
+}
+
+/// The head tags for one page. Input: its URL. Output: HTML text.
+fn tag(url: &str) -> String {
+    let u = escape(url, true);
+    format!("<link rel=\"canonical\" href=\"{u}\">\n<meta property=\"og:url\" content=\"{u}\">\n")
+}
+
+/// Inserts the canonical link and og:url into one page. Input: the file and
+/// its URL. Output: the file rewritten in place.
+fn add_head(path: &Path, url: &str) -> Result<(), String> {
+    let text = read(path)?;
+    if text.matches("</head>").count() != 1 {
+        return Err(format!("{}: expected one </head>", path.display()));
+    }
+    if text.contains("rel=\"canonical\"") {
+        return Err(format!("{}: already has a canonical link", path.display()));
+    }
+    write(path, &text.replacen("</head>", &(tag(url) + "</head>"), 1))
+}
+
+/// Builds sitemap.xml. Input: the page URLs. Output: the XML text.
+fn sitemap(urls: &[String]) -> String {
+    let rows: String = urls.iter().map(|u| format!("  <url><loc>{}</loc></url>\n", escape(u, false))).collect();
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{rows}</urlset>\n")
+}
+
+/// Write mode. Input: repo root. Output: pages, sitemap.xml and robots.txt
+/// in website/build/html, and a count on stdout.
+fn write_mode(root: &Path) -> Result<u8, String> {
+    let html = root.join("website/build/html");
+    let pages = source_pages(root)?;
+    let mut urls = Vec::with_capacity(pages.len());
+    for rel in &pages {
+        let page = html.join(rel);
+        if !page.is_file() {
+            return Err(format!("source page {rel} was not built"));
+        }
+        let url = url_of(rel)?;
+        add_head(&page, &url)?;
+        urls.push(url);
+    }
+    if urls.iter().collect::<HashSet<_>>().len() != urls.len() {
+        return Err("two pages share a URL".into());
+    }
+    write(&html.join("sitemap.xml"), &sitemap(&urls))?;
+    write(&html.join("robots.txt"), &format!("User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n"))?;
+    println!("sitemap.xml lists {} pages", urls.len());
+    Ok(0)
+}
+
+/// Check mode. Input: repo root. Output: one line per problem and exit 1, or
+/// a count and exit 0.
+fn check_mode(root: &Path) -> Result<u8, String> {
+    let html = root.join("website/build/html");
+    let smap = html.join("sitemap.xml");
+    if !smap.is_file() {
+        println!("FAIL: sitemap.xml is missing");
+        return Ok(1);
+    }
+    let text = read(&smap)?;
+    let listed: HashSet<&str> = LOC.captures_iter(&text).filter_map(|m| m.get(1)).map(|m| m.as_str()).collect();
+    let mut bad = Vec::new();
+    let pages = built_pages(&html)?;
+    for rel in &pages {
+        let url = url_of(rel)?;
+        if !listed.contains(escape(&url, false).as_str()) {
+            bad.push(format!("FAIL: {rel} is not in sitemap.xml"));
+        }
+        if !read(&html.join(rel))?.contains(&tag(&url)) {
+            bad.push(format!("FAIL: {rel} has no canonical link to {url}"));
+        }
+    }
+    let robots = html.join("robots.txt");
+    if !robots.is_file() || !read(&robots)?.contains(&format!("Sitemap: {BASE}sitemap.xml")) {
+        bad.push("FAIL: robots.txt is missing or has no Sitemap line".into());
+    }
+    for line in &bad {
+        println!("{line}");
+    }
+    if !bad.is_empty() || pages.is_empty() {
+        return Ok(1);
+    }
+    println!("sitemap.xml covers all {} built pages", pages.len());
+    Ok(0)
+}
+
+/// Runs write or check mode. Input: the repo root and an optional
+/// "--check". Output: the mode's exit code.
+pub fn main(args: &[String]) -> Result<u8, String> {
+    match args {
+        [root] => write_mode(Path::new(root)),
+        [root, flag] if flag == "--check" => check_mode(Path::new(root)),
+        [_, flag] => Err(flag.clone()),
+        _ => Err("usage: cargo xtask seo <root> [--check]".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn tags_and_sitemap_match_python() {
+        let url = url_of("concepts/tools.html").unwrap();
+        assert_eq!(
+            tag(&url),
+            "<link rel=\"canonical\" href=\"https://chaoticqubit.github.io/troupekit/concepts/tools.html\">\n<meta property=\"og:url\" content=\"https://chaoticqubit.github.io/troupekit/concepts/tools.html\">\n"
+        );
+        assert_eq!(tag("https://x/a&\"b.html"), "<link rel=\"canonical\" href=\"https://x/a&amp;&quot;b.html\">\n<meta property=\"og:url\" content=\"https://x/a&amp;&quot;b.html\">\n");
+        let urls = vec![url_of("index.html").unwrap(), "https://x/a&b<c>.html".to_string()];
+        assert_eq!(
+            sitemap(&urls),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://chaoticqubit.github.io/troupekit/</loc></url>\n  <url><loc>https://x/a&amp;b&lt;c&gt;.html</loc></url>\n</urlset>\n"
+        );
+        assert!(url_of("/a.html").is_err());
+        assert!(url_of("a.md").is_err());
+    }
+
+    #[test]
+    fn write_then_check_passes_and_a_missing_tag_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("website/build/src");
+        let html = root.join("website/build/html");
+        fs::create_dir_all(src.join("c")).unwrap();
+        fs::create_dir_all(html.join("c")).unwrap();
+        for rel in ["index", "c/a"] {
+            fs::write(src.join(format!("{rel}.md")), "# x").unwrap();
+            fs::write(html.join(format!("{rel}.html")), "<html><head></head></html>").unwrap();
+        }
+        fs::write(src.join("SUMMARY.md"), "").unwrap();
+        fs::write(html.join("print.html"), "").unwrap();
+        let r = root.display().to_string();
+        assert_eq!(main(&[r.clone()]).unwrap(), 0);
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        assert!(main(&[r.clone()]).unwrap_err().ends_with("already has a canonical link"));
+        fs::write(html.join("c/b.html"), "<head></head>").unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        assert_eq!(main(&[r, "--chek".into()]).unwrap_err(), "--chek");
+    }
+}

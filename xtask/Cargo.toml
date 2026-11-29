@@ -1,0 +1,18 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Site and docs tooling for the troupekit repository, run as cargo xtask <command>."
+
+[dependencies]
+flate2 = "1"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+regex = "1"
+toml.workspace = true
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
