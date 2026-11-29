@@ -696,7 +696,7 @@ fn goto_into_a_join_is_an_input_from_outside_the_fan_out() {
 
 mod untracked {
     use crate::pending::Store;
-    use serde_json::{json, Map};
+    use serde_json::{json, Map, Value};
     use std::sync::Arc;
     use troupekit_agent::{Limits, PersonaLoader, SimpleIo};
     use troupekit_core::store::CheckpointStore;
@@ -727,6 +727,62 @@ mod untracked {
             }))
             .unwrap();
         SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]))
+    }
+
+    fn leaky_io(
+        gates: &GatedTool,
+        k: impl Fn(Value) -> ToolOutput + Send + Sync + 'static,
+        u: impl Fn(Value) -> ToolOutput + Send + Sync + 'static,
+    ) -> SimpleGraphIo {
+        for g in ["k", "f", "u"] {
+            gates.open(g);
+        }
+        let mut tools = ToolRegistry::new();
+        tools.register(gates.tool("k", k)).unwrap();
+        tools
+            .register(gates.tool("f", |_| ToolOutput::text("fine")))
+            .unwrap();
+        tools.register(gates.tool("u", u)).unwrap();
+        SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]))
+    }
+
+    async fn failure_of(io: &SimpleGraphIo) -> (String, String) {
+        let mut run = start(FAN, io).await.unwrap();
+        for _ in 0..10 {
+            if let GraphOutcome::Failed(error) = run.step(io).await {
+                let cp = serde_json::to_string(&run.checkpoint().state).unwrap();
+                return (error, cp);
+            }
+        }
+        panic!("the run must fail");
+    }
+
+    #[tokio::test]
+    async fn wrong_typed_untracked_value_stays_out_of_the_failure() {
+        let gates = GatedTool::new();
+        let io = leaky_io(
+            &gates,
+            |_| ToolOutput::text(json!({"access_token": SECRET}).to_string()),
+            |_| ToolOutput::text("used"),
+        );
+        let (error, cp) = failure_of(&io).await;
+        assert!(error.contains("untracked key `secret`"), "{error}");
+        assert!(!error.contains(SECRET), "the error holds the value: {error}");
+        assert!(!cp.contains(SECRET), "the checkpoint holds the value");
+    }
+
+    #[tokio::test]
+    async fn tool_error_that_echoes_an_untracked_value_is_scrubbed() {
+        let gates = GatedTool::new();
+        let io = leaky_io(
+            &gates,
+            |_| ToolOutput::text(SECRET),
+            |args| ToolOutput::error(format!("bad token {}", args["secret"])),
+        );
+        let (error, cp) = failure_of(&io).await;
+        assert!(error.contains("[untracked]"), "{error}");
+        assert!(!error.contains(SECRET), "the error holds the value: {error}");
+        assert!(!cp.contains(SECRET), "the checkpoint holds the value");
     }
 
     pub(super) async fn start(text: &str, io: &SimpleGraphIo) -> Result<GraphRun, GraphError> {

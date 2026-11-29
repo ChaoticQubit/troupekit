@@ -1361,7 +1361,10 @@ impl GraphRun {
         }
         self.failure = None;
         let marks = marks.filter(|m| m.step == self.steps);
-        let outcome = self.work(io, &em, store, marks).await?;
+        let mut outcome = self.work(io, &em, store, marks).await?;
+        if let GraphOutcome::Failed(error) | GraphOutcome::RetryAt { error, .. } = &mut outcome {
+            *error = self.scrub(error);
+        }
         match &outcome {
             GraphOutcome::Continue | GraphOutcome::RetryAt { .. } => {
                 self.status = GraphStatus::Checkpointed
@@ -1696,6 +1699,9 @@ impl GraphRun {
             Some(Value::String(v)) => v.clone(),
             Some(Value::Bool(v)) => v.to_string(),
             Some(Value::Null) | None => return Err(format!("reads `{on}`, which is not set")),
+            Some(other) if self.untracked(on) => {
+                return Err(format!("`{on}` is not a string, enum or bool: {}", crate::flow::shape(other)))
+            }
             Some(other) => return Err(format!("`{on}` is not a string, enum or bool: {other}")),
         };
         self.workflow
@@ -2124,11 +2130,7 @@ impl GraphRun {
         if self.branches[branch].item.is_some() {
             let errs = self.workflow.check_value(key, &value);
             if !errs.is_empty() {
-                return Err(format!(
-                    "node `{}`: output does not match `{key}`: {}",
-                    node.id,
-                    errs.join("; ")
-                ));
+                return Err(self.mismatch(&node.id, key, &errs));
             }
             let item = self.branches[branch].item.as_mut().expect("checked above");
             item.result = Some(value);
@@ -2145,11 +2147,7 @@ impl GraphRun {
         }
         let errs = self.workflow.check_value(key, &value);
         if !errs.is_empty() {
-            return Err(format!(
-                "node `{}`: output does not match `{key}`: {}",
-                node.id,
-                errs.join("; ")
-            ));
+            return Err(self.mismatch(&node.id, key, &errs));
         }
         if self.untracked(key) {
             self.scratch.insert(key.to_string(), value);
@@ -2157,6 +2155,32 @@ impl GraphRun {
             self.state.insert(key.to_string(), value);
         }
         Ok(())
+    }
+
+    /// Describes an output of node `id` that does not fit `key`. Schema
+    /// errors quote the value, so for an untracked key the text names only
+    /// the key: the failure reason is checkpointed. Returns the text.
+    fn mismatch(&self, id: &str, key: &str, errs: &[String]) -> String {
+        if self.untracked(key) {
+            return format!("node `{id}`: output for untracked key `{key}` does not match its schema");
+        }
+        format!("node `{id}`: output does not match `{key}`: {}", errs.join("; "))
+    }
+
+    /// Replaces every untracked value held in memory with `[untracked]` in
+    /// `text`, as a string and as JSON, so a tool or condition error that
+    /// echoes one never reaches a checkpoint. Returns the scrubbed text.
+    fn scrub(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for v in self.scratch.values().filter(|v| !v.is_null()) {
+            let json = v.to_string();
+            for form in [v.as_str(), Some(json.as_str())].into_iter().flatten() {
+                if !form.is_empty() {
+                    out = out.replace(form, "[untracked]");
+                }
+            }
+        }
+        out
     }
 
     fn untracked(&self, key: &str) -> bool {
