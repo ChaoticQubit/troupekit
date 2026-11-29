@@ -326,3 +326,28 @@ async fn max_turns_stops_an_endless_tool_loop() {
     }
     assert!(CLUE_CALLS.load(Ordering::SeqCst) >= 1, "the tool never ran");
 }
+
+#[tokio::test]
+async fn wrong_api_key_is_a_clear_error_without_the_key() {
+    let _row = row!(
+        "providers.errors",
+        "features::wrong_api_key_is_a_clear_error_without_the_key",
+        Mode::Online
+    );
+    let wrong = "sk-ant-e2e-wrong-key-0000000000000000";
+    let failed = host()
+        .api_key(troupekit::core::secret::Secret::new(wrong.to_string()).expect("key"))
+        .retries(0)
+        .run("Hi, I am Ada.")
+        .await;
+    let error = failed.expect_err("a wrong key never answers");
+    let text = format!("{error} {error:?}");
+    assert!(
+        !text.contains(wrong),
+        "the key leaked into the error: {text}"
+    );
+    assert!(
+        text.contains("401") || text.to_lowercase().contains("auth"),
+        "the error names the auth failure: {text}"
+    );
+}
