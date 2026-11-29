@@ -58,15 +58,23 @@ jobs:
           mdbook --version
           mdbook build website
 
+      - name: Add PDF cover and contents
+        run: python3 website/tools/pdf_front.py .
+
       - name: Build PDF
         run: |
           out="$GITHUB_WORKSPACE/website/build/html"
+          google-chrome --version
           google-chrome --headless=new --no-sandbox --disable-gpu \
             --no-pdf-header-footer --run-all-compositor-stages-before-draw \
+            --generate-pdf-document-outline \
             --print-to-pdf="$out/troupekit.pdf" "file://$out/print.html"
           test -s "$out/troupekit.pdf"
           head -c 5 "$out/troupekit.pdf" | grep -q '%PDF-'
           ls -l "$out/troupekit.pdf"
+
+      - name: Check PDF cover, contents and bookmarks
+        run: python3 website/tools/check_pdf.py .
 
       - name: Check links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
