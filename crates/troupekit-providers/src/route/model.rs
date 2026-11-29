@@ -3,7 +3,7 @@ use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
 use super::RouteError;
 use crate::catalog::Price;
-use crate::model::Model;
+use crate::model::{FailedCall, Model};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -574,31 +574,39 @@ impl RoutedModel {
         &self,
         req: &CompletionRequest,
         stats: &mut RouteStats,
-    ) -> Result<CompletionResponse, ProviderError> {
+    ) -> Result<CompletionResponse, FailedCall> {
         let plan = self.plan(req, stats).await?;
         let planned = stats
             .signals
             .as_ref()
             .map_or(0, |s| s.cloud_spent_today_usd_micros);
         let fallback = self.shared.policy.fallback().on_error();
+        let mut spent = Usage::default();
         let mut last = None;
         for (at, target) in plan.targets().iter().enumerate() {
             let b = self.bound(target);
             let Some(held) = self.starts(at, b, req, planned, last.as_ref()).await else {
                 continue;
             };
-            let result = self.settle(b, b.model.complete(req).await).await;
+            let result = self.settle(b, b.model.complete_billed(req).await).await;
             drop(held);
             match result {
-                Ok(reply) => {
+                Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
+                    reply.usage += spent;
                     return Ok(reply);
                 }
-                Err(err) if !fallback => return Err(err),
-                Err(err) => last = Some((target, err)),
+                Err(failed) => {
+                    spent += failed.usage;
+                    if !fallback {
+                        return Err(FailedCall { error: failed.error, usage: spent });
+                    }
+                    last = Some((target, failed.error));
+                }
             }
         }
-        Err(last.map_or_else(over_cap, |(_, err)| err))
+        let error = last.map_or_else(over_cap, |(_, err)| err);
+        Err(FailedCall { error, usage: spent })
     }
 
     async fn stream_routed(
@@ -606,13 +614,14 @@ impl RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
         stats: &mut RouteStats,
-    ) -> Result<CompletionResponse, ProviderError> {
+    ) -> Result<CompletionResponse, FailedCall> {
         let plan = self.plan(req, stats).await?;
         let planned = stats
             .signals
             .as_ref()
             .map_or(0, |s| s.cloud_spent_today_usd_micros);
         let fallback = self.shared.policy.fallback().on_error();
+        let mut spent = Usage::default();
         let mut last = None;
         for (at, target) in plan.targets().iter().enumerate() {
             let b = self.bound(target);
@@ -622,7 +631,7 @@ impl RoutedModel {
             let mut emitted = false;
             let result = b
                 .model
-                .stream(req, &mut |d: &Delta| {
+                .stream_billed(req, &mut |d: &Delta| {
                     emitted = true;
                     on_delta(d);
                 })
@@ -630,15 +639,22 @@ impl RoutedModel {
             let result = self.settle(b, result).await;
             drop(held);
             match result {
-                Ok(reply) => {
+                Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
+                    reply.usage += spent;
                     return Ok(reply);
                 }
-                Err(err) if emitted || !fallback => return Err(err),
-                Err(err) => last = Some((target, err)),
+                Err(failed) => {
+                    spent += failed.usage;
+                    if emitted || !fallback {
+                        return Err(FailedCall { error: failed.error, usage: spent });
+                    }
+                    last = Some((target, failed.error));
+                }
             }
         }
-        Err(last.map_or_else(over_cap, |(_, err)| err))
+        let error = last.map_or_else(over_cap, |(_, err)| err);
+        Err(FailedCall { error, usage: spent })
     }
 
     fn bound(&self, target: &BoundTarget) -> &Bound {
@@ -660,26 +676,36 @@ impl RoutedModel {
         b
     }
 
-    /// Prices a reply at the target that served it, so the run bills
-    /// that target and not the view's highest price, then charges remote
-    /// spend and tells the probes. Output: `result` with the cost set.
+    /// Prices a reply, or the usage a failed call reported, at the target
+    /// that served it, so the run bills that target and not the view's
+    /// highest price, then charges remote spend and tells the probes.
+    /// Output: `result` with the cost set.
     async fn settle(
         &self,
         b: &Bound,
-        result: Result<CompletionResponse, ProviderError>,
-    ) -> Result<CompletionResponse, ProviderError> {
+        result: Result<CompletionResponse, FailedCall>,
+    ) -> Result<CompletionResponse, FailedCall> {
         let shared = &self.shared;
         let remote = !b.target.is_on_device();
         let mut reply = match result {
             Ok(reply) => reply,
-            Err(err) => {
-                if remote && err.kind == ProviderErrorKind::Network {
+            Err(mut failed) => {
+                if remote && failed.error.kind == ProviderErrorKind::Network {
                     shared.passive.record_remote(true);
                     if let Some(p) = &shared.app_probe {
                         p.record_remote(true);
                     }
                 }
-                return Err(err);
+                let cost = b.price.cost_usd_micros(&failed.usage);
+                failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
+                assert!(
+                    failed.usage.cost_usd_micros >= cost,
+                    "never bill a failed call below the target's price"
+                );
+                if remote && failed.usage != Usage::default() {
+                    self.charge(failed.usage).await;
+                }
+                return Err(failed);
             }
         };
         let cost = b.price.reply_cost_usd_micros(&reply);
@@ -733,7 +759,7 @@ impl RouteStats {
         self.signals = Some(signals);
     }
 
-    fn finish(&self, span: &mut Span, result: &Result<CompletionResponse, ProviderError>) {
+    fn finish(&self, span: &mut Span, error: Option<&ProviderError>) {
         if !span.is_enabled() {
             return;
         }
@@ -761,7 +787,7 @@ impl RouteStats {
         if let Some(chosen) = &self.chosen {
             span.record("chosen", chosen.as_str());
         }
-        if let Err(e) = result {
+        if let Some(e) = error {
             span.fail("no route target answered");
             span.record("kind", format!("{:?}", e.kind));
         }
@@ -779,11 +805,7 @@ impl Model for RoutedModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        let mut span = self.decide_span();
-        let mut stats = RouteStats::default();
-        let result = span.instrument(self.complete_routed(req, &mut stats)).await;
-        stats.finish(&mut span, &result);
-        result
+        self.complete_billed(req).await.map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -791,12 +813,33 @@ impl Model for RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
+        self.stream_billed(req, on_delta)
+            .await
+            .map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        let mut span = self.decide_span();
+        let mut stats = RouteStats::default();
+        let result = span.instrument(self.complete_routed(req, &mut stats)).await;
+        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
+        result
+    }
+
+    async fn stream_billed(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
         let mut span = self.decide_span();
         let mut stats = RouteStats::default();
         let result = span
             .instrument(self.stream_routed(req, on_delta, &mut stats))
             .await;
-        stats.finish(&mut span, &result);
+        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
         result
     }
 }

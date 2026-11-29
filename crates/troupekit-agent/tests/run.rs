@@ -18,7 +18,9 @@ use troupekit_core::store::CheckpointStore;
 use troupekit_providers::model::{Endpoint, HttpModel};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason};
+use troupekit_providers::{
+    CompletionRequest, CompletionResponse, Delta, FailedCall, Model, Price, StopReason,
+};
 use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput, ToolRegistry};
 
 const PRICE: Price = Price {
@@ -960,6 +962,87 @@ async fn retryable_error_keeps_state() {
         run.step(&fatal.io).await,
         StepOutcome::Failed("Auth: bad key".into())
     );
+}
+
+/// A model whose calls fail after its provider reported 10 input and 5
+/// output tokens: retryable on the first call, fatal after.
+struct FailsBilled(AtomicUsize);
+
+fn failed_after_usage(calls: &AtomicUsize) -> FailedCall {
+    let kind = match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => ProviderErrorKind::Server,
+        _ => ProviderErrorKind::Decode,
+    };
+    FailedCall {
+        error: ProviderError::new(kind, "cut after usage"),
+        usage: usage(10, 5),
+    }
+}
+
+#[async_trait]
+impl Model for FailsBilled {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        Err(failed_after_usage(&self.0).error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        Err(failed_after_usage(&self.0).error)
+    }
+
+    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+        Err(failed_after_usage(&self.0))
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(failed_after_usage(&self.0))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_call_that_reported_usage_is_billed() {
+    let s = setup(vec![], PRICE);
+    let io = s
+        .io
+        .with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    let one = PRICE.cost_usd_micros(&usage(10, 5));
+    assert!(one > 0);
+    assert!(matches!(run.step(&io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.usage().cost_usd_micros, one, "a retryable failure is billed");
+    assert_eq!(
+        run.step(&io).await,
+        StepOutcome::Failed("Decode: cut after usage".into())
+    );
+    assert_eq!(
+        run.usage(),
+        Usage {
+            input_tokens: 20,
+            output_tokens: 10,
+            cost_usd_micros: 2 * one
+        }
+    );
+    assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ pub use catalog::{Catalog, CatalogError, EmbeddingSpec, Price, BUILTIN_CATALOG};
 #[cfg(feature = "embeddings")]
 pub use embed::HttpEmbedder;
 pub use middleware::{FallbackModel, MeteredModel, RetryModel, RetryPolicy};
-pub use model::{Endpoint, HttpModel, Model};
+pub use model::{Endpoint, FailedCall, HttpModel, Model};
 pub use request::{CompletionRequest, CompletionResponse, Delta, StopReason};
 pub use transport::Transport;
 

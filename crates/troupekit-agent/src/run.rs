@@ -13,7 +13,7 @@ use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::{Checkpoint, CheckpointStore};
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, StopReason};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
@@ -579,10 +579,10 @@ impl AgentRun {
                     *seq += 1;
                 }
             };
-            span.instrument(handle.model.stream(req, &mut on_delta))
+            span.instrument(handle.model.stream_billed(req, &mut on_delta))
                 .await
         } else {
-            span.instrument(handle.model.complete(req)).await
+            span.instrument(handle.model.complete_billed(req)).await
         };
         if let (Some(started), Some(at)) = (started, first_delta) {
             span.record(
@@ -590,24 +590,28 @@ impl AgentRun {
                 at.saturating_duration_since(started).as_micros() as u64,
             );
         }
-        if let Err(e) = &result {
+        if let Err(FailedCall { error: e, .. }) = &result {
             span.fail("model call failed");
             span.record("retryable", e.is_retryable());
             span.record("error", content(e.to_string()));
         }
         let mut reply = match result {
             Ok(r) => r,
-            Err(e) if e.is_retryable() => {
-                return Err(StepOutcome::Retry {
-                    error: e.to_string(),
-                    retry_after_ms: e.retry_after_ms,
-                })
+            Err(FailedCall { error: e, usage }) => {
+                drop(span);
+                if usage != Usage::default() {
+                    self.bill(io, handle, usage, used).await?;
+                }
+                if e.is_retryable() {
+                    return Err(StepOutcome::Retry {
+                        error: e.to_string(),
+                        retry_after_ms: e.retry_after_ms,
+                    });
+                }
+                return Err(self.fail(e.to_string()));
             }
-            Err(e) => return Err(self.fail(e.to_string())),
         };
-        if !handle.model.prices_replies() {
-            reply.usage.cost_usd_micros = handle.price.cost_usd_micros(&reply.usage);
-        }
+        reply.usage = priced(handle, reply.usage);
         if span.is_enabled() {
             span.record("input_tokens", reply.usage.input_tokens);
             span.record("output_tokens", reply.usage.output_tokens);
@@ -616,12 +620,27 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.usage += reply.usage;
-        *used += reply.usage;
-        if let Err(e) = budget::record(&self.limits, io.ledger(), reply.usage).await {
+        self.bill(io, handle, reply.usage, used).await?;
+        Ok(reply)
+    }
+
+    /// Adds `usage`, a reply's or a failed call's, to the run, to `used`
+    /// and to the ledger, pricing it at the handle unless the model prices
+    /// its own replies. Output: the failed outcome when the ledger fails.
+    async fn bill(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        usage: Usage,
+        used: &mut Usage,
+    ) -> Result<(), StepOutcome> {
+        let usage = priced(handle, usage);
+        self.usage += usage;
+        *used += usage;
+        if let Err(e) = budget::record(&self.limits, io.ledger(), usage).await {
             return Err(self.fail(format!("usage ledger: {e}")));
         }
-        Ok(reply)
+        Ok(())
     }
 
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
@@ -810,4 +829,14 @@ pub async fn drive(
             return Ok(outcome);
         }
     }
+}
+
+/// `usage` with its cost from `handle`'s price, or as the model set it
+/// when the model prices its own replies. Input: the handle and usage.
+/// Output: the usage to bill.
+fn priced(handle: &ModelHandle, mut usage: Usage) -> Usage {
+    if !handle.model.prices_replies() {
+        usage.cost_usd_micros = handle.price.cost_usd_micros(&usage);
+    }
+    usage
 }

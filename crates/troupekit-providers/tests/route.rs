@@ -785,6 +785,152 @@ async fn reply_is_billed_at_the_target_that_served() {
     assert_eq!(local_reply.usage.cost_usd_micros, 0);
 }
 
+use troupekit_providers::model::FailedCall;
+
+/// A model whose every call fails after its provider reported 10 input
+/// and 10 output tokens, as a stream cut after its usage does.
+struct FailsBilled(&'static str);
+
+fn cut_after_usage() -> FailedCall {
+    FailedCall {
+        error: ProviderError::new(ProviderErrorKind::Server, "cut after usage"),
+        usage: Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_usd_micros: 0,
+        },
+    }
+}
+
+#[async_trait]
+impl Model for FailsBilled {
+    fn id(&self) -> &str {
+        self.0
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        Err(cut_after_usage().error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        Err(cut_after_usage().error)
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(cut_after_usage())
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(cut_after_usage())
+    }
+}
+
+/// A spend ledger that keeps every write; reads return the costs so far.
+#[derive(Default)]
+struct RecordingLedger(Mutex<Vec<Usage>>);
+
+impl RecordingLedger {
+    fn costs(&self) -> Vec<u64> {
+        self.0.lock().unwrap().iter().map(|u| u.cost_usd_micros).collect()
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for RecordingLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.costs().iter().sum())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.lock().unwrap().push(usage);
+        Ok(())
+    }
+}
+
+fn billed_pair(
+    extra: &str,
+    local: Arc<dyn Model>,
+    cloud: Arc<dyn Model>,
+    ledger: Arc<RecordingLedger>,
+) -> RoutedModel {
+    RoutedModel::builder(pair_policy(extra))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_remote_call_that_reported_usage_is_charged_once() {
+    for stream in [false, true] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let (local, local_calls) = scripted("local", vec![]);
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
+        let failed = if stream {
+            model.stream_billed(&req(), &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&req()).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.error.message, "cut after usage");
+        assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
+        assert_eq!(ledger.costs(), [30], "stream {stream}");
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_remote_call_before_a_fallback_is_charged_and_billed() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let reply = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&reply), "local");
+    assert_eq!(
+        reply.usage,
+        Usage {
+            input_tokens: 20,
+            output_tokens: 20,
+            cost_usd_micros: 30
+        },
+        "the reply bills the failed cloud try too"
+    );
+    assert_eq!(ledger.costs(), [30], "only the remote try is charged");
+}
+
+#[tokio::test]
+async fn failed_calls_without_usage_or_on_device_charge_nothing() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
+    let failed = model.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage, Usage::default());
+    let local: Arc<dyn Model> = Arc::new(FailsBilled("local"));
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let private = billed_pair("", local, cloud, ledger.clone())
+        .view(RouteTags::default().with_private(true));
+    let failed = private.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 0, "the device is free");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+    assert!(ledger.costs().is_empty(), "{:?}", ledger.costs());
+}
+
 /// A spend ledger whose first write fails; later writes add up. Reads
 /// return what was written.
 #[derive(Default)]

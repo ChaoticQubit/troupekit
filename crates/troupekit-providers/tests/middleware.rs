@@ -9,7 +9,7 @@ use troupekit_providers::catalog::Price;
 use troupekit_providers::middleware::{
     FallbackModel, MeteredModel, RetryModel, RetryPolicy, Sleep,
 };
-use troupekit_providers::model::Model;
+use troupekit_providers::model::{FailedCall, Model};
 use troupekit_providers::request::{CompletionRequest, CompletionResponse, Delta, StopReason};
 
 enum Step {
@@ -326,4 +326,112 @@ async fn meter_fills_in_the_cost() {
             .cost_usd_micros,
         33_000
     );
+}
+
+/// A model that answers from a script of billed results: a reply, or a
+/// failure carrying the usage its provider reported.
+struct BilledFake(Mutex<VecDeque<Result<CompletionResponse, FailedCall>>>);
+
+fn billed(script: Vec<Result<CompletionResponse, FailedCall>>) -> Box<dyn Model> {
+    Box::new(BilledFake(Mutex::new(script.into())))
+}
+
+fn spent(tokens: u64) -> FailedCall {
+    FailedCall {
+        error: err(ProviderErrorKind::Server),
+        usage: Usage {
+            input_tokens: tokens,
+            output_tokens: tokens,
+            cost_usd_micros: 0,
+        },
+    }
+}
+
+impl BilledFake {
+    fn next(&self) -> Result<CompletionResponse, FailedCall> {
+        self.0.lock().unwrap().pop_front().expect("script ran out")
+    }
+}
+
+#[async_trait]
+impl Model for BilledFake {
+    fn id(&self) -> &str {
+        "billed"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+}
+
+#[tokio::test]
+async fn retries_bill_every_failed_try() {
+    let mut want = reply().usage;
+    want += spent(5).usage;
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let streamed = model.stream_billed(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed.usage, want);
+    let (model, _) = retrying(
+        billed(vec![Err(spent(5)), Err(spent(5)), Err(spent(5))]),
+        policy(),
+    );
+    let failed = model.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage, spent(15).usage, "three tries billed");
+    assert_eq!(failed.error.kind, ProviderErrorKind::Server);
+}
+
+#[tokio::test]
+async fn fallback_bills_every_failed_model() {
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    let mut want = reply().usage;
+    want += spent(5).usage;
+    assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Err(spent(2))])]);
+    let failed = model
+        .stream_billed(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    let mut want = spent(5).usage;
+    want += spent(2).usage;
+    assert_eq!(failed.usage, want);
+}
+
+#[tokio::test]
+async fn meter_prices_a_failed_call_and_keeps_its_error() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+    };
+    let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
+    let failed = model.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
+    assert_eq!(model.complete(&req()).await.unwrap_err(), err(ProviderErrorKind::Server));
 }
