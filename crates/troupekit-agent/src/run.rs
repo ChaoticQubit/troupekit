@@ -199,15 +199,18 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
-        assert_eq!(child.messages, self.messages, "a fork keeps the conversation");
+        assert_eq!(
+            child.messages, self.messages,
+            "a fork keeps the conversation"
+        );
         child
     }
 
     /// Forks the run saved in `cp`, keeps its first `index` messages, adds
-    /// `input` and leaves the fork ready for a model call. The cut must
-    /// follow a user or tool message, so it never splits a tool exchange,
-    /// and `input` must be a user message. Returns the fork, or `Setup`
-    /// for a bad cut and `Checkpoint` for a bad checkpoint.
+    /// the user message `input` and leaves the fork ready for a model call.
+    /// The cut follows a user or tool message with every earlier tool call
+    /// answered, so it never splits a tool exchange. Returns the fork, or
+    /// `Setup` for a bad cut or input and `Checkpoint` for a bad checkpoint.
     pub fn fork_at_message(
         cp: &Checkpoint,
         index: usize,
@@ -222,6 +225,9 @@ impl AgentRun {
         if !matches!(source.messages[index - 1].role, Role::User | Role::Tool) {
             return bad("the cut must follow a user or tool message");
         }
+        if let Some(id) = unanswered_call(&source.messages[..index]) {
+            return bad(&format!("the cut leaves tool call `{id}` without a result"));
+        }
         if input.as_ref().is_some_and(|m| m.role != Role::User) {
             return bad("input must be a user message");
         }
@@ -231,7 +237,10 @@ impl AgentRun {
         child.state = RunState::CallModel;
         child.repaired = false;
         assert!(child.messages.len() >= index, "the fork keeps the cut");
-        assert!(child.messages.len() <= index + 1, "the fork adds at most one message");
+        assert!(
+            child.messages.len() <= index + 1,
+            "the fork adds at most one message"
+        );
         Ok(child)
     }
 
@@ -699,4 +708,23 @@ pub async fn drive(
             return Ok(outcome);
         }
     }
+}
+
+/// Finds a tool call in `messages` that no later tool message answers.
+/// Takes the messages before a cut; returns the first unanswered call id,
+/// or `None` when every call has its result.
+fn unanswered_call(messages: &[Message]) -> Option<&str> {
+    let answered: std::collections::HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            ContentPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    messages
+        .iter()
+        .flat_map(Message::tool_calls)
+        .map(|(id, _, _)| id)
+        .find(|id| !answered.contains(id))
 }
