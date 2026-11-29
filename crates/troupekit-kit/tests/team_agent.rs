@@ -535,6 +535,21 @@ async fn team_build_refusals() {
         "{message}"
     );
     assert!(message.contains("on the leader"), "{message}");
+    let stored = team_agent("a", echo0())
+        .checkpoints(Storage::custom(Arc::new(InMemCheckpoints::default())));
+    let own = team_agent("lead", echo0()).members([stored], TeamMode::Route);
+    let message = team_config(own.build().await.unwrap_err());
+    assert!(
+        message.contains("member `a` sets its own checkpoint storage"),
+        "{message}"
+    );
+    let leader_store = Storage::custom(Arc::new(InMemCheckpoints::default()));
+    team_agent("lead", echo0())
+        .checkpoints(leader_store)
+        .members([team_agent("a", echo0())], TeamMode::Route)
+        .build()
+        .await
+        .unwrap();
     let team = team_agent("inner", echo0()).members([team_agent("a", echo0())], TeamMode::Route);
     let outer = team_agent("lead", echo0()).agent_tool(team.clone());
     let message = team_config(outer.build().await.unwrap_err());

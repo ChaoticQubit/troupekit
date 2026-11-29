@@ -280,6 +280,13 @@ impl Agent {
                     format!("member `{}` sets its own {what}", m.name()),
                 ));
             }
+            if !m.storage.is_memory() {
+                let what = "checkpoint storage; set it on the leader";
+                return Err(KitError::config(
+                    &name,
+                    format!("member `{}` sets its own {what}", m.name()),
+                ));
+            }
         }
         let leader = Box::pin(self.clone().build()).await?;
         if leader.has_preamble() {

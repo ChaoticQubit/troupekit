@@ -50,6 +50,12 @@ impl Storage {
         Storage(Kind::Custom(store))
     }
 
+    /// Returns true for `Storage::memory()`, the default, which keeps
+    /// nothing past a run. False for SQLite and custom stores.
+    pub(crate) fn is_memory(&self) -> bool {
+        matches!(self.0, Kind::Memory)
+    }
+
     pub(crate) async fn open(&self) -> Result<Option<Arc<dyn CheckpointStore>>, KitError> {
         match &self.0 {
             Kind::Memory => Ok(None),
