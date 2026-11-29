@@ -129,23 +129,37 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh scripts/build-aar.sh --emulator
       - name: start an x86_64 emulator with the SDK tools
         shell: bash
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           image='system-images;android-34;google_apis;x86_64'
+          log="$RUNNER_TEMP/emulator.log"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          ls -l /dev/kvm
           yes | "$tools/sdkmanager" --licenses > /dev/null || true
           "$tools/sdkmanager" --install emulator platform-tools "$image" > /dev/null
           echo no | "$tools/avdmanager" create avd --force -n e2e -k "$image"
-          nohup "$ANDROID_HOME/emulator/emulator" -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          test -f "$ANDROID_AVD_HOME/e2e.ini"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          nohup "$ANDROID_HOME/emulator/emulator" -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$log" 2>&1 &
+          pid=$!
           adb="$ANDROID_HOME/platform-tools/adb"
-          "$adb" wait-for-device
-          for _ in $(seq 120); do
-            if [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then
+          booted=no
+          deadline=$((SECONDS + 600))
+          while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$pid" 2> /dev/null; do
+            if [ "$(timeout 10 "$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = "1" ]; then
+              booted=yes
               break
             fi
             sleep 5
           done
-          test "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = "1"
+          if [ "$booted" != yes ]; then
+            echo "::error::the emulator did not boot within 10 minutes or exited early"
+            tail -n 80 "$log"
+            exit 1
+          fi
           "$adb" shell settings put global window_animation_scale 0
           "$adb" shell settings put global transition_animation_scale 0
           "$adb" shell settings put global animator_duration_scale 0
