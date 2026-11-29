@@ -327,3 +327,21 @@ page = "course/tools.md"
 n = 3
 starts = "/// You answer customer questions for a small online shop. Use the tools"
 files = ["crates/troupekit/examples/course_tools.rs"]
+
+[[block]]
+page = "course/spend-limits.md"
+n = 1
+starts = "async fn capped(max_tokens: u32) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_spend_cap.rs"]
+
+[[block]]
+page = "course/spend-limits.md"
+n = 2
+starts = "for max_tokens in [4_096, 256] {"
+files = ["crates/troupekit/examples/course_spend_cap.rs"]
+
+[[block]]
+page = "course/spend-limits.md"
+n = 3
+starts = "Err(KitError::Paused { run_id, reason }) => {"
+files = ["crates/troupekit/examples/course_spend_cap.rs"]

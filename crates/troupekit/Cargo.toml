@@ -76,6 +76,10 @@ required-features = ["kit"]
 name = "course_tools"
 required-features = ["kit"]
 
+[[example]]
+name = "course_spend_cap"
+required-features = ["kit"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"
