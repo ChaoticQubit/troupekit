@@ -43,7 +43,7 @@ impl FnTool {
     /// Panics on an invalid tool name, as tests pass literals.
     #[expect(
         clippy::new_ret_no_self,
-        reason = "public API since 0.2.0; returning Self would break the 0.3 patch line under semver checks"
+        reason = "public API since 0.2.0: renaming it or returning Self breaks the public API in a patch release; renamed or deprecated in 0.4"
     )]
     pub fn new<F, Fut>(name: &str, f: F) -> Arc<dyn Tool>
     where
