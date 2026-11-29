@@ -1,7 +1,9 @@
 use crate::host::TokenSink;
-use crate::host_model::{parse, render};
+use crate::host_model::{add_usage, parse, render};
 use crate::records::{HostModelCaps, HostReply};
 use serde_json::json;
+use troupekit_core::error::ProviderErrorKind;
+use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_providers::CompletionRequest;
@@ -186,6 +188,7 @@ fn unknown_tool_or_bad_shape_does_not_parse() {
         "[1]",
         r#"{"tool": "sub", "arguments": {}}"#,
         r#"{"tool": "add", "arguments": 1}"#,
+        r#"{"tool": "add"}"#,
         r#"{"other": 1}"#,
     ] {
         assert!(parse(&req, &caps, &text_reply(text)).is_none(), "{text}");
@@ -231,4 +234,128 @@ fn history_without_tools_in_request_stays_text_for_a_plain_model() {
     assert!(rendered.messages.iter().all(|m| m.role != "tool"));
     assert!(rendered.messages[1].text.contains(r#""tool":"add""#));
     assert!(rendered.messages[2].text.contains('3'));
+}
+
+fn assistant(parts: Vec<ContentPart>) -> Message {
+    Message::new(Role::Assistant, parts).unwrap()
+}
+
+fn add_call(id: &str) -> ContentPart {
+    ContentPart::ToolCall {
+        id: id.into(),
+        name: "add".into(),
+        arguments: json!({"a": 1}),
+    }
+}
+
+#[test]
+fn repair_usage_adds_and_refuses_overflow() {
+    let mut reply = text_reply("x");
+    reply.input_tokens = 3;
+    reply.output_tokens = 4;
+    let usage = Usage {
+        input_tokens: 10,
+        output_tokens: 20,
+        cost_usd_micros: 0,
+    };
+    let sum = add_usage(usage, &reply).unwrap();
+    assert_eq!((sum.input_tokens, sum.output_tokens), (13, 24));
+    let full = Usage {
+        input_tokens: u64::MAX,
+        output_tokens: 0,
+        cost_usd_micros: 0,
+    };
+    let err = add_usage(full, &reply).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Decode);
+    assert!(!err.is_retryable());
+    let full = Usage {
+        input_tokens: 0,
+        output_tokens: u64::MAX,
+        cost_usd_micros: 0,
+    };
+    assert!(add_usage(full, &reply).is_err());
+}
+
+#[test]
+fn typed_answer_replays_as_json_value() {
+    let mut req = with_tool();
+    req.output_schema = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+    req.messages.push(assistant(vec![ContentPart::Text {
+        text: r#"{"n":3}"#.into(),
+    }]));
+    let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(&rendered.messages[1].text).unwrap();
+    assert_eq!(replayed, json!({"answer": {"n": 3}}));
+}
+
+#[test]
+fn text_answer_replays_as_string() {
+    for schema in [None, Some(json!({"type": "string"}))] {
+        let mut req = with_tool();
+        req.output_schema = schema;
+        req.messages.push(assistant(vec![ContentPart::Text {
+            text: r#"{"n":3}"#.into(),
+        }]));
+        let rendered = render(&req, &HostModelCaps::default()).unwrap();
+        let replayed: serde_json::Value = serde_json::from_str(&rendered.messages[1].text).unwrap();
+        assert_eq!(replayed, json!({"answer": r#"{"n":3}"#}));
+    }
+}
+
+#[test]
+fn text_mode_replay_keeps_assistant_text_before_calls() {
+    let mut req = CompletionRequest::user("1 + 2", 100);
+    req.messages.push(assistant(vec![
+        ContentPart::Text {
+            text: "Let me add.".into(),
+        },
+        add_call("call_0"),
+    ]));
+    let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    assert_eq!(
+        rendered.messages[1].text,
+        "Let me add.\n{\"arguments\":{\"a\":1},\"tool\":\"add\"}"
+    );
+    let mut bare = CompletionRequest::user("1 + 2", 100);
+    bare.messages.push(assistant(vec![add_call("call_0")]));
+    let rendered = render(&bare, &HostModelCaps::default()).unwrap();
+    assert_eq!(
+        rendered.messages[1].text,
+        "{\"arguments\":{\"a\":1},\"tool\":\"add\"}"
+    );
+}
+
+#[test]
+fn generated_native_ids_skip_explicit_ids_in_the_reply() {
+    let req = with_tool();
+    let mut caps = HostModelCaps::default();
+    caps.tools = true;
+    let mut reply = text_reply("");
+    reply.tool_calls_json =
+        Some(r#"[{"id": "call_1", "name": "add"}, {"name": "add"}, {"name": "add"}]"#.into());
+    let parts = parse(&req, &caps, &reply).unwrap();
+    let ids: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec!["call_1", "call_2", "call_3"]);
+    assert_eq!(parse(&req, &caps, &reply).unwrap(), parts);
+}
+
+#[test]
+fn generated_ids_skip_explicit_ids_in_the_history() {
+    let mut req = with_tool();
+    req.messages.push(assistant(vec![add_call("call_1")]));
+    let reply = text_reply(r#"{"tool": "add", "arguments": {}}"#);
+    let parts = parse(&req, &HostModelCaps::default(), &reply).unwrap();
+    assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
+    let mut caps = HostModelCaps::default();
+    caps.tools = true;
+    let mut native = text_reply("");
+    native.tool_calls_json = Some(r#"[{"name": "add"}]"#.into());
+    let parts = parse(&req, &caps, &native).unwrap();
+    assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
 }

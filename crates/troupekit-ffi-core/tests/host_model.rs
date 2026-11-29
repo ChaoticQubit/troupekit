@@ -288,3 +288,37 @@ async fn host_model_with_host_transport_names_the_selector() {
     assert_eq!(err.code, ErrorCode::Config);
     assert!(err.message.contains("`host/scripted`"), "{err}");
 }
+
+#[tokio::test]
+async fn repair_token_overflow_is_a_provider_error() {
+    let mut first = reply("not the JSON");
+    first.input_tokens = u64::MAX;
+    let model = scripted(
+        HostModelCaps::default(),
+        vec![(vec![], first), (vec![], reply(r#"{"answer": "3"}"#))],
+    );
+    let handle = agent(model.clone()).build().await.unwrap();
+    let err = handle.run("1 + 2".into()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Failed, "{err}");
+    assert!(err.message.contains("overflow across the repair"), "{err}");
+    assert_eq!(model.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn emulated_call_without_arguments_gets_the_repair() {
+    let model = scripted(
+        HostModelCaps::default(),
+        vec![
+            (vec![], reply(r#"{"tool": "add"}"#)),
+            (vec![], reply(r#"{"answer": "3"}"#)),
+        ],
+    );
+    let handle = agent(model.clone()).build().await.unwrap();
+    assert_eq!(handle.run("1 + 2".into()).await.unwrap(), "3");
+    let seen = model.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].messages.len(), seen[0].messages.len() + 2);
+    let last = seen[1].messages.last().unwrap();
+    assert_eq!(last.role, "user");
+    assert!(last.text.contains("not valid"), "{}", last.text);
+}

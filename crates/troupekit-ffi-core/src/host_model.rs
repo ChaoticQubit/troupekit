@@ -74,8 +74,7 @@ impl Model for HostModelAdapter {
                     .push(host_message("assistant", &first.text));
                 request.messages.push(host_message("user", REPAIR));
                 let second = self.generate(request, false, on_delta).await?;
-                usage.input_tokens += second.input_tokens;
-                usage.output_tokens += second.output_tokens;
+                usage = add_usage(usage, &second)?;
                 parse(&req, &caps, &second).ok_or_else(|| {
                     decode("host model reply is not the tool JSON after one repair")
                 })?
@@ -182,6 +181,24 @@ fn usage_of(reply: &HostReply) -> Usage {
     }
 }
 
+/// Adds the token counts of repair reply `reply` to `usage`.
+/// Output: the summed usage, or a `Decode` error, which is not
+/// retried, when either total does not fit in a `u64`.
+pub(crate) fn add_usage(usage: Usage, reply: &HostReply) -> Result<Usage, ProviderError> {
+    let overflow = || decode("host model token counts overflow across the repair");
+    Ok(Usage {
+        input_tokens: usage
+            .input_tokens
+            .checked_add(reply.input_tokens)
+            .ok_or_else(overflow)?,
+        output_tokens: usage
+            .output_tokens
+            .checked_add(reply.output_tokens)
+            .ok_or_else(overflow)?,
+        cost_usd_micros: usage.cost_usd_micros,
+    })
+}
+
 fn host_message(role: &str, text: &str) -> HostMessage {
     let mut message = HostMessage::default();
     message.role = role.into();
@@ -198,9 +215,10 @@ pub(crate) fn render(
     caps: &HostModelCaps,
 ) -> Result<HostRequest, ProviderError> {
     let emulate = !caps.tools && !req.tools.is_empty();
+    let typed = emulate && typed_answer(req.output_schema.as_ref());
     let mut messages = Vec::with_capacity(req.messages.len());
     for message in req.messages.iter().filter(|m| m.role != Role::System) {
-        render_message(message, caps.tools, emulate, &mut messages)?;
+        render_message(message, caps.tools, emulate, typed, &mut messages)?;
     }
     let mut system: Vec<String> = req.system_text().into_iter().collect();
     let mut request = HostRequest::default();
@@ -232,10 +250,18 @@ pub(crate) fn render(
     Ok(request)
 }
 
+/// Reports whether an emulated answer under output schema `schema` is
+/// stored as JSON text: a schema is set and does not ask for a string,
+/// so `parse_envelope` kept the answer value as its JSON. Output: the flag.
+fn typed_answer(schema: Option<&Value>) -> bool {
+    schema.is_some_and(|s| s.get("type") != Some(&json!("string")))
+}
+
 fn render_message(
     message: &Message,
     native: bool,
     emulate: bool,
+    typed: bool,
     out: &mut Vec<HostMessage>,
 ) -> Result<(), ProviderError> {
     let mut text = Vec::new();
@@ -289,13 +315,24 @@ fn render_message(
     if native && !calls.is_empty() {
         rendered.tool_calls_json = Some(Value::Array(calls).to_string());
     } else if !calls.is_empty() {
-        let envelopes: Vec<String> = calls
-            .iter()
-            .map(|c| json!({"tool": c["name"], "arguments": c["arguments"]}).to_string())
-            .collect();
-        rendered.text = envelopes.join("\n");
+        let mut lines: Vec<String> = Vec::with_capacity(calls.len() + 1);
+        if !rendered.text.is_empty() {
+            lines.push(rendered.text.clone());
+        }
+        lines.extend(
+            calls
+                .iter()
+                .map(|c| json!({"tool": c["name"], "arguments": c["arguments"]}).to_string()),
+        );
+        rendered.text = lines.join("\n");
     } else if role == "assistant" && emulate {
-        rendered.text = json!({"answer": rendered.text}).to_string();
+        let answer = if typed {
+            serde_json::from_str::<Value>(&rendered.text)
+                .unwrap_or_else(|_| Value::String(rendered.text.clone()))
+        } else {
+            Value::String(rendered.text.clone())
+        };
+        rendered.text = json!({ "answer": answer }).to_string();
     }
     assert!(rendered.tool_calls_json.is_none() || native);
     out.push(rendered);
@@ -382,23 +419,57 @@ fn rebase_refs(schema: &mut Value) {
     }
 }
 
+/// Hands out tool-call ids `call_{n}` that match no id already used in
+/// the history or the reply, so every call result names one call.
+struct CallIds {
+    used: std::collections::HashSet<String>,
+    next: usize,
+}
+
+impl CallIds {
+    /// Returns the first free id at or after `call_{from}` and reserves
+    /// it. The search is bounded: of `used.len() + 1` candidates at
+    /// least one is free. Output: the id.
+    fn fresh(&mut self, from: usize) -> String {
+        self.next = self.next.max(from);
+        let bound = self.used.len() + 1;
+        for _ in 0..bound {
+            let candidate = format!("call_{}", self.next);
+            self.next += 1;
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+        unreachable!("one of {bound} call ids must be free");
+    }
+}
+
 /// Turns host `reply` into message parts: the emulated JSON envelope
 /// when tools are emulated, else the text and any native tool calls.
-/// Call ids count prior calls in `req`, so a replayed step gets the
-/// same ids. Output: the parts, or `None` when the reply does not parse.
+/// Generated call ids start at the count of prior calls in `req` and skip
+/// every id in the history or the reply, so a replayed step gets the same
+/// ids. Output: the parts, or `None` when the reply does not parse.
 pub(crate) fn parse(
     req: &CompletionRequest,
     caps: &HostModelCaps,
     reply: &HostReply,
 ) -> Option<Vec<ContentPart>> {
-    let prior = req
+    let history: Vec<&str> = req
         .messages
         .iter()
         .flat_map(|m| &m.parts)
-        .filter(|p| matches!(p, ContentPart::ToolCall { .. }))
-        .count();
+        .filter_map(|p| match p {
+            ContentPart::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let prior = history.len();
+    let mut ids = CallIds {
+        used: history.into_iter().map(str::to_string).collect(),
+        next: prior,
+    };
     if !caps.tools && !req.tools.is_empty() {
-        return parse_envelope(req, &reply.text, prior).map(|part| vec![part]);
+        return parse_envelope(req, &reply.text, &mut ids).map(|part| vec![part]);
     }
     let mut parts = Vec::new();
     if !reply.text.is_empty() {
@@ -410,12 +481,19 @@ pub(crate) fn parse(
         let Ok(Value::Array(calls)) = serde_json::from_str::<Value>(calls) else {
             return None;
         };
+        let explicit = |call: &Value| {
+            call.get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        };
+        ids.used.extend(calls.iter().filter_map(explicit));
         for (index, call) in calls.iter().enumerate() {
             let name = call.get("name")?.as_str()?.to_string();
             let arguments = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let id = match call.get("id").and_then(Value::as_str) {
-                Some(id) if !id.is_empty() => id.to_string(),
-                _ => format!("call_{}", prior + index),
+            let id = match explicit(call) {
+                Some(id) => id,
+                None => ids.fresh(prior + index),
             };
             parts.push(ContentPart::ToolCall {
                 id,
@@ -432,7 +510,7 @@ pub(crate) fn parse(
     Some(parts)
 }
 
-fn parse_envelope(req: &CompletionRequest, text: &str, prior: usize) -> Option<ContentPart> {
+fn parse_envelope(req: &CompletionRequest, text: &str, ids: &mut CallIds) -> Option<ContentPart> {
     let body = text.trim();
     let body = body
         .strip_prefix("```json")
@@ -447,15 +525,13 @@ fn parse_envelope(req: &CompletionRequest, text: &str, prior: usize) -> Option<C
         if !req.tools.iter().any(|t| t.name == name) {
             return None;
         }
-        let arguments = object
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let arguments = object.get("arguments")?.clone();
         if !arguments.is_object() {
             return None;
         }
+        let from = ids.next;
         return Some(ContentPart::ToolCall {
-            id: format!("call_{prior}"),
+            id: ids.fresh(from),
             name: name.to_string(),
             arguments,
         });
