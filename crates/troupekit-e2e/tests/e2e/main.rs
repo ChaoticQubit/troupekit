@@ -10,4 +10,6 @@ mod offline;
 mod retrieval;
 mod spend;
 mod tools;
+#[cfg(feature = "local")]
+mod twins;
 mod workflow;
