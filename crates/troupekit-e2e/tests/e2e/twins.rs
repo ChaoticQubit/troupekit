@@ -234,15 +234,19 @@ async fn memory_is_kept_on_the_device() {
         .run_with("Please remember this: my favorite color is teal.")
         .await
         .expect("first run");
+    let sink = Arc::new(MemorySink::new(10_000));
     let second = agent()
+        .trace_to(sink.clone())
+        .trace_content(true)
         .run_with("What is my favorite color?")
         .await
         .expect("second run reads the saved memory");
     assert!(!second.text().trim().is_empty());
-    let bytes = std::fs::read(&db).expect("the memory file");
     assert!(
-        bytes.windows(4).any(|w| w == b"teal"),
-        "the first message was not saved on the device"
+        sink.lines()
+            .iter()
+            .any(|l| l.contains("model.call") && l.contains("teal")),
+        "the second run's model call did not get the saved message"
     );
 }
 

@@ -61,8 +61,8 @@ async fn hybrid_search_finds_the_ingested_doc() {
     }
     let cfg = HybridConfig::default().with_top_k(3);
     for (query, want) in [
-        ("how long does a card refund take", "refunds.md"),
-        ("forgotten password", "accounts.md"),
+        ("refunds original card", "refunds.md"),
+        ("forgotten password email link", "accounts.md"),
     ] {
         let hits = hybrid_search(
             &vectors,

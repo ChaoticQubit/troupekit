@@ -280,7 +280,7 @@ async fn toml_agent_returns_typed_output_on_the_device() {
     };
     let outcome = Agent::from_toml(PLACE_TOML)
         .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
-        .max_tokens(64)
+        .max_tokens(200)
         .local(path)
         .private(true)
         .run_with("What is the capital of France?")

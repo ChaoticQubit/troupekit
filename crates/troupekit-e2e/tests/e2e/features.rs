@@ -1,4 +1,4 @@
-use crate::harness::{Mode, Spend, ANTHROPIC};
+use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
 use crate::row;
 use serde::Deserialize;
 use std::io::BufReader;
@@ -29,24 +29,25 @@ async fn closure_tool_round_trip() {
         return row.skip();
     }
     let spend = Spend::open().await;
+    let code = nonce("p");
+    let shown = code.clone();
     let platform = troupekit::tool(
         "platform_for",
         "Returns the departure platform for trains to a city.",
-        |s: Station| async move {
-            CLOSURE_CALLS.fetch_add(1, Ordering::SeqCst);
-            if s.city.trim().is_empty() {
-                Err("name a city")
-            } else {
-                Ok(format!(
-                    "Platform 9{} for {}",
-                    s.city.trim().len(),
-                    s.city.trim()
-                ))
+        move |s: Station| {
+            let shown = shown.clone();
+            async move {
+                CLOSURE_CALLS.fetch_add(1, Ordering::SeqCst);
+                if s.city.trim().is_empty() {
+                    Err("name a city")
+                } else {
+                    Ok(format!("Platform {shown} for {}", s.city.trim()))
+                }
             }
         },
     );
     let agent = Agent::new("station")
-        .instructions("Use platform_for to answer platform questions. Reply with the platform.")
+        .instructions("Use platform_for to answer platform questions. Reply with the platform code exactly as the tool gives it.")
         .tool(platform);
     let outcome = ANTHROPIC
         .agent(agent, &spend)
@@ -58,7 +59,7 @@ async fn closure_tool_round_trip() {
         CLOSURE_CALLS.load(Ordering::SeqCst) >= 1,
         "the closure tool never ran"
     );
-    assert!(outcome.text().contains("94"), "{}", outcome.text());
+    assert!(outcome.text().contains(&code), "{}", outcome.text());
 }
 
 #[tokio::test]

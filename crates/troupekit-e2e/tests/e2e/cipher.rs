@@ -39,15 +39,22 @@ async fn encrypted_store_keeps_the_run_unreadable_at_rest() {
     assert!(answer.contains(&word), "{answer}");
     drop(built);
     let bytes = std::fs::read(&path).expect("read the file");
+    assert!(bytes.len() >= 16, "the store file is too short");
     assert_ne!(
         &bytes[..16],
         b"SQLite format 3\0",
         "the file is not encrypted"
     );
-    assert!(
-        !bytes.windows(word.len()).any(|w| w == word.as_bytes()),
-        "the prompt is readable in the file"
-    );
+    let wal = path.with_extension("db-wal");
+    for file in [path.clone(), wal] {
+        if let Ok(bytes) = std::fs::read(&file) {
+            assert!(
+                !bytes.windows(word.len()).any(|w| w == word.as_bytes()),
+                "the prompt is readable in {}",
+                file.display()
+            );
+        }
+    }
     assert!(
         SqliteStore::open(&path).await.is_err(),
         "the file opened without its key"
