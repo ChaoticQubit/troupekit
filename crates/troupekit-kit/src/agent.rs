@@ -477,6 +477,29 @@ impl Agent {
         Ok(())
     }
 
+    /// Refuses a private agent any tool whose calls go over the network:
+    /// one that reports `uses_network` or names a hosted tool.
+    /// Output: `Ok`, or a `Config` error naming the first such tool.
+    fn check_private_tools(&self) -> Result<(), KitError> {
+        if !self.route.private {
+            return Ok(());
+        }
+        let networked = self
+            .tools
+            .iter()
+            .find(|t| t.uses_network() || t.spec().hosted.is_some());
+        match networked {
+            Some(tool) => Err(KitError::config(
+                &self.name,
+                format!(
+                    "a private agent cannot use network tool `{}`: drop it or turn private off",
+                    tool.spec().name
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
     #[cfg(feature = "knowledge")]
     fn has_context(&self) -> bool {
         self.memory.is_some() || self.knowledge.is_some()
@@ -595,6 +618,7 @@ impl Agent {
             ));
         }
         self.check_private_knowledge()?;
+        self.check_private_tools()?;
         let mut registry = ToolRegistry::new();
         for tool in &self.tools {
             registry.register(tool.clone())?;

@@ -419,7 +419,7 @@ impl SearchToolkit {
                 }
             },
         );
-        Toolkit::new("search").with(Arc::new(tool))
+        Toolkit::new("search").with(crate::tool::networked(Arc::new(tool)))
     }
 }
 

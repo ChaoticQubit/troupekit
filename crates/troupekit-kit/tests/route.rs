@@ -238,3 +238,25 @@ async fn route_cap_survives_rebuild_in_sqlite_storage() {
         "the sqlite file already holds the day's cap"
     );
 }
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Query {
+    q: String,
+}
+
+#[tokio::test]
+async fn private_agent_refuses_network_tools() {
+    use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput};
+    let search = typed_tool(
+        "web_search",
+        "Search.",
+        |a: Query, _c: ToolContext| async move { Ok(ToolOutput::text(a.q)) },
+    );
+    let search = hosted(
+        std::sync::Arc::new(search),
+        HostedTool::WebSearch { max_uses: 1 },
+    );
+    let text = config_error(echo().private(true).tool_arc(search.clone())).await;
+    assert!(text.contains("network tool `web_search`"), "{text}");
+    echo().tool_arc(search).build().await.unwrap();
+}

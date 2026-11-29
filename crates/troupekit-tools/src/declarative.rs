@@ -335,6 +335,10 @@ impl Tool for HttpTool {
             Ok(ToolOutput::error(format!("HTTP {}\n{fenced}", res.status)))
         }
     }
+
+    fn uses_network(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
