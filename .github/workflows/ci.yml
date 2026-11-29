@@ -112,6 +112,8 @@ jobs:
             exit "$code"
           fi
           cargo test --locked $pkgs
+      - name: check every troupekit example
+        run: cargo check --locked -p troupekit --features knowledge --examples
 
   llama:
     name: llama embed
@@ -167,6 +169,9 @@ jobs:
       - name: embed test
         if: steps.gate.outputs.run == 'true'
         run: cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
+      - name: check the llama examples
+        if: steps.gate.outputs.run == 'true'
+        run: cargo check --locked -p troupekit --features llama,knowledge --examples
 
   cipher:
     name: cipher ${{ matrix.feature }}
