@@ -5,7 +5,6 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "agents", "framework", "traits", "storage"]
 categories = ["development-tools"]

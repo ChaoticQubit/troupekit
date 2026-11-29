@@ -1,7 +1,4 @@
-#[allow(dead_code)]
-#[path = "../examples/support/agent.rs"]
-mod agent;
-
+use crate::support::agent;
 use serde_json::{json, Value};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};

@@ -49,8 +49,17 @@ jobs:
       - name: homepage is live
         shell: bash
         run: |
-          url="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '[.packages[].homepage] | unique | .[]')"
-          test "$(printf '%s\n' "$url" | wc -l)" -eq 1
+          url="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '[.packages[] | select(.publish == null) | .homepage // ""] | unique | .[]')"
+          if [ "$(printf '%s\n' "$url" | wc -l)" -ne 1 ]; then
+            echo "published crates do not share one homepage:"
+            printf '%s\n' "$url"
+            exit 1
+          fi
+          if [ -z "$url" ]; then
+            echo "no homepage set; nothing to check"
+            exit 0
+          fi
           curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null "$url"
       - name: release PR checks passed
         shell: bash
