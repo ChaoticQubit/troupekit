@@ -107,6 +107,7 @@ final class AgentController {
     let settings: LaunchSettings
     private var agent: AgentHandle?
     private var busy = false
+    private var keyStale = false
 
     init(model: ChatModel, keychain: KeychainStore, settings: LaunchSettings) {
         self.model = model
@@ -122,7 +123,7 @@ final class AgentController {
         }
         guard !busy, let runId = model.pendingRunId else { return }
         busy = true
-        defer { busy = false }
+        defer { finishCall() }
         model.beginResume()
         do {
             let answer = try await handle().resume(runId: runId)
@@ -138,7 +139,7 @@ final class AgentController {
         guard !busy else { return }
         busy = true
         Task {
-            defer { busy = false }
+            defer { finishCall() }
             do {
                 let agent = try await handle()
                 if let budget = settings.resumeForBudgetMs {
@@ -156,10 +157,13 @@ final class AgentController {
     }
 
     /// Drops the built agent so the next call picks up a changed key.
-    /// Input: none. Output: none; kept while a run call is in flight.
+    /// Input: none. Output: none; while a run call is in flight the agent is marked stale and dropped when it ends.
     func keyChanged() {
-        guard !busy else { return }
-        agent = nil
+        if busy {
+            keyStale = true
+        } else {
+            agent = nil
+        }
     }
 
     /// Resumes the stored run for up to `backgroundBudgetMs` inside a background window.
@@ -171,7 +175,7 @@ final class AgentController {
         }
         busy = true
         let work = Task {
-            defer { busy = false }
+            defer { finishCall() }
             do {
                 let progress = try await handle().resumeFor(runId: runId, budgetMs: Self.backgroundBudgetMs)
                 apply(progress)
@@ -221,7 +225,18 @@ final class AgentController {
         }
         let built = try await SupportAgent.build(settings: settings, keychain: keychain)
         agent = built
+        if settings.scripted {
+            model.agentBuilt()
+        }
         return built
+    }
+
+    private func finishCall() {
+        if keyStale {
+            agent = nil
+            keyStale = false
+        }
+        busy = false
     }
 
     private func apply(_ progress: Troupekit.Progress) {

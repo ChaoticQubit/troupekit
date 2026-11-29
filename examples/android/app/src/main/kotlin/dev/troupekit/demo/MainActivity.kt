@@ -127,6 +127,7 @@ class MainActivity : Activity() {
         state.runId?.let { runId ->
             status.addView(caption("run $runId", R.id.runId))
             status.addView(caption("steps ${state.steps}", R.id.steps))
+            if (AgentHost.settings.scripted) status.addView(caption("builds ${AgentHost.builds}", R.id.builds))
             state.progress?.let { status.addView(caption(it, R.id.progress)) }
         }
         send.isEnabled = !state.isRunning
