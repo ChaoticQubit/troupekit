@@ -36,9 +36,16 @@ def found(lang, body, files):
         if any(have[i:i + n] == want for i in range(len(have) - n + 1)):
             return True
         esc = [l.strip().replace('\\"', '"') for l in raw.replace("\\n", "\n").splitlines() if l.strip()]
-        if lang == "text" and all(any(w in h for h in esc) for w in want):
+        if lang == "text" and in_order(want, esc):
             return True
     return False
+
+
+def in_order(want, have):
+    """Whether each wanted line is part of a line of have, in the same order.
+    Input: wanted lines, file lines. Output: bool; a swapped pair is False."""
+    rest = iter(have)
+    return all(any(w in h for h in rest) for w in want)
 
 
 def main():

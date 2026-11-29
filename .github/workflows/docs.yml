@@ -36,7 +36,9 @@ jobs:
         run: python3 website/tools/test_docs_workflow.py .
 
       - name: Check code samples against their sources
-        run: python3 website/tools/check_samples.py .
+        run: |
+          python3 website/tools/test_check_samples.py
+          python3 website/tools/check_samples.py .
 
       - name: Check theme colour contrast
         run: python3 website/tools/check_contrast.py .
