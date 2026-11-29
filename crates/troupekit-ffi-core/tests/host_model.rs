@@ -237,6 +237,23 @@ async fn host_error_fails_the_run_without_retry() {
 }
 
 #[tokio::test]
+async fn repair_usage_saturates_instead_of_wrapping() {
+    let mut first = reply("I think the answer is 3");
+    first.input_tokens = u64::MAX;
+    first.output_tokens = u64::MAX - 1;
+    let model = scripted(
+        HostModelCaps::default(),
+        vec![(vec![], first), (vec![], reply(r#"{"answer": "3"}"#))],
+    );
+    let handle = agent(model.clone()).build().await.unwrap();
+    let result = handle.run_outcome("1 + 2".into()).await.unwrap();
+    assert_eq!(result.text, "3");
+    assert_eq!(result.usage.input_tokens, u64::MAX);
+    assert_eq!(result.usage.output_tokens, u64::MAX);
+    assert_eq!(model.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn priced_host_model_charges_its_price() {
     let model = scripted(HostModelCaps::default(), vec![(vec![], reply("hi"))]);
     let handle = AgentBuilder::new("greeter".into())

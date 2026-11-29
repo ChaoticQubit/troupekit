@@ -750,10 +750,7 @@ impl BuiltGraph {
                     })
                 }
                 GraphOutcome::Failed(reason) => {
-                    return Err(KitError::Failed {
-                        run_id: run.run_id(),
-                        reason,
-                    })
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
                 }
                 GraphOutcome::Done(state) => {
                     let output = state

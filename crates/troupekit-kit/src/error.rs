@@ -44,6 +44,8 @@ pub enum KitError {
     Local(#[from] troupekit_local::LocalError),
     #[error("run {run_id} failed: {reason}")]
     Failed { run_id: RunId, reason: String },
+    #[error("run {run_id} failed: {reason}")]
+    HostFailed { run_id: RunId, reason: String },
     #[error("run {run_id} paused: {reason:?}")]
     Paused { run_id: RunId, reason: PauseReason },
     #[error("run {run_id} was cancelled; resume it from its last checkpoint")]
@@ -69,6 +71,18 @@ impl KitError {
         }
     }
 
+    /// Builds the error of run `run_id` that failed with `reason`.
+    /// Input: `host` is true when a host model failed the run in its own
+    /// callback, read from the run's typed state. Output: `HostFailed`
+    /// then, else `Failed`; both display the same message.
+    pub(crate) fn failed(run_id: RunId, reason: String, host: bool) -> Self {
+        if host {
+            KitError::HostFailed { run_id, reason }
+        } else {
+            KitError::Failed { run_id, reason }
+        }
+    }
+
     /// Ties an execution failure to run `run_id`, so the caller can
     /// resume or inspect it. Input: the run id and the failure.
     /// Output: `InRun`, or `err` as is when it already names a run.
@@ -88,6 +102,7 @@ impl KitError {
     pub(crate) fn run_id(&self) -> Option<RunId> {
         match self {
             KitError::Failed { run_id, .. }
+            | KitError::HostFailed { run_id, .. }
             | KitError::Paused { run_id, .. }
             | KitError::Cancelled { run_id }
             | KitError::Retries { run_id, .. }

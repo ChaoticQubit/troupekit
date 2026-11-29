@@ -11,9 +11,10 @@ use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, StopReason};
 
-/// Starts the message of every host model failure, so the run's
-/// `Failed` reason maps to `ErrorCode::HostCallback`.
-pub(crate) const HOST_CALLBACK: &str = "host model callback failed: ";
+/// Starts the message of every host model failure, for people reading it.
+/// The error code comes from the `ProviderErrorKind::Host` kind, never
+/// from this text.
+const HOST_CALLBACK: &str = "host model callback failed: ";
 
 const REPAIR: &str = "Your last reply was not valid. Reply again with only one JSON object: \
 {\"tool\": \"<name>\", \"arguments\": {...}} to call a tool, or {\"answer\": ...} to answer.";
@@ -74,8 +75,7 @@ impl Model for HostModelAdapter {
                     .push(host_message("assistant", &first.text));
                 request.messages.push(host_message("user", REPAIR));
                 let second = self.generate(request, false, on_delta).await?;
-                usage.input_tokens += second.input_tokens;
-                usage.output_tokens += second.output_tokens;
+                usage += usage_of(&second);
                 parse(&req, &caps, &second).ok_or_else(|| {
                     decode("host model reply is not the tool JSON after one repair")
                 })?
@@ -164,10 +164,7 @@ impl HostModelAdapter {
 }
 
 fn failed(message: String) -> ProviderError {
-    ProviderError::new(
-        ProviderErrorKind::BadRequest,
-        format!("{HOST_CALLBACK}{message}"),
-    )
+    ProviderError::new(ProviderErrorKind::Host, format!("{HOST_CALLBACK}{message}"))
 }
 
 fn decode(message: &str) -> ProviderError {
