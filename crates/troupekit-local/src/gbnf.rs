@@ -9,6 +9,11 @@ const MAX_REF_DEPTH: usize = 16;
 const MAX_ITEMS: u64 = 64;
 const MAX_LENGTH: u64 = 1024;
 const MAX_ALTERNATIVES: usize = 64;
+const MAX_ENUM: usize = 1024;
+const MAX_SHAPE_NODES: usize = 4096;
+const TYPE_NAMES: [&str; 7] = [
+    "null", "boolean", "object", "array", "number", "string", "integer",
+];
 const MAX_DIGITS: u32 = 16;
 const MAX_MAGNITUDE: u64 = 10u64.pow(MAX_DIGITS) - 1;
 const SEP: &str = " ws \",\" ws ";
@@ -62,6 +67,11 @@ pub fn schema_to_gbnf(schema: &Value) -> Result<Grammar, LocalError> {
 
 fn fail(message: impl Into<String>) -> LocalError {
     LocalError::Grammar(message.into())
+}
+
+fn enum_too_long(len: usize) -> LocalError {
+    assert!(len > MAX_ENUM);
+    fail(format!("`enum` lists {len} values, limit {MAX_ENUM}"))
 }
 
 fn too_big(bytes: usize) -> LocalError {
@@ -138,6 +148,57 @@ fn same_value(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// Writes `value` in a canonical form where two values are JSON Schema
+/// equal exactly when their forms are equal: numbers by value (whole
+/// values as integer digits), object keys sorted. Input: the value and
+/// the output string. Output: the form, appended to `out`.
+fn canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Number(n) => out.push_str(&number_key(n)),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut members: Vec<(&String, &Value)> = map.iter().collect();
+            members.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (i, (key, item)) in members.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("a string serializes"));
+                out.push(':');
+                canonical(item, out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&serde_json::to_string(other).expect("a JSON value serializes")),
+    }
+}
+
+/// The canonical text of one JSON number, matching `same_number`:
+/// integer digits for a whole value below 1.7e38, the shortest
+/// exponent form of the float otherwise.
+fn number_key(n: &serde_json::Number) -> String {
+    if let Some(whole) = whole_number(n) {
+        return whole.to_string();
+    }
+    let f = n.as_f64().expect("a JSON number reads as f64");
+    if f.is_finite() && f.fract() == 0.0 && f.abs() < 1.7e38 {
+        return (f as i128).to_string();
+    }
+    let key = format!("{f:e}");
+    assert!(key.contains('e'), "a float key never looks like an integer");
+    key
 }
 
 fn whole_number(n: &serde_json::Number) -> Option<i128> {
@@ -233,15 +294,38 @@ fn only_with(obj: &Map<String, Value>, form: &str, allowed: &[&str]) -> Result<(
     }
 }
 
-/// Checks that literal `value` (from `const` or `enum`) has a type the
-/// sibling `type` keyword allows. Output: `Ok`, or an error naming
-/// `type`.
-fn check_literal(obj: &Map<String, Value>, form: &str, value: &Value) -> Result<(), LocalError> {
+/// Reads the whole `type` declaration: one type name or a list of 1 to
+/// 64 names, each a JSON Schema type. Output: the names, `None` when
+/// `type` is absent, or an error for any malformed member.
+fn type_names(obj: &Map<String, Value>) -> Result<Option<Vec<&str>>, LocalError> {
+    let not_strings = || fail("`type` must be a string or a list of strings");
     let names: Vec<&str> = match obj.get("type") {
-        None => return Ok(()),
+        None => return Ok(None),
         Some(Value::String(name)) => vec![name.as_str()],
-        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
-        Some(_) => return Err(fail("`type` must be a string or a list of strings")),
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|n| n.as_str().ok_or_else(not_strings))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(not_strings()),
+    };
+    if names.is_empty() || names.len() > MAX_ALTERNATIVES {
+        return Err(fail(format!(
+            "`type` lists 1 to {MAX_ALTERNATIVES} types, not {}",
+            names.len()
+        )));
+    }
+    if let Some(other) = names.iter().find(|n| !TYPE_NAMES.contains(n)) {
+        return Err(fail(format!("`type` `{other}` is not a JSON Schema type")));
+    }
+    Ok(Some(names))
+}
+
+/// Checks that literal `value` (from `const` or `enum`) has a type the
+/// sibling `type` keyword allows, after checking the whole `type`
+/// declaration. Output: `Ok`, or an error naming `type`.
+fn check_literal(obj: &Map<String, Value>, form: &str, value: &Value) -> Result<(), LocalError> {
+    let Some(names) = type_names(obj)? else {
+        return Ok(());
     };
     if names.iter().any(|name| type_allows(name, value)) {
         return Ok(());
@@ -351,12 +435,26 @@ fn non_negative(low: u64, high: u64) -> Vec<String> {
     parts
 }
 
+/// Checks the list form of `anyOf` and `oneOf`: 1 to 64 schemas.
+/// Output: the branches, or the error naming the limit.
+fn branch_list(list: &Value) -> Result<&[Value], LocalError> {
+    list.as_array()
+        .map(Vec::as_slice)
+        .filter(|l| !l.is_empty() && l.len() <= MAX_ALTERNATIVES)
+        .ok_or_else(|| {
+            fail(format!(
+                "`anyOf` and `oneOf` take a list of 1 to {MAX_ALTERNATIVES} schemas"
+            ))
+        })
+}
+
 /// What a `oneOf` branch can match, read without building rules: JSON
-/// kinds, the literal values of a `const` or `enum`, and required
-/// properties fixed by `const` (tags). Unknown shapes match anything.
+/// kinds, the canonical forms of its `const` or `enum` values, and
+/// required properties fixed by `const` (tags). Unknown shapes match
+/// anything.
 struct Shape {
     kinds: BTreeSet<&'static str>,
-    literals: Option<Vec<Value>>,
+    literals: Option<BTreeSet<String>>,
     tags: BTreeMap<String, Value>,
 }
 
@@ -376,7 +474,7 @@ impl Shape {
             return true;
         }
         if let (Some(a), Some(b)) = (&self.literals, &other.literals) {
-            return a.iter().all(|x| !b.iter().any(|y| same_value(x, y)));
+            return a.is_disjoint(b);
         }
         common == ["object"]
             && self
@@ -387,7 +485,7 @@ impl Shape {
 }
 
 fn tags_of(obj: &Map<String, Value>) -> BTreeMap<String, Value> {
-    let required: Vec<&str> = obj
+    let required: BTreeSet<&str> = obj
         .get("required")
         .and_then(Value::as_array)
         .map(|r| r.iter().filter_map(Value::as_str).collect())
@@ -525,7 +623,7 @@ impl GbnfBuilder {
             }
             (None, Some(list)) => {
                 only_with(obj, "oneOf", &[])?;
-                self.check_exclusive(list)?;
+                self.check_exclusive(branch_list(list)?)?;
                 return self.alternatives(list, depth);
             }
             (None, None) => {}
@@ -589,6 +687,9 @@ impl GbnfBuilder {
             .as_array()
             .filter(|v| !v.is_empty())
             .ok_or_else(|| fail("`enum` must be a non-empty list"))?;
+        if values.len() > MAX_ENUM {
+            return Err(enum_too_long(values.len()));
+        }
         for value in values {
             check_literal(obj, "enum", value)?;
         }
@@ -601,14 +702,7 @@ impl GbnfBuilder {
     }
 
     fn alternatives(&mut self, list: &Value, depth: usize) -> Result<String, LocalError> {
-        let list = list
-            .as_array()
-            .filter(|l| !l.is_empty() && l.len() <= MAX_ALTERNATIVES)
-            .ok_or_else(|| {
-                fail(format!(
-                    "`anyOf` and `oneOf` take a list of 1 to {MAX_ALTERNATIVES} schemas"
-                ))
-            })?;
+        let list = branch_list(list)?;
         let mut alts = Vec::with_capacity(list.len());
         for sub in list {
             alts.push(self.value(sub, depth + 1)?);
@@ -649,7 +743,11 @@ impl GbnfBuilder {
             Some(name.as_str()),
             "refs close in order"
         );
-        let expr = expr?;
+        let mut expr = expr?;
+        if !expr.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            expr = self.rule(expr)?;
+        }
+        assert!(expr.bytes().all(|b| b.is_ascii_alphanumeric()));
         self.refs.insert(name, expr.clone());
         Ok(expr)
     }
@@ -702,11 +800,13 @@ impl GbnfBuilder {
         self.rule(alts.join(" | "))
     }
 
-    fn check_exclusive(&self, list: &Value) -> Result<(), LocalError> {
-        let Some(branches) = list.as_array() else {
-            return Ok(());
-        };
-        let shapes: Vec<Shape> = branches.iter().map(|b| self.shape(b, 0)).collect();
+    fn check_exclusive(&self, branches: &[Value]) -> Result<(), LocalError> {
+        assert!(branches.len() <= MAX_ALTERNATIVES);
+        let mut budget = MAX_SHAPE_NODES;
+        let shapes = branches
+            .iter()
+            .map(|b| self.shape(b, 0, &mut budget))
+            .collect::<Result<Vec<Shape>, _>>()?;
         assert_eq!(shapes.len(), branches.len());
         for (i, first) in shapes.iter().enumerate() {
             for (j, second) in shapes.iter().enumerate().skip(i + 1) {
@@ -721,32 +821,57 @@ impl GbnfBuilder {
         Ok(())
     }
 
-    fn shape(&self, node: &Value, hops: usize) -> Shape {
-        let Some(obj) = node.as_object() else {
-            return Shape::any();
+    /// Reads what `node` can match, following `$ref` and `anyOf`/`oneOf`
+    /// lists up to 16 levels and at most 4,096 nodes per `oneOf`; past
+    /// either limit a node matches anything. Output: the shape, or an
+    /// error for an `enum` over 1,024 values.
+    fn shape(&self, node: &Value, hops: usize, budget: &mut usize) -> Result<Shape, LocalError> {
+        let Some(obj) = node.as_object().filter(|_| *budget > 0) else {
+            return Ok(Shape::any());
         };
+        *budget -= 1;
         if let Some(path) = obj.get("$ref").and_then(Value::as_str) {
             let def = def_name(path)
                 .filter(|_| hops < MAX_REF_DEPTH)
-                .and_then(|name| self.defs.as_ref()?.get(&name).cloned());
-            return def.map_or_else(Shape::any, |d| self.shape(&d, hops + 1));
+                .and_then(|name| self.defs.as_ref()?.get(&name));
+            return match def {
+                Some(d) => self.shape(d, hops + 1, budget),
+                None => Ok(Shape::any()),
+            };
         }
-        let literals = match (obj.get("const"), obj.get("enum").and_then(Value::as_array)) {
-            (Some(value), _) => Some(vec![value.clone()]),
-            (None, Some(values)) => Some(values.clone()),
+        let values = match (obj.get("const"), obj.get("enum").and_then(Value::as_array)) {
+            (Some(value), _) => Some(std::slice::from_ref(value)),
+            (None, Some(values)) => Some(values.as_slice()),
             (None, None) => None,
         };
-        if let Some(values) = literals {
-            return Shape {
+        if let Some(values) = values {
+            if values.len() > MAX_ENUM {
+                return Err(enum_too_long(values.len()));
+            }
+            let literals = values
+                .iter()
+                .map(|v| {
+                    let mut key = String::new();
+                    canonical(v, &mut key);
+                    key
+                })
+                .collect();
+            return Ok(Shape {
                 kinds: values.iter().map(kind_of).collect(),
-                literals: Some(values),
+                literals: Some(literals),
                 tags: BTreeMap::new(),
+            });
+        }
+        if let Some(list) = obj.get("anyOf").or_else(|| obj.get("oneOf")) {
+            let Some(list) = branch_list(list).ok().filter(|_| hops < MAX_REF_DEPTH) else {
+                return Ok(Shape::any());
             };
+            return self.union(list, hops + 1, budget);
         }
         let names: Vec<&str> = match obj.get("type") {
             Some(Value::String(name)) => vec![name.as_str()],
             Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
-            _ => return Shape::any(),
+            _ => return Ok(Shape::any()),
         };
         let kinds: BTreeSet<&'static str> = names
             .iter()
@@ -763,11 +888,36 @@ impl GbnfBuilder {
         } else {
             BTreeMap::new()
         };
-        Shape {
+        Ok(Shape {
             kinds,
             literals: None,
             tags,
+        })
+    }
+
+    /// The shape of a value matching any of `list`: every child kind, and
+    /// the child literals when every child is a literal list of at most
+    /// 1,024 values in all. Tags are dropped, so objects stay overlapping.
+    fn union(&self, list: &[Value], hops: usize, budget: &mut usize) -> Result<Shape, LocalError> {
+        let mut kinds = BTreeSet::new();
+        let mut literals = Some(BTreeSet::new());
+        for child in list {
+            let shape = self.shape(child, hops, budget)?;
+            kinds.extend(shape.kinds);
+            literals = match (literals, shape.literals) {
+                (Some(mut all), Some(more)) => {
+                    all.extend(more);
+                    Some(all).filter(|all| all.len() <= MAX_ENUM)
+                }
+                _ => None,
+            };
         }
+        assert!(!kinds.is_empty(), "a non-empty list has a kind");
+        Ok(Shape {
+            kinds,
+            literals,
+            tags: BTreeMap::new(),
+        })
     }
 
     fn object(&mut self, obj: &Map<String, Value>, depth: usize) -> Result<String, LocalError> {
@@ -785,8 +935,8 @@ impl GbnfBuilder {
             Some(Value::Object(props)) => props,
             Some(_) => return Err(fail("`properties` must be an object")),
         };
-        let required: Vec<&str> = match obj.get("required") {
-            None => Vec::new(),
+        let required: BTreeSet<&str> = match obj.get("required") {
+            None => BTreeSet::new(),
             Some(Value::Array(names)) => names
                 .iter()
                 .map(|n| {

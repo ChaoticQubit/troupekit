@@ -379,3 +379,70 @@ fn nested_pointer_is_not_a_single_defs_key() {
     let empty = json!({"$defs": {"": {"type": "null"}}, "$ref": "#/$defs/"});
     assert!(refused(empty).contains("not supported"));
 }
+
+#[test]
+fn malformed_type_list_is_refused_before_literals() {
+    let number = json!({"const": "x", "type": ["string", 42]});
+    assert!(refused(number).contains("`type`"));
+    let typo = json!({"enum": ["x"], "type": ["string", "strin"]});
+    assert!(refused(typo).contains("strin"));
+    let empty = json!({"const": "x", "type": []});
+    assert!(refused(empty).contains("`type`"));
+    let fine = json!({"const": "x", "type": ["string", "null"]});
+    assert!(schema_to_gbnf(&fine).is_ok());
+}
+
+#[test]
+fn one_of_keeps_disjoint_branches_that_hold_any_of() {
+    let disjoint = json!({"oneOf": [
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        {"type": "boolean"},
+    ]});
+    assert!(schema_to_gbnf(&disjoint).is_ok());
+    let overlap = json!({"oneOf": [
+        {"anyOf": [{"type": "string"}, {"type": "boolean"}]},
+        {"type": "boolean"},
+    ]});
+    assert!(refused(overlap).contains("`anyOf` if either"));
+    let literals = json!({"oneOf": [
+        {"anyOf": [{"const": "a"}, {"const": "b"}]},
+        {"const": "c"},
+    ]});
+    assert!(schema_to_gbnf(&literals).is_ok());
+}
+
+#[test]
+fn one_of_checks_its_length_before_comparing_branches() {
+    let branches: Vec<Value> = (0..65).map(|_| json!({"type": "null"})).collect();
+    let message = refused(json!({"oneOf": branches}));
+    assert!(message.contains("1 to 64"), "{message}");
+}
+
+#[test]
+fn long_enums_are_capped_and_compared_by_set() {
+    let values = |from: i64, count: i64| -> Vec<i64> { (from..from + count).collect() };
+    let long = json!({"enum": values(0, 1_025)});
+    assert!(refused(long).contains("1024"));
+    let long_branch =
+        json!({"oneOf": [{"enum": values(0, 1_025)}, {"enum": values(5_000, 1_025)}]});
+    assert!(refused(long_branch).contains("1024"));
+    let wide = json!({"oneOf": [{"enum": values(0, 1_024)}, {"enum": values(5_000, 1_024)}]});
+    assert!(schema_to_gbnf(&wide).is_ok());
+    let shared = json!({"oneOf": [{"enum": values(0, 1_024)}, {"enum": [1_023.0]}]});
+    assert!(refused(shared).contains("`anyOf` if either"));
+}
+
+#[test]
+fn a_literal_behind_ref_is_written_once() {
+    let big = "x".repeat(100_000);
+    let props: serde_json::Map<String, Value> = (0..30)
+        .map(|i| (format!("p{i}"), json!({"$ref": "#/$defs/big"})))
+        .collect();
+    let schema = json!({
+        "$defs": {"big": {"const": big}},
+        "type": "object",
+        "properties": props,
+    });
+    let grammar = schema_to_gbnf(&schema).expect("the literal is shared, not copied");
+    assert_eq!(grammar.gbnf().matches(&big).count(), 1);
+}
