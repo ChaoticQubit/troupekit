@@ -11,13 +11,11 @@ permissions:
   contents: read
 
 jobs:
-  repo:
-    name: repo
+  leaks:
+    name: leaks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -54,6 +52,26 @@ jobs:
       - name: warnings check test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::no_warnings
+
+  commits:
+    name: commits
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-xtask-${{ hashFiles('Cargo.lock') }}
+      - name: stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: build xtask
+        id: build
+        run: cargo build --locked -p xtask && cargo test --locked -p xtask --no-run
       - name: check test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::check_commits
