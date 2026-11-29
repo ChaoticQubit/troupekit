@@ -229,6 +229,12 @@ impl Agent {
             (None, Some(choice)) => choice,
             (None, None) => return Ok(self),
         };
+        if !troupekit_agent::persona::valid_name(self.name()) {
+            return Err(KitError::config(
+                self.name(),
+                "name must be 1 to 64 of [a-z0-9-], not starting with `-`",
+            ));
+        }
         let local_only =
             !self.has_client() && (self.selector().is_none() || from_selector.is_some());
         let model = load(&choice, &self.fetch(), loads, false).await?;

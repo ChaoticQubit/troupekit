@@ -227,6 +227,15 @@ async fn local_without_llama_feature_names_it() {
 }
 
 #[tokio::test]
+async fn empty_name_with_local_file_is_a_config_error() {
+    let agent = Agent::new("")
+        .instructions("Answer.")
+        .local(PathBuf::from("missing.gguf"));
+    let text = config_error(agent).await;
+    assert!(text.contains("name must be"), "{text}");
+}
+
+#[tokio::test]
 async fn route_file_binds_local_and_cloud() {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str, default: &str| {

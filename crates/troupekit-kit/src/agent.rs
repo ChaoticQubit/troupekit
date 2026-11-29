@@ -583,7 +583,7 @@ impl Agent {
             ));
         };
         #[cfg(not(feature = "local"))]
-        if selector.starts_with("local/") {
+        if selector.starts_with("local/") && self.model_client.is_none() {
             return Err(KitError::config(
                 name,
                 format!("model `{selector}` needs the `local` feature"),
