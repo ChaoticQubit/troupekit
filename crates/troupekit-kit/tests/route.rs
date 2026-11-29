@@ -209,3 +209,32 @@ async fn route_cap_is_shared_through_the_agent_ledger() {
         .unwrap();
     assert_eq!(fresh.run("hi").await.unwrap(), "Hello! You said: hi");
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn route_cap_survives_rebuild_in_sqlite_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("route.db");
+    let capped = policy(
+        "name = \"office\"\n[budget]\ncloud_usd_per_day = 0.0001\n[[target]]\nid = \"cloud\"\n",
+    );
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let agent = || {
+        echo()
+            .price(paid)
+            .retries(0)
+            .route(capped.clone())
+            .checkpoints(troupekit::Storage::sqlite(&db))
+    };
+    let first = agent().build().await.unwrap();
+    assert_eq!(first.run("hi").await.unwrap(), "Hello! You said: hi");
+    drop(first);
+    let rebuilt = agent().build().await.unwrap();
+    assert!(
+        rebuilt.run("hi").await.is_err(),
+        "the sqlite file already holds the day's cap"
+    );
+}

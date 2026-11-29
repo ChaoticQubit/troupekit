@@ -126,9 +126,9 @@ impl Graph {
     }
 
     /// Sets the usage ledger that period limits (`scope`, `user`) and the
-    /// agent nodes' route daily cloud spend count in. Defaults to a fresh
-    /// in-memory ledger per build; pass a durable one so caps survive
-    /// rebuilds and restarts.
+    /// agent nodes' route daily cloud spend count in. Default: limits count
+    /// in memory per build; route spend goes to the `Storage::sqlite` file,
+    /// else in memory per process.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -234,10 +234,16 @@ impl Graph {
         let mut files: HashMap<String, String> = HashMap::new();
         let mut keys: HashMap<String, (String, &Agent)> = HashMap::new();
         let mut evals: HashMap<String, EvalFn> = HashMap::new();
+        let (store, durable) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
+        let route_ledger = self
+            .ledger
+            .clone()
+            .or(durable)
+            .unwrap_or_else(|| ledger.clone());
         for (i, id) in order.iter().enumerate() {
             let feeder = feeder(&order, i);
             match self.node(id) {
@@ -259,7 +265,7 @@ impl Graph {
                             key
                         }
                     };
-                    let prepared = agent.prepare(Some(&key), &ledger)?;
+                    let prepared = agent.prepare(Some(&key), &route_ledger)?;
                     for tool in &prepared.tools {
                         share(&mut registry, tool.clone()).map_err(fail)?;
                     }
@@ -322,7 +328,6 @@ impl Graph {
             &io,
         )
         .await?;
-        let store = self.storage.open().await?;
         let last = order.last().expect("chain has a node").clone();
         Ok(BuiltGraph {
             inner: Arc::new(Inner {
