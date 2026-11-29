@@ -104,6 +104,10 @@ required-features = ["sqlite"]
 name = "course_shared_budget"
 required-features = ["sqlite"]
 
+[[example]]
+name = "course_app_support"
+required-features = ["knowledge"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"

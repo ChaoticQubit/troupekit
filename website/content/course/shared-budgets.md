@@ -67,3 +67,5 @@ Now run the same command again. This time the very first run pauses. Nothing in 
 Several agents can share one ledger and one key, which is how you cap a whole team of agents working for one customer. The team lesson in the applications level does exactly that. The `scope` layer works like `user` with its own key, for a cap per goal or per project, and both are checked before every call.
 
 This is the end of the advanced level. You can now build an agent whose runs survive a crash and whose spend is capped per user across restarts. The last level puts it all together in applications.
+
+Next: [Build it: a support agent with knowledge](app-support.md).

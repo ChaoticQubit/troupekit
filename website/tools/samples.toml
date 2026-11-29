@@ -453,3 +453,15 @@ page = "course/shared-budgets.md"
 n = 3
 starts = "Err(KitError::Paused { reason, .. }) => {"
 files = ["crates/troupekit/examples/course_shared_budget.rs"]
+
+[[block]]
+page = "course/app-support.md"
+n = 1
+starts = "async fn support(desk: Desk<'_>) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_app_support.rs"]
+
+[[block]]
+page = "course/app-support.md"
+n = 2
+starts = "let conversations = ["
+files = ["crates/troupekit/examples/course_app_support.rs"]

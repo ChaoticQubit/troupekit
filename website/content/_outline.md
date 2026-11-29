@@ -60,6 +60,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Tracing | `course/tracing.md` | `crates/troupekit/examples/course_tracing.rs` |
 | Runs that survive a kill | `course/resume.md` | `crates/troupekit/examples/course_resume.rs` |
 | Budgets across runs | `course/shared-budgets.md` | `crates/troupekit/examples/course_shared_budget.rs` |
+| Build it: a support agent with knowledge | `course/app-support.md` | `crates/troupekit/examples/course_app_support.rs` |
 
 ## Reference
 
