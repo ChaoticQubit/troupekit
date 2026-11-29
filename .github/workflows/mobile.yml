@@ -7,6 +7,7 @@ on:
       - 'bindings/swift/**'
       - 'examples/ios/**'
       - 'examples/android/**'
+      - 'crates/troupekit/examples/support/**'
       - 'Package.swift'
       - '.github/workflows/mobile.yml'
 
@@ -107,3 +108,28 @@ jobs:
           tail -n 40 build/ios-demo.log
           grep -E ' error: |^error: ' build/ios-demo.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
           exit "$status"
+      - name: run the UI tests on an iPhone simulator
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | python3 -I -c 'import json, sys; d = json.load(sys.stdin)["devices"]; print(next(x["udid"] for r, v in sorted(d.items(), reverse=True) if ".iOS-" in r for x in v if x["name"].startswith("iPhone")))')
+          echo "simulator $udid"
+          status=0
+          xcodebuild test-without-building \
+            -project examples/ios/TroupekitDemo.xcodeproj \
+            -scheme TroupekitDemo \
+            -destination "id=$udid" \
+            -derivedDataPath build/ios-demo \
+            -resultBundlePath build/ios-demo-tests.xcresult > build/ios-demo-tests.log 2>&1 || status=$?
+          tail -n 60 build/ios-demo-tests.log
+          grep -E 'error: |failed \(' build/ios-demo-tests.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ios-demo-test-results
+          path: |
+            build/ios-demo.log
+            build/ios-demo-tests.log
+            build/ios-demo-tests.xcresult
+          if-no-files-found: warn
