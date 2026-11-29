@@ -20,6 +20,7 @@ pub trait TraceSink: Send + Sync {
     fn write(&self, line: &str);
 
     /// Pushes buffered lines to their destination. The default does nothing.
+    /// Trace points made during a flush are suppressed, as during a write.
     fn flush(&self) {}
 }
 

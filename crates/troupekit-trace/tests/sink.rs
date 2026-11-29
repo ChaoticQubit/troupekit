@@ -146,3 +146,55 @@ fn default_path_sanitizes_name() {
         64 + "-0000000000000001.jsonl".len()
     );
 }
+
+#[test]
+fn tracer_built_inside_a_sink_write_is_refused() {
+    let _guard = lock();
+    let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = results.clone();
+    let sink = Arc::new(CallbackSink::new(move |_line: &str| {
+        let built = Tracer::builder()
+            .sink(Arc::new(MemorySink::default()))
+            .build()
+            .map(|_| ());
+        seen.lock().unwrap().push(built);
+    }));
+    let t = Tracer::builder().sink(sink).build().unwrap();
+    drop(t);
+    let results = results.lock().unwrap();
+    assert!(!results.is_empty());
+    assert!(results
+        .iter()
+        .all(|r| *r == Err(troupekit_trace::TraceError::InsideSink)));
+}
+
+struct TracingFlush {
+    flushes: AtomicU32,
+}
+
+impl TraceSink for TracingFlush {
+    fn write(&self, _line: &str) {}
+
+    fn flush(&self) {
+        let depth = self.flushes.fetch_add(1, Ordering::SeqCst);
+        assert!(depth < 100, "flush re-entered itself");
+        drop(trace_span!(Trace::Tools, "inside.flush"));
+    }
+}
+
+#[test]
+fn a_sink_flush_that_traces_does_not_flush_again() {
+    let _guard = lock();
+    let sink = Arc::new(TracingFlush {
+        flushes: AtomicU32::new(0),
+    });
+    let t = Tracer::builder()
+        .categories(TraceSet::all())
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    t.enter(|| drop(trace_span!(Trace::Tools, "root")));
+    assert_eq!(sink.flushes.load(Ordering::SeqCst), 1);
+    drop(t);
+    assert_eq!(sink.flushes.load(Ordering::SeqCst), 2);
+}

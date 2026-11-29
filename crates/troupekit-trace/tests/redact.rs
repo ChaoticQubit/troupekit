@@ -188,3 +188,22 @@ fn url_for_trace_drops_query_and_userinfo() {
         assert_eq!(url_for_trace(input), expected, "{input}");
     }
 }
+
+#[test]
+fn trace_name_is_scrubbed_before_the_cut() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let name = format!("{}{SECRET}", "a".repeat(120));
+    let t = Tracer::builder()
+        .scrub(SECRET)
+        .sink(sink.clone())
+        .name(&name)
+        .build()
+        .unwrap();
+    drop(t);
+    let header = &sink.of("header")[0];
+    let written = header["name"].as_str().unwrap();
+    assert!(written.len() <= 128, "{written}");
+    assert!(!written.contains("sk-can"), "{written}");
+    assert!(written.starts_with(&"a".repeat(120)));
+}
