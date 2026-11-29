@@ -169,6 +169,7 @@ async fn memory_is_kept_on_the_device() {
     let agent = || {
         pocket(&path)
             .instructions("You are a friendly assistant. Keep answers short. /no_think")
+            .max_tokens(1024)
             .memory(AgentMemory::new("ada", "chat").sqlite(&db))
     };
     let first = Arc::new(MemorySink::new(10_000));
@@ -275,6 +276,25 @@ fn twin_clue() -> String {
     format!("Clue {n}: not done yet, call twin_clue again. /no_think")
 }
 
+/// Loads the GGUF at `path` behind a `LocalChat` whose grammar requires a
+/// tool call on every turn, so a tool loop cannot end in text.
+/// Input: the file. Output: the model client.
+#[cfg(feature = "llama")]
+fn calls_every_turn(path: &Path) -> Arc<dyn troupekit::providers::Model> {
+    use troupekit::local::llama::{LlamaModel, LlamaSettings};
+    use troupekit::local::{LocalChat, LocalChatSettings, ToolMode};
+    let model = LlamaModel::load(path, LlamaSettings::default()).expect("load the GGUF");
+    let settings = LocalChatSettings::default().with_tool_mode(ToolMode::Required);
+    Arc::new(LocalChat::new(Arc::new(model), "local/hunter").with_settings(settings))
+}
+
+/// Without feature `llama` no GGUF can be loaded for the turn limit row.
+/// Input: the path. Output: never returns.
+#[cfg(not(feature = "llama"))]
+fn calls_every_turn(_path: &Path) -> Arc<dyn troupekit::providers::Model> {
+    panic!("the local turn limit row needs feature llama")
+}
+
 #[tokio::test]
 async fn max_turns_stops_a_local_tool_loop() {
     let row = row!(
@@ -290,7 +310,8 @@ async fn max_turns_stops_a_local_tool_loop() {
         .tool(twin_clue)
         .max_tokens(512)
         .max_turns(2)
-        .local(path)
+        .model("local/hunter")
+        .model_client(calls_every_turn(&path))
         .run_with("Start the hunt.")
         .await;
     match failed {
