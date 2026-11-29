@@ -7,7 +7,6 @@ use crate::model::{FailedCall, Model};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
@@ -52,19 +51,8 @@ struct Shared {
     unrecorded: Mutex<HashMap<String, Usage>>,
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
-    flushing: AtomicBool,
+    ledger_io: tokio::sync::Mutex<()>,
     clock: Arc<dyn Clock>,
-}
-
-/// Holds the one-writer flag of `flush` and clears it when dropped, also
-/// when the flushing call is cancelled.
-struct Flushing<'a>(&'a AtomicBool);
-
-impl Drop for Flushing<'_> {
-    fn drop(&mut self) {
-        let was = self.0.swap(false, AtomicOrdering::AcqRel);
-        assert!(was, "only the flushing call clears the flag");
-    }
 }
 
 /// Worst-case spend of one in-flight remote call, held against the daily
@@ -208,7 +196,7 @@ impl RoutedModelBuilder {
             unrecorded: Mutex::new(HashMap::new()),
             reserved: Mutex::new(0),
             admit: tokio::sync::Mutex::new(()),
-            flushing: AtomicBool::new(false),
+            ledger_io: tokio::sync::Mutex::new(()),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -369,8 +357,8 @@ impl RoutedModel {
     /// Reads today's remote spend from the ledger. When the UTC day
     /// changes during the read, the new day's total is read instead, so
     /// yesterday's spend never routes today. A failed read is `u64::MAX`.
-    /// Parked spend is read before the ledger, so a flush between the two
-    /// reads counts an amount twice at worst, never zero times.
+    /// Both reads run under the ledger lock every write holds, so they are
+    /// one observation: an amount is counted parked or written, once.
     async fn spent_today(&self) -> u64 {
         let parked = !self
             .shared
@@ -381,6 +369,7 @@ impl RoutedModel {
         if parked {
             self.flush().await;
         }
+        let _io = self.shared.ledger_io.lock().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
         let owed = self.unrecorded(&key).cost_usd_micros;
@@ -422,16 +411,16 @@ impl RoutedModel {
         drop(held);
     }
 
-    /// Writes every parked total to the ledger, one writer at a time. An
-    /// amount leaves the parked map only after its write succeeds; a failed
-    /// write stays parked, is retried on the next read or charge, and traces
+    /// Writes every parked total to the ledger under the ledger lock, and
+    /// returns at once while a write or a read holds it. An amount leaves
+    /// the parked map only after its write succeeds; a failed write stays
+    /// parked, is retried on the next read or charge, and traces
     /// `law.check route_spend_recorded held=false`.
     async fn flush(&self) {
         let shared = &self.shared;
-        if shared.flushing.swap(true, AtomicOrdering::AcqRel) {
+        let Ok(_busy) = shared.ledger_io.try_lock() else {
             return;
-        }
-        let _busy = Flushing(&shared.flushing);
+        };
         let parked: Vec<(String, Usage)> = shared
             .unrecorded
             .lock()

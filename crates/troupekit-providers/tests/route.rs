@@ -1624,3 +1624,61 @@ async fn a_call_settled_after_a_plan_read_its_spend_still_holds_the_cap() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
     assert!(ledger.spend.costs().iter().sum::<u64>() <= cap);
 }
+
+/// A spend ledger whose first two writes fail and whose third read waits
+/// until released, then returns the total written by then.
+#[derive(Default)]
+struct SlowThirdRead {
+    total: Mutex<u64>,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowThirdRead {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 2 {
+            self.release.notified().await;
+        }
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_flush_during_a_spend_read_never_counts_parked_spend_twice() {
+    let ledger = Arc::new(SlowThirdRead::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0), Step::Reply(0)]);
+    let replies = vec![Step::Reply(600_000), Step::Reply(0), Step::Reply(0)];
+    let (cloud, _) = scripted("cloud", replies);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(*ledger.total.lock().unwrap(), 0, "600_000 is parked");
+    let request = req();
+    let reader = model.complete(&request);
+    let flusher = async {
+        let wait = std::time::Duration::from_millis(200);
+        let _ = tokio::time::timeout(wait, model.complete(&req())).await;
+        ledger.release.notify_one();
+    };
+    let (read, ()) = tokio::join!(reader, flusher);
+    assert_eq!(
+        text(&read.unwrap()),
+        "cloud",
+        "600_000 counted once stays under the 1_000_000 cap"
+    );
+}
