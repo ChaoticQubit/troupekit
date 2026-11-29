@@ -64,6 +64,7 @@ pub struct Agent {
     events: Option<Arc<dyn EventSink>>,
     ledger: Option<Arc<dyn UsageLedger>>,
     pub(crate) retries: u32,
+    pub(crate) retries_set: bool,
     law_paths: Vec<PathBuf>,
     inline_laws: Vec<String>,
     auto_laws: bool,
@@ -102,6 +103,7 @@ impl Agent {
             events: None,
             ledger: None,
             retries: DEFAULT_RETRIES,
+            retries_set: false,
             law_paths: Vec::new(),
             inline_laws: Vec::new(),
             auto_laws: true,
@@ -320,10 +322,11 @@ impl Agent {
     }
 
     /// Sets how often a transient provider failure is retried per run.
-    /// At most 32, checked at `build`; defaults to 3.
-    /// Returns the builder.
+    /// At most 32, checked at `build`; defaults to 3, and a team leader
+    /// left unset keeps the team flow's 5. Returns the builder.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
+        self.retries_set = true;
         self
     }
 

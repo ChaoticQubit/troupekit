@@ -566,9 +566,9 @@ async fn team_build_refusals() {
     assert!(refused.to_string().contains("leads a team"), "{refused}");
 }
 
-fn busy_once(calls: Arc<AtomicUsize>) -> Arc<dyn Model> {
+fn busy_first(calls: Arc<AtomicUsize>, busy: usize) -> Arc<dyn Model> {
     Arc::new(FnModel::new("fake/m", move |_req| {
-        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        if calls.fetch_add(1, Ordering::SeqCst) < busy {
             Err(ProviderError::new(ProviderErrorKind::Server, "busy").with_retry_after(1))
         } else {
             text_reply("fixed", 10)
@@ -576,7 +576,10 @@ fn busy_once(calls: Arc<AtomicUsize>) -> Arc<dyn Model> {
     }))
 }
 
-async fn route_to_busy_tech(retries: Option<u32>) -> (Result<String, KitError>, usize) {
+async fn route_to_busy_tech(
+    retries: Option<u32>,
+    busy: usize,
+) -> (Result<String, KitError>, usize) {
     let calls = Arc::new(AtomicUsize::new(0));
     let router = Arc::new(FnModel::new("fake/m", |_req| {
         text_reply(r#"{"next":"tech","reason":"broken device"}"#, 10)
@@ -587,7 +590,7 @@ async fn route_to_busy_tech(retries: Option<u32>) -> (Result<String, KitError>, 
     }
     let built = desk
         .members(
-            [team_agent("tech", busy_once(calls.clone()))],
+            [team_agent("tech", busy_first(calls.clone(), busy))],
             TeamMode::Route,
         )
         .build()
@@ -599,12 +602,26 @@ async fn route_to_busy_tech(retries: Option<u32>) -> (Result<String, KitError>, 
 
 #[tokio::test]
 async fn team_flow_takes_the_leader_retries() {
-    let (out, calls) = route_to_busy_tech(Some(0)).await;
+    let (out, calls) = route_to_busy_tech(Some(0), 1).await;
     assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
     assert_eq!(calls, 1, "retries(0) never retries the member");
-    let (out, calls) = route_to_busy_tech(None).await;
-    assert_eq!(out.unwrap(), "fixed");
-    assert_eq!(calls, 2);
+    let (out, calls) = route_to_busy_tech(Some(1), 2).await;
+    assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
+    assert_eq!(calls, 2, "retries(1) retries the member once");
+}
+
+#[tokio::test]
+async fn team_flow_keeps_five_retries_when_the_leader_sets_none() {
+    let (out, calls) = route_to_busy_tech(None, 4).await;
+    assert_eq!(
+        out.unwrap(),
+        "fixed",
+        "four failures fit the team default of 5"
+    );
+    assert_eq!(calls, 5);
+    let (out, calls) = route_to_busy_tech(None, 6).await;
+    assert!(matches!(out, Err(KitError::Failed { .. })), "{out:?}");
+    assert_eq!(calls, 6, "the sixth failure is past the default of 5");
 }
 
 const PAID: troupekit_providers::Price = troupekit_providers::Price {
