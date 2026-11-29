@@ -3,6 +3,15 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.3.2](https://github.com/ChaoticQubit/troupekit/compare/v0.3.1...v0.3.2) - 2026-11-29
+
+### Fixed
+
+- Clear the warnings the warnings-as-errors gate exposed
+- Clear the clippy lints from the second warnings-as-errors run
+- Keep FnTool::new returning Arc<dyn Tool> under an expect
+- Name the public API break in the FnTool::new expect reason
+- Clear the clippy lints from the fourth warnings-as-errors run
 ## [0.3.1](https://github.com/ChaoticQubit/troupekit/compare/v0.3.0...v0.3.1) - 2026-11-28
 
 ### Fixed
