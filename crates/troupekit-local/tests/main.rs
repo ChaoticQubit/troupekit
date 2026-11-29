@@ -13,6 +13,9 @@ mod gbnf;
 #[cfg(feature = "llama")]
 mod llama;
 mod model;
+mod pooling;
+#[path = "../src/llama/pooling.rs"]
+mod pooling_src;
 mod sha256;
 mod text;
 #[path = "../src/llama/text.rs"]

@@ -52,8 +52,8 @@ pub trait LocalModel: Send + Sync {
     /// Output: the sum (at most 0), or an error from decoding.
     fn score(&self, tokens: &[u32]) -> Result<f64, LocalError>;
 
-    /// Embeds each text into one mean-pooled, L2-normalized vector of
-    /// `info().embedding_dims()` floats.
+    /// Embeds each text into one L2-normalized vector of
+    /// `info().embedding_dims()` floats, pooled as the model was trained.
     /// Output: one vector per text, or `Unsupported("embeddings")`.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LocalError>;
 

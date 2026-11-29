@@ -6,6 +6,7 @@
 pub(crate) mod ffi;
 mod metrics;
 mod model;
+mod pooling;
 mod sampler;
 mod text;
 mod width;

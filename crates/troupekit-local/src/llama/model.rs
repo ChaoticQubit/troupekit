@@ -1,5 +1,6 @@
 use super::ffi;
 use super::metrics;
+use super::pooling::Pooling;
 use super::sampler::Sampler;
 use super::text::Gen;
 use crate::error::LocalError;
@@ -87,8 +88,9 @@ impl LlamaSettings {
         self
     }
 
-    /// Lets `embed` run on this model; each text is then decoded as one
-    /// batch the size of the context. `LocalInfo::embedding_dims` is 0
+    /// Lets `embed` run on this model with the pooling its GGUF declares;
+    /// each text is then decoded as one batch the size of the context.
+    /// A rank-pooled model is refused. `LocalInfo::embedding_dims` is 0
     /// unless this is set. Default false.
     pub fn with_embeddings(mut self, embeddings: bool) -> Self {
         self.embeddings = embeddings;
@@ -196,6 +198,7 @@ pub struct LlamaModel {
     n_ctx: usize,
     n_batch: usize,
     embeddings: bool,
+    pooling: Pooling,
 }
 
 unsafe impl Send for LlamaModel {}
@@ -285,10 +288,23 @@ impl LlamaModel {
                 u32::try_from(n_batch).map_err(|_| free_model("batch too large".into()))?,
                 threads,
                 0,
+                i32::from(settings.embeddings),
             )
         };
         let Some(ctx) = NonNull::new(ctx_raw) else {
             return Err(free_model("llama.cpp could not create a context".into()));
+        };
+        let pooling = if settings.embeddings {
+            let kind = unsafe { ffi::tk_pooling_type(ctx.as_ptr()) };
+            match super::pooling::embedding_pooling(kind) {
+                Ok(pooling) => pooling,
+                Err(m) => {
+                    unsafe { ffi::tk_ctx_free(ctx.as_ptr()) };
+                    return Err(free_model(m));
+                }
+            }
+        } else {
+            Pooling::TokenMean
         };
         let actual = unsafe { ffi::tk_ctx_n_ctx(ctx.as_ptr()) } as usize;
         let n_ctx = n_ctx.min(actual);
@@ -313,6 +329,7 @@ impl LlamaModel {
             n_ctx,
             n_batch,
             embeddings: settings.embeddings,
+            pooling,
         })
     }
 
@@ -847,13 +864,22 @@ impl LlamaModel {
             "an embedding model decodes a whole context in one batch"
         );
         self.decode(state, &ids, true)?;
-        for i in 0..ids.len() {
-            let ptr = unsafe { ffi::tk_embeddings(state.ctx.as_ptr(), i as i32) };
+        if self.pooling == Pooling::Sequence {
+            let ptr = unsafe { ffi::tk_embeddings_seq(state.ctx.as_ptr()) };
             if ptr.is_null() {
-                return Err(LocalError::Decode(format!("no embedding for output {i}")));
+                return Err(LocalError::Decode("no pooled embedding".into()));
             }
-            let row = unsafe { std::slice::from_raw_parts(ptr, dims) };
-            sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+            let pooled = unsafe { std::slice::from_raw_parts(ptr, dims) };
+            sum.copy_from_slice(pooled);
+        } else {
+            for i in 0..ids.len() {
+                let ptr = unsafe { ffi::tk_embeddings(state.ctx.as_ptr(), i as i32) };
+                if ptr.is_null() {
+                    return Err(LocalError::Decode(format!("no embedding for output {i}")));
+                }
+                let row = unsafe { std::slice::from_raw_parts(ptr, dims) };
+                sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+            }
         }
         let norm = sum.iter().map(|x| x * x).sum::<f32>().sqrt();
         if norm > 0.0 && norm.is_finite() {
