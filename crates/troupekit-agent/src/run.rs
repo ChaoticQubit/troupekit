@@ -710,11 +710,12 @@ pub async fn drive(
     }
 }
 
-/// Finds a tool call in `messages` that no later tool message answers.
-/// Takes the messages before a cut; returns the first unanswered call id,
-/// or `None` when every call has its result.
+/// Finds a call of the last assistant message in `messages` that no tool
+/// message after it answers. Takes the messages before a cut; returns the
+/// first unanswered call id, or `None` when that exchange is complete.
 fn unanswered_call(messages: &[Message]) -> Option<&str> {
-    let answered: std::collections::HashSet<&str> = messages
+    let last = messages.iter().rposition(|m| m.role == Role::Assistant)?;
+    let answered: std::collections::HashSet<&str> = messages[last + 1..]
         .iter()
         .flat_map(|m| &m.parts)
         .filter_map(|p| match p {
@@ -722,9 +723,8 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
             _ => None,
         })
         .collect();
-    messages
-        .iter()
-        .flat_map(Message::tool_calls)
+    messages[last]
+        .tool_calls()
         .map(|(id, _, _)| id)
         .find(|id| !answered.contains(id))
 }

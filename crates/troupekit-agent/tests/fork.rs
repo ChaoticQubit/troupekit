@@ -160,6 +160,8 @@ async fn fork_at_message_between_split_tool_results_is_refused() {
     };
     let input = vec![
         Message::text(Role::User, "Plan my week"),
+        Message::new(Role::Assistant, vec![call("c2")]).unwrap(),
+        result("c2"),
         Message::new(Role::Assistant, vec![call("c1"), call("c2")]).unwrap(),
         result("c1"),
         result("c2"),
@@ -169,12 +171,14 @@ async fn fork_at_message_between_split_tool_results_is_refused() {
         .await
         .unwrap();
     let cp = run.checkpoint();
-    match AgentRun::fork_at_message(&cp, 3, None) {
+    let earlier = AgentRun::fork_at_message(&cp, 3, None).unwrap();
+    assert_eq!(earlier.messages().len(), 3);
+    match AgentRun::fork_at_message(&cp, 5, None) {
         Err(AgentError::Setup(m)) => assert!(m.contains("`c2` without a result"), "{m}"),
         other => panic!("expected a setup error, got {other:?}"),
     }
-    let ok = AgentRun::fork_at_message(&cp, 4, None).unwrap();
-    assert_eq!(ok.messages().len(), 4);
+    let ok = AgentRun::fork_at_message(&cp, 6, None).unwrap();
+    assert_eq!(ok.messages().len(), 6);
 }
 
 #[tokio::test]
