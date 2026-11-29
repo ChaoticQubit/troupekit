@@ -131,21 +131,19 @@ pub(crate) struct Header {
     pub(crate) has_tables: bool,
 }
 
-/// Reads `application_id`, `user_version` and whether the file has tables.
-/// Input: an open connection. Output: the header, or `CoreError::Store`
-/// when the file cannot be read, for example a wrong key.
+/// Reads `application_id`, `user_version` and whether the file has tables
+/// in one statement, so one snapshot: another connection's migration that
+/// commits meanwhile is seen whole or not at all. Input: an open
+/// connection. Output: the header, or `CoreError::Store` when the file
+/// cannot be read, for example a wrong key.
 pub(crate) fn read_header(conn: &Connection) -> Result<Header, CoreError> {
-    let application_id: i32 = conn
-        .pragma_query_value(None, "application_id", |row| row.get(0))
-        .map_err(db)?;
-    let user_version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(db)?;
-    let has_tables: bool = conn
+    let (application_id, user_version, has_tables): (i32, i64, bool) = conn
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\')",
+            "SELECT a.application_id, v.user_version, \
+             EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\') \
+             FROM pragma_application_id AS a, pragma_user_version AS v",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(db)?;
     let user_version = u32::try_from(user_version)
