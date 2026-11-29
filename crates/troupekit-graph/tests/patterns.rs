@@ -247,6 +247,18 @@ fn persona_names_map_to_node_ids_and_collisions_are_refused() {
         "team.members[1]",
         "node id `p_1` is already used",
     );
+    let long = format!("1{}", "a".repeat(63));
+    refused(
+        &text.replace("'2fa'", &format!("'{long}'")),
+        "team.members[0]",
+        "longer than 64 characters",
+    );
+    let fits = format!("1{}", "a".repeat(61));
+    let table = compile(FILE, &text.replace("'2fa'", &format!("'{fits}'"))).unwrap();
+    assert_eq!(
+        node(&table, &format!("p_{fits}"))["persona"].as_str(),
+        Some(fits.as_str())
+    );
     refused(
         &COORDINATE.replace("leader = 'lead'", "leader = 'end'"),
         "team",

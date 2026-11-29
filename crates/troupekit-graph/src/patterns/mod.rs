@@ -62,10 +62,13 @@ pub(crate) fn from_toml(file: &str, text: &str, e: &toml::de::Error) -> Workflow
     WorkflowError::new(&p.file, &p.field, p.message)
 }
 
+/// The longest node id `Flow::parse` accepts.
+const MAX_NODE_ID: usize = 64;
+
 /// The node id of persona `name`: `-` becomes `_`, and a name starting with
-/// a digit gets a `p_` prefix, so every valid persona name maps to a valid
-/// node id. Two names can map to one id (`1` and `p-1` both give `p_1`);
-/// the table builder refuses duplicate ids. Returns the id.
+/// a digit gets a `p_` prefix. Two names can map to one id (`1` and `p-1`
+/// both give `p_1`), and a prefix can pass the id limit; the table builder
+/// refuses both at the pattern field. Returns the id.
 pub(crate) fn node_id(name: &str) -> String {
     assert!(valid_name(name), "persona names are checked before mapping");
     let id = name.replace('-', "_");
@@ -95,8 +98,8 @@ pub(crate) fn check_persona(file: &str, field: &str, name: &str) -> Result<(), W
 
 /// A flow TOML table under construction: header, state, reducers, nodes
 /// and edges, built with the TOML serializer and never by splicing text,
-/// so pattern text stays text. Refuses a duplicate node id or state key
-/// with the pattern field that caused it.
+/// so pattern text stays text. Refuses a duplicate or too long node id
+/// and a duplicate state key with the pattern field that caused it.
 pub(crate) struct FlowTable {
     file: String,
     head: Table,
@@ -171,13 +174,20 @@ impl FlowTable {
 
     /// Adds `node`, whose `id` came from pattern field `field`.
     /// Node ids are unique across the whole pattern flow.
-    /// Returns an error naming the field for an id already taken.
+    /// Returns an error naming the field for an id already taken or
+    /// longer than `MAX_NODE_ID`.
     pub(crate) fn node(&mut self, field: &str, node: Table) -> Result<(), WorkflowError> {
         let id = node
             .get("id")
             .and_then(Value::as_str)
             .expect("every node has an id")
             .to_string();
+        if id.len() > MAX_NODE_ID {
+            let m = format!(
+                "node id `{id}` is longer than {MAX_NODE_ID} characters; use a shorter name"
+            );
+            return Err(WorkflowError::new(&self.file, field, m));
+        }
         if !self.ids.insert(id.clone()) {
             let m = format!("node id `{id}` is already used by the pattern");
             return Err(WorkflowError::new(&self.file, field, m));
