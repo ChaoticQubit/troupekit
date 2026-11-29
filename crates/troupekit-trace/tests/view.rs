@@ -189,9 +189,7 @@ fn filter_keeps_only_selected_categories() {
 
 #[test]
 fn control_characters_are_escaped() {
-    let hostile = format!(
-        "{{\"v\":1,\"t\":\"start\",\"trace\":\"00000000000000ab\",\"span\":1,\"parent\":0,\"cat\":\"tools\",\"name\":\"x\\u001b[2Jy\",\"ts_us\":1,\"fields\":{{\"k\\u0007\":\"a\\rb\\u009bc\"}}}}\n"
-    );
+    let hostile = "{\"v\":1,\"t\":\"start\",\"trace\":\"00000000000000ab\",\"span\":1,\"parent\":0,\"cat\":\"tools\",\"name\":\"x\\u001b[2Jy\",\"ts_us\":1,\"fields\":{\"k\\u0007\":\"a\\rb\\u009bc\"}}\n".to_string();
     let tree = read(&hostile, ViewLimits::default());
     let out = render_terminal(&tree, &plain(40));
     assert!(out.bytes().all(|b| b >= 0x20 || b == b'\n'), "{out:?}");

@@ -108,6 +108,7 @@ async fn upsert_then_search_matches_brute_force_in_memory() {
         }
     }
     assert_eq!(vectors.len().await.unwrap(), 2000);
+    assert!(!vectors.is_empty().await.unwrap());
 }
 
 #[tokio::test]
@@ -140,7 +141,9 @@ async fn dims_mismatch_on_reopen_is_refused() {
     let store = SqliteStore::open(&t.path).await.unwrap();
     let err = store.vectors("docs", VectorSettings::new(16)).await.unwrap_err();
     assert_eq!(err, CoreError::DimensionMismatch { expected: DIMS, actual: 16 });
-    assert_eq!(docs(&store).await.len().await.unwrap(), 0);
+    let vectors = docs(&store).await;
+    assert_eq!(vectors.len().await.unwrap(), 0);
+    assert!(vectors.is_empty().await.unwrap());
 }
 
 #[tokio::test]
