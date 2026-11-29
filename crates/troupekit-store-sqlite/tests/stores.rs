@@ -587,11 +587,17 @@ async fn message_too_deep_to_read_back_is_rejected() {
 }
 
 fn trace_records(sink: &troupekit_trace::MemorySink) -> Vec<serde_json::Value> {
-    sink.lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect()
+    sink.lines()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 fn named<'a>(records: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
-    let found: Vec<&serde_json::Value> = records.iter().filter(|r| r["t"] != "end" && r["name"] == name).collect();
+    let found: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] != "end" && r["name"] == name)
+        .collect();
     assert_eq!(found.len(), 1, "{name}: {records:?}");
     found[0]
 }
@@ -615,16 +621,25 @@ async fn checkpoint_save_emits_store_span() {
     s.save(cp(run, 1)).await.unwrap();
     drop(tracer);
     let records = trace_records(&sink);
-    let saves: Vec<&serde_json::Value> = records.iter().filter(|r| r["t"] == "start" && r["name"] == "checkpoint.save").collect();
+    let saves: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] == "start" && r["name"] == "checkpoint.save")
+        .collect();
     assert_eq!(saves.len(), 2, "the untraced save records nothing");
     assert_eq!(saves[0]["cat"], "store");
     assert_eq!(saves[0]["fields"]["run"], run.to_string().as_str());
     assert_eq!(saves[0]["fields"]["step"], 0);
     assert!(saves[0]["fields"]["bytes"].as_u64().unwrap() > 0);
     let latest = named(&records, "checkpoint.latest");
-    let end = records.iter().find(|r| r["t"] == "end" && r["span"] == latest["span"]).unwrap();
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == latest["span"])
+        .unwrap();
     assert_eq!(end["fields"]["found_step"], 0);
-    let failed = records.iter().filter(|r| r["t"] == "end" && r["ok"] == false).count();
+    let failed = records
+        .iter()
+        .filter(|r| r["t"] == "end" && r["ok"] == false)
+        .count();
     assert_eq!(failed, 1);
 }
 
@@ -642,9 +657,20 @@ async fn blocking_store_call_keeps_parent_span() {
     let outer_id = tracer
         .in_scope(async {
             let outer = trace_span!(Trace::Knowledge, "test.outer");
-            let record = VectorRecord { id: "a".into(), vector: vec![1.0, 0.0, 0.0, 0.0], text: "a".into(), meta: Default::default() };
-            outer.instrument(vectors.upsert(vec![record])).await.unwrap();
-            let hits = outer.instrument(vectors.search(&[1.0, 0.0, 0.0, 0.0], 3, &Filter::default())).await.unwrap();
+            let record = VectorRecord {
+                id: "a".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                text: "a".into(),
+                meta: Default::default(),
+            };
+            outer
+                .instrument(vectors.upsert(vec![record]))
+                .await
+                .unwrap();
+            let hits = outer
+                .instrument(vectors.search(&[1.0, 0.0, 0.0, 0.0], 3, &Filter::default()))
+                .await
+                .unwrap();
             assert_eq!(hits.len(), 1);
             outer.id()
         })
@@ -655,6 +681,9 @@ async fn blocking_store_call_keeps_parent_span() {
     assert_eq!(upsert["parent"], outer_id);
     assert_eq!(upsert["fields"]["records"], 1);
     let search = named(&records, "index.search");
-    assert_eq!(search["parent"], outer_id, "the span from inside spawn_blocking keeps the caller as parent");
+    assert_eq!(
+        search["parent"], outer_id,
+        "the span from inside spawn_blocking keeps the caller as parent"
+    );
     assert_eq!(search["cat"], "knowledge");
 }

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
@@ -38,6 +38,7 @@ const STATE_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const BLOB_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const HISTORY_STEPS_MAX_DEFAULT: u64 = 100_000;
 const BUSY_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(20);
 
 /// How hard a commit is pushed to disk, per connection. `Full` survives
 /// power loss: every commit uses `fullfsync`, which Apple platforms need.
@@ -155,7 +156,7 @@ impl SqliteStoreBuilder {
     pub async fn open(self) -> Result<SqliteStore, CoreError> {
         validate(&self.limits)?;
         let settings = self.clone();
-        let conn = tokio::task::spawn_blocking(move || open_connection(&settings))
+        let conn = tokio::task::spawn_blocking(move || open_retrying(&settings))
             .await
             .unwrap_or_else(|e| join_failed(e))?;
         Ok(SqliteStore {
@@ -208,11 +209,38 @@ fn create_private(path: &Path) -> Result<(), CoreError> {
     })
 }
 
+/// Opens and sets up the connection, starting over while another
+/// connection's first setup holds the file. SQLite skips the busy handler
+/// when two connections race the switch to WAL and the migration lock, so
+/// the busy timeout bounds these retries instead. Output: the connection.
+fn open_retrying(settings: &SqliteStoreBuilder) -> Result<Connection, CoreError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(settings.busy_timeout_ms));
+    let mut attempts: u32 = 0;
+    loop {
+        attempts += 1;
+        match open_connection(settings) {
+            Err(e) if is_busy(&e) && Instant::now() < deadline => {
+                assert!(attempts < 1_000_000, "the deadline bounds the retries");
+                std::thread::sleep(OPEN_RETRY_PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Tells whether `e` is SQLite's busy or locked result, by its fixed text.
+/// Input: a store error. Output: true when another connection held the file.
+fn is_busy(e: &CoreError) -> bool {
+    matches!(e, CoreError::Store(m) if m.ends_with("database is locked") || m.ends_with("database is busy"))
+}
+
 fn open_connection(settings: &SqliteStoreBuilder) -> Result<Connection, CoreError> {
     create_private(&settings.path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(&settings.path, flags)
         .map_err(|e| CoreError::Store(format!("cannot open store: {e}")))?;
+    conn.busy_timeout(Duration::from_millis(u64::from(settings.busy_timeout_ms)))
+        .map_err(db)?;
     #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
     if let Some(key) = &settings.key {
         conn.pragma_update(None, "key", key.expose())
@@ -225,8 +253,6 @@ fn open_connection(settings: &SqliteStoreBuilder) -> Result<Connection, CoreErro
         Some(rusqlite::ErrorCode::NotADatabase) => wrong_key(),
         _ => db(e),
     })?;
-    conn.busy_timeout(Duration::from_millis(u64::from(settings.busy_timeout_ms)))
-        .map_err(db)?;
     schema::check_header(schema::read_header(&conn)?, SCHEMA_VERSION)?;
     let mode: String = conn
         .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
@@ -551,7 +577,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(written, 1);
-        assert_eq!(pragma(&store, "user_version").await, i64::from(SCHEMA_VERSION));
+        assert_eq!(
+            pragma(&store, "user_version").await,
+            i64::from(SCHEMA_VERSION)
+        );
     }
 }
-
