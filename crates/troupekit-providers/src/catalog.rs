@@ -196,6 +196,11 @@ pub struct EmbeddingSpec {
     pub price_verified: bool,
 }
 
+/// The built-in provider catalog that ships inside this crate, as TOML
+/// text. Input: none. Output: text for `Catalog::load`; the kit and the
+/// command line load it when no catalog file is given.
+pub const BUILTIN_CATALOG: &str = include_str!("../catalog/providers.toml");
+
 /// The provider catalog: vendors as data, loaded from TOML `[[vendor]]`
 /// tables with `[[vendor.model]]` rows and top-level `[[embedding]]` rows.
 /// `connect` turns a `vendor/model` choice into a ready `Model`.

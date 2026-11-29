@@ -2,9 +2,6 @@ name: ci
 
 on:
   pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -346,3 +343,51 @@ jobs:
         env:
           TROUPEKIT_E2E_RUNS: "100"
         run: cargo test --workspace --locked
+
+  publish-dry-run:
+    name: publish dry run
+    if: ${{ startsWith(github.head_ref, 'release/') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-publish-${{ hashFiles('Cargo.lock') }}
+      - name: stable toolchain with workspace publish
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: dry run
+        run: cargo publish --workspace --dry-run --locked
+      - name: changelog has this version
+        shell: bash
+        run: |
+          ver="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "troupekit") | .version')"
+          grep -qF "## [$ver]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $ver"; exit 1; }
+
+  semver:
+    name: semver
+    if: ${{ startsWith(github.head_ref, 'release/') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: baseline tag
+        id: baseline
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          tag="$(git describe --tags --abbrev=0 --match 'v*' "origin/$BASE")"
+          echo "baseline: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239
+        with:
+          baseline-rev: ${{ steps.baseline.outputs.tag }}
+          exclude: troupekit-cli,troupekit-macros
+          feature-group: default-features

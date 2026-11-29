@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -16,9 +17,9 @@ name = "troupekit"
 path = "src/main.rs"
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.3.0" }
-troupekit = { path = "../troupekit", version = "0.3.0", features = ["knowledge"] }
-troupekit-providers = { path = "../troupekit-providers", version = "0.3.0", features = ["embeddings", "reqwest"] }
+troupekit-trace = { path = "../troupekit-trace", version = "0.3.1" }
+troupekit = { path = "../troupekit", version = "0.3.1", features = ["knowledge"] }
+troupekit-providers = { path = "../troupekit-providers", version = "0.3.1", features = ["embeddings", "reqwest"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
@@ -27,3 +28,14 @@ tempfile = "3"
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
