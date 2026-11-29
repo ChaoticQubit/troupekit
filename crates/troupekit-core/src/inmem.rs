@@ -68,6 +68,12 @@ impl CheckpointStore for InMemCheckpoints {
         Ok(self.inner.lock().await.runs.get(&run_id).cloned().unwrap_or_default())
     }
 
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        let maps = self.inner.lock().await;
+        let kept = maps.runs.get(&run_id).and_then(|list| list.iter().find(|cp| cp.step == step));
+        Ok(kept.cloned())
+    }
+
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         if keep_last == 0 {
             return Err(CoreError::Store("prune keep_last must be at least 1".into()));

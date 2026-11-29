@@ -225,6 +225,25 @@ impl CheckpointStore for SqliteStore {
         .await
     }
 
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        let run = run_id.to_string();
+        let step_sql = to_sql_int("step", step)?;
+        self.call(move |conn| {
+            let bytes: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT state_json FROM checkpoint WHERE run_id = ?1 AND step = ?2",
+                    params![run, step_sql],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            bytes
+                .map(|b| row_checkpoint(run_id, step_sql, &b))
+                .transpose()
+        })
+        .await
+    }
+
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         if keep_last == 0 {
             return Err(CoreError::Store(

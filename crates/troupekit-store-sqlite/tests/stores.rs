@@ -201,6 +201,20 @@ async fn history_above_the_setting_is_rejected() {
     assert_eq!(s.history(run).await.unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn at_reads_one_step_past_the_history_cap() {
+    let t = temp();
+    let s = t.with(|b| b.max_history_steps(2)).await;
+    let run = RunId::new();
+    save_steps(&s, run, 0..=3).await;
+    assert!(s.history(run).await.is_err(), "the history is above the cap");
+    let one = s.at(run, 1).await.unwrap().expect("step 1 is kept");
+    assert_eq!(one.step, 1);
+    assert_eq!(one.run_id, run);
+    assert!(s.at(run, 9).await.unwrap().is_none());
+    assert!(s.at(RunId::new(), 0).await.unwrap().is_none());
+}
+
 use std::sync::Arc;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 

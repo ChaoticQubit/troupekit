@@ -292,12 +292,13 @@ impl Runner {
     /// Returns the child id, or `NoCheckpoint` for a missing run or step.
     /// The parent run and its checkpoints never change.
     pub async fn fork(&self, run_id: RunId, step: u64) -> Result<RunId, HostError> {
-        let history = self.checkpoints.history(run_id).await?;
-        let cp = history
-            .iter()
-            .find(|cp| cp.step == step)
+        let cp = self
+            .checkpoints
+            .at(run_id, step)
+            .await?
             .ok_or(HostError::NoCheckpoint(run_id))?;
-        let child = GraphRun::fork(cp)?;
+        assert_eq!(cp.step, step, "a store returns the step asked for");
+        let child = GraphRun::fork(&cp)?;
         assert_eq!(
             child.parent(),
             Some((run_id, step)),

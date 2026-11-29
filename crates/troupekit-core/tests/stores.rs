@@ -260,3 +260,19 @@ async fn prune_keeps_latest_with_history() {
     let err = s.prune(run, 0).await.unwrap_err();
     assert!(matches!(err, CoreError::Store(_)), "{err:?}");
 }
+
+#[tokio::test]
+async fn at_returns_one_kept_step() {
+    let s = InMemCheckpoints::with_history();
+    let run = RunId::new();
+    for step in 0..3 {
+        s.save(Checkpoint { run_id: run, step, state: json!(step) }).await.unwrap();
+    }
+    assert_eq!(s.at(run, 1).await.unwrap().unwrap().state, json!(1));
+    assert!(s.at(run, 3).await.unwrap().is_none());
+    let latest_only: Arc<dyn CheckpointStore> = Arc::new(OnlySaveAndLatest(InMemCheckpoints::default()));
+    latest_only.save(Checkpoint { run_id: run, step: 0, state: json!(0) }).await.unwrap();
+    latest_only.save(Checkpoint { run_id: run, step: 1, state: json!(1) }).await.unwrap();
+    assert_eq!(latest_only.at(run, 1).await.unwrap().unwrap().state, json!(1));
+    assert!(latest_only.at(run, 0).await.unwrap().is_none(), "the default keeps only the latest");
+}
