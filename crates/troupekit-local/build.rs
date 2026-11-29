@@ -1,7 +1,7 @@
 #[path = "build/plan.rs"]
 mod plan;
 
-use plan::{decide, first_set, source_dir, Link, Plan, Probe};
+use plan::{decide, first_set, source_dir, watched, Link, Plan, Probe};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,7 +41,9 @@ fn main() {
             cmake_args,
             link,
         }) => {
-            println!("cargo:rerun-if-changed={}", src.display());
+            for path in watched(&src) {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
             let lib_dir = build(&cmake_args);
             emit_link(&lib_dir, &link);
         }

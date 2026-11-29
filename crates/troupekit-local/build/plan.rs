@@ -294,3 +294,10 @@ pub fn first_set(specific: Option<String>, generic: Option<String>) -> Option<St
         .filter(|v| !v.is_empty())
         .or_else(|| generic.filter(|v| !v.is_empty()))
 }
+
+/// The paths whose change reruns the build script for a source build.
+/// Input: the llama.cpp source folder. Output: the folder itself, so an
+/// edit to any CMake file or source under it rebuilds the library.
+pub fn watched(src: &Path) -> Vec<PathBuf> {
+    vec![src.to_path_buf()]
+}
