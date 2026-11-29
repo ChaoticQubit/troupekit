@@ -1,0 +1,25 @@
+[package]
+name = "troupekit-e2e"
+description = "End-to-end suite: small real programs built only on the troupekit public API, run against real models and real stores."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.89"
+publish = false
+autotests = false
+
+[features]
+local = ["troupekit/local"]
+llama = ["local", "troupekit/llama"]
+
+[dev-dependencies]
+troupekit = { path = "../troupekit", features = ["knowledge"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
