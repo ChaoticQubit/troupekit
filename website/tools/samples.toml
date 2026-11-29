@@ -399,3 +399,15 @@ page = "course/graphs.md"
 n = 3
 starts = "println!(\"ticket: {}\", report.output().as_str().unwrap_or_default());"
 files = ["crates/troupekit/examples/course_graph.rs"]
+
+[[block]]
+page = "course/tracing.md"
+n = 1
+starts = "let agent = Agent::new(\"stock\")"
+files = ["crates/troupekit/examples/course_tracing.rs"]
+
+[[block]]
+page = "course/tracing.md"
+n = 2
+starts = "fn span_counts(text: &str) -> BTreeMap<String, usize> {"
+files = ["crates/troupekit/examples/course_tracing.rs"]

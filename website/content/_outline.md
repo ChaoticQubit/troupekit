@@ -57,6 +57,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Memory | `course/memory.md` | `crates/troupekit/examples/course_memory.rs` |
 | Knowledge | `course/knowledge.md` | `crates/troupekit/examples/course_knowledge.rs` |
 | Graphs | `course/graphs.md` | `crates/troupekit/examples/course_graph.rs` |
+| Tracing | `course/tracing.md` | `crates/troupekit/examples/course_tracing.rs` |
 
 ## Reference
 

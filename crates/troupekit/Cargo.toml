@@ -92,6 +92,10 @@ required-features = ["knowledge"]
 name = "course_graph"
 required-features = ["kit"]
 
+[[example]]
+name = "course_tracing"
+required-features = ["kit"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"
