@@ -76,3 +76,5 @@ cargo install troupekit-cli
 ```
 
 It has two commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, and `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows.
+
+See it tested: [Command line](tested.md#command-line).

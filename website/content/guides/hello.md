@@ -39,3 +39,5 @@ The example needs the `kit` feature, which is on by default, and an OpenAI key.
 ## Change the model
 
 To try another vendor, change the selector. Any catalog selector works, such as `anthropic/claude-haiku-5-5` with `ANTHROPIC_API_KEY` set. [Models and providers](../concepts/models.md) lists the vendors.
+
+See it tested: [Agents](../tested.md#agents).

@@ -123,3 +123,5 @@ Arguments named in the URL fill its placeholders, and the rest go to the query s
 
 > [!WARNING]
 > Pass `http_toolkit_from_toml` a `GuardedHttp`, never an unguarded transport. The guard is what keeps a model from pointing your HTTP tools at a private address.
+
+See it tested: [Tools](../tested.md#tools).

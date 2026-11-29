@@ -72,3 +72,5 @@ Without help, the model could finish its answer before the kill arrives. Banning
 `LlamaModel::load` opens the GGUF file with llama.cpp, and `LocalChat` serves it as a chat `Model` under the selector `local/test`. `Storage::custom` keeps the checkpoints in the SQLite file, which is what lets `BuiltAgent::resume(run_id)` work from the second process. The `CallbackSink` listens on the `Models` trace category and prints `GENERATING` once, when the first `model.local` span starts.
 
 [Local models and routing](../concepts/local.md) covers local models in general.
+
+See it tested: [Local models](../tested.md#local-models), [Kill and resume](../tested.md#kill-and-resume).

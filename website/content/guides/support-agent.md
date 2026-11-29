@@ -99,3 +99,5 @@ pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, mod
 ```
 
 This example uses the engine API that sits under the `Agent` builder, so you can see each piece. With the builder, the same agent is `.knowledge(Knowledge::dir(..))` plus `.memory(AgentMemory::new(user, session))`. [Knowledge](../concepts/knowledge.md) and [Memory and storage](../concepts/memory.md) cover both.
+
+See it tested: [Knowledge](../tested.md#knowledge), [Memory](../tested.md#memory).

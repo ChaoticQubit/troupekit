@@ -118,3 +118,5 @@ The network and device rules need to know the state of the machine. Your app kno
 
 > [!NOTE]
 > Adapters for the on-device models that Apple and Android ship arrive in 0.4.
+
+See it tested: [Local models](../tested.md#local-models), [Routing](../tested.md#routing).

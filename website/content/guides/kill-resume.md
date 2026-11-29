@@ -106,3 +106,5 @@ Here is what happens, in order:
 4. The parent runs the same workflow uninterrupted in another file and compares state, steps and usage.
 
 The second tool runs twice in this story: once in the killed worker and once after the resume. That is safe here, but a real tool might send an email. Each tool call gets an `idempotency_key` that stays the same when a step replays, so a tool with side effects can recognise the replay. [Tools](../concepts/tools.md#tool-context) explains it.
+
+See it tested: [Kill and resume](../tested.md#kill-and-resume).

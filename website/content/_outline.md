@@ -59,6 +59,7 @@ One page per example of the `troupekit` crate, plus one page for the benchmark e
 | Roadmap | `roadmap.md` | the release sequence |
 | FAQ | `faq.md` | the pages above |
 | Contributing | `contributing.md` | a link to `CONTRIBUTING.md` |
+| Tested end to end | `tested.md` | generated in CI by `website/tools/e2e_page.py` from the end-to-end suite's results file |
 
 ## PDF
 

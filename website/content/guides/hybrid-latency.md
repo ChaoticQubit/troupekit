@@ -30,3 +30,5 @@ chunks={chunks} dims={DIMS} queries={queries} top_k={TOP_K}
 A single run tells you little. Run it once on a quiet machine and once while the machine is busy, and you get the best and the worst case your users will see.
 
 [Knowledge](../concepts/knowledge.md) explains the index kinds and quantization.
+
+See it tested: [Knowledge](../tested.md#knowledge).

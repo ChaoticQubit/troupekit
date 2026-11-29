@@ -96,3 +96,5 @@ assert!(
 > An agent's default ledger lives in memory and is lost on restart. If several agents share a cap, or the cap must hold across restarts, pass them one durable ledger, such as the SQLite store's.
 
 Limits can also come from other places. A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` is combined with the limits set in code, and for `call` and `run` the stricter of the two wins. A route policy's `[budget] cloud_usd_per_day` caps remote spend per day: once it is reached, the policy skips the remote targets and stays local. And a hosted graph run that paused on its budget continues once you call `Runner::raise_budget(run_id, limits)`.
+
+See it tested: [Spend limits](../tested.md#spend-limits), [Tracing](../tested.md#tracing), [Command line](../tested.md#command-line).

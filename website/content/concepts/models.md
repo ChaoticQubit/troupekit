@@ -64,3 +64,5 @@ Hosted models fail now and then: a rate limit, a timeout, an overloaded server. 
 On an agent, `.retries(n)` sets how many transient failures are retried per run, 3 by default.
 
 To switch between a local and a cloud model by policy, see [Local models and routing](local.md).
+
+See it tested: [Hosted models](../tested.md#hosted-models).

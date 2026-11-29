@@ -104,3 +104,5 @@ usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedd
 ```
 
 `--embedder` takes an embedding model from the catalog as `vendor/model`, or `hashing:<dims>` for an offline hashing embedder that needs no key and no network.
+
+See it tested: [Knowledge](../tested.md#knowledge), [Command line](../tested.md#command-line).

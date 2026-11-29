@@ -129,3 +129,5 @@ Laws are rules about an agent's behaviour, written in Bend. `.laws(path)` adds a
 
 > [!NOTE]
 > In 0.3 a run does not prove your laws. It traces only the built-in `law.check` of its own invariants, such as staying within `max_turns`. Proving workflow properties with Bend arrives in 0.7.
+
+See it tested: [Agents](../tested.md#agents), [Structured output](../tested.md#structured-output), [Evals](../tested.md#evals).

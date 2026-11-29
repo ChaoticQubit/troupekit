@@ -51,3 +51,5 @@ cargo run -p troupekit --example tool_agent
 That is two model calls for one question: one that asks for the tool and one that answers. The kit tests check both facts against a scripted model. `tool_agent_runs_lab2_flow` expects `The sum is 42`, and `run_with_returns_usage_calls_and_messages` counts the two calls.
 
 [Tools](../concepts/tools.md) covers the `tool(..)` form and the web and HTTP tools.
+
+See it tested: [Tools](../tested.md#tools).

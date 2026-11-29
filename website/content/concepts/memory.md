@@ -65,3 +65,5 @@ A checkpoint is the saved state of a run after a step. `.checkpoints(storage)` p
 The defaults favour safety over speed. `Durability::Full` survives power loss; switch to `Normal` only if losing the last few commits on power loss is acceptable for your app.
 
 Open a store with `SqliteStore::open(path)`, or with `SqliteStore::builder(path)` to change the settings, and hand it to `Troupe::builder().sqlite_with(builder)` or `Storage::custom(..)`.
+
+See it tested: [Memory](../tested.md#memory), [Kill and resume](../tested.md#kill-and-resume).

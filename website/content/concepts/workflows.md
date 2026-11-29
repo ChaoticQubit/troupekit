@@ -170,3 +170,5 @@ See [Kill and resume a workflow](../guides/kill-resume.md) for the whole program
 
 > [!NOTE]
 > Version 0.5 adds team, crew and handoff patterns in TOML, parallel branches with declared reducers, fan-out over lists, and forking a run from any checkpoint.
+
+See it tested: [Graph workflows](../tested.md#graph-workflows), [Pause and resume](../tested.md#pause-and-resume), [Kill and resume](../tested.md#kill-and-resume).

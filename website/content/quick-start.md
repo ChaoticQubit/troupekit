@@ -102,3 +102,5 @@ cargo run -p troupekit --example tool_agent
 ## Next
 
 From here, [Agents and personas](concepts/agents-and-personas.md) explains every agent setting, and [Tools](concepts/tools.md) covers the other ways to write a tool, plus web and HTTP tools. The [Guides](guides/hello.md) walk through one example each.
+
+See it tested: [Agents](tested.md#agents).

@@ -59,3 +59,5 @@ usage: local_bench <model.gguf> [--runs N] [--prompt-tokens N] [--gen-tokens N] 
 ```
 
 This one measures how fast a GGUF model generates on your machine. Each run makes a cold call and a call that reuses the prompt prefix, at a fixed length with end of text banned, and the program prints a table of medians.
+
+See it tested: [Examples](../tested.md#examples).

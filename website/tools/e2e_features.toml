@@ -1,0 +1,84 @@
+[[feature]]
+id = "agents"
+title = "Agents"
+pages = ["concepts/agents-and-personas.md", "quick-start.md", "guides/hello.md"]
+
+[[feature]]
+id = "structured-output"
+title = "Structured output"
+pages = ["concepts/agents-and-personas.md"]
+
+[[feature]]
+id = "evals"
+title = "Evals"
+pages = ["concepts/agents-and-personas.md"]
+
+[[feature]]
+id = "tools"
+title = "Tools"
+pages = ["concepts/tools.md", "guides/tool-agent.md"]
+
+[[feature]]
+id = "hosted-models"
+title = "Hosted models"
+pages = ["concepts/models.md"]
+
+[[feature]]
+id = "local-models"
+title = "Local models"
+pages = ["concepts/local.md", "guides/support-agent-offline.md", "guides/kill-model-call.md"]
+
+[[feature]]
+id = "routing"
+title = "Routing"
+pages = ["concepts/local.md"]
+
+[[feature]]
+id = "streaming"
+title = "Streaming"
+pages = []
+
+[[feature]]
+id = "knowledge"
+title = "Knowledge"
+pages = ["concepts/knowledge.md", "guides/support-agent.md", "guides/hybrid-latency.md"]
+
+[[feature]]
+id = "memory"
+title = "Memory"
+pages = ["concepts/memory.md", "guides/support-agent.md"]
+
+[[feature]]
+id = "graph-workflows"
+title = "Graph workflows"
+pages = ["concepts/workflows.md"]
+
+[[feature]]
+id = "pause-and-resume"
+title = "Pause and resume"
+pages = ["concepts/workflows.md"]
+
+[[feature]]
+id = "kill-and-resume"
+title = "Kill and resume"
+pages = ["concepts/memory.md", "concepts/workflows.md", "guides/kill-resume.md", "guides/kill-model-call.md"]
+
+[[feature]]
+id = "spend-limits"
+title = "Spend limits"
+pages = ["concepts/tracing.md"]
+
+[[feature]]
+id = "tracing"
+title = "Tracing"
+pages = ["concepts/tracing.md"]
+
+[[feature]]
+id = "command-line"
+title = "Command line"
+pages = ["concepts/knowledge.md", "concepts/tracing.md", "install.md"]
+
+[[feature]]
+id = "examples"
+title = "Examples"
+pages = ["guides/benchmarks.md"]
