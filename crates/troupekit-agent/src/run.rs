@@ -1,4 +1,5 @@
 use crate::budget::{self, Limits};
+use crate::delegate::MemberSpend;
 use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
@@ -577,6 +578,12 @@ impl AgentRun {
             );
         }
         let (run_id, step) = (self.run_id, self.steps);
+        let n = u64::try_from(calls.len()).expect("a step has few tool calls");
+        let share = self
+            .limits
+            .run
+            .map(|cap| cap.saturating_sub(self.usage.cost_usd_micros) / n);
+        let members = MemberSpend::open(run_id, share);
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i);
@@ -591,6 +598,8 @@ impl AgentRun {
             }
         }))
         .await;
+        let member_spend = members.close();
+        self.usage.cost_usd_micros = self.usage.cost_usd_micros.saturating_add(member_spend);
         assert_eq!(outputs.len(), calls.len());
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
