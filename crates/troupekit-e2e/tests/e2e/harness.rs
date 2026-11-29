@@ -193,6 +193,7 @@ pub struct Row {
     mode: Mode,
     start: std::time::Instant,
     cost: std::sync::atomic::AtomicU64,
+    measured: std::sync::atomic::AtomicBool,
     skipped: std::sync::atomic::AtomicBool,
 }
 
@@ -219,6 +220,7 @@ impl Row {
             mode,
             start: std::time::Instant::now(),
             cost: std::sync::atomic::AtomicU64::new(0),
+            measured: std::sync::atomic::AtomicBool::new(false),
             skipped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -231,10 +233,12 @@ impl Row {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Adds `usd_micros` of model spend to this row's cost.
+    /// Adds `usd_micros` of model spend to this row's cost. A row that
+    /// never calls it reports its cost as null: not measured, not zero.
     /// Input: the cost a run reported in its usage.
-    /// Output: none.
     pub fn spent(&self, usd_micros: u64) {
+        self.measured
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.cost
             .fetch_add(usd_micros, std::sync::atomic::Ordering::SeqCst);
     }
@@ -259,7 +263,10 @@ impl Drop for Row {
             "mode": match self.mode { Mode::Online => "online", Mode::Offline => "offline" },
             "status": status,
             "duration_ms": u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "cost_usd_micros": self.cost.load(std::sync::atomic::Ordering::SeqCst),
+            "cost_usd_micros": self
+                .measured
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| self.cost.load(std::sync::atomic::Ordering::SeqCst)),
         });
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()

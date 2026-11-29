@@ -87,7 +87,7 @@ run_one() {
   [ -n "$features" ] && set -- "$@" --features "$features"
   case "$need" in
     gguf-test)
-      cargo test "$@" --test main -- "$name::"
+      cargo build "$@" --example "$name" && cargo test "$@" --test main -- "$name::"
       return
       ;;
   esac
@@ -104,7 +104,10 @@ run_one() {
       TROUPEKIT_BENCH_N=200 cargo run "$@"
       ;;
     embed_fixture)
-      cargo run "$@" && git diff --exit-code -- crates/troupekit-context/tests/fixtures
+      cargo run "$@"
+      code=$?
+      git checkout -- crates/troupekit-context/tests/fixtures
+      return "$code"
       ;;
     *)
       cargo run "$@" $args

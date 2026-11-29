@@ -9,15 +9,32 @@ const DB: &str = "E2E_DURABLE_DB";
 const MARKER: &str = "E2E_DURABLE_MARKER";
 const OUT: &str = "E2E_DURABLE_OUT";
 const GATE: &str = "E2E_DURABLE_GATE";
+const STAMP: &str = "E2E_DURABLE_STAMP";
 const DEADLINE: Duration = Duration::from_secs(180);
 
-/// Passes the draft on. With the gate set it first writes the marker
-/// file and then never returns, so the test kills the worker inside it.
+/// Appends one line to the stamp file and passes the input on, so the
+/// test can count how often the first step ran across both processes.
+#[tool]
+fn stamp(input: String) -> String {
+    use std::io::Write;
+    let path = std::env::var(STAMP).expect("stamp path");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open the stamp file");
+    file.write_all(b"ran\n").expect("stamp");
+    input
+}
+
+/// Passes the draft on. With the gate set it first writes the draft to
+/// the marker file and then never returns, so the test kills the worker
+/// inside it and knows which draft the model wrote before the kill.
 #[tool]
 async fn hold(draft: String) -> String {
     if let Ok(marker) = std::env::var(MARKER) {
         if std::env::var(GATE).is_ok() {
-            std::fs::write(marker, b"in hold").expect("write the marker");
+            std::fs::write(marker, draft.as_bytes()).expect("write the marker");
             std::future::pending::<()>().await;
         }
     }
@@ -31,17 +48,20 @@ fn seal(keep: String) -> String {
 }
 
 /// Builds the graph a developer would write for a durable pipeline:
-/// a model drafts, step `keep` (tool `hold`) passes it on, `seal` wraps it, all saved to
-/// one SQLite file. Input: the file and the spend. Output: the graph.
+/// `note` stamps, a model drafts, step `keep` (tool `hold`) passes the
+/// draft on and `seal` wraps it, all saved to one SQLite file.
+/// Input: the file and the spend. Output: the graph.
 fn pipeline(db: &Path, spend: &Spend) -> Graph {
     let draft = ANTHROPIC.agent(
         Agent::new("draft").instructions("Write one short sentence about the sea. No preamble."),
         spend,
     );
     Graph::new("durable")
+        .step("note", stamp)
         .agent("draft", draft)
         .step("keep", hold)
         .step("seal", seal)
+        .edge("note", "draft")
         .edge("draft", "keep")
         .edge("keep", "seal")
         .checkpoints(Storage::sqlite(db))
@@ -77,11 +97,13 @@ async fn killed_graph_resumes_in_a_new_process() {
     let db = dir.path().join("durable.db");
     let marker = dir.path().join("marker");
     let out = dir.path().join("out");
+    let stamps = dir.path().join("stamps");
     let mut first = child("durable::durable_worker", "durable-first", &spend)
         .env(DB, &db)
         .env(MARKER, &marker)
         .env(OUT, &out)
         .env(GATE, "1")
+        .env(STAMP, &stamps)
         .spawn()
         .expect("spawn the first worker");
     let inside = appeared(&marker).await;
@@ -93,14 +115,27 @@ async fn killed_graph_resumes_in_a_new_process() {
     let status = child("durable::durable_worker", "durable-second", &spend)
         .env(DB, &db)
         .env(OUT, &out)
+        .env(STAMP, &stamps)
         .env("E2E_DURABLE_RUN", run_id.trim())
         .status()
         .expect("run the second worker");
     assert!(status.success(), "the second worker failed: {status}");
     let answer = std::fs::read_to_string(&out).expect("the second worker wrote the answer");
+    let draft = std::fs::read_to_string(&marker).expect("the draft from before the kill");
     assert!(
-        answer.starts_with('[') && answer.ends_with(']') && answer.len() > 4,
-        "{answer}"
+        !draft.trim().is_empty(),
+        "the model wrote a draft before the kill"
+    );
+    assert_eq!(
+        answer,
+        format!("[{}]", draft.trim()),
+        "resume kept the saved draft instead of asking the model again"
+    );
+    let ran = std::fs::read_to_string(&stamps).expect("stamps");
+    assert_eq!(
+        ran.lines().count(),
+        1,
+        "the first step ran once across both processes"
     );
 }
 

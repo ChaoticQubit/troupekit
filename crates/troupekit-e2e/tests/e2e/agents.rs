@@ -62,6 +62,16 @@ async fn macro_agent_greets_by_name() {
         outcome.usage().cost_usd_micros > 0,
         "a real call is metered"
     );
+    let run_total = spend
+        .ledger
+        .period_total(&spend.key)
+        .await
+        .expect("read the run ledger");
+    assert!(
+        run_total >= outcome.usage().cost_usd_micros,
+        "the run cap ledger must record this call under {}: {run_total}",
+        spend.key
+    );
 }
 
 /// Runs the tool row on provider `p`: the model must call `vault_code`
