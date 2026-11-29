@@ -1,7 +1,9 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -11,6 +13,7 @@ use troupekit_store_sqlite::{HnswParams, IndexKind, Quantization, SqliteStore, S
 
 const DIMS: usize = 8;
 const CHILD_DB: &str = "TROUPEKIT_VECTORS_CHILD_DB";
+#[cfg(unix)]
 const DEADLINE: Duration = Duration::from_secs(30);
 
 struct Temp {
@@ -177,8 +180,10 @@ async fn upsert_is_atomic_across_rows_fts_and_pages() {
     assert_eq!(vectors.open_report().loads(), loads + 1, "a failed write reloads from the file");
 }
 
+#[cfg(unix)]
 struct Worker(Child);
 
+#[cfg(unix)]
 impl Drop for Worker {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {

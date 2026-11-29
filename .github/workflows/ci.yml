@@ -310,7 +310,7 @@ jobs:
         run: rustup component add clippy
       - name: clippy
         shell: bash
-        run: bash scripts/no-warnings.sh cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: bash scripts/no-warnings.sh cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
   deny:
     runs-on: ubuntu-latest
