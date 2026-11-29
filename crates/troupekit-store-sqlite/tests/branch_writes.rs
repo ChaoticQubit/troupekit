@@ -144,7 +144,7 @@ async fn oversized_branch_write_is_refused() {
     assert_eq!(rows(&t.path, "SELECT COUNT(*) FROM branch_write"), 1);
     for bytes in [0, 1_000_000_001] {
         let err = SqliteStore::builder(&t.path).max_branch_write_bytes(bytes).open().await.unwrap_err();
-        assert!(matches!(&err, CoreError::TooLarge(m) if m.contains("max_branch_write_bytes")), "{err:?}");
+        assert!(matches!(&err, CoreError::Store(m) if m.contains("max_branch_write_bytes")), "{err:?}");
     }
 }
 

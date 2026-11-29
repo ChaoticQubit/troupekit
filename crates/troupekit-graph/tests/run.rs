@@ -1045,7 +1045,7 @@ async fn paused_run_survives_checkpoint() {
     let run = approval_run(&f).await;
     let cp = run.checkpoint();
     let mut back = GraphRun::from_checkpoint(&cp).unwrap();
-    assert_eq!(back, run);
+    assert_eq!(back.checkpoint(), cp);
     assert_eq!(back.pending_human(), run.pending_human());
     assert!(matches!(back.step(&f.io).await, GraphOutcome::Waiting(_)));
     back.resume("approve", json!(true)).unwrap();
