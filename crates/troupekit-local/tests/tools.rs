@@ -57,6 +57,24 @@ fn unknown_tool_in_local_reply_is_refused() {
 }
 
 #[test]
+fn local_call_with_a_repeated_member_is_refused() {
+    let err = parse_reply(
+        r#"{"tool":"get_weather","tool":"get_weather","arguments":{}}"#,
+        &tools(),
+    )
+    .expect_err("repeated tool");
+    assert!(matches!(err, LocalError::Decode(_)), "{err:?}");
+    let parts = parse_reply(r#"{"a":1,"a":2}"#, &tools()).expect("plain json stays text");
+    assert!(matches!(&parts[0], ContentPart::Text { .. }), "{parts:?}");
+    let parts =
+        parse_reply(r#"{"tool":"get_weather","arguments":{}}"#, &tools()).expect("valid call");
+    assert!(
+        matches!(&parts[0], ContentPart::ToolCall { .. }),
+        "{parts:?}"
+    );
+}
+
+#[test]
 fn oversized_reply_is_refused() {
     let text = "a".repeat(REPLY_MAX_BYTES + 1);
     let err = parse_reply(&text, &tools()).expect_err("too big");
