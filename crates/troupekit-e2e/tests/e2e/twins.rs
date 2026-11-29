@@ -289,13 +289,13 @@ async fn max_turns_stops_a_local_tool_loop() {
         .instructions("Call twin_clue. Whenever it says not done, call it again. /no_think")
         .tool(twin_clue)
         .max_tokens(64)
-        .max_turns(1)
+        .max_turns(2)
         .local(path)
         .run_with("Start the hunt.")
         .await;
     match failed {
         Err(KitError::Failed { reason, .. }) => {
-            assert!(reason.contains("max_turns 1"), "{reason}");
+            assert!(reason.contains("max_turns 2"), "{reason}");
             assert!(
                 TWIN_CLUES.load(Ordering::SeqCst) >= 1,
                 "the run stopped before the tool ran"
