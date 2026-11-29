@@ -17,11 +17,14 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/heads/release/0.') }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      branch: ${{ steps.update.outputs.branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -42,22 +45,54 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           branch="$(sh scripts/release-update.sh "$GITHUB_REF_NAME")"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
-      - name: push branch
+          if [ -n "$branch" ]; then
+            git bundle create "$RUNNER_TEMP/release-update.bundle" "$GITHUB_SHA..$branch"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ steps.update.outputs.branch != '' }}
+        with:
+          name: release-update-bundle
+          path: ${{ runner.temp }}/release-update.bundle
+          if-no-files-found: error
+          retention-days: 1
+      - name: nothing to release
+        if: ${{ steps.update.outputs.branch == '' }}
+        run: echo "release-plz update found nothing to release on $GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+
+  push:
+    needs: update
+    if: ${{ needs.update.outputs.branch != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-update-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: push branch
         shell: bash
         env:
-          BRANCH: ${{ steps.update.outputs.branch }}
+          BRANCH: ${{ needs.update.outputs.branch }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          printf '%s' "$BRANCH" | grep -qxE 'release-update/0\.[0-9]+\.[0-9]+' || { echo "refused branch '$BRANCH'"; exit 1; }
+          bundle="$RUNNER_TEMP/bundle/release-update.bundle"
+          git bundle verify "$bundle" >/dev/null
+          git fetch --no-tags "$bundle" "refs/heads/$BRANCH"
+          tip="$(git rev-parse FETCH_HEAD)"
+          [ "$(git rev-list --count "$GITHUB_SHA..$tip")" = 1 ] || { echo "the bundle must hold one commit"; exit 1; }
+          [ "$(git rev-parse "$tip^")" = "$GITHUB_SHA" ] || { echo "the bundle commit is not on $GITHUB_SHA"; exit 1; }
+          outside="$(git diff --name-only --no-renames "$GITHUB_SHA" "$tip" | grep -vE '^(Cargo\.lock|CHANGELOG\.md|(.+/)?Cargo\.toml)$' || true)"
+          [ -z "$outside" ] || { echo "the bundle changes files outside manifests and changelog: $outside"; exit 1; }
           if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
             echo "$BRANCH already exists on origin; merge or delete it first"
             exit 1
           fi
-          git push origin "HEAD:refs/heads/$BRANCH"
+          git push origin "$tip:refs/heads/$BRANCH"
           {
             echo "Pushed \`$BRANCH\`. Open the PR into \`$GITHUB_REF_NAME\`:"
             echo "https://github.com/$REPO/compare/$GITHUB_REF_NAME...$BRANCH?expand=1"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: nothing to release
-        if: ${{ steps.update.outputs.branch == '' }}
-        run: echo "release-plz update found nothing to release on $GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
