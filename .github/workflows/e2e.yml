@@ -67,6 +67,16 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: "cargo test -p troupekit-e2e --features cipher --locked --test e2e -- --nocapture cipher::"
+      - name: python binding rows
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          sh scripts/build-wheel.sh "$RUNNER_TEMP/dist"
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
       - name: examples
         id: examples
         if: always()
