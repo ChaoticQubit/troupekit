@@ -197,6 +197,64 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
     ))
 }
 
+/// Checks the parts of a stored flow again, as a checkpoint or a parent
+/// run holds them: one kind per outline node, map limits in range,
+/// reducers and untracked keys declared, then the 0.1 workflow check for
+/// a 0.1 flow, else the flow graph check on the outline edges without the
+/// goto edges the outline added. Returns the first problem.
+pub(crate) fn recheck(
+    workflow: &Workflow,
+    kinds: &BTreeMap<String, FlowKind>,
+    reducers: &BTreeMap<String, Reducer>,
+    untracked: &[String],
+    nested: bool,
+) -> Result<(), String> {
+    if workflow.nodes.is_empty() || workflow.nodes.len() > 256 {
+        return Err("a flow has 1 to 256 nodes".into());
+    }
+    if kinds.len() != workflow.nodes.len() || workflow.nodes.iter().any(|n| !kinds.contains_key(&n.id)) {
+        return Err("a flow has exactly one kind per outline node".into());
+    }
+    for (id, kind) in kinds {
+        if let FlowKind::Map { max_items, concurrency, .. } = kind {
+            let items = MAX_ITEMS_RANGE.contains(&i64::from(*max_items));
+            if !items || !CONCURRENCY_RANGE.contains(&i64::from(*concurrency)) {
+                return Err(format!("map node `{id}` has max_items or concurrency out of range"));
+            }
+        }
+    }
+    if let Some(k) = reducers.keys().chain(untracked).find(|k| !workflow.state.contains_key(*k)) {
+        return Err(format!("`{k}` is not declared in [state]"));
+    }
+    let v1 = !nested
+        && reducers.is_empty()
+        && untracked.is_empty()
+        && workflow.nodes.iter().all(|n| kinds.get(&n.id) == Some(&FlowKind::from_v1(&n.kind)));
+    if v1 && workflow.check_graph().is_ok() {
+        return Ok(());
+    }
+    let specs: Vec<Spec> = workflow
+        .nodes
+        .iter()
+        .map(|n| Spec {
+            id: n.id.clone(),
+            kind: kinds[&n.id].clone(),
+            reads: n.reads.clone(),
+            writes: n.writes.clone(),
+        })
+        .collect();
+    let is_goto = |id: &str| matches!(kinds.get(id), Some(FlowKind::Agent { goto, .. }) if !goto.is_empty());
+    let edges: Vec<Edge> = workflow.edges.iter().filter(|e| !is_goto(&e.from)).cloned().collect();
+    let graph = Graph::new(&specs, &edges, &workflow.start);
+    let seen = graph
+        .check(&workflow.state, reducers)
+        .map_err(|(field, message)| format!("{field}: {message}"))?;
+    if seen != nested {
+        return Err("the stored nesting does not match the graph".into());
+    }
+    Ok(())
+}
+
 /// Validates the header (name, caps and state types) through
 /// `Workflow::parse` of a one-node workflow, so messages match workflow
 /// files exactly. Returns that workflow, whose start is a placeholder.

@@ -707,6 +707,7 @@ impl GraphRun {
                     .map_err(|e| bad(format!("node `{}`: {e}", b.node)))?;
             }
         }
+        loaded_shape(&run, 0).map_err(bad)?;
         if let (GraphStatus::Failed { error }, None, None) = (&run.status, &run.stopped, run.failure) {
             run.failure = Some(Failure::of_error(error));
         }
@@ -2593,6 +2594,41 @@ fn check_children<'a>(
         }
         Ok(())
     })
+}
+
+/// Checks the graph a loaded run walks, and every child run it holds:
+/// a stored flow passed its own check on load, so it must match the run's
+/// workflow and be one this engine runs; a 0.1 run's workflow gets the
+/// check `Flow::parse` gives it. `depth` counts subflow levels. Returns the
+/// first problem, so a malformed checkpoint fails to load instead of
+/// panicking a later step.
+fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
+    if depth > MAX_SUBFLOW_DEPTH {
+        return Err(format!("subflows nest deeper than {MAX_SUBFLOW_DEPTH}"));
+    }
+    match &run.flow {
+        Some(flow) => {
+            if flow.workflow() != &run.workflow {
+                return Err("the stored flow and workflow differ".into());
+            }
+            if let Some(feature) = unsupported(flow) {
+                return Err(format!("{feature} is not run by this engine yet"));
+            }
+            if let Some(m) = untracked_misuse(flow) {
+                return Err(m);
+            }
+        }
+        None => Flow::check_stored_workflow(&run.workflow)?,
+    }
+    for b in &run.branches {
+        if run.workflow.node(&b.node).is_none() {
+            return Err(format!("a branch sits at unknown node `{}`", b.node));
+        }
+        if let At::Flow { run: child } = &b.at {
+            loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
+        }
+    }
+    Ok(())
 }
 
 fn untracked_misuse(flow: &Flow) -> Option<String> {

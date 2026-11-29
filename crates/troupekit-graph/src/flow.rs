@@ -318,6 +318,7 @@ impl FlowKind {
 /// budget split. Plain data, so a graph run keeps a snapshot of it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "FlowParts")]
 pub struct Flow {
     workflow: Workflow,
     kinds: BTreeMap<String, FlowKind>,
@@ -325,6 +326,44 @@ pub struct Flow {
     untracked: Vec<String>,
     budget_split: BudgetSplit,
     nested: bool,
+}
+
+/// The serialized fields of a `Flow` before they are checked again. A
+/// stored flow comes from a checkpoint anyone with store access can
+/// write, so it is validated like a parsed one before the engine walks it.
+#[derive(Deserialize)]
+struct FlowParts {
+    workflow: Workflow,
+    kinds: BTreeMap<String, FlowKind>,
+    reducers: BTreeMap<String, Reducer>,
+    untracked: Vec<String>,
+    budget_split: BudgetSplit,
+    nested: bool,
+}
+
+impl TryFrom<FlowParts> for Flow {
+    type Error = String;
+
+    /// Rebuilds a flow from stored `parts`: one kind per outline node, then
+    /// the 0.1 workflow check for a 0.1 flow or the flow graph check.
+    /// Returns the flow, or the first problem.
+    fn try_from(parts: FlowParts) -> Result<Flow, String> {
+        flow_check::recheck(
+            &parts.workflow,
+            &parts.kinds,
+            &parts.reducers,
+            &parts.untracked,
+            parts.nested,
+        )?;
+        Ok(Flow::from_parts(
+            parts.workflow,
+            parts.kinds,
+            parts.reducers,
+            parts.untracked,
+            parts.budget_split,
+            parts.nested,
+        ))
+    }
 }
 
 impl Flow {
@@ -377,6 +416,18 @@ impl Flow {
             budget_split,
             nested,
         }
+    }
+
+    /// Checks a 0.1 workflow kept in a checkpoint as `Flow::parse` would
+    /// have accepted it: the 0.1 graph check, else the flow graph check.
+    /// Returns the first problem.
+    pub(crate) fn check_stored_workflow(workflow: &Workflow) -> Result<(), String> {
+        let kinds: BTreeMap<String, FlowKind> = workflow
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), FlowKind::from_v1(&n.kind)))
+            .collect();
+        flow_check::recheck(workflow, &kinds, &BTreeMap::new(), &[], false)
     }
 
     /// Returns the outline workflow: same name, start, caps, state, node

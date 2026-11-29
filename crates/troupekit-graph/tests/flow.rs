@@ -667,9 +667,9 @@ mod untracked {
 
     const SECRET: &str = "s3cr3t-token-value";
 
-    const FAN: &str = "name = 'u'\nstart = 'k'\nuntracked = ['secret']\n[state]\nsecret = 'string?'\nseen = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'k'\nwrites = 'secret'\n[[nodes]]\nid = 'f'\nkind = 'tool'\ntool = 'f'\nwrites = 'other'\n[[nodes]]\nid = 'u'\nkind = 'tool'\ntool = 'u'\nreads = ['secret']\nwrites = 'seen'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'f'\n[[edges]]\nfrom = 'k'\nto = 'u'\n[[edges]]\nfrom = 'f'\nto = 'j'\n[[edges]]\nfrom = 'u'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+    pub(super) const FAN: &str = "name = 'u'\nstart = 'k'\nuntracked = ['secret']\n[state]\nsecret = 'string?'\nseen = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'k'\nwrites = 'secret'\n[[nodes]]\nid = 'f'\nkind = 'tool'\ntool = 'f'\nwrites = 'other'\n[[nodes]]\nid = 'u'\nkind = 'tool'\ntool = 'u'\nreads = ['secret']\nwrites = 'seen'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'f'\n[[edges]]\nfrom = 'k'\nto = 'u'\n[[edges]]\nfrom = 'f'\nto = 'j'\n[[edges]]\nfrom = 'u'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
 
-    fn io(gates: &GatedTool) -> SimpleGraphIo {
+    pub(super) fn io(gates: &GatedTool) -> SimpleGraphIo {
         let mut tools = ToolRegistry::new();
         tools
             .register(gates.tool("k", |_| ToolOutput::text(SECRET)))
@@ -690,7 +690,7 @@ mod untracked {
         SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]))
     }
 
-    async fn start(text: &str, io: &SimpleGraphIo) -> Result<GraphRun, GraphError> {
+    pub(super) async fn start(text: &str, io: &SimpleGraphIo) -> Result<GraphRun, GraphError> {
         let flow = Flow::parse("test/u.toml", text).unwrap();
         GraphRun::start(flow, Map::new(), Limits::default(), io).await
     }
@@ -826,5 +826,90 @@ mod untracked {
                 "{err}"
             );
         }
+    }
+}
+
+mod stored {
+    use super::untracked::{io, start, FAN};
+    use serde_json::{json, Value};
+    use troupekit_graph::testing::GatedTool;
+    use troupekit_graph::{Flow, GraphError, GraphRun};
+
+    fn any_fan() -> Flow {
+        let b = "id = 'b'\nkind = 'tool'\ntool = 't'";
+        let c = "id = 'c'\nkind = 'tool'\ntool = 't'";
+        super::parse(&super::fan("", b, c, "id = 'j'\nkind = 'join'\nmode = 'any'")).unwrap()
+    }
+
+    fn drop_from_workflow(wf: &mut Value, id: &str) {
+        let nodes = wf["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"] != json!(id));
+        let edges = wf["edges"].as_array_mut().unwrap();
+        edges.retain(|e| e["from"] != json!(id) && e["to"] != json!(id));
+    }
+
+    fn drop_node(flow: &mut Value, id: &str) {
+        flow["kinds"].as_object_mut().unwrap().remove(id);
+        drop_from_workflow(&mut flow["workflow"], id);
+    }
+
+    #[test]
+    fn stored_flow_round_trips_through_its_check() {
+        let flow = any_fan();
+        let back: Flow = serde_json::from_value(serde_json::to_value(&flow).unwrap()).unwrap();
+        assert_eq!(back, flow);
+        let v1 = super::parse(&format!(
+            "{}{}{}",
+            super::head("a", ""),
+            super::nodes(&[super::TOOL_A, super::END]),
+            super::edges(&[("a", "e")])
+        ))
+        .unwrap();
+        let back: Flow = serde_json::from_value(serde_json::to_value(&v1).unwrap()).unwrap();
+        assert_eq!(back, v1);
+    }
+
+    #[test]
+    fn stored_flow_with_a_missing_or_stray_kind_is_refused() {
+        let good = serde_json::to_value(any_fan()).unwrap();
+        let mut missing = good.clone();
+        missing["kinds"].as_object_mut().unwrap().remove("c");
+        let e = serde_json::from_value::<Flow>(missing).unwrap_err().to_string();
+        assert!(e.contains("one kind per outline node"), "{e}");
+        let mut stray = good;
+        stray["kinds"]["zz"] = json!({"type": "end"});
+        let e = serde_json::from_value::<Flow>(stray).unwrap_err().to_string();
+        assert!(e.contains("one kind per outline node"), "{e}");
+    }
+
+    #[test]
+    fn stored_any_join_that_closes_no_fan_out_is_refused() {
+        let mut v = serde_json::to_value(any_fan()).unwrap();
+        drop_node(&mut v, "c");
+        let e = serde_json::from_value::<Flow>(v).unwrap_err().to_string();
+        assert!(e.contains("nodes.j"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_with_a_malformed_flow_fails_to_load() {
+        let gates = GatedTool::new();
+        let io = io(&gates);
+        let run = start(FAN, &io).await.unwrap();
+        let cp = run.checkpoint();
+        assert!(GraphRun::from_checkpoint(&cp).is_ok());
+
+        let mut bad = cp.clone();
+        drop_node(&mut bad.state["flow"], "f");
+        assert!(matches!(
+            GraphRun::from_checkpoint(&bad),
+            Err(GraphError::Checkpoint(_))
+        ));
+
+        let mut split = cp.clone();
+        drop_from_workflow(&mut split.state["workflow"], "f");
+        let Err(GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&split) else {
+            panic!("a workflow that differs from the flow must not load");
+        };
+        assert!(m.contains("differ"), "{m}");
     }
 }
