@@ -773,6 +773,26 @@ async fn kept_write_survives_human_answer_save_and_restart() {
     assert_eq!(state["y"], json!("yes"));
 }
 
+#[tokio::test]
+async fn edit_of_a_key_a_kept_result_writes_is_refused() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 2, 0), "a's result is kept");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let steps = run.steps();
+    let err = run.update_state("x", json!("edited"), None).unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Resume(m) if m.contains("node `a`") && m.contains("kept result")),
+        "{err}"
+    );
+    assert_eq!(run.steps(), steps, "a refused edit changes nothing");
+    run.update_state("seed", json!("edited"), None).unwrap();
+}
+
 const HUMAN_FIRST: &str = "name = 'first'\nstart = 's'\n[state]\nseed = 'string'\nok = 'bool'\nx = 'string'\ny = 'string'\nc = 'string?'\nd = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 's'\nwrites = 'c'\n[[nodes]]\nid = 'd'\nkind = 'tool'\ntool = 's'\nwrites = 'd'\n[[nodes]]\nid = 'jh'\nkind = 'join'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'h'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'h'\nto = 'c'\n[[edges]]\nfrom = 'h'\nto = 'd'\n[[edges]]\nfrom = 'c'\nto = 'jh'\n[[edges]]\nfrom = 'd'\nto = 'jh'\n[[edges]]\nfrom = 'jh'\nto = 'j'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
 
 #[tokio::test]

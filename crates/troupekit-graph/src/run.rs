@@ -858,8 +858,11 @@ impl GraphRun {
 
     /// Writes `value` to `key` between steps as node `as_node` would (its
     /// reducer applies): steps + 1, status queued; recovered branch results
-    /// stay pending. Refuses a finished run, a bad key or node, and a key an
-    /// answered approval saw or depends on. Returns `Resume` on a refusal.
+    /// stay pending and are applied as kept, even when they read the old
+    /// value. Refuses a finished run, a bad key or node, a key an answered
+    /// approval saw or depends on, and a key a pending kept result writes.
+    /// Load the run with `GraphRun::restore` so kept results are known.
+    /// Returns `Resume` on a refusal.
     pub fn update_state(
         &mut self,
         key: &str,
@@ -881,6 +884,11 @@ impl GraphRun {
         }
         if self.untracked(key) {
             return bad(format!("`{key}` is untracked; an edit would not be durable"));
+        }
+        if let Some(writer) = self.kept_writer_of(key) {
+            return bad(format!(
+                "`{key}` is written by node `{writer}`, whose kept result is still pending and would replace the edit; edit after the next step"
+            ));
         }
         if let Some(n) = self.workflow.nodes.iter().find(|n| {
             matches!(n.kind, NodeKind::Human { ask: Ask::Approval, .. })
@@ -919,6 +927,22 @@ impl GraphRun {
         self.state.insert(key.to_string(), value);
         self.queue();
         Ok(())
+    }
+
+    /// Returns the node of a kept result the next step applies that writes
+    /// `key`, through `writes` or `sets`. `None` when no kept result is
+    /// pending or none writes it.
+    fn kept_writer_of(&self, key: &str) -> Option<String> {
+        let marks = self.marks.as_ref().filter(|m| m.step == self.steps + 1)?;
+        marks
+            .done
+            .keys()
+            .map(|slot| slot.node.as_str())
+            .find(|id| {
+                let writes = self.workflow.node(id).is_some_and(|n| n.writes.as_deref() == Some(key));
+                writes || node_sets(self.flow.as_deref(), id).values().any(|k| k == key)
+            })
+            .map(str::to_string)
     }
 
     fn read_after_approval(&self, key: &str) -> Option<(String, String)> {
