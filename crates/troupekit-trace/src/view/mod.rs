@@ -7,7 +7,7 @@ mod parse;
 mod terminal;
 mod tree;
 
-pub use html::render_html;
+pub use html::{render_html, render_html_only};
 pub use terminal::{render_terminal, TermOptions};
 pub use tree::{FieldValue, Node, NodeKind, SpanTree};
 
