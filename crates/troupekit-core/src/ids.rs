@@ -29,27 +29,9 @@ impl std::fmt::Display for RunId {
     }
 }
 
-/// Parses the hyphenated UUID text that `Display` writes, so a host can
-/// keep a run id as text (a URL, a file, a job row) and read it back.
-/// Returns the uuid parse error for any other text.
-impl std::str::FromStr for RunId {
-    type Err = uuid::Error;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Uuid::parse_str(text).map(Self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn run_id_round_trips_through_text() {
-        let id = RunId::new();
-        assert_eq!(id.to_string().parse::<RunId>().unwrap(), id);
-        assert!("not-a-run".parse::<RunId>().is_err());
-    }
 
     #[test]
     fn ids_are_unique_and_time_ordered() {
