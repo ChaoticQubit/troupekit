@@ -309,3 +309,21 @@ page = "course/first-agent.md"
 n = 3
 starts = "println!("
 files = ["crates/troupekit/examples/course_first_agent.rs"]
+
+[[block]]
+page = "course/tools.md"
+n = 1
+starts = "/// Looks up the status of one order. Order numbers look like A-1001."
+files = ["crates/troupekit/examples/course_tools.rs"]
+
+[[block]]
+page = "course/tools.md"
+n = 2
+starts = "/// Returns the shipping cost in euros for a parcel of `grams` to `country`,"
+files = ["crates/troupekit/examples/course_tools.rs"]
+
+[[block]]
+page = "course/tools.md"
+n = 3
+starts = "/// You answer customer questions for a small online shop. Use the tools"
+files = ["crates/troupekit/examples/course_tools.rs"]

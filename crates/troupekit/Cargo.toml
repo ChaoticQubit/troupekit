@@ -72,6 +72,10 @@ required-features = ["kit"]
 name = "course_first_agent"
 required-features = ["kit"]
 
+[[example]]
+name = "course_tools"
+required-features = ["kit"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"
