@@ -38,10 +38,20 @@ feature_prefix() {
   if [ "$1" = troupekit-cli ]; then echo cli; else echo "example.$1"; fi
 }
 
+source_of() {
+  if [ "$1" = troupekit-cli ]; then
+    echo scripts/run-examples.sh
+  elif [ -f "crates/$1/examples/$2.rs" ]; then
+    echo "crates/$1/examples/$2.rs"
+  else
+    echo "crates/$1/examples/$2/main.rs"
+  fi
+}
+
 record() {
   [ -n "$results" ] || return 0
-  printf '{"feature":"%s.%s","test":"scripts/run-examples.sh %s/%s","source":"scripts/run-examples.sh","mode":"%s","status":"%s","duration_ms":%s,"cost_usd_micros":null}\n' \
-    "$(feature_prefix "$1")" "$2" "$1" "$2" "$3" "$4" "$5" >> "$results"
+  printf '{"feature":"%s.%s","test":"scripts/run-examples.sh %s/%s","source":"%s","mode":"%s","status":"%s","duration_ms":%s,"cost_usd_micros":null}\n' \
+    "$(feature_prefix "$1")" "$2" "$1" "$2" "$(source_of "$1" "$2")" "$3" "$4" "$5" >> "$results"
 }
 
 on_disk() {
