@@ -108,4 +108,4 @@ Breadth: at v0.14.26 its repository holds 101 model packages and 552 integration
 
 ## Where troupekit is different
 
-An agent run is checkpointed after every step without snapshot code, and a run checks its USD caps before every model call. Troupekit's own retrieval is smaller, hybrid search over its own index in the same SQLite file, with no external vector database until 2.0.
+With `Storage::sqlite` checkpoints, an agent run is checkpointed after every step without snapshot code, and a run checks the USD caps you set before every model call. Troupekit's own retrieval is smaller, hybrid search over its own index in the same SQLite file, with no external vector database until 2.0.

@@ -137,4 +137,4 @@ Scope. Its README lists 42 crates and 104 runnable examples ([README](https://gi
 
 ## Where troupekit is different
 
-Durability and money caps apply to every agent, not only to graphs or teams. The checkpoint store, the spend ledger, memory and the search index share one SQLite file, and a route policy moves each call between the device and the cloud.
+Durability and money caps work on every agent, not only on graphs or teams, once you set `Storage::sqlite` checkpoints and the limits. The checkpoint store, the spend ledger, memory and the search index share one SQLite file, and a route policy moves each call between the device and the cloud.

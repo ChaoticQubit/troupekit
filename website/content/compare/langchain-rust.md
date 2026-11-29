@@ -114,4 +114,4 @@ Ready-made integrations. Its examples cover Qdrant, pgvector, Milvus, Pinecone, 
 
 ## Where troupekit is different
 
-A killed run continues from its last step, a cap in money is checked before each call, and the model can run in the same process. Graph workflows are built in, where langchain-rust has sequential and router chains.
+With `Storage::sqlite` checkpoints a killed run continues from its last step, a cap in money you set is checked before each call, and the model can run in the same process. Graph workflows are built in, where langchain-rust has sequential and router chains.

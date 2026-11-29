@@ -138,4 +138,4 @@ Indexing. Its streaming pipelines chunk code with tree-sitter and write to Qdran
 
 ## Where troupekit is different
 
-A killed run continues in a new process from its last step without code of yours, and a USD cap is checked before every model call. The chat model itself can run on the device.
+With `Storage::sqlite` checkpoints, a killed run continues in a new process from its last step without code of yours, and a USD cap you set is checked before every model call. The chat model itself can run on the device.

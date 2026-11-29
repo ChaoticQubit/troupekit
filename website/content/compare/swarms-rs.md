@@ -112,4 +112,4 @@ Multi-agent shapes ready to use: a DAG of agents with conditional edges and cycl
 
 ## Where troupekit is different
 
-Runs are durable and capped in money, with tracing and evals built in, and the model can run on the device.
+With `Storage::sqlite` checkpoints and limits set, runs are durable and capped in money, with tracing and evals built in, and the model can run on the device.

@@ -123,4 +123,4 @@ Role-based crews out of the box, with delegation, sequential and hierarchical pr
 
 ## Where troupekit is different
 
-The checkpoint is per step rather than per task, so less work repeats after a kill, and a money cap is checked before every call. Tracing needs no account, and the model can run in the same process.
+With `Storage::sqlite` checkpoints, the checkpoint is per step rather than per task, so less work repeats after a kill, and a money cap you set is checked before every call. Tracing needs no account, and the model can run in the same process.
