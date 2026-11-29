@@ -431,5 +431,5 @@ jobs:
       - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239
         with:
           baseline-rev: ${{ steps.baseline.outputs.tag }}
-          exclude: troupekit-cli,troupekit-macros
+          exclude: troupekit-cli,troupekit-macros,xtask
           feature-group: default-features
