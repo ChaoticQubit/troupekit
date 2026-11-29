@@ -112,10 +112,11 @@ impl GatedTool {
         FnTool::new(name, move |args, ctx| {
             let (gates, reply, gate) = (gates.clone(), reply.clone(), gate.clone());
             async move {
-                gates.enter(&gate, ctx.idempotency_key);
+                let live = gates.enter(&gate, ctx.idempotency_key);
                 gates.wait(&gate).await;
-                gates.leave(&gate);
-                Ok(reply(args))
+                let out = reply(args);
+                live.finish();
+                Ok(out)
             }
         })
     }
@@ -143,10 +144,11 @@ impl GatedTool {
                 other => format!("{prefix}/{other}"),
             };
             async move {
-                gates.enter(&gate, ctx.idempotency_key);
+                let live = gates.enter(&gate, ctx.idempotency_key);
                 gates.wait(&gate).await;
-                gates.leave(&gate);
-                Ok(reply(args))
+                let out = reply(args);
+                live.finish();
+                Ok(out)
             }
         })
     }
@@ -197,21 +199,28 @@ impl GatedTool {
         g.calls.get(name).cloned().unwrap_or_default()
     }
 
-    fn enter(&self, name: &str, key: Option<String>) {
+    fn enter(&self, name: &str, key: Option<String>) -> Live {
         let mut g = self.gates.lock().expect("gates lock");
         g.calls.entry(name.to_string()).or_default().push(key);
         *g.in_flight.entry(name.to_string()).or_default() += 1;
         g.total += 1;
         g.peak = g.peak.max(g.total);
+        Live {
+            gates: self.clone(),
+            name: name.to_string(),
+            finished: false,
+        }
     }
 
-    fn leave(&self, name: &str) {
+    fn leave(&self, name: &str, finished: bool) {
         let mut g = self.gates.lock().expect("gates lock");
         let count = g.in_flight.get_mut(name).expect("a leaving call entered");
         assert!(*count > 0, "in-flight count never goes below zero");
         *count -= 1;
         g.total -= 1;
-        g.finished.push(name.to_string());
+        if finished {
+            g.finished.push(name.to_string());
+        }
     }
 
     async fn wait(&self, name: &str) {
@@ -224,6 +233,28 @@ impl GatedTool {
             Poll::Pending
         })
         .await
+    }
+}
+
+/// One gated call in flight, from `enter` until it is dropped: dropping
+/// it leaves the gate, so a call whose future is cancelled while it waits
+/// stops counting as in flight. Only `finish`, after the reply is
+/// computed, records the call as finished.
+struct Live {
+    gates: GatedTool,
+    name: String,
+    finished: bool,
+}
+
+impl Live {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.gates.leave(&self.name, self.finished);
     }
 }
 
@@ -329,8 +360,37 @@ mod tests {
     #[should_panic(expected = "in-flight count never goes below zero")]
     fn leaving_twice_trips() {
         let gates = GatedTool::new();
-        gates.enter("a", None);
-        gates.leave("a");
-        gates.leave("a");
+        drop(gates.enter("a", None));
+        gates.leave("a", true);
+    }
+
+    #[tokio::test]
+    async fn a_call_cancelled_while_it_waits_leaves_the_gate() {
+        use futures_util::FutureExt;
+        let gates = GatedTool::new();
+        let a = gates.tool("a", |_| ToolOutput::text("A"));
+        let ctx = ToolContext::default();
+        assert!(a.call(json!({}), &ctx).now_or_never().is_none(), "the gate is closed");
+        assert_eq!(gates.in_flight("a"), 0, "a dropped call is not in flight");
+        assert!(gates.finished().is_empty(), "a dropped call never finished");
+        assert_eq!(gates.calls("a").len(), 1, "the cancelled attempt is still a call");
+        gates.open("a");
+        assert_eq!(a.call(json!({}), &ctx).await.unwrap().content, "A");
+        assert_eq!(gates.max_in_flight(), 1, "the two calls never overlapped");
+        assert_eq!(gates.finished(), vec!["a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_sees_its_own_call_still_in_flight() {
+        let gates = GatedTool::new();
+        let seen = gates.clone();
+        let a = gates.tool("a", move |_| {
+            ToolOutput::text(format!("{} {}", seen.in_flight("a"), seen.finished().len()))
+        });
+        gates.open("a");
+        let out = a.call(json!({}), &ToolContext::default()).await.unwrap();
+        assert_eq!(out.content, "1 0");
+        assert_eq!(gates.in_flight("a"), 0);
+        assert_eq!(gates.finished(), vec!["a".to_string()]);
     }
 }

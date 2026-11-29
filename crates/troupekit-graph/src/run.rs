@@ -8,11 +8,11 @@ use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use troupekit_agent::{compile_output, AgentRun, AgentTool, DelegateSettings, DelegationTools, Budget, Limits, Persona, RunState, StepOutcome};
+use troupekit_core::error::CoreError;
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use std::collections::{BTreeMap, BTreeSet};
-use troupekit_core::error::CoreError;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_tools::{fence_untrusted, ToolContext, ToolError, ToolRegistry};
 
@@ -248,6 +248,32 @@ struct SeqRange {
 }
 
 const SEQ_NODE: &str = "#seq";
+
+/// The node name of the write a durable step keeps for each child run it
+/// makes at its start, so dropping that attempt also finds the child's
+/// writes: one per child, from branch `CHILD_BRANCH` up.
+const CHILD_NODE: &str = "#child";
+
+/// The first branch index of the `CHILD_NODE` writes, above every real
+/// branch and below the seq writes, which count down from `u32::MAX`.
+const CHILD_BRANCH: u32 = 1 << 31;
+
+/// The value of a `CHILD_NODE` write: the subflow node and the child
+/// count the child was made with, from which `restore` derives its id,
+/// so a write can only name a child this run would make; `restore` skips
+/// one that names any other.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MadeChild {
+    node: String,
+    nth: u64,
+}
+
+/// Returns the run id of the child that run `parent` makes at subflow
+/// node `node` with child count `nth`.
+fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:child:{nth}"))
+}
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
 
@@ -358,7 +384,8 @@ fn slots(branches: &[Branch]) -> Vec<Slot> {
 }
 
 /// A branch write as stored: the finished unit and the branch's slot
-/// beside the node id the store keeps. A plain `Finished` reads as the
+/// beside the node id the store keeps; a first-step write also carries
+/// the fingerprint of the flow that wrote it. A plain `Finished` reads as the
 /// first branch at its node, outside any map (a 0.5 pre-slot write).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -368,6 +395,8 @@ enum KeptWrite {
         item: Option<(String, usize)>,
         nth: usize,
         finished: Finished,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
     },
     Plain(Finished),
 }
@@ -406,6 +435,8 @@ pub struct GraphRun {
     parent: Option<(RunId, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovered: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    children: u64,
     #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
@@ -413,9 +444,15 @@ pub struct GraphRun {
     #[serde(skip)]
     reserve: Option<Reserve>,
     #[serde(skip)]
+    unread_kept: bool,
+    #[serde(skip)]
     registries: NodeTools,
     #[serde(skip)]
     scratch: Map<String, Value>,
+    #[serde(skip)]
+    gone: Vec<RunId>,
+    #[serde(skip)]
+    made: Vec<RunId>,
 }
 
 /// Per-node tool registries of agent nodes with delegates, by node id.
@@ -501,11 +538,15 @@ impl GraphRun {
             marks: None,
             merged: BTreeMap::new(),
             reserve: None,
+            unread_kept: false,
             registries: NodeTools::default(),
             scratch: Map::new(),
+            gone: Vec::new(),
+            made: Vec::new(),
             split: None,
             parent: None,
             recovered: Vec::new(),
+            children: 0,
         })
     }
 
@@ -548,7 +589,7 @@ impl GraphRun {
         if flow.budget_split() != BudgetSplit::default() {
             run.split = Some(flow.budget_split());
         }
-        if !flow.is_v1() {
+        if !flow.is_v1() || flow.budget_split() != BudgetSplit::default() {
             run.format = GRAPH_FORMAT_FLOW;
             run.flow = Some(Box::new(flow));
         }
@@ -556,7 +597,8 @@ impl GraphRun {
     }
 
     /// Returns the flow the run started with: the stored flow of a run
-    /// started from a flow with 0.5 features, else its workflow as a flow.
+    /// started from a flow with 0.5 features or a budget split other than
+    /// the default, else its workflow as a flow.
     /// It never changes.
     pub fn flow(&self) -> Flow {
         match &self.flow {
@@ -707,6 +749,8 @@ impl GraphRun {
                     .map_err(|e| bad(format!("node `{}`: {e}", b.node)))?;
             }
         }
+        loaded_shape(&run, 0).map_err(bad)?;
+        run.unread_kept = true;
         if let (GraphStatus::Failed { error }, None, None) = (&run.status, &run.stopped, run.failure) {
             run.failure = Some(Failure::of_error(error));
         }
@@ -788,6 +832,9 @@ impl GraphRun {
         self.recovered.clear();
         self.marks = None;
         self.reserve = None;
+        self.unread_kept = false;
+        self.gone.clear();
+        self.made.clear();
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -814,13 +861,61 @@ impl GraphRun {
 
     /// Returns the lowest step whose kept branch writes this run still reads
     /// on its next `restore`: the first carried step, else the next step.
-    /// After saving this run's checkpoint, pass it to `drop_branch_writes`;
-    /// every write below it is settled in the saved state.
+    /// After saving this run's checkpoint, pass it to `drop_branch_writes`,
+    /// and each pair of `child_writes` for its child runs; every write
+    /// below it is settled in the saved state.
     pub fn kept_writes_from(&self) -> u64 {
         let next = self.steps + 1;
         let from = self.recovered.first().copied().unwrap_or(next);
         assert!(from <= next, "carried steps precede the next step");
         from
+    }
+
+    /// Returns the fingerprint of this run's workflow and flow, which a
+    /// first-step kept write carries so a child made again from a changed
+    /// flow never applies it.
+    fn flow_print(&self) -> String {
+        let bytes = serde_json::to_vec(&(&self.workflow, &self.flow)).expect("a workflow and flow serialize");
+        format!("{:016x}", fnv1a64(&bytes))
+    }
+
+    /// Returns the child runs whose kept branch writes this run's saved
+    /// checkpoint settles, as `(run id, below)` pairs for
+    /// `drop_branch_writes`: every child run it holds, at any depth, below
+    /// that child's `kept_writes_from`, and every child run that left the
+    /// run during its last step, below `i64::MAX`, the highest step every
+    /// store accepts. After saving this run's checkpoint, drop each pair
+    /// beside this run's own writes.
+    pub fn child_writes(&self) -> Vec<(RunId, u64)> {
+        let mut out: Vec<(RunId, u64)> = self.gone.iter().map(|id| (*id, ALL_STEPS)).collect();
+        self.live_child_writes(&mut out);
+        out
+    }
+
+    /// Pushes `(run id, kept_writes_from)` for every child run this run
+    /// holds, and for their children, onto `out`.
+    fn live_child_writes(&self, out: &mut Vec<(RunId, u64)>) {
+        for b in &self.branches {
+            if let At::Flow { run } = &b.at {
+                out.push((run.run_id, run.kept_writes_from()));
+                run.live_child_writes(out);
+            }
+        }
+    }
+
+    /// Adds the run id of every child run this run holds, and of their
+    /// children, to `out`; with `departed`, also the child runs each of
+    /// them saw leave during its last step.
+    fn child_ids(&self, departed: bool, out: &mut BTreeSet<RunId>) {
+        for b in &self.branches {
+            if let At::Flow { run } = &b.at {
+                out.insert(run.run_id);
+                if departed {
+                    out.extend(run.gone.iter().copied());
+                }
+                run.child_ids(departed, out);
+            }
+        }
     }
 
     /// Walks the parent links of run `run_id` through the latest checkpoint
@@ -856,8 +951,11 @@ impl GraphRun {
 
     /// Writes `value` to `key` between steps as node `as_node` would (its
     /// reducer applies): steps + 1, status queued; recovered branch results
-    /// stay pending. Refuses a finished run, a bad key or node, and a key an
-    /// answered approval saw or depends on. Returns `Resume` on a refusal.
+    /// stay pending and are applied as kept, even when they read the old
+    /// value. Refuses a finished run, a bad key or node, a key an answered
+    /// approval saw or depends on, and a key a pending kept result writes.
+    /// Load the run with `GraphRun::restore` so kept results are known.
+    /// Returns `Resume` on a refusal.
     pub fn update_state(
         &mut self,
         key: &str,
@@ -880,6 +978,11 @@ impl GraphRun {
         if self.untracked(key) {
             return bad(format!("`{key}` is untracked; an edit would not be durable"));
         }
+        if let Some(writer) = self.kept_writer_of(key) {
+            return bad(format!(
+                "`{key}` is written by node `{writer}`, whose kept result is still pending and would replace the edit; edit after the next step"
+            ));
+        }
         if let Some(n) = self.workflow.nodes.iter().find(|n| {
             matches!(n.kind, NodeKind::Human { ask: Ask::Approval, .. })
                 && n.reads.iter().any(|r| r == key)
@@ -900,7 +1003,8 @@ impl GraphRun {
             let Some(node) = self.workflow.node(id) else {
                 return bad(format!("there is no node `{id}`"));
             };
-            if node.writes.as_deref() != Some(key) {
+            let sets = node_sets(self.flow.as_deref(), id).values().any(|k| k == key);
+            if node.writes.as_deref() != Some(key) && !sets {
                 return bad(format!("node `{id}` does not write `{key}`"));
             }
             if let Some(reducer) = self.reducer(key) {
@@ -916,6 +1020,22 @@ impl GraphRun {
         self.state.insert(key.to_string(), value);
         self.queue();
         Ok(())
+    }
+
+    /// Returns the node of a kept result the next step applies that writes
+    /// `key`, through `writes` or `sets`. `None` when no kept result is
+    /// pending or none writes it.
+    fn kept_writer_of(&self, key: &str) -> Option<String> {
+        let marks = self.marks.as_ref().filter(|m| m.step == self.steps + 1)?;
+        marks
+            .done
+            .keys()
+            .map(|slot| slot.node.as_str())
+            .find(|id| {
+                let writes = self.workflow.node(id).is_some_and(|n| n.writes.as_deref() == Some(key));
+                writes || node_sets(self.flow.as_deref(), id).values().any(|k| k == key)
+            })
+            .map(str::to_string)
     }
 
     fn read_after_approval(&self, key: &str) -> Option<(String, String)> {
@@ -1106,19 +1226,26 @@ impl GraphRun {
         self.limits.run.is_some() && split.unwrap_or_default() == BudgetSplit::Even
     }
 
+    /// Returns what the live spending branches may still spend: an even
+    /// share's rest, or for a branch that entered without a share (a run
+    /// from before even splits, or one switched from `Shared`) the rest of
+    /// its own run cap, all of the budget when it has none. Paused
+    /// branches are left out when `skip_paused` is set.
     fn unspent(&self, skip_paused: bool) -> u64 {
         self.branches
             .iter()
             .map(|b| match &b.at {
-                At::Agent { run, share: Some(s), .. } if !(skip_paused && b.budget_paused().is_some()) => {
-                    s.saturating_sub(run.usage().cost_usd_micros)
+                _ if skip_paused && b.budget_paused().is_some() => 0,
+                At::Agent { run, share, .. } => {
+                    let spent = run.usage().cost_usd_micros;
+                    share
+                        .or(run.limits().run)
+                        .map_or(u64::MAX, |cap| cap.saturating_sub(spent))
                 }
-                At::Flow { run } if !(skip_paused && b.budget_paused().is_some()) => {
-                    run.limits.run.map_or(0, |s| s.saturating_sub(run.usage().cost_usd_micros))
-                }
+                At::Flow { run } => run.limits.run.map_or(0, |s| s.saturating_sub(run.usage().cost_usd_micros)),
                 _ => 0,
             })
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     fn free(&self, skip_paused: bool) -> u64 {
@@ -1223,6 +1350,7 @@ impl GraphRun {
             .await?
             .ok_or_else(|| GraphError::Resume(format!("run {run_id} has no checkpoint")))?;
         let mut run = GraphRun::from_checkpoint(&cp)?;
+        run.unread_kept = false;
         let step = cp.step + 1;
         let mut sources = std::mem::take(&mut run.recovered);
         if sources.len() >= MAX_SEQ_RANGES || sources.windows(2).any(|w| w[0] >= w[1]) || sources.last().is_some_and(|s| *s >= step) {
@@ -1232,6 +1360,7 @@ impl GraphRun {
         let mut done = BTreeMap::new();
         let mut origins = Vec::new();
         let mut ranges: Vec<u64> = Vec::new();
+        let mut made = BTreeSet::new();
         for source in sources {
             let mut kept = BTreeMap::new();
             for w in store.branch_writes(run_id, source).await? {
@@ -1242,12 +1371,16 @@ impl GraphRun {
                     ranges.push(range.from);
                     continue;
                 }
-                let write: KeptWrite = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
-                let (item, nth, finished) = match write {
-                    KeptWrite::Slotted { item, nth, finished } => (item, nth, finished),
-                    KeptWrite::Plain(finished) => (None, 0, finished),
-                };
-                let slot = Slot { node: w.node().to_string(), item, nth };
+                if w.node() == CHILD_NODE {
+                    let child: MadeChild = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
+                    let subflow = matches!(run.flow_kind(&child.node), Some(FlowKind::Flow { .. }));
+                    let ahead = child.nth.checked_sub(run.children).is_some_and(|d| d < CHILD_STRIDE);
+                    if subflow && ahead {
+                        made.insert(child_id(run_id, &child.node, child.nth));
+                    }
+                    continue;
+                }
+                let (slot, finished, _) = decode_kept(&w).map_err(bad)?;
                 if kept.insert(index, (slot, finished)).is_some() {
                     return Err(bad("the branch has two writes".into()));
                 }
@@ -1276,7 +1409,83 @@ impl GraphRun {
         if !done.is_empty() {
             run.marks = Some(Marks { step, origins, done });
         }
+        run.made = made.into_iter().collect();
+        run.mark_children(store).await?;
         Ok(run)
+    }
+
+    /// Loads the kept branch writes of each child run this run holds, for
+    /// the child step it runs next, and the same for their children, so a
+    /// crash inside a durable child step never runs that child's finished
+    /// branches again. Returns the store or checkpoint error.
+    fn mark_children<'a>(
+        &'a mut self,
+        store: &'a dyn CheckpointStore,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>> {
+        Box::pin(async move {
+            for b in &mut self.branches {
+                let At::Flow { run: child } = &mut b.at else {
+                    continue;
+                };
+                mark_child(child, &b.node, store, false).await?;
+                child.mark_children(store).await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Restores run `run_id` as `restore` does, then drops every kept
+    /// branch result it would apply, for a run whose next `step_durable`
+    /// refuses a kept write with `GraphError::Checkpoint` on every attempt.
+    /// The dropped branches run again, with new idempotency keys, so their
+    /// side effects can repeat: the operator's choice over a stuck run.
+    /// The step moves on by one, so the dropped writes are never read
+    /// again; save the run, then `drop_branch_writes`. A queued run with
+    /// subflow nodes also moves on, and its child count skips ahead, so a
+    /// child its next step makes gets a new id and never reads a kept write
+    /// of a child the dropped attempt made, such as one from a changed
+    /// flow: that child runs again. The children the dropped attempt made
+    /// join `child_writes`, so the save drops their writes. Returns the run
+    /// and the node of each dropped parent result; the step stays put when
+    /// both are empty.
+    pub async fn restore_dropping_kept(
+        store: &dyn CheckpointStore,
+        run_id: RunId,
+    ) -> Result<(GraphRun, Vec<String>), GraphError> {
+        let mut run = GraphRun::restore(store, run_id).await?;
+        if matches!(run.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
+            return Ok((run, Vec::new()));
+        }
+        let queued = matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed);
+        let makes_children = queued
+            && run.workflow.nodes.iter().any(|n| matches!(run.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
+        let marks = run.marks.take();
+        if marks.is_none() && !makes_children {
+            return Ok((run, Vec::new()));
+        }
+        let next = run.steps + 1;
+        if makes_children {
+            run.children = run
+                .children
+                .checked_add(CHILD_STRIDE)
+                .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many child runs")))?;
+            run.gone = std::mem::take(&mut run.made);
+        }
+        let dropped: Vec<String> = match marks {
+            Some(m) => {
+                assert_eq!(m.step, next, "restore marks the step after the checkpoint");
+                m.done.into_keys().map(|slot| slot.node).collect()
+            }
+            None => Vec::new(),
+        };
+        if let Some(r) = run.reserve.as_mut().filter(|r| r.step == next) {
+            r.step += 1;
+        }
+        run.recovered.clear();
+        run.steps = next;
+        run.status = GraphStatus::Queued;
+        assert!(run.kept_writes_from() > next, "no dropped write is read again");
+        Ok((run, dropped))
     }
 
     async fn step_with(
@@ -1293,6 +1502,9 @@ impl GraphRun {
             GraphStatus::Running => unreachable!("a step never starts inside another"),
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
         }
+        self.unread_kept = false;
+        self.gone.clear();
+        self.made.clear();
         let marks = self.marks.take();
         let reserve = self.reserve.take();
         self.recovered.clear();
@@ -1327,7 +1539,15 @@ impl GraphRun {
         }
         self.failure = None;
         let marks = marks.filter(|m| m.step == self.steps);
-        let outcome = self.work(io, &em, store, marks).await?;
+        let mut seen = BTreeSet::new();
+        self.child_ids(true, &mut seen);
+        let mut outcome = self.work(io, &em, store, marks, &mut seen).await?;
+        let mut live = BTreeSet::new();
+        self.child_ids(false, &mut live);
+        self.gone = seen.difference(&live).copied().collect();
+        if let GraphOutcome::Failed(error) | GraphOutcome::RetryAt { error, .. } = &mut outcome {
+            *error = self.scrub(error);
+        }
         match &outcome {
             GraphOutcome::Continue | GraphOutcome::RetryAt { .. } => {
                 self.status = GraphStatus::Checkpointed
@@ -1366,12 +1586,20 @@ impl GraphRun {
         Ok(outcome)
     }
 
+    /// Moves the branch writes the next step would read past a step bump:
+    /// loaded marks move with their origins, and a run loaded with
+    /// `from_checkpoint`, which never read its writes, records the next
+    /// step as recovered so a later `restore` still reads it.
     fn carry_recovered(&mut self) {
         let next = self.steps + 1;
         if let Some(m) = self.marks.as_mut().filter(|m| m.step == next) {
             m.step += 1;
             self.recovered.clone_from(&m.origins);
+        } else if self.unread_kept {
+            assert!(self.recovered.last().is_none_or(|s| *s < next), "recovered steps precede the next step");
+            self.recovered.push(next);
         }
+        self.unread_kept = false;
         if let Some(r) = self.reserve.as_mut().filter(|r| r.step == next) {
             r.step += 1;
         }
@@ -1395,11 +1623,48 @@ impl GraphRun {
         em: &Emitter<'_>,
         store: Option<&dyn CheckpointStore>,
         marks: Option<Marks>,
+        seen: &mut BTreeSet<RunId>,
     ) -> Result<GraphOutcome, GraphError> {
         if self.steps > u64::from(self.workflow.max_steps) {
             return Ok(GraphOutcome::Failed(format!("max_steps {} reached", self.workflow.max_steps)));
         }
-        match self.settle(io).await {
+        let had: BTreeSet<RunId> = self
+            .branches
+            .iter()
+            .filter_map(|b| match &b.at {
+                At::Flow { run } => Some(run.run_id),
+                _ => None,
+            })
+            .collect();
+        let base = self.children;
+        let settled = self.settle(io).await;
+        self.child_ids(true, seen);
+        if let (Ok(false), Some(store)) = (&settled, store) {
+            let (run_id, step, made) = (self.run_id, self.steps, base..self.children);
+            for b in &mut self.branches {
+                if let At::Flow { run: child } = &mut b.at {
+                    if had.contains(&child.run_id) {
+                        continue;
+                    }
+                    let nth = made
+                        .clone()
+                        .find(|n| child_id(run_id, &b.node, *n) == child.run_id)
+                        .expect("a child the settle made has an id from its count");
+                    let offset = u32::try_from(nth - base).ok().and_then(|o| CHILD_BRANCH.checked_add(o));
+                    let branch = offset.ok_or_else(|| GraphError::Checkpoint(format!("step {step} made too many child runs")))?;
+                    let value = serde_json::to_value(MadeChild { node: b.node.clone(), nth }).expect("a child write serializes");
+                    let _kept = store
+                        .save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value))
+                        .await
+                        .map_err(|e| match e {
+                            CoreError::Conflict { expected, actual } if expected == actual => other_child(child.run_id, &b.node),
+                            e => GraphError::Store(e),
+                        })?;
+                    mark_child(child, &b.node, store, true).await?;
+                }
+            }
+        }
+        match settled {
             Err(e) => return Ok(GraphOutcome::Failed(e)),
             Ok(true) => return Ok(GraphOutcome::Done(self.state.clone())),
             Ok(false) => {}
@@ -1413,8 +1678,9 @@ impl GraphRun {
         };
         let (results, failed_save) = self.run_branches(io, em, store, done).await;
         if let Some(e) = failed_save {
-            return Err(GraphError::Store(e));
+            return Err(e);
         }
+        self.child_ids(true, seen);
         Ok(self.apply(io, results).await)
     }
 
@@ -1450,6 +1716,9 @@ impl GraphRun {
                     }
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
+                    if kept.run_id == current.run_id && (kept.workflow != current.workflow || kept.flow != current.flow) {
+                        return Err(changed_flow(current.run_id, &node));
+                    }
                     let same = kept.status != GraphStatus::Running
                         && kept.run_id == current.run_id
                         && kept.steps >= current.steps
@@ -1654,6 +1923,9 @@ impl GraphRun {
             Some(Value::String(v)) => v.clone(),
             Some(Value::Bool(v)) => v.to_string(),
             Some(Value::Null) | None => return Err(format!("reads `{on}`, which is not set")),
+            Some(other) if self.untracked(on) => {
+                return Err(format!("`{on}` is not a string, enum or bool: {}", crate::flow::shape(other)))
+            }
             Some(other) => return Err(format!("`{on}` is not a string, enum or bool: {other}")),
         };
         self.workflow
@@ -1953,7 +2225,7 @@ impl GraphRun {
         em: &Emitter<'_>,
         store: Option<&dyn CheckpointStore>,
         mut done: BTreeMap<usize, Finished>,
-    ) -> (Vec<Work>, Option<CoreError>) {
+    ) -> (Vec<Work>, Option<GraphError>) {
         let workers = self.workers();
         let live = slots(&self.branches);
         let merged = (!self.scratch.is_empty()).then(|| {
@@ -1965,7 +2237,10 @@ impl GraphRun {
         let state = merged.as_ref().unwrap_or(&self.state);
         let regs = &self.registries.0;
         let untracked: &[String] = self.flow.as_ref().map_or(&[], |f| f.untracked());
+        let print = (store.is_some() && self.steps == 1).then(|| self.flow_print());
+        let print = print.as_ref();
         let flow = self.flow.as_deref();
+        let keep = store.is_some();
         let futures = self
             .branches
             .iter_mut()
@@ -1984,8 +2259,14 @@ impl GraphRun {
                     let node = wf.node(&b.node).expect("branches sit at workflow nodes");
                     let (work, finished) = match (&mut b.at, &node.kind) {
                         (At::Flow { run }, _) => {
-                            let out = Box::pin(run.step(io)).await;
-                            let finished = FlowDone::of(&out).map(|outcome| Finished::Flow {
+                            let out = match store {
+                                Some(store) => match Box::pin(run.step_with(io, Some(store))).await {
+                                    Ok(out) => out,
+                                    Err(e) => return (Work::Idle, Some(e)),
+                                },
+                                None => Box::pin(run.step(io)).await,
+                            };
+                            let finished = FlowDone::of(&out).filter(|_| keep).map(|outcome| Finished::Flow {
                                 run: run.clone(),
                                 outcome,
                             });
@@ -1994,7 +2275,7 @@ impl GraphRun {
                         (At::Agent { run, .. }, NodeKind::Agent { persona, .. }) => {
                             let nio = NodeIo::new(em, &node.id, persona).with_tools(regs.get(&node.id).map(|r| r.as_ref()));
                             let outcome = run.step(&nio).await;
-                            let finished = AgentDone::of(&outcome).map(|outcome| Finished::Agent {
+                            let finished = AgentDone::of(&outcome).filter(|_| keep).map(|outcome| Finished::Agent {
                                 run: run.clone(),
                                 outcome,
                             });
@@ -2004,7 +2285,7 @@ impl GraphRun {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index);
                             let result = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx).await;
-                            let finished = result.as_ref().ok().map(|output| Finished::Tool {
+                            let finished = result.as_ref().ok().filter(|_| keep).map(|output| Finished::Tool {
                                 output: output.clone(),
                             });
                             (Work::Tool(result), finished)
@@ -2021,10 +2302,11 @@ impl GraphRun {
                         item: slot.item,
                         nth: slot.nth,
                         finished,
+                        flow: print.cloned(),
                     };
                     let value = serde_json::to_value(&write).expect("a finished unit serializes");
                     let saved = store.save_branch(run_id, step, BranchWrite::new(branch, &node.id, value)).await;
-                    (work, saved.err())
+                    (work, saved.err().map(GraphError::Store))
                 }
             });
         let results = join_all(futures).await;
@@ -2081,11 +2363,7 @@ impl GraphRun {
         if self.branches[branch].item.is_some() {
             let errs = self.workflow.check_value(key, &value);
             if !errs.is_empty() {
-                return Err(format!(
-                    "node `{}`: output does not match `{key}`: {}",
-                    node.id,
-                    errs.join("; ")
-                ));
+                return Err(self.mismatch(&node.id, key, &errs));
             }
             let item = self.branches[branch].item.as_mut().expect("checked above");
             item.result = Some(value);
@@ -2102,11 +2380,7 @@ impl GraphRun {
         }
         let errs = self.workflow.check_value(key, &value);
         if !errs.is_empty() {
-            return Err(format!(
-                "node `{}`: output does not match `{key}`: {}",
-                node.id,
-                errs.join("; ")
-            ));
+            return Err(self.mismatch(&node.id, key, &errs));
         }
         if self.untracked(key) {
             self.scratch.insert(key.to_string(), value);
@@ -2114,6 +2388,32 @@ impl GraphRun {
             self.state.insert(key.to_string(), value);
         }
         Ok(())
+    }
+
+    /// Describes an output of node `id` that does not fit `key`. Schema
+    /// errors quote the value, so for an untracked key the text names only
+    /// the key: the failure reason is checkpointed. Returns the text.
+    fn mismatch(&self, id: &str, key: &str, errs: &[String]) -> String {
+        if self.untracked(key) {
+            return format!("node `{id}`: output for untracked key `{key}` does not match its schema");
+        }
+        format!("node `{id}`: output does not match `{key}`: {}", errs.join("; "))
+    }
+
+    /// Replaces every untracked value held in memory with `[untracked]` in
+    /// `text`, as a string and as JSON, so a tool or condition error that
+    /// echoes one never reaches a checkpoint. Returns the scrubbed text.
+    fn scrub(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for v in self.scratch.values().filter(|v| !v.is_null()) {
+            let json = v.to_string();
+            for form in [v.as_str(), Some(json.as_str())].into_iter().flatten() {
+                if !form.is_empty() {
+                    out = out.replace(form, "[untracked]");
+                }
+            }
+        }
+        out
     }
 
     fn untracked(&self, key: &str) -> bool {
@@ -2234,7 +2534,8 @@ impl GraphRun {
                         None => node_limits(&self.limits, self.usage().cost_usd_micros, None, None),
                     };
                     let mut child = GraphRun::start_child(child, input, limits, io).await.map_err(|e| fail(e.to_string()))?;
-                    child.run_id = RunId::derived(self.run_id, &format!("{}:{}:{i}", node.id, self.steps));
+                    child.run_id = child_id(self.run_id, &node.id, self.children);
+                    self.children = self.children.checked_add(1).ok_or_else(|| fail("the run made too many child runs".into()))?;
                     self.branches[i].at = At::Flow { run: Box::new(child) };
                     changed = true;
                     continue;
@@ -2593,6 +2894,124 @@ fn check_children<'a>(
         }
         Ok(())
     })
+}
+
+/// Checks the graph a loaded run walks, and every child run it holds:
+/// a stored flow passed its own check on load, so it must match the run's
+/// workflow and be one this engine runs; a 0.1 run's workflow gets the
+/// check `Flow::parse` gives it. `depth` counts subflow levels. Returns the
+/// first problem, so a malformed checkpoint fails to load instead of
+/// panicking a later step.
+fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
+    if depth > MAX_SUBFLOW_DEPTH {
+        return Err(format!("subflows nest deeper than {MAX_SUBFLOW_DEPTH}"));
+    }
+    match &run.flow {
+        Some(flow) => {
+            if flow.workflow() != &run.workflow {
+                return Err("the stored flow and workflow differ".into());
+            }
+            if let Some(feature) = unsupported(flow) {
+                return Err(format!("{feature} is not run by this engine yet"));
+            }
+            if let Some(m) = untracked_misuse(flow) {
+                return Err(m);
+            }
+        }
+        None => Flow::check_stored_workflow(&run.workflow)?,
+    }
+    for b in &run.branches {
+        if run.workflow.node(&b.node).is_none() {
+            return Err(format!("a branch sits at unknown node `{}`", b.node));
+        }
+        if let At::Flow { run: child } = &b.at {
+            loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether count `n` is zero, so a run that never made a child run
+/// serializes as before child counts existed.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How far `restore_dropping_kept` moves the child count, so every child
+/// id the next step makes is new: far more children than one step makes.
+const CHILD_STRIDE: u64 = 1 << 32;
+
+/// The `below` bound that drops every kept write of a run: `i64::MAX`,
+/// the largest step a SQL store holds, far above any `max_steps`.
+const ALL_STEPS: u64 = i64::MAX.unsigned_abs();
+
+/// Loads the kept branch writes of child run `child`, held at parent node
+/// `node`, for the child step it runs next, as its marks, so a crash
+/// inside that durable child step never runs its finished branches again.
+/// With `made`, the child was just made from the flow source, so a write
+/// stamped by another flow is refused rather than applied or re-run.
+/// Returns the store or checkpoint error.
+async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStore, made: bool) -> Result<(), GraphError> {
+    let step = child.steps + 1;
+    let print = made.then(|| child.flow_print());
+    let mut kept = BTreeMap::new();
+    for w in store.branch_writes(child.run_id, step).await? {
+        if w.node() == SEQ_NODE || w.node() == CHILD_NODE {
+            continue;
+        }
+        let bad = |m: String| GraphError::Checkpoint(format!("branch write {} of child step {step} of node `{node}`: {m}", w.branch()));
+        let (slot, finished, flow) = decode_kept(&w).map_err(bad)?;
+        if let (Some(now), Some(then)) = (&print, &flow) {
+            if now != then {
+                return Err(changed_flow(child.run_id, node));
+            }
+        }
+        if kept.insert(w.branch(), (slot, finished)).is_some() {
+            return Err(bad("the branch has two writes".into()));
+        }
+    }
+    if !kept.is_empty() {
+        let done: BTreeMap<Slot, Finished> = kept.into_values().collect();
+        child.marks = Some(Marks { step, origins: vec![step], done });
+    }
+    Ok(())
+}
+
+/// Reads one kept branch write `w`: the slot of the branch it belongs to
+/// and its finished unit. Returns the decode error as text.
+fn decode_kept(w: &BranchWrite) -> Result<(Slot, Finished, Option<String>), String> {
+    let write: KeptWrite = serde_json::from_value(w.write().clone()).map_err(|e| e.to_string())?;
+    let (item, nth, finished, flow) = match write {
+        KeptWrite::Slotted { item, nth, finished, flow } => (item, nth, finished, flow),
+        KeptWrite::Plain(finished) => (None, 0, finished, None),
+    };
+    Ok((Slot { node: w.node().to_string(), item, nth }, finished, flow))
+}
+
+/// Returns the 64-bit FNV-1a hash of `bytes`, stable across builds and
+/// platforms. Input: the bytes. Output: the hash.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The error for child run `child` at parent node `node` when the kept
+/// attempt of the same step made a different child in its place, so the
+/// routing changed since: never a quiet retry, which could spend again.
+fn other_child(child: RunId, node: &str) -> GraphError {
+    GraphError::Checkpoint(format!(
+        "child run {child} at node `{node}`: the kept attempt of this step made a different child here, so its routing changed since; restore what it routed on and run the step again, or drop the run's kept writes, which runs the child again"
+    ))
+}
+
+/// The error for a kept write of child run `child` at parent node `node`
+/// made by a flow other than the one the child runs now. Names the run,
+/// the node and both ways out.
+fn changed_flow(child: RunId, node: &str) -> GraphError {
+    GraphError::Checkpoint(format!(
+        "child run {child} at node `{node}`: its flow changed since its kept write; restore that flow and run the step again, or drop the run's kept writes, which runs the child again"
+    ))
 }
 
 fn untracked_misuse(flow: &Flow) -> Option<String> {
@@ -2955,6 +3374,43 @@ mod tests {
                 to: "e".into(),
                 when: Some("x".into()),
             });
+        }
+
+        async fn unshared_agent(io: &SimpleGraphIo, run_cap: Option<u64>) -> Branch {
+            let persona = io.persona("writer").await.unwrap();
+            let limits = Limits {
+                run: run_cap,
+                ..Limits::default()
+            };
+            let input = vec![Message::text(Role::User, "Go.")];
+            let run = AgentRun::new(&persona, input, limits, io.agent()).await.unwrap();
+            branch(
+                "a",
+                At::Agent {
+                    run: Box::new(run),
+                    call_cap: None,
+                    run_cap: None,
+                    share: None,
+                },
+                None,
+            )
+        }
+
+        #[tokio::test]
+        async fn even_split_reserves_what_an_unshared_branch_may_still_spend() {
+            let cap = Limits {
+                run: Some(1_000),
+                ..Limits::default()
+            };
+            let (run, io) = started(FORK, cap).await;
+            let mut run = run.with_budget_split(BudgetSplit::Even);
+            run.branches = vec![unshared_agent(&io, Some(600)).await];
+            assert_eq!(run.unspent(false), 600, "the old branch keeps its run cap");
+            assert_eq!(run.free(false), 400, "an entering branch splits only the rest");
+            let mut entering = 1;
+            assert_eq!(run.share(&mut entering), Some(400));
+            run.branches = vec![unshared_agent(&io, None).await];
+            assert_eq!(run.free(false), 0, "an uncapped branch may spend all of the budget");
         }
 
         #[tokio::test]

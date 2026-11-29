@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 /// Errors from core types and storage backends.
 /// Covers bad input, optimistic-lock conflicts, vector dimension mismatches,
-/// missing records and backend failures; each variant carries its detail.
+/// missing records, values above a store's size or depth caps (`TooLarge`,
+/// never fixed by a retry) and backend failures; each variant carries its
+/// detail.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CoreError {
     #[error("invalid message: {0}")]
@@ -15,6 +17,8 @@ pub enum CoreError {
     NotFound(String),
     #[error("store error: {0}")]
     Store(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
 }
 
 /// Kind of a failed model or provider call.

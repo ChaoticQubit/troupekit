@@ -62,12 +62,12 @@ fn fits_depth(value: &Value, levels_left: usize) -> bool {
 
 /// Refuses JSON the read path could not decode because it nests too
 /// deep. Input: the value and what it is, for the message. Output: `Ok`
-/// when it fits, `CoreError::Store` naming the limit otherwise.
+/// when it fits, `CoreError::TooLarge` naming the limit otherwise.
 fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
     if fits_depth(value, STATE_DEPTH_MAX) {
         return Ok(());
     }
-    Err(CoreError::Store(format!(
+    Err(CoreError::TooLarge(format!(
         "{what} nests deeper than {STATE_DEPTH_MAX} levels"
     )))
 }
@@ -109,10 +109,10 @@ fn parse_run_id(text: String, column: &str) -> Result<RunId, CoreError> {
 
 /// Refuses a list longer than `max` rows, read with `LIMIT max + 1`.
 /// Input: the rows read, the cap and what they are. Output: `Ok` when
-/// the list fits, `CoreError::Store` naming `max_history_steps` otherwise.
+/// the list fits, `CoreError::TooLarge` naming `max_history_steps` otherwise.
 fn check_rows<T>(rows: &[T], max: u64, what: &str) -> Result<(), CoreError> {
     if rows.len() as u64 > max {
-        return Err(CoreError::Store(format!(
+        return Err(CoreError::TooLarge(format!(
             "{what} has more than max_history_steps {max} rows"
         )));
     }
@@ -136,7 +136,7 @@ impl CheckpointStore for SqliteStore {
             .map_err(|e| CoreError::Store(format!("cannot encode checkpoint state: {e}")))?;
         let max = self.limits().state_bytes_max;
         if bytes.len() as u64 > max {
-            return Err(CoreError::Store(format!(
+            return Err(CoreError::TooLarge(format!(
                 "checkpoint state is {} bytes, above max_state_bytes {max}",
                 bytes.len()
             )));
@@ -199,7 +199,7 @@ impl CheckpointStore for SqliteStore {
                 .map_err(db)?;
             let count = from_sql_int("count", count)?;
             if count > max {
-                return Err(CoreError::Store(format!(
+                return Err(CoreError::TooLarge(format!(
                     "run has {count} kept steps, above max_history_steps {max}"
                 )));
             }
@@ -221,6 +221,25 @@ impl CheckpointStore for SqliteStore {
             assert_eq!(out.len() as u64, count);
             assert!(out.windows(2).all(|w| w[0].step < w[1].step));
             Ok(out)
+        })
+        .await
+    }
+
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        let run = run_id.to_string();
+        let step_sql = to_sql_int("step", step)?;
+        self.call(move |conn| {
+            let bytes: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT state_json FROM checkpoint WHERE run_id = ?1 AND step = ?2",
+                    params![run, step_sql],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            bytes
+                .map(|b| row_checkpoint(run_id, step_sql, &b))
+                .transpose()
         })
         .await
     }
@@ -261,7 +280,7 @@ impl CheckpointStore for SqliteStore {
         let max = self.limits().branch_write_bytes();
         let size = bytes.len() as u64 + write.node().len() as u64;
         if size > max {
-            return Err(CoreError::Store(format!(
+            return Err(CoreError::TooLarge(format!(
                 "branch write is {size} bytes, above max_branch_write_bytes {max}"
             )));
         }
@@ -521,7 +540,7 @@ impl BlobStore for SqliteStore {
     async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
         let max = self.limits().blob_bytes_max;
         if bytes.len() as u64 > max {
-            return Err(CoreError::Store(format!(
+            return Err(CoreError::TooLarge(format!(
                 "blob is {} bytes, above max_blob_bytes {max}",
                 bytes.len()
             )));

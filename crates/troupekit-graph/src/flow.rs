@@ -3,6 +3,7 @@ use crate::flow_check::{self, FlowFile};
 use crate::workflow::{Ask, NodeKind, Workflow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use troupekit_agent::dsl::Call;
 use troupekit_agent::persona::toml_error;
@@ -111,11 +112,15 @@ impl Reducer {
                 match self {
                     Reducer::Sum => sum(values.iter().map(|(_, v)| *v)),
                     _ => {
-                        let better =
-                            |a: f64, b: f64| if self == Reducer::Min { b < a } else { b > a };
                         let mut best = values[0].1;
                         for (_, v) in &values[1..] {
-                            if better(num(best), num(v)) {
+                            let order = compare(v, best);
+                            let better = if self == Reducer::Min {
+                                order == Ordering::Less
+                            } else {
+                                order == Ordering::Greater
+                            };
+                            if better {
                                 best = v;
                             }
                         }
@@ -152,11 +157,31 @@ fn num(v: &Value) -> f64 {
         .expect("reducer values are checked to be numbers")
 }
 
+/// Returns `v` as an exact integer when JSON holds it as a signed or
+/// unsigned 64-bit integer, widened so both kinds compare and add without
+/// rounding. `None` for a float.
+fn int(v: &Value) -> Option<i128> {
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+}
+
+/// Orders two checked numbers: exactly when both are integers, else as
+/// `f64`. Returns the ordering of `a` against `b`, `Equal` for a tie or
+/// an unordered pair.
+fn compare(a: &Value, b: &Value) -> Ordering {
+    match (int(a), int(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => num(a).partial_cmp(&num(b)).unwrap_or(Ordering::Equal),
+    }
+}
+
 fn sum<'v>(values: impl Iterator<Item = &'v Value> + Clone) -> Result<Value, String> {
-    if values.clone().all(|v| v.as_i64().is_some()) {
+    if values.clone().all(|v| int(v).is_some()) {
         let total = values
-            .map(|v| v.as_i64().expect("checked integer"))
-            .try_fold(0i64, i64::checked_add)
+            .map(|v| int(v).expect("checked integer"))
+            .try_fold(0i128, i128::checked_add)
+            .and_then(|t| i64::try_from(t).ok())
             .ok_or("`sum` overflows a 64-bit integer")?;
         return Ok(Value::from(total));
     }
@@ -293,6 +318,7 @@ impl FlowKind {
 /// budget split. Plain data, so a graph run keeps a snapshot of it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "FlowParts")]
 pub struct Flow {
     workflow: Workflow,
     kinds: BTreeMap<String, FlowKind>,
@@ -300,6 +326,44 @@ pub struct Flow {
     untracked: Vec<String>,
     budget_split: BudgetSplit,
     nested: bool,
+}
+
+/// The serialized fields of a `Flow` before they are checked again. A
+/// stored flow comes from a checkpoint anyone with store access can
+/// write, so it is validated like a parsed one before the engine walks it.
+#[derive(Deserialize)]
+struct FlowParts {
+    workflow: Workflow,
+    kinds: BTreeMap<String, FlowKind>,
+    reducers: BTreeMap<String, Reducer>,
+    untracked: Vec<String>,
+    budget_split: BudgetSplit,
+    nested: bool,
+}
+
+impl TryFrom<FlowParts> for Flow {
+    type Error = String;
+
+    /// Rebuilds a flow from stored `parts`: one kind per outline node, then
+    /// the 0.1 workflow check for a 0.1 flow or the flow graph check.
+    /// Returns the flow, or the first problem.
+    fn try_from(parts: FlowParts) -> Result<Flow, String> {
+        flow_check::recheck(
+            &parts.workflow,
+            &parts.kinds,
+            &parts.reducers,
+            &parts.untracked,
+            parts.nested,
+        )?;
+        Ok(Flow::from_parts(
+            parts.workflow,
+            parts.kinds,
+            parts.reducers,
+            parts.untracked,
+            parts.budget_split,
+            parts.nested,
+        ))
+    }
 }
 
 impl Flow {
@@ -352,6 +416,18 @@ impl Flow {
             budget_split,
             nested,
         }
+    }
+
+    /// Checks a 0.1 workflow kept in a checkpoint as `Flow::parse` would
+    /// have accepted it: the 0.1 graph check, else the flow graph check.
+    /// Returns the first problem.
+    pub(crate) fn check_stored_workflow(workflow: &Workflow) -> Result<(), String> {
+        let kinds: BTreeMap<String, FlowKind> = workflow
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), FlowKind::from_v1(&n.kind)))
+            .collect();
+        flow_check::recheck(workflow, &kinds, &BTreeMap::new(), &[], false)
     }
 
     /// Returns the outline workflow: same name, start, caps, state, node
@@ -602,6 +678,32 @@ to = "done"
                 .unwrap(),
             json!(2)
         );
+    }
+
+    #[test]
+    fn min_and_max_compare_large_integers_exactly() {
+        use serde_json::json;
+        let (a, b) = (9_007_199_254_740_992_i64, 9_007_199_254_740_993_i64);
+        let w = writes(&[(0, json!(a)), (1, json!(b))]);
+        assert_eq!(Reducer::Max.reduce(None, &w).unwrap(), json!(b));
+        let w = writes(&[(0, json!(b)), (1, json!(a))]);
+        assert_eq!(Reducer::Min.reduce(None, &w).unwrap(), json!(a));
+        let w = writes(&[(0, json!(u64::MAX - 1)), (1, json!(u64::MAX))]);
+        assert_eq!(Reducer::Max.reduce(None, &w).unwrap(), json!(u64::MAX));
+        let w = writes(&[(0, json!(a)), (1, json!(a))]);
+        assert_eq!(Reducer::Max.reduce(None, &w).unwrap(), json!(a));
+    }
+
+    #[test]
+    fn sum_adds_unsigned_integers_exactly() {
+        use serde_json::json;
+        let w = writes(&[(0, json!(9_223_372_036_854_775_808_u64)), (1, json!(-2))]);
+        assert_eq!(
+            Reducer::Sum.reduce(None, &w).unwrap(),
+            json!(9_223_372_036_854_775_806_i64)
+        );
+        let w = writes(&[(0, json!(u64::MAX)), (1, json!(1))]);
+        assert!(Reducer::Sum.reduce(None, &w).unwrap_err().contains("overflows"));
     }
 
     #[test]

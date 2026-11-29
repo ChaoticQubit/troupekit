@@ -467,6 +467,13 @@ async fn edit_state_cannot_change_a_key_set_before_approval() {
     tools
         .register(gates.tool("t2", |_| ToolOutput::text("two")))
         .unwrap();
+    let io = writer_io(tools);
+    let mut run = answered(SETS_BEFORE, json!({"ok": true, "x": "approved"}), &io).await;
+    let err = run.update_state("x", json!("edited"), None).unwrap_err();
+    refused_for(err, "x", "pay");
+}
+
+fn writer_io(tools: ToolRegistry) -> SimpleGraphIo {
     let model = Arc::new(troupekit_graph::testing::FnModel::new("fake/m", |_| {
         troupekit_graph::testing::text_reply(r#"{"x": "set"}"#, 10)
     }));
@@ -484,11 +491,26 @@ async fn edit_state_cannot_change_a_key_set_before_approval() {
             "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n".to_string(),
         )],
     ))]);
-    let io = SimpleGraphIo::new(
+    SimpleGraphIo::new(
         Arc::new(SimpleIo::new(tools).with_model("fake/m", model, price)),
         personas,
+    )
+}
+
+const SETS_ONLY: &str = "name = 'set'\nstart = 'w'\n[state]\nx = 'string?'\ny = 'string?'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Pick.'\nfields = { x = 'string' }\nsets = { x = 'x' }\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'w'\nto = 'e'\n";
+
+#[tokio::test]
+async fn edit_state_as_a_node_accepts_a_key_it_sets() {
+    let io = writer_io(ToolRegistry::new());
+    let flow = Flow::parse("test/set.toml", SETS_ONLY).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    run.update_state("x", json!("edited"), Some("w")).unwrap();
+    assert_eq!(run.state()["x"], json!("edited"));
+    let err = run.update_state("y", json!("no"), Some("w")).unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Resume(m) if m.contains("does not write `y`")),
+        "{err}"
     );
-    let mut run = answered(SETS_BEFORE, json!({"ok": true, "x": "approved"}), &io).await;
-    let err = run.update_state("x", json!("edited"), None).unwrap_err();
-    refused_for(err, "x", "pay");
 }

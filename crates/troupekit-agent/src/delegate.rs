@@ -34,6 +34,70 @@ const STEPS_SLACK: u64 = 8;
 
 static ACTIVE: Mutex<BTreeMap<RunId, u32>> = Mutex::new(BTreeMap::new());
 
+static SPEND: Mutex<BTreeMap<RunId, Spent>> = Mutex::new(BTreeMap::new());
+
+/// What one caller run's tool step lets each member run spend, and what
+/// its member runs spent so far.
+struct Spent {
+    share: Option<u64>,
+    micros: u64,
+}
+
+/// A caller run's tool step, open while its tool calls run. `ToolContext`
+/// carries only the caller's run id, so this process-wide table is how a
+/// member run learns the caller's remaining run budget: each member is
+/// capped at `share` and charges its spend here, and the caller adds the
+/// total to its own usage when the step ends. While one step of a run id
+/// is open, a second open of the same id shares it and closes to zero.
+pub(crate) struct MemberSpend {
+    run: RunId,
+    owner: bool,
+}
+
+impl MemberSpend {
+    /// Opens the tool step of run `run`, whose member runs may each spend
+    /// at most `share` micros (`None`: no run cap). Returns the guard.
+    pub(crate) fn open(run: RunId, share: Option<u64>) -> MemberSpend {
+        let mut table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
+        let owner = !table.contains_key(&run);
+        if owner {
+            table.insert(run, Spent { share, micros: 0 });
+        }
+        MemberSpend { run, owner }
+    }
+
+    /// Closes the step. Returns what its member runs spent, in micros.
+    pub(crate) fn close(self) -> u64 {
+        if !self.owner {
+            return 0;
+        }
+        let table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
+        table.get(&self.run).map_or(0, |s| s.micros)
+    }
+
+    fn share_of(caller: Option<RunId>) -> Option<u64> {
+        let table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
+        caller.and_then(|c| table.get(&c)).and_then(|s| s.share)
+    }
+
+    fn charge(caller: Option<RunId>, micros: u64) {
+        let mut table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = caller.and_then(|c| table.get_mut(&c)) {
+            s.micros = s.micros.saturating_add(micros);
+        }
+    }
+}
+
+impl Drop for MemberSpend {
+    fn drop(&mut self) {
+        if self.owner {
+            let mut table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
+            let removed = table.remove(&self.run);
+            assert!(removed.is_some(), "an open step is in the table until dropped");
+        }
+    }
+}
+
 /// Bounds and options for agents called as tools: the delegation depth,
 /// base limits and a spend cap for each member run, an optional store for
 /// member checkpoints and whether `ask_question` is offered. `Default` holds
@@ -93,7 +157,10 @@ impl DelegateSettings {
     /// Starts each member run under `limits`, usually the caller's, so
     /// member spend is recorded under the same scope and user period keys
     /// of the shared ledger and their period limits hold. The run cap and
-    /// the persona budget only tighten them. Returns the settings.
+    /// the persona budget only tighten them. A member called from a run
+    /// with a run cap is also capped at its share of that run's remaining
+    /// budget, and its spend counts toward the caller's run usage.
+    /// Returns the settings.
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -285,6 +352,7 @@ impl AgentTool {
         member: RunId,
         task: &str,
         context: Option<&str>,
+        share: Option<u64>,
     ) -> Result<AgentRun, String> {
         let mut text = task.to_string();
         if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
@@ -292,7 +360,15 @@ impl AgentTool {
             text.push_str(c);
         }
         let input = vec![Message::text(Role::User, text)];
-        let limits = self.settings.member_limits();
+        let mut limits = self.settings.member_limits();
+        limits.run = match (limits.run, share) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        assert!(
+            share.is_none_or(|b| limits.run.is_some_and(|r| r <= b)),
+            "a member never gets more than the caller's share"
+        );
         let run = AgentRun::new(&self.persona, input, limits, self.io.as_ref())
             .await
             .map_err(|e| e.to_string())?;
@@ -366,16 +442,22 @@ impl AgentTool {
         }
     }
 
-    async fn run_member(&self, member: RunId, task: &str, context: Option<&str>) -> ToolOutput {
+    async fn run_member(
+        &self,
+        member: RunId,
+        task: &str,
+        context: Option<&str>,
+        share: Option<u64>,
+    ) -> (ToolOutput, u64) {
         let restored = match self.restore(member).await {
             Ok(r) => r,
-            Err(e) => return self.reply(member, StepOutcome::Failed(e)),
+            Err(e) => return (self.reply(member, StepOutcome::Failed(e)), 0),
         };
         let mut run = match restored {
             Some(run) => run,
-            None => match self.start(member, task, context).await {
+            None => match self.start(member, task, context, share).await {
                 Ok(run) => run,
-                Err(e) => return self.reply(member, StepOutcome::Failed(e)),
+                Err(e) => return (self.reply(member, StepOutcome::Failed(e)), 0),
             },
         };
         let outcome = match run.state() {
@@ -387,7 +469,7 @@ impl AgentTool {
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
-        self.reply(member, outcome)
+        (self.reply(member, outcome), run.usage().cost_usd_micros)
     }
 }
 
@@ -417,7 +499,9 @@ impl Tool for AgentTool {
             depth <= self.settings.max_depth,
             "depth is checked on entry"
         );
-        let out = self.run_member(member, task, context).await;
+        let share = MemberSpend::share_of(ctx.run_id);
+        let (out, spent) = self.run_member(member, task, context, share).await;
+        MemberSpend::charge(ctx.run_id, spent);
         drop(active);
         Ok(out)
     }

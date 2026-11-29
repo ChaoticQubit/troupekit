@@ -124,7 +124,8 @@ impl Runner {
     /// Processes one claimed `lease`: restore with its kept branch writes,
     /// step durably (timed as active work, or stopped once over its time
     /// limit), save when it moved, then queue the outcome. A conflict
-    /// returns `Lost`; store errors reschedule after one second, unsaved.
+    /// returns `Lost`; backend store errors reschedule after one second,
+    /// unsaved; an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         match self.checkpoints.latest(lease.run_id).await {
             Ok(Some(_)) => {}
@@ -194,11 +195,20 @@ impl Runner {
         self.step_failed(lease, e.into()).await
     }
 
+    /// Queues the outcome of a failed step or store call `e` on `lease`: a
+    /// backend error a retry can fix reschedules the job after one second;
+    /// any other error, such as a kept write refused or a value above a
+    /// store cap, fails the job, since every attempt would fail the same
+    /// way and run the step's paid work again. Returns the error.
     async fn step_failed(&self, lease: &Lease, e: GraphError) -> HostError {
-        let _ = self
-            .queue
-            .reschedule(lease, self.now() + STORE_RETRY_MS)
-            .await;
+        if matches!(&e, GraphError::Store(CoreError::Store(_))) {
+            let _ = self
+                .queue
+                .reschedule(lease, self.now() + STORE_RETRY_MS)
+                .await;
+        } else {
+            let _ = self.queue.fail(lease, &e.to_string()).await;
+        }
         e.into()
     }
 
@@ -261,6 +271,41 @@ impl Runner {
         self.save_and_enqueue(&run).await
     }
 
+    /// Writes `value` to state key `key` of `run_id` as node `as_node`
+    /// would, between steps, saves the run under the next-step rule and
+    /// enqueues it now. The run is loaded with its kept branch writes, so
+    /// a finished branch is never run again. Returns `Resume` on a refused
+    /// edit, or the store or queue error.
+    pub async fn update_state(
+        &self,
+        run_id: RunId,
+        key: &str,
+        value: Value,
+        as_node: Option<&str>,
+    ) -> Result<(), HostError> {
+        let mut run = self.load(run_id).await?;
+        run.update_state(key, value, as_node)?;
+        self.save_and_enqueue(&run).await
+    }
+
+    /// Restores `run_id` without the kept branch results its next step
+    /// would apply, for a run whose job failed because a kept write is
+    /// refused on every attempt, then saves it and enqueues it now. The
+    /// dropped branches run again, so their side effects can repeat; so do
+    /// the children a queued run with subflow nodes makes next, such as
+    /// one whose flow changed since its kept write. Returns the node of
+    /// each dropped parent result; nothing changes when the step stays put.
+    pub async fn drop_kept(&self, run_id: RunId) -> Result<Vec<String>, HostError> {
+        let Some(cp) = self.checkpoints.latest(run_id).await? else {
+            return Err(HostError::NoCheckpoint(run_id));
+        };
+        let (run, dropped) = GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
+        if run.steps() != cp.step {
+            self.save_and_enqueue(&run).await?;
+        }
+        Ok(dropped)
+    }
+
     /// Replaces the limits of `run_id` with `limits`, resumes its budget
     /// pauses, saves it under the next-step rule and enqueues it now.
     /// Returns the graph, store or queue error.
@@ -275,12 +320,13 @@ impl Runner {
     /// Returns the child id, or `NoCheckpoint` for a missing run or step.
     /// The parent run and its checkpoints never change.
     pub async fn fork(&self, run_id: RunId, step: u64) -> Result<RunId, HostError> {
-        let history = self.checkpoints.history(run_id).await?;
-        let cp = history
-            .iter()
-            .find(|cp| cp.step == step)
+        let cp = self
+            .checkpoints
+            .at(run_id, step)
+            .await?
             .ok_or(HostError::NoCheckpoint(run_id))?;
-        let child = GraphRun::fork(cp)?;
+        assert_eq!(cp.step, step, "a store returns the step asked for");
+        let child = GraphRun::fork(&cp)?;
         assert_eq!(
             child.parent(),
             Some((run_id, step)),
@@ -307,7 +353,8 @@ impl Runner {
     }
 
     /// Saves `run`'s checkpoint, then drops the branch writes below the
-    /// lowest step the saved run still reads. Input: a run between steps.
+    /// lowest step the saved run still reads, and the writes of its child
+    /// runs the saved state settles. Input: a run between steps.
     /// Output: the save error, or the drop error after a durable save.
     async fn save_run(&self, run: &GraphRun) -> Result<(), CoreError> {
         self.checkpoints.save(run.checkpoint()).await?;
@@ -315,6 +362,9 @@ impl Runner {
             .checkpoints
             .drop_branch_writes(run.run_id(), run.kept_writes_from())
             .await?;
+        for (child, below) in run.child_writes() {
+            let _dropped = self.checkpoints.drop_branch_writes(child, below).await?;
+        }
         Ok(())
     }
 

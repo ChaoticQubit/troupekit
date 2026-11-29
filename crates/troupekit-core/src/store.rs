@@ -32,6 +32,13 @@ pub trait CheckpointStore: Send + Sync {
         Ok(self.latest(run_id).await?.into_iter().collect())
     }
 
+    /// Returns the kept checkpoint of `run_id` at step `step`, or `None`
+    /// when that step is not kept. The default searches `history`; a store
+    /// that keeps many steps reads the one step instead.
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        Ok(self.history(run_id).await?.into_iter().find(|cp| cp.step == step))
+    }
+
     /// Deletes all but the `keep_last` highest steps of `run_id` and returns
     /// how many it deleted. The latest step is never deleted, so `save` keeps
     /// its next-step rule. `keep_last == 0` returns `CoreError::Store`.
