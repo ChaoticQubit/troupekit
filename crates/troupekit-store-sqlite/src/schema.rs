@@ -260,6 +260,55 @@ mod tests {
     }
 
     #[test]
+    fn header_read_beside_a_first_migration_is_never_mixed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        let files: u32 = 200;
+        for _ in 0..files {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("race.db");
+            let mut writer = Connection::open(&path).unwrap();
+            let mode: String = writer
+                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+                .unwrap();
+            assert!(mode.eq_ignore_ascii_case("wal"));
+            let reader = Connection::open(&path).unwrap();
+            reader
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let started = Arc::new(Barrier::new(2));
+            let migrated = Arc::new(AtomicBool::new(false));
+            let watcher = std::thread::spawn({
+                let started = Arc::clone(&started);
+                let migrated = Arc::clone(&migrated);
+                move || {
+                    let mut reads: u64 = 0;
+                    loop {
+                        let last = migrated.load(Ordering::Acquire);
+                        let header = read_header(&reader).unwrap();
+                        let checked = check_header(header, crate::SCHEMA_VERSION);
+                        assert!(checked.is_ok(), "mixed header {header:?}: {checked:?}");
+                        reads += 1;
+                        if reads == 1 {
+                            started.wait();
+                        }
+                        if last {
+                            return (reads, header);
+                        }
+                    }
+                }
+            });
+            started.wait();
+            migrate(&mut writer, STEPS).unwrap();
+            migrated.store(true, Ordering::Release);
+            let (reads, last) = watcher.join().unwrap();
+            assert!(reads >= 2);
+            assert_eq!(last.user_version, crate::SCHEMA_VERSION);
+            assert_eq!(last.application_id, APPLICATION_ID);
+        }
+    }
+
+    #[test]
     fn second_migration_changes_nothing() {
         let mut conn = memory();
         migrate(&mut conn, STEPS).unwrap();
