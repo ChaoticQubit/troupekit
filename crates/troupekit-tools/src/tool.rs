@@ -4,17 +4,20 @@ use std::sync::Arc;
 use troupekit_core::event::Usage;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::ids::RunId;
+use troupekit_core::store::LedgerId;
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
 /// Per-call context handed to every tool, cheap to clone across awaits.
 /// `run_id` names the calling run; `idempotency_key` is the same for a
-/// replayed call and new for every other; `max_usd_micros` is the most the
-/// call may spend for the caller, `None` when the caller has no run cap.
+/// replayed call and new for every other; `max_usd_micros` caps the call's
+/// spend; `ledger` and `ledger_keys` name the caller's ledger and keys.
 #[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     pub run_id: Option<RunId>,
     pub idempotency_key: Option<String>,
     pub max_usd_micros: Option<u64>,
+    pub ledger: Option<LedgerId>,
+    pub ledger_keys: Vec<String>,
 }
 
 impl ToolContext {
@@ -26,6 +29,8 @@ impl ToolContext {
             run_id: Some(run_id),
             idempotency_key: Some(format!("{run_id}:{step}:{index}")),
             max_usd_micros: None,
+            ledger: None,
+            ledger_keys: Vec::new(),
         }
     }
 
@@ -36,17 +41,28 @@ impl ToolContext {
         self.max_usd_micros = max;
         self
     }
+
+    /// Names the caller's ledger and the period keys the caller records the
+    /// call's reported spend under, so a tool writing the same ledger can
+    /// say which keys it already recorded. Returns the context.
+    pub fn with_ledger(mut self, ledger: LedgerId, keys: Vec<String>) -> ToolContext {
+        self.ledger = Some(ledger);
+        self.ledger_keys = keys;
+        self
+    }
 }
 
 /// What a tool returns to the model. `is_error` marks content that
 /// describes a failure the model may react to, such as an HTTP error status.
-/// `usage` is model spend made inside the call, such as a member agent run,
-/// which the calling run adds to its own; zero for plain tools.
+/// `usage` is spend made inside the call, such as a member agent run, which
+/// the caller adds to its own; `recorded_keys` are caller keys the tool
+/// already recorded that spend under in the caller's ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
     pub usage: Usage,
+    pub recorded_keys: Vec<String>,
 }
 
 impl ToolOutput {
@@ -57,6 +73,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             usage: Usage::default(),
+            recorded_keys: Vec::new(),
         }
     }
 
@@ -67,6 +84,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             usage: Usage::default(),
+            recorded_keys: Vec::new(),
         }
     }
 
@@ -75,6 +93,14 @@ impl ToolOutput {
     /// Returns the output.
     pub fn with_usage(mut self, usage: Usage) -> Self {
         self.usage = usage;
+        self
+    }
+
+    /// Lists the caller keys the tool already recorded its spend under in
+    /// the caller's own ledger; the caller records the others.
+    /// Returns the output.
+    pub fn with_recorded_keys(mut self, keys: Vec<String>) -> Self {
+        self.recorded_keys = keys;
         self
     }
 

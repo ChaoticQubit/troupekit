@@ -146,6 +146,8 @@ mod tests {
             run_id: Some(RunId::new()),
             idempotency_key: None,
             max_usd_micros: None,
+            ledger: None,
+            ledger_keys: Vec::new(),
         };
         assert_eq!(
             tool.call(json!({"city":"x"}), &ctx).await.unwrap().content,

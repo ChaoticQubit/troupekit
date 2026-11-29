@@ -11,7 +11,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{fence_capped, valid_tool_name, Tool, ToolContext, ToolError, ToolOutput};
 
@@ -378,17 +378,18 @@ impl AgentTool {
         out.with_usage(usage)
     }
 
-    /// Runs or resumes member run `member` on `task` and `context`, capped
-    /// at `caller`, what the calling run may still spend on this call.
-    /// Returns the fenced reply carrying the member run's whole usage, which
-    /// the calling run has not counted yet.
+    /// Runs or resumes member run `member` on `task` and `context` within
+    /// `ctx.max_usd_micros`. Returns the fenced reply with the member run's
+    /// whole usage, not yet counted by the caller, and the caller keys the
+    /// member already recorded it under when both write one ledger.
     async fn run_member(
         &self,
         member: RunId,
         task: &str,
         context: Option<&str>,
-        caller: Option<u64>,
+        ctx: &ToolContext,
     ) -> ToolOutput {
+        let caller = ctx.max_usd_micros;
         let none = Usage::default();
         let restored = match self.restore(member).await {
             Ok(r) => r,
@@ -415,7 +416,21 @@ impl AgentTool {
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
+        let same_ledger = ctx.ledger == Some(LedgerId::of(self.io.ledger()));
+        let recorded: Vec<String> = if same_ledger {
+            run.period_keys()
+                .into_iter()
+                .filter(|k| ctx.ledger_keys.contains(k))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert!(
+            recorded.iter().all(|k| ctx.ledger_keys.contains(k)),
+            "only caller keys are reported as recorded"
+        );
         self.reply(member, outcome, run.usage())
+            .with_recorded_keys(recorded)
     }
 }
 
@@ -445,9 +460,7 @@ impl Tool for AgentTool {
             depth <= self.settings.max_depth,
             "depth is checked on entry"
         );
-        let out = self
-            .run_member(member, task, context, ctx.max_usd_micros)
-            .await;
+        let out = self.run_member(member, task, context, ctx).await;
         drop(active);
         Ok(out)
     }

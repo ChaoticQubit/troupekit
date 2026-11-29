@@ -13,7 +13,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use std::collections::{BTreeMap, BTreeSet};
 use troupekit_core::error::CoreError;
-use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId};
 use troupekit_tools::{fence_untrusted, ToolContext, ToolError, ToolRegistry};
 
 /// Version of the serialized graph run of a 0.1 workflow.
@@ -1730,6 +1730,9 @@ impl GraphRun {
             .limits
             .run
             .map(|max| max.saturating_sub(self.usage().cost_usd_micros) / working);
+        let ledger = LedgerId::of(io.agent().ledger());
+        let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
+        let ledger_keys = &ledger_keys;
         let merged = (!self.scratch.is_empty()).then(|| {
             let mut m = self.state.clone();
             m.extend(self.scratch.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1771,7 +1774,9 @@ impl GraphRun {
                         }
                         (At::Enter, NodeKind::Tool { tool }) => {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
-                            let ctx = ToolContext::for_call(run_id, key.step, key.index).with_max_usd_micros(tool_cap);
+                            let ctx = ToolContext::for_call(run_id, key.step, key.index)
+                                .with_max_usd_micros(tool_cap)
+                                .with_ledger(ledger, ledger_keys.clone());
                             let (result, spent) = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx).await;
                             let finished = result.as_ref().ok().map(|output| Finished::Tool {
                                 output: output.clone(),
@@ -2390,9 +2395,10 @@ fn agent_input(prompt: Option<&str>, data: Map<String, Value>) -> Message {
     Message::text(Role::User, parts.join("\n\n"))
 }
 
-/// Calls tool node `node`'s `tool` on its reads with `ctx`, whose cap is the
-/// branch's part of the remaining run budget. Returns the parsed output or
-/// the failure, and the spend the tool reported, which the run charges.
+/// Calls tool node `node`'s `tool` on its reads with `ctx`, capped at the
+/// branch's part of the run budget, and records the spend it reports under
+/// each of `ctx.ledger_keys` it did not record. Returns the output or the
+/// failure, and the spend, which the run charges.
 async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
@@ -2429,11 +2435,22 @@ async fn call_tool(
         call_id: key,
         is_error: !matches!(&result, Ok(o) if !o.is_error),
     });
-    let spent = result.as_ref().map_or(Usage::default(), |o| o.usage);
     em.emit(EventBody::StepFinished {
         step,
         usage: Usage::default(),
     });
+    let spent = result.as_ref().map_or(Usage::default(), |o| o.usage);
+    let recorded = result.as_ref().map_or(&[][..], |o| o.recorded_keys.as_slice());
+    let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
+    for k in unrecorded.filter(|_| spent != Usage::default()) {
+        if let Err(e) = io.agent().ledger().record(k, spent).await {
+            let failure = ToolFailure {
+                message: format!("usage ledger: {e}"),
+                transient: false,
+            };
+            return (Err(failure), spent);
+        }
+    }
     let result = match result {
         Ok(out) if !out.is_error => {
             Ok(serde_json::from_str(&out.content).unwrap_or(Value::String(out.content)))

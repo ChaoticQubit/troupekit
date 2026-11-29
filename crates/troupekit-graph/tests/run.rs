@@ -1363,3 +1363,40 @@ async fn tool_node_spend_is_capped_and_charged_to_the_run() {
         "a failed call still charges its spend"
     );
 }
+
+#[tokio::test]
+async fn tool_node_spend_is_recorded_once_per_ledger_key() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+    };
+    let limits = Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let total = |f: &Fixture| {
+        let agent = f.io.agent.clone();
+        async move { agent.ledger().period_total("goal:1").await.unwrap() }
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(drive(&mut run, &f.io).await, GraphOutcome::Done(_)));
+    assert_eq!(total(&f).await, 700);
+    let recorded = ToolOutput::text("ok")
+        .with_usage(spend)
+        .with_recorded_keys(vec!["goal:1".into()]);
+    let (f, w) = spending_tool(recorded, caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(drive(&mut run, &f.io).await, GraphOutcome::Done(_)));
+    assert_eq!(total(&f).await, 0, "the tool already recorded it in this ledger");
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}

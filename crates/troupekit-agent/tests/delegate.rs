@@ -421,21 +421,19 @@ async fn leader_over_helper(
     crate::run::Setup,
     crate::run::Setup,
 ) {
-    let member_side = setup(vec![text("member answer")], PRICE);
-    let persona = member("helper", "fake/m", member_extra);
-    let member_io: Arc<dyn AgentIo> = Arc::new(SimpleIo::new(ToolRegistry::new()).with_model(
-        "fake/m",
-        member_side.model.clone(),
-        PRICE,
-    ));
-    let tool = AgentTool::new(
-        "helper",
-        "Asks the helper.",
-        persona,
-        member_io,
-        DelegateSettings::default(),
-    )
-    .unwrap();
+    leader_over(limits, member_extra, DelegateSettings::default(), None).await
+}
+
+async fn leader_over(
+    limits: Limits,
+    member_extra: &str,
+    settings: DelegateSettings,
+    ledger: Option<Arc<troupekit_agent::InMemoryLedger>>,
+) -> (
+    troupekit_agent::AgentRun,
+    crate::run::Setup,
+    crate::run::Setup,
+) {
     let mut leader_side = setup(
         vec![
             tool_call("c1", "helper", json!({"task": "Go"})),
@@ -443,6 +441,26 @@ async fn leader_over_helper(
         ],
         PRICE,
     );
+    if let Some(l) = &ledger {
+        leader_side.io.ledger = l.clone();
+        leader_side.ledger = l.clone();
+    }
+    let member_side = setup(vec![text("member answer")], PRICE);
+    let mut member_io =
+        SimpleIo::new(ToolRegistry::new()).with_model("fake/m", member_side.model.clone(), PRICE);
+    member_io.ledger = member_side.ledger.clone();
+    if let Some(l) = &ledger {
+        member_io.ledger = l.clone();
+    }
+    let persona = member("helper", "fake/m", member_extra);
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        persona,
+        Arc::new(member_io),
+        settings,
+    )
+    .unwrap();
     leader_side.io.tools.register(Arc::new(tool)).unwrap();
     let mut run = troupekit_agent::AgentRun::new(
         &crate::run::persona("tools = ['helper']"),
@@ -529,4 +547,34 @@ async fn agent_tool_takes_the_context_cap_and_reports_usage() {
     let out = tool.call(json!({"task": "Again"}), &ctx).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(out.usage.cost_usd_micros, 20);
+}
+
+#[tokio::test]
+async fn shared_ledger_and_key_records_member_spend_once() {
+    let goal = |max| Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: max,
+        }),
+        ..Limits::default()
+    };
+    let member_settings = || DelegateSettings::default().with_limits(goal(1_000_000));
+    let shared = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (run, _, _) =
+        leader_over(goal(1_000_000), "", member_settings(), Some(shared.clone())).await;
+    assert_eq!(run.usage().cost_usd_micros, 60);
+    assert_eq!(
+        shared.usage("goal:1").cost_usd_micros,
+        60,
+        "the member records its 20 once; the leader records only its own 40"
+    );
+    let (run, leader, member_side) =
+        leader_over(goal(1_000_000), "", member_settings(), None).await;
+    assert_eq!(run.usage().cost_usd_micros, 60);
+    assert_eq!(
+        leader.ledger.usage("goal:1").cost_usd_micros,
+        60,
+        "another ledger books it too"
+    );
+    assert_eq!(member_side.ledger.usage("goal:1").cost_usd_micros, 20);
 }

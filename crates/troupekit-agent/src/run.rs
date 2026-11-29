@@ -11,7 +11,7 @@ use serde_json::Value;
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::{Checkpoint, CheckpointStore};
+use troupekit_core::store::{Checkpoint, CheckpointStore, LedgerId};
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 
@@ -242,6 +242,13 @@ impl AgentRun {
             "the fork adds at most one message"
         );
         Ok(child)
+    }
+
+    /// Returns the period keys this run records its spend under.
+    /// Empty without scope and user limits.
+    /// A member tool reports these when it shares its caller's ledger.
+    pub(crate) fn period_keys(&self) -> Vec<String> {
+        budget::period_keys(&self.limits)
     }
 
     /// Tightens the run cap to at most `max`, such as a restored member
@@ -572,7 +579,7 @@ impl AgentRun {
 
     /// Runs the step's tool `calls` at once, each allowed an even part of
     /// the remaining run budget, then adds the spend they report to the run
-    /// and the ledger; member runs emit their own step usage. Returns
+    /// and to each ledger key the tool did not record already. Returns
     /// `Continue`, or `Failed` when the ledger refuses the spend.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
@@ -581,6 +588,8 @@ impl AgentRun {
             .limits
             .run
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
+        let ledger = LedgerId::of(io.ledger());
+        let keys = budget::period_keys(&self.limits);
         for c in calls {
             self.emit(
                 io,
@@ -593,7 +602,9 @@ impl AgentRun {
         let (run_id, step) = (self.run_id, self.steps);
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
-            let ctx = ToolContext::for_call(run_id, step, i).with_max_usd_micros(each);
+            let ctx = ToolContext::for_call(run_id, step, i)
+                .with_max_usd_micros(each)
+                .with_ledger(ledger, keys.clone());
             async move {
                 if !allowed.contains(&c.name) {
                     return ToolOutput::error(format!(
@@ -612,8 +623,9 @@ impl AgentRun {
         let before = self.usage.cost_usd_micros;
         self.usage += spent;
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
-        if spent != Usage::default() {
-            if let Err(e) = budget::record(&self.limits, io.ledger(), spent).await {
+        for out in outputs.iter().filter(|o| o.usage != Usage::default()) {
+            let skip = &out.recorded_keys;
+            if let Err(e) = budget::record_except(&self.limits, io.ledger(), out.usage, skip).await {
                 return self.fail(format!("usage ledger: {e}"));
             }
         }
