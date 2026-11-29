@@ -244,6 +244,14 @@ impl AgentRun {
         Ok(child)
     }
 
+    /// Tightens the run cap to at most `max`, such as a restored member
+    /// run under a caller with less budget left. Never loosens the cap.
+    /// Returns nothing; the next model call checks the new cap.
+    pub(crate) fn cap_run(&mut self, max: u64) {
+        self.limits.run = Some(self.limits.run.map_or(max, |r| r.min(max)));
+        assert!(self.limits.run <= Some(max), "the cap only tightens");
+    }
+
     /// Returns the run and step this run was forked from, if any.
     /// A run started with `new` has no parent.
     /// The parent's checkpoints are never changed by a fork.
@@ -562,8 +570,17 @@ impl AgentRun {
         Ok(reply)
     }
 
+    /// Runs the step's tool `calls` at once, each allowed an even part of
+    /// the remaining run budget, then adds the spend they report to the run
+    /// and the ledger; member runs emit their own step usage. Returns
+    /// `Continue`, or `Failed` when the ledger refuses the spend.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
+        let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
+        let each = self
+            .limits
+            .run
+            .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
         for c in calls {
             self.emit(
                 io,
@@ -576,7 +593,7 @@ impl AgentRun {
         let (run_id, step) = (self.run_id, self.steps);
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
-            let ctx = ToolContext::for_call(run_id, step, i);
+            let ctx = ToolContext::for_call(run_id, step, i).with_max_usd_micros(each);
             async move {
                 if !allowed.contains(&c.name) {
                     return ToolOutput::error(format!(
@@ -589,6 +606,17 @@ impl AgentRun {
         }))
         .await;
         assert_eq!(outputs.len(), calls.len());
+        let spent = outputs
+            .iter()
+            .fold(Usage::default(), |acc, o| acc + o.usage);
+        let before = self.usage.cost_usd_micros;
+        self.usage += spent;
+        assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
+        if spent != Usage::default() {
+            if let Err(e) = budget::record(&self.limits, io.ledger(), spent).await {
+                return self.fail(format!("usage ledger: {e}"));
+            }
+        }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
             self.emit(

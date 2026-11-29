@@ -1,18 +1,20 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
+use troupekit_core::event::Usage;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::ids::RunId;
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
-/// Per-call context handed to every tool.
-/// Cheap to clone, so typed tool closures can own a copy across awaits.
-/// `run_id` names the run that made the call; `idempotency_key` is the same
-/// for a replayed call and new for every other, for tools that dedupe.
+/// Per-call context handed to every tool, cheap to clone across awaits.
+/// `run_id` names the calling run; `idempotency_key` is the same for a
+/// replayed call and new for every other; `max_usd_micros` is the most the
+/// call may spend for the caller, `None` when the caller has no run cap.
 #[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     pub run_id: Option<RunId>,
     pub idempotency_key: Option<String>,
+    pub max_usd_micros: Option<u64>,
 }
 
 impl ToolContext {
@@ -23,17 +25,28 @@ impl ToolContext {
         ToolContext {
             run_id: Some(run_id),
             idempotency_key: Some(format!("{run_id}:{step}:{index}")),
+            max_usd_micros: None,
         }
+    }
+
+    /// Sets the most the call may spend for its caller, in millionths of
+    /// a US dollar; `None` lifts the cap.
+    /// Returns the context.
+    pub fn with_max_usd_micros(mut self, max: Option<u64>) -> ToolContext {
+        self.max_usd_micros = max;
+        self
     }
 }
 
-/// What a tool returns to the model.
-/// `is_error` marks content that describes a failure the model may react to,
-/// such as an HTTP error status from a remote API.
+/// What a tool returns to the model. `is_error` marks content that
+/// describes a failure the model may react to, such as an HTTP error status.
+/// `usage` is model spend made inside the call, such as a member agent run,
+/// which the calling run adds to its own; zero for plain tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    pub usage: Usage,
 }
 
 impl ToolOutput {
@@ -43,6 +56,7 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
+            usage: Usage::default(),
         }
     }
 
@@ -52,7 +66,16 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: true,
+            usage: Usage::default(),
         }
+    }
+
+    /// Sets the spend made inside the call.
+    /// The calling run adds it to its own usage.
+    /// Returns the output.
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
     }
 
     /// Folds a tool result into what the model sees.

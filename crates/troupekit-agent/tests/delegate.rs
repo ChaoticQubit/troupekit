@@ -412,3 +412,121 @@ fn defaults_are_the_safe_values() {
     assert!(d.store().is_none());
     assert!(d.ask_question());
 }
+
+async fn leader_over_helper(
+    limits: Limits,
+    member_extra: &str,
+) -> (
+    troupekit_agent::AgentRun,
+    crate::run::Setup,
+    crate::run::Setup,
+) {
+    let member_side = setup(vec![text("member answer")], PRICE);
+    let persona = member("helper", "fake/m", member_extra);
+    let member_io: Arc<dyn AgentIo> = Arc::new(SimpleIo::new(ToolRegistry::new()).with_model(
+        "fake/m",
+        member_side.model.clone(),
+        PRICE,
+    ));
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        persona,
+        member_io,
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let mut leader_side = setup(
+        vec![
+            tool_call("c1", "helper", json!({"task": "Go"})),
+            text("done"),
+        ],
+        PRICE,
+    );
+    leader_side.io.tools.register(Arc::new(tool)).unwrap();
+    let mut run = troupekit_agent::AgentRun::new(
+        &crate::run::persona("tools = ['helper']"),
+        vec![Message::text(Role::User, "Plan it")],
+        limits,
+        &leader_side.io,
+    )
+    .await
+    .unwrap();
+    crate::run::step_to_end(&mut run, &leader_side.io).await;
+    (run, leader_side, member_side)
+}
+
+#[tokio::test]
+async fn member_is_capped_by_the_callers_remaining_run_budget() {
+    let limits = Limits {
+        run: Some(12_000),
+        ..Limits::default()
+    };
+    let (run, _leader, member_side) = leader_over_helper(limits, "max_tokens = 8192").await;
+    assert!(
+        member_side.model.seen().is_empty(),
+        "the member estimate is above what the leader has left"
+    );
+    let result = run
+        .messages()
+        .iter()
+        .flat_map(|m| &m.parts)
+        .find_map(|p| match p {
+            ContentPart::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(result.1, "{}", result.0);
+    let reply: Value = serde_json::from_str(&result.0).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains(r#""limit":"run""#), "{error}");
+    assert!(run.usage().cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn member_spend_counts_in_the_callers_run_and_period() {
+    let limits = Limits {
+        run: Some(100_000),
+        scope: Some(PeriodLimit {
+            key: "goal:9".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let (run, leader, member_side) = leader_over_helper(limits, "").await;
+    assert_eq!(member_side.model.seen().len(), 1);
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        60,
+        "two leader calls and one member call"
+    );
+    assert_eq!(leader.ledger.usage("goal:9").cost_usd_micros, 60);
+}
+
+#[tokio::test]
+async fn agent_tool_takes_the_context_cap_and_reports_usage() {
+    let s = setup(vec![text("cheap")], PRICE);
+    let model = s.model.clone();
+    let tool = helper(Arc::new(s.io), DelegateSettings::default());
+    let (_, ctx) = ctx();
+    let capped = tool
+        .call(
+            json!({"task": "Go"}),
+            &ctx.clone().with_max_usd_micros(Some(1)),
+        )
+        .await
+        .unwrap();
+    assert!(capped.is_error, "{}", capped.content);
+    assert!(
+        model.seen().is_empty(),
+        "no model call above the caller cap"
+    );
+    assert_eq!(capped.usage, Usage::default());
+    let s = setup(vec![text("cheap")], PRICE);
+    let tool = helper(Arc::new(s.io), DelegateSettings::default());
+    let out = tool.call(json!({"task": "Again"}), &ctx).await.unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.usage.cost_usd_micros, 20);
+}
