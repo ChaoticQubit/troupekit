@@ -397,7 +397,7 @@ impl RoutedModel {
         let mut last = None;
         for target in plan.targets() {
             let b = self.bound(target);
-            let result = b.model.complete(req).await;
+            let result = b.model.complete(req).await.map(|r| served(b, r));
             self.settle(b, &result).await;
             match result {
                 Ok(reply) => {
@@ -432,7 +432,8 @@ impl RoutedModel {
                     emitted = true;
                     on_delta(d);
                 })
-                .await;
+                .await
+                .map(|r| served(b, r));
             self.settle(b, &result).await;
             match result {
                 Ok(reply) => {
@@ -479,15 +480,7 @@ impl RoutedModel {
                 if let Some(p) = &shared.app_probe {
                     p.record_remote(false);
                 }
-                let cost = reply
-                    .usage
-                    .cost_usd_micros
-                    .max(b.price.reply_cost_usd_micros(reply));
-                let usage = Usage {
-                    cost_usd_micros: cost,
-                    ..reply.usage
-                };
-                let _recorded = shared.ledger.record(&self.day_key(), usage).await;
+                let _recorded = shared.ledger.record(&self.day_key(), reply.usage).await;
             }
             Err(err) if err.kind == ProviderErrorKind::Network => {
                 shared.passive.record_remote(true);
@@ -586,4 +579,21 @@ impl Model for RoutedModel {
         stats.finish(&mut span, &result);
         result
     }
+
+    fn prices_replies(&self) -> bool {
+        true
+    }
+}
+
+/// Stamps `reply` with the cost of target `b`, the one that served it: the
+/// larger of what the target's model reported and the target's own price,
+/// so a reply is never billed under its target. Output: the reply.
+fn served(b: &Bound, mut reply: CompletionResponse) -> CompletionResponse {
+    let cost = reply
+        .usage
+        .cost_usd_micros
+        .max(b.price.reply_cost_usd_micros(&reply));
+    reply.usage.cost_usd_micros = cost;
+    assert!(reply.usage.cost_usd_micros >= b.price.reply_cost_usd_micros(&reply));
+    reply
 }

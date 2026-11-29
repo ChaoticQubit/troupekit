@@ -29,6 +29,14 @@ pub trait Model: Send + Sync {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError>;
+
+    /// Whether every reply already carries its own exact
+    /// `usage.cost_usd_micros`, so a caller bills it as is instead of
+    /// pricing it again. Default false; a routed model, which knows which
+    /// target served each call, returns true.
+    fn prices_replies(&self) -> bool {
+        false
+    }
 }
 
 /// Where and how to reach one vendor: protocol, base URL, auth style and
