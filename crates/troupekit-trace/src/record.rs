@@ -163,13 +163,16 @@ fn push_fields(out: &mut String, inner: &Inner, fields: impl Iterator<Item = (St
     };
     let mut written = 0usize;
     let mut dropped = 0u64;
+    let mut names: Vec<String> = Vec::new();
     for (key, value) in fields {
         if written == FIELDS_MAX {
             dropped += 1;
             continue;
         }
         out.push_str(if written == 0 { ",\"fields\":{" } else { "," });
-        push_str(out, &redact::name(&key, policy.secrets));
+        let name = redact::unique_name(redact::name(&key, policy.secrets), &names);
+        push_str(out, &name);
+        names.push(name);
         out.push(':');
         let (clean, was_cut) = redact::value(&key, value, &policy);
         push_clean(out, clean);
@@ -182,6 +185,7 @@ fn push_fields(out: &mut String, inner: &Inner, fields: impl Iterator<Item = (St
         out.push('}');
     }
     assert!(written <= FIELDS_MAX);
+    assert_eq!(names.len(), written);
     inner.shared.dropped.fetch_add(dropped, Ordering::Relaxed);
 }
 

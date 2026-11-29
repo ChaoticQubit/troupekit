@@ -259,7 +259,7 @@ fn load_file(root: &Path, path: &Path, ext: &str, settings: &LoadSettings) -> Re
     if !checked.is_file() {
         return Err(fail("not a regular file".into()));
     }
-    let (file, opened) = open_regular(path).map_err(fail)?;
+    let (file, opened) = open_regular(path, settings.follow_symlinks).map_err(fail)?;
     if !same_file(&checked, &opened) {
         return Err(fail("changed between check and open".into()));
     }
@@ -311,15 +311,26 @@ const O_NONBLOCK: i32 = 0o4000;
 ))]
 const O_NONBLOCK: i32 = 0;
 
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: opens a symlink itself, not its target.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// Opens `path` for reading without waiting on a FIFO, then checks that
-/// the opened handle is a regular file before anything reads from it.
-/// Input: the path. Output: the file and its handle metadata, or the
-/// reason as text: "not a regular file" for a FIFO, device or socket.
-fn open_regular(path: &Path) -> Result<(fs::File, fs::Metadata), String> {
+/// the opened handle is a regular file before anything reads from it. On
+/// Windows without `follow`, a symlink is opened itself and so refused.
+/// Input: the path and `follow`. Output: the file and its handle metadata,
+/// or the reason: "not a regular file" for a link, FIFO, device or socket.
+fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, fs::Metadata), String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    #[cfg(windows)]
+    if !follow {
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    let _ = follow;
     let file = options.open(path).map_err(|e| e.to_string())?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
     if !opened.is_file() {
@@ -338,7 +349,8 @@ fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
 }
 
 /// Tells whether two metadata records name the same file. Without inode
-/// numbers it compares length and modification time, the best std offers.
+/// numbers it compares length and modification time, the best stable std
+/// offers; on Windows `open_regular` already refuses a swapped-in link.
 /// Input: the checked and the opened metadata. Output: the answer.
 #[cfg(not(unix))]
 fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
@@ -392,19 +404,49 @@ fn invalid(root: &Path, path: &Path, why: &str) -> ContextError {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "s390x", target_arch = "loongarch64")
+        )
+    ))]
     #[test]
     fn open_regular_refuses_a_fifo_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("swapped.txt");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(open_regular(&fifo).map(|_| ())).unwrap());
+        std::thread::spawn(move || tx.send(open_regular(&fifo, false).map(|_| ())).unwrap());
         let result = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("open blocked on a FIFO");
         assert!(matches!(result, Err(ref why) if why.contains("not a regular file")), "{result:?}");
+    }
+
+    #[test]
+    fn open_regular_reads_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("plain.txt");
         fs::write(&file, "text").unwrap();
-        let (_, opened) = open_regular(&file).unwrap();
+        let (_, opened) = open_regular(&file, false).unwrap();
+        assert_eq!(opened.len(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_regular_refuses_a_symlink_unless_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "text").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        let result = open_regular(&link, false).map(|_| ());
+        assert!(matches!(result, Err(ref why) if why.contains("not a regular file")), "{result:?}");
+        let (_, opened) = open_regular(&link, true).unwrap();
         assert_eq!(opened.len(), 4);
     }
 

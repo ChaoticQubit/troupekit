@@ -104,3 +104,20 @@ fn trace_missing_file_exits_1_and_bad_usage_exits_2() {
         "{err}"
     );
 }
+
+#[test]
+fn trace_html_takes_trailing_flags_and_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = sample_copy(tmp.path());
+    let out = troupekit(&[
+        "trace",
+        "--html",
+        file.to_str().unwrap(),
+        "--no-color",
+        "--only",
+        "tools",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    let page = std::fs::read_to_string(tmp.path().join("run.html")).unwrap();
+    assert!(page.contains("\"only\":[\"tools\"]"), "the page opens with only tools selected");
+}

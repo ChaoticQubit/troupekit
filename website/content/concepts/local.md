@@ -13,6 +13,8 @@ A local model runs on the same machine as your program. It needs no network and 
 
 An agent with `.local(..)` and no `.model(..)` is local only. If you name a catalog model that is not in the model cache yet, `build` fails, unless you set `.download(true)` to let it fetch the file.
 
+The on-device model samples at temperature 0.7 with a fixed seed when a request sets no temperature. Set `.local_settings(LocalChatSettings::default().with_default_temperature(0.0))` for greedy replies that repeat for the same input; the same settings also carry the seed, tool mode, end-of-text ban and confidence floor.
+
 The local catalog has one row in 0.3, `smollm2-135m-instruct-q2k`, a 135M-parameter model for phones with an 8192-token context:
 
 ```toml
@@ -31,7 +33,7 @@ recommended = false
 
 ## The model cache
 
-Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download is never loaded.
+Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download never lands in the cache. A file already in the folder is not hashed again: it is used whenever its size matches, so keep the folder writable only by your own user.
 
 The folder is `$TROUPEKIT_MODEL_DIR` when it is set, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app has its own storage rules, so it passes its own folder to `ModelCache::new(dir)`.
 
@@ -55,7 +57,7 @@ async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
         }
     });
     let built = Agent::new("storyteller")
-        .instructions("Write a very long story.")
+        .instructions("Write a very long story. /no_think")
         .model("local/test")
         .model_client(Arc::new(chat))
         .max_tokens(MAX_TOKENS)

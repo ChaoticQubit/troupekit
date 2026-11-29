@@ -21,6 +21,7 @@ troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.3.2"
 troupekit-context = { path = "../troupekit-context", version = "0.3.2", optional = true }
 troupekit-kit = { path = "../troupekit-kit", version = "0.3.2", default-features = false, optional = true }
 troupekit-providers = { path = "../troupekit-providers", version = "0.3.2", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.3.2", default-features = false }
 troupekit-local = { path = "../troupekit-local", version = "0.3.2", default-features = false, optional = true }
 
 [features]
@@ -62,6 +63,62 @@ test = true
 [[example]]
 name = "kill_model_call"
 required-features = ["llama", "sqlite"]
+
+[[example]]
+name = "course_hello"
+required-features = ["kit"]
+
+[[example]]
+name = "course_first_agent"
+required-features = ["kit"]
+
+[[example]]
+name = "course_tools"
+required-features = ["kit"]
+
+[[example]]
+name = "course_spend_cap"
+required-features = ["kit"]
+
+[[example]]
+name = "course_memory"
+required-features = ["knowledge"]
+
+[[example]]
+name = "course_knowledge"
+required-features = ["knowledge"]
+
+[[example]]
+name = "course_graph"
+required-features = ["kit"]
+
+[[example]]
+name = "course_tracing"
+required-features = ["kit"]
+
+[[example]]
+name = "course_resume"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_shared_budget"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_app_support"
+required-features = ["knowledge"]
+
+[[example]]
+name = "course_app_research"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_app_team"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_app_offline"
+required-features = ["llama"]
 
 [[test]]
 name = "main"

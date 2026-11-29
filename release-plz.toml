@@ -27,6 +27,10 @@ changelog_include = [
   "troupekit-trace",
 ]
 
+[[package]]
+name = "xtask"
+release = false
+
 [changelog]
 header = """
 # Changelog

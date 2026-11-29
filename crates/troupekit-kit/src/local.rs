@@ -198,6 +198,15 @@ impl Agent {
         self
     }
 
+    /// Sets how the on-device chat model samples and calls tools: tool
+    /// mode, the temperature used when a request has none, the seed, the
+    /// end-of-text ban and the confidence floor. Default:
+    /// `LocalChatSettings::default()`. Applies to the `.local(..)` model.
+    pub fn local_settings(mut self, settings: troupekit_local::LocalChatSettings) -> Self {
+        self.local_settings = settings;
+        self
+    }
+
     pub(crate) fn fetch(&self) -> Fetch<'_> {
         Fetch {
             owner: self.name(),
@@ -229,13 +238,20 @@ impl Agent {
             (None, Some(choice)) => choice,
             (None, None) => return Ok(self),
         };
+        if !troupekit_agent::persona::valid_name(self.name()) {
+            return Err(KitError::config(
+                self.name(),
+                "name must be 1 to 64 of [a-z0-9-], not starting with `-`",
+            ));
+        }
         let local_only =
             !self.has_client() && (self.selector().is_none() || from_selector.is_some());
         let model = load(&choice, &self.fetch(), loads, false).await?;
         if self.selector().is_none() {
             self.set_selector(choice.chat_id());
         }
-        let chat = LocalChat::new(model.clone(), choice.chat_id());
+        let chat = LocalChat::new(model.clone(), choice.chat_id())
+            .with_settings(self.local_settings.clone());
         self.route.on_device = Some((Arc::new(chat), Price::FREE));
         self.route.local_model = Some(model);
         self.route.local_only = local_only;

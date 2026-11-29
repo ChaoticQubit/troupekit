@@ -9,7 +9,7 @@ This page adds troupekit to your own Rust project and helps you pick the Cargo f
 
 ## Requirements
 
-You need Rust 1.89 or newer, the `rust-version` of the `troupekit` crate; the engine crates alone need 1.85. Troupekit is async, so you also need a tokio runtime; the examples use `#[tokio::main]`.
+You need Rust 1.89 or newer, the `rust-version` of `troupekit`, `troupekit-kit`, `troupekit-store-sqlite` and `troupekit-cli`; the other engine crates need 1.85. Troupekit is async, so you also need a tokio runtime; the examples use `#[tokio::main]`.
 
 The default build needs a C compiler: the `sqlite` feature compiles the bundled SQLite from C, and the TLS stack behind `reqwest` builds `aws-lc-sys` from C too. The `llama` feature adds a C++ compiler and `cmake` 3.14 or newer.
 
@@ -26,7 +26,7 @@ That gives you these lines in `Cargo.toml`:
 
 ```toml
 [dependencies]
-troupekit = "0.3.1"
+troupekit = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -37,7 +37,7 @@ To try unreleased changes on `main`, depend on the repository instead: `troupeki
 The defaults, `sqlite`, `reqwest` and `kit`, give you agents, tools, hosted models and the SQLite store. Add other features in the dependency line:
 
 ```toml
-troupekit = { version = "0.3.1", features = ["knowledge"] }
+troupekit = { version = "0.3", features = ["knowledge"] }
 ```
 
 With `cargo add`, that is `cargo add troupekit --features knowledge`.
@@ -60,7 +60,7 @@ With `cargo add`, that is `cargo add troupekit --features knowledge`.
 With the `llama` feature, the build script compiles llama.cpp from source, so it needs that source on disk. In a clone of the repository, fetch it with:
 
 ```sh
-sh scripts/fetch-llama.sh
+cargo xtask fetch-llama
 ```
 
 The script downloads one pinned llama.cpp release, checks its SHA-256 and unpacks it into `crates/troupekit-local/llama.cpp`. In your own project there is no such script, so point the build at llama.cpp with one of two variables. `TROUPEKIT_LLAMA_SRC` names a llama.cpp checkout to build. `TROUPEKIT_LLAMA_LIB_DIR` names a folder with a prebuilt `libllama` and `tk_llama`, which skips the C++ build.

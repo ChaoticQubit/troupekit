@@ -6,4 +6,3 @@ target/
 CLAUDE.md
 AGENTS.md
 .claude/
-__pycache__/

@@ -1,0 +1,156 @@
+//! `cargo xtask no-warnings <command> [args...]`: runs a command, passes its
+//! stdout and stderr through to stdout, and fails when any line (colour
+//! codes removed) starts with "warning:". Exits with the command's own code
+//! when it failed, else 1 on a warning, else 0.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use super::{code, fail, status_code};
+
+/// Runs the command. Input: the command and its arguments. Output: the
+/// exit code.
+pub fn main(args: &[String]) -> Result<u8, String> {
+    if args.is_empty() {
+        return code(Err(fail(
+            2,
+            "usage: cargo xtask no-warnings <command> [args...]",
+        )));
+    }
+    let mut out = std::io::stdout();
+    Ok(check(args, &mut out))
+}
+
+/// Runs a command and checks its output. Input: the command line and the
+/// sink its output is copied to. Output: the exit code.
+fn check(args: &[String], sink: &mut (dyn Write + Send)) -> u8 {
+    assert!(!args.is_empty());
+    let (rc, log) = match tee(args, sink) {
+        Ok(done) => done,
+        Err(e) => return fail(127, &format!("{}: {e}", args[0])),
+    };
+    let found = warnings(&log);
+    if found.is_empty() {
+        return rc;
+    }
+    eprintln!(
+        "warnings are errors; the command printed:\n{}",
+        found.join("\n")
+    );
+    if rc != 0 {
+        rc
+    } else {
+        1
+    }
+}
+
+/// Runs a command, copying whole lines of its stdout and stderr to `sink`.
+/// Input: the command line and sink. Output: its exit code and all output.
+fn tee(args: &[String], sink: &mut (dyn Write + Send)) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut child = Command::new(&args[0])
+        .args(&args[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Mutex::new(sink);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    std::thread::scope(|s| {
+        let copy = |stream: Box<dyn Read + Send>| {
+            let log = Arc::clone(&log);
+            let sink = &sink;
+            move || {
+                let mut reader = BufReader::new(stream);
+                let mut line = Vec::new();
+                while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                    let mut out = sink.lock().expect("sink lock");
+                    let _ = out.write_all(&line);
+                    let _ = out.flush();
+                    log.lock().expect("log lock").extend_from_slice(&line);
+                    line.clear();
+                }
+            }
+        };
+        s.spawn(copy(Box::new(stdout)));
+        s.spawn(copy(Box::new(stderr)));
+    });
+    let status = child.wait()?;
+    let log = std::mem::take(&mut *log.lock().expect("log lock"));
+    Ok((status_code(status), log))
+}
+
+/// The warning lines in a log, numbered like `grep -n`. Input: the raw
+/// output. Output: "N:warning: ..." rows, colour codes removed.
+fn warnings(log: &[u8]) -> Vec<String> {
+    let plain: Vec<u8> = log.iter().copied().filter(|&b| b != 0x1b).collect();
+    let text = String::from_utf8_lossy(&plain);
+    let colour = regex::Regex::new(r"\[[0-9;]*[mK]").expect("colour pattern");
+    text.split('\n')
+        .enumerate()
+        .filter_map(|(n, line)| {
+            let line = colour.replace_all(line, "");
+            line.starts_with("warning:")
+                .then(|| format!("{}:{line}", n + 1))
+        })
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn run(script: &str) -> (u8, String) {
+        let mut out = Vec::new();
+        let args = ["sh", "-c", script].map(String::from);
+        let rc = check(&args, &mut out);
+        (rc, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn clean_output_passes_through() {
+        let (rc, out) = run(r#"echo "   Compiling a"; echo "    Finished dev""#);
+        assert_eq!(rc, 0);
+        assert!(out.contains("Finished dev"));
+    }
+
+    #[test]
+    fn warning_on_stderr_fails_and_passes_through() {
+        let (rc, out) = run(
+            r#"echo "warning: \`package.homepage\` is redundant with \`package.repository\`" >&2"#,
+        );
+        assert_eq!(rc, 1, "plain warning on stderr");
+        assert!(
+            out.contains("is redundant"),
+            "warning text was not passed through"
+        );
+    }
+
+    #[test]
+    fn coloured_warning_fails() {
+        let (rc, _) = run(
+            r#"printf "\033[1m\033[33mwarning\033[0m\033[1m: unused variable: \`x\`\033[0m\n""#,
+        );
+        assert_eq!(rc, 1);
+    }
+
+    #[test]
+    fn failing_command_keeps_its_own_code() {
+        assert_eq!(run(r#"echo "warning: x"; exit 3"#).0, 3);
+        assert_eq!(run("exit 4").0, 4);
+    }
+
+    #[test]
+    fn warning_not_at_line_start_passes() {
+        assert_eq!(
+            run(r#"echo "  = note: warning: inside a note"; echo "test warning::a ... ok""#).0,
+            0
+        );
+    }
+
+    #[test]
+    fn no_command_is_a_usage_error() {
+        assert_eq!(main(&[]), Ok(2));
+    }
+}
