@@ -1,0 +1,30 @@
+---
+title: The course
+description: Learn to build LLM agents in Rust with troupekit, level by level, from a first agent to real applications.
+---
+
+# The course
+
+This course takes you from "what is an agent?" to shipping real applications built on one. Every lesson is short, and every lesson has one program behind it. The code on each page is copied from an example in the repository, and CI compiles every one of them, so what you read is what runs.
+
+You do not need to know anything about agents to start. You do need a little Rust: functions, `async`, `Result` and `?`. If you are coming from Python or TypeScript, the first lessons go slowly enough that the Rust stays out of the way.
+
+## How the lessons work
+
+Each lesson has the same shape. We start with the problem, the moment in a real project where you would want this. Then we read the example together, a few lines at a time. Then you run it, and the page tells you what to look for in the output.
+
+The online examples call `anthropic/claude-haiku-5-5`, priced in the built-in catalog at 0.10 dollars per million input tokens and 0.50 per million output tokens, and every one of them sets a spend cap in code, so a run cannot cost more than a couple of cents. Set your key once:
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+and run any lesson from a clone of the repository with `cargo run -p troupekit --example <name>`.
+
+## The levels
+
+| Level | Lesson | What you build |
+|---|---|---|
+| 0 | [Why agents, why Rust](why.md) | a one-line agent, and a reason to want one |
+
+More lessons follow: memory, knowledge, graphs, tracing, runs that survive a kill, budgets shared across runs, and then whole applications.

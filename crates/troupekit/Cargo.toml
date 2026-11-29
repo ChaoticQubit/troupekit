@@ -64,6 +64,10 @@ test = true
 name = "kill_model_call"
 required-features = ["llama", "sqlite"]
 
+[[example]]
+name = "course_hello"
+required-features = ["kit"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"

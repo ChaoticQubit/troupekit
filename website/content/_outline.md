@@ -43,6 +43,15 @@ One page per example of the `troupekit` crate, plus one page for the benchmark e
 | Offline support agent | `guides/support-agent-offline.md` | `crates/troupekit/examples/support_agent_offline.rs` (a stub in 0.3) |
 | Benchmarks | `guides/benchmarks.md` | `crates/troupekit-index/examples/`, `crates/troupekit-kit/examples/`, `crates/troupekit-local/examples/`, `crates/troupekit-store-sqlite/examples/`, `crates/troupekit-trace/examples/` |
 
+## Course
+
+A public course, level by level. Each lesson is one page and one example of the `troupekit` crate that CI compiles.
+
+| Page | File | Source example |
+|---|---|---|
+| The course | `course/index.md` | the lesson pages below |
+| Level 0: why agents, why Rust | `course/why.md` | `crates/troupekit/examples/course_hello.rs` |
+
 ## Reference
 
 | Page | File | Sources |
