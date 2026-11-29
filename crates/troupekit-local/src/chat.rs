@@ -11,6 +11,8 @@ use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, CompletionResponse, Delta, StopReason};
 use troupekit_providers::Model;
 
+const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
+
 /// Settings of a `LocalChat`: tool mode, the temperature used when a
 /// request has none, the sampling seed, whether end of text is banned
 /// and an optional minimum confidence. Defaults are plan rows S18 to S22.
@@ -204,10 +206,9 @@ impl LocalChat {
                     ContentPart::ToolCall { name, arguments, .. } => {
                         lines.push(serde_json::json!({ "tool": name, "arguments": arguments }).to_string())
                     }
-                    ContentPart::ToolResult { call_id, content, is_error } => lines.push(format!(
-                        "Tool output, JSON encoded: {}",
-                        serde_json::json!({ "call_id": call_id, "content": content, "is_error": is_error })
-                    )),
+                    ContentPart::ToolResult { content, is_error, .. } => {
+                        lines.push(tool_response(content, *is_error))
+                    }
                     ContentPart::Image { .. } => {
                         return Err(ProviderError::new(
                             ProviderErrorKind::BadRequest,
@@ -426,6 +427,18 @@ fn next_call_id(messages: &[Message]) -> String {
         .max()
         .unwrap_or(0);
     format!("local-{}", highest.saturating_add(1))
+}
+
+/// Renders one tool result the way Qwen-style chat templates expect it in
+/// a user turn: `<tool_response>\n...\n</tool_response>`, which the
+/// template reads as a tool turn and not as a new question. A failed
+/// call's content starts with `error: `; a closing tag inside the content
+/// is escaped so a tool cannot end the block early. Output: the block.
+fn tool_response(content: &str, is_error: bool) -> String {
+    let body = content.replace(TOOL_RESPONSE_CLOSE, "<\\/tool_response>");
+    assert!(!body.contains(TOOL_RESPONSE_CLOSE));
+    let prefix = if is_error { "error: " } else { "" };
+    format!("<tool_response>\n{prefix}{body}\n{TOOL_RESPONSE_CLOSE}")
 }
 
 fn server(e: LocalError) -> ProviderError {

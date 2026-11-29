@@ -49,6 +49,7 @@ pub(crate) fn turn_prompt(tools: &[ToolSpec], mode: ToolMode, output: Option<&Va
     }
     out.push_str("To call a tool, reply with only this JSON object and nothing else:\n");
     out.push_str("{\"tool\":\"<name>\",\"arguments\":{...}}\n");
+    out.push_str("A tool's result comes back inside <tool_response></tool_response>. Use it; call a tool again only when you still need something the results do not hold.\n");
     match mode {
         ToolMode::Auto => match output {
             None => out.push_str("If no tool is needed, reply in plain text.\n"),
