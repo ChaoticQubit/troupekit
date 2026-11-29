@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, ready, Mode, Spend, ANTHROPIC};
+use crate::harness::{child, is_role, model_turns, ready, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,15 +99,24 @@ async fn local_tool_call_runs_the_tool() {
     let Some(path) = gguf(CHAT) else {
         return row.skip();
     };
+    let sink = Arc::new(MemorySink::new(10_000));
     let outcome = Agent::new("forecaster")
         .instructions("Call local_weather for the city the user names, then answer. /no_think")
         .tool(local_weather)
         .max_tokens(96)
         .max_turns(3)
         .local(path)
+        .tracing(true)
+        .trace_to(sink.clone())
+        .trace_content(true)
         .run_with("What is the weather in Oslo?")
         .await
-        .expect("the local tool run finishes");
+        .unwrap_or_else(|e| {
+            panic!(
+                "the local tool run finishes: {e:?}; turns: {:#?}",
+                model_turns(&sink)
+            )
+        });
     assert!(
         LOCAL_TOOL_CALLS.load(Ordering::SeqCst) >= 1,
         "the local model never called the tool: {:?}",
