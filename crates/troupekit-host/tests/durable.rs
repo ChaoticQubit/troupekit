@@ -421,8 +421,9 @@ const NEST: &str = "name = 'nest'\nstart = 'seed'\n[state]\ngoal = 'string'\na =
 
 const KID: &str = "name = 'kid'\nstart = 'k1'\n[state]\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k1'\nkind = 'tool'\ntool = 'fast'\nwrites = 'other'\n[[nodes]]\nid = 'k2'\nkind = 'tool'\ntool = 'fast'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k1'\nto = 'k2'\n[[edges]]\nfrom = 'k2'\nto = 'e'\n";
 
-/// Serves the stack's graph io and the flow `kid` for subflow nodes.
-struct WithKid(Arc<troupekit_graph::SimpleGraphIo>);
+/// Serves the stack's graph io and, for the subflow `kid`, the flow text
+/// it holds.
+struct WithKid(Arc<troupekit_graph::SimpleGraphIo>, &'static str);
 
 #[async_trait::async_trait]
 impl troupekit_graph::GraphIo for WithKid {
@@ -440,7 +441,7 @@ impl troupekit_graph::GraphIo for WithKid {
 
     async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, troupekit_graph::GraphError> {
         assert_eq!(name, "kid");
-        troupekit_graph::Flow::parse("test/kid.toml", KID).map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
+        troupekit_graph::Flow::parse("test/kid.toml", self.1).map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
     }
 }
 
@@ -477,7 +478,7 @@ async fn finished_subflow_leaves_no_branch_writes() {
     let (tools, fast, _slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let store = Arc::new(Recording(s.checkpoints.clone(), Mutex::default()));
-    let io = Arc::new(WithKid(s.io.clone()));
+    let io = Arc::new(WithKid(s.io.clone(), KID));
     let runner = Runner::new(s.queue.clone(), store.clone(), io.clone());
     let flow = troupekit_graph::Flow::parse("test/nest.toml", NEST).unwrap();
     let input = [("goal".to_string(), json!("g"))].into_iter().collect();
@@ -503,7 +504,7 @@ async fn finished_subflow_leaves_no_branch_writes() {
 async fn drop_kept_moves_a_queued_subflow_run_on_without_parent_results() {
     let (tools, fast, _slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
-    let io = Arc::new(WithKid(s.io.clone()));
+    let io = Arc::new(WithKid(s.io.clone(), KID));
     let runner = Runner::new(s.queue.clone(), s.checkpoints.clone(), io.clone());
     let flow = troupekit_graph::Flow::parse("test/nest.toml", NEST).unwrap();
     let input = [("goal".to_string(), json!("g"))].into_iter().collect();
@@ -520,4 +521,49 @@ async fn drop_kept_moves_a_queued_subflow_run_on_without_parent_results() {
     assert_eq!(s.queue.job(id), Some(JobState::Done));
     assert_eq!(s.saved(id).await.state()["a"], json!("A"));
     assert_eq!(fast.lock().unwrap().len(), 2);
+}
+
+const GATE_NEST: &str = "name = 'gate'\nstart = 'h'\n[state]\ngoal = 'string'\nok = 'bool'\na = 'string?'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'a'\n[[nodes]]\nid = 'done'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'done'\n";
+
+const KID_CHANGED: &str = "name = 'kid'\nstart = 'k1'\n[state]\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k1'\nkind = 'tool'\ntool = 'slow'\nwrites = 'other'\n[[nodes]]\nid = 'k2'\nkind = 'tool'\ntool = 'fast'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k1'\nto = 'k2'\n[[edges]]\nfrom = 'k2'\nto = 'e'\n";
+
+#[tokio::test]
+async fn enqueue_after_the_child_flow_is_restored_resumes_the_failed_job() {
+    let (tools, fast, slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let old = Arc::new(WithKid(s.io.clone(), KID));
+    let changed = Arc::new(WithKid(s.io.clone(), KID_CHANGED));
+    let store: &dyn CheckpointStore = s.checkpoints.as_ref();
+    let flow = troupekit_graph::Flow::parse("test/gate.toml", GATE_NEST).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let mut run = troupekit_graph::GraphRun::start(flow, input, Limits::default(), old.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(old.as_ref(), store).await.unwrap();
+    assert!(matches!(out, troupekit_graph::GraphOutcome::Waiting(_)), "{out:?}");
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!(true)).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(old.as_ref(), store).await.unwrap();
+    assert_eq!(out, troupekit_graph::GraphOutcome::Continue, "the child is mid-flow");
+    drop(run);
+    assert_eq!(fast.lock().unwrap().len(), 1, "the child's first tool ran before the crash");
+    let failing = Runner::new(s.queue.clone(), s.checkpoints.clone(), changed);
+    failing.enqueue(&s.saved(id).await).await.unwrap();
+    let report = tokio::time::timeout(WAIT, failing.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert!(report.errors.iter().any(|e| e.contains("flow changed")), "{:?}", report.errors);
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })), "{:?}", s.queue.job(id));
+    let again = tokio::time::timeout(WAIT, failing.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert_eq!(again.processed, 0, "a failed job is never retried on its own");
+    assert!(slow.lock().unwrap().is_empty(), "the changed flow never runs");
+    let runner = Runner::new(s.queue.clone(), s.checkpoints.clone(), old.clone());
+    runner.enqueue(&s.saved(id).await).await.unwrap();
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(s.queue.job(id), Some(JobState::Done));
+    assert_eq!(s.saved(id).await.state()["a"], json!("A"));
+    assert_eq!(fast.lock().unwrap().len(), 2, "only the child's unfinished tool runs after the restore");
+    assert!(slow.lock().unwrap().is_empty());
 }
