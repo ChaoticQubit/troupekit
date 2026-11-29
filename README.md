@@ -18,7 +18,7 @@ cargo add tokio --features rt-multi-thread,macros
 
 Troupekit is an open-source Rust framework for LLM agents that run inside your own program. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file. You give it tools, memory and documents, and you can run it in graph workflows that survive a restart.
 
-<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-workflow.gif" alt="Animated diagram of a workflow run through plan, approve, route, save and done steps, each checkpointed. The code below parses the workflow with Workflow::parse, creates a GraphRun, enqueues it on troupe.runner and answers the human approval step with runner.resume(run_id, "approve", json!(true))." width="720"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-workflow.gif" alt="Animated diagram of a workflow run through plan, approve, route and save steps, each checkpointed, to done. The code below parses the workflow with Workflow::parse, creates a GraphRun, enqueues it on troupe.runner and answers the human approval step with runner.resume(run_id, &quot;approve&quot;, json!(true))." width="720"></p>
 
 ## Why Troupekit
 
