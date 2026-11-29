@@ -8,6 +8,10 @@ use troupekit_trace::{
 
 const HEADER: &str = "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000ab\"}";
 
+/// Bytes the JSONL sink keeps free for its `truncated` record: the
+/// longest marker plus its newline, as `MARKER_BYTES_MAX + 1` in the sink.
+const MARKER_RESERVE: usize = 81;
+
 fn append() -> JsonlOptions {
     JsonlOptions::default().with_append(true)
 }
@@ -72,8 +76,9 @@ fn jsonl_stops_at_max_bytes_with_one_truncated_record() {
     assert_eq!(record["trace"], "00000000000000ab");
     assert!(record["ts_us"].is_u64());
     let body: usize = lines[..lines.len() - 1].iter().map(|l| l.len() + 1).sum();
-    assert!(body <= 1_000);
-    assert!(body + line.len() + 1 > 1_000);
+    assert!(text.len() <= 1_000, "the marker is inside the limit");
+    assert!(body + MARKER_RESERVE <= 1_000);
+    assert!(body + line.len() + 1 + MARKER_RESERVE > 1_000);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

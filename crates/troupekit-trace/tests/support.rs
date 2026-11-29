@@ -121,8 +121,9 @@ pub fn num(record: &Json, key: &str) -> u64 {
         .unwrap_or_else(|| panic!("{key} missing in {record}"))
 }
 
-/// Returns a fresh path under the system temp folder that does not exist yet.
-/// Input: a label for the test. Output: the path; the test removes it.
+/// Creates a fresh, empty folder under the system temp folder, so a test
+/// can write files into it. Input: a label for the test. Output: the
+/// folder's path; the test removes it.
 /// Unique per process, label and call, so parallel tests never share one.
 pub fn scratch_dir(label: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,5 +135,7 @@ pub fn scratch_dir(label: &str) -> std::path::PathBuf {
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(dir.is_dir(), "the scratch dir was created");
     dir
 }
