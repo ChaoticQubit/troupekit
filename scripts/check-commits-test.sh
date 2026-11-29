@@ -49,7 +49,10 @@ for body in "Adds prompt caching for the Anthropic provider." \
   "Rows created by cursor iteration keep their order." \
   "Co-Authored-By: Ada Lovelace <ada@example.com>" \
   "Generated with cargo xtask from the catalog." \
-  "Signed-off-by: Ada Lovelace <ada@example.com>"; do
+  "Signed-off-by: Ada Lovelace <ada@example.com>" \
+  "Co-Authored-By: Ada Lovelace <ada@anthropic.com>" \
+  "Co-Authored-By: Ada Lovelace <ada@openai.com>" \
+  "Co-Authored-By: Ada Lovelace <ada@cursor.com>"; do
   c "feat(providers): vendor work${nl}${nl}${body}"
 done
 run "$base" HEAD >/dev/null 2>&1 || fail "product mention rejected: $(run "$base" HEAD 2>&1)"
@@ -86,6 +89,16 @@ for who in "Claude <noreply@anthropic.com>" "Copilot <copilot@github.com>"; do
   if run "$base" HEAD >/dev/null 2>&1; then
     fail "tool author passed: $who"
   fi
+  g reset -q --hard "$good"
+done
+
+for who in "Ada Lovelace <ada@anthropic.com>" "Ada Lovelace <ada@openai.com>" "Ada Lovelace <ada@cursor.com>"; do
+  good="$(g rev-parse HEAD)"
+  name="${who% <*}"
+  mail="${who#*<}"
+  mail="${mail%>}"
+  git -C "$repo" -c user.name="$name" -c user.email="$mail" commit -q --allow-empty -m "fix(kit): by a person"
+  run "$base" HEAD >/dev/null 2>&1 || fail "human author at a tool vendor rejected: $who"
   g reset -q --hard "$good"
 done
 
