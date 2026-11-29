@@ -1,5 +1,5 @@
 use crate::host::{HostTransport, HttpSink};
-use crate::host_transport::wrap_transport;
+use crate::host_transport::{origin, wrap_transport};
 use crate::records::{HostError, HostHeader, HostHttpRequest};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -224,4 +224,56 @@ async fn transport_refuses_a_reported_redirect() {
         assert_eq!(err.unwrap_err(), HttpErrorKind::Rejected, "{status}");
         assert_eq!(host.calls.lock().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn origin_drops_only_the_default_port() {
+    let plain = origin("https://api.vendor.test/v1/chat");
+    assert_eq!(plain.as_deref(), Some("https://api.vendor.test"));
+    assert_eq!(origin("https://API.vendor.test:443/v1/chat"), plain);
+    assert_eq!(
+        origin("http://localhost:80/v1"),
+        origin("http://localhost/v1")
+    );
+    assert_eq!(origin("https://[::1]:443/v1"), origin("https://[::1]/v1"));
+    assert_ne!(origin("https://api.vendor.test:8443/v1"), plain);
+    assert_ne!(origin("https://api.vendor.test:4430/v1"), plain);
+    assert_ne!(
+        origin("http://api.vendor.test:443/v1"),
+        origin("http://api.vendor.test/v1")
+    );
+    assert_ne!(origin("https://api.vendor.test:80/v1"), plain);
+    assert_eq!(origin("https://user@api.vendor.test:443/v1"), None);
+}
+
+#[tokio::test]
+async fn transport_accepts_final_url_with_the_default_port() {
+    let same = host(Box::new(|_, sink| {
+        sink.head(
+            200,
+            "https://api.vendor.test:443/v1/chat".into(),
+            Vec::new(),
+        );
+        sink.chunk(b"ok".to_vec());
+        Ok(())
+    }));
+    let transport = wrap_transport(same, BASE, false, 1024);
+    let body = body_of(&*transport, &format!("{BASE}/chat")).await;
+    assert_eq!(body.unwrap(), b"ok".to_vec());
+    let other = host(Box::new(|_, sink| {
+        sink.head(
+            200,
+            "https://api.vendor.test:8443/v1/chat".into(),
+            Vec::new(),
+        );
+        sink.chunk(b"x".to_vec());
+        Ok(())
+    }));
+    let transport = wrap_transport(other, BASE, false, 1024);
+    let err = transport
+        .send(post(&format!("{BASE}/chat")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Rejected);
 }
