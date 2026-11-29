@@ -105,7 +105,7 @@ fn killed_mid_model_call_resumes_from_checkpoint() {
             "round {round}: the killed run exits uncleanly"
         );
         assert!(
-            first.lines.try_iter().all(|l| !l.starts_with("DONE")),
+            first.lines.iter().all(|l| !l.starts_with("DONE")),
             "round {round}: the kill landed after the model call"
         );
 
