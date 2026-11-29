@@ -1,6 +1,7 @@
 use super::ffi;
 use super::metrics;
 use super::sampler::Sampler;
+use super::text::Gen;
 use crate::error::LocalError;
 use crate::model::{ChatMessage, Flow, GenParams, GenStop, Generation, LocalInfo, LocalModel};
 use std::ffi::{c_char, CString};
@@ -327,6 +328,7 @@ impl LlamaModel {
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 clear(&mut guard);
+                self.state.clear_poison();
                 guard
             }
         };
@@ -578,15 +580,15 @@ impl LocalModel for LlamaModel {
                 return Err(LocalError::Unsupported("chat template"));
             }
             let n = n as usize;
-            if n <= buf.len() {
-                buf.truncate(n);
-                return String::from_utf8(buf)
-                    .map_err(|_| LocalError::Tokenize("template output is not UTF-8".into()));
-            }
             if n > TEXT_MAX_BYTES {
                 return Err(LocalError::Tokenize(format!(
                     "prompt would be {n} bytes, limit {TEXT_MAX_BYTES}"
                 )));
+            }
+            if n <= buf.len() {
+                buf.truncate(n);
+                return String::from_utf8(buf)
+                    .map_err(|_| LocalError::Tokenize("template output is not UTF-8".into()));
             }
             buf.resize(n, 0);
         }
@@ -765,8 +767,11 @@ impl LlamaModel {
             }
             self.decode(&mut state, &[token], false)?;
         }
-        if stop != GenStop::Stop {
-            text.finish(on_token);
+        if stop != GenStop::Stop
+            && text.finish(on_token) == Flow::Stop
+            && stop != GenStop::Cancelled
+        {
+            stop = GenStop::Stop;
         }
         let mean = (params.confidence() && generated > 0)
             .then(|| (logprob_sum / generated as f64).min(0.0))
@@ -855,98 +860,6 @@ impl LlamaModel {
             sum.iter_mut().for_each(|x| *x /= norm);
         }
         Ok(sum)
-    }
-}
-
-struct Gen<'a> {
-    text: String,
-    pending: Vec<u8>,
-    emitted: usize,
-    stops: &'a [String],
-    hold: usize,
-}
-
-impl<'a> Gen<'a> {
-    fn new(stops: &'a [String]) -> Self {
-        let hold = stops
-            .iter()
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1);
-        Self {
-            text: String::new(),
-            pending: Vec::new(),
-            emitted: 0,
-            stops,
-            hold,
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8], on_token: &mut dyn FnMut(&str) -> Flow) -> Flow {
-        self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                self.text.push_str(s);
-                self.pending.clear();
-            }
-            Err(e) if e.error_len().is_none() => {
-                let valid = e.valid_up_to();
-                let s = std::str::from_utf8(&self.pending[..valid]).expect("prefix is valid");
-                self.text.push_str(s);
-                self.pending.drain(..valid);
-            }
-            Err(_) => {
-                self.text.push_str(&String::from_utf8_lossy(&self.pending));
-                self.pending.clear();
-            }
-        }
-        let mut search_from = self.emitted.saturating_sub(self.hold);
-        while !self.text.is_char_boundary(search_from) {
-            search_from -= 1;
-        }
-        let hit = self
-            .stops
-            .iter()
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| {
-                self.text[search_from..]
-                    .find(s.as_str())
-                    .map(|i| search_from + i)
-            })
-            .min();
-        if let Some(at) = hit {
-            self.text.truncate(at);
-            self.emit_to(at, on_token);
-            return Flow::Stop;
-        }
-        let mut safe = self.text.len().saturating_sub(self.hold);
-        while !self.text.is_char_boundary(safe) {
-            safe -= 1;
-        }
-        self.emit_to(safe, on_token)
-    }
-
-    fn emit_to(&mut self, end: usize, on_token: &mut dyn FnMut(&str) -> Flow) -> Flow {
-        if end <= self.emitted {
-            return Flow::Continue;
-        }
-        let flow = on_token(&self.text[self.emitted..end]);
-        self.emitted = end;
-        flow
-    }
-
-    fn finish(&mut self, on_token: &mut dyn FnMut(&str) -> Flow) {
-        if !self.pending.is_empty() {
-            self.text.push_str(&String::from_utf8_lossy(&self.pending));
-            self.pending.clear();
-        }
-        let end = self.text.len();
-        self.emit_to(end, on_token);
-    }
-
-    fn into_text(self) -> String {
-        self.text
     }
 }
 

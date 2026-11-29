@@ -149,6 +149,37 @@ fn prefix_reuse_skips_shared_tokens() {
 }
 
 #[test]
+fn a_caught_callback_panic_clears_the_cache_once() {
+    let model = load();
+    let p = prompt(&model, "Hello.");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model.generate(&p, &greedy(2), &mut |_| panic!("callback fails"))
+    }));
+    assert!(caught.is_err(), "the callback panic reaches the caller");
+    let recovered = model
+        .generate(&p, &greedy(2), &mut |_| Flow::Continue)
+        .expect("first call after the panic");
+    assert_eq!(recovered.metrics().reused_prefix_tokens(), 0);
+    let again = model
+        .generate(&p, &greedy(2), &mut |_| Flow::Continue)
+        .expect("second call after the panic");
+    assert!(
+        again.metrics().reused_prefix_tokens() > 0,
+        "the cache was cleared again: the lock is still poisoned"
+    );
+}
+
+#[test]
+fn a_rendered_prompt_over_64_mib_is_refused_even_when_it_fits_the_buffer() {
+    let model = load();
+    let msgs = vec![ChatMessage::new(ChatRole::User, ""); 2_500_000];
+    let err = model
+        .render_chat(&msgs, false)
+        .expect_err("over 64 MiB of template output");
+    assert!(matches!(err, LocalError::Tokenize(_)), "{err:?}");
+}
+
+#[test]
 fn reset_clears_the_cache() {
     let model = load();
     let p = prompt(&model, "Hello.");

@@ -7,9 +7,12 @@ pub(crate) mod ffi;
 mod metrics;
 mod model;
 mod sampler;
+mod text;
 mod width;
 
 pub use model::{LlamaModel, LlamaSettings};
+
+use crate::model::Flow;
 
 use std::ffi::CStr;
 use std::sync::{Mutex, Once};
