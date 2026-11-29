@@ -2,7 +2,7 @@
 name = "troupekit-e2e"
 description = "End-to-end suite: small real programs built only on the troupekit public API, run against real models and real stores."
 edition.workspace = true
-version.workspace = true
+version = "0.0.0"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.89"
