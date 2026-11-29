@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# Troupekit
+# Troupekit: a Rust framework for LLM agents
 
 [![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs.rs](https://img.shields.io/docsrs/troupekit?labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
 

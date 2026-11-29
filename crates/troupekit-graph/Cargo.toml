@@ -1,14 +1,14 @@
 [package]
 name = "troupekit-graph"
-description = "Durable TOML workflows for the Troupekit agent framework: agent, tool, human, router, join and end nodes run by a checkpointable graph run."
+description = "Durable TOML workflows for the Troupekit LLM agent framework: agent, tool, human, router, join and end nodes run by a checkpointable graph run."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["workflow", "llm", "agents", "durable", "human-in-the-loop"]
+categories = ["asynchronous"]
 rust-version.workspace = true
 autotests = false
 

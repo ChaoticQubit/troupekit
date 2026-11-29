@@ -1,14 +1,14 @@
 [package]
 name = "troupekit"
-description = "Troupekit entry crate: one builder that wires the stores, the runner and the engines of the Troupekit agent framework."
+description = "Rust framework for LLM agents that run inside your own program: #[agent] functions or persona TOML files, tools, memory, document search and graph workflows that survive a restart."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "ai-agents", "framework", "workflow"]
+categories = ["asynchronous", "development-tools"]
 rust-version = "1.89"
 autotests = false
 
