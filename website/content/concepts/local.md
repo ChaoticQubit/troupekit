@@ -31,7 +31,7 @@ recommended = false
 
 ## The model cache
 
-Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download is never loaded.
+Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download never lands in the cache. A file already in the folder is not hashed again: it is used whenever its size matches, so keep the folder writable only by your own user.
 
 The folder is `$TROUPEKIT_MODEL_DIR` when it is set, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app has its own storage rules, so it passes its own folder to `ModelCache::new(dir)`.
 
