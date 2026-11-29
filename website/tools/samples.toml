@@ -465,3 +465,27 @@ page = "course/app-support.md"
 n = 2
 starts = "let conversations = ["
 files = ["crates/troupekit/examples/course_app_support.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 1
+starts = "fn outliner() -> Agent {"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 2
+starts = "#[tool]"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 3
+starts = "async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 4
+starts = "let before = std::fs::read_to_string(folder.path().join(\"outline-crash.txt\"))?;"
+files = ["crates/troupekit/examples/course_app_research.rs"]

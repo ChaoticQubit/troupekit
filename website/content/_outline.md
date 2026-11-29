@@ -61,6 +61,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 | Runs that survive a kill | `course/resume.md` | `crates/troupekit/examples/course_resume.rs` |
 | Budgets across runs | `course/shared-budgets.md` | `crates/troupekit/examples/course_shared_budget.rs` |
 | Build it: a support agent with knowledge | `course/app-support.md` | `crates/troupekit/examples/course_app_support.rs` |
+| Build it: a research pipeline that survives a kill | `course/app-research.md` | `crates/troupekit/examples/course_app_research.rs` |
 
 ## Reference
 
