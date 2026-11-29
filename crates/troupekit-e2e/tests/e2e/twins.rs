@@ -1,4 +1,4 @@
-use crate::harness::{ready, Mode};
+use crate::harness::{model_turns, ready, Mode};
 use crate::row;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -197,15 +197,24 @@ async fn closure_tool_runs_on_the_device() {
             format!("Sunny in {}", t.city.trim())
         },
     );
+    let sink = Arc::new(MemorySink::new(10_000));
     let outcome = Agent::new("forecaster")
         .instructions("Call town_weather for the city the user names, then answer. /no_think")
         .tool(weather)
         .max_tokens(96)
         .max_turns(3)
         .local(path)
+        .tracing(true)
+        .trace_to(sink.clone())
+        .trace_content(true)
         .run_with("What is the weather in Oslo?")
         .await
-        .expect("the local tool run finishes");
+        .unwrap_or_else(|e| {
+            panic!(
+                "the local tool run finishes: {e:?}; turns: {:#?}",
+                model_turns(&sink)
+            )
+        });
     assert!(
         TWIN_CLOSURE_CALLS.load(Ordering::SeqCst) >= 1,
         "the local model never called the closure tool: {:?}",
@@ -231,10 +240,14 @@ async fn memory_is_kept_on_the_device() {
             .instructions("You are a friendly assistant. Keep answers short. /no_think")
             .memory(AgentMemory::new("ada", "chat").sqlite(&db))
     };
+    let first = Arc::new(MemorySink::new(10_000));
     agent()
+        .tracing(true)
+        .trace_to(first.clone())
+        .trace_content(true)
         .run_with("Please remember this: my favorite color is teal.")
         .await
-        .expect("first run");
+        .unwrap_or_else(|e| panic!("first run: {e:?}; turns: {:#?}", model_turns(&first)));
     let sink = Arc::new(MemorySink::new(10_000));
     let second = agent()
         .tracing(true)
@@ -384,13 +397,17 @@ async fn max_turns_stops_a_local_tool_loop() {
         .instructions("Call twin_clue. Whenever it says not done, call it again. /no_think")
         .tool(twin_clue)
         .max_tokens(64)
-        .max_turns(2)
+        .max_turns(1)
         .local(path)
         .run_with("Start the hunt.")
         .await;
     match failed {
         Err(KitError::Failed { reason, .. }) => {
-            assert!(reason.contains("max_turns 2"), "{reason}")
+            assert!(reason.contains("max_turns 1"), "{reason}");
+            assert!(
+                TWIN_CLUES.load(Ordering::SeqCst) >= 1,
+                "the run stopped before the tool ran"
+            );
         }
         other => panic!("the turn limit did not stop the local run: {other:?}"),
     }

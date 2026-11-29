@@ -299,3 +299,28 @@ macro_rules! row {
         $crate::harness::Row::new($id, $test, file!(), line!(), $mode)
     };
 }
+
+/// Returns what each local model call saw and said, from a sink a run
+/// traced to with content on: every `model.call` start's `messages` and
+/// every matching end's `reply`, in order. Input: the sink. Output: one
+/// string per field, for a failure message.
+#[cfg(feature = "local")]
+pub fn model_turns(sink: &troupekit::trace::MemorySink) -> Vec<String> {
+    let records: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let mut calls = Vec::new();
+    let mut out = Vec::new();
+    for r in &records {
+        let key = (r["trace"].clone(), r["span"].clone());
+        if r["t"] == "start" && r["name"] == "model.call" {
+            out.push(format!("messages: {}", r["fields"]["messages"]));
+            calls.push(key);
+        } else if r["t"] == "end" && calls.contains(&key) {
+            out.push(format!("reply: {}", r["fields"]["reply"]));
+        }
+    }
+    out
+}
