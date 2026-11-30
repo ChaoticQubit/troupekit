@@ -33,7 +33,7 @@ recommended = false
 
 ## The model cache
 
-Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download never lands in the cache. A file already in the folder is not hashed again: it is used whenever its size matches, so keep the folder writable only by your own user.
+Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size and SHA-256 match the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download never lands in the cache. A file already in the folder is hashed once per process; later loads skip the hash while the file keeps its device, inode, size and modification time.
 
 The folder is `$TROUPEKIT_MODEL_DIR` when it is set, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app has its own storage rules, so it passes its own folder to `ModelCache::new(dir)`.
 
@@ -107,10 +107,10 @@ Whether a target runs on the device is never read from TOML. Your code declares 
 
 ## Private agents
 
-Some data must never leave the device. `.private(true)` keeps an agent's model requests on the device, even on fallback: the route never plans a cloud target. `build` also refuses a private agent that would send text to a cloud model another way: one with no on-device model, a cloud knowledge embedder, or a judge eval that names a cloud model.
+Some data must never leave the device. `.private(true)` keeps an agent's model requests on the device, even on fallback: the route never plans a cloud target. `build` also refuses a private agent that would send text to a cloud model another way: one with no on-device model, a cloud knowledge embedder, a judge eval that names a cloud model, or a network tool.
 
 > [!WARNING]
-> `.private(true)` does not stop tools. `web_fetch`, `web_search` and HTTP tools still send their requests over the network, with whatever the model puts in the arguments. Give a private agent no network tools.
+> `build` refuses `web_fetch`, `web_search`, HTTP and hosted tools on a private agent, because each one reports `uses_network`. A custom tool is trusted unless it overrides `uses_network` to return `true`, so set it on any tool of yours that sends a request.
 
 ## Tiers, network and device state
 

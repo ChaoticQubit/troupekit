@@ -21,10 +21,10 @@ Each key does what the builder method of the same name does: `max_turns = 4` in 
 
 | Group | Keys |
 |---|---|
-| Model and limits | `model`, `max_turns`, `max_tokens`, `retries`, `limits`, `local`, `download`, `route`, `private`, `tier` |
+| Model and limits | `model`, `model_client`, `transport`, `max_turns`, `max_tokens`, `retries`, `limits`, `local`, `download`, `route`, `private`, `tier` |
 | Prompt | `name`, `display_name`, `role`, `goal`, `instructions` |
 | Capabilities | `tools`, `evals`, `memory`, `knowledge`, `laws`, `auto_laws` |
-| Storage and tracing | `checkpoints`, `trace`, `trace_content` |
+| Storage and tracing | `checkpoints`, `events`, `trace`, `trace_content` |
 
 One key has no builder twin: `crate` sets the path to the troupekit crate.
 
@@ -114,7 +114,7 @@ sources = "list<{title, url}>"
 | Type | Means |
 |---|---|
 | `string`, `int`, `number`, `bool` | a scalar |
-| `list`, `list<T>` | a list, of anything or of `T` |
+| `list`, `list<T>` | a list of strings, or of `T` |
 | `{a, b: T}` | an object; a field without a type is a string |
 | `enum(x, y)` | one of the listed values |
 | any type with a trailing `?` | the value may be null |

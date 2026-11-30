@@ -44,6 +44,7 @@ The second build embeds nothing because no file changed. In an app, this is what
 | `chunk(cfg)` | chunk size and overlap, in estimated tokens | 200 tokens, 20 of overlap |
 | `load(settings)` | folder walk bounds and filters | `LoadSettings::default()` |
 | `allow_failed(on)` | let `build` succeed when some files fail; they retry on the next build | `false` |
+| `allow_remove_all(on)` | let `build` re-ingest a folder that lost more than half its files, or all of them | `false` |
 
 > [!NOTE]
 > If your agent's vendor has no embedding model in the catalog, you must set one with `.embedder(..)`. Without it, `build` fails and tells you so.
@@ -78,11 +79,11 @@ Keyword search finds exact terms, such as an error code or a product name. Vecto
 | filter pairs | 16 |
 | query length | 2 000 chars |
 
-The keyword list comes from SQLite FTS5 and the vector list from `troupekit-index`. The default vector index, `IndexKind::BruteForce`, is exact. `IndexKind::Hnsw(params)` is an approximate graph index; the benchmarks check that its default settings reach a recall@10 of 0.95 against brute force. Either one stores vectors as `Quantization::F32` by default, or as `F16` or `I8` to save memory.
+The keyword list comes from SQLite FTS5 and the vector list from `troupekit-index`. The default vector index, `IndexKind::BruteForce`, is exact. `IndexKind::Hnsw(params)` is an approximate graph index; the tests check that its default settings reach a recall@10 of 0.95 against brute force. Either one stores vectors as `Quantization::F32` by default, or as `F16` or `I8` to save memory.
 
 ## The engine API
 
-You can also skip the builder and drive the engine crates yourself. Here the support example opens the store, ingests a folder and binds a knowledge kit to one user and session:
+You can also skip the builder and drive the engine crates yourself. Here the support example opens the store and ingests a folder:
 
 ```rust
 pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
@@ -100,7 +101,7 @@ See the [Support agent](../guides/support-agent.md) guide for the whole program.
 You can build the same index without writing any code. `troupekit ingest` puts a folder into one SQLite file:
 
 ```text
-usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8]
+usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8] [--max-remove-share PERCENT] [--allow-remove-all]
 ```
 
 `--embedder` takes an embedding model from the catalog as `vendor/model`, or `hashing:<dims>` for an offline hashing embedder that needs no key and no network.
