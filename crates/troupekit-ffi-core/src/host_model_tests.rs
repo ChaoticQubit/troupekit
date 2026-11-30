@@ -232,3 +232,123 @@ fn history_without_tools_in_request_stays_text_for_a_plain_model() {
     assert!(rendered.messages[1].text.contains(r#""tool":"add""#));
     assert!(rendered.messages[2].text.contains('3'));
 }
+
+struct Billed {
+    caps: HostModelCaps,
+    replies: std::sync::Mutex<Vec<HostReply>>,
+}
+
+impl crate::host::HostModel for Billed {
+    fn id(&self) -> String {
+        "host/billed".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        self.caps.clone()
+    }
+
+    fn generate(
+        &self,
+        _request: crate::records::HostRequest,
+        _sink: std::sync::Arc<TokenSink>,
+    ) -> Result<HostReply, crate::records::HostError> {
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            return Err(crate::records::HostError::new("script ran out"));
+        }
+        Ok(replies.remove(0))
+    }
+}
+
+fn counted(text: &str) -> HostReply {
+    let mut reply = text_reply(text);
+    reply.input_tokens = 10;
+    reply.output_tokens = 2;
+    reply
+}
+
+async fn billed_failure(
+    caps: HostModelCaps,
+    replies: Vec<HostReply>,
+) -> troupekit_providers::FailedCall {
+    let host = std::sync::Arc::new(Billed {
+        caps,
+        replies: std::sync::Mutex::new(replies),
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    model.complete_billed(&with_tool()).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn failed_repair_bills_the_first_reply() {
+    let failed = billed_failure(HostModelCaps::default(), vec![counted("three")]).await;
+    assert!(
+        failed.error.message.contains("script ran out"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (10, 2)
+    );
+}
+
+#[tokio::test]
+async fn unparsed_repair_bills_both_replies() {
+    let failed = billed_failure(
+        HostModelCaps::default(),
+        vec![counted("three"), counted("still three")],
+    )
+    .await;
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Decode
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (20, 4)
+    );
+}
+
+#[tokio::test]
+async fn bad_native_tool_calls_bill_the_reply() {
+    let mut caps = HostModelCaps::default();
+    caps.tools = true;
+    let mut reply = counted("");
+    reply.tool_calls_json = Some("not json".into());
+    let failed = billed_failure(caps, vec![reply]).await;
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Decode
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (10, 2)
+    );
+}
+
+#[tokio::test]
+async fn reply_over_the_cap_bills_the_reply() {
+    let huge = counted(&"a".repeat(troupekit_providers::model::MAX_REPLY_BYTES + 1));
+    let failed = billed_failure(HostModelCaps::default(), vec![huge]).await;
+    assert!(
+        failed.error.message.contains("reply cap"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (10, 2)
+    );
+}
+
+#[test]
+fn a_request_with_tools_may_cost_a_repair_call() {
+    let host = std::sync::Arc::new(Billed {
+        caps: HostModelCaps::default(),
+        replies: std::sync::Mutex::new(Vec::new()),
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    assert_eq!(model.extra_calls(&with_tool()), 1);
+    assert_eq!(model.extra_calls(&CompletionRequest::user("hi", 10)), 0);
+}

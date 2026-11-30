@@ -19,6 +19,11 @@ use troupekit_trace::{trace_span, url_for_trace, Span, Trace};
 /// Applies to unary bodies and to the total bytes of a stream.
 pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Most bytes of note a model may add to a request it resends after its
+/// first reply, such as a repair prompt. A run budgets each extra call
+/// from `Model::extra_calls` with this many input bytes on top.
+pub const RESEND_NOTE_BYTES: usize = 512;
+
 /// A chat model behind one object-safe interface. Providers, fakes and
 /// middleware all implement it, so callers hold `Box<dyn Model>`.
 /// `stream` hands each delta to `on_delta` and returns what `complete` would.
@@ -46,6 +51,15 @@ pub trait Model: Send + Sync {
     /// price. Default `None`.
     fn meter_price(&self) -> Option<Price> {
         None
+    }
+
+    /// Returns how many more provider calls one call with `req` can make
+    /// after the first, each resending `req` with the previous reply and
+    /// at most `RESEND_NOTE_BYTES` of note. A run budgets them before the
+    /// call. Default 0.
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        let _ = req;
+        0
     }
 
     /// Runs `complete` and, when the call fails, keeps the usage the

@@ -1865,3 +1865,86 @@ async fn a_self_priced_reply_is_billed_at_its_own_cost() {
         assert_ne!(PRICE.cost_usd_micros(&usage(10, 5)), cost);
     }
 }
+
+/// A model that answers "hi" and reports `extra` further provider calls
+/// per request, as an emulated-tool host model with a repair does.
+struct Resends {
+    extra: u32,
+    seen: Mutex<Vec<CompletionRequest>>,
+}
+
+#[async_trait]
+impl Model for Resends {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    fn extra_calls(&self, _: &CompletionRequest) -> u32 {
+        self.extra
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.seen.lock().unwrap().push(req.clone());
+        text("hi")
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_limit_covers_every_resend_of_one_call() {
+    let probe = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    let sent = probe.seen.lock().unwrap()[0].clone();
+    let one = troupekit_agent::budget::estimate(&sent, &PRICE);
+    assert!(troupekit_agent::budget::estimate_calls(&sent, &PRICE, 1) > one);
+    let limits = Limits {
+        call: Some(one),
+        ..Limits::default()
+    };
+
+    let resends = Arc::new(Resends {
+        extra: 1,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", resends.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), limits.clone(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.step(&io).await,
+        StepOutcome::Paused(PauseReason::Budget {
+            limit: "call".into()
+        })
+    );
+    assert!(resends.seen.lock().unwrap().is_empty());
+
+    let single = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", single.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+}
