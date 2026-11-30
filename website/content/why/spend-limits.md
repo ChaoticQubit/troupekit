@@ -1,6 +1,6 @@
 ---
 title: Spend limits
-description: How troupekit stops a run before it overspends, in US dollars per call, per run and per period, and what the usage ledger records.
+description: How troupekit checks a run against the spend limits you set before each model call, in US dollars per call, per run and per period, and what the usage ledger records.
 ---
 
 # Spend limits
@@ -9,11 +9,11 @@ An agent that loops on a tool can burn through a budget in minutes, and a turn c
 
 ## How it works
 
-Before every model call, a run estimates the worst-case cost of that call and checks it against its limits. If the call would cross one, the run pauses or fails instead of making the call. The check lives in [`budget::check`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L127).
+Before every model call, a run estimates the cost of that call and checks it against the limits you set. If the estimate says the call would cross one, the run pauses or fails instead of making the call. With no limits set, an agent's default, nothing is checked. The check lives in [`budget::check`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L127).
 
-- **The estimate never under-counts output.** It counts the input as a quarter of the JSON bytes of the system text, messages and tool specs, rounded up, plus the full `max_tokens` of output and every web search the hosted tools allow ([`estimate`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L95-L99)).
+- **The estimate never under-counts output.** It counts the input as a quarter of the JSON bytes of the system text, messages and tool specs, rounded up, plus the full `max_tokens` of output and every web search the hosted tools allow. The input count is an approximation, not a bound ([`estimate`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L95-L99)).
 - **Four layers.** `Limits` holds a cap for one call, for the whole run, and two period caps that count spend across runs: one for a scope, such as a goal's month, and one for a user. Amounts are in millionths of a US dollar.
-- **The ledger.** Period caps read their totals from a usage ledger. The SQLite store has one, so a cap holds across restarts and across agents that share the file.
+- **The ledger.** Period caps read their totals from a usage ledger. The SQLite store has one, so a cap holds across restarts and across agents that share the file. Runs that share a period cap and call at the same time can together go past it by up to one call each, because each run reads the ledger total before a call and records the spend after it.
 - **Unknown prices stop the run.** If a model's price is not verified and the run has limits, the check reports `unverified_price` and the run pauses, rather than guessing.
 - **Personas only tighten.** A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` combines with limits set in code, and the stricter of the two wins.
 - **Routing respects money too.** A route policy's `[budget] cloud_usd_per_day` caps remote spend per day; at the cap, remote targets are skipped and the agent stays on the device.
@@ -45,8 +45,9 @@ A hosted graph run that paused on its budget continues once you raise it with `R
 ## What it does not guarantee
 
 - The caps are in US dollars, not tokens. Token counts are recorded in the usage of every call, but no limit reads them.
-- The estimate is worst case, so a call that would have fit can be refused near the cap.
+- The estimate counts the full `max_tokens` of output, so a call that would have fit can be refused near the cap. Its input count is approximate, so a token-dense input can cost more than estimated.
 - The cost recorded after a call is what the provider reported, priced by the catalog. A wrong catalog price gives a wrong total. One known gap in 0.3.1: a routed agent bills every call at the highest price it can reach, so a call served on the device reports the cloud cost. That over-counts, never under-counts, and the fix is on the way in a 0.3 patch release.
+- A shared period cap is not a hard limit for runs at the same time. Runs that share a period cap and call at the same time can together go past it by up to one call each, because each run reads the ledger total before a call and records the spend after it.
 - An agent's default ledger lives in memory and is lost on restart. Pass the SQLite store's ledger when a cap must hold across restarts.
 
 ## Proof

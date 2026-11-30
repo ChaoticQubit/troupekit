@@ -26,4 +26,4 @@ The SQLite store checks that no call starts inside a transaction or leaves one o
 
 ## What it does not guarantee
 
-An assertion turns a silent bug into a loud one; it does not remove the bug. A panic stops the step it happens in. Whether it also ends the process depends on your program; either way the last checkpoint was written before that step, so the run can resume from it like after any other crash ([Durable runs](durable-runs.md)). The number above is a plain text count, not a measure of coverage.
+An assertion turns a silent bug into a loud one; it does not remove the bug. A panic stops the step it happens in. Whether it also ends the process depends on your program; either way the last checkpoint was written before that step, so with `Storage::sqlite` checkpoints the run can resume from it like after any other crash ([Durable runs](durable-runs.md)). The number above is a plain text count, not a measure of coverage.

@@ -123,8 +123,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | ADK-Rust 2.3.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Graph agents with `SqliteCheckpointer`; at-least-once per super-step | Any agent or graph, checkpointed after every step; one step repeats at most |
-| Spend limits | `TeamBudget` in tokens and millionths of a USD, for team runs | USD per call, per run and per period, on any agent or graph |
+| Durability | Graph agents with `SqliteCheckpointer`; at-least-once per super-step | Any agent or graph, checkpointed after every step once checkpoints use `Storage::sqlite`; one step repeats at most |
+| Spend limits | `TeamBudget` in tokens and millionths of a USD, for team runs | USD per call, per run and per period, when you set them, on any agent or graph |
 | Tracing | `adk-telemetry` with OpenTelemetry and an SQLite span export ([telemetry.md](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/observability/telemetry.md#L3)) | Own tracer, JSONL and an HTML viewer |
 | Evals | `adk-eval`: trajectory, rubric, LLM judge and A/B, with CI output ([README](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/README.md#L257)) | Evals on the persona, checked on every run; an eval harness is planned for 0.7 |
 | Offline and on-device | mistral.rs in process through `adk-mistralrs` ([README](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/adk-mistralrs/README.md#L3)), and Ollama | llama.cpp in process, Ollama, and a route policy per call |
@@ -137,4 +137,4 @@ Scope. Its README lists 42 crates and 104 runnable examples ([README](https://gi
 
 ## Where troupekit is different
 
-Durability and money caps apply to every agent, not only to graphs or teams. The checkpoint store, the spend ledger, memory and the search index share one SQLite file, and a route policy moves each call between the device and the cloud.
+Durability and money caps work on every agent, not only on graphs or teams, once you set `Storage::sqlite` checkpoints and the limits. The checkpoint store, the spend ledger, memory and the search index share one SQLite file, and a route policy moves each call between the device and the cloud.

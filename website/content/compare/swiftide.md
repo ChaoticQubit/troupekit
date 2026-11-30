@@ -124,8 +124,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | Swiftide 0.34.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Store and reload the message history yourself; task graphs resume in the same process only | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | None; a loop limit and usage metrics | USD per call, per run and per period, checked before each call |
+| Durability | Store and reload the message history yourself; task graphs resume in the same process only | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
+| Spend limits | None; a loop limit and usage metrics | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | `tracing` spans and a Langfuse layer ([README](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/README.md#L313)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Exports a Ragas dataset for retrieval; scoring happens in Ragas ([ragas.rs](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/swiftide-query/src/evaluators/ragas.rs#L1-L4)) | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama; fastembed runs embeddings and reranking in process, not a chat model | llama.cpp in process, Ollama, and a route policy per call |
@@ -138,4 +138,4 @@ Indexing. Its streaming pipelines chunk code with tree-sitter and write to Qdran
 
 ## Where troupekit is different
 
-A killed run continues in a new process from its last step without code of yours, and a USD cap is checked before every model call. The chat model itself can run on the device.
+With `Storage::sqlite` checkpoints, a killed run continues in a new process from its last step without code of yours, and a USD cap you set is checked before every model call. The chat model itself can run on the device.

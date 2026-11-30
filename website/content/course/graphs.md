@@ -74,6 +74,6 @@ The ticket line starts with the reply's length in brackets, followed by a two-se
 
 ## Why this matters later
 
-A graph run is checkpointed after every step. That sounds like a detail now. In the advanced lessons it is the whole point: when a process dies halfway through a graph, the steps that finished stay finished. For branches, human approval steps and joins, the [Workflows and graphs](../concepts/workflows.md) page shows the TOML workflow format.
+A graph run can be checkpointed after every step. This graph keeps the default, `Storage::memory()`, which cannot resume a run, so nothing survives the process. That sounds like a detail now. In the advanced lessons it is the whole point: give the graph `.checkpoints(Storage::sqlite(path))`, and when a process dies halfway through a graph, the steps that finished stay finished. For branches, human approval steps and joins, the [Workflows and graphs](../concepts/workflows.md) page shows the TOML workflow format.
 
 Next: [Tracing](tracing.md).

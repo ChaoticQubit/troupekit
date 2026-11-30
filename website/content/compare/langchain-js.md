@@ -60,6 +60,8 @@ import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 const checkpointer = SqliteSaver.fromConnString(":memory:");
 ```
 
+`":memory:"` keeps the checkpoints in memory, so they are gone when the process exits. For a kill and resume, pass a file path instead; `fromConnString` takes a connection string or a local path ([index.ts](https://github.com/langchain-ai/langgraphjs/blob/e58f0c6d21882af337bf4b7a652208e5c619b705/libs/checkpoint-sqlite/src/index.ts#L173-L175)).
+
 There is no cap in money or tokens. The built-in middleware limits the number of model calls per thread or run ([modelCallLimit.ts](https://github.com/langchain-ai/langchainjs/blob/a22d0d0c4cb8ec345c2650e1a8aaec8a6a751f74/libs/langchain/src/agents/middleware/modelCallLimit.ts#L41-L42)), and tool calls the same way.
 
 ### In troupekit
@@ -107,8 +109,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | LangChain.js 1.6.8 and LangGraph.js 1.7.5 | Troupekit 0.3 |
 |---|---|---|
-| Durability | A checkpointer package (SQLite, Postgres, MongoDB or Redis) and a `thread_id`; in JS, `"sync"` mode can lose recent checkpoints on a crash | Checkpoint after every step, committed before the next step starts |
-| Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, checked before each call |
+| Durability | A checkpointer package (SQLite, Postgres, MongoDB or Redis) and a `thread_id`; in JS, `"sync"` mode can lose recent checkpoints on a crash | With `Storage::sqlite` checkpoints, a checkpoint after every step, committed before the next step starts; the default in-memory store is lost when the process exits |
+| Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith, which needs an account ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/observability.mdx#L18-L30)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | The separate `agentevals` package, and LangSmith ([evals.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/test/evals.mdx#L34)) | Evals on the persona, checked on every run |
 | Offline and on-device | `ChatOllama`, and `ChatLlamaCpp` on node-llama-cpp in `@langchain/community` ([llama_cpp.ts](https://github.com/langchain-ai/langchainjs-community/blob/7881dd0fddc5b1503c799ead3375cf64e2335765/libs/community/src/chat_models/llama_cpp.ts#L45-L67)) | llama.cpp in process, Ollama, and a route policy per call |

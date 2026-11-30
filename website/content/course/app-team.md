@@ -23,7 +23,7 @@ fn member(name: &str, instructions: &str) -> Agent {
 
 Each member is a small agent with one job. None of them has its own limits. That is not an oversight: a graph refuses an agent that brings its own limits or ledger, so the team's cap is never quietly replaced by a member's.
 
-`max_tokens(500)` matters more here than it looks. Every model call is checked against its worst case, and the worst case is built on `max_tokens`. A team with the default of 4 096 would hit a small cap after a single step.
+`max_tokens(500)` matters more here than it looks. Every model call is checked against an estimate of its cost, and the estimate counts the full `max_tokens` of output. A team with the default of 4 096 would hit a small cap after a single step.
 
 ## The team
 
@@ -63,11 +63,11 @@ Four changes, one run each. Before every run the example prints the team's total
 cargo run -p troupekit --example course_app_team
 ```
 
-The first changes come back as short release notes, each with its step count and cost. Then the team's total gets close to the cap, and a run stops. Look at where: the cap is checked before every model call, so a run can stop between members, with the planner done and the writer never called. A call whose worst case could cross the cap is never made, not even halfway through a team's work.
+The first changes come back as short release notes, each with its step count and cost. Then the team's total gets close to the cap, and a run stops. Look at where: the cap is checked before every model call, so a run can stop between members, with the planner done and the writer never called. A call the estimate says would cross the cap is not made, not even halfway through a team's work. The estimate counts the full `max_tokens` of output but only approximates input tokens, so a call can still cost more than estimated.
 
 ## Taking it further
 
-- Use a durable ledger file shared by every process that runs the team, and the cap holds across restarts, as the budgets lesson showed.
+- Use a durable ledger file shared by every process that runs the team, and the cap holds across restarts, as the budgets lesson showed. Runs started at the same time can together go past it by up to one call each, because each run reads the ledger total before a call and records the spend after it.
 - Give each customer or project its own `scope` key, and every team you run for them shares that budget.
 - A run stopped by its budget can be given more room and continued: for hosted runs, `Runner::raise_budget(run_id, limits)` does that. [Tracing and budgets](../concepts/tracing.md#spend-limits) has the details.
 

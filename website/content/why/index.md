@@ -28,8 +28,8 @@ Many frameworks have one or two of the pieces below. What we did not find in the
 
 | Strength | What it guarantees today | Page |
 |---|---|---|
-| Durable kill and resume | Every step of a run is checkpointed; a new process resumes a killed run by its id and finishes it. | [Durable runs](durable-runs.md) |
-| Spend limits and a ledger | A run checks its USD limits before every model call and pauses or fails before it overspends. | [Spend limits](spend-limits.md) |
+| Durable kill and resume | With `Storage::sqlite` checkpoints, every step of a run is checkpointed and a new process resumes a killed run by its id and finishes it. The default in-memory store is lost when the process exits. | [Durable runs](durable-runs.md) |
+| Spend limits and a ledger | A run checks the USD limits you set against an estimate before every model call, and pauses or fails instead of making a call the estimate says would cross one. | [Spend limits](spend-limits.md) |
 | Bend proofs and laws | CI checks two proofs about the run state machine and the route planner. Law files on an agent are validated, not enforced yet. | [Proofs and laws](proofs.md) |
 | Runtime assertions | Internal invariants are checked while the program runs, in release builds too. | [Assertions](assertions.md) |
 | On-device models | llama.cpp runs a GGUF model inside your process, and a route policy picks device or cloud per call. | [On-device models](on-device.md) |

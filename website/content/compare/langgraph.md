@@ -97,8 +97,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | LangGraph 1.2.24 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Super-step checkpoints through a saver package; `"async"` by default, `"sync"` to write before the next step | Every step's checkpoint is written before the next step starts, always |
-| Spend limits | None; a recursion limit | USD per call, per run and per period, checked before each call |
+| Durability | Super-step checkpoints through a saver package; `"async"` by default, `"sync"` to write before the next step | With `Storage::sqlite` checkpoints, every step's checkpoint is written before the next step starts; the default in-memory store is lost when the process exits |
+| Spend limits | None; a recursion limit | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith, which needs an account and API key ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langgraph/observability.mdx?plain=1#L17-L18)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Separate `agentevals` and `openevals` packages, and LangSmith | Evals on the persona, checked on every run |
 | Offline and on-device | Through LangChain chat models: Ollama, and `ChatLlamaCpp` in `langchain-community` | llama.cpp in process, Ollama, and a route policy per call |
@@ -111,4 +111,4 @@ Durable-execution controls and storage choice. It has three durability modes, ti
 
 ## Where troupekit is different
 
-The strict write order is the default rather than a mode, every call is checked against a money cap, and the agent, its checkpoints and its model can all run in one process on the device.
+The strict write order is not a mode to pick: with `Storage::sqlite` checkpoints, every step is written before the next one starts. Every call is checked against the money caps you set, and the agent, its checkpoints and its model can all run in one process on the device.

@@ -94,8 +94,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | LlamaIndex 0.14.26 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Agents: manual `Context` snapshots to your own storage. Plain workflows: automatic on `llama-agents-dbos` with SQLite | Checkpoint after every step, resume by run id |
-| Spend limits | None; token counting only, and a turn cap | USD per call, per run and per period, checked before each call |
+| Durability | Agents: manual `Context` snapshots to your own storage. Plain workflows: automatic on `llama-agents-dbos` with SQLite | Checkpoint after every step and resume by run id, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
+| Spend limits | None; token counting only, and a turn cap | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | Built-in instrumentation and OpenTelemetry ([observability](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/module_guides/observability/index.md#L21)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | LLM-based evaluation modules, aimed at retrieval quality ([evaluating](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/module_guides/evaluating/index.md#L20)) | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp in process through `llama-index-llms-llama-cpp`, plus Ollama, vLLM and Transformers ([local.md](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/module_guides/models/llms/local.md#L7)) | llama.cpp in process, Ollama, and a route policy per call |
@@ -108,4 +108,4 @@ Breadth: at v0.14.26 its repository holds 101 model packages and 552 integration
 
 ## Where troupekit is different
 
-An agent run is checkpointed after every step without snapshot code, and a run checks its USD caps before every model call. Troupekit's own retrieval is smaller, hybrid search over its own index in the same SQLite file, with no external vector database until 2.0.
+With `Storage::sqlite` checkpoints, an agent run is checkpointed after every step without snapshot code, and a run checks the USD caps you set before every model call. Troupekit's own retrieval is smaller, hybrid search over its own index in the same SQLite file, with no external vector database until 2.0.

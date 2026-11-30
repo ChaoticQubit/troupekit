@@ -109,8 +109,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | CrewAI 1.15.45 | Troupekit 0.3 |
 |---|---|---|
-| Durability | A JSON or SQLite checkpoint per finished task by default, or per model call | Checkpoint after every step: each model call and each batch of tool calls |
-| Spend limits | None; iteration, rate and time caps | USD per call, per run and per period, checked before each call |
+| Durability | A JSON or SQLite checkpoint per finished task by default, or per model call | Checkpoint after every step, each model call and each batch of tool calls, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
+| Spend limits | None; iteration, rate and time caps | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | CrewAI AMP, which needs an account and `crewai login` ([tracing.mdx](https://github.com/crewAIInc/crewAI/blob/29311aeb08c5ec0079d95d1fad05f3b227518f52/docs/v1.15.45/en/observability/tracing.mdx?plain=1#L12-L24)) | Own tracer, JSONL and an HTML viewer |
 | Evals | `crewai test` runs a crew and scores it; "For now, the only provider available is OpenAI" ([testing.mdx](https://github.com/crewAIInc/crewAI/blob/29311aeb08c5ec0079d95d1fad05f3b227518f52/docs/v1.15.45/en/concepts/testing.mdx?plain=1#L14)) | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama ([llms.mdx](https://github.com/crewAIInc/crewAI/blob/29311aeb08c5ec0079d95d1fad05f3b227518f52/docs/v1.15.45/en/concepts/llms.mdx?plain=1#L966-L975)); no in-process model found | llama.cpp in process, Ollama, and a route policy per call |
@@ -123,4 +123,4 @@ Role-based crews out of the box, with delegation, sequential and hierarchical pr
 
 ## Where troupekit is different
 
-The checkpoint is per step rather than per task, so less work repeats after a kill, and a money cap is checked before every call. Tracing needs no account, and the model can run in the same process.
+With `Storage::sqlite` checkpoints, the checkpoint is per step rather than per task, so less work repeats after a kill, and a money cap you set is checked before every call. Tracing needs no account, and the model can run in the same process.

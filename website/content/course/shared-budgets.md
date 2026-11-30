@@ -34,7 +34,9 @@ async fn helper(store: Arc<SqliteStore>) -> Result<BuiltAgent, KitError> {
 
 Two new things. `user: Some(PeriodLimit { .. })` adds a cap that spans runs. Its `key`, here `"user:ada"`, names the total in the ledger it reads, and `max_usd_micros` is the cap, 300 millionths of a dollar in this example so you can watch it bite in a few runs. Your code picks the key, the same way it picked the user for memory.
 
-`.ledger(store)` says where totals live. An agent's default ledger is in memory and starts at zero on every restart, which is fine for a test and wrong for a budget. `SqliteStore` is a ledger too: it keeps one running total per key in its file. After every model call the run adds the call's cost under the key, and before every model call it checks the worst case against what is left.
+`.ledger(store)` says where totals live. An agent's default ledger is in memory and starts at zero on every restart, which is fine for a test and wrong for a budget. `SqliteStore` is a ledger too: it keeps one running total per key in its file. Before every model call the run estimates the call's cost: the full `max_tokens` of output, and input counted as a quarter of the request's JSON bytes. It checks the ledger total plus that estimate against the cap, and pauses if the sum is over. The check does not reserve the estimate. After the call the run adds the actual cost under the key.
+
+A shared cap is therefore not a hard limit for runs at the same time. Runs that share a key and call at once can each pass the check before either records its cost, and together go past the cap by up to one call each.
 
 ## Spending down a budget
 
@@ -44,7 +46,7 @@ for run in 1..=12 {
     match agent.run_with("Name one thing a spend cap protects.").await {
 ```
 
-Each turn of the loop reads ada's total from the ledger, then runs the agent once. While the worst case of the next call fits under what is left, the run answers. When it does not, the run pauses before calling the model:
+Each turn of the loop reads ada's total from the ledger, then runs the agent once. While the estimate of the next call fits under what is left, the run answers. When it does not, the run pauses before calling the model:
 
 ```rust
 Err(KitError::Paused { reason, .. }) => {
@@ -63,7 +65,7 @@ and `reason` names the `user` layer.
 cargo run -p troupekit --example course_shared_budget
 ```
 
-The first start prints a few runs, each with ada's total so far and what the run cost, and then a pause. Notice that the pause comes while there is still a little budget left: the next call's worst case no longer fits.
+The first start prints a few runs, each with ada's total so far and what the run cost, and then a pause. Notice that the pause comes while there is still a little budget left: the next call's estimate no longer fits.
 
 Now run the same command again. This time the very first run pauses. Nothing in the program remembers ada; the file does. That is the property you want from a budget, and the reason the default in-memory ledger is not one. To start over, delete `course-ledger.db` from your temp folder, or point `COURSE_LEDGER_DB` at a new file.
 

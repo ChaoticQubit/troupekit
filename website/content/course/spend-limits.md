@@ -1,6 +1,6 @@
 ---
 title: Spend limits
-description: Cap what one model call and one run may cost, and see why troupekit checks the worst case before every call.
+description: Cap what one model call and one run may cost, and see why troupekit checks an estimate of the cost before every call.
 ---
 
 # Spend limits
@@ -11,7 +11,7 @@ Troupekit's stop is `Limits`. A run checks its limits before every model call, a
 
 ## Before the call, not after
 
-The word that matters is "could". Troupekit cannot know what a reply will cost until it arrives, and by then the money is spent. So it estimates the worst case first: the input tokens of everything it is about to send, plus `max_tokens` output tokens, the most the reply is allowed to be. If that worst case does not fit, the call never happens.
+The word that matters is "could". Troupekit cannot know what a reply will cost until it arrives, and by then the money is spent. So it estimates the cost first: the input tokens of everything it is about to send, counted as a quarter of the request's JSON bytes, plus `max_tokens` output tokens, the most the reply is allowed to be. If that estimate does not fit, the call never happens. The output part is an upper bound; the input part is an approximation, so a token-dense input can cost more than estimated.
 
 `course_spend_cap` makes this visible. It builds one agent with a cap of 1 000 millionths of a dollar per call:
 
@@ -42,7 +42,7 @@ for max_tokens in [4_096, 256] {
     match agent.run_with("Why do agents need spend limits?").await {
 ```
 
-Work out the first case with the catalog price of `claude-haiku-5-5`, which is 0.50 dollars per million output tokens. 4 096 output tokens could cost 2 048 millionths of a dollar, over the cap of 1 000 before a single input token is counted. So the first run pauses without calling the model at all. With 256 output tokens the worst case is a little over 128, which fits, so the second run answers.
+Work out the first case with the catalog price of `claude-haiku-5-5`, which is 0.50 dollars per million output tokens. 4 096 output tokens could cost 2 048 millionths of a dollar, over the cap of 1 000 before a single input token is counted. So the first run pauses without calling the model at all. With 256 output tokens the estimate is a little over 128, which fits, so the second run answers.
 
 The run that stops comes back as an error you can match on:
 
@@ -64,7 +64,7 @@ The first line should say the run paused on the `call` limit. The second should 
 
 ## What to take from this
 
-Set `max_tokens` to what the answer really needs. It is the number the worst case is built on, so a generous default makes your caps bite sooner than you expect. And treat the cap as a fence, not a forecast: the real cost of the second run is far below its estimate, and that is the point.
+Set `max_tokens` to what the answer really needs. It is the number the output part of the estimate is built on, so a generous default makes your caps bite sooner than you expect. And treat the cap as a fence, not a forecast: the real cost of the second run is far below its estimate, and that is the point.
 
 Limits come in two more layers, `scope` and `user`, which count spend across many runs. They need a record of past spend that survives a restart, and they get their own lesson later in the course.
 

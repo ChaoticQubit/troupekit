@@ -1,6 +1,6 @@
 ---
 title: Build a support agent with knowledge
-description: A support agent that answers from your help articles, remembers each customer between conversations, and stays under a per-customer spend cap.
+description: A support agent that answers from your help articles, remembers each customer between conversations, and checks a per-customer spend cap before every model call.
 ---
 
 # Build a support agent with knowledge
@@ -9,7 +9,7 @@ This is the first application of the course, and it is the one most teams build 
 
 - It answers from your help articles, not from what the model guesses. That is knowledge.
 - It remembers the customer from one conversation to the next, so nobody has to repeat where they live. That is memory.
-- It cannot spend more on one customer than you allow, across every conversation. That is a cap on a durable ledger.
+- It does not make a call the estimate says would go past what you allow for one customer, across every conversation. That is a cap on a durable ledger. Conversations that call the model at the same time can together go past it by up to one call each, because each one reads the ledger total before a call and records the spend after it.
 
 `course_app_support` builds it in one function.
 

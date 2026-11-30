@@ -126,7 +126,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 | | Agno 3.2.1 | Troupekit 0.3 |
 |---|---|---|
 | Durability | Opt-in `checkpoint="tool-batch"` with a database; the default writes at the end of a run | Checkpoint after every step, model calls and tool batches alike, whenever the SQLite store is used |
-| Spend limits | None; a tool-call limit, and cost recorded | USD per call, per run and per period, checked before each call |
+| Spend limits | None; a tool-call limit, and cost recorded | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | OpenTelemetry spans stored in the Agno database, through an extra package ([tracing](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/agno/tracing/__init__.py#L1-L7)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Accuracy, agent-as-judge, performance and reliability evals ([eval](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/agno/eval/__init__.py)) | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama, LM Studio, vLLM, and a llama.cpp server client ([llama_cpp.py](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/agno/models/llama_cpp/llama_cpp.py#L22)); no in-process model found | llama.cpp in process, Ollama, and a route policy per call |
@@ -139,4 +139,4 @@ Breadth in one package: 54 model providers, more than 150 tool modules and more 
 
 ## Where troupekit is different
 
-Every step is checkpointed, model calls as well as tool batches, without a separate setting to opt in, and a cap in money is checked before each call. The model can run in the same process, and the core compiles for phones.
+Once checkpoints use `Storage::sqlite`, every step is checkpointed, model calls as well as tool batches, with no separate checkpoint mode to pick, and a cap in money you set is checked before each call. The model can run in the same process, and the core compiles for phones.

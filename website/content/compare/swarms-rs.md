@@ -98,8 +98,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | swarms-rs 0.3.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Autosave writes state files; loading them is your code | Checkpoint after every step, resume by run id in a new process |
-| Spend limits | None found; a loop cap | USD per call, per run and per period, checked before each call |
+| Durability | Autosave writes state files; loading them is your code | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
+| Spend limits | None found; a loop cap | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | Debug log lines; no spans found | Own tracer, JSONL and an HTML viewer |
 | Evals | None found | Evals on the persona, checked on every run |
 | Offline and on-device | An OpenAI-compatible base URL ([openai.rs](https://github.com/The-Swarm-Corporation/swarms-rs/blob/1ccbfbfb4c08b877d58a3a584cc841037b7e49c9/swarms-rs/src/llm/provider/openai.rs#L51)); no Ollama docs and no in-process model | llama.cpp in process, Ollama, and a route policy per call |
@@ -112,4 +112,4 @@ Multi-agent shapes ready to use: a DAG of agents with conditional edges and cycl
 
 ## Where troupekit is different
 
-Runs are durable and capped in money, with tracing and evals built in, and the model can run on the device.
+With `Storage::sqlite` checkpoints and limits set, runs are durable and capped in money, with tracing and evals built in, and the model can run on the device.

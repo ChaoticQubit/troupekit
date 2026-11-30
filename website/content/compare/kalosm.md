@@ -91,8 +91,8 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | Kalosm 0.4.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Save and load a chat session by hand; no run or tool state | Checkpoint after every step, resume by run id |
-| Spend limits | None; models run locally | USD per call, per run and per period, for the cloud calls |
+| Durability | Save and load a chat session by hand; no run or tool state | Checkpoint after every step and resume by run id, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
+| Spend limits | None; models run locally | USD per call, per run and per period, when you set them, for the cloud calls |
 | Tracing | None found in the library sources | Own tracer, JSONL and an HTML viewer |
 | Evals | A test-case runner with metrics such as `BertDistance` ([evaluate.rs](https://github.com/floneum/kalosm/blob/dbcc4bb9e132d35b069586a9b65922eb794b0d9b/interfaces/kalosm/src/evaluate.rs)) | Evals on the persona, checked on every run |
 | Offline and on-device | Llama, Mistral and Phi text models in process on Candle, quantized, with CUDA and Metal ([README](https://github.com/floneum/kalosm/blob/dbcc4bb9e132d35b069586a9b65922eb794b0d9b/README.md#L37-L46)), and any OpenAI-compatible server | llama.cpp in process, Ollama, and a route policy that adds the cloud per call |
