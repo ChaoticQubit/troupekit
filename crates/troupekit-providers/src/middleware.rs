@@ -128,6 +128,10 @@ impl Model for RetryModel {
         self.inner.prices_replies()
     }
 
+    fn meter_price(&self) -> Option<Price> {
+        self.inner.meter_price()
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         self.complete_billed(req).await.map_err(|failed| failed.error)
     }
@@ -243,6 +247,16 @@ impl Model for FallbackModel {
         &self.id
     }
 
+    fn prices_replies(&self) -> bool {
+        self.models.iter().all(|m| m.prices_replies())
+    }
+
+    fn meter_price(&self) -> Option<Price> {
+        let first = self.models.first()?.meter_price()?;
+        let same = self.models.iter().all(|m| m.meter_price() == Some(first));
+        same.then_some(first)
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         self.complete_billed(req).await.map_err(|failed| failed.error)
     }
@@ -315,7 +329,8 @@ impl Model for FallbackModel {
 
 /// Fills in `usage.cost_usd_micros` from catalog prices on every reply.
 /// `Catalog::connect` wraps each model in one; `price` exposes the rates
-/// and whether they were verified.
+/// and whether they were verified. It prices its own replies, so a retry
+/// or fallback over it bills the sum of its priced tries.
 pub struct MeteredModel {
     inner: Box<dyn Model>,
     price: Price,
@@ -351,6 +366,14 @@ impl MeteredModel {
 impl Model for MeteredModel {
     fn id(&self) -> &str {
         self.inner.id()
+    }
+
+    fn prices_replies(&self) -> bool {
+        true
+    }
+
+    fn meter_price(&self) -> Option<Price> {
+        Some(self.price)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

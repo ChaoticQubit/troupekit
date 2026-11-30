@@ -7,7 +7,6 @@ use crate::model::{FailedCall, Model};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
@@ -51,19 +50,9 @@ struct Shared {
     ledger: Arc<dyn UsageLedger>,
     unrecorded: Mutex<HashMap<String, Usage>>,
     reserved: Mutex<u64>,
-    flushing: AtomicBool,
+    admit: tokio::sync::Mutex<()>,
+    ledger_io: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<dyn Clock>,
-}
-
-/// Holds the one-writer flag of `flush` and clears it when dropped, also
-/// when the flushing call is cancelled.
-struct Flushing<'a>(&'a AtomicBool);
-
-impl Drop for Flushing<'_> {
-    fn drop(&mut self) {
-        let was = self.0.swap(false, AtomicOrdering::AcqRel);
-        assert!(was, "only the flushing call clears the flag");
-    }
 }
 
 /// Worst-case spend of one in-flight remote call, held against the daily
@@ -104,6 +93,7 @@ pub struct RoutedModelBuilder {
 impl RoutedModelBuilder {
     /// Binds target `id` to `model`, declared as running on the device.
     /// `price` prices its replies for views and the spend ledger.
+    /// A model metered at another price never bills below it.
     /// Private and offline requests may reach it.
     pub fn on_device(mut self, id: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.bound.push(Bound {
@@ -116,6 +106,8 @@ impl RoutedModelBuilder {
 
     /// Binds target `id` to `model`, declared as remote.
     /// Its spend counts against the daily cap.
+    /// `price` bills each reply; a model metered at another price never
+    /// bills below it.
     /// Private and offline requests never reach it.
     pub fn remote(mut self, id: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.bound.push(Bound {
@@ -203,7 +195,8 @@ impl RoutedModelBuilder {
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
             unrecorded: Mutex::new(HashMap::new()),
             reserved: Mutex::new(0),
-            flushing: AtomicBool::new(false),
+            admit: tokio::sync::Mutex::new(()),
+            ledger_io: Arc::new(tokio::sync::Mutex::new(())),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -364,6 +357,8 @@ impl RoutedModel {
     /// Reads today's remote spend from the ledger. When the UTC day
     /// changes during the read, the new day's total is read instead, so
     /// yesterday's spend never routes today. A failed read is `u64::MAX`.
+    /// Both reads run under the ledger lock every write holds, so they are
+    /// one observation: an amount is counted parked or written, once.
     async fn spent_today(&self) -> u64 {
         let parked = !self
             .shared
@@ -374,17 +369,19 @@ impl RoutedModel {
         if parked {
             self.flush().await;
         }
+        let _io = self.shared.ledger_io.lock().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
+        let owed = self.unrecorded(&key).cost_usd_micros;
         let spent = ledger.period_total(&key).await.unwrap_or(u64::MAX);
         let now = self.day_key();
-        let (key, spent) = if now == key {
-            (key, spent)
+        let (owed, spent) = if now == key {
+            (owed, spent)
         } else {
-            let spent = ledger.period_total(&now).await.unwrap_or(u64::MAX);
-            (now, spent)
+            let owed = self.unrecorded(&now).cost_usd_micros;
+            (owed, ledger.period_total(&now).await.unwrap_or(u64::MAX))
         };
-        spent.saturating_add(self.unrecorded(&key).cost_usd_micros)
+        spent.saturating_add(owed)
     }
 
     fn unrecorded(&self, key: &str) -> Usage {
@@ -396,10 +393,11 @@ impl RoutedModel {
         owed.get(key).copied().unwrap_or_default()
     }
 
-    /// Parks one remote reply's `usage` under today's key and writes the
-    /// parked totals to the ledger. Reads count parked spend until its write
-    /// succeeds, so a failed write never drops it.
-    async fn charge(&self, usage: Usage) {
+    /// Parks one remote reply's `usage` under today's key before any await,
+    /// so a cancelled call never drops it, then writes the parked totals and
+    /// releases `held` under the admission lock, so an admission sees the
+    /// charge or the reservation. Reads count parked spend until written.
+    async fn charge(&self, usage: Usage, held: Reservation<'_>) {
         let key = self.day_key();
         *self
             .shared
@@ -408,67 +406,90 @@ impl RoutedModel {
             .unwrap_or_else(|p| p.into_inner())
             .entry(key)
             .or_default() += usage;
+        let _admit = self.shared.admit.lock().await;
         self.flush().await;
+        drop(held);
     }
 
-    /// Writes every parked total to the ledger, one writer at a time. An
-    /// amount leaves the parked map only after its write succeeds; a failed
-    /// write stays parked, is retried on the next read or charge, and traces
-    /// `law.check route_spend_recorded held=false`.
+    /// Writes every parked total to the ledger under the ledger lock, and
+    /// returns at once while a write or a read holds it. The writes run in
+    /// their own task, so a cancelled caller never leaves a written amount
+    /// parked to be written again. Output: none.
     async fn flush(&self) {
-        let shared = &self.shared;
-        if shared.flushing.swap(true, AtomicOrdering::AcqRel) {
+        let Ok(busy) = Arc::clone(&self.shared.ledger_io).try_lock_owned() else {
             return;
-        }
-        let _busy = Flushing(&shared.flushing);
-        let parked: Vec<(String, Usage)> = shared
-            .unrecorded
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|(k, u)| (k.clone(), *u))
-            .collect();
-        for (key, usage) in parked {
-            if shared.ledger.record(&key, usage).await.is_err() {
-                trace!(
-                    Trace::Laws,
-                    "law.check",
-                    law = "route_spend_recorded",
-                    held = false,
-                    owed_usd_micros = usage.cost_usd_micros,
-                );
-                continue;
+        };
+        let shared = Arc::clone(&self.shared);
+        let scope = troupekit_trace::current();
+        let write = tokio::spawn(async move {
+            let parked = write_parked(&shared);
+            match scope {
+                Some(scope) => scope.in_scope(parked).await,
+                None => parked.await,
             }
-            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-            let left = owed.get(&key).copied().unwrap_or_default();
-            assert!(
-                left.cost_usd_micros >= usage.cost_usd_micros,
-                "only the flush removes parked spend"
-            );
-            let rest = Usage {
-                input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
-                output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
-                cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
-            };
-            if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
-                owed.remove(&key);
-            } else {
-                owed.insert(key, rest);
+            drop(busy);
+        });
+        if let Err(e) = write.await {
+            if e.is_panic() {
+                std::panic::resume_unwind(e.into_panic());
             }
         }
     }
+}
 
+/// Writes every parked total in `shared` to its ledger. An amount leaves
+/// the parked map only after its write succeeds; a failed write stays
+/// parked, is retried on the next read or charge, and traces
+/// `law.check route_spend_recorded held=false`. Output: none.
+async fn write_parked(shared: &Shared) {
+    let parked: Vec<(String, Usage)> = shared
+        .unrecorded
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(k, u)| (k.clone(), *u))
+        .collect();
+    for (key, usage) in parked {
+        if shared.ledger.record(&key, usage).await.is_err() {
+            trace!(
+                Trace::Laws,
+                "law.check",
+                law = "route_spend_recorded",
+                held = false,
+                owed_usd_micros = usage.cost_usd_micros,
+            );
+            continue;
+        }
+        let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+        let left = owed.get(&key).copied().unwrap_or_default();
+        assert!(
+            left.cost_usd_micros >= usage.cost_usd_micros,
+            "only the flush removes parked spend"
+        );
+        let rest = Usage {
+            input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
+            output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
+            cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+        };
+        if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
+            owed.remove(&key);
+        } else {
+            owed.insert(key, rest);
+        }
+    }
+}
+
+impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost. `planned` is the spend `plan` read, used
-    /// for the first attempt. Emits `route.fallback` after a failure.
+    /// reserves its worst-case cost. The spend is read under the admission
+    /// lock `charge` holds. Emits `route.fallback` after a failure.
     /// Output: the reservation to hold until the reply is charged, or `None`.
     async fn starts(
         &self,
         at: usize,
         b: &Bound,
         req: &CompletionRequest,
-        planned: u64,
         failed: Option<&(&BoundTarget, ProviderError)>,
     ) -> Option<Reservation<'_>> {
         assert!(
@@ -481,11 +502,8 @@ impl RoutedModel {
             b.target.is_on_device(),
             shared.policy.budget().cloud_usd_micros_per_day(),
         ) {
-            let spent = if at == 0 {
-                planned
-            } else {
-                self.spent_today().await
-            };
+            let _admit = shared.admit.lock().await;
+            let spent = self.spent_today().await;
             let worst = Usage {
                 input_tokens: estimate_prompt_tokens(req),
                 output_tokens: u64::from(req.max_tokens),
@@ -576,20 +594,16 @@ impl RoutedModel {
         stats: &mut RouteStats,
     ) -> Result<CompletionResponse, FailedCall> {
         let plan = self.plan(req, stats).await?;
-        let planned = stats
-            .signals
-            .as_ref()
-            .map_or(0, |s| s.cloud_spent_today_usd_micros);
         let fallback = self.shared.policy.fallback().on_error();
         let mut spent = Usage::default();
         let mut last = None;
         for (at, target) in plan.targets().iter().enumerate() {
             let b = self.bound(target);
-            let Some(held) = self.starts(at, b, req, planned, last.as_ref()).await else {
+            let Some(held) = self.starts(at, b, req, last.as_ref()).await else {
                 continue;
             };
-            let result = self.settle(b, b.model.complete_billed(req).await).await;
-            drop(held);
+            let result = b.model.complete_billed(req).await;
+            let result = self.settle(b, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -616,16 +630,12 @@ impl RoutedModel {
         stats: &mut RouteStats,
     ) -> Result<CompletionResponse, FailedCall> {
         let plan = self.plan(req, stats).await?;
-        let planned = stats
-            .signals
-            .as_ref()
-            .map_or(0, |s| s.cloud_spent_today_usd_micros);
         let fallback = self.shared.policy.fallback().on_error();
         let mut spent = Usage::default();
         let mut last = None;
         for (at, target) in plan.targets().iter().enumerate() {
             let b = self.bound(target);
-            let Some(held) = self.starts(at, b, req, planned, last.as_ref()).await else {
+            let Some(held) = self.starts(at, b, req, last.as_ref()).await else {
                 continue;
             };
             let mut emitted = false;
@@ -636,8 +646,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            let result = self.settle(b, result).await;
-            drop(held);
+            let result = self.settle(b, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -678,15 +687,20 @@ impl RoutedModel {
 
     /// Prices a reply, or the usage a failed call reported, at the target
     /// that served it, so the run bills that target and not the view's
-    /// highest price, then charges remote spend and tells the probes.
-    /// Output: `result` with the cost set.
+    /// highest price, then charges remote spend and tells the probes. A
+    /// target metered at its declared price keeps its cost, so a retried
+    /// target is billed the sum of its tries at that price; any other
+    /// target is never billed below its declared price. `held` is released
+    /// with the charge. Output: `result` with the cost set.
     async fn settle(
         &self,
         b: &Bound,
+        held: Reservation<'_>,
         result: Result<CompletionResponse, FailedCall>,
     ) -> Result<CompletionResponse, FailedCall> {
         let shared = &self.shared;
         let remote = !b.target.is_on_device();
+        let own = b.model.meter_price() == Some(b.price);
         let mut reply = match result {
             Ok(reply) => reply,
             Err(mut failed) => {
@@ -696,30 +710,34 @@ impl RoutedModel {
                         p.record_remote(true);
                     }
                 }
-                let cost = b.price.cost_usd_micros(&failed.usage);
-                failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
-                assert!(
-                    failed.usage.cost_usd_micros >= cost,
-                    "never bill a failed call below the target's price"
-                );
+                if !own {
+                    let cost = b.price.cost_usd_micros(&failed.usage);
+                    failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
+                    assert!(
+                        failed.usage.cost_usd_micros >= cost,
+                        "never bill a failed call below the target's price"
+                    );
+                }
                 if remote && failed.usage != Usage::default() {
-                    self.charge(failed.usage).await;
+                    self.charge(failed.usage, held).await;
                 }
                 return Err(failed);
             }
         };
-        let cost = b.price.reply_cost_usd_micros(&reply);
-        reply.usage.cost_usd_micros = reply.usage.cost_usd_micros.max(cost);
-        assert!(
-            reply.usage.cost_usd_micros >= cost,
-            "never bill below the target's price"
-        );
+        if !own {
+            let cost = b.price.reply_cost_usd_micros(&reply);
+            reply.usage.cost_usd_micros = reply.usage.cost_usd_micros.max(cost);
+            assert!(
+                reply.usage.cost_usd_micros >= cost,
+                "never bill below the target's price"
+            );
+        }
         if remote {
             shared.passive.record_remote(false);
             if let Some(p) = &shared.app_probe {
                 p.record_remote(false);
             }
-            self.charge(reply.usage).await;
+            self.charge(reply.usage, held).await;
         }
         Ok(reply)
     }

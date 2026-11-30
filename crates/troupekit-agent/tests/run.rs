@@ -19,7 +19,8 @@ use troupekit_providers::model::{Endpoint, HttpModel};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
 use troupekit_providers::{
-    CompletionRequest, CompletionResponse, Delta, FailedCall, Model, Price, StopReason,
+    CompletionRequest, CompletionResponse, Delta, FailedCall, MeteredModel, Model, Price,
+    RetryModel, RetryPolicy, StopReason,
 };
 use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput, ToolRegistry};
 
@@ -1045,6 +1046,166 @@ async fn a_failed_call_that_reported_usage_is_billed() {
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
 }
 
+/// Fails its first try after reporting `tokens`, then answers with the
+/// same `tokens`, as a provider cut mid-reply and then retried does.
+struct FailsOnceThenAnswers {
+    calls: AtomicUsize,
+    tokens: Usage,
+}
+
+impl FailsOnceThenAnswers {
+    fn next(&self) -> Result<CompletionResponse, FailedCall> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(FailedCall {
+                error: ProviderError::new(ProviderErrorKind::Server, "cut after usage"),
+                usage: self.tokens,
+            });
+        }
+        let mut reply = text("hi").unwrap();
+        reply.usage = self.tokens;
+        Ok(reply)
+    }
+}
+
+#[async_trait]
+impl Model for FailsOnceThenAnswers {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+}
+
+#[tokio::test]
+async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
+    let long = Price {
+        long_context: Some(troupekit_providers::catalog::LongContextPrice {
+            above_input_tokens: 15,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 8_000_000,
+        }),
+        ..PRICE
+    };
+    let tiny = Price {
+        input_usd_micros_per_mtok: 500_000,
+        output_usd_micros_per_mtok: 0,
+        ..PRICE
+    };
+    for (price, tokens) in [(long, usage(10, 5)), (tiny, usage(1, 0))] {
+        let one = price.cost_usd_micros(&tokens);
+        let summed = Usage {
+            input_tokens: 2 * tokens.input_tokens,
+            output_tokens: 2 * tokens.output_tokens,
+            cost_usd_micros: 0,
+        };
+        assert_ne!(
+            price.cost_usd_micros(&summed),
+            2 * one,
+            "pricing the summed tokens as one call differs"
+        );
+        let tries = FailsOnceThenAnswers {
+            calls: AtomicUsize::new(0),
+            tokens,
+        };
+        let policy = RetryPolicy {
+            max_attempts: 2,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+        };
+        let metered = MeteredModel::new(Box::new(tries), price);
+        let model = RetryModel::new(Box::new(metered), policy).unwrap();
+        let s = setup(vec![], price);
+        let io = s.io.with_model("fake/m", Arc::new(model), price);
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "goal:1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Limits::default()
+        };
+        let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+            .await
+            .unwrap();
+        assert_eq!(
+            run_to_end(&mut run, &io).await,
+            StepOutcome::Done(json!("hi"))
+        );
+        assert_eq!(
+            run.usage(),
+            Usage {
+                cost_usd_micros: 2 * one,
+                ..summed
+            }
+        );
+        assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
+    }
+}
+
+#[tokio::test]
+async fn a_single_metered_call_is_billed_as_before() {
+    let s = setup(vec![], PRICE);
+    let inner = FakeModel::new(vec![text("hi")]);
+    let model = MeteredModel::new(Box::new(SelfPriced(inner)), PRICE);
+    let io = s.io.with_model("fake/m", Arc::new(model), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        PRICE.cost_usd_micros(&usage(10, 5))
+    );
+}
+
+#[tokio::test]
+async fn a_model_metered_at_another_price_is_billed_at_the_handle_price() {
+    let lower = Price {
+        input_usd_micros_per_mtok: 1,
+        output_usd_micros_per_mtok: 1,
+        ..PRICE
+    };
+    let s = setup(vec![], PRICE);
+    let inner = FakeModel::new(vec![text("hi")]);
+    let model = MeteredModel::new(Box::new(SelfPriced(inner)), lower);
+    let io = s.io.with_model("fake/m", Arc::new(model), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        PRICE.cost_usd_micros(&usage(10, 5))
+    );
+}
+
 #[tokio::test]
 async fn retry_count_survives_the_checkpoint() {
     let limited = Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"));
@@ -1061,7 +1222,7 @@ async fn retry_count_survives_the_checkpoint() {
 }
 
 #[test]
-fn stricter_limits_never_loosen_either_side() {
+fn stricter_limits_tighten_a_shared_key_and_a_new_period_key_replaces_the_saved_one() {
     let period = |key: &str, max: u64| Some(PeriodLimit { key: key.into(), max_usd_micros: max });
     let saved = Limits { call: Some(5), run: None, scope: period("goal:1", 100), user: period("u1", 50) };
     let current = Limits { call: Some(9), run: Some(30), scope: period("goal:1", 40), user: period("u2", 70) };

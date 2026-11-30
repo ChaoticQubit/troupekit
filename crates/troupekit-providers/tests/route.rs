@@ -745,7 +745,7 @@ const DAY_MS: i64 = 86_400_000;
 #[tokio::test]
 async fn spend_read_across_midnight_uses_the_new_day() {
     let clock = Arc::new(FixedClock::new(20_000 * DAY_MS - 1));
-    let ledger = ScriptedLedger::new(vec![1_000_000, 0], Some(clock.clone()));
+    let ledger = ScriptedLedger::new(vec![1_000_000, 0, 0], Some(clock.clone()));
     let (local, local_calls) = scripted("local", vec![]);
     let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0)]);
     let model = RoutedModel::builder(pair_policy(""))
@@ -1439,5 +1439,285 @@ async fn a_reply_carries_the_cost_of_the_target_that_served_it() {
     assert_eq!(
         streamed.usage.cost_usd_micros, 0,
         "the device served the stream"
+    );
+}
+
+use troupekit_providers::catalog::LongContextPrice;
+use troupekit_providers::middleware::{MeteredModel, RetryModel, RetryPolicy};
+
+/// Fails its first try after its provider reported 10 input and 10
+/// output tokens, then answers with the same tokens, as a cut reply
+/// retried by the same target does.
+struct FailsOnceThenAnswers(AtomicUsize);
+
+impl FailsOnceThenAnswers {
+    fn next(&self) -> Result<CompletionResponse, FailedCall> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(cut_after_usage());
+        }
+        Ok(answer("cloud", 0))
+    }
+}
+
+#[async_trait]
+impl Model for FailsOnceThenAnswers {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+}
+
+fn retried_at(price: Price) -> Arc<dyn Model> {
+    let tries = FailsOnceThenAnswers(AtomicUsize::new(0));
+    let metered = MeteredModel::new(Box::new(tries), price);
+    let policy = RetryPolicy {
+        max_attempts: 2,
+        base_delay_ms: 0,
+        max_delay_ms: 0,
+    };
+    Arc::new(RetryModel::new(Box::new(metered), policy).unwrap())
+}
+
+fn declared_cloud(
+    extra: &str,
+    cloud: Arc<dyn Model>,
+    price: Price,
+) -> (RoutedModel, Arc<RecordingLedger>) {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![]);
+    let model = RoutedModel::builder(pair_policy(extra))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    (model, ledger)
+}
+
+#[tokio::test]
+async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_price() {
+    let declared = price(1_000_000, 2_000_000);
+    let lower = price(1, 1);
+    let cloud: Arc<dyn Model> = Arc::new(MeteredModel::new(Box::new(FailsBilled("cloud")), lower));
+    let (model, ledger) = declared_cloud("[fallback]\non_error = false\n", cloud, declared);
+    let failed = model.complete_billed(&req()).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
+    assert_eq!(ledger.costs(), [30]);
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let reply = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&reply), "cloud");
+    assert_eq!(reply.usage.cost_usd_micros, 60, "two tries of 30 at the declared price");
+    assert_eq!(ledger.costs(), [60]);
+}
+
+#[tokio::test]
+async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tries() {
+    let declared = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 15,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 8_000_000,
+        }),
+        ..price(1_000_000, 2_000_000)
+    };
+    let summed = Usage {
+        input_tokens: 20,
+        output_tokens: 20,
+        cost_usd_micros: 0,
+    };
+    assert_eq!(declared.cost_usd_micros(&summed), 240, "the sum priced as one long call");
+    let (model, ledger) = declared_cloud("", retried_at(declared), declared);
+    let reply = model.complete(&req()).await.unwrap();
+    assert_eq!(reply.usage.cost_usd_micros, 60, "two short tries of 30");
+    assert_eq!(ledger.costs(), [60]);
+}
+
+/// A spend ledger whose next read, once armed, returns 0: the total a
+/// plan read before another call settled.
+#[derive(Default)]
+struct LaggingRead {
+    spend: RecordingLedger,
+    lag: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for LaggingRead {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        if self.lag.swap(false, Ordering::SeqCst) {
+            return Ok(0);
+        }
+        self.spend.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.spend.record(key, usage).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_settled_after_a_plan_read_its_spend_still_holds_the_cap() {
+    let ledger = Arc::new(LaggingRead::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(0), Step::Reply(0)]);
+    let cap = 1_000_000;
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(100_000_000_000, 0))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(ledger.spend.costs(), [cap], "10 in at the price is the cap");
+    ledger.lag.store(true, Ordering::SeqCst);
+    assert_eq!(
+        text(&model.complete(&req()).await.unwrap()),
+        "local",
+        "the plan read 0, and admission read the spend again"
+    );
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.spend.costs().iter().sum::<u64>(), cap);
+}
+
+/// A spend ledger whose first two writes fail and whose third read waits
+/// until released, then returns the total written by then.
+#[derive(Default)]
+struct SlowThirdRead {
+    total: Mutex<u64>,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowThirdRead {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 2 {
+            self.release.notified().await;
+        }
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_flush_during_a_spend_read_never_counts_parked_spend_twice() {
+    let ledger = Arc::new(SlowThirdRead::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0), Step::Reply(0)]);
+    let replies = vec![Step::Reply(600_000), Step::Reply(0), Step::Reply(0)];
+    let (cloud, _) = scripted("cloud", replies);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(*ledger.total.lock().unwrap(), 0, "600_000 is parked");
+    let request = req();
+    let reader = model.complete(&request);
+    let flusher = async {
+        let wait = std::time::Duration::from_millis(200);
+        let _ = tokio::time::timeout(wait, model.complete(&req())).await;
+        ledger.release.notify_one();
+    };
+    let (read, ()) = tokio::join!(reader, flusher);
+    assert_eq!(
+        text(&read.unwrap()),
+        "cloud",
+        "600_000 counted once stays under the 1_000_000 cap"
+    );
+}
+
+/// A spend ledger whose first write commits and then waits until
+/// released, as a blocking database write whose caller stopped waiting.
+#[derive(Default)]
+struct SlowFirstCommit {
+    total: Mutex<u64>,
+    writes: AtomicUsize,
+    committed: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowFirstCommit {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.committed.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_cancelled_during_its_spend_write_is_written_once() {
+    let ledger = Arc::new(SlowFirstCommit::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(600_000), Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let request = req();
+    tokio::select! {
+        _ = model.complete(&request) => panic!("the first write is still waiting"),
+        () = ledger.committed.notified() => {}
+    }
+    ledger.release.notify_one();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        600_000,
+        "the committed write is not written again"
     );
 }

@@ -278,8 +278,9 @@ impl AgentRun {
     }
 
     /// Tightens the run's limits with `limits`, each layer the stricter
-    /// of the two; neither side can loosen the other (see
-    /// `Limits::stricter`). Input: the limits. Output: none.
+    /// of the two (see `Limits::stricter`). A period limit with a different
+    /// key replaces the saved one, moving the run to the host's current
+    /// ledger, and is not a tightening. Input: the limits. Output: none.
     pub fn tighten(&mut self, limits: &Limits) {
         self.limits = self.limits.clone().stricter(limits);
     }
@@ -837,10 +838,14 @@ pub async fn drive(
 }
 
 /// `usage` with its cost from `handle`'s price, or as the model set it
-/// when the model prices its own replies. Input: the handle and usage.
-/// Output: the usage to bill.
+/// when it routes or is metered at the handle price. Input: the handle
+/// and usage. Output: the usage to bill.
 fn priced(handle: &ModelHandle, mut usage: Usage) -> Usage {
-    if !handle.model.prices_replies() {
+    let metered_elsewhere = handle
+        .model
+        .meter_price()
+        .is_some_and(|p| p != handle.price);
+    if !handle.model.prices_replies() || metered_elsewhere {
         usage.cost_usd_micros = handle.price.cost_usd_micros(&usage);
     }
     usage
