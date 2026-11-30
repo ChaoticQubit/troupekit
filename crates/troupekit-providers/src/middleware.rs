@@ -132,6 +132,10 @@ impl Model for RetryModel {
         self.inner.meter_price()
     }
 
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.inner.extra_calls(req)
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         self.complete_billed(req).await.map_err(|failed| failed.error)
     }
@@ -257,6 +261,14 @@ impl Model for FallbackModel {
         same.then_some(first)
     }
 
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.models
+            .iter()
+            .map(|m| m.extra_calls(req))
+            .max()
+            .unwrap_or(0)
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         self.complete_billed(req).await.map_err(|failed| failed.error)
     }
@@ -374,6 +386,10 @@ impl Model for MeteredModel {
 
     fn meter_price(&self) -> Option<Price> {
         Some(self.price)
+    }
+
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.inner.extra_calls(req)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

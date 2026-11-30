@@ -9,20 +9,29 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::model::MAX_REPLY_BYTES;
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, StopReason};
+use troupekit_providers::{
+    CompletionRequest, CompletionResponse, Delta, FailedCall, Model, StopReason, RESEND_NOTE_BYTES,
+};
 
 /// Starts the message of every host model failure, for people reading it.
 /// The error code comes from the `ProviderErrorKind::Host` kind, never
 /// from this text.
 const HOST_CALLBACK: &str = "host model callback failed: ";
 
+const _: () = assert!(REPAIR.len() <= RESEND_NOTE_BYTES);
+
 const REPAIR: &str = "Your last reply was not valid. Reply again with only one JSON object: \
 {\"tool\": \"<name>\", \"arguments\": {...}} to call a tool, or {\"answer\": ...} to answer.";
 
-/// Wraps host model `host` as a kit model, reading its id once.
+/// Wraps host model `host` as a kit model, reading its id once. When
+/// `priced`, token counts the host leaves low are raised to a byte
+/// estimate so a priced reply is never billed as free.
 /// Output: the model and its id, or `InvalidArgument` for an empty or
 /// over-long id. Each request reads `capabilities` again.
-pub(crate) fn wrap_model(host: Arc<dyn HostModel>) -> Result<(Arc<dyn Model>, String), FfiError> {
+pub(crate) fn wrap_model(
+    host: Arc<dyn HostModel>,
+    priced: bool,
+) -> Result<(Arc<dyn Model>, String), FfiError> {
     let id = host.id();
     if id.trim().is_empty() || id.len() > 256 {
         return Err(FfiError::new(
@@ -35,6 +44,7 @@ pub(crate) fn wrap_model(host: Arc<dyn HostModel>) -> Result<(Arc<dyn Model>, St
         Arc::new(HostModelAdapter {
             host,
             id: id.clone(),
+            priced,
         }),
         id,
     ))
@@ -43,6 +53,7 @@ pub(crate) fn wrap_model(host: Arc<dyn HostModel>) -> Result<(Arc<dyn Model>, St
 struct HostModelAdapter {
     host: Arc<dyn HostModel>,
     id: String,
+    priced: bool,
 }
 
 #[async_trait]
@@ -51,8 +62,14 @@ impl Model for HostModelAdapter {
         &self.id
     }
 
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        u32::from(!req.tools.is_empty())
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.stream(req, &mut |_| {}).await
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -60,13 +77,31 @@ impl Model for HostModelAdapter {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
+        self.stream_billed(req, on_delta)
+            .await
+            .map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.stream_billed(req, &mut |_| {}).await
+    }
+
+    async fn stream_billed(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
         req.validate()?;
         let req = req.sendable(false)?;
         let caps = self.capabilities().await?;
         let emulate = !caps.tools && !req.tools.is_empty();
         let mut request = render(&req, &caps)?;
-        let first = self.generate(request.clone(), !emulate, on_delta).await?;
-        let mut usage = usage_of(&first);
+        let first = self.generate(&request, !emulate, on_delta).await?;
+        let mut usage = self.usage_of(&request, &first);
+        let lost = |error: ProviderError, usage: Usage| FailedCall { error, usage };
         let parts = match parse(&req, &caps, &first) {
             Some(parts) => parts,
             None if emulate => {
@@ -74,13 +109,24 @@ impl Model for HostModelAdapter {
                     .messages
                     .push(host_message("assistant", &first.text));
                 request.messages.push(host_message("user", REPAIR));
-                let second = self.generate(request, false, on_delta).await?;
-                usage += usage_of(&second);
+                let second = self
+                    .generate(&request, false, on_delta)
+                    .await
+                    .map_err(|failed| lost(failed.error, usage + failed.usage))?;
+                usage += self.usage_of(&request, &second);
                 parse(&req, &caps, &second).ok_or_else(|| {
-                    decode("host model reply is not the tool JSON after one repair")
+                    lost(
+                        decode("host model reply is not the tool JSON after one repair"),
+                        usage,
+                    )
                 })?
             }
-            None => return Err(decode("host model tool_calls_json is not a list of calls")),
+            None => {
+                return Err(lost(
+                    decode("host model tool_calls_json is not a list of calls"),
+                    usage,
+                ))
+            }
         };
         let called = parts
             .iter()
@@ -109,6 +155,24 @@ impl Model for HostModelAdapter {
 }
 
 impl HostModelAdapter {
+    /// The usage of one `generate` call: the host's counts, raised for a
+    /// priced model to a quarter of the request and reply bytes, rounded
+    /// up, as the budget estimate counts them.
+    /// Input: the request sent and the reply. Output: the usage, unpriced.
+    fn usage_of(&self, request: &HostRequest, reply: &HostReply) -> Usage {
+        let mut usage = Usage {
+            input_tokens: reply.input_tokens,
+            output_tokens: reply.output_tokens,
+            cost_usd_micros: 0,
+        };
+        if self.priced {
+            usage.input_tokens = usage.input_tokens.max(tokens_of(request_bytes(request)));
+            usage.output_tokens = usage.output_tokens.max(tokens_of(reply_bytes(reply)));
+            assert!(usage.output_tokens > 0 || reply_bytes(reply) == 0);
+        }
+        usage
+    }
+
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
         let read = tokio::task::spawn_blocking(move || {
@@ -124,18 +188,22 @@ impl HostModelAdapter {
         }
     }
 
+    /// Sends `request` to the host model, passing streamed text to
+    /// `on_delta` when `forward`. Output: the reply, or the failure with
+    /// the usage of a reply that arrived but is over the reply cap.
     async fn generate(
         &self,
-        request: HostRequest,
+        request: &HostRequest,
         forward: bool,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-    ) -> Result<HostReply, ProviderError> {
+    ) -> Result<HostReply, FailedCall> {
+        let sent = request.clone();
         let queue = crate::runtime::settings().event_buffer.saturating_add(1);
         let (sink, mut deltas) = TokenSink::channel(forward, MAX_REPLY_BYTES, queue);
         let rest = sink.clone();
         let host = self.host.clone();
         let mut job = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.generate(request, sink)))
+            catch_unwind(AssertUnwindSafe(|| host.generate(sent, sink)))
         });
         let joined = loop {
             tokio::select! {
@@ -152,12 +220,14 @@ impl HostModelAdapter {
         }
         let reply = match joined {
             Ok(Ok(Ok(reply))) => reply,
-            Ok(Ok(Err(error))) => return Err(failed(error.message)),
-            Ok(Err(_)) | Err(_) => return Err(failed(format!("`{}` panicked", self.id))),
+            Ok(Ok(Err(error))) => return Err(failed(error.message).into()),
+            Ok(Err(_)) | Err(_) => return Err(failed(format!("`{}` panicked", self.id)).into()),
         };
-        let size = reply.text.len() + reply.tool_calls_json.as_ref().map_or(0, String::len);
-        if size > MAX_REPLY_BYTES {
-            return Err(decode("host model reply is over the reply cap"));
+        if reply_bytes(&reply) > MAX_REPLY_BYTES {
+            return Err(FailedCall {
+                error: decode("host model reply is over the reply cap"),
+                usage: self.usage_of(request, &reply),
+            });
         }
         Ok(reply)
     }
@@ -171,12 +241,30 @@ fn decode(message: &str) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Decode, message)
 }
 
-fn usage_of(reply: &HostReply) -> Usage {
-    Usage {
-        input_tokens: reply.input_tokens,
-        output_tokens: reply.output_tokens,
-        cost_usd_micros: 0,
-    }
+fn tokens_of(bytes: usize) -> u64 {
+    u64::try_from(bytes.div_ceil(4)).expect("byte count fits in u64")
+}
+
+fn request_bytes(request: &HostRequest) -> usize {
+    let optional = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let messages: usize = request
+        .messages
+        .iter()
+        .map(|m| {
+            m.role.len() + m.text.len() + optional(&m.tool_calls_json) + optional(&m.tool_call_id)
+        })
+        .fold(0, usize::saturating_add);
+    messages
+        .saturating_add(optional(&request.system))
+        .saturating_add(optional(&request.tools_json))
+        .saturating_add(optional(&request.schema_json))
+}
+
+fn reply_bytes(reply: &HostReply) -> usize {
+    reply
+        .text
+        .len()
+        .saturating_add(reply.tool_calls_json.as_ref().map_or(0, String::len))
 }
 
 fn host_message(role: &str, text: &str) -> HostMessage {

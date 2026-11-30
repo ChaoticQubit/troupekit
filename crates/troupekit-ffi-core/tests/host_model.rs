@@ -267,6 +267,23 @@ async fn priced_host_model_charges_its_price() {
 }
 
 #[tokio::test]
+async fn priced_host_model_without_token_counts_is_not_free() {
+    let mut silent = HostReply::default();
+    silent.text = "Hello there, how can I help you today?".into();
+    let model = scripted(HostModelCaps::default(), vec![(vec![], silent)]);
+    let handle = AgentBuilder::new("greeter".into())
+        .instructions("Say hello.".into())
+        .host_model_priced(model, 1_000_000, 1_000_000)
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_outcome("hi".into()).await.unwrap();
+    assert!(result.usage.input_tokens >= 4, "{:?}", result.usage);
+    assert!(result.usage.output_tokens >= 10, "{:?}", result.usage);
+    assert!(result.usage.cost_usd_micros >= 14, "{:?}", result.usage);
+}
+
+#[tokio::test]
 async fn bad_reply_after_repair_is_failed_not_host_callback() {
     let model = scripted(
         HostModelCaps::default(),

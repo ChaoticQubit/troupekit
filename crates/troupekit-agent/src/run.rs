@@ -529,7 +529,7 @@ impl AgentRun {
         used: &mut Usage,
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
-        let estimate = budget::estimate(req, &handle.price);
+        let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
         match budget::check(
             &self.limits,
             &handle.price,
