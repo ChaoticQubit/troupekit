@@ -65,7 +65,7 @@ To use it in your own project, add it with the `cargo add` lines at the top, or 
 
 ```toml
 [dependencies]
-troupekit = "0.3"
+troupekit = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
