@@ -304,6 +304,10 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
     }
 }
 
+/// The first crossed layer for a call costing up to `estimate`. Each
+/// period key's reservations are read before its ledger total, so a call
+/// recorded and released between the two reads counts twice, never zero
+/// times. Output: the layer, or None when the call fits.
 async fn crossed(
     limits: &Limits,
     price: &Price,
@@ -329,10 +333,8 @@ async fn crossed(
     }
     for (name, limit) in [("scope", &limits.scope), ("user", &limits.user)] {
         if let Some(l) = limit {
-            let total = ledger
-                .period_total(&l.key)
-                .await?
-                .saturating_add(reserved(id, &l.key));
+            let held = reserved(id, &l.key);
+            let total = ledger.period_total(&l.key).await?.saturating_add(held);
             if total.saturating_add(estimate) > l.max_usd_micros {
                 return Ok(Some(name));
             }
@@ -358,6 +360,86 @@ pub async fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ledger whose `period_total` reads its total, signals `read` and
+    /// then yields once before returning, like a store whose read is a
+    /// snapshot taken before an await.
+    #[derive(Default)]
+    struct YieldingLedger {
+        inner: InMemoryLedger,
+        read: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl UsageLedger for YieldingLedger {
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            let total = self.inner.period_total(key).await?;
+            self.read.notify_one();
+            tokio::task::yield_now().await;
+            Ok(total)
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            self.inner.record(key, usage).await
+        }
+    }
+
+    fn capped(key: &str, max_usd_micros: u64) -> Limits {
+        Limits {
+            scope: Some(PeriodLimit {
+                key: key.into(),
+                max_usd_micros,
+            }),
+            ..Limits::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_during_a_pending_read_still_counts() {
+        let ledger = YieldingLedger::default();
+        let limits = capped("goal:race", 150);
+        let first = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let settle = async {
+            ledger.read.notified().await;
+            record(
+                &limits,
+                &ledger,
+                Usage {
+                    cost_usd_micros: 100,
+                    ..Usage::default()
+                },
+            )
+            .await
+            .unwrap();
+            drop(first);
+        };
+        let (second, ()) = tokio::join!(admit(&limits, &PRICE, 0, 100, &ledger), settle);
+        assert_eq!(
+            second.unwrap().err(),
+            Some("scope"),
+            "a call recorded and released during the read was counted zero times"
+        );
+        assert_eq!(ledger.inner.usage("goal:race").cost_usd_micros, 100);
+    }
+
+    #[tokio::test]
+    async fn admissions_on_a_yielding_ledger_take_turns() {
+        let ledger = YieldingLedger::default();
+        let limits = capped("goal:turns", 150);
+        let (a, b) = tokio::join!(
+            admit(&limits, &PRICE, 0, 100, &ledger),
+            admit(&limits, &PRICE, 0, 100, &ledger)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(
+            usize::from(a.is_ok()) + usize::from(b.is_ok()),
+            1,
+            "two admissions read the same total and both took the last room"
+        );
+    }
 
     const PRICE: Price = Price {
         input_usd_micros_per_mtok: 1_000_000,
