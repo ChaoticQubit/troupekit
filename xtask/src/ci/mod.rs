@@ -27,7 +27,7 @@ pub const USAGE: &str = "repository and CI commands:
   changed-crates [base]             -p flags for crates changed since base
   check-boundary                    no reference to the host app
   check-commits <base> <head>       Conventional Commits, no tool credit
-  check-dev-deps [dir]              published crates version path deps
+  check-dev-deps [dir]              no versioned path dev-deps
   check-leaks [dir]                 no internal agent files tracked
   fetch-llama                       pinned llama.cpp source
   fetch-test-model [chat|embed]     pinned test model, prints its path
