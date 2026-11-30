@@ -19,10 +19,15 @@ const HOST_CALLBACK: &str = "host model callback failed: ";
 const REPAIR: &str = "Your last reply was not valid. Reply again with only one JSON object: \
 {\"tool\": \"<name>\", \"arguments\": {...}} to call a tool, or {\"answer\": ...} to answer.";
 
-/// Wraps host model `host` as a kit model, reading its id once.
+/// Wraps host model `host` as a kit model, reading its id once. When
+/// `priced`, token counts the host leaves low are raised to a byte
+/// estimate so a priced reply is never billed as free.
 /// Output: the model and its id, or `InvalidArgument` for an empty or
 /// over-long id. Each request reads `capabilities` again.
-pub(crate) fn wrap_model(host: Arc<dyn HostModel>) -> Result<(Arc<dyn Model>, String), FfiError> {
+pub(crate) fn wrap_model(
+    host: Arc<dyn HostModel>,
+    priced: bool,
+) -> Result<(Arc<dyn Model>, String), FfiError> {
     let id = host.id();
     if id.trim().is_empty() || id.len() > 256 {
         return Err(FfiError::new(
@@ -35,6 +40,7 @@ pub(crate) fn wrap_model(host: Arc<dyn HostModel>) -> Result<(Arc<dyn Model>, St
         Arc::new(HostModelAdapter {
             host,
             id: id.clone(),
+            priced,
         }),
         id,
     ))
@@ -43,6 +49,7 @@ pub(crate) fn wrap_model(host: Arc<dyn HostModel>) -> Result<(Arc<dyn Model>, St
 struct HostModelAdapter {
     host: Arc<dyn HostModel>,
     id: String,
+    priced: bool,
 }
 
 #[async_trait]
@@ -66,7 +73,7 @@ impl Model for HostModelAdapter {
         let emulate = !caps.tools && !req.tools.is_empty();
         let mut request = render(&req, &caps)?;
         let first = self.generate(request.clone(), !emulate, on_delta).await?;
-        let mut usage = usage_of(&first);
+        let mut usage = self.usage_of(&request, &first);
         let parts = match parse(&req, &caps, &first) {
             Some(parts) => parts,
             None if emulate => {
@@ -74,8 +81,8 @@ impl Model for HostModelAdapter {
                     .messages
                     .push(host_message("assistant", &first.text));
                 request.messages.push(host_message("user", REPAIR));
-                let second = self.generate(request, false, on_delta).await?;
-                usage += usage_of(&second);
+                let second = self.generate(request.clone(), false, on_delta).await?;
+                usage += self.usage_of(&request, &second);
                 parse(&req, &caps, &second).ok_or_else(|| {
                     decode("host model reply is not the tool JSON after one repair")
                 })?
@@ -109,6 +116,24 @@ impl Model for HostModelAdapter {
 }
 
 impl HostModelAdapter {
+    /// The usage of one `generate` call: the host's counts, raised for a
+    /// priced model to a quarter of the request and reply bytes, rounded
+    /// up, as the budget estimate counts them.
+    /// Input: the request sent and the reply. Output: the usage, unpriced.
+    fn usage_of(&self, request: &HostRequest, reply: &HostReply) -> Usage {
+        let mut usage = Usage {
+            input_tokens: reply.input_tokens,
+            output_tokens: reply.output_tokens,
+            cost_usd_micros: 0,
+        };
+        if self.priced {
+            usage.input_tokens = usage.input_tokens.max(tokens_of(request_bytes(request)));
+            usage.output_tokens = usage.output_tokens.max(tokens_of(reply_bytes(reply)));
+            assert!(usage.output_tokens > 0 || reply_bytes(reply) == 0);
+        }
+        usage
+    }
+
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
         let read = tokio::task::spawn_blocking(move || {
@@ -155,8 +180,7 @@ impl HostModelAdapter {
             Ok(Ok(Err(error))) => return Err(failed(error.message)),
             Ok(Err(_)) | Err(_) => return Err(failed(format!("`{}` panicked", self.id))),
         };
-        let size = reply.text.len() + reply.tool_calls_json.as_ref().map_or(0, String::len);
-        if size > MAX_REPLY_BYTES {
+        if reply_bytes(&reply) > MAX_REPLY_BYTES {
             return Err(decode("host model reply is over the reply cap"));
         }
         Ok(reply)
@@ -171,12 +195,30 @@ fn decode(message: &str) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Decode, message)
 }
 
-fn usage_of(reply: &HostReply) -> Usage {
-    Usage {
-        input_tokens: reply.input_tokens,
-        output_tokens: reply.output_tokens,
-        cost_usd_micros: 0,
-    }
+fn tokens_of(bytes: usize) -> u64 {
+    u64::try_from(bytes.div_ceil(4)).expect("byte count fits in u64")
+}
+
+fn request_bytes(request: &HostRequest) -> usize {
+    let optional = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let messages: usize = request
+        .messages
+        .iter()
+        .map(|m| {
+            m.role.len() + m.text.len() + optional(&m.tool_calls_json) + optional(&m.tool_call_id)
+        })
+        .fold(0, usize::saturating_add);
+    messages
+        .saturating_add(optional(&request.system))
+        .saturating_add(optional(&request.tools_json))
+        .saturating_add(optional(&request.schema_json))
+}
+
+fn reply_bytes(reply: &HostReply) -> usize {
+    reply
+        .text
+        .len()
+        .saturating_add(reply.tool_calls_json.as_ref().map_or(0, String::len))
 }
 
 fn host_message(role: &str, text: &str) -> HostMessage {
