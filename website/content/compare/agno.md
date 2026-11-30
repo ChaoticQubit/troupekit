@@ -1,6 +1,6 @@
 ---
 title: Troupekit and Agno
-description: Agno 3.2.1 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: Agno 3.2.1 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and Agno
@@ -109,7 +109,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -123,14 +123,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | Agno 3.2.1 | Troupekit 0.3 |
+| | Agno 3.2.1 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Opt-in `checkpoint="tool-batch"` with a database; the default writes at the end of a run | Checkpoint after every step, model calls and tool batches alike, whenever the SQLite store is used |
 | Spend limits | None; a tool-call limit, and cost recorded | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | OpenTelemetry spans stored in the Agno database, through an extra package ([tracing](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/agno/tracing/__init__.py#L1-L7)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Accuracy, agent-as-judge, performance and reliability evals ([eval](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/agno/eval/__init__.py)) | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama, LM Studio, vLLM, and a llama.cpp server client ([llama_cpp.py](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/agno/models/llama_cpp/llama_cpp.py#L22)); no in-process model found | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Python 3.9 or newer ([pyproject.toml](https://github.com/agno-agi/agno/blob/2e9a4521003da1cae559d8049a1c73306fc68004/libs/agno/pyproject.toml#L5)) | Compiles into your program |
 
 ## Where Agno is better

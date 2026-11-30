@@ -1,6 +1,6 @@
 ---
 title: Troupekit and Kalosm
-description: Kalosm 0.4.0 next to troupekit 0.3, with the same small agent in both where Kalosm can express it, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: Kalosm 0.4.0 next to troupekit 0.4, with the same small agent in both where Kalosm can express it, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and Kalosm
@@ -75,7 +75,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -89,14 +89,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | Kalosm 0.4.0 | Troupekit 0.3 |
+| | Kalosm 0.4.0 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Save and load a chat session by hand; no run or tool state | Checkpoint after every step and resume by run id, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None; models run locally | USD per call, per run and per period, when you set them, for the cloud calls |
 | Tracing | None found in the library sources | Own tracer, JSONL and an HTML viewer |
 | Evals | A test-case runner with metrics such as `BertDistance` ([evaluate.rs](https://github.com/floneum/kalosm/blob/dbcc4bb9e132d35b069586a9b65922eb794b0d9b/interfaces/kalosm/src/evaluate.rs)) | Evals on the persona, checked on every run |
 | Offline and on-device | Llama, Mistral and Phi text models in process on Candle, quantized, with CUDA and Metal ([README](https://github.com/floneum/kalosm/blob/dbcc4bb9e132d35b069586a9b65922eb794b0d9b/README.md#L37-L46)), and any OpenAI-compatible server | llama.cpp in process, Ollama, and a route policy that adds the cloud per call |
-| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Yes, it is a Rust library | Yes, it is a Rust library |
 
 ## Where Kalosm is better

@@ -1,6 +1,6 @@
 ---
 title: Troupekit and LangChain
-description: LangChain 1.5.2 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: LangChain 1.5.2 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and LangChain
@@ -85,7 +85,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -99,14 +99,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | LangChain 1.5.2 | Troupekit 0.3 |
+| | LangChain 1.5.2 | Troupekit 0.4 |
 |---|---|---|
 | Durability | LangGraph checkpoints through a saver package and a `thread_id` | Checkpoint after every step, built in, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/observability.mdx?plain=1#L2)), which needs an account | Own tracer, JSONL and an HTML viewer |
 | Evals | The separate `agentevals` package, and LangSmith ([evals.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/test/evals.mdx?plain=1#L3)) | Evals on the persona, checked on every run |
 | Offline and on-device | `langchain-ollama`, and `ChatLlamaCpp` in `langchain-community` ([llamacpp.py](https://github.com/langchain-ai/langchain-community/blob/7c10a5fa327f6aaaf7c932822a9e5d144891406e/libs/community/langchain_community/chat_models/llamacpp.py#L61)) | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Python 3.11 or newer ([pyproject.toml](https://github.com/langchain-ai/langchain/blob/ced9bdb1a8899516b6c541fc0e19ab5f349aa0ea/libs/langchain_v1/pyproject.toml#L24)) | Compiles into your program |
 
 ## Where LangChain is better

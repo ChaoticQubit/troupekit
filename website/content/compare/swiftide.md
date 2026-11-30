@@ -1,6 +1,6 @@
 ---
 title: Troupekit and Swiftide
-description: Swiftide 0.34.0 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: Swiftide 0.34.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and Swiftide
@@ -108,7 +108,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -122,14 +122,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | Swiftide 0.34.0 | Troupekit 0.3 |
+| | Swiftide 0.34.0 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Store and reload the message history yourself; task graphs resume in the same process only | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None; a loop limit and usage metrics | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | `tracing` spans and a Langfuse layer ([README](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/README.md#L313)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Exports a Ragas dataset for retrieval; scoring happens in Ragas ([ragas.rs](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/swiftide-query/src/evaluators/ragas.rs#L1-L4)) | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama; fastembed runs embeddings and reranking in process, not a chat model | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Yes, it is a Rust library | Yes, it is a Rust library |
 
 ## Where Swiftide is better

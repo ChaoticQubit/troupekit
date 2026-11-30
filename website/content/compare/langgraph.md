@@ -1,6 +1,6 @@
 ---
 title: Troupekit and LangGraph
-description: LangGraph 1.2.24 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: LangGraph 1.2.24 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and LangGraph
@@ -81,7 +81,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -95,14 +95,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | LangGraph 1.2.24 | Troupekit 0.3 |
+| | LangGraph 1.2.24 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Super-step checkpoints through a saver package; `"async"` by default, `"sync"` to write before the next step | With `Storage::sqlite` checkpoints, every step's checkpoint is written before the next step starts; the default in-memory store is lost when the process exits |
 | Spend limits | None; a recursion limit | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith, which needs an account and API key ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langgraph/observability.mdx?plain=1#L17-L18)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Separate `agentevals` and `openevals` packages, and LangSmith | Evals on the persona, checked on every run |
 | Offline and on-device | Through LangChain chat models: Ollama, and `ChatLlamaCpp` in `langchain-community` | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Python 3.10 or newer ([pyproject.toml](https://github.com/langchain-ai/langgraph/blob/58a6e1cc5b7dfc3619fc6e7e7573b040d554649b/libs/langgraph/pyproject.toml#L10)) | Compiles into your program |
 
 ## Where LangGraph is better

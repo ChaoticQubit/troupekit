@@ -1,6 +1,6 @@
 ---
 title: Troupekit and yoagent
-description: yoagent 0.27.9 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: yoagent 0.27.9 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and yoagent
@@ -72,7 +72,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -86,14 +86,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | yoagent 0.27.9 | Troupekit 0.3 |
+| | yoagent 0.27.9 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Save and restore messages yourself; a crash is recorded, not resumed ([gasp.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/concepts/gasp.md#L56-L57)) | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | USD `Budget`, checked before each request on the spend so far, and a total-token cap ([context.rs](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/src/context.rs#L1176)) | USD per call, per run and per period, when you set them; checked before each call on an estimate that counts the full `max_tokens` of output but only approximates input as a quarter of the request's JSON bytes |
 | Tracing | `tracing` spans with tokens and cost per model stream ([telemetry.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/concepts/telemetry.md#L1-L12)) | Own tracer, JSONL and an HTML viewer |
 | Evals | None for users; a mock provider for tests | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama ([README](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md#L120)); no in-process model | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found; builds for wasm32 ([README](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md#L18)) | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found; builds for wasm32 ([README](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md#L18)) | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Yes, it is a Rust library | Yes, it is a Rust library |
 
 ## Where yoagent is better

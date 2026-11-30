@@ -1,6 +1,6 @@
 ---
 title: Troupekit and LangChain.js
-description: LangChain.js 1.6.8 and LangGraph.js 1.7.5 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: LangChain.js 1.6.8 and LangGraph.js 1.7.5 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and LangChain.js
@@ -93,7 +93,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -107,14 +107,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | LangChain.js 1.6.8 and LangGraph.js 1.7.5 | Troupekit 0.3 |
+| | LangChain.js 1.6.8 and LangGraph.js 1.7.5 | Troupekit 0.4 |
 |---|---|---|
 | Durability | A checkpointer package (SQLite, Postgres, MongoDB or Redis) and a `thread_id`; in JS, `"sync"` mode can lose recent checkpoints on a crash | With `Storage::sqlite` checkpoints, a checkpoint after every step, committed before the next step starts; the default in-memory store is lost when the process exits |
 | Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith, which needs an account ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/observability.mdx#L18-L30)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | The separate `agentevals` package, and LangSmith ([evals.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/test/evals.mdx#L34)) | Evals on the persona, checked on every run |
 | Offline and on-device | `ChatOllama`, and `ChatLlamaCpp` on node-llama-cpp in `@langchain/community` ([llama_cpp.ts](https://github.com/langchain-ai/langchainjs-community/blob/7881dd0fddc5b1503c799ead3375cf64e2335765/libs/community/src/chat_models/llama_cpp.ts#L45-L67)) | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found; the README lists Node, Workers, edge runtimes, browsers, Deno and Bun ([README.md](https://github.com/langchain-ai/langchainjs/blob/a22d0d0c4cb8ec345c2650e1a8aaec8a6a751f74/libs/langchain/README.md#L46-L54)) | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found; the README lists Node, Workers, edge runtimes, browsers, Deno and Bun ([README.md](https://github.com/langchain-ai/langchainjs/blob/a22d0d0c4cb8ec345c2650e1a8aaec8a6a751f74/libs/langchain/README.md#L46-L54)) | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Node 20 or newer by the manifest, 22 by the quickstart ([package.json](https://github.com/langchain-ai/langchainjs/blob/a22d0d0c4cb8ec345c2650e1a8aaec8a6a751f74/libs/langchain/package.json#L8-L10)) | Compiles into your program |
 
 ## Where LangChain.js is better

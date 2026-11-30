@@ -1,6 +1,6 @@
 ---
 title: Troupekit and ADK-Rust
-description: ADK-Rust 2.3.0 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: ADK-Rust 2.3.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and ADK-Rust
@@ -107,7 +107,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -121,14 +121,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | ADK-Rust 2.3.0 | Troupekit 0.3 |
+| | ADK-Rust 2.3.0 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Graph agents with `SqliteCheckpointer`; at-least-once per super-step | Any agent or graph, checkpointed after every step once checkpoints use `Storage::sqlite`; one step repeats at most |
 | Spend limits | `TeamBudget` in tokens and millionths of a USD, for team runs | USD per call, per run and per period, when you set them, on any agent or graph |
 | Tracing | `adk-telemetry` with OpenTelemetry and an SQLite span export ([telemetry.md](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/observability/telemetry.md#L3)) | Own tracer, JSONL and an HTML viewer |
 | Evals | `adk-eval`: trajectory, rubric, LLM judge and A/B, with CI output ([README](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/README.md#L257)) | Evals on the persona, checked on every run; an eval harness is planned for 0.7 |
 | Offline and on-device | mistral.rs in process through `adk-mistralrs` ([README](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/adk-mistralrs/README.md#L3)), and Ollama | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Yes, it is a Rust library | Yes, it is a Rust library |
 
 ## Where ADK-Rust is better

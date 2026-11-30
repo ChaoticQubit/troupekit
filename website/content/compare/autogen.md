@@ -1,6 +1,6 @@
 ---
 title: Troupekit and AutoGen
-description: AutoGen AgentChat 0.7.5 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: AutoGen AgentChat 0.7.5 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and AutoGen
@@ -98,7 +98,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -112,14 +112,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | AutoGen 0.7.5 | Troupekit 0.3 |
+| | AutoGen 0.7.5 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Manual `save_state()` and `load_state()` to your own storage; no per-step checkpoint ([state.ipynb](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/docs/src/user-guide/agentchat-user-guide/tutorial/state.ipynb)) | Checkpoint after every step and resume by run id, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | Token counts, as a termination condition ([source](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/autogen-agentchat/src/autogen_agentchat/conditions/_terminations.py#L229-L244)) | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | OpenTelemetry, to any compatible backend ([tracing.ipynb](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/docs/src/user-guide/agentchat-user-guide/tracing.ipynb)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | AutoGenBench works with the 0.1 and 0.2 APIs only ([README](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/agbench/README.md#L3-L5)) | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp in process through `LlamaCppChatCompletionClient` ([source](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/autogen-ext/src/autogen_ext/models/llama_cpp/_llama_cpp_completion_client.py#L168)), and Ollama | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | No iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | No iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Python 3.10 or newer ([pyproject.toml](https://github.com/microsoft/autogen/blob/83afbf5857aac683340d4c692194e548b1e8edda/python/packages/autogen-agentchat/pyproject.toml#L11)) | Compiles into your program |
 
 ## Where AutoGen is better

@@ -1,6 +1,6 @@
 ---
 title: Troupekit and AutoAgents
-description: AutoAgents 0.4.0 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: AutoAgents 0.4.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and AutoAgents
@@ -83,7 +83,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -97,19 +97,19 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | AutoAgents 0.4.0 | Troupekit 0.3 |
+| | AutoAgents 0.4.0 | Troupekit 0.4 |
 |---|---|---|
 | Durability | None found; memory is in-process | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None; a turn cap | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | Optional OpenTelemetry crate with tool-call events, and Langfuse ([telemetry.md](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/docs/content/core-concepts/telemetry.md#L1-L9)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Runs one prompt through several models and scores them with your function ([evaluator](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/crates/autoagents-llm/src/evaluator/mod.rs#L1-L4)) | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp and mistral.rs in process, and Ollama ([README](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/README.md#L71-L73)) | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | An Android example app on llama.cpp ([README](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/README.md#L344-L346)); no iOS found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | An Android example app on llama.cpp ([README](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/README.md#L344-L346)); no iOS found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Yes, it is a Rust library | Yes, it is a Rust library |
 
 ## Where AutoAgents is better
 
-It ships to Python today: `pip install autoagents-py`, with llama.cpp CPU, CUDA and Metal extras ([README](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/README.md#L141-L144)), and it has MCP tools ([adapter.rs](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/crates/autoagents-toolkit/src/mcp/adapter.rs#L18)) and a published Android example. Troupekit's Python binding arrives in 0.4 and MCP in 0.6.
+It ships to Python today: `pip install autoagents-py`, with llama.cpp CPU, CUDA and Metal extras ([README](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/README.md#L141-L144)), and it has MCP tools ([adapter.rs](https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/crates/autoagents-toolkit/src/mcp/adapter.rs#L18)) and a published Android example. Troupekit's Python binding shipped in 0.4, built from source with no PyPI package yet, and MCP comes in 0.6.
 
 ## Where troupekit is different
 

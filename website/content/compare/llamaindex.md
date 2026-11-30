@@ -1,6 +1,6 @@
 ---
 title: Troupekit and LlamaIndex
-description: LlamaIndex 0.14.26 agents next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: LlamaIndex 0.14.26 agents next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and LlamaIndex
@@ -78,7 +78,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -92,14 +92,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | LlamaIndex 0.14.26 | Troupekit 0.3 |
+| | LlamaIndex 0.14.26 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Agents: manual `Context` snapshots to your own storage. Plain workflows: automatic on `llama-agents-dbos` with SQLite | Checkpoint after every step and resume by run id, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None; token counting only, and a turn cap | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | Built-in instrumentation and OpenTelemetry ([observability](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/module_guides/observability/index.md#L21)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | LLM-based evaluation modules, aimed at retrieval quality ([evaluating](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/module_guides/evaluating/index.md#L20)) | Evals on the persona, checked on every run |
 | Offline and on-device | llama.cpp in process through `llama-index-llms-llama-cpp`, plus Ollama, vLLM and Transformers ([local.md](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/module_guides/models/llms/local.md#L7)) | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | No iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | No iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Python 3.11 or newer ([pyproject.toml](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/llama-index-core/pyproject.toml#L40)) | Compiles into your program |
 
 ## Where LlamaIndex is better
