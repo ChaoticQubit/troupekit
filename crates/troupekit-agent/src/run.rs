@@ -121,12 +121,21 @@ pub struct AgentRun {
     usage: Usage,
     seq: u64,
     steps: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<SavedTrace>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_failed: bool,
+}
+
+/// Tells serde to leave a zero retry count out of the checkpoint, so a
+/// run that never retried saves the same state as before the count.
+/// Input: the count. Output: whether it is zero.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl AgentRun {
@@ -182,6 +191,7 @@ impl AgentRun {
             seq: 0,
             steps: 0,
             retries: 0,
+            retry_at_ms: None,
             trace: None,
             host_failed: false,
         })
@@ -226,6 +236,21 @@ impl AgentRun {
     /// holds across resumes. Checkpoints from before the field load as 0.
     pub fn retries(&self) -> u32 {
         self.retries
+    }
+
+    /// Returns when the host may step again after a `Retry`, in Unix
+    /// milliseconds on the io clock, as set by `set_retry_at_ms`. `None`
+    /// when no wait is pending. Saved in every checkpoint, so a wait
+    /// holds across resumes; checkpoints from before the field load `None`.
+    pub fn retry_at_ms(&self) -> Option<i64> {
+        self.retry_at_ms
+    }
+
+    /// Records the retry wait the host chose after a `Retry` outcome, or
+    /// clears it with `None`. Input: Unix milliseconds on the io clock.
+    /// Output: none. The run never reads it; the host honors it.
+    pub fn set_retry_at_ms(&mut self, at_ms: Option<i64>) {
+        self.retry_at_ms = at_ms;
     }
 
     /// Whether a host model failed this run in its own callback: its model

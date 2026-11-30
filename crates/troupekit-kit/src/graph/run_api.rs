@@ -10,7 +10,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::CheckpointStore;
 use troupekit_graph::{Conditions, GraphIo};
-use troupekit_graph::{GraphOutcome, GraphRun};
+use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
 
 impl Graph {
     /// Sends every event of the graph and of its agent nodes to `sink`.
@@ -56,7 +56,8 @@ impl BuiltGraph {
     /// Continues graph run `run_id` for about `budget` on the io clock,
     /// saving after every step. A node in flight finishes, so leave one
     /// model call of slack. Returns the last node's output as text when
-    /// done; a retry wait that would pass the budget is `Pending`.
+    /// done, whatever the budget; a retry wait that would pass the budget
+    /// is `Pending`.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
         let deadline_ms = self.inner.io.agent.clock().now_ms().saturating_add(budget_ms);
@@ -83,8 +84,12 @@ impl BuiltGraph {
         let inner = &self.inner;
         let run_id = run.run_id();
         let clock = inner.io.agent.clock();
+        let settled = !matches!(
+            run.status(),
+            GraphStatus::Queued | GraphStatus::Checkpointed
+        );
         let mut steps = 0u32;
-        while steps < MAX_STEPS_PER_WINDOW && clock.now_ms() < deadline_ms {
+        while steps < MAX_STEPS_PER_WINDOW && (settled || clock.now_ms() < deadline_ms) {
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }

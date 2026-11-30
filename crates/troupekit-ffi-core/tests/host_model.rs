@@ -255,15 +255,20 @@ async fn repair_usage_saturates_instead_of_wrapping() {
 
 #[tokio::test]
 async fn priced_host_model_charges_its_price() {
-    let model = scripted(HostModelCaps::default(), vec![(vec![], reply("hi"))]);
+    let mut counted = reply("hi");
+    counted.input_tokens = 1_000;
+    counted.output_tokens = 200;
+    let model = scripted(HostModelCaps::default(), vec![(vec![], counted)]);
     let handle = AgentBuilder::new("greeter".into())
         .instructions("Say hello.".into())
-        .host_model_priced(model, 1_000_000, 1_000_000)
+        .host_model_priced(model, 1_000_000, 2_000_000)
         .build()
         .await
         .unwrap();
     let result = handle.run_outcome("hi".into()).await.unwrap();
-    assert_eq!(result.usage.cost_usd_micros, 12);
+    assert_eq!(result.usage.input_tokens, 1_000);
+    assert_eq!(result.usage.output_tokens, 200);
+    assert_eq!(result.usage.cost_usd_micros, 1_400);
 }
 
 #[tokio::test]
@@ -321,4 +326,27 @@ async fn host_model_with_host_transport_names_the_selector() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Config);
     assert!(err.message.contains("`host/scripted`"), "{err}");
+}
+
+#[tokio::test]
+async fn emulated_call_without_arguments_gets_the_repair() {
+    let model = scripted(
+        HostModelCaps::default(),
+        vec![
+            (vec![], reply(r#"{"tool": "add"}"#)),
+            (vec![], reply(r#"{"answer": "3"}"#)),
+        ],
+    );
+    let handle = agent(model.clone()).build().await.unwrap();
+    assert_eq!(handle.run("1 + 2".into()).await.unwrap(), "3");
+    let seen = model.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].messages.len(), seen[0].messages.len() + 2);
+    let count = seen[1].messages.len();
+    let refused = &seen[1].messages[count - 2];
+    assert_eq!(refused.role, "assistant");
+    assert_eq!(refused.text, r#"{"tool": "add"}"#);
+    let last = &seen[1].messages[count - 1];
+    assert_eq!(last.role, "user");
+    assert!(last.text.contains("not valid"), "{}", last.text);
 }

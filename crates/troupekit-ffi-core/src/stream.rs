@@ -92,7 +92,28 @@ impl RunStream {
     /// drops the stream or the listener panics, which stops delivery only.
     /// Output: `Ok`, or `InvalidArgument` after `next`.
     pub fn set_listener(&self, listener: Arc<dyn EventListener>) -> Result<(), FfiError> {
+        self.listen_with(|| self.start_listener(listener))
+    }
+
+    /// Claims the stream for a listener, then runs `setup`; when setup
+    /// fails the mode goes back to `Idle`, so a retry or `next` still
+    /// works. The claim comes first, so two callers never both set up.
+    /// Output: the setup result, or `InvalidArgument` when claimed.
+    pub(crate) fn listen_with(
+        &self,
+        setup: impl FnOnce() -> Result<(), FfiError>,
+    ) -> Result<(), FfiError> {
         self.enter(Mode::Listening)?;
+        let started = setup();
+        if started.is_err() {
+            let mut mode = self.mode.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(*mode, Mode::Listening);
+            *mode = Mode::Idle;
+        }
+        started
+    }
+
+    fn start_listener(&self, listener: Arc<dyn EventListener>) -> Result<(), FfiError> {
         let handle = runtime::handle()?;
         let inner = self.inner.clone();
         let started = std::thread::Builder::new()
@@ -194,11 +215,13 @@ impl KitStream for troupekit_kit::RunStream<GraphReport> {
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        let mut result = RunResult::default();
-        result.text = text;
-        result.output_json = output.to_string();
-        result.usage = usage_of(report.usage());
-        result.run_id = report.run_id().to_string();
+        let result = RunResult {
+            text,
+            output_json: output.to_string(),
+            usage: usage_of(report.usage()),
+            run_id: report.run_id().to_string(),
+            ..RunResult::default()
+        };
         assert_eq!(result.model_calls, 0);
         Ok(result)
     }
