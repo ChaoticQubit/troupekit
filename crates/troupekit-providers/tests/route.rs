@@ -1619,6 +1619,7 @@ struct SlowThirdRead {
     total: Mutex<u64>,
     reads: AtomicUsize,
     writes: AtomicUsize,
+    entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
@@ -1626,6 +1627,7 @@ struct SlowThirdRead {
 impl troupekit_core::store::UsageLedger for SlowThirdRead {
     async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
         if self.reads.fetch_add(1, Ordering::SeqCst) == 2 {
+            self.entered.notify_one();
             self.release.notified().await;
         }
         Ok(*self.total.lock().unwrap())
@@ -1655,16 +1657,16 @@ async fn a_flush_during_a_spend_read_never_counts_parked_spend_twice() {
         .unwrap();
     assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
     assert_eq!(*ledger.total.lock().unwrap(), 0, "600_000 is parked");
-    let request = req();
-    let reader = model.complete(&request);
-    let flusher = async {
-        let wait = std::time::Duration::from_millis(200);
-        let _ = tokio::time::timeout(wait, model.complete(&req())).await;
-        ledger.release.notify_one();
-    };
-    let (read, ()) = tokio::join!(reader, flusher);
+    let reader = model.view(RouteTags::default());
+    let reader = tokio::spawn(async move { reader.complete(&req()).await });
+    ledger.entered.notified().await;
+    let wait = std::time::Duration::from_millis(200);
+    let flushed = tokio::time::timeout(wait, model.complete(&req())).await;
+    assert!(flushed.is_err(), "the flusher waits while the reader holds the ledger");
+    assert_eq!(*ledger.total.lock().unwrap(), 0, "no write lands during the read");
+    ledger.release.notify_one();
     assert_eq!(
-        text(&read.unwrap()),
+        text(&reader.await.unwrap().unwrap()),
         "cloud",
         "600_000 counted once stays under the 1_000_000 cap"
     );
