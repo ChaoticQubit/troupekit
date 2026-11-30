@@ -12,7 +12,6 @@ use crate::transport::{read_body, HttpRequest, Transport};
 use crate::wire::{AuthStyle, Protocol};
 
 const ERROR_SNIPPET_CHARS: usize = 200;
-const REDACTED: &str = "[redacted]";
 const JSON_BYTES_PER_FLOAT: usize = 32;
 const JSON_BYTES_PER_ITEM: usize = 256;
 const JSON_BYTES_FIXED: usize = 4_096;
@@ -89,7 +88,7 @@ impl HttpEmbedder {
 
     fn redact(&self, text: &str) -> String {
         match self.key.as_ref() {
-            Some(k) => text.replace(k.expose(), REDACTED),
+            Some(k) => crate::status::redact_secret(text, k.expose()),
             None => text.to_owned(),
         }
     }

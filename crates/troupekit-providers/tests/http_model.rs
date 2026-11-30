@@ -430,3 +430,27 @@ async fn in_band_errors_never_echo_the_api_key() {
         assert!(err.message.contains("[redacted]"), "{}", err.message);
     }
 }
+
+#[tokio::test]
+async fn a_key_that_re_forms_across_the_marker_is_redacted_without_panic() {
+    let in_band = r#"{"error":{"message":"]aa"}}"#;
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        Scripted::body(401, "]aaa"),
+        Scripted::body(200, in_band),
+    ]));
+    let key = troupekit_core::secret::Secret::new("]a".into()).unwrap();
+    let model = HttpModel::new(
+        "vendor/m-1",
+        "m-1",
+        endpoint(Protocol::OpenAi, AuthStyle::Bearer),
+        Some(key),
+        transport,
+    )
+    .unwrap();
+    let req = CompletionRequest::user("hi", 10);
+    for _ in 0..2 {
+        let err = model.complete(&req).await.unwrap_err();
+        assert!(!err.message.contains("]a"), "{}", err.message);
+        assert!(err.message.contains("[redacted]"), "{}", err.message);
+    }
+}
