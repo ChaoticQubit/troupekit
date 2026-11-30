@@ -5,6 +5,7 @@
 //! changelog section, then commits on release-update/<version> and prints
 //! that branch. Prints nothing when there is nothing to release.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -16,6 +17,9 @@ use super::{capture, code, fail, git, release_file, run, status_code};
 
 static VERSION_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^version *= *"([^"]*)""#).expect("version pattern"));
+static PACKAGE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^[[:space:]]*name[[:space:]]*=[[:space:]]*"([^"]+)""#).expect("name pattern")
+});
 static PRESET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[[:space:]]*(git_only|git_tag_name)[[:space:]]*=").expect("preset pattern")
 });
@@ -89,28 +93,140 @@ fn release_ref(reference: &str) -> bool {
 }
 
 /// The update config: release-plz.toml with git_only and git_tag_name set
-/// under [workspace], and git_only = false in every [[package]] table with
-/// release = false, so release-plz drops those packages instead of looking
-/// them up at the last tag, where a new one does not exist.
-/// Input: the file text. Output: the new text.
-fn update_config(text: &str) -> String {
-    let mut out = String::new();
-    let mut in_package = false;
+/// under [workspace], and git_only = false for every package with
+/// release = false or named in `new`, so release-plz drops or releases
+/// those packages from the registry instead of looking them up at the last
+/// tag, where they do not exist. A `new` package without a [[package]]
+/// table gets one at the end. Input: the file text and the new package
+/// names. Output: the new text.
+fn update_config(text: &str, new: &[String]) -> String {
+    let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
     for line in text.lines() {
-        out.push_str(line);
-        out.push('\n');
         let bare: String = line.split_whitespace().collect();
         if bare.starts_with('[') {
-            in_package = bare == "[[package]]";
+            sections.push(Vec::new());
         }
-        if line == "[workspace]" {
+        sections.last_mut().expect("one section").push(line);
+    }
+    let mut out = String::new();
+    let mut tabled: Vec<String> = Vec::new();
+    for section in &sections {
+        let mut lines = section.iter();
+        let Some(head) = lines.next() else {
+            continue;
+        };
+        out.push_str(head);
+        out.push('\n');
+        if *head == "[workspace]" {
             out.push_str("git_only = true\ngit_tag_name = \"v{{ version }}\"\n");
         }
-        if in_package && bare == "release=false" {
-            out.push_str("git_only = false\n");
+        let mut body = String::new();
+        for line in lines {
+            body.push_str(line);
+            body.push('\n');
         }
+        let bare_head: String = head.split_whitespace().collect();
+        if bare_head == "[[package]]" {
+            let name = section
+                .iter()
+                .find_map(|l| PACKAGE_NAME.captures(l).map(|c| c[1].to_string()));
+            let unreleased = section
+                .iter()
+                .any(|l| l.split_whitespace().collect::<String>() == "release=false");
+            let is_new = name.as_ref().is_some_and(|n| new.contains(n));
+            if let Some(n) = name {
+                tabled.push(n);
+            }
+            if unreleased || is_new {
+                out.push_str("git_only = false\n");
+            }
+        }
+        out.push_str(&body);
+    }
+    for name in new.iter().filter(|n| !tabled.contains(n)) {
+        out.push_str(&format!(
+            "\n[[package]]\nname = \"{name}\"\ngit_only = false\n"
+        ));
     }
     out
+}
+
+/// The members whose manifest is absent at the last tag. Input: the
+/// members as (package name, manifest path) and the paths in the tag's
+/// tree. Output: the new package names, in member order.
+fn new_since_tag(members: &[(String, String)], at_tag: &HashSet<String>) -> Vec<String> {
+    members
+        .iter()
+        .filter(|(_, manifest)| !at_tag.contains(manifest))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The workspace members at HEAD, read from the root manifest's
+/// `members`, where each entry is a directory or `dir/*`. Input: the
+/// repository. Output: (package name, manifest path) pairs, or the exit code.
+fn members(dir: &Path) -> Result<Vec<(String, String)>, u8> {
+    let root: toml::Table = capture(&mut git(dir, &["show", "HEAD:Cargo.toml"]))?
+        .parse()
+        .map_err(|e| fail(1, &format!("Cargo.toml at HEAD: {e}")))?;
+    let Some(patterns) = root
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let files = capture(&mut git(dir, &["ls-tree", "-r", "--name-only", "HEAD"]))?;
+    let mut manifests: Vec<&str> = Vec::new();
+    for pattern in patterns.iter().filter_map(toml::Value::as_str) {
+        match pattern.strip_suffix("/*") {
+            Some(parent) => manifests.extend(files.lines().filter(|f| {
+                f.strip_prefix(parent)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .and_then(|r| r.strip_suffix("/Cargo.toml"))
+                    .is_some_and(|d| !d.is_empty() && !d.contains('/'))
+            })),
+            None => {
+                let manifest = format!("{pattern}/Cargo.toml");
+                manifests.extend(files.lines().filter(|f| *f == manifest));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for manifest in manifests {
+        let table: toml::Table = capture(&mut git(dir, &["show", &format!("HEAD:{manifest}")]))?
+            .parse()
+            .map_err(|e| fail(1, &format!("{manifest}: {e}")))?;
+        if let Some(name) = table
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+        {
+            out.push((name.to_string(), manifest.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// The members new since the latest v0.x.y tag merged into HEAD, the tag
+/// release-plz finds with git_tag_name "v{{ version }}". Input: the
+/// repository. Output: the new package names, none without such a tag.
+fn new_members(dir: &Path) -> Result<Vec<String>, u8> {
+    let tags = capture(&mut git(
+        dir,
+        &["tag", "-l", "v*", "--merged", "HEAD", "--sort=-v:refname"],
+    ))?;
+    let Some(tag) = tags
+        .lines()
+        .find(|t| t.strip_prefix('v').and_then(parse).is_some())
+    else {
+        return Ok(Vec::new());
+    };
+    let at_tag: HashSet<String> = capture(&mut git(dir, &["ls-tree", "-r", "--name-only", tag]))?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    Ok(new_since_tag(&members(dir)?, &at_tag))
 }
 
 /// Undoes release-plz's edits. Input: the repository; `clean` also removes
@@ -163,7 +279,7 @@ fn update(
     let mut config =
         tempfile::NamedTempFile::new().map_err(|e| fail(1, &format!("temp config: {e}")))?;
     config
-        .write_all(update_config(&config_text).as_bytes())
+        .write_all(update_config(&config_text, &new_members(dir)?).as_bytes())
         .map_err(|e| fail(1, &format!("temp config: {e}")))?;
 
     let out = Command::new(release_plz)
@@ -360,7 +476,7 @@ mod tests {
     #[test]
     fn unreleased_packages_skip_the_git_only_tag_lookup() {
         let text = "[workspace]\nrelease_always = true\n\n[[package]]\nname = \"troupekit\"\nchangelog_update = true\n\n[[package]]\nname = \"xtask\"\nrelease = false\n\n[[package]]\nname = \"troupekit-e2e\"\nrelease = false\n\n[changelog]\nheader = \"h\"\n";
-        let config: toml::Table = update_config(text).parse().unwrap();
+        let config: toml::Table = update_config(text, &[]).parse().unwrap();
         assert_eq!(config["workspace"]["git_only"].as_bool(), Some(true));
         let packages = config["package"].as_array().unwrap();
         let git_only = |name: &str| {
@@ -375,6 +491,89 @@ mod tests {
         assert_eq!(git_only("troupekit-e2e"), Some(false));
         assert_eq!(git_only("troupekit"), None);
         assert!(config["changelog"].get("git_only").is_none());
+    }
+
+    #[test]
+    fn crates_new_since_the_last_tag_take_the_registry_path() {
+        let member = |n: &str| (n.to_string(), format!("crates/{n}/Cargo.toml"));
+        let members = [
+            member("troupekit"),
+            member("troupekit-ffi"),
+            member("troupekit-ffi-core"),
+            member("troupekit-py"),
+            member("troupekit-e2e"),
+            ("xtask".to_string(), "xtask/Cargo.toml".to_string()),
+        ];
+        let at_tag: HashSet<String> = [
+            "Cargo.toml",
+            "crates/troupekit/Cargo.toml",
+            "xtask/Cargo.toml",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let new = new_since_tag(&members, &at_tag);
+        assert_eq!(
+            new,
+            [
+                "troupekit-ffi",
+                "troupekit-ffi-core",
+                "troupekit-py",
+                "troupekit-e2e"
+            ]
+        );
+        let text = "[workspace]\nrelease_always = true\n\n[[package]]\nname = \"troupekit\"\n\n[[package]]\nname = \"xtask\"\nrelease = false\n\n[[package]]\nname = \"troupekit-e2e\"\nrelease = false\n\n[changelog]\nheader = \"h\"\n";
+        let config: toml::Table = update_config(text, &new).parse().unwrap();
+        let packages = config["package"].as_array().unwrap();
+        let git_only = |name: &str| {
+            let found: Vec<_> = packages
+                .iter()
+                .filter(|p| p["name"].as_str() == Some(name))
+                .collect();
+            assert_eq!(found.len(), 1, "{name} has {} tables", found.len());
+            found[0].get("git_only").and_then(toml::Value::as_bool)
+        };
+        for name in [
+            "troupekit-ffi",
+            "troupekit-ffi-core",
+            "troupekit-py",
+            "troupekit-e2e",
+            "xtask",
+        ] {
+            assert_eq!(git_only(name), Some(false), "{name}");
+        }
+        assert_eq!(git_only("troupekit"), None);
+        assert_eq!(config["workspace"]["git_only"].as_bool(), Some(true));
+        assert_eq!(config["changelog"]["header"].as_str(), Some("h"));
+    }
+
+    #[test]
+    fn new_members_reads_the_tag_tree() {
+        let w = Work::new();
+        let dir = w.repo("tagged");
+        let crate_at = |n: &str| {
+            std::fs::create_dir_all(dir.join(format!("crates/{n}"))).unwrap();
+            std::fs::write(
+                dir.join(format!("crates/{n}/Cargo.toml")),
+                format!("[package]\nname = \"{n}\"\n"),
+            )
+            .unwrap();
+        };
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+        crate_at("old");
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-qm", "chore: old"]);
+        tgit(&dir, &["tag", "v0.3.2"]);
+        crate_at("fresh");
+        tgit(&dir, &["add", "-A"]);
+        tgit(&dir, &["commit", "-qm", "feat: fresh"]);
+        tgit(&dir, &["tag", "not-a-release"]);
+        assert_eq!(new_members(&dir), Ok(vec!["fresh".to_string()]));
+        assert_eq!(new_members(&w.repo("untagged")), Ok(Vec::new()));
     }
 
     #[test]
