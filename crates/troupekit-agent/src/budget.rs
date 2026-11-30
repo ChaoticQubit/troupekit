@@ -2,7 +2,7 @@ use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::tool::WEB_SEARCH;
@@ -168,7 +168,52 @@ pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64
     total
 }
 
-static ADMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TURNS: Mutex<BTreeMap<usize, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// One admission's turn on one ledger: it waits for and then holds that
+/// ledger's admission lock, so admissions on other ledgers never queue
+/// behind it. Dropping it, also while still waiting, removes the lock
+/// from the table once no other admission holds or waits for it.
+struct Turn {
+    id: usize,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Turn {
+    /// Waits for the admission lock of the ledger `id`. Output: the held turn.
+    async fn take(id: usize) -> Turn {
+        let lock = TURNS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(id)
+            .or_default()
+            .clone();
+        let mut turn = Turn {
+            id,
+            lock,
+            guard: None,
+        };
+        turn.guard = Some(Arc::clone(&turn.lock).lock_owned().await);
+        turn
+    }
+}
+
+impl Drop for Turn {
+    /// Releases the lock and drops the table entry when this turn was its
+    /// last user. Output: none.
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut turns = TURNS.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            Arc::strong_count(&self.lock) >= 2,
+            "the table and this turn hold the lock"
+        );
+        if Arc::strong_count(&self.lock) == 2 {
+            turns.remove(&self.id);
+        }
+    }
+}
 static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::new());
 
 /// The worst-case cost of one admitted call, held against the scope and
@@ -237,8 +282,8 @@ pub async fn check(
 
 /// Checks a call like `check` and, when it fits, reserves `estimate`
 /// under the scope and user keys in the same step: admissions on one
-/// process run one at a time, so two runs can never both take the last
-/// room under a cap. Keep the reservation until the call's cost is
+/// ledger run one at a time, so two runs can never both take the last
+/// room under a cap, and admissions on other ledgers do not wait. Keep the reservation until the call's cost is
 /// recorded. Output: the reservation, or the first crossed layer.
 pub async fn admit(
     limits: &Limits,
@@ -254,12 +299,12 @@ pub async fn admit(
         run_spent = run_spent,
     );
     let periodic = limits.scope.is_some() || limits.user.is_some();
+    let id = ledger_id(ledger);
     let _turn = if periodic {
-        Some(ADMIT.lock().await)
+        Some(Turn::take(id).await)
     } else {
         None
     };
-    let id = ledger_id(ledger);
     let result = span
         .instrument(crossed(limits, price, run_spent, estimate, ledger, id))
         .await;
@@ -423,6 +468,26 @@ mod tests {
             "a call recorded and released during the read was counted zero times"
         );
         assert_eq!(ledger.inner.usage("goal:race").cost_usd_micros, 100);
+    }
+
+    #[tokio::test]
+    async fn a_busy_ledger_never_holds_up_another() {
+        let busy = InMemoryLedger::default();
+        let other = InMemoryLedger::default();
+        let held = Turn::take(ledger_id(&busy)).await;
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            admit(&capped("goal:other", 150), &PRICE, 0, 100, &other),
+        )
+        .await
+        .expect("an admission on another ledger waited for the busy one");
+        assert!(admitted.unwrap().is_ok());
+        let id = ledger_id(&busy);
+        drop(held);
+        assert!(
+            !TURNS.lock().unwrap().contains_key(&id),
+            "an unused lock stayed in the table"
+        );
     }
 
     #[tokio::test]
