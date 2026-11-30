@@ -341,7 +341,7 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
     let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
     for slot in &slots {
         let held = table.entry(slot.clone()).or_insert(0);
-        *held = held.checked_add(estimate).expect("reservations fit in u64");
+        *held = held.saturating_add(estimate);
     }
     Reservation {
         slots,
@@ -352,7 +352,8 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
 /// The first crossed layer for a call costing up to `estimate`. Each
 /// period key's reservations are read before its ledger total, so a call
 /// recorded and released between the two reads counts twice, never zero
-/// times. Output: the layer, or None when the call fits.
+/// times. A key whose reservations plus `estimate` would overflow is
+/// crossed. Output: the layer, or None when the call fits.
 async fn crossed(
     limits: &Limits,
     price: &Price,
@@ -379,8 +380,11 @@ async fn crossed(
     for (name, limit) in [("scope", &limits.scope), ("user", &limits.user)] {
         if let Some(l) = limit {
             let held = reserved(id, &l.key);
-            let total = ledger.period_total(&l.key).await?.saturating_add(held);
-            if total.saturating_add(estimate) > l.max_usd_micros {
+            let Some(holding) = held.checked_add(estimate) else {
+                return Ok(Some(name));
+            };
+            let total = ledger.period_total(&l.key).await?.saturating_add(holding);
+            if total > l.max_usd_micros {
                 return Ok(Some(name));
             }
         }
@@ -488,6 +492,22 @@ mod tests {
             !TURNS.lock().unwrap().contains_key(&id),
             "an unused lock stayed in the table"
         );
+    }
+
+    #[tokio::test]
+    async fn reservations_near_u64_max_refuse_instead_of_overflowing() {
+        let ledger = InMemoryLedger::default();
+        let limits = capped("goal:max", u64::MAX);
+        let first = admit(&limits, &PRICE, 0, u64::MAX - 1, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            check(&limits, &PRICE, 0, 2, &ledger).await.unwrap(),
+            Some("scope")
+        );
+        drop(first);
+        assert_eq!(reserved(ledger_id(&ledger), "goal:max"), 0);
     }
 
     #[tokio::test]
