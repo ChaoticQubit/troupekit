@@ -1807,11 +1807,11 @@ impl Model for GatedCloud {
     }
 }
 
-fn gated_pair(ledger: Arc<GatedRead>, cloud: Arc<GatedCloud>) -> RoutedModel {
+fn gated_pair(ledger: Arc<GatedRead>, cloud: Arc<GatedCloud>, cloud_price: Price) -> RoutedModel {
     let (local, _) = scripted("local", vec![Step::Reply(0), Step::Reply(0)]);
     RoutedModel::builder(pair_policy(""))
         .on_device("local", local, Price::FREE)
-        .remote("cloud", cloud, Price::FREE)
+        .remote("cloud", cloud, cloud_price)
         .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
         .ledger(ledger)
         .build()
@@ -1822,7 +1822,7 @@ fn gated_pair(ledger: Arc<GatedRead>, cloud: Arc<GatedCloud>) -> RoutedModel {
 async fn a_charge_settled_during_a_spend_read_is_written_without_another_request() {
     let ledger = GatedRead::at(2);
     let cloud = GatedCloud::costing(600_000);
-    let model = gated_pair(ledger.clone(), cloud.clone());
+    let model = gated_pair(ledger.clone(), cloud.clone(), Price::FREE);
     let remote = model.view(RouteTags::default());
     let remote = tokio::spawn(async move { remote.complete(&req()).await });
     cloud.entered.notified().await;
@@ -1887,4 +1887,30 @@ async fn a_private_request_never_waits_on_the_remote_spend_ledger() {
     assert_eq!(text(&reply), "local");
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_charge_cancelled_during_an_admission_still_holds_the_cap() {
+    let ledger = GatedRead::at(3);
+    let cloud = GatedCloud::costing(0);
+    let cap_per_call = price(100_000_000_000, 0);
+    let model = gated_pair(ledger.clone(), cloud.clone(), cap_per_call);
+    let first = model.view(RouteTags::default());
+    let first = tokio::spawn(async move { first.complete(&req()).await });
+    cloud.entered.notified().await;
+    let second = model.view(RouteTags::default());
+    let second = tokio::spawn(async move { second.complete(&req()).await });
+    ledger.entered.notified().await;
+    cloud.release.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    ledger.release.notify_one();
+    let reply = second.await.unwrap().unwrap();
+    assert_eq!(
+        text(&reply),
+        "local",
+        "the cancelled call's parked charge holds the cap once its reservation is gone"
+    );
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
 }

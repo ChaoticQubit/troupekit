@@ -357,12 +357,20 @@ impl RoutedModel {
         format!("route/{}/remote/{day}", self.shared.policy.name())
     }
 
-    /// Reads today's remote spend from the ledger. When the UTC day
-    /// changes during the read, the new day's total is read instead, so
-    /// yesterday's spend never routes today. A failed read is `u64::MAX`.
-    /// Both reads run under the ledger lock every write holds, so they are
-    /// one observation: an amount is counted parked or written, once.
+    /// Reads today's remote spend: the ledger total plus spend parked for
+    /// today. Both are read under the ledger lock every write holds, so an
+    /// amount is counted parked or written, once. Output: the total.
     async fn spent_today(&self) -> u64 {
+        let (spent, key, _io) = self.ledger_today().await;
+        spent.saturating_add(self.unrecorded(&key).cost_usd_micros)
+    }
+
+    /// Reads today's ledger total, after starting a write of parked spend,
+    /// and keeps the ledger lock so no write moves parked spend into the
+    /// ledger before the caller reads it. When the UTC day changes during
+    /// the read the new day is read, so yesterday's spend never routes
+    /// today. A failed read is `u64::MAX`. Output: total, day key, lock.
+    async fn ledger_today(&self) -> (u64, String, tokio::sync::OwnedMutexGuard<()>) {
         let parked = !self
             .shared
             .unrecorded
@@ -372,19 +380,16 @@ impl RoutedModel {
         if parked {
             self.flush().await;
         }
-        let _io = self.shared.ledger_io.lock().await;
+        let io = Arc::clone(&self.shared.ledger_io).lock_owned().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
-        let owed = self.unrecorded(&key).cost_usd_micros;
         let spent = ledger.period_total(&key).await.unwrap_or(u64::MAX);
         let now = self.day_key();
-        let (owed, spent) = if now == key {
-            (owed, spent)
-        } else {
-            let owed = self.unrecorded(&now).cost_usd_micros;
-            (owed, ledger.period_total(&now).await.unwrap_or(u64::MAX))
-        };
-        spent.saturating_add(owed)
+        if now == key {
+            return (spent, key, io);
+        }
+        let spent = ledger.period_total(&now).await.unwrap_or(u64::MAX);
+        (spent, now, io)
     }
 
     fn unrecorded(&self, key: &str) -> Usage {
@@ -501,7 +506,10 @@ impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
     /// reserves its worst-case cost. The spend is read under the admission
-    /// lock `charge` holds. Emits `route.fallback` after a failure.
+    /// lock `charge` holds and the ledger lock, and parked spend is read
+    /// after the reservations are locked: a charge parks before it releases
+    /// its reservation, so a cancelled charge is seen as one or the other.
+    /// Emits `route.fallback` after a failure.
     /// Output: the reservation to hold until the reply is charged, or `None`.
     async fn starts(
         &self,
@@ -521,13 +529,14 @@ impl RoutedModel {
             shared.policy.budget().cloud_usd_micros_per_day(),
         ) {
             let _admit = shared.admit.lock().await;
-            let spent = self.spent_today().await;
+            let (spent, key, _io) = self.ledger_today().await;
             let worst = Usage {
                 input_tokens: estimate_prompt_tokens(req),
                 output_tokens: u64::from(req.max_tokens),
                 cost_usd_micros: 0,
             };
             let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            let spent = spent.saturating_add(self.unrecorded(&key).cost_usd_micros);
             if spent.saturating_add(*reserved) >= cap {
                 return None;
             }
