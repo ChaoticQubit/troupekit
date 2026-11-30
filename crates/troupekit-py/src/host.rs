@@ -84,7 +84,8 @@ impl TokenSink {
 }
 
 /// Where a Python host transport pushes the reply, wrapping the neutral sink.
-/// Input: the head once, then body chunks as `bytes`. Output: none.
+/// Input: the head once, then body chunks as `bytes`. Output: `chunk`
+/// returns false once the core stops reading, and the host must then stop.
 /// Created by Rust and passed to `HostTransport.send`.
 #[pyclass(frozen, module = "troupekit")]
 pub struct HttpSink(Arc<neutral::HttpSink>);
@@ -96,7 +97,7 @@ impl HttpSink {
             .head(status, url, headers.into_iter().map(Into::into).collect())
     }
 
-    fn chunk(&self, bytes: Vec<u8>) {
+    fn chunk(&self, bytes: Vec<u8>) -> bool {
         self.0.chunk(bytes)
     }
 }

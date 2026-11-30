@@ -160,7 +160,7 @@ final class AppleAdapterTests: XCTestCase {
         var heads: [(Int, String)] = []
         var body = Data()
         let request = HostHttpRequest(method: "POST", url: url, headers: [HostHeader(name: "authorization", value: "Bearer k")], body: Data("{}".utf8))
-        try await stubbedTransport().perform(request, head: { status, final, _ in heads.append((status, final)) }, chunk: { body.append($0) })
+        try await stubbedTransport().perform(request, head: { status, final, _ in heads.append((status, final)) }, chunk: { body.append($0); return true })
         XCTAssertEqual(heads.count, 1)
         XCTAssertEqual(heads.first?.0, 200)
         XCTAssertEqual(heads.first?.1, url)
@@ -174,9 +174,18 @@ final class AppleAdapterTests: XCTestCase {
         var finals: [String] = []
         var body = Data()
         let request = HostHttpRequest(method: "GET", url: url, headers: [], body: Data())
-        try await stubbedTransport().perform(request, head: { _, final, _ in finals.append(final) }, chunk: { body.append($0) })
+        try await stubbedTransport().perform(request, head: { _, final, _ in finals.append(final) }, chunk: { body.append($0); return true })
         XCTAssertEqual(finals, [url])
         XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("leaked"))
+    }
+
+    func testTransportStopsReadingWhenTheSinkRefuses() async throws {
+        let url = "https://api.example.test/v1/stop"
+        StubProtocol.set(url, .init(status: 200, headers: [:], body: Data(repeating: 0x61, count: 64 * 1024), redirect: nil))
+        var chunks = 0
+        let request = HostHttpRequest(method: "GET", url: url, headers: [], body: Data())
+        try? await stubbedTransport().perform(request, head: { _, _, _ in }, chunk: { _ in chunks += 1; return false })
+        XCTAssertEqual(chunks, 1)
     }
 
     func testEmbedderReturnsDeclaredDims() throws {
