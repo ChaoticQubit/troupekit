@@ -9,7 +9,7 @@ This is the first application of the course, and it is the one most teams build 
 
 - It answers from your help articles, not from what the model guesses. That is knowledge.
 - It remembers the customer from one conversation to the next, so nobody has to repeat where they live. That is memory.
-- It does not make a call the estimate says would go past what you allow for one customer, across every conversation. That is a cap on a durable ledger. Conversations that call the model at the same time can together go past it by up to one call each, because each one reads the ledger total before a call and records the spend after it.
+- It does not make a call the estimate says would go past what you allow for one customer, across every conversation. That is a cap on a durable ledger. Conversations in one process that share the ledger hold each call's estimate until its cost is recorded, so two of them cannot both take the last room. Conversations served by separate processes do not see each other's holds and can together go past it by up to one call each.
 
 `course_app_support` builds it in one function.
 

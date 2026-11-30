@@ -131,4 +131,4 @@ Studio, a local UI for building, testing and managing agents and workflows ([stu
 
 ## Where troupekit is different
 
-The checkpointing is per step of any agent, not only inside a workflow, and a cap you set is checked before the call rather than as an approximate threshold. It is not exact either: input tokens are estimated, and runs that share a period cap and call at the same time can together go past it by up to one call each. The model can run in the same process, and the same core builds for phones.
+The checkpointing is per step of any agent, not only inside a workflow, and a cap you set is checked before the call rather than as an approximate threshold. It is not exact either: input tokens are estimated, and a run's hold on a shared period cap counts only inside its own process, so runs in separate processes can together go past it by up to one call each. The model can run in the same process, and the same core builds for phones.

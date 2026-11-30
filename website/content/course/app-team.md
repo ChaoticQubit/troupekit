@@ -67,7 +67,7 @@ The first changes come back as short release notes, each with its step count and
 
 ## Taking it further
 
-- Use a durable ledger file shared by every process that runs the team, and the cap holds across restarts, as the budgets lesson showed. Runs started at the same time can together go past it by up to one call each, because each run reads the ledger total before a call and records the spend after it.
+- Use a durable ledger file shared by every process that runs the team, and the cap holds across restarts, as the budgets lesson showed. Runs in one process that share the ledger hold each call's estimate until its cost is recorded, so they cannot both take the last room. Runs in separate processes do not see each other's holds and can together go past the cap by up to one call each.
 - Give each customer or project its own `scope` key, and every team you run for them shares that budget.
 - A run stopped by its budget can be given more room and continued: for hosted runs, `Runner::raise_budget(run_id, limits)` does that. [Tracing and budgets](../concepts/tracing.md#spend-limits) has the details.
 
