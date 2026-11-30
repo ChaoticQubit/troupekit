@@ -216,15 +216,17 @@ impl Drop for Turn {
 }
 static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::new());
 
-/// The worst-case cost of one admitted call, held against the scope and
+/// The cost estimate of one admitted call, held against the scope and
 /// user totals of its ledger from admission until the call's cost is
-/// recorded, so concurrent runs on one ledger see it. Dropping it, after
+/// recorded, so concurrent runs on one ledger see it. The hold is the
+/// estimate, so a call that costs more than its estimate can still pass
+/// the cap. Dropping it, after
 /// `record` or when the call fails or is dropped, releases the amount.
 /// It covers runs in this process that share one ledger value; two ledger
 /// values over one store, or other processes, do not see it.
 #[must_use = "dropping the reservation releases it before the call is recorded"]
 #[derive(Debug)]
-pub struct Reservation {
+pub(crate) struct Reservation {
     slots: Vec<(usize, String)>,
     amount: u64,
 }
@@ -285,7 +287,7 @@ pub async fn check(
 /// ledger run one at a time, so two runs can never both take the last
 /// room under a cap, and admissions on other ledgers do not wait. Keep the reservation until the call's cost is
 /// recorded. Output: the reservation, or the first crossed layer.
-pub async fn admit(
+pub(crate) async fn admit(
     limits: &Limits,
     price: &Price,
     run_spent: u64,
