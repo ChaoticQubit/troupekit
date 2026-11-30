@@ -18,7 +18,7 @@ cargo xtask fetch-llama
 cargo xtask fetch-test-model
 ```
 
-`fetch-test-model.sh` downloads `smollm2-135m-instruct-q2k`, checks its SHA-256 and prints its path in the model folder. The example itself has two commands:
+`cargo xtask fetch-test-model` downloads the `qwen3-0.6b-q4-k-m` test model, checks its SHA-256 and prints its path in the model folder. The example itself has two commands:
 
 ```text
 usage: kill_model_call start <db> <gguf> | resume <db> <gguf> <run id>
