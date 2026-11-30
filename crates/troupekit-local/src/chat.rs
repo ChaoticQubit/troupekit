@@ -1,6 +1,6 @@
 use crate::error::LocalError;
 use crate::model::{ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, LocalModel};
-use crate::reply::parse_reply;
+use crate::reply::{after_think, answer_of, opens_think, parse_reply, unclosed_think};
 use crate::tools::{request_grammar, turn_prompt, ToolMode};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,8 @@ use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, CompletionResponse, Delta, StopReason};
 use troupekit_providers::Model;
+
+const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 
 /// Settings of a `LocalChat`: tool mode, the temperature used when a
 /// request has none, the sampling seed, whether end of text is banned
@@ -201,13 +203,14 @@ impl LocalChat {
             for part in &message.parts {
                 match part {
                     ContentPart::Text { text } => lines.push(text.clone()),
-                    ContentPart::ToolCall { name, arguments, .. } => {
-                        lines.push(serde_json::json!({ "tool": name, "arguments": arguments }).to_string())
-                    }
-                    ContentPart::ToolResult { call_id, content, is_error } => lines.push(format!(
-                        "Tool output, JSON encoded: {}",
-                        serde_json::json!({ "call_id": call_id, "content": content, "is_error": is_error })
-                    )),
+                    ContentPart::ToolCall {
+                        name, arguments, ..
+                    } => lines.push(
+                        serde_json::json!({ "tool": name, "arguments": arguments }).to_string(),
+                    ),
+                    ContentPart::ToolResult {
+                        content, is_error, ..
+                    } => lines.push(tool_response(content, *is_error)),
                     ContentPart::Image { .. } => {
                         return Err(ProviderError::new(
                             ProviderErrorKind::BadRequest,
@@ -269,12 +272,8 @@ impl LocalChat {
         let mut gate = TextGate::new(!req.tools.is_empty(), hold_all);
         let generation = self.generate(prompt, params, &mut gate, on_delta).await?;
         self.check_confidence(&generation)?;
-        let earlier_calls = req
-            .messages
-            .iter()
-            .flat_map(|m| &m.parts)
-            .filter(|p| matches!(p, ContentPart::ToolCall { .. }))
-            .count();
+        check_answered(&generation, max_tokens, !req.tools.is_empty())?;
+        let call_id = next_call_id(&req.messages);
         let parts: Vec<ContentPart> = parse_reply(generation.text(), &req.tools)
             .map_err(server)?
             .into_iter()
@@ -282,7 +281,7 @@ impl LocalChat {
                 ContentPart::ToolCall {
                     name, arguments, ..
                 } => ContentPart::ToolCall {
-                    id: format!("local-{}", earlier_calls + 1),
+                    id: call_id.clone(),
                     name,
                     arguments,
                 },
@@ -416,6 +415,74 @@ impl LocalChat {
     }
 }
 
+/// Names the next local tool call. Input: the request history. Output:
+/// `local-N` with N one above the highest `local-N` call id kept in the
+/// history (1 when there is none), so a history that dropped earlier
+/// calls still gets an id no kept call uses.
+fn next_call_id(messages: &[Message]) -> String {
+    let highest = messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            ContentPart::ToolCall { id, .. } => id.strip_prefix("local-")?.parse::<u64>().ok(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    format!("local-{}", highest.saturating_add(1))
+}
+
+/// Renders one tool result the way Qwen-style chat templates expect it in
+/// a user turn: `<tool_response>\n...\n</tool_response>`, which the
+/// template reads as a tool turn and not as a new question. A failed
+/// call's content starts with `error: `; a closing tag inside the content
+/// is escaped so a tool cannot end the block early. Output: the block.
+fn tool_response(content: &str, is_error: bool) -> String {
+    let body = content.replace(TOOL_RESPONSE_CLOSE, "<\\/tool_response>");
+    assert!(!body.contains(TOOL_RESPONSE_CLOSE));
+    let prefix = if is_error { "error: " } else { "" };
+    format!("<tool_response>\n{prefix}{body}\n{TOOL_RESPONSE_CLOSE}")
+}
+
+/// Refuses a local reply that holds no answer: one that ends inside its
+/// `<think>` block, or one the output cap cut before any answer text or
+/// inside a tool call. A seeded local run would repeat the same cut, so
+/// the error is a `Decode`, which no retry repeats. Input: the
+/// generation, the cap and whether the turn offered tools.
+fn check_answered(
+    generation: &Generation,
+    max_tokens: usize,
+    tools: bool,
+) -> Result<(), ProviderError> {
+    let text = generation.text();
+    let used = generation.tokens();
+    let refuse = |what: &str| {
+        Err(ProviderError::new(
+            ProviderErrorKind::Decode,
+            format!(
+                "local reply {what} after {used} of {max_tokens} output tokens, so it holds no answer; raise max_tokens"
+            ),
+        ))
+    };
+    if unclosed_think(text) {
+        return refuse("ended inside its <think> block");
+    }
+    if generation.stop() != GenStop::MaxTokens {
+        return Ok(());
+    }
+    let answer = answer_of(text).trim_start();
+    if answer.is_empty() {
+        return refuse("was cut by the output cap before any answer text");
+    }
+    if tools
+        && answer.starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(answer.trim_end()).is_err()
+    {
+        return refuse("was cut by the output cap inside a tool call");
+    }
+    Ok(())
+}
+
 fn server(e: LocalError) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Server, e.to_string())
 }
@@ -423,6 +490,7 @@ fn server(e: LocalError) -> ProviderError {
 struct TextGate {
     buffer: String,
     state: GateState,
+    tools: bool,
 }
 
 #[derive(PartialEq)]
@@ -436,10 +504,10 @@ impl TextGate {
     fn new(tools: bool, hold_all: bool) -> Self {
         Self {
             buffer: String::new(),
-            state: match (tools, hold_all) {
-                (_, true) => GateState::Held,
-                (true, false) => GateState::Deciding,
-                (false, false) => GateState::Text,
+            tools,
+            state: match hold_all {
+                true => GateState::Held,
+                false => GateState::Deciding,
             },
         }
     }
@@ -453,15 +521,22 @@ impl TextGate {
             }
             GateState::Deciding => {
                 self.buffer.push_str(piece);
-                match self.buffer.trim_start().chars().next() {
+                let head = self.buffer.trim_start();
+                let answer = after_think(head);
+                if answer.is_none() && opens_think(head) {
+                    return None;
+                }
+                match answer.unwrap_or(head).chars().next() {
                     None => None,
-                    Some('{') => {
+                    Some('{') if self.tools => {
                         self.state = GateState::Held;
                         None
                     }
                     Some(_) => {
+                        let out = answer.map(str::to_string);
                         self.state = GateState::Text;
-                        Some(std::mem::take(&mut self.buffer))
+                        let buffered = std::mem::take(&mut self.buffer);
+                        Some(out.unwrap_or(buffered))
                     }
                 }
             }
@@ -472,6 +547,7 @@ impl TextGate {
         let held = self.state != GateState::Text;
         self.state = GateState::Text;
         let text = std::mem::take(&mut self.buffer);
+        let text = answer_of(&text).to_string();
         (held && !text.is_empty()).then_some(text)
     }
 }

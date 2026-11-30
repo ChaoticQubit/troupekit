@@ -152,7 +152,7 @@ impl BuiltGraph {
                 format!("no checkpoint for run {run_id}"),
             ));
         };
-        let run = GraphRun::from_checkpoint(&checkpoint)?;
+        let mut run = GraphRun::from_checkpoint(&checkpoint)?;
         if run.workflow() != &inner.workflow {
             return Err(KitError::config(
                 &inner.owner,
@@ -161,6 +161,7 @@ impl BuiltGraph {
                 ),
             ));
         }
+        run.tighten(&self.inner.limits);
         assert_eq!(run.run_id(), run_id);
         Ok(run)
     }

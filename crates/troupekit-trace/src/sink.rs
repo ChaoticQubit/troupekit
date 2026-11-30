@@ -1,13 +1,16 @@
 use crate::record;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const MEMORY_CAPACITY_DEFAULT: usize = 100_000;
+const MEMORY_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
+const MARKER_BYTES_MAX: u64 = 80;
+const HEADER_LINE_BYTES_MAX: u64 = 64 * 1024;
 const MAX_BYTES_DEFAULT: u64 = 256 * 1024 * 1024;
 const FLUSH_EVERY_DEFAULT: u32 = 64;
 const PATH_NAME_BYTES_MAX: usize = 64;
@@ -20,6 +23,7 @@ pub trait TraceSink: Send + Sync {
     fn write(&self, line: &str);
 
     /// Pushes buffered lines to their destination. The default does nothing.
+    /// Trace points made during a flush are suppressed, as during a write.
     fn flush(&self) {}
 }
 
@@ -27,8 +31,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Settings for `JsonlSink`. Defaults: refuse an existing file, stop past
-/// 256 MiB with one `truncated` record, flush every 64 records.
+/// Settings for `JsonlSink`. Defaults: refuse an existing file, stop at
+/// 256 MiB with one `truncated` record inside the limit, flush every 64
+/// records.
 /// Input: `with_*` setters. Output: passed to `JsonlSink::with_options`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -49,14 +54,20 @@ impl Default for JsonlOptions {
 }
 
 impl JsonlOptions {
-    /// Appends to an existing file instead of refusing it.
+    /// Appends to an existing file instead of refusing it. The file must be
+    /// empty or start with a trace header line, and must not be a symlink;
+    /// it is made private (mode 0600 on Unix) before the first write.
+    /// A file already at or over the byte limit opens stopped: nothing more
+    /// is written to it.
     /// Input: the flag. Output: the options.
     pub fn with_append(mut self, append: bool) -> JsonlOptions {
         self.append = append;
         self
     }
 
-    /// Sets the byte limit of the file. Input: bytes. Output: the options.
+    /// Sets the byte limit of the file, the `truncated` record included.
+    /// A limit too small for that record ends the file without it.
+    /// Input: bytes. Output: the options.
     pub fn with_max_bytes(mut self, max_bytes: u64) -> JsonlOptions {
         self.max_bytes = max_bytes;
         self
@@ -79,7 +90,8 @@ struct JsonlState {
 
 /// Writes record lines to a private JSON lines file.
 /// The file is created with mode 0600 and missing folders with 0700 on
-/// Unix. I/O errors are counted, never returned to the traced run.
+/// Unix. I/O errors are counted, never returned to the traced run; a
+/// failed record write stops the sink, since its bytes on disk are unknown.
 pub struct JsonlSink {
     state: Mutex<JsonlState>,
     options: JsonlOptions,
@@ -101,13 +113,13 @@ impl JsonlSink {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             create_private_dirs(parent)?;
         }
-        let file = open_private(&path, options.append)?;
-        let written = file.metadata()?.len();
+        let mut file = open_private(&path, options.append)?;
+        let written = prepare_existing(&mut file)?;
         let state = JsonlState {
             out: BufWriter::new(file),
             written,
             pending: 0,
-            stopped: false,
+            stopped: written >= options.max_bytes,
         };
         Ok(JsonlSink {
             state: Mutex::new(state),
@@ -147,15 +159,28 @@ impl TraceSink for JsonlSink {
             return;
         }
         let size = line.len() as u64 + 1;
-        if state.written.saturating_add(size) > self.options.max_bytes {
+        let reserved = state.written.saturating_add(MARKER_BYTES_MAX + 1);
+        if reserved.saturating_add(size) > self.options.max_bytes {
             state.stopped = true;
             let marker = record::truncated_from(line);
-            let result = writeln!(state.out, "{marker}").and_then(|()| state.out.flush());
-            self.count(result);
+            let marker_size = marker.len() as u64 + 1;
+            assert!(marker_size <= MARKER_BYTES_MAX + 1);
+            if state.written + marker_size <= self.options.max_bytes {
+                let result = writeln!(state.out, "{marker}").and_then(|()| state.out.flush());
+                if result.is_ok() {
+                    state.written += marker_size;
+                }
+                self.count(result);
+            }
+            assert!(state.written <= self.options.max_bytes);
             return;
         }
         let result = writeln!(state.out, "{line}");
-        self.count(result);
+        if result.is_err() {
+            state.stopped = true;
+            self.count(result);
+            return;
+        }
         state.written += size;
         state.pending += 1;
         if state.pending >= self.options.flush_every {
@@ -197,7 +222,14 @@ fn create_private_dirs(dir: &Path) -> io::Result<()> {
 fn open_private(path: &Path, append: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     if append {
-        options.append(true).create(true);
+        let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trace file is a symlink",
+            ));
+        }
+        options.read(true).append(true).create(true);
     } else {
         options.write(true).create_new(true);
     }
@@ -209,13 +241,63 @@ fn open_private(path: &Path, append: bool) -> io::Result<File> {
     options.open(path)
 }
 
+/// Checks a file opened for appending before the first write: an existing
+/// file must start with a trace header line and is made private, and a
+/// last line without its newline gets one, so no new record joins it.
+/// Input: the open file. Output: its length after the fix, or the reason.
+fn prepare_existing(file: &mut File) -> io::Result<u64> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut first = String::new();
+    BufReader::new(Read::by_ref(file).take(HEADER_LINE_BYTES_MAX)).read_line(&mut first)?;
+    if !(first.starts_with("{\"v\":") && first.contains(",\"t\":\"header\",")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing file is not a trace",
+        ));
+    }
+    make_private(file)?;
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(len);
+    }
+    file.write_all(b"\n")?;
+    Ok(len + 1)
+}
+
+#[cfg(unix)]
+fn make_private(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode();
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
+}
+
+#[cfg(not(unix))]
+fn make_private(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Keeps the newest record lines in memory, dropping the oldest past its
-/// capacity (default 100 000 lines) and counting what it dropped.
-/// Input: lines. Output: `lines()` copies and `dropped()`.
+/// capacity (default 100 000 lines) or its byte limit (default 64 MiB),
+/// and counting what it dropped. Input: lines. Output: `lines()` copies
+/// and `dropped()`.
 pub struct MemorySink {
-    lines: Mutex<VecDeque<String>>,
+    lines: Mutex<MemoryLines>,
     capacity: usize,
+    max_bytes: usize,
     dropped: AtomicU64,
+}
+
+struct MemoryLines {
+    lines: VecDeque<String>,
+    bytes: usize,
 }
 
 impl Default for MemorySink {
@@ -230,15 +312,26 @@ impl MemorySink {
     pub fn new(capacity: usize) -> MemorySink {
         let capacity = capacity.max(1);
         MemorySink {
-            lines: Mutex::new(VecDeque::new()),
+            lines: Mutex::new(MemoryLines {
+                lines: VecDeque::new(),
+                bytes: 0,
+            }),
             capacity,
+            max_bytes: MEMORY_BYTES_DEFAULT,
             dropped: AtomicU64::new(0),
         }
     }
 
+    /// Sets the byte limit of the kept lines, at least 1. A line longer
+    /// than the limit is dropped and counted. Input: bytes. Output: the sink.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> MemorySink {
+        self.max_bytes = max_bytes.max(1);
+        self
+    }
+
     /// Returns a copy of the kept lines, oldest first. Input: none.
     pub fn lines(&self) -> Vec<String> {
-        locked(&self.lines).iter().cloned().collect()
+        locked(&self.lines).lines.iter().cloned().collect()
     }
 
     /// Returns how many lines were dropped. Input: none. Output: the count.
@@ -250,17 +343,29 @@ impl MemorySink {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+
+    /// Returns the byte limit. Input: none. Output: the limit.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
 }
 
 impl TraceSink for MemorySink {
     fn write(&self, line: &str) {
-        let mut lines = locked(&self.lines);
-        if lines.len() == self.capacity {
-            lines.pop_front();
+        if line.len() > self.max_bytes {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut kept = locked(&self.lines);
+        while kept.lines.len() == self.capacity || kept.bytes + line.len() > self.max_bytes {
+            let old = kept.lines.pop_front().expect("a line over the limit was refused");
+            kept.bytes -= old.len();
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        lines.push_back(line.to_owned());
-        assert!(lines.len() <= self.capacity);
+        kept.bytes += line.len();
+        kept.lines.push_back(line.to_owned());
+        assert!(kept.lines.len() <= self.capacity);
+        assert!(kept.bytes <= self.max_bytes);
     }
 }
 

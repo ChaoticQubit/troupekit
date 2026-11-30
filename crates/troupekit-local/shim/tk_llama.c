@@ -111,7 +111,8 @@ int32_t tk_model_has_template(const tk_model *model) {
     return llama_model_chat_template(model->model, NULL) != NULL ? 1 : 0;
 }
 
-tk_ctx *tk_ctx_new(tk_model *model, uint32_t n_ctx, uint32_t n_batch, int32_t threads, int32_t embeddings) {
+tk_ctx *tk_ctx_new(tk_model *model, uint32_t n_ctx, uint32_t n_batch, int32_t threads, int32_t embeddings,
+                   int32_t model_pooling) {
     if (model == NULL || n_ctx == 0 || n_batch == 0 || n_batch > n_ctx || threads < 1) {
         return NULL;
     }
@@ -123,7 +124,7 @@ tk_ctx *tk_ctx_new(tk_model *model, uint32_t n_ctx, uint32_t n_batch, int32_t th
     params.n_threads = threads;
     params.n_threads_batch = threads;
     params.embeddings = embeddings != 0;
-    params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    params.pooling_type = model_pooling != 0 ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
     params.no_perf = false;
     struct llama_context *ctx = llama_init_from_model(model->model, params);
     if (ctx == NULL) {
@@ -266,6 +267,14 @@ const float *tk_logits(tk_ctx *ctx, int32_t idx) {
 
 const float *tk_embeddings(tk_ctx *ctx, int32_t idx) {
     return llama_get_embeddings_ith(ctx->ctx, idx);
+}
+
+int32_t tk_pooling_type(const tk_ctx *ctx) {
+    return (int32_t)llama_pooling_type(ctx->ctx);
+}
+
+const float *tk_embeddings_seq(tk_ctx *ctx) {
+    return llama_get_embeddings_seq(ctx->ctx, 0);
 }
 
 void tk_set_embeddings(tk_ctx *ctx, int32_t on) {

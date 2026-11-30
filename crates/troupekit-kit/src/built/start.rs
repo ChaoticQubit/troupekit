@@ -52,6 +52,18 @@ impl BuiltAgent {
             ));
         };
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
+        let name = self.inner.persona.name.as_str();
+        if run.persona() != name {
+            return Err(KitError::config(
+                name,
+                format!(
+                    "run {run_id} was started by agent `{}`; resume it with that agent",
+                    run.persona()
+                ),
+            ));
+        }
+        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        run.tighten(&current);
         match run.state().clone() {
             RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output).text)),
             RunState::Failed { error } => {

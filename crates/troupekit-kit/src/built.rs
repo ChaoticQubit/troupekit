@@ -251,6 +251,8 @@ impl BuiltAgent {
     /// Continues run `run_id` from its latest checkpoint, after a crash
     /// or restart, and returns the answer. A finished run returns its
     /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
+    /// Refuses another agent's run; limits become the stricter of the
+    /// run's and this agent's, and the retry budget counts across resumes.
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -271,6 +273,17 @@ impl BuiltAgent {
             ));
         };
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
+        if run.persona() != name {
+            return Err(KitError::config(
+                name,
+                format!(
+                    "run {run_id} was started by agent `{}`; resume it with that agent",
+                    run.persona()
+                ),
+            ));
+        }
+        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        run.tighten(&current);
         Ok(self
             .finish(&self.inner.io, &mut run, store.as_ref())
             .await?

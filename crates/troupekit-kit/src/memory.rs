@@ -3,7 +3,7 @@ use crate::error::KitError;
 use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use troupekit_context::embed::{Embedder, HashingEmbedder};
+use troupekit_context::embed::Embedder;
 use troupekit_context::tools::{
     KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
@@ -12,8 +12,6 @@ use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
 
 const DEFAULT_STORE: &str = "troupekit.db";
-const PLACEHOLDER_INDEX: &str = "troupekit_memory";
-const PLACEHOLDER_DIMS: usize = 8;
 const MAX_LISTED_FAILURES: usize = 10;
 const KNOWLEDGE_ONLY_IDENTITY: &str = "knowledge";
 const MEMORY_TOOLS: [&str; 5] = [
@@ -140,16 +138,6 @@ pub(crate) async fn attach(mut agent: Agent) -> Result<(Agent, Option<KnowledgeK
         }
         (None, None) => unreachable!("returned early without memory or knowledge"),
     };
-    let (vectors, embedder, scope) = match found {
-        Some((opened, _)) => (opened.vectors, opened.embedder, opened.scope),
-        None => {
-            let vectors = memory_store
-                .vectors(PLACEHOLDER_INDEX, VectorSettings::new(PLACEHOLDER_DIMS))
-                .await?;
-            let embedder: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(PLACEHOLDER_DIMS));
-            (Arc::new(vectors), embedder, PLACEHOLDER_INDEX.to_string())
-        }
-    };
     let (subject, session) = match &memory {
         Some(m) => {
             tools.extend(MEMORY_TOOLS);
@@ -162,13 +150,16 @@ pub(crate) async fn attach(mut agent: Agent) -> Result<(Agent, Option<KnowledgeK
     };
     let store = Arc::new(memory_store);
     let mut builder = KnowledgeKit::builder(subject, session)
-        .vectors(vectors.clone())
-        .keywords(vectors)
-        .embedder(embedder)
         .log(store.clone())
         .blobs(store)
-        .scopes([scope])
         .tools(tools);
+    if let Some((opened, _)) = found {
+        builder = builder
+            .vectors(opened.vectors.clone())
+            .keywords(opened.vectors)
+            .embedder(opened.embedder)
+            .scopes([opened.scope]);
+    }
     if let Some(m) = &memory {
         if let Some((bytes, facts, log)) = m.fact_caps {
             builder = builder.fact_caps(bytes, facts, log);
@@ -205,7 +196,8 @@ async fn open_knowledge(
     let settings = IngestSettings::default()
         .with_scope(k.index.clone())
         .with_chunk(k.chunk)
-        .with_load(k.load.clone());
+        .with_load(k.load.clone())
+        .with_allow_remove_all(k.allow_remove_all);
     let report = ingest_dir(&vectors, embedder.as_ref(), &k.dir, &settings).await?;
     if !report.failed.is_empty() && !k.allow_failed {
         return Err(KitError::config(name, failed_message(&report.failed)));

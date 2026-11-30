@@ -13,9 +13,8 @@ use troupekit::context::embed::{Embedder, HashingEmbedder};
 use troupekit::core::secret::Secret;
 use troupekit::knowledge::{ingest_dir, IngestReport, IngestSettings};
 use troupekit::{HnswParams, IndexKind, Quantization, SqliteStore, VectorSettings};
-use troupekit_providers::{Catalog, CatalogError};
+use troupekit_providers::{Catalog, CatalogError, BUILTIN_CATALOG};
 
-const BUILTIN_CATALOG: &str = include_str!("../../../catalog/providers.toml");
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();

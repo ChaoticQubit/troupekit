@@ -2,7 +2,7 @@ use serde_json::Value as Json;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use troupekit_trace::TraceSink;
 
 static GLOBAL: Mutex<()> = Mutex::new(());
@@ -79,18 +79,11 @@ impl TraceSink for Collect {
     }
 }
 
-struct Noop;
-
-impl Wake for Noop {
-    fn wake(self: Arc<Self>) {}
-}
-
 /// Polls `fut` once with a waker that does nothing.
 /// Input: the pinned future. Output: its poll result.
 /// Lets a test move one future between threads between polls.
 pub fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Poll<F::Output> {
-    let waker = Waker::from(Arc::new(Noop));
-    fut.poll(&mut Context::from_waker(&waker))
+    fut.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// A future that is pending on its first poll and ready on the second.
@@ -121,8 +114,9 @@ pub fn num(record: &Json, key: &str) -> u64 {
         .unwrap_or_else(|| panic!("{key} missing in {record}"))
 }
 
-/// Returns a fresh path under the system temp folder that does not exist yet.
-/// Input: a label for the test. Output: the path; the test removes it.
+/// Creates a fresh, empty folder under the system temp folder, so a test
+/// can write files into it. Input: a label for the test. Output: the
+/// folder's path; the test removes it.
 /// Unique per process, label and call, so parallel tests never share one.
 pub fn scratch_dir(label: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,5 +128,7 @@ pub fn scratch_dir(label: &str) -> std::path::PathBuf {
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(dir.is_dir(), "the scratch dir was created");
     dir
 }

@@ -45,6 +45,31 @@ impl Limits {
         self
     }
 
+    /// Combines two limit sets, each layer the stricter: the lower `call`
+    /// and `run`, and per period the lower amount when both name the same
+    /// key. With different keys `other`'s period wins, as the host's
+    /// current ledger. Input: the other set. Output: the combined limits.
+    pub fn stricter(self, other: &Limits) -> Limits {
+        let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        let period = |a: Option<PeriodLimit>, b: &Option<PeriodLimit>| match (a, b) {
+            (Some(x), Some(y)) if x.key == y.key => Some(PeriodLimit {
+                key: x.key,
+                max_usd_micros: x.max_usd_micros.min(y.max_usd_micros),
+            }),
+            (x, None) => x,
+            (_, Some(y)) => Some(y.clone()),
+        };
+        Limits {
+            call: lower(self.call, other.call),
+            run: lower(self.run, other.run),
+            scope: period(self.scope, &other.scope),
+            user: period(self.user, &other.user),
+        }
+    }
+
     /// Reports whether no layer has a limit.
     /// An empty set skips every budget check, including the
     /// unverified price check.
@@ -137,7 +162,9 @@ pub async fn check(
         estimate = estimate,
         run_spent = run_spent,
     );
-    let result = span.instrument(crossed(limits, price, run_spent, estimate, ledger)).await;
+    let result = span
+        .instrument(crossed(limits, price, run_spent, estimate, ledger))
+        .await;
     match &result {
         Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
         Err(e) => {

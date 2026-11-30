@@ -3,6 +3,11 @@
 //! so a run survives a process kill and resumes from its last saved step.
 //! `SqliteStore::vectors` opens named vector indexes in the same file.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 mod queue;
 mod schema;
 mod stores;
@@ -13,7 +18,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
@@ -32,7 +37,9 @@ const BYTES_LIMIT_SQLITE: u64 = 1_000_000_000;
 const STATE_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const BLOB_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const HISTORY_STEPS_MAX_DEFAULT: u64 = 100_000;
+const HISTORY_BYTES_MAX_DEFAULT: u64 = 1024 * 1024 * 1024;
 const BUSY_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(20);
 
 /// How hard a commit is pushed to disk, per connection. `Full` survives
 /// power loss: every commit uses `fullfsync`, which Apple platforms need.
@@ -51,12 +58,13 @@ pub(crate) struct Limits {
     pub(crate) state_bytes_max: u64,
     pub(crate) blob_bytes_max: u64,
     pub(crate) history_steps_max: u64,
+    pub(crate) history_bytes_max: u64,
 }
 
 /// Settings for `SqliteStore`, each with a safe default: full durability,
 /// the system clock, 64 MiB caps on one state and one blob, 100 000 history
-/// steps, a 5 000 ms busy timeout and secure delete on. `open` validates
-/// them and opens the file.
+/// steps and 1 GiB of history state, a 5 000 ms busy timeout and secure
+/// delete on. `open` validates them and opens the file.
 #[derive(Clone)]
 pub struct SqliteStoreBuilder {
     path: PathBuf,
@@ -118,20 +126,30 @@ impl SqliteStoreBuilder {
         self
     }
 
+    /// Sets the most serialized state bytes `history` returns in total
+    /// before it errors, so one call's memory stays bounded.
+    /// Input: at least 1. Output: the builder. Default 1 GiB.
+    pub fn max_history_bytes(mut self, bytes: u64) -> Self {
+        self.limits.history_bytes_max = bytes;
+        self
+    }
+
     /// Sets how long a writer waits for another handle's lock, in ms.
-    /// Input: any value, 0 fails at once. Output: the builder. Default 5 000.
+    /// Input: 0 to `i32::MAX`, 0 fails at once; `open` refuses a larger
+    /// value. Output: the builder. Default 5 000.
     pub fn busy_timeout_ms(mut self, ms: u32) -> Self {
         self.busy_timeout_ms = ms;
         self
     }
 
     /// Sets whether deleted rows are overwritten: SQLite `secure_delete` on
-    /// the connection and FTS5 `secure-delete` on the keyword index, so a
-    /// removed chunk's text and vector leave the file. Cost: every delete
-    /// writes zeros over freed space, more disk writes and slower deletes.
-    /// The FTS5 option lives in the file: off is refused at `vectors` once
-    /// any handle turned it on. Input: on or off. Output: the builder.
-    /// Default on.
+    /// the connection and FTS5 `secure-delete` on the keyword index. A delete
+    /// is appended to the WAL, so the old text and vector stay in the files
+    /// until a checkpoint copies it back and the WAL is reset, at the latest
+    /// when the last handle closes. Cost: zeros over freed space, slower
+    /// deletes. The FTS5 option lives in the file: off is refused at
+    /// `vectors` once any handle turned it on. Input: on or off. Output:
+    /// the builder. Default on.
     pub fn secure_delete(mut self, on: bool) -> Self {
         self.secure_delete = on;
         self
@@ -150,11 +168,11 @@ impl SqliteStoreBuilder {
     /// foreign or newer file and migrates an older one. Needs a tokio
     /// runtime. Output: the store, or `CoreError::Store`.
     pub async fn open(self) -> Result<SqliteStore, CoreError> {
-        validate(&self.limits)?;
+        validate(&self.limits, self.busy_timeout_ms)?;
         let settings = self.clone();
-        let conn = tokio::task::spawn_blocking(move || open_connection(&settings))
+        let conn = tokio::task::spawn_blocking(move || open_retrying(&settings))
             .await
-            .unwrap_or_else(|e| join_failed(e))?;
+            .unwrap_or_else(join_failed)?;
         Ok(SqliteStore {
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
@@ -168,7 +186,13 @@ impl SqliteStoreBuilder {
     }
 }
 
-fn validate(limits: &Limits) -> Result<(), CoreError> {
+fn validate(limits: &Limits, busy_timeout_ms: u32) -> Result<(), CoreError> {
+    if i32::try_from(busy_timeout_ms).is_err() {
+        return Err(CoreError::Store(format!(
+            "busy_timeout_ms must be 0 to {}, got {busy_timeout_ms}",
+            i32::MAX
+        )));
+    }
     for (name, value) in [
         ("max_state_bytes", limits.state_bytes_max),
         ("max_blob_bytes", limits.blob_bytes_max),
@@ -182,6 +206,11 @@ fn validate(limits: &Limits) -> Result<(), CoreError> {
     if limits.history_steps_max == 0 {
         return Err(CoreError::Store(
             "max_history_steps must be at least 1".into(),
+        ));
+    }
+    if limits.history_bytes_max == 0 {
+        return Err(CoreError::Store(
+            "max_history_bytes must be at least 1".into(),
         ));
     }
     Ok(())
@@ -205,11 +234,38 @@ fn create_private(path: &Path) -> Result<(), CoreError> {
     })
 }
 
+/// Opens and sets up the connection, starting over while another
+/// connection's first setup holds the file. SQLite skips the busy handler
+/// when two connections race the switch to WAL and the migration lock, so
+/// the busy timeout bounds these retries instead. Output: the connection.
+fn open_retrying(settings: &SqliteStoreBuilder) -> Result<Connection, CoreError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(settings.busy_timeout_ms));
+    let mut attempts: u32 = 0;
+    loop {
+        attempts += 1;
+        match open_connection(settings) {
+            Err(e) if is_busy(&e) && Instant::now() < deadline => {
+                assert!(attempts < 1_000_000, "the deadline bounds the retries");
+                std::thread::sleep(OPEN_RETRY_PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Tells whether `e` is SQLite's busy or locked result, by its fixed text.
+/// Input: a store error. Output: true when another connection held the file.
+fn is_busy(e: &CoreError) -> bool {
+    matches!(e, CoreError::Store(m) if m.ends_with("database is locked") || m.ends_with("database is busy"))
+}
+
 fn open_connection(settings: &SqliteStoreBuilder) -> Result<Connection, CoreError> {
     create_private(&settings.path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(&settings.path, flags)
         .map_err(|e| CoreError::Store(format!("cannot open store: {e}")))?;
+    conn.busy_timeout(Duration::from_millis(u64::from(settings.busy_timeout_ms)))
+        .map_err(db)?;
     #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
     if let Some(key) = &settings.key {
         conn.pragma_update(None, "key", key.expose())
@@ -222,9 +278,11 @@ fn open_connection(settings: &SqliteStoreBuilder) -> Result<Connection, CoreErro
         Some(rusqlite::ErrorCode::NotADatabase) => wrong_key(),
         _ => db(e),
     })?;
-    conn.busy_timeout(Duration::from_millis(u64::from(settings.busy_timeout_ms)))
-        .map_err(db)?;
-    schema::check_header(schema::read_header(&conn)?, SCHEMA_VERSION)?;
+    {
+        let preflight = conn.transaction().map_err(db)?;
+        schema::check_header(schema::read_header(&preflight)?, SCHEMA_VERSION)?;
+        preflight.commit().map_err(db)?;
+    }
     let mode: String = conn
         .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
         .map_err(db)?;
@@ -314,6 +372,7 @@ impl SqliteStore {
                 state_bytes_max: STATE_BYTES_MAX_DEFAULT,
                 blob_bytes_max: BLOB_BYTES_MAX_DEFAULT,
                 history_steps_max: HISTORY_STEPS_MAX_DEFAULT,
+                history_bytes_max: HISTORY_BYTES_MAX_DEFAULT,
             },
             busy_timeout_ms: BUSY_TIMEOUT_MS_DEFAULT,
             secure_delete: true,
@@ -413,6 +472,7 @@ mod tests {
         assert_eq!(builder.limits.state_bytes_max, 64 * 1024 * 1024);
         assert_eq!(builder.limits.blob_bytes_max, 64 * 1024 * 1024);
         assert_eq!(builder.limits.history_steps_max, 100_000);
+        assert_eq!(builder.limits.history_bytes_max, 1024 * 1024 * 1024);
         assert_eq!(builder.busy_timeout_ms, 5_000);
         assert!(builder.secure_delete);
         let before = SystemClock.now_ms();
@@ -454,11 +514,31 @@ mod tests {
             SqliteStore::builder(&path).max_state_bytes(0),
             SqliteStore::builder(&path).max_blob_bytes(0),
             SqliteStore::builder(&path).max_history_steps(0),
+            SqliteStore::builder(&path).max_history_bytes(0),
         ] {
             let err = builder.open().await.unwrap_err();
             assert!(matches!(err, CoreError::Store(_)), "{err:?}");
         }
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn busy_timeout_above_i32_is_refused_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let err = SqliteStore::builder(&path)
+            .busy_timeout_ms(u32::MAX)
+            .open()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Store(m) if m.contains("busy_timeout_ms")),
+            "{err:?}"
+        );
+        assert!(!path.exists());
+        let max = u32::try_from(i32::MAX).unwrap();
+        let (_dir, store) = temp_store(|b| b.busy_timeout_ms(max)).await;
+        assert_eq!(pragma(&store, "busy_timeout").await, i64::from(i32::MAX));
     }
 
     #[tokio::test]
@@ -548,7 +628,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(written, 1);
-        assert_eq!(pragma(&store, "user_version").await, i64::from(SCHEMA_VERSION));
+        assert_eq!(
+            pragma(&store, "user_version").await,
+            i64::from(SCHEMA_VERSION)
+        );
     }
 }
-

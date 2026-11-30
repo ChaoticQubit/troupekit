@@ -92,7 +92,9 @@ fn planner_model() -> FnModel {
     })
 }
 
-fn saving_tool(log: Arc<Mutex<Vec<(Value, Option<String>)>>>) -> ToolRegistry {
+type SaveLog = Arc<Mutex<Vec<(Value, Option<String>)>>>;
+
+fn saving_tool(log: SaveLog) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools
         .register(FnTool::new("save_plan", move |args, ctx| {
@@ -160,7 +162,7 @@ async fn drive(run: &mut GraphRun, io: &SimpleGraphIo) -> GraphOutcome {
     panic!("run did not settle in 100 steps");
 }
 
-fn linear() -> (Fixture, Arc<Mutex<Vec<(Value, Option<String>)>>>) {
+fn linear() -> (Fixture, SaveLog) {
     let log = Arc::new(Mutex::new(Vec::new()));
     (
         fixture(planner_model(), saving_tool(log.clone()), Conditions::new()),
@@ -350,9 +352,7 @@ async fn new_checks_personas_tools_conditions_and_input() {
     let missing_tool = wf(&LINEAR.replace("tool = \"save_plan\"", "tool = \"nope\""));
     let m = setup(GraphRun::new(missing_tool, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("tool `nope`"), "{m}");
-    let routed = wf(&format!(
-        "name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n"
-    ));
+    let routed = wf("name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n");
     let m = setup(GraphRun::new(routed, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("condition `custom`"), "{m}");
     let m = setup(
@@ -1370,6 +1370,26 @@ async fn tool_node_emits_tool_span() {
         .unwrap();
     assert_eq!(end["fields"]["is_error"], false);
     assert_eq!(end["fields"]["output"]["bytes"], 6);
+}
+
+#[tokio::test]
+async fn tool_error_result_marks_the_tool_span_failed() {
+    let (f, w) = tool_only("x", "string", ToolOutput::error("boom"));
+    let mut run = GraphRun::new(w, Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    let (tracer, sink) = traced();
+    tracer.in_scope(drive(&mut run, &f.io)).await;
+    drop(tracer);
+    let records = trace_records(&sink);
+    let tool = named(&records, "tool.call");
+    assert_eq!(tool.len(), 1);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == tool[0]["span"])
+        .unwrap();
+    assert_eq!(end["ok"], false, "{end}");
+    assert_eq!(end["fields"]["is_error"], true);
 }
 
 #[tokio::test]

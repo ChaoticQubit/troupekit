@@ -150,3 +150,21 @@ async fn two_handles_cannot_append_at_the_same_length() {
         assert_eq!(stores[1].read(&log).await.unwrap().len(), 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_opens_of_one_new_file_all_succeed() {
+    for round in 0..20 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(format!("new-{round}.db"));
+        let opens: Vec<_> = (0..HANDLES)
+            .map(|_| {
+                let path = path.clone();
+                tokio::spawn(async move { SqliteStore::open(&path).await })
+            })
+            .collect();
+        for open in opens {
+            let opened = open.await.expect("join");
+            assert!(opened.is_ok(), "round {round}: {:?}", opened.err());
+        }
+    }
+}

@@ -130,9 +130,9 @@ impl Graph {
     }
 
     /// Sets the usage ledger that period limits (`scope`, `user`) and the
-    /// agent nodes' route daily cloud spend count in. Defaults to a fresh
-    /// in-memory ledger per build; pass a durable one so caps survive
-    /// rebuilds and restarts.
+    /// agent nodes' route daily cloud spend count in. Default: limits count
+    /// in memory per build; route spend goes to the `Storage::sqlite` file,
+    /// else in memory per build.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -239,10 +239,16 @@ impl Graph {
         let mut files: HashMap<String, String> = HashMap::new();
         let mut keys: HashMap<String, (String, &Agent)> = HashMap::new();
         let mut evals: HashMap<String, EvalFn> = HashMap::new();
+        let (store, durable) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
+        let route_ledger = self
+            .ledger
+            .clone()
+            .or(durable)
+            .unwrap_or_else(|| ledger.clone());
         for (i, id) in order.iter().enumerate() {
             let feeder = feeder(&order, i);
             match self.node(id) {
@@ -262,7 +268,7 @@ impl Graph {
                             key
                         }
                     };
-                    let prepared = agent.prepare(Some(&key), &ledger)?;
+                    let prepared = agent.prepare(Some(&key), &route_ledger)?;
                     if prepared.persona.name != *name {
                         return Err(fail(format!(
                             "agent node `{id}` persona name changed from `{name}` to `{}` during build",
@@ -337,7 +343,6 @@ impl Graph {
             &io,
         )
         .await?;
-        let store = self.storage.open().await?;
         let last = order.last().expect("chain has a node").clone();
         Ok(BuiltGraph {
             inner: Arc::new(Inner {
@@ -669,7 +674,8 @@ impl BuiltGraph {
 
     /// Continues graph run `run_id` from its latest checkpoint and returns
     /// the last node's output; a finished run returns it again. Needs
-    /// durable storage and a run this same workflow started.
+    /// durable storage and a run this same workflow started. Limits become
+    /// the stricter of the run's and this graph's.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -698,6 +704,7 @@ impl BuiltGraph {
                 ),
             ));
         }
+        run.tighten(&inner.limits);
         Ok(self
             .finish(&self.inner.io, &mut run, store.as_ref())
             .await?
