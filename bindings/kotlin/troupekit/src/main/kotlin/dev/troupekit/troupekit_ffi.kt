@@ -1290,7 +1290,7 @@ internal object UniffiLib {
     external fun uniffi_troupekit_ffi_fn_free_httpsink(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_troupekit_ffi_fn_method_httpsink_chunk(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): Unit
+    ): Byte
     external fun uniffi_troupekit_ffi_fn_method_httpsink_head(`ptr`: Long,`status`: Short,`url`: RustBuffer.ByValue,`headers`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_troupekit_ffi_fn_clone_tokensink(`handle`: Long,uniffi_out_err: Pointer, 
@@ -1658,7 +1658,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_hosttransport_send() and 0xFFFF) != 21499) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_chunk() and 0xFFFF) != 29630) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_chunk() and 0xFFFF) != 4443) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_head() and 0xFFFF) != 6259) {
@@ -6129,12 +6129,14 @@ public object FfiConverterTypeHostTransport: FfiConverter<HostTransport, Long> {
 
 /**
  * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: none; Rust caps the body.
+ * Input: the head once, then body chunks. Output: `chunk` returns false
+ * once Rust stops reading (closed, cancelled or over the cap), and the
+ * host must then stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 public interface HttpSinkInterface {
     
-    fun `chunk`(`bytes`: kotlin.ByteArray)
+    fun `chunk`(`bytes`: kotlin.ByteArray): kotlin.Boolean
     
     fun `head`(`status`: kotlin.UShort, `url`: kotlin.String, `headers`: List<HostHeader>)
     
@@ -6143,7 +6145,9 @@ public interface HttpSinkInterface {
 
 /**
  * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: none; Rust caps the body.
+ * Input: the head once, then body chunks. Output: `chunk` returns false
+ * once Rust stops reading (closed, cancelled or over the cap), and the
+ * host must then stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 open class HttpSink: Disposable, AutoCloseable, HttpSinkInterface
@@ -6252,8 +6256,8 @@ open class HttpSink: Disposable, AutoCloseable, HttpSinkInterface
         }
     }
 
-    override fun `chunk`(`bytes`: kotlin.ByteArray)
-        = 
+    override fun `chunk`(`bytes`: kotlin.ByteArray): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_troupekit_ffi_fn_method_httpsink_chunk(
@@ -6262,7 +6266,8 @@ open class HttpSink: Disposable, AutoCloseable, HttpSinkInterface
         FfiConverterByteArray.lower(`bytes`),_status)
 }
     }
-    
+    )
+    }
     
 
     override fun `head`(`status`: kotlin.UShort, `url`: kotlin.String, `headers`: List<HostHeader>)
