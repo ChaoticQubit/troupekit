@@ -108,6 +108,32 @@ impl Cancel {
     }
 }
 
+/// Runs `work` on its own task and waits for it. Dropping the returned
+/// future sets `work`'s stop flag instead of dropping `work`, so a model
+/// call in flight finishes and is billed before the run ends Cancelled.
+/// Input: the run id and the work given its flag. Output: its result.
+pub(crate) async fn detached<T, F>(
+    run_id: RunId,
+    work: impl FnOnce(Cancel) -> F,
+) -> Result<T, KitError>
+where
+    F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let cancel = Cancel::default();
+    let work = work(cancel.clone());
+    let task = match troupekit_trace::current() {
+        Some(scope) => tokio::spawn(scope.in_scope(work)),
+        None => tokio::spawn(work),
+    };
+    let _cancel = CancelOnDrop(&cancel);
+    match task.await {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => Err(KitError::Cancelled { run_id }),
+    }
+}
+
 /// A run in progress that yields its events in `seq` order. Every method
 /// takes `&self`, so one task may read events while another cancels or
 /// waits in `finish`. Dropping the last owner cancels the run.

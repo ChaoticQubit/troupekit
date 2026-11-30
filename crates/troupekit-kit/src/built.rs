@@ -21,7 +21,7 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{Cancel, Queue, StreamIo};
+pub(crate) use stream::{detached, Cancel, Queue, StreamIo};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -239,13 +239,18 @@ impl BuiltAgent {
     async fn run_untraced(&self, input: Input) -> Result<RunOutcome, KitError> {
         let inner = &self.inner;
         let messages = self.messages(input).await?;
-        let mut run =
+        let run =
             AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
-        self.finish(&inner.io, &mut run, store.as_ref(), &Cancel::default()).await
+        let agent = self.clone();
+        detached(run.run_id(), move |stop| async move {
+            let mut run = run;
+            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await
     }
 
     /// Continues run `run_id` from its latest checkpoint, after a crash
@@ -284,10 +289,14 @@ impl BuiltAgent {
         }
         let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
         run.tighten(&current);
-        Ok(self
-            .finish(&self.inner.io, &mut run, store.as_ref(), &Cancel::default())
-            .await?
-            .text)
+        let agent = self.clone();
+        let store = store.clone();
+        let outcome = detached(run_id, move |stop| async move {
+            let mut run = run;
+            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await?;
+        Ok(outcome.text)
     }
 
     /// Returns the validated persona this agent runs.

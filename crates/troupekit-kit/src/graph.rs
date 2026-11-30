@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{Cancel, Discard};
+use crate::built::{detached, Cancel, Discard};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::storage::Storage;
@@ -658,7 +658,7 @@ impl BuiltGraph {
 
     async fn run_untraced(&self, input: String) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
-        let mut run = GraphRun::new(
+        let run = GraphRun::new(
             inner.workflow.clone(),
             input_state(&input),
             inner.limits.clone(),
@@ -669,7 +669,12 @@ impl BuiltGraph {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
-        self.finish(&self.inner.io, &mut run, store.as_ref(), &Cancel::default()).await
+        let graph = self.clone();
+        detached(run.run_id(), move |stop| async move {
+            let mut run = run;
+            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await
     }
 
     /// Continues graph run `run_id` from its latest checkpoint and returns
@@ -705,10 +710,14 @@ impl BuiltGraph {
             ));
         }
         run.tighten(&inner.limits);
-        Ok(self
-            .finish(&self.inner.io, &mut run, store.as_ref(), &Cancel::default())
-            .await?
-            .output)
+        let graph = self.clone();
+        let store = store.clone();
+        let report = detached(run_id, move |stop| async move {
+            let mut run = run;
+            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await?;
+        Ok(report.output)
     }
 
     /// Returns the validated workflow this graph runs.

@@ -539,3 +539,48 @@ async fn cancel_mid_call_bills_the_call_and_stops_before_the_next() {
     );
     assert_eq!(gated.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_dropped_run_future_bills_its_call_and_stops() {
+    use troupekit_core::store::UsageLedger;
+    let gated = Arc::new(Gated::default());
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let built = Agent::new("gated")
+        .instructions("Add.")
+        .model("fake/m")
+        .model_client(gated.clone())
+        .price(paid)
+        .tool(add_tool())
+        .limits(limits)
+        .ledger(ledger.clone())
+        .build()
+        .await
+        .unwrap();
+    let caller = tokio::spawn(async move { built.run("add 2 and 40").await });
+    gated.entered.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    gated.release.notify_one();
+    let mut billed = 0;
+    for _ in 0..500 {
+        billed = ledger.period_total("u").await.unwrap();
+        if billed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(billed, 10, "the call in flight is billed after its caller left");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gated.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

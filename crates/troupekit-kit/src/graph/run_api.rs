@@ -1,5 +1,5 @@
 use super::{input_state, BuiltGraph, Graph, GraphReport};
-use crate::built::{Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
+use crate::built::{detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
 use crate::error::KitError;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -58,14 +58,36 @@ impl BuiltGraph {
     /// model call of slack. Returns the last node's output as text when
     /// done; a retry wait that would pass the budget is `Pending`.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
-        let inner = &self.inner;
-        let clock = inner.io.agent.clock();
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
-        let deadline_ms = clock.now_ms().saturating_add(budget_ms);
-        let mut run = self.load(run_id).await?;
+        let deadline_ms = self.inner.io.agent.clock().now_ms().saturating_add(budget_ms);
+        let run = self.load(run_id).await?;
         let store = self.durable("resume_for")?;
+        let graph = self.clone();
+        detached(run_id, move |stop| async move {
+            graph.window(run, store, deadline_ms, &stop).await
+        })
+        .await
+    }
+
+    /// Steps `run` until it ends, the io clock reaches `deadline_ms`,
+    /// `MAX_STEPS_PER_WINDOW` steps ran or `cancel` is set after a step,
+    /// saving after each step. Input: the restored run, its store, the
+    /// deadline and the stop flag. Output: the progress or the error.
+    async fn window(
+        &self,
+        mut run: GraphRun,
+        store: Arc<dyn CheckpointStore>,
+        deadline_ms: i64,
+        cancel: &Cancel,
+    ) -> Result<Progress, KitError> {
+        let inner = &self.inner;
+        let run_id = run.run_id();
+        let clock = inner.io.agent.clock();
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && clock.now_ms() < deadline_ms {
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             let before = run.steps();
             let outcome = run.step(&inner.io).await;
             if run.steps() != before {
@@ -76,13 +98,18 @@ impl BuiltGraph {
                     .map_err(|e| KitError::in_run(run_id, e.into()))?;
             }
             steps += 1;
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } if at_ms >= deadline_ms => {
                     return Ok(Progress::Pending { run_id });
                 }
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS, &Cancel::default()).await;
+                    if super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS, cancel).await {
+                        return Err(KitError::Cancelled { run_id });
+                    }
                 }
                 GraphOutcome::Waiting(reason) => return Err(KitError::Paused { run_id, reason }),
                 GraphOutcome::Failed(reason) => {
