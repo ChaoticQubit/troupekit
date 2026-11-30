@@ -113,4 +113,4 @@ It ships to Python today: `pip install autoagents-py`, with llama.cpp CPU, CUDA 
 
 ## Where troupekit is different
 
-With `Storage::sqlite` checkpoints a run survives a kill, and with limits set its cost is capped in money. Both are built in, alongside graph workflows, which AutoAgents builds as pub/sub actor topologies instead.
+With `Storage::sqlite` checkpoints a run survives a kill, and with limits set each model call is checked against a USD cap before it is sent. The check uses an estimate, so a token-dense request can cost more. Both are built in, alongside graph workflows, which AutoAgents builds as pub/sub actor topologies instead.

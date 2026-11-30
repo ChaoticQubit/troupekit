@@ -36,7 +36,7 @@ Two new things. `user: Some(PeriodLimit { .. })` adds a cap that spans runs. Its
 
 `.ledger(store)` says where totals live. An agent's default ledger is in memory and starts at zero on every restart, which is fine for a test and wrong for a budget. `SqliteStore` is a ledger too: it keeps one running total per key in its file. Before every model call the run estimates the call's cost: the full `max_tokens` of output, and input counted as a quarter of the request's JSON bytes. It checks the ledger total plus that estimate against the cap, and pauses if the sum is over. When the call fits, the run holds its estimate under the key in the same step, so the next check counts it. After the call the run adds the actual cost under the key and lets the hold go.
 
-Runs in one process that share this ledger take turns at that check, so two of them cannot both take the last room under the cap. The cap is still not exact. Input is an estimate, so a call can cost more than its hold. And holds live in one process: runs in separate processes, or on two ledgers opened over the same file, do not see each other's holds and can together go past the cap by up to one call each ([issue #79](https://github.com/ChaoticQubit/troupekit/issues/79)).
+Runs in one process that share this ledger take turns at that check, so two of them cannot both take the last room under the cap. The cap is still not exact. Input is an estimate, so a call can cost more than its hold. And holds live in one process: runs in separate processes, or on two ledgers opened over the same file, do not see each other's holds, so the cap is not enforced across them. Use one process per shared cap ([issue #79](https://github.com/ChaoticQubit/troupekit/issues/79)).
 
 ## Spending down a budget
 
