@@ -186,7 +186,7 @@ pub(crate) fn read_checked(
     extension: &str,
     max_bytes: u64,
 ) -> Result<(PathBuf, String), String> {
-    assert!(max_bytes > 0 && max_bytes % (1024 * 1024) == 0);
+    assert!(max_bytes > 0 && max_bytes.is_multiple_of(1024 * 1024));
     let too_big = || format!("is over {} MiB", max_bytes / (1024 * 1024));
     if path.as_os_str().is_empty() {
         return Err("is empty".into());
