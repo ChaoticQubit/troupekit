@@ -18,7 +18,7 @@ A hosted model needs the network, costs money per token and sees your text. A sm
 ## What it does not do
 
 - A 135M-parameter model is good for short, simple tasks, and it is weak at tool calls. The end-to-end test of a local tool call runs on a larger test model, Qwen3 0.6B.
-- `.private(true)` also refuses network tools at `build`: `web_fetch`, `web_search`, HTTP tools, hosted tools and tools that report `uses_network`. A tool you write counts as local unless it reports that, so mark a tool of yours that calls the network.
+- `.private(true)` also refuses network tools at `build`: `web_fetch`, `web_search`, HTTP tools, hosted tools and tools that report `uses_network`. A tool you write counts as local unless its `Tool` impl returns `true` from `uses_network`; a `#[tool]` fn always counts as local.
 - The adapters for the on-device models that Apple and Android ship live in the Swift and Kotlin bindings, so a Rust program cannot use them.
 
 ## Proof
