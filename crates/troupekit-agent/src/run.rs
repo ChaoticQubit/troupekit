@@ -555,7 +555,7 @@ impl AgentRun {
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
-        match budget::check(
+        let _reservation = match budget::admit(
             &self.limits,
             &handle.price,
             self.usage.cost_usd_micros,
@@ -570,7 +570,7 @@ impl AgentRun {
                     retry_after_ms: None,
                 })
             }
-            Ok(Some(layer)) => {
+            Ok(Err(layer)) => {
                 let reason = PauseReason::Budget {
                     limit: layer.into(),
                 };
@@ -580,8 +580,8 @@ impl AgentRun {
                 };
                 return Err(StepOutcome::Paused(reason));
             }
-            Ok(None) => {}
-        }
+            Ok(Ok(reservation)) => reservation,
+        };
         let mut span = trace_span!(
             Trace::Models,
             "model.call",

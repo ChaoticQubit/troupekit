@@ -1,7 +1,7 @@
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
@@ -168,9 +168,61 @@ pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64
     total
 }
 
+static ADMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::new());
+
+/// The worst-case cost of one admitted call, held against the scope and
+/// user totals of its ledger from admission until the call's cost is
+/// recorded, so concurrent runs on one ledger see it. Dropping it, after
+/// `record` or when the call fails or is dropped, releases the amount.
+/// It covers runs in this process that share one ledger value; two ledger
+/// values over one store, or other processes, do not see it.
+#[must_use = "dropping the reservation releases it before the call is recorded"]
+#[derive(Debug)]
+pub struct Reservation {
+    slots: Vec<(usize, String)>,
+    amount: u64,
+}
+
+impl Drop for Reservation {
+    /// Subtracts the amount from every key it holds and removes a key
+    /// whose reservations reach zero. Output: none.
+    fn drop(&mut self) {
+        let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
+        for slot in &self.slots {
+            let held = table.get_mut(slot).expect("a held slot is in the table");
+            assert!(
+                *held >= self.amount,
+                "a release never exceeds the reservations"
+            );
+            *held -= self.amount;
+            if *held == 0 {
+                table.remove(slot);
+            }
+        }
+    }
+}
+
+/// The table identity of `ledger`: its address, stable while any run
+/// holds it. Input: the ledger. Output: the address.
+fn ledger_id(ledger: &dyn UsageLedger) -> usize {
+    std::ptr::from_ref(ledger).cast::<()>() as usize
+}
+
+/// The in-flight reservations on `key` of the ledger `id`. Output: the sum.
+fn reserved(id: usize, key: &str) -> u64 {
+    RESERVED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(id, key.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Checks a call costing up to `estimate` against every layer of `limits`,
-/// given `run_spent` so far and the ledger's period totals. Returns the
-/// first crossed layer: `unverified_price`, `call`, `run`, `scope`, `user`.
+/// given `run_spent` so far and the ledger's period totals plus in-flight
+/// reservations, and reserves nothing. Returns the first crossed layer:
+/// `unverified_price`, `call`, `run`, `scope`, `user`.
 pub async fn check(
     limits: &Limits,
     price: &Price,
@@ -178,14 +230,38 @@ pub async fn check(
     estimate: u64,
     ledger: &dyn UsageLedger,
 ) -> Result<Option<&'static str>, CoreError> {
+    Ok(admit(limits, price, run_spent, estimate, ledger)
+        .await?
+        .err())
+}
+
+/// Checks a call like `check` and, when it fits, reserves `estimate`
+/// under the scope and user keys in the same step: admissions on one
+/// process run one at a time, so two runs can never both take the last
+/// room under a cap. Keep the reservation until the call's cost is
+/// recorded. Output: the reservation, or the first crossed layer.
+pub async fn admit(
+    limits: &Limits,
+    price: &Price,
+    run_spent: u64,
+    estimate: u64,
+    ledger: &dyn UsageLedger,
+) -> Result<Result<Reservation, &'static str>, CoreError> {
     let mut span = trace_span!(
         Trace::Budget,
         "budget.check",
         estimate = estimate,
         run_spent = run_spent,
     );
+    let periodic = limits.scope.is_some() || limits.user.is_some();
+    let _turn = if periodic {
+        Some(ADMIT.lock().await)
+    } else {
+        None
+    };
+    let id = ledger_id(ledger);
     let result = span
-        .instrument(crossed(limits, price, run_spent, estimate, ledger))
+        .instrument(crossed(limits, price, run_spent, estimate, ledger, id))
         .await;
     match &result {
         Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
@@ -194,7 +270,30 @@ pub async fn check(
             span.record("error", content(e.to_string()));
         }
     }
-    result
+    Ok(match result? {
+        Some(layer) => Err(layer),
+        None => Ok(reserve(limits, id, estimate)),
+    })
+}
+
+/// Adds `estimate` under each distinct period key of `limits` for the
+/// ledger `id`. Output: the reservation that gives it back.
+fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
+    let mut slots: Vec<(usize, String)> = [&limits.scope, &limits.user]
+        .into_iter()
+        .flatten()
+        .map(|l| (id, l.key.clone()))
+        .collect();
+    slots.dedup();
+    let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
+    for slot in &slots {
+        let held = table.entry(slot.clone()).or_insert(0);
+        *held = held.checked_add(estimate).expect("reservations fit in u64");
+    }
+    Reservation {
+        slots,
+        amount: estimate,
+    }
 }
 
 async fn crossed(
@@ -203,6 +302,7 @@ async fn crossed(
     run_spent: u64,
     estimate: u64,
     ledger: &dyn UsageLedger,
+    id: usize,
 ) -> Result<Option<&'static str>, CoreError> {
     if limits.is_empty() {
         return Ok(None);
@@ -221,7 +321,11 @@ async fn crossed(
     }
     for (name, limit) in [("scope", &limits.scope), ("user", &limits.user)] {
         if let Some(l) = limit {
-            if ledger.period_total(&l.key).await?.saturating_add(estimate) > l.max_usd_micros {
+            let total = ledger
+                .period_total(&l.key)
+                .await?
+                .saturating_add(reserved(id, &l.key));
+            if total.saturating_add(estimate) > l.max_usd_micros {
                 return Ok(Some(name));
             }
         }
@@ -407,6 +511,52 @@ mod tests {
                 "{limits:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_never_share_the_last_room() {
+        let ledger = InMemoryLedger::default();
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "goal:cap".into(),
+                max_usd_micros: 150,
+            }),
+            user: Some(PeriodLimit {
+                key: "goal:cap".into(),
+                max_usd_micros: 150,
+            }),
+            ..Limits::default()
+        };
+        let (a, b) = tokio::join!(
+            admit(&limits, &PRICE, 0, 100, &ledger),
+            admit(&limits, &PRICE, 0, 100, &ledger)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(
+            usize::from(a.is_ok()) + usize::from(b.is_ok()),
+            1,
+            "both runs took the last room: {a:?} {b:?}"
+        );
+        let held = if a.is_ok() { a } else { b }.unwrap();
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope"),
+            "a third check passed while the first call was in flight"
+        );
+        record(
+            &limits,
+            &ledger,
+            Usage {
+                cost_usd_micros: 40,
+                ..Usage::default()
+            },
+        )
+        .await
+        .unwrap();
+        drop(held);
+        assert_eq!(reserved(ledger_id(&ledger), "goal:cap"), 0);
+        let next = admit(&limits, &PRICE, 0, 100, &ledger).await.unwrap();
+        assert!(next.is_ok(), "the recorded cost left room: {next:?}");
     }
 
     #[test]
