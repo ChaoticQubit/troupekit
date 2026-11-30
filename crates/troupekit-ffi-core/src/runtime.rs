@@ -80,9 +80,24 @@ pub(crate) fn check_input(what: &str, text: &str) -> Result<(), FfiError> {
     ))
 }
 
+/// Aborts the task it holds when dropped, so a caller that drops its
+/// future (a cancelled Swift Task or Kotlin coroutine) stops the work.
+/// Kit runs inside stop at their next step boundary, billed.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    /// Aborts the task. Output: none.
+    /// A no-op on a task that already ended.
+    /// Never blocks.
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Runs `task` on the troupekit runtime and waits for it from any
 /// executor. A panic in the task becomes `Panic` with its text; the
-/// runtime keeps serving later calls. Output: the task's own result.
+/// runtime keeps serving later calls. Dropping the returned future aborts
+/// the task. Output: the task's own result.
 pub(crate) async fn spawn<T, F>(task: F) -> Result<T, FfiError>
 where
     T: Send + 'static,
@@ -92,7 +107,9 @@ where
         Ok(runtime) => runtime,
         Err(message) => return Err(FfiError::new(ErrorCode::Internal, message.clone())),
     };
-    match runtime.spawn(task).await {
+    let task = runtime.spawn(task);
+    let _abort = AbortOnDrop(task.abort_handle());
+    match task.await {
         Ok(result) => result,
         Err(err) if err.is_panic() => Err(FfiError::new(
             ErrorCode::Panic,
@@ -168,5 +185,23 @@ mod tests {
         assert!(err.message.contains("host tool blew up"), "{err}");
         let next = spawn(async { Ok::<u32, FfiError>(7) }).await.unwrap();
         assert_eq!(next, 7);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_aborts_its_task() {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let waiting = spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<(), FfiError>(())
+        });
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(20), waiting).await;
+        assert!(cut.is_err(), "the task ended before the caller left");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the task kept running after its caller dropped the wait"
+        );
     }
 }

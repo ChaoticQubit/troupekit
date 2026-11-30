@@ -16,7 +16,7 @@ use troupekit::providers::Catalog;
 use troupekit::tools::ToolRegistry;
 use troupekit::{tool, AsTool, Json, SqliteStore, Troupe};
 
-const CATALOG: &str = include_str!("../../../../catalog/providers.toml");
+const CATALOG: &str = include_str!("../../../troupekit-providers/catalog/providers.toml");
 const DB: &str = "E2E_WF_DB";
 const LOCAL: &str = "E2E_WF_LOCAL";
 const LOCAL_SELECTOR: &str = "local/pocket";
@@ -117,10 +117,10 @@ fn io(spend: &Spend) -> Arc<SimpleGraphIo> {
 fn local_chat(path: PathBuf) -> Arc<dyn troupekit::providers::Model> {
     use troupekit::local::llama::{LlamaModel, LlamaSettings};
     let model = LlamaModel::load(&path, LlamaSettings::default()).expect("load the GGUF");
-    Arc::new(troupekit::local::LocalChat::new(
-        Arc::new(model),
-        LOCAL_SELECTOR,
-    ))
+    Arc::new(
+        troupekit::local::LocalChat::new(Arc::new(model), LOCAL_SELECTOR)
+            .with_settings(crate::harness::greedy()),
+    )
 }
 
 /// Without feature `llama` no worker is started with `E2E_WF_LOCAL`.
@@ -183,7 +183,7 @@ async fn local_approval_pauses_then_resumes_in_a_new_process() {
     if !crate::harness::ready(
         "gguf",
         path.is_some(),
-        "TROUPEKIT_TEST_GGUF is not set: run scripts/fetch-test-model.sh",
+        "TROUPEKIT_TEST_GGUF is not set: run cargo xtask fetch-test-model",
     ) {
         return row.skip();
     }

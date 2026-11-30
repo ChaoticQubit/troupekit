@@ -68,10 +68,12 @@ int32_t tk_model_n_embd_out(const tk_model *model);
 /// Without one tk_chat_template_apply returns -1.
 int32_t tk_model_has_template(const tk_model *model);
 
-/// Creates a context for one sequence, with pooling off so embeddings
-/// are per-token rows. Inputs: model, context and batch size in tokens,
-/// threads, and the initial embedding flag. Output: the context, or NULL.
-tk_ctx *tk_ctx_new(tk_model *model, uint32_t n_ctx, uint32_t n_batch, int32_t threads, int32_t embeddings);
+/// Creates a context for one sequence. Inputs: model, context and batch
+/// size in tokens, threads, the initial embedding flag, and model_pooling:
+/// 1 keeps the pooling the GGUF declares, 0 turns pooling off so
+/// embeddings are per-token rows. Output: the context, or NULL.
+tk_ctx *tk_ctx_new(tk_model *model, uint32_t n_ctx, uint32_t n_batch, int32_t threads, int32_t embeddings,
+                   int32_t model_pooling);
 
 /// Releases a context and its batch.
 /// Input: a context from tk_ctx_new, or NULL.
@@ -148,6 +150,16 @@ const float *tk_logits(tk_ctx *ctx, int32_t idx);
 /// Inputs: context and output index. Output: n_embd floats owned by the
 /// context (tk_model_n_embd_out of them), or NULL when output is off.
 const float *tk_embeddings(tk_ctx *ctx, int32_t idx);
+
+/// Returns the pooling the context applies to embeddings, as a
+/// llama_pooling_type value (0 none, 1 mean, 2 cls, 3 last, 4 rank).
+/// Input: a context. Output: the value.
+int32_t tk_pooling_type(const tk_ctx *ctx);
+
+/// Returns the pooled embedding of sequence 0 from the last decode.
+/// Input: a context whose pooling is not none. Output: n_embd floats
+/// owned by the context (n_cls_out for rank), or NULL with pooling none.
+const float *tk_embeddings_seq(tk_ctx *ctx);
 
 /// Switches embedding output on or off for the next decodes.
 /// Inputs: context and flag (0 or 1).

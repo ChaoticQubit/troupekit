@@ -136,7 +136,7 @@ class AndroidAdapterTest {
         val heads = mutableListOf<Pair<Int, String>>()
         val body = java.io.ByteArrayOutputStream()
         val request = HostHttpRequest("POST", url, listOf(HostHeader("authorization", "Bearer k")), "{}".toByteArray())
-        HttpUrlConnectionTransport().perform(request, { status, final, _ -> heads.add(status to final) }, { body.write(it) })
+        HttpUrlConnectionTransport().perform(request, { status, final, _ -> heads.add(status to final) }, { body.write(it); true })
         assertEquals(listOf(200 to url), heads)
         assertEquals("data: hi\n\n", body.toString(Charsets.UTF_8))
     }
@@ -146,7 +146,7 @@ class AndroidAdapterTest {
         val url = "${base()}/v1/redirect"
         val heads = mutableListOf<Pair<Int, String>>()
         val request = HostHttpRequest("GET", url, listOf(HostHeader("authorization", "Bearer k")), ByteArray(0))
-        HttpUrlConnectionTransport().perform(request, { status, final, _ -> heads.add(status to final) }, { })
+        HttpUrlConnectionTransport().perform(request, { status, final, _ -> heads.add(status to final) }, { true })
         assertEquals(listOf(302 to url), heads)
         assertEquals(0, hitsOnTarget)
     }
@@ -157,9 +157,19 @@ class AndroidAdapterTest {
         server.route("/v1/big") { Reply(200, emptyMap(), big) }
         val sizes = mutableListOf<Int>()
         val request = HostHttpRequest("GET", "${base()}/v1/big", emptyList(), ByteArray(0))
-        HttpUrlConnectionTransport().perform(request, { _, _, _ -> }, { sizes.add(it.size) })
+        HttpUrlConnectionTransport().perform(request, { _, _, _ -> }, { sizes.add(it.size); true })
         assertEquals(big.size, sizes.sum())
         assertTrue(sizes.all { it in 1..16 * 1024 }, sizes.toString())
+    }
+
+    @Test
+    fun transportStopsReadingWhenTheSinkRefuses() {
+        val big = ByteArray(64 * 1024) { 'a'.code.toByte() }
+        server.route("/v1/stop") { Reply(200, emptyMap(), big) }
+        val sizes = mutableListOf<Int>()
+        val request = HostHttpRequest("GET", "${base()}/v1/stop", emptyList(), ByteArray(0))
+        HttpUrlConnectionTransport().perform(request, { _, _, _ -> }, { sizes.add(it.size); false })
+        assertEquals(1, sizes.size, sizes.toString())
     }
 }
 

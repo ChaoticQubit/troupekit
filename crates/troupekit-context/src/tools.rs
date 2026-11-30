@@ -5,7 +5,7 @@
 use crate::block::{neutralise, render, FENCE_CLOSE, FENCE_OPEN};
 use crate::embed::Embedder;
 use crate::error::ContextError;
-use crate::facts::{Fact, FactBook};
+use crate::facts::{Fact, FactBook, FactCaps};
 use crate::hybrid::{hybrid_search, HybridConfig};
 use crate::ingest::META_SCOPE;
 use crate::retrieve::Hit;
@@ -105,8 +105,9 @@ impl Default for KitSettings {
 }
 
 /// Builder of a `KnowledgeKit`. The subject and session are fixed when
-/// it starts; the stores and the embedder are required; every cap has a
-/// safe default. `build` checks the whole configuration.
+/// it starts; the log and blobs are required, the search stores and the
+/// embedder only with `search_knowledge`; every cap has a safe default.
+/// `build` checks the whole configuration.
 pub struct KnowledgeKitBuilder {
     subject: String,
     session: String,
@@ -124,7 +125,7 @@ pub struct KnowledgeKitBuilder {
 impl KnowledgeKitBuilder {
     /// Sets the vector store searched by `search_knowledge`.
     /// Its dimension must equal the embedder's.
-    /// Required.
+    /// Required when the tools include `search_knowledge`.
     pub fn vectors(mut self, vectors: Arc<dyn VectorStore>) -> Self {
         self.vectors = Some(vectors);
         self
@@ -132,7 +133,7 @@ impl KnowledgeKitBuilder {
 
     /// Sets the keyword store searched by `search_knowledge`.
     /// Usually the same store as `vectors`.
-    /// Required.
+    /// Required when the tools include `search_knowledge`.
     pub fn keywords(mut self, keywords: Arc<dyn KeywordStore>) -> Self {
         self.keywords = Some(keywords);
         self
@@ -140,7 +141,7 @@ impl KnowledgeKitBuilder {
 
     /// Sets the embedder that turns a query into a vector.
     /// Its dimension must equal the vector store's.
-    /// Required.
+    /// Required when the tools include `search_knowledge`.
     pub fn embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.embedder = Some(embedder);
         self
@@ -271,14 +272,23 @@ impl KnowledgeKitBuilder {
     /// could widen the base filter, an unknown tool or a zero cap.
     pub fn build(self) -> Result<KnowledgeKit, ContextError> {
         let missing = |what: &str| ContextError::Invalid(format!("knowledge kit needs {what}"));
-        let vectors = self.vectors.ok_or_else(|| missing("vectors"))?;
-        let keywords = self.keywords.ok_or_else(|| missing("keywords"))?;
-        let embedder = self.embedder.ok_or_else(|| missing("an embedder"))?;
+        let searches = self.settings.tools.iter().any(|t| t == SEARCH_KNOWLEDGE);
+        let search = match (self.vectors, self.keywords, self.embedder) {
+            (Some(vectors), Some(keywords), Some(embedder)) => Some(Search { vectors, keywords, embedder }),
+            (vectors, keywords, _) if searches => {
+                let what = if vectors.is_none() { "vectors" } else if keywords.is_none() { "keywords" } else { "an embedder" };
+                return Err(missing(what));
+            }
+            _ => None,
+        };
         let log = self.log.ok_or_else(|| missing("a memory log"))?;
         let blobs = self.blobs.ok_or_else(|| missing("a blob store"))?;
-        if embedder.dims() != vectors.dims() {
-            return Err(ContextError::Invalid(format!("embedder has {} dimensions, store has {}", embedder.dims(), vectors.dims())));
+        if let Some(search) = &search {
+            if search.embedder.dims() != search.vectors.dims() {
+                return Err(ContextError::Invalid(format!("embedder has {} dimensions, store has {}", search.embedder.dims(), search.vectors.dims())));
+            }
         }
+        assert!(search.is_some() || !searches, "search_knowledge needs its stores");
         for (what, value) in [("subject", &self.subject), ("session", &self.session)] {
             if value.trim().is_empty() || value.len() > IDENTITY_BYTES_MAX {
                 return Err(ContextError::Invalid(format!("{what} must be 1 to {IDENTITY_BYTES_MAX} bytes")));
@@ -317,9 +327,7 @@ impl KnowledgeKitBuilder {
             inner: Arc::new(Inner {
                 subject: self.subject,
                 session: self.session,
-                vectors,
-                keywords,
-                embedder,
+                search,
                 facts: FactBook::new(log),
                 summary: SessionSummary::new(blobs),
                 clock: self.clock,
@@ -331,12 +339,17 @@ impl KnowledgeKitBuilder {
     }
 }
 
-struct Inner {
-    subject: String,
-    session: String,
+/// The stores and embedder `search_knowledge` uses, all three or none.
+struct Search {
     vectors: Arc<dyn VectorStore>,
     keywords: Arc<dyn KeywordStore>,
     embedder: Arc<dyn Embedder>,
+}
+
+struct Inner {
+    subject: String,
+    session: String,
+    search: Option<Search>,
     facts: FactBook,
     summary: SessionSummary,
     clock: Arc<dyn Clock>,
@@ -404,11 +417,12 @@ impl KnowledgeKit {
             lines.push(String::from("Facts:"));
             lines.extend(facts.iter().map(fact_line));
         }
+        let whole = lines.len();
         if let Some(text) = summary.filter(|t| !t.trim().is_empty()) {
             lines.push(String::from("Session summary:"));
             lines.push(neutralise(&text));
         }
-        Ok(fenced(&lines, self.inner.settings.preamble_budget_tokens))
+        Ok(fenced(&lines, whole, self.inner.settings.preamble_budget_tokens))
     }
 
     /// Returns the scopes every search covers.
@@ -612,7 +626,8 @@ async fn search(k: &Inner, args: SearchArgs) -> Result<String, ToolError> {
     let candidates = k.hybrid.candidates().max(limit);
     let cfg = k.hybrid.clone().with_candidates(candidates).with_top_k(limit);
     let scopes: Vec<&str> = s.scopes.iter().map(String::as_str).collect();
-    let hits = hybrid_search(k.vectors.as_ref(), k.keywords.as_ref(), k.embedder.as_ref(), &args.query, &scopes, &base, &cfg)
+    let stores = k.search.as_ref().expect("build requires the stores when search_knowledge is listed");
+    let hits = hybrid_search(stores.vectors.as_ref(), stores.keywords.as_ref(), stores.embedder.as_ref(), &args.query, &scopes, &base, &cfg)
         .await
         .map_err(tool_err)?;
     let hits: Vec<Hit> = hits.into_iter().map(|h| Hit { record: h.record, score: h.score, keyword: 0.0, recency: 0.0 }).collect();
@@ -632,14 +647,10 @@ async fn remember(k: &Inner, args: RememberArgs, ctx: &ToolContext) -> Result<St
     if bytes > s.max_fact_bytes {
         return Err(ToolError::InvalidArgs(format!("fact is {bytes} bytes, above max_fact_bytes {}", s.max_fact_bytes)));
     }
-    check_log_room(k).await?;
-    let facts = k.facts.list(&k.subject).await.map_err(tool_err)?;
-    if facts.len() >= s.max_facts && !facts.iter().any(|f| f.key == args.key) {
-        return Err(ToolError::InvalidArgs(format!("subject already has max_facts {} facts; forget one first", s.max_facts)));
-    }
     let source = ctx.run_id.map_or_else(|| FACT_SOURCE.to_string(), |run| format!("run:{run}"));
     let fact = Fact { key: args.key.clone(), value: args.value, source, at_ms: k.clock.now_ms(), confidence: args.confidence.unwrap_or(1.0) };
-    k.facts.put(&k.subject, fact).await.map_err(tool_err)?;
+    let caps = FactCaps { max_facts: s.max_facts, max_log_entries: s.max_fact_log_entries };
+    k.facts.put_capped(&k.subject, fact, caps).await.map_err(tool_err)?;
     Ok(format!("Remembered {}.", one_line(&args.key, 64)))
 }
 
@@ -650,23 +661,9 @@ async fn forget(k: &Inner, args: ForgetArgs) -> Result<String, ToolError> {
     if args.key.len() > k.settings.max_fact_bytes {
         return Err(ToolError::InvalidArgs(format!("key above max_fact_bytes {}", k.settings.max_fact_bytes)));
     }
-    check_log_room(k).await?;
-    k.facts.remove(&k.subject, &args.key, k.clock.now_ms()).await.map_err(tool_err)?;
+    let max_entries = k.settings.max_fact_log_entries;
+    k.facts.remove_capped(&k.subject, &args.key, k.clock.now_ms(), max_entries).await.map_err(tool_err)?;
     Ok(format!("Forgot {}.", one_line(&args.key, 64)))
-}
-
-/// Refuses a fact write once the subject's log holds
-/// `max_fact_log_entries` edits. Input: the kit. Output: `Ok` while
-/// there is room, else `ToolError::InvalidArgs`.
-async fn check_log_room(k: &Inner) -> Result<(), ToolError> {
-    let entries = k.facts.entries(&k.subject).await.map_err(tool_err)?;
-    if entries >= k.settings.max_fact_log_entries {
-        return Err(ToolError::InvalidArgs(format!(
-            "fact log holds max_fact_log_entries {} edits; no more fact writes for this subject",
-            k.settings.max_fact_log_entries
-        )));
-    }
-    Ok(())
 }
 
 /// Runs `recall_facts`: the bound subject's facts as a fenced list
@@ -679,7 +676,7 @@ async fn recall(k: &Inner) -> Result<String, ToolError> {
     }
     let mut lines = vec![String::from("Facts:")];
     lines.extend(facts.iter().map(fact_line));
-    Ok(fenced(&lines, k.settings.result_budget_tokens))
+    Ok(fenced(&lines, 0, k.settings.result_budget_tokens))
 }
 
 /// Runs `update_session_summary` for the bound session after the byte
@@ -697,7 +694,7 @@ async fn update_summary(k: &Inner, args: SummaryArgs) -> Result<String, ToolErro
 /// note when no summary was set.
 async fn read_summary(k: &Inner) -> Result<String, ToolError> {
     match k.summary.get(&k.session).await.map_err(tool_err)? {
-        Some(text) if !text.trim().is_empty() => Ok(fenced(&[String::from("Session summary:"), neutralise(&text)], k.settings.result_budget_tokens)),
+        Some(text) if !text.trim().is_empty() => Ok(fenced(&[String::from("Session summary:"), neutralise(&text)], 0, k.settings.result_budget_tokens)),
         _ => Ok(String::from("No session summary yet.")),
     }
 }
@@ -716,16 +713,20 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Wraps `lines` in the memory note and one untrusted-content fence,
-/// within `budget` tokens: whole lines are kept while they fit, and the
-/// first line that does not fit is cut to the room left. Input: lines
-/// and budget. Output: the block, or "" when no line fits.
-fn fenced(lines: &[String], budget: usize) -> String {
+/// within `budget` tokens: lines are kept while they fit. The first
+/// `whole` lines are never cut, one that does not fit is left out; the
+/// first later line that does not fit is cut to the room left. Input:
+/// lines, `whole` and budget. Output: the block, or "" when none fits.
+fn fenced(lines: &[String], whole: usize, budget: usize) -> String {
     let wrap = |body: &str| format!("{MEMORY_NOTE}\n{FENCE_OPEN}\n{body}\n{FENCE_CLOSE}\n");
     let mut body = String::new();
-    for line in lines {
+    for (position, line) in lines.iter().enumerate() {
         let candidate = if body.is_empty() { line.clone() } else { format!("{body}\n{line}") };
         if estimate_tokens(&wrap(&candidate)) <= budget {
             body = candidate;
+            continue;
+        }
+        if position < whole {
             continue;
         }
         let prefix = if body.is_empty() { String::new() } else { format!("{body}\n") };

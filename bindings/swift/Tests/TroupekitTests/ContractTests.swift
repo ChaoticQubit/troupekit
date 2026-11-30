@@ -162,7 +162,7 @@ final class StubTransport: HostTransport, @unchecked Sendable {
         let header = HostHeader(name: "content-type", value: "text/event-stream")
         sink.head(status: 200, url: headUrl ?? request.url, headers: [header])
         for chunk in chunks {
-            sink.chunk(bytes: chunk)
+            _ = sink.chunk(bytes: chunk)
         }
     }
 }

@@ -275,9 +275,11 @@ impl Agent {
         self
     }
 
-    /// Keeps every request on the device. Default false. `build` refuses
-    /// a private agent with no on-device model, a cloud knowledge
-    /// embedder, or a judge eval naming a cloud model.
+    /// Keeps the agent's model requests on the device, even on fallback.
+    /// Default false. `build` refuses a private agent with no on-device
+    /// model, a cloud knowledge embedder, a judge eval naming a cloud model,
+    /// or a tool whose `uses_network` is true (`web_fetch`, `web_search`,
+    /// HTTP and hosted tools). A custom tool is trusted unless it overrides it.
     pub fn private(mut self, on: bool) -> Self {
         self.route.private = on;
         self

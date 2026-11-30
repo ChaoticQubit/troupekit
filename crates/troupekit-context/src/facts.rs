@@ -43,6 +43,15 @@ impl FactEntry {
     }
 }
 
+/// Caps a capped write checks against the same log read its conditional
+/// append is based on, so concurrent writers cannot pass them together.
+/// `max_facts` bounds live keys, `max_log_entries` bounds stored edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FactCaps {
+    pub max_facts: usize,
+    pub max_log_entries: usize,
+}
+
 /// Profile facts per subject, stored as an append-only `MemoryLog` per subject.
 /// An edit is an append, so history is kept and two writers never lose one;
 /// `list` folds the log to the newest value per key.
@@ -66,7 +75,19 @@ impl FactBook {
         if !(0.0..=1.0).contains(&fact.confidence) {
             return Err(ContextError::Invalid("confidence must be within 0.0..=1.0".into()));
         }
-        self.append(subject, FactEntry::Set { fact }).await
+        self.append(subject, FactEntry::Set { fact }, None).await
+    }
+
+    /// Records `fact` like `put`, refusing it with `ContextError::Invalid`
+    /// when the log holds `caps.max_log_entries` edits or the subject has
+    /// `caps.max_facts` live keys and `fact.key` is not one of them. Both
+    /// caps are checked again on every retry. Output: `Ok` when written.
+    pub async fn put_capped(&self, subject: &str, fact: Fact, caps: FactCaps) -> Result<(), ContextError> {
+        check_key(&fact.key)?;
+        if !(0.0..=1.0).contains(&fact.confidence) {
+            return Err(ContextError::Invalid("confidence must be within 0.0..=1.0".into()));
+        }
+        self.append(subject, FactEntry::Set { fact }, Some(caps)).await
     }
 
     /// Hides `key` for `subject` as of `at_ms`, until a newer `put`.
@@ -74,7 +95,16 @@ impl FactBook {
     /// and passes store errors through.
     pub async fn remove(&self, subject: &str, key: &str, at_ms: i64) -> Result<(), ContextError> {
         check_key(key)?;
-        self.append(subject, FactEntry::Remove { key: key.to_string(), at_ms }).await
+        self.append(subject, FactEntry::Remove { key: key.to_string(), at_ms }, None).await
+    }
+
+    /// Hides `key` like `remove`, refusing it with `ContextError::Invalid`
+    /// when the log holds `max_log_entries` edits, checked again on every
+    /// retry. Input: subject, key, time and the cap. Output: `Ok` when written.
+    pub async fn remove_capped(&self, subject: &str, key: &str, at_ms: i64, max_log_entries: usize) -> Result<(), ContextError> {
+        check_key(key)?;
+        let caps = FactCaps { max_facts: usize::MAX, max_log_entries };
+        self.append(subject, FactEntry::Remove { key: key.to_string(), at_ms }, Some(caps)).await
     }
 
     /// Lists the current facts of `subject`, sorted by key.
@@ -82,16 +112,7 @@ impl FactBook {
     /// edit, and a winning remove hides the key. Errors on a corrupt entry.
     pub async fn list(&self, subject: &str) -> Result<Vec<Fact>, ContextError> {
         let name = log_name(subject)?;
-        let mut current: BTreeMap<String, FactEntry> = BTreeMap::new();
-        for message in self.log.read(&name).await? {
-            let entry: FactEntry = serde_json::from_str(&message.text_content())
-                .map_err(|e| CoreError::Store(format!("corrupt fact entry in {name}: {e}")))?;
-            let (key, at_ms) = entry.key_and_time();
-            if current.get(key).is_none_or(|old| at_ms >= old.key_and_time().1) {
-                current.insert(key.to_string(), entry);
-            }
-        }
-        Ok(current
+        Ok(fold(&name, &self.log.read(&name).await?)?
             .into_values()
             .filter_map(|e| match e {
                 FactEntry::Set { fact } => Some(fact),
@@ -108,14 +129,19 @@ impl FactBook {
         Ok(self.log.read(&name).await?.len())
     }
 
-    /// Appends `entry` to the subject's log with a conditional append.
+    /// Appends `entry` to the subject's log with a conditional append on
+    /// the length just read, after checking `caps` against that same read.
     /// Retries on `CoreError::Conflict` up to `MAX_ATTEMPTS` times in total,
     /// then returns the conflict; other store errors return at once.
-    async fn append(&self, subject: &str, entry: FactEntry) -> Result<(), ContextError> {
+    async fn append(&self, subject: &str, entry: FactEntry, caps: Option<FactCaps>) -> Result<(), ContextError> {
         let name = log_name(subject)?;
         let json = serde_json::to_string(&entry).expect("fact entry serializes");
         for attempt in 1..=MAX_ATTEMPTS {
-            let len = self.log.read(&name).await?.len() as u64;
+            let entries = self.log.read(&name).await?;
+            if let Some(caps) = caps {
+                check_caps(&name, &entries, &entry, caps)?;
+            }
+            let len = entries.len() as u64;
             match self.log.append(&name, len, vec![Message::text(Role::System, json.clone())]).await {
                 Ok(_) => return Ok(()),
                 Err(CoreError::Conflict { .. }) if attempt < MAX_ATTEMPTS => continue,
@@ -124,6 +150,47 @@ impl FactBook {
         }
         unreachable!("the last attempt always returns")
     }
+}
+
+/// Folds a fact log to the winning edit per key: highest `at_ms`, ties to
+/// the later edit. Input: the log name for errors and its messages.
+/// Output: the edits by key, or a store error on a corrupt entry.
+fn fold(name: &str, messages: &[Message]) -> Result<BTreeMap<String, FactEntry>, ContextError> {
+    let mut current: BTreeMap<String, FactEntry> = BTreeMap::new();
+    for message in messages {
+        let entry: FactEntry = serde_json::from_str(&message.text_content())
+            .map_err(|e| CoreError::Store(format!("corrupt fact entry in {name}: {e}")))?;
+        let (key, at_ms) = entry.key_and_time();
+        if current.get(key).is_none_or(|old| at_ms >= old.key_and_time().1) {
+            current.insert(key.to_string(), entry);
+        }
+    }
+    Ok(current)
+}
+
+/// Refuses `entry` when the read log is at `caps.max_log_entries`, or when
+/// it sets a new key while `caps.max_facts` keys are live. Input: the log
+/// name, its read entries, the edit and caps. Output: `Ok` or `Invalid`.
+fn check_caps(name: &str, entries: &[Message], entry: &FactEntry, caps: FactCaps) -> Result<(), ContextError> {
+    if entries.len() >= caps.max_log_entries {
+        return Err(ContextError::Invalid(format!(
+            "fact log holds max_fact_log_entries {} edits; no more fact writes for this subject",
+            caps.max_log_entries
+        )));
+    }
+    let FactEntry::Set { fact } = entry else {
+        return Ok(());
+    };
+    let current = fold(name, entries)?;
+    let live = current.values().filter(|e| matches!(e, FactEntry::Set { .. }));
+    let is_live = |key: &str| matches!(current.get(key), Some(FactEntry::Set { .. }));
+    if live.count() >= caps.max_facts && !is_live(&fact.key) {
+        return Err(ContextError::Invalid(format!(
+            "subject already has max_facts {} facts; forget one first",
+            caps.max_facts
+        )));
+    }
+    Ok(())
 }
 
 /// Builds the log name for `subject`.

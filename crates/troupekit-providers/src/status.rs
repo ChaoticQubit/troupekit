@@ -2,6 +2,7 @@ use serde_json::Value;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 
 const MAX_DETAIL_CHARS: usize = 300;
+const REDACTED: &str = "[redacted]";
 
 /// Builds a `BadRequest` error with `message`: the request cannot be sent
 /// as given. Used by request validation and every protocol encoder.
@@ -54,13 +55,42 @@ pub fn retry_after_ms(headers: &[(String, String)]) -> Option<u64> {
 /// Prefers JSON `error.message`, then `message`, then the raw text, cut
 /// to 300 characters. Returns `"empty body"` when there is nothing.
 pub fn error_detail(body: &[u8]) -> String {
+    redacted_detail(body, None)
+}
+
+/// Replaces every `secret` in `text` with `[redacted]`. When a marker
+/// edge and the text beside it form `secret` again, as `]a` does in
+/// `]aa`, the whole text becomes `[redacted]`. Input: text and a non-empty
+/// secret. Output: text without `secret`, unless the marker contains it.
+pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
+    assert!(!secret.is_empty());
+    let once = text.replace(secret, REDACTED);
+    let out = if once.contains(secret) && !REDACTED.contains(secret) {
+        REDACTED.to_owned()
+    } else {
+        once
+    };
+    assert!(!out.contains(secret) || REDACTED.contains(secret));
+    out
+}
+
+/// `error_detail` with every whole `secret` replaced by `[redacted]`
+/// before the cut, so a secret crossing the 300-character mark never
+/// leaves a prefix behind. Input: body and optional non-empty secret.
+/// Output: the detail.
+fn redacted_detail(body: &[u8], secret: Option<&str>) -> String {
+    assert!(secret.is_none_or(|s| !s.is_empty()));
+    let clean = |text: &str| match secret {
+        Some(s) => cut(&redact_secret(text, s)),
+        None => cut(text),
+    };
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
         if let Some(m) = v
             .pointer("/error/message")
             .or_else(|| v.get("message"))
             .and_then(Value::as_str)
         {
-            return cut(m);
+            return clean(m);
         }
     }
     let text = String::from_utf8_lossy(body);
@@ -68,7 +98,7 @@ pub fn error_detail(body: &[u8]) -> String {
     if text.is_empty() {
         "empty body".into()
     } else {
-        cut(text)
+        clean(text)
     }
 }
 
@@ -76,9 +106,21 @@ pub fn error_detail(body: &[u8]) -> String {
 /// `headers` and `body`: kind from the status, message from the body,
 /// retry delay from the headers.
 pub fn status_error(status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
+    redacted_status_error(status, headers, body, None)
+}
+
+/// `status_error` with every whole `secret` in the body replaced by
+/// `[redacted]` before the detail is cut. Input: status, headers, body
+/// and an optional non-empty secret. Output: the error.
+pub(crate) fn redacted_status_error(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    secret: Option<&str>,
+) -> ProviderError {
     let err = ProviderError::new(
         kind_for_status(status),
-        format!("HTTP {status}: {}", error_detail(body)),
+        format!("HTTP {status}: {}", redacted_detail(body, secret)),
     );
     match retry_after_ms(headers) {
         Some(ms) => err.with_retry_after(ms),

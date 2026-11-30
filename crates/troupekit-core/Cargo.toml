@@ -1,13 +1,13 @@
 [package]
 name = "troupekit-core"
-description = "Core types and storage traits for the Troupekit agent framework."
+description = "Core types and storage traits for the Troupekit LLM agent framework."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "framework", "traits", "storage"]
+categories = ["development-tools"]
 rust-version.workspace = true
 autotests = false
 
@@ -26,3 +26,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

@@ -1,4 +1,4 @@
-use super::{outcome, retry_delay, BuiltAgent, Input};
+use super::{detached, outcome, retry_delay, BuiltAgent, Cancel, Input};
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,11 +39,6 @@ impl BuiltAgent {
     /// background window. Fails with `Failed`, `Paused` or `Retries` as
     /// `resume` does; a retry wait that would pass the budget is `Pending`.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
-        let deadline = Instant::now().checked_add(budget);
-        let spent = |extra: Duration| match deadline {
-            Some(deadline) => Instant::now() + extra >= deadline,
-            None => false,
-        };
         let store = self.durable("resume_for")?;
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
@@ -51,7 +46,20 @@ impl BuiltAgent {
                 format!("no checkpoint for run {run_id}"),
             ));
         };
+        let deadline = Instant::now().checked_add(budget);
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
+        let name = self.inner.persona.name.as_str();
+        if run.persona() != name {
+            return Err(KitError::config(
+                name,
+                format!(
+                    "run {run_id} was started by agent `{}`; resume it with that agent",
+                    run.persona()
+                ),
+            ));
+        }
+        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        run.tighten(&current);
         match run.state().clone() {
             RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output).text)),
             RunState::Failed { error } => {
@@ -61,15 +69,44 @@ impl BuiltAgent {
             _ => {}
         }
         self.refuse_exhausted(&run)?;
+        let agent = self.clone();
+        detached(run_id, move |stop| async move {
+            agent.window(run, store, deadline, &stop).await
+        })
+        .await
+    }
+
+    /// Steps `run` until it ends, `deadline` passes, `MAX_STEPS_PER_WINDOW`
+    /// steps ran or `cancel` is set after a step, saving after each step.
+    /// Input: the restored run, its store, the deadline and the stop flag.
+    /// Output: the window's progress, or the run's error.
+    async fn window(
+        &self,
+        mut run: AgentRun,
+        store: Arc<dyn CheckpointStore>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Progress, KitError> {
+        let run_id = run.run_id();
+        let spent = |extra: Duration| match deadline {
+            Some(deadline) => Instant::now() + extra >= deadline,
+            None => false,
+        };
         let io: &dyn AgentIo = &self.inner.io;
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && !spent(Duration::ZERO) {
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             let step = run.step(io).await;
             store
                 .save(run.checkpoint())
                 .await
                 .map_err(|e| KitError::in_run(run_id, e.into()))?;
             steps += 1;
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             match step {
                 StepOutcome::Continue => {}
                 StepOutcome::Done(output) => return Ok(Progress::Done(outcome(&run, output).text)),
@@ -90,7 +127,9 @@ impl BuiltAgent {
                     if spent(wait) {
                         return Ok(Progress::Pending { run_id });
                     }
-                    tokio::time::sleep(wait).await;
+                    if cancel.sleep(wait).await {
+                        return Err(KitError::Cancelled { run_id });
+                    }
                 }
                 StepOutcome::Paused(reason) => return Err(KitError::Paused { run_id, reason }),
                 StepOutcome::Failed(reason) => {

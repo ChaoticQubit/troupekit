@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{
-    drive, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
+    AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
 };
 use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
@@ -21,7 +21,7 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{Queue, StreamIo};
+pub(crate) use stream::{detached, Cancel, Queue, StreamIo};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -239,18 +239,25 @@ impl BuiltAgent {
     async fn run_untraced(&self, input: Input) -> Result<RunOutcome, KitError> {
         let inner = &self.inner;
         let messages = self.messages(input).await?;
-        let mut run =
+        let run =
             AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
-        self.finish(&inner.io, &mut run, store.as_ref()).await
+        let agent = self.clone();
+        detached(run.run_id(), move |stop| async move {
+            let mut run = run;
+            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await
     }
 
     /// Continues run `run_id` from its latest checkpoint, after a crash
     /// or restart, and returns the answer. A finished run returns its
     /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
+    /// Refuses another agent's run; limits become the stricter of the
+    /// run's and this agent's, and the retry budget counts across resumes.
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -271,10 +278,25 @@ impl BuiltAgent {
             ));
         };
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
-        Ok(self
-            .finish(&self.inner.io, &mut run, store.as_ref())
-            .await?
-            .text)
+        if run.persona() != name {
+            return Err(KitError::config(
+                name,
+                format!(
+                    "run {run_id} was started by agent `{}`; resume it with that agent",
+                    run.persona()
+                ),
+            ));
+        }
+        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        run.tighten(&current);
+        let agent = self.clone();
+        let store = store.clone();
+        let outcome = detached(run_id, move |stop| async move {
+            let mut run = run;
+            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await?;
+        Ok(outcome.text)
     }
 
     /// Returns the validated persona this agent runs.
@@ -312,6 +334,7 @@ impl BuiltAgent {
         io: &dyn AgentIo,
         run: &mut AgentRun,
         store: &dyn CheckpointStore,
+        cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
         match run.state().clone() {
             RunState::Done { output } => return Ok(self.outcome(run, output)),
@@ -328,9 +351,14 @@ impl BuiltAgent {
         }
         self.refuse_exhausted(run)?;
         loop {
-            let step = drive(run, io, store)
+            let step = drive_until(run, io, store, cancel)
                 .await
                 .map_err(|e| KitError::in_run(run.run_id(), e.into()))?;
+            let Some(step) = step else {
+                return Err(KitError::Cancelled {
+                    run_id: run.run_id(),
+                });
+            };
             match step {
                 StepOutcome::Done(output) => return Ok(self.outcome(run, output)),
                 StepOutcome::Retry {
@@ -346,7 +374,11 @@ impl BuiltAgent {
                             last_error: error,
                         });
                     }
-                    tokio::time::sleep(retry_delay(attempts, retry_after_ms)).await;
+                    if cancel.sleep(retry_delay(attempts, retry_after_ms)).await {
+                        return Err(KitError::Cancelled {
+                            run_id: run.run_id(),
+                        });
+                    }
                 }
                 StepOutcome::Paused(reason) => {
                     return Err(KitError::Paused {
@@ -358,7 +390,7 @@ impl BuiltAgent {
                     return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
                 }
                 StepOutcome::Continue => {
-                    unreachable!("drive returns only a final, paused or retry outcome")
+                    unreachable!("drive_until returns only a final, paused or retry outcome")
                 }
             }
             assert!(run.retries() <= self.inner.retries);
@@ -399,6 +431,35 @@ fn outcome(run: &AgentRun, output: Value) -> RunOutcome {
         run_id: run.run_id(),
         messages: run.messages().to_vec(),
         trace_path: None,
+    }
+}
+
+/// Steps `run`, saving after every step, until a step ends in something
+/// other than `Continue`, as `drive` does, but checks `cancel` around each
+/// step, so a step in flight always finishes, is billed and saved, then
+/// stops. Output: the outcome, `None` once a stop was asked for, or the
+/// store error.
+async fn drive_until(
+    run: &mut AgentRun,
+    io: &dyn AgentIo,
+    store: &dyn CheckpointStore,
+    cancel: &Cancel,
+) -> Result<Option<StepOutcome>, AgentError> {
+    if store.latest(run.run_id()).await?.is_none() {
+        store.save(run.checkpoint()).await?;
+    }
+    loop {
+        if cancel.is_set() {
+            return Ok(None);
+        }
+        let outcome = run.step(io).await;
+        store.save(run.checkpoint()).await?;
+        if cancel.is_set() {
+            return Ok(None);
+        }
+        if outcome != StepOutcome::Continue {
+            return Ok(Some(outcome));
+        }
     }
 }
 

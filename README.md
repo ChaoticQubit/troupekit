@@ -1,18 +1,38 @@
-# Troupekit
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-light.svg" alt="troupekit" width="360">
+  </picture>
+</p>
 
-Troupekit is an open-source Rust framework for LLM agents. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file, give it tools, memory and documents, and run it in durable graph workflows that survive a restart.
+<h3 align="center"><a href="https://chaoticqubit.github.io/troupekit/">Docs</a> · <a href="https://chaoticqubit.github.io/troupekit/install.html">Install</a> · <a href="https://github.com/ChaoticQubit/troupekit/tree/main/crates/troupekit/examples">Examples</a> · <a href="https://docs.rs/troupekit">API reference</a> · <a href="https://crates.io/crates/troupekit">crates.io</a></h3>
+
+```sh
+cargo add troupekit
+cargo add tokio --features rt-multi-thread,macros
+```
+
+# Troupekit: a Rust framework for LLM agents
+
+[![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs](https://img.shields.io/badge/docs-guide-2A7058?labelColor=231A2C)](https://chaoticqubit.github.io/troupekit/) [![API](https://img.shields.io/docsrs/troupekit?label=API&labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml?query=branch%3Amain) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
+
+Troupekit is an open-source Rust framework for LLM agents that run inside your own program. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file. You give it tools, memory and documents, and you can run it in graph workflows that survive a restart.
+
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-workflow.gif" alt="Animated diagram of a workflow run through plan, approve, route and save steps, each checkpointed, to done. The code below parses the workflow with Workflow::parse, creates a GraphRun, enqueues it on troupe.runner and answers the human approval step with runner.resume(run_id, &quot;approve&quot;, json!(true))." width="720"></p>
 
 ## Why Troupekit
 
-- **One Rust core.** Agents, workflows, retrieval, memory and tracing in one workspace, with no Python runtime.
-- **Durable when you want it.** Stores live in memory by default; with `Troupe::builder().sqlite(path)` runs checkpoint into one SQLite file, so a killed process resumes where it stopped.
-- **Local or cloud.** Call Anthropic, OpenAI, Gemini or any OpenAI-compatible server, or run a GGUF model on the device through llama.cpp.
-- **Your documents.** Keyword, vector and hybrid search over local files, with HNSW and quantized indexes.
-- **Built for devices.** CI builds for Linux x86_64 and aarch64, Windows, macOS, Android and iOS.
+Everything lives in one Rust workspace, with no Python runtime: agents, workflows, retrieval, memory and tracing. Stores stay in memory until you ask for durability. Call `Troupe::builder().sqlite(path)` and every run checkpoints into one SQLite file, and a killed process can resume the run where it stopped.
+
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-kill-resume.gif" alt="Animated diagram of the kill_resume example: a workflow of three tools where the first worker is killed with SIGKILL inside the second tool, a second worker finishes the run, and the result is the same as an uninterrupted run. The terminal shows the example's own output lines 2, 3 and 5." width="720"></p>
+
+The model can be hosted or local. Troupekit calls Anthropic, OpenAI, Gemini and any OpenAI-compatible server, or runs a GGUF model on the device through llama.cpp. A route policy can pick between them for each call.
+
+Your own documents are searchable by keyword, by vector or both, with HNSW and quantized indexes, all in the same SQLite file. CI builds the whole thing for Linux on x86_64 and aarch64, Windows, macOS, Android and iOS.
 
 ## Quick start
 
-Troupekit is not on crates.io yet. Run the bundled example from a clone:
+The quickest way to see it run is the bundled example, from a clone:
 
 ```sh
 git clone https://github.com/ChaoticQubit/troupekit
@@ -37,15 +57,29 @@ async fn main() -> Result<(), KitError> {
 }
 ```
 
-The doc comment is the agent's instructions. The model is `vendor/model` from the built-in catalog in `catalog/providers.toml`, and the key comes from `<VENDOR>_API_KEY`. `crates/troupekit/examples/` has more: `tool_agent` (an agent with a `#[tool]`), `kill_resume` (a SQLite-backed workflow that resumes after its process is killed) and `support_agent` (answers from a folder of markdown articles, with `--features knowledge`).
+The doc comment becomes the agent's instructions. The model is a `vendor/model` selector from the built-in catalog in `crates/troupekit-providers/catalog/providers.toml`, and the key comes from `<VENDOR>_API_KEY`, here `OPENAI_API_KEY`.
 
-To use it in your own project, depend on the repository:
+`crates/troupekit/examples/` has more to try. `tool_agent` gives an agent a `#[tool]`. `kill_resume` runs a SQLite-backed workflow that resumes after its process is killed. `support_agent` answers customer questions from a folder of Markdown articles; it needs `--features knowledge`.
+
+To use it in your own project, add it with the `cargo add` lines at the top, or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-troupekit = { git = "https://github.com/ChaoticQubit/troupekit" }
+troupekit = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
+
+To try unreleased changes on `main`, depend on the repository instead: `troupekit = { git = "https://github.com/ChaoticQubit/troupekit", branch = "main" }`.
+
+The command line tool is a separate crate. Install it with:
+
+```sh
+cargo install troupekit-cli
+```
+
+It has two commands. `troupekit ingest` builds a searchable index from a folder of documents, and `troupekit trace` shows a trace file in the terminal or as an HTML page.
+
+<p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
 ## Crates
 
@@ -80,7 +114,7 @@ Features of the `troupekit` crate:
 | `sqlcipher` | no | Encrypted SQLite with a vendored OpenSSL |
 | `sqlcipher-system` | no | Encrypted SQLite with the system OpenSSL |
 | `local` | no | The `LocalModel` trait and model catalog |
-| `llama` | no | llama.cpp models. Needs CMake and the llama.cpp source: run `sh scripts/fetch-llama.sh` or set `TROUPEKIT_LLAMA_SRC` |
+| `llama` | no | llama.cpp models. Needs CMake and the llama.cpp source: run `cargo xtask fetch-llama` or set `TROUPEKIT_LLAMA_SRC` |
 
 ## Supported Rust
 
@@ -101,13 +135,9 @@ Troupekit is at 0.3, before 1.0: the API can change between minor versions.
 | 0.7 | Proven | Prove workflow properties with Bend, replay runs deterministically and run evals |
 | 1.0 | On-device core | Meet the 1.0 acceptance criteria on Linux, Windows, macOS, Android and iOS |
 
-## Documentation
-
-API documentation is in the crate docs: `cargo doc --open -p troupekit`. A documentation site is in progress.
-
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in [SECURITY.md](SECURITY.md). Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+See [CONTRIBUTING.md](https://github.com/ChaoticQubit/troupekit/blob/main/CONTRIBUTING.md). Report security issues as described in [SECURITY.md](https://github.com/ChaoticQubit/troupekit/blob/main/SECURITY.md). Everyone taking part follows the [Code of Conduct](https://github.com/ChaoticQubit/troupekit/blob/main/CODE_OF_CONDUCT.md).
 
 ## License
 

@@ -1,18 +1,27 @@
 use crate::catalog::LocalSpec;
 use crate::error::LocalError;
 use crate::sha256::{to_hex, Sha256};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 const PART_TRIES: usize = 64;
+const HASH_CHUNK: usize = 1024 * 1024;
+
+static VERIFIED: Mutex<BTreeMap<PathBuf, Identity>> = Mutex::new(BTreeMap::new());
+
+const MAX_REDIRECTS: u32 = 5;
 use troupekit_core::http::{HttpRequest, Transport};
 
 /// A folder of downloaded model files, one `<id>-<sha256>.gguf` per row,
 /// so a row with another digest never reuses a file. A file is used only
-/// when its size matches; `fetch` checks the SHA-256 before a file gets
-/// its final name. No call downloads alone.
+/// when its size and SHA-256 match, hashed once per process; `fetch`
+/// checks the SHA-256 before a file gets its final name. No call
+/// downloads alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCache {
     dir: PathBuf,
@@ -59,17 +68,42 @@ impl ModelCache {
         &self.dir
     }
 
-    /// Returns the file of a row when it exists as a regular file of
-    /// exactly the declared size; a partial or other file gives `None`.
-    /// Never touches the network.
+    /// Returns the file of a row when it is a regular file of exactly the
+    /// declared size whose SHA-256 matches the row. The first call in a
+    /// process hashes the file; later calls skip it while the file keeps
+    /// its identity (device, inode, size, mtime). A partial or other file
+    /// gives `None`. Never touches the network.
     pub fn path(&self, spec: &LocalSpec) -> Option<PathBuf> {
         let path = self.file_of(spec);
         let meta = std::fs::symlink_metadata(&path).ok()?;
-        (meta.is_file() && meta.len() == spec.bytes()).then_some(path)
+        if !meta.is_file() || meta.len() != spec.bytes() {
+            return None;
+        }
+        let identity = Identity::of(&meta);
+        let known = VERIFIED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+            == Some(&identity);
+        if known {
+            return Some(path);
+        }
+        let mut file = File::open(&path).ok()?;
+        if Identity::of(&file.metadata().ok()?) != identity {
+            return None;
+        }
+        if hash_file(&mut file).ok()? != spec.sha256() {
+            return None;
+        }
+        VERIFIED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.clone(), identity);
+        Some(path)
     }
 
     /// Downloads a row through `transport` unless `path` already finds
-    /// it: into a part file of its own (created exclusively, 0600), refused
+    /// it, following up to 5 redirects that stay on https: into a part file of its own (created exclusively, 0600), refused
     /// past the declared size or on a hash mismatch, then renamed. Output: the path.
     pub async fn fetch(
         &self,
@@ -110,10 +144,26 @@ impl ModelCache {
         mut file: File,
     ) -> Result<(), LocalError> {
         let id = spec.id();
-        let mut response = transport
-            .send(HttpRequest::get(spec.url()))
-            .await
-            .map_err(|e| LocalError::Cache(format!("model {id}: download failed: {e}")))?;
+        let mut url = spec.url().to_string();
+        let mut redirects = 0;
+        let mut response = loop {
+            let response = transport
+                .send(HttpRequest::get(url.as_str()))
+                .await
+                .map_err(|e| LocalError::Cache(format!("model {id}: download failed: {e}")))?;
+            if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                break response;
+            }
+            if redirects == MAX_REDIRECTS {
+                return Err(LocalError::Cache(format!(
+                    "model {id}: more than {MAX_REDIRECTS} redirects"
+                )));
+            }
+            redirects += 1;
+            url = redirect_target(&url, response.header("location"))
+                .map_err(|why| LocalError::Cache(format!("model {id}: {why}")))?;
+        };
+        assert!(url.starts_with("https://"), "every followed URL is https");
         if response.status != 200 {
             return Err(LocalError::Cache(format!(
                 "model {id}: server answered {}",
@@ -162,6 +212,72 @@ impl ModelCache {
         self.dir
             .join(format!("{}-{}.gguf", spec.id(), spec.sha256()))
     }
+}
+
+/// What marks a file as the one already hashed: size, mtime and, on
+/// unix, device and inode. A changed file gets another identity and is
+/// hashed again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    len: u64,
+    modified: Option<SystemTime>,
+    node: (u64, u64),
+}
+
+impl Identity {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        let node = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let node = (0, 0);
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            node,
+        }
+    }
+}
+
+/// Hashes an open file from its current position to the end.
+/// Input: the file. Output: the lowercase hex SHA-256, or the read error.
+fn hash_file(file: &mut File) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex = to_hex(&hasher.finish());
+    assert_eq!(hex.len(), 64, "a SHA-256 is 64 hex digits");
+    Ok(hex)
+}
+
+/// Resolves the `Location` of a redirect from `from`: an absolute https
+/// URL as is, a path starting with one `/` on the same origin. Anything
+/// else, plain http included, is refused so a download never leaves https.
+/// Input: the current URL and the header. Output: the next URL or why not.
+fn redirect_target(from: &str, location: Option<&str>) -> Result<String, String> {
+    let Some(location) = location.map(str::trim).filter(|l| !l.is_empty()) else {
+        return Err("redirect without a Location".into());
+    };
+    if location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') && !location.starts_with("//") {
+        let rest = from
+            .strip_prefix("https://")
+            .expect("only https URLs are fetched");
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        assert!(!host.is_empty(), "an https URL names a host");
+        return Ok(format!("https://{host}{location}"));
+    }
+    Err("refusing a redirect that leaves https".into())
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), LocalError> {

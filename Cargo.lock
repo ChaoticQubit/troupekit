@@ -3112,6 +3112,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokenizers",
  "tokio",
  "troupekit-core",
  "troupekit-store-sqlite",
@@ -3134,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-e2e"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "schemars",
  "serde",
@@ -3894,6 +3895,20 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xtask"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "icu_normalizer",
+ "regex",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "walkdir",
+]
 
 [[package]]
 name = "yoke"

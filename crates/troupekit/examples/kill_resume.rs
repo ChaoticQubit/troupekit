@@ -171,6 +171,7 @@ async fn parent() -> ExitCode {
     while watcher.get(MARKER).await.is_err() {
         if begin.elapsed() > DEADLINE {
             let _ = first.kill();
+            let _ = first.wait();
             println!("worker never reached the second tool");
             return ExitCode::FAILURE;
         }

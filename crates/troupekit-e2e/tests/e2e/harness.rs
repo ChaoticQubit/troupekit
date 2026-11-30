@@ -304,6 +304,25 @@ macro_rules! row {
 /// traced to with content on: every `model.call` start's `messages` and
 /// every matching end's `reply`, in order. Input: the sink. Output: one
 /// string per field, for a failure message.
+/// Output tokens every on-device row allows: room for a Qwen3 think
+/// block to close before the answer, which a smaller cap cuts off.
+#[cfg(feature = "local")]
+pub const LOCAL_MAX_TOKENS: u32 = 1024;
+
+/// The sampling seed every on-device row uses.
+#[cfg(feature = "local")]
+pub const LOCAL_SEED: u32 = 0x4532_4531;
+
+/// The on-device settings every local row runs with: greedy sampling
+/// (temperature 0) and a fixed seed, so a row gets the same reply on
+/// every run. Output: the settings.
+#[cfg(feature = "local")]
+pub fn greedy() -> troupekit::local::LocalChatSettings {
+    troupekit::local::LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(LOCAL_SEED)
+}
+
 #[cfg(feature = "local")]
 pub fn model_turns(sink: &troupekit::trace::MemorySink) -> Vec<String> {
     let records: Vec<serde_json::Value> = sink

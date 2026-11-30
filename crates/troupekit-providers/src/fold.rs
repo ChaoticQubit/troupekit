@@ -94,6 +94,17 @@ impl Fold {
         Ok(())
     }
 
+    /// The usage the deltas so far report, at zero cost, so a reply that
+    /// fails after its usage arrived can still be billed. Output: the
+    /// totals the last usage delta set, zero before any.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cost_usd_micros: 0,
+        }
+    }
+
     /// Ends the reply and builds the response. Tool arguments are parsed
     /// as JSON (empty means `{}`), and an end-turn stop with tool calls
     /// becomes `ToolUse`. Returns `Network` when no stop reason arrived.

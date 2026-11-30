@@ -41,6 +41,10 @@ impl FnTool {
     /// Builds tool `name` that answers every call with `f(args, ctx)`.
     /// Returns it ready for `ToolRegistry::register`.
     /// Panics on an invalid tool name, as tests pass literals.
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "public API since 0.2.0: renaming it or returning Self breaks the public API in a patch release; renamed or deprecated in 0.4"
+    )]
     pub fn new<F, Fut>(name: &str, f: F) -> Arc<dyn Tool>
     where
         F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,

@@ -1,7 +1,4 @@
-#[allow(dead_code)]
-#[path = "../examples/support/agent.rs"]
-mod agent;
-
+use crate::support::agent;
 use serde_json::{json, Value};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -230,7 +227,7 @@ async fn private_request_never_reaches_the_network() {
     use troupekit_providers::route::NetworkState;
     let gguf = std::env::var_os("TROUPEKIT_TEST_GGUF")
         .map(PathBuf::from)
-        .expect("TROUPEKIT_TEST_GGUF is set: run sh scripts/fetch-test-model.sh");
+        .expect("TROUPEKIT_TEST_GGUF is set: run cargo xtask fetch-test-model");
     let dir = tempfile::tempdir().unwrap();
     let transport = Arc::new(ScriptedTransport::new(script()));
     let network = NetworkState::new();

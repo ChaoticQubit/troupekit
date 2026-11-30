@@ -1,6 +1,7 @@
 use crate::category::{Trace, TraceSet};
 use crate::error::TraceError;
 use crate::record;
+use crate::redact;
 use crate::sink::TraceSink;
 use crate::switch;
 use crate::value::{cut_to, Value};
@@ -42,7 +43,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         let line = record::footer(self);
         write_line(&*self.sink, &line);
-        self.sink.flush();
+        flush_sink(&*self.sink);
     }
 }
 
@@ -182,10 +183,11 @@ impl TracerBuilder {
         self
     }
 
-    /// Sets the trace name written in the header, cut to 128 bytes.
+    /// Sets the trace name written in the header. `build` scrubs it first
+    /// and then cuts it to 128 bytes, so a secret across the cut is removed.
     /// Input: the name. Output: the builder.
     pub fn name(mut self, name: &str) -> TracerBuilder {
-        self.name = cut_to(name, NAME_BYTES_MAX).to_owned();
+        self.name = name.to_owned();
         self
     }
 
@@ -195,16 +197,23 @@ impl TracerBuilder {
     }
 
     /// Builds the tracer and writes the header record to its sink.
-    /// Input: none. Output: the tracer, or `MissingSink` or `TooManySecrets`.
+    /// Input: none. Output: the tracer, or `MissingSink`, `TooManySecrets`,
+    /// or `InsideSink` when called from a sink write or flush, where the
+    /// header could not be written.
     pub fn build(self) -> Result<Tracer, TraceError> {
         let sink = self.sink.ok_or(TraceError::MissingSink)?;
         if self.scrub.len() > SECRETS_MAX {
             return Err(TraceError::TooManySecrets(self.scrub.len()));
         }
+        if EMITTING.try_with(Cell::get).unwrap_or(true) {
+            return Err(TraceError::InsideSink);
+        }
         assert_ne!(self.trace_id, 0);
+        let name = cut_to(&redact::scrub(&self.name, &self.scrub), NAME_BYTES_MAX).to_owned();
+        assert!(name.len() <= NAME_BYTES_MAX);
         let shared = Arc::new(Shared {
             trace_id: self.trace_id,
-            name: self.name,
+            name,
             sink,
             next_span: AtomicU64::new(1),
             dropped: AtomicU64::new(0),
@@ -322,7 +331,7 @@ impl Ctx {
     }
 
     pub(crate) fn flush(&self) {
-        self.inner.shared.sink.flush();
+        flush_sink(&*self.inner.shared.sink);
     }
 }
 
@@ -364,6 +373,17 @@ fn write_line(sink: &dyn TraceSink, line: &str) {
     }
     let _guard = EmitGuard;
     sink.write(line);
+}
+
+/// Flushes `sink` under the same guard as `write_line`, so a flush that
+/// traces cannot flush again and its trace points are suppressed.
+/// Input: the sink. Output: none.
+fn flush_sink(sink: &dyn TraceSink) {
+    if EMITTING.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        return;
+    }
+    let _guard = EmitGuard;
+    sink.flush();
 }
 
 struct EmitGuard;

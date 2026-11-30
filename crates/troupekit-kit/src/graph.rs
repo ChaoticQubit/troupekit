@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::Discard;
+use crate::built::{detached, Cancel, Discard};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::storage::Storage;
@@ -130,9 +130,9 @@ impl Graph {
     }
 
     /// Sets the usage ledger that period limits (`scope`, `user`) and the
-    /// agent nodes' route daily cloud spend count in. Defaults to a fresh
-    /// in-memory ledger per build; pass a durable one so caps survive
-    /// rebuilds and restarts.
+    /// agent nodes' route daily cloud spend count in. Default: limits count
+    /// in memory per build; route spend goes to the `Storage::sqlite` file,
+    /// else in memory per build.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -239,10 +239,16 @@ impl Graph {
         let mut files: HashMap<String, String> = HashMap::new();
         let mut keys: HashMap<String, (String, &Agent)> = HashMap::new();
         let mut evals: HashMap<String, EvalFn> = HashMap::new();
+        let (store, durable) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
+        let route_ledger = self
+            .ledger
+            .clone()
+            .or(durable)
+            .unwrap_or_else(|| ledger.clone());
         for (i, id) in order.iter().enumerate() {
             let feeder = feeder(&order, i);
             match self.node(id) {
@@ -262,7 +268,7 @@ impl Graph {
                             key
                         }
                     };
-                    let prepared = agent.prepare(Some(&key), &ledger)?;
+                    let prepared = agent.prepare(Some(&key), &route_ledger)?;
                     if prepared.persona.name != *name {
                         return Err(fail(format!(
                             "agent node `{id}` persona name changed from `{name}` to `{}` during build",
@@ -337,7 +343,6 @@ impl Graph {
             &io,
         )
         .await?;
-        let store = self.storage.open().await?;
         let last = order.last().expect("chain has a node").clone();
         Ok(BuiltGraph {
             inner: Arc::new(Inner {
@@ -653,7 +658,7 @@ impl BuiltGraph {
 
     async fn run_untraced(&self, input: String) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
-        let mut run = GraphRun::new(
+        let run = GraphRun::new(
             inner.workflow.clone(),
             input_state(&input),
             inner.limits.clone(),
@@ -664,12 +669,18 @@ impl BuiltGraph {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
-        self.finish(&self.inner.io, &mut run, store.as_ref()).await
+        let graph = self.clone();
+        detached(run.run_id(), move |stop| async move {
+            let mut run = run;
+            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await
     }
 
     /// Continues graph run `run_id` from its latest checkpoint and returns
     /// the last node's output; a finished run returns it again. Needs
-    /// durable storage and a run this same workflow started.
+    /// durable storage and a run this same workflow started. Limits become
+    /// the stricter of the run's and this graph's.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -698,10 +709,15 @@ impl BuiltGraph {
                 ),
             ));
         }
-        Ok(self
-            .finish(&self.inner.io, &mut run, store.as_ref())
-            .await?
-            .output)
+        run.tighten(&inner.limits);
+        let graph = self.clone();
+        let store = store.clone();
+        let report = detached(run_id, move |stop| async move {
+            let mut run = run;
+            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await?;
+        Ok(report.output)
     }
 
     /// Returns the validated workflow this graph runs.
@@ -723,6 +739,7 @@ impl BuiltGraph {
         io: &dyn GraphIo,
         run: &mut GraphRun,
         store: &dyn CheckpointStore,
+        cancel: &Cancel,
     ) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
@@ -733,15 +750,23 @@ impl BuiltGraph {
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
         for _ in 0..cap {
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             let before = run.steps();
             let outcome = run.step(io).await;
             if run.steps() != before {
                 store.save(run.checkpoint()).await.map_err(in_run)?;
             }
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS).await;
+                    if wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                        return Err(KitError::Cancelled { run_id });
+                    }
                 }
                 GraphOutcome::Waiting(reason) => {
                     return Err(KitError::Paused {
@@ -817,18 +842,21 @@ impl Tool for StepTool {
     }
 }
 
-async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64) {
+async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cancel) -> bool {
     assert!(chunk_ms > 0, "a wait chunk lasts some time");
     let first = at_ms.saturating_sub(clock.now_ms());
     let rounds = first.max(0) / chunk_ms + 2;
     for _ in 0..rounds {
         let left = at_ms.saturating_sub(clock.now_ms());
         if left <= 0 {
-            return;
+            return false;
         }
         let ms = u64::try_from(left.min(chunk_ms)).expect("left is positive");
-        tokio::time::sleep(Duration::from_millis(ms)).await;
+        if cancel.sleep(Duration::from_millis(ms)).await {
+            return true;
+        }
     }
+    false
 }
 
 fn step_name(id: &str) -> String {
@@ -911,10 +939,10 @@ mod tests {
     async fn retry_wait_reaches_a_deadline_past_one_chunk() {
         let clock = SystemClock;
         let at = clock.now_ms() + 25;
-        wait_until(&clock, at, 10).await;
+        wait_until(&clock, at, 10, &crate::built::Cancel::default()).await;
         assert!(clock.now_ms() >= at);
         let before = clock.now_ms();
-        wait_until(&clock, before - 1_000, 10).await;
+        wait_until(&clock, before - 1_000, 10, &crate::built::Cancel::default()).await;
         assert!(clock.now_ms() - before < 10);
     }
 }

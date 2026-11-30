@@ -1,13 +1,13 @@
 [package]
 name = "troupekit"
-description = "Troupekit entry crate: one builder that wires the stores, the runner and the engines of the Troupekit agent framework."
+description = "Rust framework for LLM agents that run inside your own program: #[agent] functions or persona TOML files, tools, memory, document search and graph workflows that survive a restart."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "agents", "ai-agents", "framework", "workflow"]
+categories = ["asynchronous", "development-tools"]
 rust-version = "1.89"
 autotests = false
 
@@ -64,6 +64,62 @@ test = true
 name = "kill_model_call"
 required-features = ["llama", "sqlite"]
 
+[[example]]
+name = "course_hello"
+required-features = ["kit"]
+
+[[example]]
+name = "course_first_agent"
+required-features = ["kit"]
+
+[[example]]
+name = "course_tools"
+required-features = ["kit"]
+
+[[example]]
+name = "course_spend_cap"
+required-features = ["kit"]
+
+[[example]]
+name = "course_memory"
+required-features = ["knowledge"]
+
+[[example]]
+name = "course_knowledge"
+required-features = ["knowledge"]
+
+[[example]]
+name = "course_graph"
+required-features = ["kit"]
+
+[[example]]
+name = "course_tracing"
+required-features = ["kit"]
+
+[[example]]
+name = "course_resume"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_shared_budget"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_app_support"
+required-features = ["knowledge"]
+
+[[example]]
+name = "course_app_research"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_app_team"
+required-features = ["sqlite"]
+
+[[example]]
+name = "course_app_offline"
+required-features = ["llama"]
+
 [[test]]
 name = "main"
 path = "tests/main.rs"
@@ -75,3 +131,7 @@ tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
 troupekit-tools = { path = "../troupekit-tools", version = "0.3.0", default-features = false }
 troupekit-providers = { path = "../troupekit-providers", version = "0.3.0", features = ["embeddings"] }
+
+[package.metadata.docs.rs]
+features = ["knowledge", "local", "llama"]
+targets = ["x86_64-unknown-linux-gnu"]

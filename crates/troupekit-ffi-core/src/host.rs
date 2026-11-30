@@ -288,13 +288,16 @@ impl HttpSink {
     }
 
     /// Reports the next part of the response body. Call it from the
-    /// host's own thread, after `head`. Output: none; it blocks while the
-    /// reader is behind, and bytes past the reply cap end the body.
-    pub fn chunk(&self, bytes: Vec<u8>) {
+    /// host's own thread, after `head`. It blocks while the reader is
+    /// behind, and bytes past the reply cap end the body. Output: true
+    /// while the core reads on; false once the sink is closed, the reply
+    /// is over the cap or `head` was not sent, and the host must then stop
+    /// reading and cancel the request.
+    pub fn chunk(&self, bytes: Vec<u8>) -> bool {
         let (sender, over) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.head.is_some() {
-                return;
+                return false;
             }
             let total = state.bytes.saturating_add(bytes.len());
             let over = total > self.cap;
@@ -307,17 +310,16 @@ impl HttpSink {
             (sender, over)
         };
         let Some(sender) = sender else {
-            return;
+            return false;
         };
-        let sent = if over {
-            Err(HttpError::new(
+        if over {
+            let _ = sender.blocking_send(Err(HttpError::new(
                 HttpErrorKind::Rejected,
                 "host transport reply is over the reply cap",
-            ))
-        } else {
-            Ok(bytes)
-        };
-        let _ = sender.blocking_send(sent);
+            )));
+            return false;
+        }
+        sender.blocking_send(Ok(bytes)).is_ok()
     }
 }
 

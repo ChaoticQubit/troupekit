@@ -3,11 +3,11 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
-use troupekit_trace::{trace_span, Trace};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, MemoryLog, UsageLedger};
+use troupekit_trace::{trace_span, Trace};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.
@@ -110,29 +110,37 @@ impl CheckpointStore for SqliteStore {
         }
         let run = cp.run_id.to_string();
         let actual = cp.step;
-        let mut span = trace_span!(Trace::Store, "checkpoint.save", store = "sqlite", run = run.as_str(), step = actual, bytes = bytes.len());
-        let result = span.instrument(self.call(move |conn| {
-            let tx = immediate(conn)?;
-            let expected = match max_step(&tx, &run)? {
-                None => 0,
-                Some(m) => m
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("step at u64::MAX".into()))?,
-            };
-            if actual != expected {
-                return Err(CoreError::Conflict { expected, actual });
-            }
-            let inserted = tx
-                .execute(
-                    "INSERT INTO checkpoint (run_id, step, state_json) VALUES (?1, ?2, ?3)",
-                    params![run, step, bytes],
-                )
-                .map_err(db)?;
-            assert_eq!(inserted, 1);
-            assert_eq!(max_step(&tx, &run)?, Some(actual));
-            tx.commit().map_err(db)
-        }))
-        .await;
+        let mut span = trace_span!(
+            Trace::Store,
+            "checkpoint.save",
+            store = "sqlite",
+            run = run.as_str(),
+            step = actual,
+            bytes = bytes.len()
+        );
+        let result = span
+            .instrument(self.call(move |conn| {
+                let tx = immediate(conn)?;
+                let expected = match max_step(&tx, &run)? {
+                    None => 0,
+                    Some(m) => m
+                        .checked_add(1)
+                        .ok_or_else(|| corrupt("step at u64::MAX".into()))?,
+                };
+                if actual != expected {
+                    return Err(CoreError::Conflict { expected, actual });
+                }
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO checkpoint (run_id, step, state_json) VALUES (?1, ?2, ?3)",
+                        params![run, step, bytes],
+                    )
+                    .map_err(db)?;
+                assert_eq!(inserted, 1);
+                assert_eq!(max_step(&tx, &run)?, Some(actual));
+                tx.commit().map_err(db)
+            }))
+            .await;
         if let Err(e) = &result {
             span.fail(e.to_string());
         }
@@ -141,21 +149,27 @@ impl CheckpointStore for SqliteStore {
 
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         let run = run_id.to_string();
-        let mut span = trace_span!(Trace::Store, "checkpoint.latest", store = "sqlite", run = run.as_str());
-        let result = span.instrument(self.call(move |conn| {
-            let row: Option<(i64, Vec<u8>)> = conn
-                .query_row(
-                    "SELECT step, state_json FROM checkpoint WHERE run_id = ?1 \
+        let mut span = trace_span!(
+            Trace::Store,
+            "checkpoint.latest",
+            store = "sqlite",
+            run = run.as_str()
+        );
+        let result = span
+            .instrument(self.call(move |conn| {
+                let row: Option<(i64, Vec<u8>)> = conn
+                    .query_row(
+                        "SELECT step, state_json FROM checkpoint WHERE run_id = ?1 \
                      ORDER BY step DESC LIMIT 1",
-                    [&run],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(db)?;
-            row.map(|(step, bytes)| row_checkpoint(run_id, step, &bytes))
-                .transpose()
-        }))
-        .await;
+                        [&run],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db)?;
+                row.map(|(step, bytes)| row_checkpoint(run_id, step, &bytes))
+                    .transpose()
+            }))
+            .await;
         match &result {
             Ok(Some(cp)) => span.record("found_step", cp.step),
             Ok(None) => span.record("found", false),
@@ -167,6 +181,7 @@ impl CheckpointStore for SqliteStore {
     async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
         let run = run_id.to_string();
         let max = self.limits().history_steps_max;
+        let max_bytes = self.limits().history_bytes_max;
         self.call(move |conn| {
             let tx = conn.transaction().map_err(db)?;
             let count: i64 = tx
@@ -193,10 +208,18 @@ impl CheckpointStore for SqliteStore {
                 })
                 .map_err(db)?;
             let mut out = Vec::with_capacity(count as usize);
+            let mut total = 0u64;
             for row in rows {
                 let (step, bytes) = row.map_err(db)?;
+                total = total.saturating_add(bytes.len() as u64);
+                if total > max_bytes {
+                    return Err(CoreError::Store(format!(
+                        "run history is above max_history_bytes {max_bytes}"
+                    )));
+                }
                 out.push(row_checkpoint(run_id, step, &bytes)?);
             }
+            assert!(total <= max_bytes);
             assert_eq!(out.len() as u64, count);
             assert!(out.windows(2).all(|w| w[0].step < w[1].step));
             Ok(out)
@@ -232,15 +255,24 @@ impl CheckpointStore for SqliteStore {
     }
 }
 
+/// Returns the length of `log` as its last index plus one, one primary
+/// key seek instead of a count over the whole log. `append` keeps the
+/// indexes gapless and `read` refuses a gap. Input: the transaction and
+/// the log name. Output: the length, 0 for an empty log.
 fn log_len(tx: &Transaction<'_>, log: &str) -> Result<u64, CoreError> {
-    let count: i64 = tx
+    let last: Option<i64> = tx
         .query_row(
-            "SELECT COUNT(*) FROM memory_entry WHERE log = ?1",
+            "SELECT MAX(idx) FROM memory_entry WHERE log = ?1",
             [log],
             |row| row.get(0),
         )
         .map_err(db)?;
-    from_sql_int("log length", count)
+    match last {
+        None => Ok(0),
+        Some(idx) => from_sql_int("log index", idx)?
+            .checked_add(1)
+            .ok_or_else(|| corrupt("log index at u64::MAX".into())),
+    }
 }
 
 #[async_trait]

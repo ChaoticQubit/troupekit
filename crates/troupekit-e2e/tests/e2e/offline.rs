@@ -1,4 +1,6 @@
-use crate::harness::{child, is_role, model_turns, ready, Mode, Spend, ANTHROPIC};
+use crate::harness::{
+    child, greedy, is_role, model_turns, ready, Mode, Spend, ANTHROPIC, LOCAL_MAX_TOKENS,
+};
 use crate::row;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +12,7 @@ use troupekit::trace::MemorySink;
 
 const CHAT: &str = "TROUPEKIT_TEST_GGUF";
 const EMBED: &str = "TROUPEKIT_TEST_EMBED_GGUF";
-const FETCH: &str = "run sh scripts/fetch-test-model.sh (chat) or sh scripts/fetch-test-model.sh embed and set the printed path";
+const FETCH: &str = "run cargo xtask fetch-test-model (chat) or cargo xtask fetch-test-model embed and set the printed path";
 
 static LOCAL_TOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,16 +56,20 @@ async fn local_agent_answers_offline() {
     };
     let outcome = Agent::new("pocket")
         .instructions("Reply with one short greeting. /no_think")
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
+        .local_settings(greedy())
         .run_with("Hello!")
         .await
         .expect("the local model answers");
-    assert!(!outcome.text().trim().is_empty(), "an empty local answer");
+    assert!(
+        !outcome.text().trim().is_empty(),
+        "an empty local answer: {outcome:?}"
+    );
     assert_eq!(
         outcome.usage().cost_usd_micros,
         0,
-        "on-device runs cost nothing"
+        "on-device runs cost nothing: {outcome:?}"
     );
 }
 
@@ -81,13 +87,14 @@ async fn private_agent_stays_on_device_without_a_key() {
         .instructions("Reply with one short greeting. /no_think")
         .model("anthropic/claude-haiku-5-5")
         .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
+        .local_settings(greedy())
         .private(true)
         .run("Hello!")
         .await
         .expect("a private agent runs on the device with no cloud key");
-    assert!(!text.trim().is_empty());
+    assert!(!text.trim().is_empty(), "an empty private answer: {text:?}");
 }
 
 #[tokio::test]
@@ -104,9 +111,10 @@ async fn local_tool_call_runs_the_tool() {
     let outcome = Agent::new("forecaster")
         .instructions("Call local_weather for the city the user names, then answer. /no_think")
         .tool(local_weather)
-        .max_tokens(512)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .max_turns(3)
         .local(path)
+        .local_settings(greedy())
         .tracing(true)
         .trace_to(sink.clone())
         .trace_content(true)
@@ -120,10 +128,14 @@ async fn local_tool_call_runs_the_tool() {
         });
     assert!(
         LOCAL_TOOL_CALLS.load(Ordering::SeqCst) >= 1,
-        "the local model never called the tool: {:?}",
-        outcome.text()
+        "the local model never called the tool: {outcome:?}; turns: {:#?}",
+        model_turns(&sink)
     );
-    assert!(outcome.model_calls() >= 2, "the model saw the tool result");
+    assert!(
+        outcome.model_calls() >= 2,
+        "the model never saw the tool result: {outcome:?}; turns: {:#?}",
+        model_turns(&sink)
+    );
 }
 
 #[tokio::test]
@@ -180,8 +192,9 @@ async fn route_falls_back_to_local_when_offline() {
     let sink = Arc::new(MemorySink::new(10_000));
     let outcome = ANTHROPIC
         .agent(router, &spend)
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
+        .local_settings(greedy())
         .route(policy)
         .network(network)
         .device(DeviceState::new())
@@ -190,7 +203,10 @@ async fn route_falls_back_to_local_when_offline() {
         .run_with("Hello!")
         .await
         .expect("with the network down the run goes to the device");
-    assert!(!outcome.text().trim().is_empty());
+    assert!(
+        !outcome.text().trim().is_empty(),
+        "an empty routed answer: {outcome:?}"
+    );
     let records: Vec<serde_json::Value> = sink
         .lines()
         .iter()
@@ -240,15 +256,16 @@ async fn offline_routed_run_reports_no_cost() {
             Agent::new("router").instructions("Reply with one short greeting. /no_think"),
             &spend,
         )
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
+        .local_settings(greedy())
         .route(policy)
         .network(network)
         .device(DeviceState::new())
         .run_with("Hello!")
         .await
         .expect("with the network down the run goes to the device");
-    assert_eq!(outcome.usage().cost_usd_micros, 0);
+    assert_eq!(outcome.usage().cost_usd_micros, 0, "{outcome:?}");
 }
 
 #[tokio::test]
@@ -263,8 +280,9 @@ async fn local_graph_pipeline_finishes() {
     };
     let writer = Agent::new("writer")
         .instructions("Repeat the text back. /no_think")
-        .max_tokens(32)
-        .local(path);
+        .max_tokens(LOCAL_MAX_TOKENS)
+        .local(path)
+        .local_settings(greedy());
     let dir = tempfile::tempdir().expect("temp dir");
     let report = Graph::new("offline")
         .step("clean", tidy)
@@ -282,7 +300,7 @@ async fn local_graph_pipeline_finishes() {
         "{:?}",
         report.output()
     );
-    assert!(report.steps() >= 2);
+    assert!(report.steps() >= 2, "{report:?}");
 }
 
 #[tokio::test]
@@ -311,13 +329,17 @@ async fn local_knowledge_agent_answers() {
         .local_embedder(embed);
     let text = Agent::new("clerk")
         .instructions("Answer from the documents. /no_think")
-        .max_tokens(48)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .knowledge(knowledge)
         .local(chat)
+        .local_settings(greedy())
         .run("When does the shop open?")
         .await
         .expect("the offline knowledge agent answers");
-    assert!(!text.trim().is_empty());
+    assert!(
+        !text.trim().is_empty(),
+        "an empty knowledge answer: {text:?}"
+    );
 }
 
 /// The typed answer the offline structured output row reads back.
@@ -417,8 +439,9 @@ async fn catalog_worker() {
     }
     let text = Agent::new("pocket")
         .instructions("Reply with one short greeting. /no_think")
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(CATALOG_ID)
+        .local_settings(greedy())
         .download(true)
         .run("Hello!")
         .await

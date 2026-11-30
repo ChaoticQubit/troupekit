@@ -1,9 +1,10 @@
-use crate::build_plan_src::{decide, Plan, Probe};
-use std::path::PathBuf;
+use crate::build_plan_src::{decide, first_set, source_dir, watched, Plan, Probe};
+use std::path::{Path, PathBuf};
 
 fn probe() -> Probe {
     Probe {
         llama: true,
+        docs_rs: false,
         vulkan: false,
         lib_dir: None,
         src: PathBuf::from("/x/llama.cpp"),
@@ -35,7 +36,7 @@ fn missing_source_or_cmake_error_names_the_fix() {
     let mut p = probe();
     p.src_exists = false;
     let e = decide(&p).expect_err("no source");
-    assert!(e.contains("scripts/fetch-llama.sh"), "{e}");
+    assert!(e.contains("cargo xtask fetch-llama"), "{e}");
     assert!(
         e.contains("TROUPEKIT_LLAMA_SRC") && e.contains("TROUPEKIT_LLAMA_LIB_DIR"),
         "{e}"
@@ -61,6 +62,20 @@ fn feature_off_skips_everything() {
     p.src_exists = false;
     p.cmake_found = false;
     assert_eq!(decide(&p).expect("skip"), Plan::Skip);
+}
+
+#[test]
+fn docs_rs_skips_the_native_build_with_the_feature_on() {
+    let mut p = probe();
+    p.docs_rs = true;
+    p.src_exists = false;
+    p.cmake_found = false;
+    assert_eq!(decide(&p).expect("skip on docs.rs"), Plan::Skip);
+    p.docs_rs = false;
+    assert!(
+        decide(&p).is_err(),
+        "without docs.rs the missing source still fails"
+    );
 }
 
 #[test]
@@ -260,5 +275,54 @@ fn every_unix_target_links_a_cpp_runtime() {
             }
             other => panic!("{os}: expected a build, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn relative_source_override_resolves_against_the_package_folder() {
+    let manifest = Path::new("/pkg");
+    assert_eq!(
+        source_dir(manifest, Some(PathBuf::from("llama.cpp"))),
+        PathBuf::from("/pkg/llama.cpp")
+    );
+    assert_eq!(
+        source_dir(manifest, Some(PathBuf::from("/abs/llama"))),
+        PathBuf::from("/abs/llama")
+    );
+    assert_eq!(source_dir(manifest, None), PathBuf::from("/pkg/llama.cpp"));
+    assert_eq!(
+        source_dir(manifest, Some(PathBuf::new())),
+        PathBuf::from("/pkg/llama.cpp")
+    );
+}
+
+#[test]
+fn empty_target_compiler_falls_back_to_the_generic_one() {
+    let generic = Some("aarch64-linux-gnu-gcc".to_string());
+    assert_eq!(first_set(Some(String::new()), generic.clone()), generic);
+    assert_eq!(
+        first_set(Some("clang".into()), generic.clone()),
+        Some("clang".to_string())
+    );
+    assert_eq!(first_set(Some(String::new()), Some(String::new())), None);
+    assert_eq!(first_set(None, None), None);
+}
+
+#[test]
+fn source_build_reruns_on_any_checkout_edit() {
+    let src = Path::new("/x/llama.cpp");
+    let paths = watched(src);
+    for edited in [
+        "CMakeLists.txt",
+        "src/llama.cpp",
+        "ggml/src/ggml.c",
+        "ggml/CMakeLists.txt",
+        "include/llama.h",
+    ] {
+        let file = src.join(edited);
+        assert!(
+            paths.iter().any(|w| file.starts_with(w)),
+            "an edit to {edited} is not watched: {paths:?}"
+        );
     }
 }

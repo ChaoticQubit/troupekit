@@ -109,6 +109,39 @@ pub trait Tool: Send + Sync {
     /// Runs the tool with JSON `args` and the per-call `ctx`.
     /// Returns the model-facing output or a `ToolError`.
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
+
+    /// Reports whether a call sends a request over the network, as
+    /// `web_fetch`, `web_search`, HTTP and hosted tools do. A private agent
+    /// refuses such a tool at build. Default false: override it when true.
+    fn uses_network(&self) -> bool {
+        false
+    }
+}
+
+struct Networked(Arc<dyn Tool>);
+
+#[async_trait]
+impl Tool for Networked {
+    fn spec(&self) -> &ToolSpec {
+        self.0.spec()
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.0.call(args, ctx).await
+    }
+
+    fn uses_network(&self) -> bool {
+        true
+    }
+}
+
+/// Marks `inner` as a tool whose calls go over the network, so a private
+/// agent refuses it. Spec and calls pass through unchanged.
+/// Output: the marked tool.
+pub(crate) fn networked(inner: Arc<dyn Tool>) -> Arc<dyn Tool> {
+    let tool: Arc<dyn Tool> = Arc::new(Networked(inner));
+    assert!(tool.uses_network(), "a networked tool reports the network");
+    tool
 }
 
 struct Hosted {
@@ -124,6 +157,10 @@ impl Tool for Hosted {
 
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         self.inner.call(args, ctx).await
+    }
+
+    fn uses_network(&self) -> bool {
+        true
     }
 }
 
@@ -146,6 +183,18 @@ pub fn hosted(inner: Arc<dyn Tool>, kind: HostedTool) -> Arc<dyn Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_stand_in_reports_the_network() {
+        let inner = crate::typed::typed_tool(
+            "web_search",
+            "Search.",
+            |_a: serde_json::Value, _c: ToolContext| async { Ok(ToolOutput::text("x")) },
+        );
+        let inner: Arc<dyn Tool> = Arc::new(inner);
+        assert!(!inner.uses_network(), "a plain tool stays local by default");
+        assert!(hosted(inner, HostedTool::WebSearch { max_uses: 1 }).uses_network());
+    }
 
     #[test]
     fn for_call_builds_stable_keys() {

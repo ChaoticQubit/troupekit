@@ -294,3 +294,134 @@ fn assert_in_run(err: KitError, store: &FailingSaves) {
         other => panic!("expected InRun, got {other:?}"),
     }
 }
+
+fn user_capped() -> (
+    Arc<troupekit_agent::InMemoryLedger>,
+    troupekit_agent::Limits,
+) {
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 10,
+        }),
+        ..Default::default()
+    };
+    (ledger, limits)
+}
+
+async fn spend_past_the_cap(ledger: &troupekit_agent::InMemoryLedger) {
+    use troupekit_core::store::UsageLedger;
+    let spent = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 1_000,
+    };
+    ledger.record("user-1", spent).await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_for_refuses_a_run_of_another_agent() {
+    let store = Arc::new(InMemCheckpoints::default());
+    let model = counting_model();
+    let first = Agent::new("counter")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let run_id = first.start("hello").await.unwrap();
+    let other = Agent::new("other")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let err = other.resume_for(run_id, LONG).await.unwrap_err();
+    assert!(matches!(err, KitError::Config { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("was started by agent `counter`"),
+        "{err}"
+    );
+    assert_eq!(model.calls(), 0, "a refused run makes no model call");
+}
+
+#[tokio::test]
+async fn resume_for_applies_the_stricter_current_limits() {
+    let store = Arc::new(InMemCheckpoints::default());
+    let model = counting_model();
+    let loose = Agent::new("counter")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let run_id = loose.start("hello").await.unwrap();
+    let (ledger, limits) = user_capped();
+    spend_past_the_cap(&ledger).await;
+    let strict = Agent::new("counter")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .limits(limits)
+        .ledger(ledger)
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let resumed = strict.resume_for(run_id, LONG).await;
+    assert!(
+        matches!(resumed, Err(KitError::Paused { .. })),
+        "{resumed:?}"
+    );
+    assert_eq!(
+        model.calls(),
+        0,
+        "a user past the current cap gets no model call"
+    );
+}
+
+#[tokio::test]
+async fn graph_resume_for_applies_the_stricter_current_limits() {
+    let store = Arc::new(InMemCheckpoints::default());
+    let model = counting_model();
+    let node = || {
+        Agent::new("drafter")
+            .instructions("Draft.")
+            .model("fake/m")
+            .model_client(model.clone())
+    };
+    let loose = troupekit::Graph::new("g")
+        .agent("draft", node())
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let run_id = loose.start("hi").await.unwrap();
+    let (ledger, limits) = user_capped();
+    spend_past_the_cap(&ledger).await;
+    let strict = troupekit::Graph::new("g")
+        .agent("draft", node())
+        .limits(limits)
+        .ledger(ledger)
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let resumed = strict.resume_for(run_id, LONG).await;
+    assert!(
+        matches!(resumed, Err(KitError::Paused { .. })),
+        "{resumed:?}"
+    );
+    assert_eq!(
+        model.calls(),
+        0,
+        "a user past the current cap gets no model call"
+    );
+}

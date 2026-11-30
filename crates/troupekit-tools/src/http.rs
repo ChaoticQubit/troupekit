@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(feature = "reqwest")]
 use std::net::SocketAddr;
 use std::time::Duration;
-use troupekit_trace::{trace_span, url_for_trace, Trace};
+use troupekit_trace::{content, trace_span, url_for_trace, Trace};
 pub use troupekit_core::http::{
     media_type, read_limited, Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
     Method, Transport,
@@ -34,13 +34,18 @@ pub struct Received {
 
 /// Sends `req` through `http` and reads the whole body into memory, at most
 /// `HttpLimits::default().max_body_bytes` even when the transport has no cap.
+/// The span keeps the URL's origin in clear and its path as content, since
+/// some APIs carry a token in the path.
 /// Returns the answer, or the transport failure as a `ToolError`.
 pub async fn receive(http: &dyn Transport, req: HttpRequest) -> Result<Received, ToolError> {
+    let clean = url_for_trace(&req.url);
+    let (origin, path) = split_origin(&clean);
     let mut span = trace_span!(
         Trace::Tools,
         "tool.http",
         method = req.method.as_str(),
-        url = url_for_trace(&req.url),
+        url = origin,
+        path = content(path),
     );
     let result = span.instrument(receive_body(http, req)).await;
     match &result {
@@ -52,6 +57,38 @@ pub async fn receive(http: &dyn Transport, req: HttpRequest) -> Result<Received,
         Err(_) => span.fail("request failed"),
     }
     result
+}
+
+/// Splits a URL cleaned by `url_for_trace` into its origin (scheme and
+/// authority) and the rest, at the first `/` or `\\` after the authority.
+/// `//` marks an authority only at the start or right after a scheme; any
+/// other input has an empty origin, so a relative path stays withheld.
+/// Input: the clean URL. Output: the origin and the path.
+fn split_origin(clean: &str) -> (&str, &str) {
+    let Some(at) = clean
+        .find("//")
+        .filter(|&at| at == 0 || is_scheme(&clean[..at]))
+    else {
+        return ("", clean);
+    };
+    let start = at + 2;
+    let end = clean[start..]
+        .find(['/', '\\'])
+        .map_or(clean.len(), |at| start + at);
+    assert!(start <= end && end <= clean.len());
+    clean.split_at(end)
+}
+
+/// Reports whether `text` is a URL scheme with its colon: an ASCII letter,
+/// then letters, digits, `+`, `-` or `.`, then `:`.
+/// Input: the text before `//`. Output: true for a scheme.
+fn is_scheme(text: &str) -> bool {
+    let Some(name) = text.strip_suffix(':') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 async fn receive_body(http: &dyn Transport, req: HttpRequest) -> Result<Received, ToolError> {
@@ -698,7 +735,8 @@ mod trace_tests {
             .expect("one tool.http span");
         assert!(start.contains("\"cat\":\"tools\"") && start.contains("\"name\":\"tool.http\""));
         assert!(start.contains("\"method\":\"GET\""), "{start}");
-        assert!(start.contains("\"url\":\"https://api.example.com/v1/x\""), "{start}");
+        assert!(start.contains("\"url\":\"https://api.example.com\""), "{start}");
+        assert!(start.contains("\"path\":\"/v1/x\""), "{start}");
         let end = lines.iter().find(|l| l.contains("\"t\":\"end\"")).unwrap();
         assert!(end.contains("\"status\":200") && end.contains("\"body_bytes\":5"), "{end}");
         for line in &lines {
@@ -706,5 +744,69 @@ mod trace_tests {
                 assert!(!line.contains(needle), "{needle} in {line}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn http_tool_span_withholds_the_path_without_content() {
+        let token = "123456789:AAH-secret-bot-token";
+        let urls = [
+            format!("https://api.telegram.org/bot{token}/sendMessage"),
+            format!("https://hooks.slack.com/services/T000/B000/{token}"),
+        ];
+        for url in urls {
+            let http = FakeHttp::new(vec![FakeHttp::reply(200, "text/plain", "ok")]);
+            let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
+            let tracer = troupekit_trace::Tracer::builder()
+                .sink(sink.clone())
+                .build()
+                .unwrap();
+            tracer
+                .in_scope(receive(http.as_ref(), HttpRequest::get(&url)))
+                .await
+                .unwrap();
+            drop(tracer);
+            let lines = sink.lines();
+            assert!(lines.iter().all(|l| !l.contains("secret-bot")), "{lines:?}");
+            assert!(lines.iter().any(|l| l.contains("\"url\":\"https://")), "{lines:?}");
+        }
+        assert_eq!(split_origin("https://h:1/a/b"), ("https://h:1", "/a/b"));
+        assert_eq!(split_origin("https://h"), ("https://h", ""));
+        assert_eq!(split_origin("/rel/p"), ("", "/rel/p"));
+    }
+
+    #[test]
+    fn split_origin_keeps_relative_paths_out_of_the_origin() {
+        assert_eq!(
+            split_origin("/services//tok-secret"),
+            ("", "/services//tok-secret")
+        );
+        assert_eq!(split_origin("/a/x://tok-secret"), ("", "/a/x://tok-secret"));
+        assert_eq!(
+            split_origin("services/tok-secret"),
+            ("", "services/tok-secret")
+        );
+        assert_eq!(split_origin("tok-secret"), ("", "tok-secret"));
+        assert_eq!(split_origin("//h/p"), ("//h", "/p"));
+        assert_eq!(split_origin("git+ssh://h/p"), ("git+ssh://h", "/p"));
+    }
+
+    #[tokio::test]
+    async fn http_tool_span_withholds_a_relative_path_without_content() {
+        let token = "123456789:AAH-secret-bot-token";
+        let http = FakeHttp::new(vec![FakeHttp::reply(200, "text/plain", "ok")]);
+        let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
+        let tracer = troupekit_trace::Tracer::builder()
+            .sink(sink.clone())
+            .build()
+            .unwrap();
+        let url = format!("/services//{token}");
+        tracer
+            .in_scope(receive(http.as_ref(), HttpRequest::get(&url)))
+            .await
+            .unwrap();
+        drop(tracer);
+        let lines = sink.lines();
+        assert!(lines.iter().any(|l| l.contains("tool.http")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("secret-bot")), "{lines:?}");
     }
 }

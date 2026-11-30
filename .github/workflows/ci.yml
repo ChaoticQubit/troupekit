@@ -2,10 +2,12 @@ name: ci
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -13,6 +15,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BEND_NO_TELEMETRY: "1"
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
 
 jobs:
   build:
@@ -62,16 +66,20 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - name: build workspace
         if: '!matrix.cross'
-        run: cargo build --workspace --locked
+        shell: bash
+        run: cargo xtask no-warnings cargo build --workspace --locked
       - name: build workspace for target
         if: matrix.cross
-        run: cargo build --workspace --exclude troupekit-py --locked --target ${{ matrix.target }}
+        shell: bash
+        run: cargo xtask no-warnings cargo build --workspace --exclude troupekit-py --locked --target ${{ matrix.target }}
       - name: build without the TLS stack
         if: matrix.phone
-        run: cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
+        shell: bash
+        run: cargo xtask no-warnings cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
       - name: store test on Windows
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: "cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
+        shell: bash
+        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
@@ -93,14 +101,14 @@ jobs:
             target
           key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
       - name: boundary
-        run: sh scripts/check-boundary.sh
+        run: cargo xtask check-boundary
       - name: test changed crates
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(cargo xtask changed-crates "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -108,10 +116,12 @@ jobs:
             exit 0
           fi
           if [ "$code" -ne 0 ]; then
-            echo "changed-crates.sh failed with exit $code"
+            echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked $pkgs
+      - name: check every troupekit example
+        run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
 
   llama:
     name: llama embed
@@ -124,7 +134,7 @@ jobs:
         id: gate
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
           if [[ "$HEAD_REF" == release/* ]]; then
@@ -132,17 +142,21 @@ jobs:
             exit 0
           fi
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(cargo xtask changed-crates "$BASE")"
           code=$?
           set -e
           if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
-            echo "changed-crates.sh failed with exit $code"
+            echo "changed-crates failed with exit $code"
             exit "$code"
           fi
           case " $pkgs " in
             *" troupekit-local "*) echo "run=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "run=false" >> "$GITHUB_OUTPUT" ;;
           esac
+      - name: cpu features
+        id: cpu
+        if: steps.gate.outputs.run == 'true'
+        run: echo "hash=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.gate.outputs.run == 'true'
         with:
@@ -150,23 +164,28 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-llama-${{ hashFiles('Cargo.lock', 'scripts/fetch-llama.sh') }}
+          key: ${{ runner.os }}-llama-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'xtask/src/ci/fetch_llama.rs') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.gate.outputs.run == 'true'
         with:
           path: ~/.cache/troupekit/models
-          key: test-models-${{ hashFiles('scripts/fetch-test-model.sh') }}
+          key: test-models-${{ hashFiles('xtask/src/ci/fetch_test_model.rs') }}
       - name: fetch llama.cpp
         if: steps.gate.outputs.run == 'true'
-        run: sh scripts/fetch-llama.sh
+        run: cargo xtask fetch-llama
       - name: fetch embedding model
         if: steps.gate.outputs.run == 'true'
         run: |
-          path="$(sh scripts/fetch-test-model.sh embed)"
+          path="$(cargo xtask fetch-test-model embed)"
           echo "TROUPEKIT_TEST_EMBED_GGUF=$path" >> "$GITHUB_ENV"
       - name: embed test
         if: steps.gate.outputs.run == 'true'
-        run: cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
+        shell: bash
+        run: cargo xtask no-warnings cargo test -p troupekit-local --features llama,embed --locked --test main -- --exact llama::pooled_embedding_gguf_gives_meaningful_vectors
+      - name: check the llama examples
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: cargo xtask no-warnings cargo check --locked -p troupekit --features llama,knowledge --examples
 
   cipher:
     name: cipher ${{ matrix.feature }}
@@ -188,7 +207,8 @@ jobs:
         if: matrix.feature == 'sqlcipher-system'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: test
-        run: cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
+        shell: bash
+        run: cargo xtask no-warnings cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
 
   cipher-build:
     name: cipher-build ${{ matrix.target }}
@@ -221,7 +241,8 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build
-        run: cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
+        shell: bash
+        run: cargo xtask no-warnings cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
 
   macos:
     name: macos
@@ -245,31 +266,35 @@ jobs:
           rustup target add aarch64-apple-ios
       - name: build workspace
         if: ${{ !cancelled() }}
-        run: cargo build --workspace --locked
+        shell: bash
+        run: cargo xtask no-warnings cargo build --workspace --locked
       - name: build workspace for ios
         if: ${{ !cancelled() }}
-        run: cargo build --workspace --exclude troupekit-cli --exclude troupekit-py --locked --target aarch64-apple-ios
+        shell: bash
+        run: cargo xtask no-warnings cargo build --workspace --exclude troupekit-cli --exclude troupekit-py --exclude xtask --locked --target aarch64-apple-ios
       - name: build ios without the TLS stack
         if: ${{ !cancelled() }}
-        run: cargo build -p troupekit --no-default-features --features sqlite --locked --target aarch64-apple-ios
+        shell: bash
+        run: cargo xtask no-warnings cargo build -p troupekit --no-default-features --features sqlite --locked --target aarch64-apple-ios
       - name: cipher build for ios
         if: ${{ !cancelled() }}
-        run: cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target aarch64-apple-ios
+        shell: bash
+        run: cargo xtask no-warnings cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target aarch64-apple-ios
       - name: boundary
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
-        run: sh scripts/check-boundary.sh
+        run: cargo xtask check-boundary
       - name: size report prints every row
         if: ${{ !cancelled() }}
         shell: bash
-        run: test "$(sh scripts/size-report.sh --dry-run | grep -c '^build ')" = 6
+        run: test "$(cargo xtask size-report --dry-run | grep -c '^build ')" = 6
       - name: test changed crates
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
         run: |
           set +e
-          pkgs="$(sh scripts/changed-crates.sh "origin/$BASE")"
+          pkgs="$(cargo xtask changed-crates "$BASE")"
           code=$?
           set -e
           if [ "$code" -eq 3 ]; then
@@ -277,15 +302,33 @@ jobs:
             exit 0
           fi
           if [ "$code" -ne 0 ]; then
-            echo "changed-crates.sh failed with exit $code"
+            echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked $pkgs
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
           TROUPEKIT_E2E_RUNS: "100"
-        run: cargo test --workspace --locked
+        shell: bash
+        run: cargo xtask no-warnings cargo test --workspace --locked
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-clippy-${{ hashFiles('Cargo.lock') }}
+      - name: clippy component
+        run: rustup component add clippy
+      - name: clippy
+        shell: bash
+        run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
   deny:
     runs-on: ubuntu-latest
@@ -357,7 +400,7 @@ jobs:
               continue
             fi
             if ! cmp -s "$generated" "$checked"; then
-              echo "::error file=$checked::stale: regenerate with scripts/build-xcframework.sh or scripts/build-aar.sh"
+              echo "::error file=$checked::stale: regenerate with cargo xtask build-xcframework or cargo xtask build-aar"
               diff -u "$checked" "$generated" | head -n 200 || true
               status=1
             fi
@@ -434,7 +477,7 @@ jobs:
           set -euo pipefail
           test -f bindings/kotlin/gradle/verification-metadata.xml
           rustup target add aarch64-linux-android x86_64-linux-android
-          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh scripts/build-aar.sh --emulator
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask build-aar --emulator
       - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 34
@@ -455,7 +498,7 @@ jobs:
       - name: build the XCFramework and the Swift bindings
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          sh scripts/build-xcframework.sh
+          cargo xtask build-xcframework
       - name: Swift contract runner
         run: swift test
 
@@ -474,11 +517,11 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          sh scripts/build-xcframework.sh
+          cargo xtask build-xcframework
           cargo build -p troupekit-ffi --release --locked
           kotlin=bindings/kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt
           test -f "$kotlin"
-          sh scripts/build-wheel.sh dist
+          cargo xtask build-wheel dist
           python3 -m venv bench-venv
           bench-venv/bin/python -m pip install --quiet dist/troupekit-*-abi3-*.whl
           cargo build -p troupekit-ffi --example overhead --release --locked
@@ -546,7 +589,7 @@ jobs:
           export AR_aarch64_linux_android="$bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android26-clang"
           test -x "$CC_aarch64_linux_android"
-          sh scripts/size-report.sh --label=runner | tee size.md
+          cargo xtask size-report --label=runner | tee size.md
           test "$(grep -c '| runner |$' size.md)" = 6
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
@@ -596,7 +639,7 @@ jobs:
         env:
           PYTHON: ${{ matrix.python }}
           WHEEL_COMPAT: ${{ matrix.compat }}
-        run: sh scripts/build-wheel.sh dist
+        run: cargo xtask build-wheel dist
       - name: pip install and end-to-end test
         shell: bash
         run: |
@@ -660,4 +703,53 @@ jobs:
       - name: full suite
         env:
           TROUPEKIT_E2E_RUNS: "100"
-        run: cargo test --workspace --locked
+        shell: bash
+        run: cargo xtask no-warnings cargo test --workspace --locked
+
+  publish-dry-run:
+    name: publish dry run
+    if: ${{ startsWith(github.head_ref, 'release/') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-publish-${{ hashFiles('Cargo.lock') }}
+      - name: stable toolchain with workspace publish
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: dry run
+        run: cargo publish --workspace --dry-run --locked
+      - name: changelog has this version
+        shell: bash
+        run: |
+          ver="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "troupekit") | .version')"
+          grep -qF "## [$ver]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $ver"; exit 1; }
+
+  semver:
+    name: semver
+    if: ${{ startsWith(github.head_ref, 'release/') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: baseline tag
+        id: baseline
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          tag="$(git describe --tags --abbrev=0 --match 'v*' "origin/$BASE")"
+          echo "baseline: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239
+        with:
+          baseline-rev: ${{ steps.baseline.outputs.tag }}
+          exclude: troupekit-cli,troupekit-macros,xtask
+          feature-group: default-features

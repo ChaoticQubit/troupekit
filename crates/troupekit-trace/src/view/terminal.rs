@@ -61,42 +61,59 @@ impl TermOptions {
     }
 }
 
-/// Renders a span tree as text: a header line, the tree with category,
-/// status, duration and fields, a blank line, then one timeline row per
-/// span. Control characters in traced text print as `\xNN`.
+/// Renders a span tree as text: a header line, a `partial` line when the
+/// writer or the reader stopped early, the tree with category, status,
+/// duration and fields, a blank line, then one timeline row per span.
+/// A file with several sessions gets a combined header. Control
+/// characters in traced text print as `\xNN`.
 pub fn render_terminal(tree: &SpanTree, options: &TermOptions) -> String {
     let rows = visible_rows(tree, options.only);
     let mut out = String::new();
     let name = escape(tree.name().unwrap_or("-"));
-    let _ = writeln!(
-        out,
-        "trace {name} {}",
-        escape(tree.trace_id().unwrap_or("-"))
-    );
-    let tree_rows = rows
-        .iter()
-        .map(|&(index, depth)| tree_row(tree.node(index), depth, options.color));
-    push_capped(&mut out, tree_rows, options.max_rows);
+    let id = escape(tree.trace_id().unwrap_or("-"));
+    if tree.sessions() > 1 {
+        let _ = writeln!(
+            out,
+            "trace combined {} sessions, last {name} {id}",
+            tree.sessions()
+        );
+    } else {
+        let _ = writeln!(out, "trace {name} {id}");
+    }
+    if tree.truncated() {
+        out.push_str("partial: the writer stopped at its byte limit\n");
+    }
+    if tree.record_limit_hit() || tree.bytes_limit_hit() {
+        out.push_str("partial: the reader stopped at its limit\n");
+    }
+    push_capped(&mut out, rows.iter(), options.max_rows, |&(index, depth)| {
+        tree_row(tree.node(index), depth, options.color)
+    });
     out.push('\n');
     let spans = rows
         .iter()
         .filter(|&&(index, _)| tree.node(index).kind() == NodeKind::Span);
-    let bars = spans.map(|&(index, depth)| timeline_row(tree, tree.node(index), depth, options));
-    push_capped(&mut out, bars, options.max_rows);
+    push_capped(&mut out, spans, options.max_rows, |&(index, depth)| {
+        timeline_row(tree, tree.node(index), depth, options)
+    });
     assert!(out.bytes().all(|b| b >= 0x20 || b == b'\n' || b == 0x1b));
     out
 }
 
-fn push_capped(out: &mut String, rows: impl Iterator<Item = String>, max_rows: usize) {
-    let mut hidden = 0usize;
-    for (count, row) in rows.enumerate() {
-        if count < max_rows {
-            out.push_str(&row);
-            out.push('\n');
-        } else {
-            hidden += 1;
-        }
+/// Writes the first `max_rows` items formatted by `format`, then counts the
+/// rest without formatting them into one `... N more` line.
+/// Input: output, items, the cap and the formatter. Output: none.
+fn push_capped<T>(
+    out: &mut String,
+    mut items: impl Iterator<Item = T>,
+    max_rows: usize,
+    format: impl Fn(T) -> String,
+) {
+    for item in items.by_ref().take(max_rows) {
+        out.push_str(&format(item));
+        out.push('\n');
     }
+    let hidden = items.count();
     if hidden > 0 {
         let _ = writeln!(out, "... {hidden} more");
     }
@@ -148,11 +165,19 @@ fn timeline_row(tree: &SpanTree, node: &Node, depth: usize, options: &TermOption
     };
     let begin = column(node.start_us()).min(bar_chars - 1);
     let end = column(node.end_us().unwrap_or(last)).clamp(begin + 1, bar_chars);
-    let label: String = (indent(depth) + &escape(node.name()))
-        .chars()
-        .take(LABEL_CHARS)
-        .collect();
-    let mut row = format!("{label:<LABEL_CHARS$} |{}", " ".repeat(begin));
+    let mut label = String::new();
+    let mut columns = 0usize;
+    for ch in (indent(depth) + &escape(node.name())).chars() {
+        let width = char_width(ch);
+        if columns + width > LABEL_CHARS {
+            break;
+        }
+        columns += width;
+        label.push(ch);
+    }
+    assert!(columns <= LABEL_CHARS);
+    let pad = " ".repeat(LABEL_CHARS - columns);
+    let mut row = format!("{label}{pad} |{}", " ".repeat(begin));
     paint(
         &mut row,
         &"#".repeat(end - begin),
@@ -161,6 +186,30 @@ fn timeline_row(tree: &SpanTree, node: &Node, depth: usize, options: &TermOption
     );
     let _ = write!(row, "{}|", " ".repeat(bar_chars - end));
     row
+}
+
+/// Returns the terminal columns `ch` takes: 0 for combining marks and
+/// zero-width characters, 2 for East Asian wide and fullwidth characters
+/// and common emoji, 1 for the rest. Input: a char. Output: 0, 1 or 2.
+fn char_width(ch: char) -> usize {
+    match u32::from(ch) {
+        0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
 }
 
 fn status(node: &Node) -> (&'static str, &'static str) {
@@ -229,4 +278,29 @@ pub(crate) fn escape(text: &str) -> String {
     }
     assert!(!out.chars().any(char::is_control));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn row_cap_formats_only_the_shown_rows() {
+        let formatted = Cell::new(0usize);
+        let mut out = String::new();
+        push_capped(&mut out, 0..20_000, 3, |i: i32| {
+            formatted.set(formatted.get() + 1);
+            i.to_string()
+        });
+        assert_eq!(formatted.get(), 3);
+        assert_eq!(out, "0\n1\n2\n... 19997 more\n");
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('\u{51e6}'), 2);
+        assert_eq!(char_width('\u{0301}'), 0);
+    }
 }

@@ -2,6 +2,11 @@
 //! No I/O lives here: providers, tools and hosts build on these types.
 //! Storage is a set of async traits with in-memory versions for tests.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 pub mod clock;
 pub mod error;
 pub mod event;

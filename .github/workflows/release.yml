@@ -1,0 +1,299 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: tag object
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          echo "COMMIT=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_ENV"
+      - name: tag is on main
+        run: git merge-base --is-ancestor "$COMMIT" origin/main
+      - name: tag matches every published crate
+        shell: bash
+        run: |
+          want="${TAG#v}"
+          cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.publish == null) | "\(.name) \(.version)"' > versions.txt
+          test -s versions.txt
+          bad="$(awk -v v="$want" '$2 != v' versions.txt)"
+          if [ -n "$bad" ]; then
+            echo "tag $TAG does not match these crate versions:"
+            echo "$bad"
+            exit 1
+          fi
+      - name: homepage is live
+        shell: bash
+        run: |
+          url="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '[.packages[] | select(.publish == null) | .homepage // ""] | unique | .[]')"
+          if [ "$(printf '%s\n' "$url" | wc -l)" -ne 1 ]; then
+            echo "published crates do not share one homepage:"
+            printf '%s\n' "$url"
+            exit 1
+          fi
+          if [ -z "$url" ]; then
+            echo "no homepage set; nothing to check"
+            exit 0
+          fi
+          curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null "$url"
+      - name: release PR checks passed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          head="$(gh api "repos/$REPO/commits/$COMMIT/pulls" \
+            | jq -r --arg c "$COMMIT" '[.[] | select(.base.ref == "main" and (.head.ref | startswith("release/")) and .merge_commit_sha == $c)][0].head.sha // ""')"
+          if [ -z "$head" ]; then
+            echo "$TAG is not the merge commit of a release/* PR into main"
+            exit 1
+          fi
+          gh api --paginate "repos/$REPO/commits/$head/check-runs" \
+            --jq '.check_runs[] | "\(.conclusion)\t\(.name)"' > checks.tsv
+          failed="$(awk -F '\t' '$1 != "success" && $1 != "skipped" && $1 != "neutral" { print $2 }' checks.tsv)"
+          if [ -n "$failed" ]; then
+            echo "release PR checks not green on $head:"
+            echo "$failed"
+            exit 1
+          fi
+          missing=""
+          for want in "full ubuntu-latest" "publish dry run" "semver"; do
+            awk -F '\t' -v n="$want" '$1 == "success" && $2 == n { found = 1 } END { exit !found }' checks.tsv \
+              || missing="$missing, $want"
+          done
+          if [ -n "$missing" ]; then
+            echo "release PR checks missing or not passed on $head:${missing#,}"
+            exit 1
+          fi
+      - name: signed tag
+        if: ${{ hashFiles('.github/allowed_signers') != '' }}
+        run: git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAG"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deny-cache
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-cargo-deny-0.22.1
+      - name: install cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version 0.22.1 --locked
+      - name: cargo deny
+        run: cargo deny check
+
+  cli:
+    name: cli ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            archive: tgz
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            archive: tgz
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            archive: zip
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            archive: tgz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - name: build
+        run: cargo build --release --locked -p troupekit-cli --target ${{ matrix.target }}
+      - name: archive
+        id: archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          dir="target/$TARGET/release"
+          name="troupekit-cli-$TARGET-$TAG.$ARCHIVE"
+          if [ "$ARCHIVE" = zip ]; then
+            (cd "$dir" && 7z a "$GITHUB_WORKSPACE/$name" troupekit.exe)
+          else
+            tar -czf "$name" -C "$dir" troupekit
+          fi
+          test -s "$name"
+          echo "path=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ steps.archive.outputs.path }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cli-${{ matrix.target }}
+          path: ${{ steps.archive.outputs.path }}
+          if-no-files-found: error
+
+  sbom:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: cyclonedx-cache
+        with:
+          path: ~/.cargo/bin/cargo-cyclonedx
+          key: ${{ runner.os }}-cargo-cyclonedx-0.5.10
+      - name: install cargo-cyclonedx
+        if: steps.cyclonedx-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
+      - name: sbom
+        id: sbom
+        shell: bash
+        run: |
+          cargo cyclonedx --format json --spec-version 1.5
+          name="troupekit-sbom-$TAG.tar.gz"
+          find crates -name '*.cdx.json' > boms.txt
+          test -s boms.txt
+          tar -czf "$name" -T boms.txt
+          echo "path=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ steps.sbom.outputs.path }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sbom
+          path: ${{ steps.sbom.outputs.path }}
+          if-no-files-found: error
+
+  crates:
+    needs: [verify, cli, sbom]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_TOKEN: ${{ secrets.CRATES_IO_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: first publish with a token
+        if: ${{ env.HAS_TOKEN == 'true' }}
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
+        with:
+          command: release
+          version: 0.4.3
+          token: ${{ secrets.CRATES_IO_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: publish with trusted publishing
+        if: ${{ env.HAS_TOKEN != 'true' }}
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
+        with:
+          command: release
+          version: 0.4.3
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: every crate is on crates.io
+        shell: bash
+        run: |
+          want="${TAG#v}"
+          cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.publish == null) | .name' > crates.txt
+          test -s crates.txt
+          missing=""
+          while read -r name; do
+            code="$(curl --proto '=https' --tlsv1.2 -s -o /dev/null -w '%{http_code}' \
+              -A 'troupekit-release (https://github.com/ChaoticQubit/troupekit)' \
+              "https://crates.io/api/v1/crates/$name/$want")"
+            if [ "$code" != 200 ]; then missing="$missing $name"; fi
+            sleep 1
+          done < crates.txt
+          if [ -n "$missing" ]; then
+            echo "not on crates.io at $want:$missing"
+            exit 1
+          fi
+
+  github-release:
+    needs: crates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -ge 5
+      - name: notes
+        shell: bash
+        run: |
+          want="${TAG#v}"
+          log=CHANGELOG.md
+          : > notes.md
+          if [ -f "$log" ]; then
+            awk -v v="$want" '
+              /^## / { if (on) exit; if (index($0, "[" v "]")) { on = 1; next } }
+              on { print }
+            ' "$log" > notes.md
+          fi
+      - name: create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -s notes.md ]; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md dist/*
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes dist/*
+          fi
+
+  docs:
+    needs: crates
+    runs-on: ubuntu-latest
+    steps:
+      - name: docs site
+        run: echo "docs-01 adds the mdBook build, the PDF and the Pages deploy for $TAG here"

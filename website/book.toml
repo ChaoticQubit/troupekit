@@ -1,0 +1,18 @@
+[book]
+title = "Troupekit: Rust framework for LLM agents"
+description = "Troupekit is an open-source Rust framework for LLM agents that run inside your own program, with tools, memory, document search and graph workflows that survive a restart."
+language = "en"
+src = "build/src"
+
+[build]
+build-dir = "build/html"
+create-missing = false
+
+[output.html]
+default-theme = "rust-dark"
+preferred-dark-theme = "rust-dark"
+smart-punctuation = false
+additional-css = ["assets/rust-dark.css"]
+additional-js = ["assets/troupekit.js"]
+git-repository-url = "https://github.com/ChaoticQubit/troupekit"
+site-url = "https://chaoticqubit.github.io/troupekit/"

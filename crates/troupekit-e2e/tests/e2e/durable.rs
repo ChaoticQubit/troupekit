@@ -16,7 +16,10 @@ const LOCAL: &str = "E2E_DURABLE_LOCAL";
 /// Input: the agent and the GGUF. Output: the agent.
 #[cfg(feature = "local")]
 fn local_draft(agent: Agent, path: PathBuf) -> Agent {
-    agent.max_tokens(48).local(path)
+    agent
+        .max_tokens(crate::harness::LOCAL_MAX_TOKENS)
+        .local(path)
+        .local_settings(crate::harness::greedy())
 }
 
 /// Without feature `local` no worker is started with `E2E_DURABLE_LOCAL`.
@@ -128,7 +131,7 @@ async fn killed_local_graph_resumes_in_a_new_process() {
     if !crate::harness::ready(
         "gguf",
         path.is_some(),
-        "TROUPEKIT_TEST_GGUF is not set: run scripts/fetch-test-model.sh",
+        "TROUPEKIT_TEST_GGUF is not set: run cargo xtask fetch-test-model",
     ) {
         return row.skip();
     }

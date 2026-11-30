@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add aarch64-linux-android x86_64-linux-android
-          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh scripts/build-aar.sh --emulator
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask build-aar --emulator
       - name: start an x86_64 emulator with the SDK tools
         shell: bash
         timeout-minutes: 20
@@ -194,7 +194,7 @@ jobs:
       - name: build the XCFramework
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          sh scripts/build-xcframework.sh
+          cargo xtask build-xcframework
       - name: build the demo app and its UI tests
         run: |
           set -euo pipefail
