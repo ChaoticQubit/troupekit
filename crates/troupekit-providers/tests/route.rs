@@ -1721,3 +1721,133 @@ async fn a_call_cancelled_during_its_spend_write_is_written_once() {
         "the committed write is not written again"
     );
 }
+
+/// A spend ledger whose read number `gate` (from 0) says it has started
+/// and waits until released, as a slow database read.
+struct GatedRead {
+    gate: usize,
+    total: Mutex<u64>,
+    reads: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl GatedRead {
+    fn at(gate: usize) -> Arc<GatedRead> {
+        Arc::new(GatedRead {
+            gate,
+            total: Mutex::new(0),
+            reads: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn total(&self) -> u64 {
+        *self.total.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for GatedRead {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == self.gate {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(self.total())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+/// A remote model whose first call says it has started and waits until
+/// released; every call answers "cloud" at `cost`.
+struct GatedCloud {
+    cost: u64,
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl GatedCloud {
+    fn costing(cost: u64) -> Arc<GatedCloud> {
+        Arc::new(GatedCloud {
+            cost,
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Model for GatedCloud {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(answer("cloud", self.cost))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+fn gated_pair(ledger: Arc<GatedRead>, cloud: Arc<GatedCloud>) -> RoutedModel {
+    let (local, _) = scripted("local", vec![Step::Reply(0), Step::Reply(0)]);
+    RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, Price::FREE)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_charge_settled_during_a_spend_read_is_written_without_another_request() {
+    let ledger = GatedRead::at(2);
+    let cloud = GatedCloud::costing(600_000);
+    let model = gated_pair(ledger.clone(), cloud.clone());
+    let remote = model.view(RouteTags::default());
+    let remote = tokio::spawn(async move { remote.complete(&req()).await });
+    cloud.entered.notified().await;
+    let small = model.view(RouteTags::default().with_tier("small"));
+    let small = tokio::spawn(async move { small.complete(&req()).await });
+    ledger.entered.notified().await;
+    cloud.release.notify_one();
+    let wait = std::time::Duration::from_secs(5);
+    let reply = tokio::time::timeout(wait, remote)
+        .await
+        .expect("the remote call returns while a read holds the ledger")
+        .unwrap()
+        .unwrap();
+    assert_eq!(text(&reply), "cloud");
+    ledger.release.notify_one();
+    assert_eq!(text(&small.await.unwrap().unwrap()), "local");
+    for _ in 0..500 {
+        if ledger.total() == 600_000 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        ledger.total(),
+        600_000,
+        "the parked charge is written once the read ends, with no other request"
+    );
+}

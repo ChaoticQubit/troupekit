@@ -7,6 +7,7 @@ use crate::model::{FailedCall, Model};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
@@ -52,6 +53,7 @@ struct Shared {
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
     ledger_io: Arc<tokio::sync::Mutex<()>>,
+    drain_waiting: AtomicBool,
     clock: Arc<dyn Clock>,
 }
 
@@ -197,6 +199,7 @@ impl RoutedModelBuilder {
             reserved: Mutex::new(0),
             admit: tokio::sync::Mutex::new(()),
             ledger_io: Arc::new(tokio::sync::Mutex::new(())),
+            drain_waiting: AtomicBool::new(false),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -411,17 +414,29 @@ impl RoutedModel {
         drop(held);
     }
 
-    /// Writes every parked total to the ledger under the ledger lock, and
-    /// returns at once while a write or a read holds it. The writes run in
-    /// their own task, so a cancelled caller never leaves a written amount
-    /// parked to be written again. Output: none.
+    /// Writes every parked total to the ledger under the ledger lock. The
+    /// writes run in their own task, so a cancelled caller never leaves a
+    /// written amount parked to be written again. While a write or a read
+    /// holds the lock it returns at once and leaves one task waiting for
+    /// the lock to write, so parked spend never waits for another request.
     async fn flush(&self) {
-        let Ok(busy) = Arc::clone(&self.shared.ledger_io).try_lock_owned() else {
+        let lock = Arc::clone(&self.shared.ledger_io);
+        let held = lock.clone().try_lock_owned().ok();
+        let waits = held.is_none();
+        if waits && self.shared.drain_waiting.swap(true, Ordering::SeqCst) {
             return;
-        };
+        }
         let shared = Arc::clone(&self.shared);
         let scope = troupekit_trace::current();
         let write = tokio::spawn(async move {
+            let busy = match held {
+                Some(busy) => busy,
+                None => {
+                    let busy = lock.lock_owned().await;
+                    shared.drain_waiting.store(false, Ordering::SeqCst);
+                    busy
+                }
+            };
             let parked = write_parked(&shared);
             match scope {
                 Some(scope) => scope.in_scope(parked).await,
@@ -429,6 +444,9 @@ impl RoutedModel {
             }
             drop(busy);
         });
+        if waits {
+            return;
+        }
         if let Err(e) = write.await {
             if e.is_panic() {
                 std::panic::resume_unwind(e.into_panic());
