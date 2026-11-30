@@ -130,7 +130,7 @@ async fn persona_file_runs_on_the_device() {
     .expect("instructions");
     let built = Agent::from_toml_file(dir.path().join("librarian.toml"))
         .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
-        .max_tokens(48)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
         .private(true)
         .build()

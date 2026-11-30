@@ -150,7 +150,7 @@ async fn local_stream_delivers_deltas() {
     };
     let built = Agent::new("pocket")
         .instructions("Reply with one short greeting.")
-        .max_tokens(32)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
         .build()
         .await
@@ -374,7 +374,7 @@ async fn toml_agent_returns_typed_output_on_the_device() {
     };
     let outcome = Agent::from_toml(PLACE_TOML)
         .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
-        .max_tokens(200)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .local(path)
         .private(true)
         .run_with("What is the capital of France?")
