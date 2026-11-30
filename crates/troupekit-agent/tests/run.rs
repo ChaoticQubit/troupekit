@@ -1408,7 +1408,10 @@ async fn checkpoint_without_retries_still_loads() {
         .unwrap();
     let mut cp = run.checkpoint();
     let state = cp.state.as_object_mut().unwrap();
-    assert!(state.remove("retries").is_some());
+    assert!(
+        state.remove("retries").is_none(),
+        "a run that never retried saves no count"
+    );
     let old = AgentRun::from_checkpoint(&cp).unwrap();
     assert_eq!(old.retries(), 0);
     assert_eq!(old.run_id(), run.run_id());

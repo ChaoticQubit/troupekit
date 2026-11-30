@@ -121,7 +121,7 @@ pub struct AgentRun {
     usage: Usage,
     seq: u64,
     steps: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     retries: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_at_ms: Option<i64>,
@@ -129,6 +129,13 @@ pub struct AgentRun {
     trace: Option<SavedTrace>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_failed: bool,
+}
+
+/// Tells serde to leave a zero retry count out of the checkpoint, so a
+/// run that never retried saves the same state as before the count.
+/// Input: the count. Output: whether it is zero.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl AgentRun {
