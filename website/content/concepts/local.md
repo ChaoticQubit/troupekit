@@ -119,4 +119,4 @@ A tier is a label for a kind of task, such as `small` or `large`. `.tier(name)` 
 The network and device rules need to know the state of the machine. Your app knows it best, so it can keep a `NetworkState` handle and pass it with `.network(state)`. Without one, a passive probe infers the network state from network errors. In the same way, `.device(state)` reads battery and thermal state from a `DeviceState` handle; without it both are unknown and the device rules are skipped.
 
 > [!NOTE]
-> Adapters for the on-device models that Apple and Android ship are in 0.4, in the bindings: `AppleFoundationModel` in the Swift `TroupekitApple` library and `OnDeviceModel` (LiteRT-LM) in the Kotlin `troupekit-android` library. A Rust program cannot use them.
+> Adapters for on-device models are in 0.4, in the bindings: `AppleFoundationModel` in the Swift `TroupekitApple` library and `OnDeviceModel` in the Kotlin `troupekit-android` library, which loads a LiteRT-LM model file that your app supplies. A Rust program cannot use them.

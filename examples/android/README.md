@@ -4,8 +4,8 @@ A support agent built on troupekit with platform Android views: it answers from 
 
 ## Run it
 
-1. Build the AAR once: `cargo xtask build-aar` from the repository root.
-2. Start an emulator or connect a device, API 26 or newer.
+1. Build the AAR once from the repository root: `cargo xtask build-aar` for an arm64 device or emulator, or `cargo xtask build-aar --emulator` to add x86_64 for an x86_64 emulator.
+2. Start an emulator or connect a device, API 26 or newer, whose ABI the AAR includes.
 3. In `examples/android`: `./gradlew :app:installDebug`.
 
 End-to-end tests: build the AAR with `cargo xtask build-aar --emulator` for an x86_64 emulator, then `./gradlew :e2e:connectedAndroidTest`. They run from a separate test APK that drives the app through the accessibility tree. That way `am force-stop` of the app does not stop the test. They use a scripted model, so they need no model file and no network.

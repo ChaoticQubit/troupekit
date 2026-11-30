@@ -52,7 +52,7 @@ Everything below is in 0.4 today. The Rust crates are on crates.io; the Swift, K
 | Tracing | One call, `.tracing(true)`, records every model call, tool call and graph step as spans in a JSONL file. `troupekit trace` shows them in the terminal or as one HTML page. See [Tracing and budgets](concepts/tracing.md). |
 | Storage | Checkpoints, memory, blobs, a job queue and a usage ledger in memory or in one SQLite file, optionally encrypted with SQLCipher. |
 | Platforms | CI builds for Linux on x86_64 and aarch64, Windows, macOS, Android and iOS. See [Platform support](reference/platforms.md). |
-| Apps | Swift and Kotlin bindings for iOS and Android apps, Python bindings, and adapters for the on-device models that Apple and Android ship. Built from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`. |
+| Apps | Swift and Kotlin bindings for iOS and Android apps, Python bindings, and adapters for on-device models: Apple Foundation Models on iOS, and a LiteRT-LM model file your app supplies on Android. Built from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`. |
 
 > [!NOTE]
 > Laws (`.bend` files) are checked, stored and traced in 0.4, but a run does not prove them yet; that arrives in 0.7.

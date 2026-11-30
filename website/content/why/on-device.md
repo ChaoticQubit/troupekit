@@ -19,7 +19,7 @@ A hosted model needs the network, costs money per token and sees your text. A sm
 
 - A 135M-parameter model is good for short, simple tasks, and it is weak at tool calls. The end-to-end test of a local tool call runs on a larger test model, Qwen3 0.6B.
 - `.private(true)` also refuses network tools at `build`: `web_fetch`, `web_search`, HTTP tools, hosted tools and tools that report `uses_network`. A tool you write counts as local unless its `Tool` impl returns `true` from `uses_network`; a `#[tool]` fn always counts as local.
-- The adapters for the on-device models that Apple and Android ship live in the Swift and Kotlin bindings, so a Rust program cannot use them.
+- The on-device model adapters live in the Swift and Kotlin bindings, so a Rust program cannot use them: Apple Foundation Models on iOS, and on Android a LiteRT-LM model file that your app supplies.
 
 ## Proof
 
