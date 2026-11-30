@@ -123,7 +123,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | ADK-Rust 2.3.0 | Troupekit 0.4 |
 |---|---|---|
-| Durability | Graph agents with `SqliteCheckpointer`; at-least-once per super-step | Any agent or graph, checkpointed after every step once checkpoints use `Storage::sqlite`; one step repeats at most |
+| Durability | Graph agents with `SqliteCheckpointer`; at-least-once per super-step | Any agent or graph, checkpointed after every step once checkpoints use `Storage::sqlite`; a crash repeats the interrupted step, including every tool call or parallel branch in it |
 | Spend limits | `TeamBudget` in tokens and millionths of a USD, for team runs | USD per call, per run and per period, when you set them, on any agent or graph |
 | Tracing | `adk-telemetry` with OpenTelemetry and an SQLite span export ([telemetry.md](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/observability/telemetry.md#L3)) | Own tracer, JSONL and an HTML viewer |
 | Evals | `adk-eval`: trajectory, rubric, LLM judge and A/B, with CI output ([README](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/README.md#L257)) | Evals on the persona, checked on every run; an eval harness is planned for 0.7 |

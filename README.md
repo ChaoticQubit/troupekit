@@ -121,7 +121,7 @@ Features of the `troupekit` crate:
 
 ## Supported Rust
 
-Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `troupekit-cli` and the binding crates `troupekit-ffi-core`, `troupekit-ffi` and `troupekit-py`; 1.85 or newer for the other crates.
+Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `troupekit-cli` and the binding crates `troupekit-ffi-core`, `troupekit-ffi` and `troupekit-py`; 1.85 or newer for the other crates on crates.io.
 
 ## Status and roadmap
 
