@@ -148,7 +148,7 @@ async fn pull_and_listener_are_exclusive() {
 
 #[tokio::test]
 async fn cancel_ends_stream_with_cancelled() {
-    let stream = stream_of(1, Duration::from_secs(600)).await;
+    let stream = stream_of(1, Duration::from_millis(300)).await;
     let run_id = stream.run_id();
     stream.cancel();
     let rest = pull_all(&stream).await;

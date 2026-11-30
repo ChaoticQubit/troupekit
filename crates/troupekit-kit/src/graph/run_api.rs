@@ -1,5 +1,5 @@
 use super::{input_state, BuiltGraph, Graph, GraphReport};
-use crate::built::{Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
+use crate::built::{Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
 use crate::error::KitError;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -82,7 +82,7 @@ impl BuiltGraph {
                     return Ok(Progress::Pending { run_id });
                 }
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS).await;
+                    super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS, &Cancel::default()).await;
                 }
                 GraphOutcome::Waiting(reason) => return Err(KitError::Paused { run_id, reason }),
                 GraphOutcome::Failed(reason) => {
@@ -138,9 +138,11 @@ impl BuiltGraph {
         };
         store.save(run.checkpoint()).await?;
         let graph = self.clone();
-        let task = async move { graph.finish(&io, &mut run, store.as_ref()).await };
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
+        let task = async move { graph.finish(&io, &mut run, store.as_ref(), &stop).await };
         assert_eq!(queue.dropped(), 0);
-        Ok(RunStream::spawn(run_id, queue, task))
+        Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
 
     async fn load(&self, run_id: RunId) -> Result<GraphRun, KitError> {

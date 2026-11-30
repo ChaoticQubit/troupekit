@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::Discard;
+use crate::built::{Cancel, Discard};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::storage::Storage;
@@ -669,7 +669,7 @@ impl BuiltGraph {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
-        self.finish(&self.inner.io, &mut run, store.as_ref()).await
+        self.finish(&self.inner.io, &mut run, store.as_ref(), &Cancel::default()).await
     }
 
     /// Continues graph run `run_id` from its latest checkpoint and returns
@@ -706,7 +706,7 @@ impl BuiltGraph {
         }
         run.tighten(&inner.limits);
         Ok(self
-            .finish(&self.inner.io, &mut run, store.as_ref())
+            .finish(&self.inner.io, &mut run, store.as_ref(), &Cancel::default())
             .await?
             .output)
     }
@@ -730,6 +730,7 @@ impl BuiltGraph {
         io: &dyn GraphIo,
         run: &mut GraphRun,
         store: &dyn CheckpointStore,
+        cancel: &Cancel,
     ) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
@@ -740,15 +741,23 @@ impl BuiltGraph {
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
         for _ in 0..cap {
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             let before = run.steps();
             let outcome = run.step(io).await;
             if run.steps() != before {
                 store.save(run.checkpoint()).await.map_err(in_run)?;
             }
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS).await;
+                    if wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                        return Err(KitError::Cancelled { run_id });
+                    }
                 }
                 GraphOutcome::Waiting(reason) => {
                     return Err(KitError::Paused {
@@ -824,18 +833,21 @@ impl Tool for StepTool {
     }
 }
 
-async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64) {
+async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cancel) -> bool {
     assert!(chunk_ms > 0, "a wait chunk lasts some time");
     let first = at_ms.saturating_sub(clock.now_ms());
     let rounds = first.max(0) / chunk_ms + 2;
     for _ in 0..rounds {
         let left = at_ms.saturating_sub(clock.now_ms());
         if left <= 0 {
-            return;
+            return false;
         }
         let ms = u64::try_from(left.min(chunk_ms)).expect("left is positive");
-        tokio::time::sleep(Duration::from_millis(ms)).await;
+        if cancel.sleep(Duration::from_millis(ms)).await {
+            return true;
+        }
     }
+    false
 }
 
 fn step_name(id: &str) -> String {
@@ -918,10 +930,10 @@ mod tests {
     async fn retry_wait_reaches_a_deadline_past_one_chunk() {
         let clock = SystemClock;
         let at = clock.now_ms() + 25;
-        wait_until(&clock, at, 10).await;
+        wait_until(&clock, at, 10, &crate::built::Cancel::default()).await;
         assert!(clock.now_ms() >= at);
         let before = clock.now_ms();
-        wait_until(&clock, before - 1_000, 10).await;
+        wait_until(&clock, before - 1_000, 10, &crate::built::Cancel::default()).await;
         assert!(clock.now_ms() - before < 10);
     }
 }
