@@ -35,6 +35,14 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 | `troupekit-context` | `onnx`, the fastembed ONNX embedder | none |
 | `troupekit-core`, `troupekit-index`, `troupekit-trace`, `troupekit-macros`, `troupekit-cli` | none | none |
 
+## Binding crates
+
+| Crate | Features | Default |
+|---|---|---|
+| `troupekit-ffi-core` | `sqlite`, `reqwest`, `knowledge` | all three |
+| `troupekit-ffi` | `sqlite`, `reqwest`, `knowledge`, and `bindgen` for the `uniffi-bindgen` binary | `sqlite`, `reqwest`, `knowledge` |
+| `troupekit-py` | `sqlite`, `reqwest`, `knowledge` | all three |
+
 ## Build notes
 
 The default build needs a C compiler, for the bundled SQLite and for `aws-lc-sys` in the TLS stack. `llama` adds a C++ compiler and CMake; [Install](../install.md) has the details. `llama-vulkan` builds llama.cpp with its Vulkan backend.

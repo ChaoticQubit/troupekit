@@ -29,7 +29,7 @@ Not if the checkpoints are in SQLite. `BuiltAgent::resume(run_id)` and `BuiltGra
 
 ## Are API keys logged?
 
-No. A key never appears in `Debug` output or an error, and tracing scrubs secrets whether or not content is kept. See [Models and providers](concepts/models.md) and [Tracing and budgets](concepts/tracing.md).
+No. A key never appears in `Debug` output or an error, and tracing scrubs the agent's model API key from every span, whether or not content is kept. Other secrets, such as a key a tool reads or one held only by a custom model client, are not scrubbed, so keep content tracing off where they can show up. See [Models and providers](concepts/models.md) and [Tracing and budgets](concepts/tracing.md).
 
 ## Can a web page or document steer my agent?
 

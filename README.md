@@ -100,6 +100,9 @@ It has two commands. `troupekit ingest` builds a searchable index from a folder 
 | `troupekit-store-sqlite` | One SQLite file for checkpoints, memory logs, blobs, the job queue and the usage ledger; optional SQLCipher |
 | `troupekit-trace` | Zero-dependency trace spans, sinks and viewers |
 | `troupekit-cli` | The `troupekit` command: `troupekit ingest <dir>` builds a searchable index in one SQLite file, `troupekit trace <file>` shows a trace |
+| `troupekit-ffi-core` | Binding-neutral API: plain Rust handles, records and host traits that the binding crates translate |
+| `troupekit-ffi` | The UniFFI layer for the Swift and Kotlin bindings |
+| `troupekit-py` | The PyO3 layer for the Python bindings; built from source, not on crates.io |
 
 ## Feature flags
 
@@ -118,7 +121,7 @@ Features of the `troupekit` crate:
 
 ## Supported Rust
 
-Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite` and `troupekit-cli`; 1.85 or newer for the other crates.
+Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `troupekit-cli` and the binding crates `troupekit-ffi-core`, `troupekit-ffi` and `troupekit-py`; 1.85 or newer for the other crates.
 
 ## Status and roadmap
 

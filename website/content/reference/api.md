@@ -30,5 +30,7 @@ cargo doc --workspace --no-deps --open
 | `troupekit-local` | <https://docs.rs/troupekit-local> |
 | `troupekit-trace` | <https://docs.rs/troupekit-trace> |
 | `troupekit-cli` | <https://docs.rs/troupekit-cli> |
+| `troupekit-ffi-core` | <https://docs.rs/troupekit-ffi-core> |
+| `troupekit-ffi` | <https://docs.rs/troupekit-ffi> |
 
-Start with `troupekit` and its `prelude` module. You reach the engine crates through it, as `troupekit::agent`, `troupekit::core`, `troupekit::graph`, `troupekit::host`, `troupekit::providers` and `troupekit::trace`, plus `troupekit::context` with `knowledge` and `troupekit::local` with `local`.
+Start with `troupekit` and its `prelude` module. You reach the engine crates through it, as `troupekit::agent`, `troupekit::core`, `troupekit::graph`, `troupekit::host`, `troupekit::providers`, `troupekit::tools` and `troupekit::trace`, plus `troupekit::context` with `knowledge` and `troupekit::local` with `local`.

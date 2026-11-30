@@ -112,6 +112,10 @@ Version 0.4 is a workspace of nineteen crates, seventeen of them on crates.io. Y
 | `troupekit-local` | On-device models: the `LocalModel` trait, model catalog and llama.cpp. |
 | `troupekit-trace` | Zero-dependency trace spans, sinks and viewers. |
 | `troupekit-cli` | Command line: ingest a folder into a searchable index, and view traces. |
+| `troupekit-ffi-core` | Binding-neutral API that the Swift, Kotlin and Python bindings share. |
+| `troupekit-ffi` | The UniFFI layer for the Swift and Kotlin bindings. |
+| `troupekit-py` | The PyO3 layer for the Python bindings; built from source, not on crates.io. |
+| `troupekit-e2e` | End-to-end tests against real models; not on crates.io. |
 
 ## License
 

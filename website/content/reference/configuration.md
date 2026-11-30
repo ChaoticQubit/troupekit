@@ -102,7 +102,7 @@ search_usd_micros = 10000
 |---|---|
 | `[[vendor]]` | `id`, `name`, `protocol` (`anthropic`, `openai`, `gemini` or `openai_compatible`), `base_url`, `auth`, `price_source`, `quirks`, `search_usd_micros`, `open_models` |
 | `[[vendor.model]]` | `id`, `context_window`, `input_usd_micros_per_mtok`, `output_usd_micros_per_mtok`, `price_verified`, `long_context` |
-| `[[embedding]]` | `vendor`, `id`, `dims`, `input_usd_micros_per_mtok`, `price_verified` |
+| `[[embedding]]` | `vendor`, `id`, `dims`, `max_batch`, `input_usd_micros_per_mtok`, `price_verified` |
 
 Prices are in millionths of a dollar per million tokens.
 
