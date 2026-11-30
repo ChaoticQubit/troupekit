@@ -322,3 +322,26 @@ async fn host_model_with_host_transport_names_the_selector() {
     assert_eq!(err.code, ErrorCode::Config);
     assert!(err.message.contains("`host/scripted`"), "{err}");
 }
+
+#[tokio::test]
+async fn emulated_call_without_arguments_gets_the_repair() {
+    let model = scripted(
+        HostModelCaps::default(),
+        vec![
+            (vec![], reply(r#"{"tool": "add"}"#)),
+            (vec![], reply(r#"{"answer": "3"}"#)),
+        ],
+    );
+    let handle = agent(model.clone()).build().await.unwrap();
+    assert_eq!(handle.run("1 + 2".into()).await.unwrap(), "3");
+    let seen = model.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].messages.len(), seen[0].messages.len() + 2);
+    let count = seen[1].messages.len();
+    let refused = &seen[1].messages[count - 2];
+    assert_eq!(refused.role, "assistant");
+    assert_eq!(refused.text, r#"{"tool": "add"}"#);
+    let last = &seen[1].messages[count - 1];
+    assert_eq!(last.role, "user");
+    assert!(last.text.contains("not valid"), "{}", last.text);
+}

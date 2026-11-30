@@ -200,8 +200,10 @@ impl Drop for HostBody {
     }
 }
 
-/// Returns `scheme://authority` of `url` in lower case, or `None` for
-/// a URL without a scheme or with user info in its authority.
+/// Returns `scheme://authority` of `url` in lower case, with the
+/// scheme's default port (`https` 443, `http` 80) dropped so both
+/// spellings of one origin match; `None` for a URL without a scheme or
+/// with user info in its authority.
 pub(crate) fn origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -209,9 +211,16 @@ pub(crate) fn origin(url: &str) -> Option<String> {
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    Some(format!(
-        "{}://{}",
-        scheme.to_ascii_lowercase(),
-        authority.to_ascii_lowercase()
-    ))
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => Some(":443"),
+        "http" => Some(":80"),
+        _ => None,
+    };
+    let authority = match default.and_then(|port| authority.strip_suffix(port)) {
+        Some(host) if !host.is_empty() && (!host.contains(':') || host.ends_with(']')) => host,
+        _ => authority,
+    };
+    assert!(!authority.is_empty());
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
 }

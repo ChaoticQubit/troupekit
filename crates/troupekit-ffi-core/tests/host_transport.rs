@@ -3,7 +3,7 @@ use troupekit_ffi_core::{
     AgentBuilder, ErrorCode, HostError, HostHttpRequest, HostTransport, HttpSink,
 };
 
-struct Offline;
+pub(crate) struct Offline;
 
 impl HostTransport for Offline {
     fn send(&self, _request: HostHttpRequest, _sink: Arc<HttpSink>) -> Result<(), HostError> {
