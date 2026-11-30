@@ -2,7 +2,7 @@ use crate::catalog::Price;
 use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
-use crate::status::{bad_request, decode_error, status_error};
+use crate::status::{bad_request, decode_error, redacted_status_error};
 use crate::transport::{read_body, HttpRequest, Transport};
 use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
 use async_trait::async_trait;
@@ -201,15 +201,29 @@ impl HttpModel {
     }
 
     /// Builds the error for a non-success reply with this model's API key
-    /// replaced by `[redacted]`, since error bodies can echo the request.
-    /// Input: status, headers and body. Output: the error.
+    /// replaced by `[redacted]` before the detail is cut, since error
+    /// bodies can echo the request. Input: status, headers and body.
+    /// Output: the error.
     fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
-        let mut err = status_error(status, headers, body);
-        if let Some(key) = self.key.as_ref().map(Secret::expose).filter(|k| !k.is_empty()) {
-            err.message = err.message.replace(key, "[redacted]");
-            assert!(!err.message.contains(key) || "[redacted]".contains(key));
+        redacted_status_error(status, headers, body, self.exposed_key())
+    }
+
+    /// Replaces this model's API key with `[redacted]` in a failed call's
+    /// message, so no error leaving the HTTP paths, status or in-band,
+    /// carries the key. Input: the failed call. Output: the same, scrubbed.
+    fn redact_failed(&self, mut failed: FailedCall) -> FailedCall {
+        if let Some(key) = self.exposed_key() {
+            failed.error.message = failed.error.message.replace(key, "[redacted]");
+            assert!(!failed.error.message.contains(key) || "[redacted]".contains(key));
         }
-        err
+        failed
+    }
+
+    fn exposed_key(&self) -> Option<&str> {
+        self.key
+            .as_ref()
+            .map(Secret::expose)
+            .filter(|k| !k.is_empty())
     }
 
     fn prepare(&self, req: &CompletionRequest, stream: bool) -> Result<HttpRequest, ProviderError> {
@@ -251,7 +265,10 @@ impl Model for HttpModel {
     ) -> Result<CompletionResponse, FailedCall> {
         let mut span = self.http_span(false);
         let mut stats = HttpStats::default();
-        let result = span.instrument(self.complete_http(req, &mut stats)).await;
+        let result = span
+            .instrument(self.complete_http(req, &mut stats))
+            .await
+            .map_err(|failed| self.redact_failed(failed));
         stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
         result
     }
@@ -265,7 +282,8 @@ impl Model for HttpModel {
         let mut stats = HttpStats::default();
         let result = span
             .instrument(self.stream_http(req, on_delta, &mut stats))
-            .await;
+            .await
+            .map_err(|failed| self.redact_failed(failed));
         stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
         result
     }
