@@ -276,15 +276,19 @@ fn update(
         ));
     }
     let tag = last_tag(dir)?;
-    let before = match &tag {
-        Some(t) => t[1..].to_string(),
-        None => workspace_version(&capture(&mut git(dir, &["show", "HEAD:Cargo.toml"]))?),
-    };
-    let Some(before_num) = parse(&before) else {
+    let head = workspace_version(&capture(&mut git(dir, &["show", "HEAD:Cargo.toml"]))?);
+    let Some(head_num) = parse(&head) else {
         return Err(fail(
             1,
-            &format!("unreadable workspace version '{before}' at HEAD"),
+            &format!("unreadable workspace version '{head}' at HEAD"),
         ));
+    };
+    let (before, before_num) = match &tag {
+        Some(t) => (
+            t[1..].to_string(),
+            parse(&t[1..]).expect("last_tag returns a parsed tag"),
+        ),
+        None => (head.clone(), head_num),
     };
     let mut config =
         tempfile::NamedTempFile::new().map_err(|e| fail(1, &format!("temp config: {e}")))?;
@@ -345,6 +349,13 @@ fn update(
         return Err(fail(
             1,
             &format!("workspace version {before} -> {version} does not increase"),
+        ));
+    }
+    if version_num < head_num {
+        undo(dir, true);
+        return Err(fail(
+            1,
+            &format!("workspace version {version} is below {head} at HEAD"),
         ));
     }
     let changelog = std::fs::read_to_string(dir.join("CHANGELOG.md")).unwrap_or_default();
@@ -555,6 +566,46 @@ mod tests {
         assert_eq!(git_only("troupekit"), None);
         assert_eq!(config["workspace"]["git_only"].as_bool(), Some(true));
         assert_eq!(config["changelog"]["header"].as_str(), Some("h"));
+    }
+
+    /// A repository tagged `tag` whose HEAD workspace version is `head`,
+    /// updated by a fake release-plz that sets `out` and writes its
+    /// changelog section. Output: the update's result.
+    fn bounded(name: &str, tag: &str, head: &str, out: &str) -> Result<Option<String>, u8> {
+        let w = Work::new();
+        let fake = w.fake(
+            name,
+            &format!(
+                r#"sed -i.bak "s/{head}/{out}/" Cargo.toml && rm Cargo.toml.bak; printf "\n## [{out}] - 2026-12-01\n\n### Added\n\n- A feature\n" >> CHANGELOG.md"#
+            ),
+        );
+        let dir = w.repo(name);
+        tgit(&dir, &["tag", tag]);
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[workspace.package]\nversion = \"{head}\"\n"),
+        )
+        .unwrap();
+        tgit(&dir, &["commit", "-qam", "chore(release): set the version"]);
+        update(&dir, "release/0.4", &fake, &mut Vec::new())
+    }
+
+    #[test]
+    fn a_version_below_head_is_refused_even_above_the_tag() {
+        assert_eq!(bounded("below", "v0.3.2", "0.4.0", "0.3.3"), Err(1));
+    }
+
+    #[test]
+    fn a_version_equal_to_head_above_the_tag_is_allowed() {
+        assert_eq!(
+            bounded("equal", "v0.3.2", "0.4.0", "0.4.0"),
+            Ok(Some("release-update/0.4.0".into()))
+        );
+    }
+
+    #[test]
+    fn a_version_equal_to_the_tag_is_refused() {
+        assert_eq!(bounded("tagged", "v0.4.0", "0.4.0", "0.4.0"), Err(1));
     }
 
     #[test]

@@ -98,8 +98,10 @@ impl Online {
 }
 
 /// The run-wide spend cap, enforced by the framework itself: one SQLite
-/// usage ledger shared by every test and child process of a CI run, and
-/// a scope limit of 5 USD on that run's key plus 0.20 USD per agent run.
+/// usage ledger file shared by every test and child process of a CI run,
+/// and a scope limit of 5 USD on that run's key plus 0.20 USD per agent
+/// run. Every test in this process gets the same ledger value, so the
+/// framework's admission reservations hold across concurrent rows.
 #[derive(Clone)]
 pub struct Spend {
     pub ledger: Arc<dyn UsageLedger>,
@@ -108,10 +110,17 @@ pub struct Spend {
 }
 
 impl Spend {
-    /// Opens the suite ledger at `E2E_SPEND_DB` (default: one file in the
-    /// temp dir) under `E2E_RUN_KEY` (default: this process id).
+    /// Returns the suite ledger at `E2E_SPEND_DB` (default: one file in
+    /// the temp dir) under `E2E_RUN_KEY` (default: this process id),
+    /// opened once per process and shared by every caller.
     /// Output: the ledger and the limits every online agent carries.
     pub async fn open() -> Spend {
+        static SPEND: tokio::sync::OnceCell<Spend> = tokio::sync::OnceCell::const_new();
+        SPEND.get_or_init(Spend::open_once).await.clone()
+    }
+
+    /// Opens the suite ledger and builds the limits. Output: the spend.
+    async fn open_once() -> Spend {
         let path = std::env::var_os(SPEND_DB)
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("troupekit-e2e-spend.db"));

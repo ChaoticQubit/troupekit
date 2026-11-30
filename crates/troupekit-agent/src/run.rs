@@ -630,7 +630,7 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, handle, usage, used).await?;
+                    self.bill(io, priced(handle, usage), used).await?;
                 }
                 if e.is_retryable() {
                     return Err(StepOutcome::Retry {
@@ -642,7 +642,7 @@ impl AgentRun {
                 return Err(self.fail(e.to_string()));
             }
         };
-        reply.usage = priced(handle, reply.usage);
+        reply.usage = priced_reply(handle, &reply);
         if span.is_enabled() {
             span.record("input_tokens", reply.usage.input_tokens);
             span.record("output_tokens", reply.usage.output_tokens);
@@ -651,21 +651,19 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, handle, reply.usage, used).await?;
+        self.bill(io, reply.usage, used).await?;
         Ok(reply)
     }
 
-    /// Adds `usage`, a reply's or a failed call's, to the run, to `used`
-    /// and to the ledger, pricing it at the handle unless the model prices
-    /// its own replies. Output: the failed outcome when the ledger fails.
+    /// Adds `usage`, a reply's or a failed call's, already priced by
+    /// `priced_reply` or `priced`, to the run, to `used` and to the
+    /// ledger. Output: the failed outcome when the ledger fails.
     async fn bill(
         &mut self,
         io: &dyn AgentIo,
-        handle: &ModelHandle,
         usage: Usage,
         used: &mut Usage,
     ) -> Result<(), StepOutcome> {
-        let usage = priced(handle, usage);
         self.usage += usage;
         *used += usage;
         if let Err(e) = budget::record(&self.limits, io.ledger(), usage).await {
@@ -866,12 +864,33 @@ pub async fn drive(
 /// when it routes or is metered at the handle price. Input: the handle
 /// and usage. Output: the usage to bill.
 fn priced(handle: &ModelHandle, mut usage: Usage) -> Usage {
+    if repriced(handle) {
+        usage.cost_usd_micros = handle.price.cost_usd_micros(&usage);
+    }
+    usage
+}
+
+/// Whether the run prices `handle`'s calls itself: the model does not
+/// price its replies, or meters them at a price other than the handle's.
+/// Input: the handle. Output: true when the run sets the cost.
+fn repriced(handle: &ModelHandle) -> bool {
     let metered_elsewhere = handle
         .model
         .meter_price()
         .is_some_and(|p| p != handle.price);
-    if !handle.model.prices_replies() || metered_elsewhere {
-        usage.cost_usd_micros = handle.price.cost_usd_micros(&usage);
+    !handle.model.prices_replies() || metered_elsewhere
+}
+
+/// A reply's usage to bill: as `priced`, and when the run sets the cost,
+/// at least the handle price of the whole reply, its tokens plus the fee
+/// of every hosted web search it ran. Input: the handle and the reply.
+/// Output: the usage to bill.
+fn priced_reply(handle: &ModelHandle, reply: &CompletionResponse) -> Usage {
+    let mut usage = priced(handle, reply.usage);
+    if repriced(handle) {
+        usage.cost_usd_micros = usage
+            .cost_usd_micros
+            .max(handle.price.reply_cost_usd_micros(reply));
     }
     usage
 }

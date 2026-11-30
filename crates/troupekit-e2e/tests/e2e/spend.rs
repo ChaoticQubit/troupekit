@@ -84,3 +84,13 @@ async fn scope_limit_on_a_shared_ledger_stops_new_runs() {
         "no call was charged"
     );
 }
+
+#[tokio::test]
+async fn every_row_shares_one_spend_ledger() {
+    let (a, b) = tokio::join!(Spend::open(), Spend::open());
+    assert!(
+        std::sync::Arc::ptr_eq(&a.ledger, &b.ledger),
+        "two rows got separate ledger values, so their reservations never meet"
+    );
+    assert_eq!(a.key, b.key);
+}

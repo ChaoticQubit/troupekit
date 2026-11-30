@@ -102,4 +102,4 @@ It runs in a Cloudflare Worker on wasm32 as well as natively, and ships MCP over
 
 ## Where troupekit is different
 
-With `Storage::sqlite` checkpoints the run itself is durable rather than the message list, and a cap you set is checked before a call goes out, so a call the estimate says would cross it is not sent. Input tokens are estimated, and runs that share a period cap and call at the same time can together go past it by up to one call each. The model can also run in the same process.
+With `Storage::sqlite` checkpoints the run itself is durable rather than the message list, and a cap you set is checked before a call goes out, so a call the estimate says would cross it is not sent. Input tokens are estimated, and a shared period cap is enforced only among runs in one process that share a ledger. The model can also run in the same process.
