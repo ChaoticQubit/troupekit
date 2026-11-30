@@ -98,7 +98,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | swarms-rs 0.3.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Autosave writes state files; loading them is your code | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Durability | Autosave writes state files; loading them is your code | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None found; a loop cap | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | Debug log lines; no spans found | Own tracer, JSONL and an HTML viewer |
 | Evals | None found | Evals on the persona, checked on every run |

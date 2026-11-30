@@ -93,7 +93,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | Rig 0.47.1 | Troupekit 0.3 |
 |---|---|---|
-| Durability | A serializable `AgentRun` and `Agent::resume`; you store the state. The `rig` coding agent resumes sessions after a crash on its own ([agent.md](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/docs/agent.md#L369-L370)) | The framework writes a checkpoint after every step, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Durability | A serializable `AgentRun` and `Agent::resume`; you store the state. The `rig` coding agent resumes sessions after a crash on its own ([agent.md](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/docs/agent.md#L369-L370)) | The framework writes a checkpoint after every step, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | Library: a token-cap hook you write. Coding agent: `BudgetPlugin` in USD or tokens | USD per call, per run and per period, when you set them; checked before each call, in the library |
 | Tracing | `tracing` spans following the OpenTelemetry GenAI conventions ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/README.md#L72-L73)) | Own tracer with no third-party dependencies, JSONL and an HTML viewer |
 | Evals | None found; `rig-typesafeai` is experimental typed judgments | Evals on the persona, checked on every run |

@@ -102,7 +102,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | AI SDK 7.0.184 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Separate `@ai-sdk/workflow` and `workflow` packages, tools marked `'use step'`, and a store: local for development, Postgres or your own to self-host | Built in, opt-in: checkpoint after every step once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Durability | Separate `@ai-sdk/workflow` and `workflow` packages, tools marked `'use step'`, and a store: local for development, Postgres or your own to self-host | Built in, opt-in: checkpoint after every step once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None built in; step caps, 20 steps by default ([loop-control.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/04-loop-control.mdx#L53)) | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | OpenTelemetry through `@ai-sdk/otel`, and DevTools for local development ([telemetry.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-ai-sdk-core/60-telemetry.mdx#L8-L19)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | None found in the docs | Evals on the persona, checked on every run |

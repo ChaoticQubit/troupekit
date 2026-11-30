@@ -109,7 +109,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | LangChain.js 1.6.8 and LangGraph.js 1.7.5 | Troupekit 0.3 |
 |---|---|---|
-| Durability | A checkpointer package (SQLite, Postgres, MongoDB or Redis) and a `thread_id`; in JS, `"sync"` mode can lose recent checkpoints on a crash | With `Storage::sqlite` checkpoints, a checkpoint after every step, committed before the next step starts; the default store keeps none |
+| Durability | A checkpointer package (SQLite, Postgres, MongoDB or Redis) and a `thread_id`; in JS, `"sync"` mode can lose recent checkpoints on a crash | With `Storage::sqlite` checkpoints, a checkpoint after every step, committed before the next step starts; the default in-memory store is lost when the process exits |
 | Spend limits | Model-call and tool-call count limits | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | LangSmith, which needs an account ([observability.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/observability.mdx#L18-L30)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | The separate `agentevals` package, and LangSmith ([evals.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/test/evals.mdx#L34)) | Evals on the persona, checked on every run |

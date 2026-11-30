@@ -124,7 +124,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | Swiftide 0.34.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | Store and reload the message history yourself; task graphs resume in the same process only | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Durability | Store and reload the message history yourself; task graphs resume in the same process only | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None; a loop limit and usage metrics | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | `tracing` spans and a Langfuse layer ([README](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/README.md#L313)) | Own tracer, JSONL and an HTML viewer |
 | Evals | Exports a Ragas dataset for retrieval; scoring happens in Ragas ([ragas.rs](https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/swiftide-query/src/evaluators/ragas.rs#L1-L4)) | Evals on the persona, checked on every run |

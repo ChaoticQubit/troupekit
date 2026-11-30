@@ -97,7 +97,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 | | llm-chain 0.13.0 | Troupekit 0.3 |
 |---|---|---|
-| Durability | None found | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default store keeps none |
+| Durability | None found | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None; iteration and time caps | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | None found | Own tracer, JSONL and an HTML viewer |
 | Evals | None found | Evals on the persona, checked on every run |
