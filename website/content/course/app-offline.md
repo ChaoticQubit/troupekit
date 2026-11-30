@@ -1,6 +1,6 @@
 ---
 title: Build an offline assistant
-description: A help assistant whose model runs on the device through llama.cpp, kept private so no request can reach a cloud model; on-device platform models are coming in 0.4.
+description: A help assistant whose model runs on the device through llama.cpp, kept private so no request can reach a cloud model; the Swift and Kotlin bindings add the on-device models that Apple and Android ship.
 ---
 
 # Build an offline assistant
@@ -10,11 +10,11 @@ Every application so far sent its prompts to a hosted model. Sometimes that is n
 This lesson builds a help assistant whose model runs on the same machine as the program. Search happens in plain Rust, the answer comes from a GGUF model through llama.cpp, and the agent is marked private, so troupekit refuses any setup that would send its text to a cloud model.
 
 > [!NOTE]
-> This lesson runs on troupekit 0.3 with llama.cpp on a desktop or server. Coming in 0.4: adapters for the on-device models that Apple and Android ship, and calling troupekit from Swift, Kotlin and Python. The shape of this program stays the same; the model behind it changes.
+> This lesson runs with llama.cpp on a desktop or server. Since 0.4, troupekit can also be called from Swift, Kotlin and Python, and the Swift and Kotlin bindings can use the on-device models that Apple and Android ship. The shape of this program stays the same; the model behind it changes.
 
 ## Be honest about the model
 
-The local catalog has one row in 0.3: `smollm2-135m-instruct-q2k`, a 135M-parameter model, 88 MB on disk. It is small enough for a phone, and much weaker than a hosted model. It will not plan a multi-step tool loop well. So we do not ask it to. We let plain Rust do the part that needs to be reliable, finding the right article, and ask the small model only to phrase an answer from it.
+The local catalog has one row in 0.4: `smollm2-135m-instruct-q2k`, a 135M-parameter model, 88 MB on disk. It is small enough for a phone, and much weaker than a hosted model. It will not plan a multi-step tool loop well. So we do not ask it to. We let plain Rust do the part that needs to be reliable, finding the right article, and ask the small model only to phrase an answer from it.
 
 ## Search without a model
 

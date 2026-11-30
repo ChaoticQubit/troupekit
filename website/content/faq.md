@@ -1,11 +1,11 @@
 ---
 title: FAQ
-description: Short answers to common questions about troupekit 0.3.
+description: Short answers to common questions about troupekit 0.4.
 ---
 
 # FAQ
 
-Short answers to common questions about troupekit 0.3. Most of them link to the page with the full story.
+Short answers to common questions about troupekit 0.4. Most of them link to the page with the full story.
 
 ## Is troupekit on crates.io?
 
@@ -41,7 +41,7 @@ You have three places to set a cap: `Limits` on the agent or graph, a `budget` i
 
 ## Can I call troupekit from Swift, Kotlin or Python?
 
-Not yet. Version 0.4 adds Swift and Kotlin bindings for iOS and Android apps, and Python bindings.
+Yes, from source. Version 0.4 has Swift and Kotlin bindings for iOS and Android apps, and Python bindings, but no SPM, Maven or PyPI package yet. Build them from a clone of the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`; install the wheel with pip.
 
 ## Does troupekit support MCP?
 

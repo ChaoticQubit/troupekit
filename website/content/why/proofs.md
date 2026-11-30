@@ -48,7 +48,7 @@ For every list of targets, a private plan holds only on-device targets, and so d
 
 ## Laws on your agents
 
-Agents and graphs take law files today: `.laws(path)`, `.law(text)` and `.auto_laws(bool)` on the builder, and the same keys on `#[agent]`. In 0.3 they are **stored and validated, not enforced**. `build` checks that each law file exists, is a `.bend` file of at most 1 MiB of UTF-8 with no `..` in its path, and that inline laws are not blank and at most 64 KiB ([`laws.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-kit/src/laws.rs)). No run proves them. The builder docs say it plainly: "0.2 stores laws; no run proves them yet."
+Agents and graphs take law files today: `.laws(path)`, `.law(text)` and `.auto_laws(bool)` on the builder, and the same keys on `#[agent]`. In 0.4 they are **stored and validated, not enforced**. `build` checks that each law file exists, is a `.bend` file of at most 1 MiB of UTF-8 with no `..` in its path, and that inline laws are not blank and at most 64 KiB ([`laws.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-kit/src/laws.rs)). No run proves them. The builder docs say it plainly: "0.2 stores laws; no run proves them yet."
 
 Until laws are enforced, the 0.4 bindings refuse explicit laws at `build` with an `Unsupported` error, so a Swift, Kotlin or Python caller cannot believe a law is checked when it is not. `troupekit verify`, which turns a TOML workflow into a Bend spec and proves it, is planned for 0.7, together with laws generated from an agent's TOML: turn limit, budget, approval gates, tool allowlist and the private route rule.
 

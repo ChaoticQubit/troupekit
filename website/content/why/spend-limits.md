@@ -46,7 +46,7 @@ A hosted graph run that paused on its budget continues once you raise it with `R
 
 - The caps are in US dollars, not tokens. Token counts are recorded in the usage of every call, but no limit reads them.
 - The estimate counts the full `max_tokens` of output, so a call that would have fit can be refused near the cap. Its input count is approximate, so a token-dense input can cost more than estimated.
-- The cost recorded after a call is what the provider reported, priced by the catalog. A wrong catalog price gives a wrong total. One known gap in 0.3.1: a routed agent bills every call at the highest price it can reach, so a call served on the device reports the cloud cost. That over-counts, never under-counts, and the fix is on the way in a 0.3 patch release.
+- The cost recorded after a call is what the provider reported, priced by the catalog. A wrong catalog price gives a wrong total. A routed agent estimates each call at the highest price it can reach, then bills the reply at the price of the target that served it, so a call served on the device is not billed the cloud cost.
 - A shared period cap is not enforced across processes. Holds live in one process: runs in separate processes, or on two ledgers opened over the same store, do not see each other's holds, so together they can spend past the cap. Use one process per shared cap ([issue #79](https://github.com/ChaoticQubit/troupekit/issues/79)).
 - An agent's default ledger lives in memory and is lost on restart. Pass the SQLite store's ledger when a cap must hold across restarts.
 

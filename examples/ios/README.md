@@ -4,7 +4,7 @@ A SwiftUI support agent built on troupekit: it answers from bundled support arti
 
 ## Run it
 
-1. Build the XCFramework once: `sh scripts/build-xcframework.sh` from the repository root.
+1. Build the XCFramework once: `cargo xtask build-xcframework` from the repository root.
 2. Open `examples/ios/TroupekitDemo.xcodeproj` in Xcode 16 or newer.
 3. Pick an iOS 16 or newer simulator or device and run the `TroupekitDemo` scheme. On a device, set your own team under Signing.
 
@@ -35,4 +35,4 @@ The app registers a background processing task (`dev.troupekit.demo.resume`) tha
 
 ## On-device model files
 
-Local GGUF models arrive with troupekit 0.3. Ship them with Background Assets rather than inside the app bundle, so the App Store download stays small.
+Troupekit runs local GGUF models in Rust, but the Swift binding does not load them yet. If your app loads one, ship it with Background Assets rather than inside the app bundle, so the App Store download stays small.

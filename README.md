@@ -122,14 +122,14 @@ Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite` an
 
 ## Status and roadmap
 
-Troupekit is at 0.3, before 1.0: the API can change between minor versions.
+Troupekit is at 0.4, before 1.0: the API can change between minor versions.
 
 | Release | Theme | A user can |
 |---|---|---|
 | 0.1 | Survives a restart | Kill the app mid-run and resume from SQLite |
 | 0.2 | Knows your docs | Search local documents by keyword, vector or hybrid, and remember facts |
-| 0.3 (current) | Thinks offline | Run on a local GGUF model or switch to cloud by policy, and trace a run |
-| 0.4 | In your app | Call Troupekit from Swift, Kotlin and Python, and use Apple and Android on-device models |
+| 0.3 | Thinks offline | Run on a local GGUF model or switch to cloud by policy, and trace a run |
+| 0.4 (current) | In your app | Call Troupekit from Swift, Kotlin and Python, and use Apple and Android on-device models (built from source; no SPM, Maven or PyPI package is published yet) |
 | 0.5 | Works in teams | Use team, crew and handoff patterns in TOML, parallel branches, and fork a run |
 | 0.6 | Plugs in anywhere | Use MCP tools, and expose Troupekit as an MCP server |
 | 0.7 | Proven | Prove workflow properties with Bend, replay runs deterministically and run evals |

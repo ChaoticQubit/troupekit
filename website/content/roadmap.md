@@ -13,8 +13,8 @@ Troupekit is heading towards one Rust core that runs agents, durable workflows, 
 |---|---|---|
 | 0.1 | Survives a restart | Kill the app mid-run and resume from SQLite. Shipped. |
 | 0.2 | Knows your docs | Search local docs by keyword, vector or hybrid, and remember facts. Shipped. |
-| 0.3 | Thinks offline | Run on a local GGUF model, or switch to cloud by policy, and trace everything with one flag. This release. |
-| 0.4 | In your app | Call troupekit from Swift, Kotlin and Python, and use Apple and Android on-device models. |
+| 0.3 | Thinks offline | Run on a local GGUF model, or switch to cloud by policy, and trace everything with one flag. Shipped. |
+| 0.4 | In your app | Call troupekit from Swift, Kotlin and Python, and use Apple and Android on-device models. This release; the bindings are built from source; no SPM, Maven or PyPI package is published yet. |
 | 0.5 | Works in teams | Use team, crew and handoff patterns in TOML, parallel branches with declared reducers, fan-out over lists, and forking a run from any checkpoint. |
 | 0.6 | Plugs in anywhere | Use MCP tools, and expose troupekit as an MCP server. |
 | 0.7 | Proven | Prove workflow properties with Bend, replay runs deterministically, run evals. |

@@ -4,11 +4,11 @@ A support agent built on troupekit with platform Android views: it answers from 
 
 ## Run it
 
-1. Build the AAR once: `sh scripts/build-aar.sh` from the repository root.
+1. Build the AAR once: `cargo xtask build-aar` from the repository root.
 2. Start an emulator or connect a device, API 26 or newer.
 3. In `examples/android`: `./gradlew :app:installDebug`.
 
-End-to-end tests: build the AAR with `sh scripts/build-aar.sh --emulator` for an x86_64 emulator, then `./gradlew :e2e:connectedAndroidTest`. They run from a separate test APK that drives the app through the accessibility tree. That way `am force-stop` of the app does not stop the test. They use a scripted model, so they need no model file and no network.
+End-to-end tests: build the AAR with `cargo xtask build-aar --emulator` for an x86_64 emulator, then `./gradlew :e2e:connectedAndroidTest`. They run from a separate test APK that drives the app through the accessibility tree. That way `am force-stop` of the app does not stop the test. They use a scripted model, so they need no model file and no network.
 
 The tests launch the app with the `scripted` extra. In debug builds that swaps in a scripted model, which looks up the articles and then streams a fixed answer. Release builds do not contain it. With the `resumeForBudgetMs` extra, Send starts the run and leaves it to the job window, which runs for that many milliseconds. A scripted launch also shows `builds N`, the number of agents built in the process, so a test can check that a key change mid-run rebuilds the agent for the next call.
 

@@ -128,4 +128,4 @@ See [Configuration](../reference/configuration.md) for every persona key.
 Laws are rules about an agent's behaviour, written in Bend. `.laws(path)` adds a `.bend` law file of at most 1 MiB of UTF-8, and `.law(text)` adds one inline law of at most 64 KiB. `.auto_laws(on)` records whether laws should also be derived from the code. `build` checks each law, stores it with the agent and traces a `law.load` span under `Trace::Laws`.
 
 > [!NOTE]
-> In 0.3 a run does not prove your laws. It traces only the built-in `law.check` of its own invariants, such as staying within `max_turns`. Proving workflow properties with Bend arrives in 0.7.
+> In 0.4 a run does not prove your laws. It traces only the built-in `law.check` of its own invariants, such as staying within `max_turns`. Proving workflow properties with Bend arrives in 0.7.
