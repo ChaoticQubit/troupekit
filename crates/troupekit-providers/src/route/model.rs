@@ -560,8 +560,8 @@ impl RoutedModel {
     ) -> Result<RoutePlan, ProviderError> {
         let shared = &self.shared;
         let spent = match shared.policy.budget().cloud_usd_micros_per_day() {
-            None => None,
-            Some(_) => Some(self.spent_today().await),
+            Some(_) if !self.tags.private => Some(self.spent_today().await),
+            _ => None,
         };
         stats.spent_read = spent.is_some();
         let mut signals = Signals::default()

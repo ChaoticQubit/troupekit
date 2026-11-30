@@ -1851,3 +1851,40 @@ async fn a_charge_settled_during_a_spend_read_is_written_without_another_request
         "the parked charge is written once the read ends, with no other request"
     );
 }
+
+/// A spend ledger whose reads never return, as a remote database that
+/// stopped answering.
+struct StuckRead;
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for StuckRead {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        std::future::pending().await
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_private_request_never_waits_on_the_remote_spend_ledger() {
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(Arc::new(StuckRead))
+        .build()
+        .unwrap();
+    let private = model.view(RouteTags::default().with_private(true));
+    let wait = std::time::Duration::from_secs(5);
+    let reply = tokio::time::timeout(wait, private.complete(&req()))
+        .await
+        .expect("a private request routes without reading remote spend")
+        .unwrap();
+    assert_eq!(text(&reply), "local");
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+}
