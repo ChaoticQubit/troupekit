@@ -19,7 +19,7 @@ Tracing is off by default. Call `.tracing(true)` on an agent or a graph, and `bu
 | `trace_to(sink)` | send records to a `TraceSink` instead of a file | none |
 | `trace_file(path)` | write records to the new file `path`; an existing file is refused at `build` | none |
 
-By default a span records sizes, not text, so a trace does not write your users' prompts to disk unless you ask for it. Turn on `trace_content` when you need the text itself. Secrets are scrubbed either way.
+By default a span records sizes, not text, so a trace does not write your users' prompts to disk unless you ask for it. Turn on `trace_content` when you need the text itself. The model's API key is scrubbed either way, but no other secret in the text is: with `trace_content` on, a password a user types into a message is written to the trace as is. Treat a content trace as sensitive data.
 
 There are eleven categories: `Agents`, `Models`, `Tools`, `Memory`, `Knowledge`, `Graphs`, `Laws`, `Evals`, `Budget`, `Store` and `Routing`. Pick a few with `trace(..)` when the full trace is more than you need.
 
@@ -56,7 +56,7 @@ usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]
 
 ## Spend limits
 
-A run checks its spend limits before every model call, and pauses or fails instead of making a call once a limit is reached. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
+A run checks the spend limits you set before every model call, on an estimate of that call's cost: the full `max_tokens` of output, and input counted as a quarter of the request's JSON bytes. It pauses or fails instead of making a call the estimate says would cross a limit. The input count is approximate, so a token-dense input can cost more than estimated. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
 
 | Field | Limits |
 |---|---|
@@ -94,5 +94,7 @@ assert!(
 
 > [!WARNING]
 > An agent's default ledger lives in memory and is lost on restart. If several agents share a cap, or the cap must hold across restarts, pass them one durable ledger, such as the SQLite store's.
+>
+> Before each call a run holds the call's estimate under the scope and user keys until the call's cost is recorded, and admissions on one ledger take turns, so runs in one process that share a ledger cannot both take the last room under a cap. A call can still cost more than its estimate. Runs in separate processes, or on two ledgers opened over the same store, do not see each other's holds, so the cap is not enforced across them. Use one process per shared cap ([issue #79](https://github.com/ChaoticQubit/troupekit/issues/79)).
 
 Limits can also come from other places. A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` is combined with the limits set in code, and for `call` and `run` the stricter of the two wins. A route policy's `[budget] cloud_usd_per_day` caps remote spend per day: once it is reached, the policy skips the remote targets and stays local. And a hosted graph run that paused on its budget continues once you call `Runner::raise_budget(run_id, limits)`.

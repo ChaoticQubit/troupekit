@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_context::ingest::{META_ORIGIN, META_SCOPE, META_SOURCE};
@@ -7,7 +8,8 @@ use troupekit_context::text::estimate_tokens;
 use troupekit_context::tools::*;
 use troupekit_context::ContextError;
 use troupekit_core::error::CoreError;
-use troupekit_core::store::{BlobStore, Filter, VectorRecord, VectorStore};
+use troupekit_core::message::{Message, Role};
+use troupekit_core::store::{BlobStore, Filter, MemoryLog, VectorRecord, VectorStore};
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
 use troupekit_tools::{ToolContext, ToolError, ToolRegistry};
 
@@ -266,6 +268,91 @@ async fn preamble_is_bounded_and_fenced() {
     let roomy = w.builder("u1", "s1").preamble_budget_tokens(5_000).build().unwrap();
     let full = roomy.preamble().await.unwrap();
     assert!(full.contains("k39: some remembered value") && full.contains("Session summary:"), "{full}");
+}
+
+#[tokio::test]
+async fn preamble_leaves_out_a_fact_that_does_not_fit_whole() {
+    let w = world().await;
+    let kit = w.builder("u1", "s1").preamble_budget_tokens(120).build().unwrap();
+    let r = registry(&kit);
+    call(&r, REMEMBER_FACT, json!({ "key": "a_big", "value": "x".repeat(900) })).await.unwrap();
+    call(&r, REMEMBER_FACT, json!({ "key": "k0", "value": "v" })).await.unwrap();
+    let preamble = kit.preamble().await.unwrap();
+    assert!(estimate_tokens(&preamble) <= 120, "{}", estimate_tokens(&preamble));
+    assert!(!preamble.contains("a_big"), "{preamble}");
+    assert!(preamble.contains("- k0: v"), "{preamble}");
+}
+
+/// A fact log that, once armed, writes a rival edit right before the
+/// next append, as a second writer would, so that append conflicts.
+struct Racer {
+    inner: SqliteStore,
+    armed: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MemoryLog for Racer {
+    async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let rival = json!({ "op": "set", "fact": { "key": "rival", "value": "r", "source": "chat", "at_ms": 1, "confidence": 1.0 } });
+            let len = self.inner.read(log).await?.len() as u64;
+            self.inner.append(log, len, vec![Message::text(Role::System, rival.to_string())]).await?;
+        }
+        self.inner.append(log, expected_len, entries).await
+    }
+
+    async fn read(&self, log: &str) -> Result<Vec<Message>, CoreError> {
+        self.inner.read(log).await
+    }
+}
+
+async fn raced(w: &World, caps: (usize, usize, usize)) -> (Arc<Racer>, KnowledgeKit) {
+    let racer = Arc::new(Racer { inner: w.store.clone(), armed: AtomicBool::new(false) });
+    let kit = w.builder("u1", "s1").log(racer.clone()).fact_caps(caps.0, caps.1, caps.2).build().unwrap();
+    (racer, kit)
+}
+
+#[tokio::test]
+async fn log_cap_holds_against_a_concurrent_writer() {
+    let w = world().await;
+    let (racer, kit) = raced(&w, (1_024, 200, 2)).await;
+    let r = registry(&kit);
+    call(&r, REMEMBER_FACT, json!({ "key": "a", "value": "1" })).await.unwrap();
+    racer.armed.store(true, Ordering::SeqCst);
+    invalid(call(&r, REMEMBER_FACT, json!({ "key": "b", "value": "2" })).await, "max_fact_log_entries");
+    assert_eq!(racer.inner.read("facts/u1").await.unwrap().len(), 2);
+    racer.armed.store(true, Ordering::SeqCst);
+    invalid(call(&r, FORGET_FACT, json!({ "key": "a" })).await, "max_fact_log_entries");
+}
+
+#[tokio::test]
+async fn live_fact_cap_holds_against_a_concurrent_writer() {
+    let w = world().await;
+    let (racer, kit) = raced(&w, (1_024, 2, 100)).await;
+    let r = registry(&kit);
+    call(&r, REMEMBER_FACT, json!({ "key": "a", "value": "1" })).await.unwrap();
+    racer.armed.store(true, Ordering::SeqCst);
+    invalid(call(&r, REMEMBER_FACT, json!({ "key": "b", "value": "2" })).await, "max_facts");
+    let recalled = call(&r, RECALL_FACTS, json!({})).await.unwrap();
+    assert!(recalled.contains("rival") && !recalled.contains("- b:"), "{recalled}");
+    call(&r, REMEMBER_FACT, json!({ "key": "a", "value": "replaced" })).await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_tools_need_no_search_stores() {
+    let w = world().await;
+    let memory = [REMEMBER_FACT, FORGET_FACT, RECALL_FACTS, UPDATE_SESSION_SUMMARY, READ_SESSION_SUMMARY];
+    let kit = KnowledgeKit::builder("u1", "s1")
+        .log(Arc::new(w.store.clone()))
+        .blobs(Arc::new(w.store.clone()))
+        .tools(memory)
+        .build()
+        .unwrap();
+    let r = registry(&kit);
+    call(&r, REMEMBER_FACT, json!({ "key": "diet", "value": "vegan" })).await.unwrap();
+    assert!(call(&r, RECALL_FACTS, json!({})).await.unwrap().contains("vegan"));
+    let searching = KnowledgeKit::builder("u1", "s1").log(Arc::new(w.store.clone())).blobs(Arc::new(w.store.clone())).build();
+    assert!(matches!(searching, Err(ContextError::Invalid(m)) if m.contains("vectors")));
 }
 
 #[tokio::test]

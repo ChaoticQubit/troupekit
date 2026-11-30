@@ -241,7 +241,7 @@ composed = true
 [[block]]
 page = "install.md"
 n = 2
-starts = "troupekit = { version = \"0.3.1\", features = [\"knowledge\"] }"
+starts = "troupekit = { version = \"0.4\", features = [\"knowledge\"] }"
 composed = true
 
 [[block]]
@@ -279,3 +279,711 @@ page = "reference/configuration.md"
 n = 2
 starts = "[[vendor]]"
 files = ["crates/troupekit-providers/catalog/providers.toml"]
+
+[[block]]
+page = "course/why.md"
+n = 1
+starts = "use troupekit::agent::Limits;"
+files = ["crates/troupekit/examples/course_hello.rs"]
+
+[[block]]
+page = "course/why.md"
+n = 2
+starts = "let answer = explainer()"
+files = ["crates/troupekit/examples/course_hello.rs"]
+
+[[block]]
+page = "course/first-agent.md"
+n = 1
+starts = "async fn explainer() -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_first_agent.rs"]
+
+[[block]]
+page = "course/first-agent.md"
+n = 2
+starts = "let agent = explainer().await?;"
+files = ["crates/troupekit/examples/course_first_agent.rs"]
+
+[[block]]
+page = "course/first-agent.md"
+n = 3
+starts = "println!("
+files = ["crates/troupekit/examples/course_first_agent.rs"]
+
+[[block]]
+page = "course/tools.md"
+n = 1
+starts = "/// Looks up the status of one order. Order numbers look like A-1001."
+files = ["crates/troupekit/examples/course_tools.rs"]
+
+[[block]]
+page = "course/tools.md"
+n = 2
+starts = "/// Returns the shipping cost in euros for a parcel of `grams` to `country`,"
+files = ["crates/troupekit/examples/course_tools.rs"]
+
+[[block]]
+page = "course/tools.md"
+n = 3
+starts = "/// You answer customer questions for a small online shop. Use the tools"
+files = ["crates/troupekit/examples/course_tools.rs"]
+
+[[block]]
+page = "course/spend-limits.md"
+n = 1
+starts = "async fn capped(max_tokens: u32) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_spend_cap.rs"]
+
+[[block]]
+page = "course/spend-limits.md"
+n = 2
+starts = "for max_tokens in [4_096, 256] {"
+files = ["crates/troupekit/examples/course_spend_cap.rs"]
+
+[[block]]
+page = "course/spend-limits.md"
+n = 3
+starts = "Err(KitError::Paused { run_id, reason }) => {"
+files = ["crates/troupekit/examples/course_spend_cap.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 1
+starts = "async fn concierge(db: &Path, user: &str, session: &str) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 2
+starts = "let monday = concierge(&db, \"ada\", \"monday\").await?;"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 3
+starts = "let question = \"Plan dinner and the flight for my trip to Lisbon on Friday.\";"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/memory.md"
+n = 4
+starts = "let bob = concierge(&db, \"bob\", \"tuesday\").await?;"
+files = ["crates/troupekit/examples/course_memory.rs"]
+
+[[block]]
+page = "course/knowledge.md"
+n = 1
+starts = "async fn helpdesk(docs: &Path, db: &Path) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_knowledge.rs"]
+
+[[block]]
+page = "course/knowledge.md"
+n = 2
+starts = "for question in ["
+files = ["crates/troupekit/examples/course_knowledge.rs"]
+
+[[block]]
+page = "course/graphs.md"
+n = 1
+starts = "/// Collapses runs of spaces and trims the customer's message."
+files = ["crates/troupekit/examples/course_graph.rs"]
+
+[[block]]
+page = "course/graphs.md"
+n = 2
+starts = "let writer = Agent::new(\"reply\")"
+files = ["crates/troupekit/examples/course_graph.rs"]
+
+[[block]]
+page = "course/graphs.md"
+n = 3
+starts = "println!(\"ticket: {}\", report.output().as_str().unwrap_or_default());"
+files = ["crates/troupekit/examples/course_graph.rs"]
+
+[[block]]
+page = "course/tracing.md"
+n = 1
+starts = "let agent = Agent::new(\"stock\")"
+files = ["crates/troupekit/examples/course_tracing.rs"]
+
+[[block]]
+page = "course/tracing.md"
+n = 2
+starts = "fn span_counts(text: &str) -> BTreeMap<String, usize> {"
+files = ["crates/troupekit/examples/course_tracing.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 1
+starts = "/// Collects notes on the topic. Stands in for a slow, paid step."
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 2
+starts = "/// Condenses the notes. In the crash process it saves the run id and then"
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 3
+starts = "async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/resume.md"
+n = 4
+starts = "Ok(\"resume\") => {"
+files = ["crates/troupekit/examples/course_resume.rs"]
+
+[[block]]
+page = "course/shared-budgets.md"
+n = 1
+starts = "async fn helper(store: Arc<SqliteStore>) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_shared_budget.rs"]
+
+[[block]]
+page = "course/shared-budgets.md"
+n = 2
+starts = "for run in 1..=12 {"
+files = ["crates/troupekit/examples/course_shared_budget.rs"]
+
+[[block]]
+page = "course/shared-budgets.md"
+n = 3
+starts = "Err(KitError::Paused { reason, .. }) => {"
+files = ["crates/troupekit/examples/course_shared_budget.rs"]
+
+[[block]]
+page = "course/app-support.md"
+n = 1
+starts = "async fn support(desk: Desk<'_>) -> Result<BuiltAgent, KitError> {"
+files = ["crates/troupekit/examples/course_app_support.rs"]
+
+[[block]]
+page = "course/app-support.md"
+n = 2
+starts = "let conversations = ["
+files = ["crates/troupekit/examples/course_app_support.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 1
+starts = "fn outliner() -> Agent {"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 2
+starts = "#[tool]"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 3
+starts = "async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-research.md"
+n = 4
+starts = "let before = std::fs::read_to_string(folder.path().join(\"outline-crash.txt\"))?;"
+files = ["crates/troupekit/examples/course_app_research.rs"]
+
+[[block]]
+page = "course/app-team.md"
+n = 1
+starts = "fn member(name: &str, instructions: &str) -> Agent {"
+files = ["crates/troupekit/examples/course_app_team.rs"]
+
+[[block]]
+page = "course/app-team.md"
+n = 2
+starts = "async fn team(ledger: Arc<SqliteStore>) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_app_team.rs"]
+
+[[block]]
+page = "course/app-team.md"
+n = 3
+starts = "for change in changes {"
+files = ["crates/troupekit/examples/course_app_team.rs"]
+
+[[block]]
+page = "course/app-offline.md"
+n = 1
+starts = "#[tool]"
+files = ["crates/troupekit/examples/course_app_offline.rs"]
+
+[[block]]
+page = "course/app-offline.md"
+n = 2
+starts = "async fn assistant(gguf: Option<&Path>) -> Result<BuiltGraph, KitError> {"
+files = ["crates/troupekit/examples/course_app_offline.rs"]
+
+[[block]]
+page = "why/durable-runs.md"
+n = 1
+starts = 'let built = Agent::new("storyteller")'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "why/durable-runs.md"
+n = 2
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "why/spend-limits.md"
+n = 1
+starts = "/// Answer briefly."
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "why/proofs.md"
+n = 1
+starts = "law step_keeps_model_calls_within_max_turns:"
+files = ["proofs/agent-run/LAWS.bend"]
+
+[[block]]
+page = "why/proofs.md"
+n = 2
+starts = "law private_plan_has_only_on_device_targets:"
+files = ["proofs/route/LAWS.bend"]
+
+[[block]]
+page = "compare/adk-rust.md"
+n = 1
+starts = "use adk_rust::prelude::*;"
+url = "https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/tools/function-tools.md"
+
+[[block]]
+page = "compare/adk-rust.md"
+n = 2
+starts = "use adk_graph::checkpoint::SqliteCheckpointer;"
+url = "https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/agents/graph-agents.md"
+
+[[block]]
+page = "compare/adk-rust.md"
+n = 3
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/adk-rust.md"
+n = 4
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/adk-rust.md"
+n = 5
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/agno.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/agno.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/agno.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/ai-sdk.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/ai-sdk.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/ai-sdk.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/anchor-chain.md"
+n = 1
+starts = "use std::collections::HashMap;"
+url = "https://github.com/emersonmde/anchor-chain/blob/17971c70c6379fb17d3d64c64328091e87c61014/examples/ollama.rs"
+
+[[block]]
+page = "compare/anchor-chain.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/anchor-chain.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/anchor-chain.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/autoagents.md"
+n = 1
+starts = "use autoagents::core::agent::memory::SlidingWindowMemory;"
+url = "https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/examples/basic/src/toolkit.rs"
+
+[[block]]
+page = "compare/autoagents.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/autoagents.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/autoagents.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/autogen.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/autogen.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/autogen.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/crewai.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/crewai.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/crewai.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/kalosm.md"
+n = 1
+starts = "use kalosm::language::*;"
+url = "https://github.com/floneum/kalosm/blob/dbcc4bb9e132d35b069586a9b65922eb794b0d9b/interfaces/kalosm/examples/resume-chat.rs"
+
+[[block]]
+page = "compare/kalosm.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/kalosm.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/kalosm.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/langchain-js.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/langchain-js.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/langchain-js.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/langchain-rust.md"
+n = 1
+starts = "use std::sync::Arc;"
+url = "https://github.com/Abraxas-365/langchain-rust/blob/5fc3f5aca4380da48829f95d6e2fd0217b1f2013/examples/agent.rs"
+
+[[block]]
+page = "compare/langchain-rust.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/langchain-rust.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/langchain-rust.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/langchain.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/langchain.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/langchain.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/langgraph.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/langgraph.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/langgraph.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/llamaindex.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/llamaindex.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/llamaindex.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/llm-chain.md"
+n = 1
+starts = "use llm_chain::{"
+url = "https://github.com/sobelio/llm-chain/blob/5d26adf8fecdbc2ea5e4b233620fdf206bd36446/crates/llm-chain-openai/examples/self_ask_with_search.rs"
+
+[[block]]
+page = "compare/llm-chain.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/llm-chain.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/llm-chain.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/mastra.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/mastra.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/mastra.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/pydantic-ai.md"
+n = 1
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/pydantic-ai.md"
+n = 2
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/pydantic-ai.md"
+n = 3
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/rig.md"
+n = 1
+starts = "#[tokio::main]"
+url = "https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/examples/agent_with_tools/src/main.rs"
+
+[[block]]
+page = "compare/rig.md"
+n = 2
+starts = "std::fs::write(&state_path, serde_json::to_vec_pretty(&run)?)?;"
+url = "https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/examples/agent_with_durable_approval/src/main.rs"
+
+[[block]]
+page = "compare/rig.md"
+n = 3
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/rig.md"
+n = 4
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/rig.md"
+n = 5
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/swarms-rs.md"
+n = 1
+starts = "use swarms_macro::tool;"
+url = "https://github.com/The-Swarm-Corporation/swarms-rs/blob/1ccbfbfb4c08b877d58a3a584cc841037b7e49c9/README.md"
+
+[[block]]
+page = "compare/swarms-rs.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/swarms-rs.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/swarms-rs.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/swiftide.md"
+n = 1
+starts = "use anyhow::Result;"
+url = "https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/README.md"
+
+[[block]]
+page = "compare/swiftide.md"
+n = 2
+starts = "// ANCHOR: history"
+url = "https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/examples/agents_resume.rs"
+
+[[block]]
+page = "compare/swiftide.md"
+n = 3
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/swiftide.md"
+n = 4
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/swiftide.md"
+n = 5
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]
+
+[[block]]
+page = "compare/yoagent.md"
+n = 1
+starts = "use yoagent::provider::ModelConfig;"
+url = "https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md"
+
+[[block]]
+page = "compare/yoagent.md"
+n = 2
+starts = "/// Adds numbers with the add tool."
+files = ["crates/troupekit/examples/tool_agent/main.rs"]
+
+[[block]]
+page = "compare/yoagent.md"
+n = 3
+starts = "#[agent("
+files = ["crates/troupekit-kit/tests/macros_agent.rs"]
+
+[[block]]
+page = "compare/yoagent.md"
+n = 4
+starts = '("resume", Some(id)) => {'
+files = ["crates/troupekit/examples/kill_model_call.rs"]

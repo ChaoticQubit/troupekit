@@ -53,7 +53,7 @@ To reach a server the built-in catalog does not know, such as a company gateway 
 
 `.transport(t)` sets the HTTP transport for catalog models. The default is a reqwest transport, behind the `reqwest` feature; an app that already has an HTTP stack can pass its own.
 
-`.model_client(m)` skips the catalog and serves the selector from any `Arc<dyn Model>`. It needs no key and no network. That is how the tests in these docs run with a scripted model, and how the local model examples plug in llama.cpp. `.price(p)` overrides the price that replies are charged at.
+`.model_client(m)` skips the catalog and serves the selector from any `Arc<dyn Model>`. It needs no key, and a scripted or local model needs no network; a model of your own can still make network calls. That is how the tests in these docs run with a scripted model, and how the local model examples plug in llama.cpp. `.price(p)` overrides the price that replies are charged at.
 
 ## Retries and fallback
 

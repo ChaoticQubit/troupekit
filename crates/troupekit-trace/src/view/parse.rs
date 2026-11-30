@@ -220,6 +220,9 @@ impl Parser<'_> {
         }
         let text = &self.text[start..self.pos];
         assert!(!text.is_empty());
+        if !json_number(text) {
+            return Err(ParseError::Syntax);
+        }
         if !text.contains(['.', 'e', 'E']) {
             if let Ok(n) = text.parse::<u64>() {
                 return Ok(Json::UInt(n));
@@ -233,6 +236,46 @@ impl Parser<'_> {
             _ => Err(ParseError::Syntax),
         }
     }
+}
+
+/// Reports whether `text` follows the JSON number grammar:
+/// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+/// Rust's float parser also takes `1.`, `.5`, `+1` and `01`; JSON does not.
+/// Input: the scanned number text. Output: true when it is valid JSON.
+fn json_number(text: &str) -> bool {
+    fn digits(b: &[u8], mut i: usize) -> usize {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    }
+    let b = text.as_bytes();
+    let mut i = usize::from(b.first() == Some(&b'-'));
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => i = digits(b, i + 1),
+        _ => return false,
+    }
+    if b.get(i) == Some(&b'.') {
+        let end = digits(b, i + 1);
+        if end == i + 1 {
+            return false;
+        }
+        i = end;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let end = digits(b, i);
+        if end == i {
+            return false;
+        }
+        i = end;
+    }
+    assert!(i <= b.len());
+    i == b.len()
 }
 
 #[cfg(test)]
@@ -277,8 +320,20 @@ mod tests {
             "1 2",
             "nan",
             "-",
+            "1.",
+            "01",
+            "-01",
+            ".5",
+            "+1",
+            "1e",
+            "1e+",
+            "1.e3",
+            "--1",
         ] {
             assert_eq!(parse(bad, 8), Err(ParseError::Syntax), "{bad:?}");
+        }
+        for good in ["0", "-0", "10", "1.5", "-0.25", "1e3", "1E-3", "2.5e+10"] {
+            assert!(parse(good, 8).is_ok(), "{good}");
         }
         assert_eq!(parse("[[[1]]]", 2), Err(ParseError::Depth));
         assert!(parse("[[1]]", 2).is_ok());

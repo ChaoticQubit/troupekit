@@ -1,6 +1,14 @@
 use super::parse::Json;
 use crate::category::Trace;
+use crate::value::cut_to;
 use std::collections::HashMap;
+
+const KEY_BYTES_MAX: usize = 64;
+const NAME_BYTES_MAX: usize = 128;
+const TEXT_BYTES_MAX: usize = 16 * 1024;
+const FIELDS_PER_RECORD_MAX: usize = 32;
+const NODE_BYTES: u64 = 192;
+const FIELD_BYTES: u64 = 48;
 
 /// A field value read back from a trace file.
 /// `Withheld` is content written only as its byte count; `Other` stands
@@ -134,6 +142,11 @@ pub struct SpanTree {
     pub(super) oversized_lines: u64,
     pub(super) deep_lines: u64,
     pub(super) record_limit_hit: bool,
+    pub(super) bytes_limit_hit: bool,
+    pub(super) kept_bytes: u64,
+    dropped_fields: u64,
+    cut_values: u64,
+    sessions: u64,
     unmatched_ends: u64,
     truncated: bool,
     footer: Option<(u64, u64)>,
@@ -197,6 +210,25 @@ impl SpanTree {
         self.record_limit_hit
     }
 
+    /// Returns whether reading stopped at the memory budget
+    /// (`ViewLimits::with_bytes_max`). Input: none.
+    pub fn bytes_limit_hit(&self) -> bool {
+        self.bytes_limit_hit
+    }
+
+    /// Returns how many fields past 32 per record were dropped, and how
+    /// many names, error texts and string values were cut to the writer's
+    /// limits (64 bytes for keys, 16 KiB for text). Input: none.
+    pub fn dropped_and_cut(&self) -> (u64, u64) {
+        (self.dropped_fields, self.cut_values)
+    }
+
+    /// Returns how many trace sessions the file holds: a header with a
+    /// new trace id starts one, so appended runs count separately.
+    pub fn sessions(&self) -> u64 {
+        self.sessions
+    }
+
     /// Returns how many end records matched no start. Input: none.
     pub fn unmatched_ends(&self) -> u64 {
         self.unmatched_ends
@@ -225,8 +257,13 @@ impl SpanTree {
         let rec = Record(&fields);
         match rec.str("t")? {
             "header" => {
-                self.name = Some(rec.str("name")?.to_owned());
-                self.trace_id = Some(rec.str("trace")?.to_owned());
+                let name = rec.str("name")?;
+                let trace = rec.str("trace")?;
+                if self.trace_id.as_deref() != Some(cut_to(trace, NAME_BYTES_MAX)) {
+                    self.sessions += 1;
+                }
+                self.name = Some(self.cut(name, NAME_BYTES_MAX));
+                self.trace_id = Some(self.cut(trace, NAME_BYTES_MAX));
             }
             "start" => self.add(&rec, NodeKind::Span)?,
             "event" => self.add(&rec, NodeKind::Event)?,
@@ -253,11 +290,15 @@ impl SpanTree {
         {
             return Err(());
         }
+        let name = rec.str("name")?;
         let index = self.nodes.len();
+        let name = self.cut(name, TEXT_BYTES_MAX);
+        let fields = self.fields(rec);
+        self.kept_bytes = self.kept_bytes.saturating_add(NODE_BYTES);
         self.nodes.push(Node {
             kind,
             category,
-            name: rec.str("name")?.to_owned(),
+            name,
             span,
             parent,
             start_us,
@@ -265,7 +306,7 @@ impl SpanTree {
             dur_us: None,
             ok: None,
             err: None,
-            fields: rec.fields(),
+            fields,
             children: Vec::new(),
         });
         match self
@@ -293,17 +334,53 @@ impl SpanTree {
             self.unmatched_ends += 1;
             return Ok(());
         };
-        let node = &mut self.nodes[index];
-        if node.end_us.is_some() {
+        if self.nodes[index].end_us.is_some() {
             return Err(());
         }
+        let err = rec.str("err").ok().map(|text| self.cut(text, TEXT_BYTES_MAX));
+        let fields = self.fields(rec);
+        let node = &mut self.nodes[index];
         node.end_us = Some(end_us);
         node.dur_us = Some(dur_us);
         node.ok = Some(ok);
-        node.err = rec.str("err").ok().map(str::to_owned);
-        node.fields.extend(rec.fields());
+        node.err = err;
+        node.fields.extend(fields);
         self.widen(end_us);
         Ok(())
+    }
+
+    /// Copies `text` cut to `bytes_max` at a char boundary, counting the
+    /// cut and the bytes kept. Input: the text and the limit. Output: the copy.
+    fn cut(&mut self, text: &str, bytes_max: usize) -> String {
+        let kept = cut_to(text, bytes_max);
+        if kept.len() < text.len() {
+            self.cut_values += 1;
+        }
+        self.kept_bytes = self.kept_bytes.saturating_add(kept.len() as u64);
+        kept.to_owned()
+    }
+
+    /// Returns at most 32 fields of `rec`, keys and string values cut to the
+    /// writer's limits, counting what was dropped or cut.
+    /// Input: the record. Output: the fields to keep.
+    fn fields(&mut self, rec: &Record<'_>) -> Vec<(String, FieldValue)> {
+        let Some(Json::Obj(raw)) = rec.get("fields") else {
+            return Vec::new();
+        };
+        let kept_count = raw.len().min(FIELDS_PER_RECORD_MAX);
+        self.dropped_fields += (raw.len() - kept_count) as u64;
+        let mut fields = Vec::with_capacity(kept_count);
+        for (key, value) in &raw[..kept_count] {
+            let key = self.cut(key, KEY_BYTES_MAX);
+            let value = match value {
+                Json::Str(text) => FieldValue::Str(self.cut(text, TEXT_BYTES_MAX)),
+                other => field_value(other),
+            };
+            self.kept_bytes = self.kept_bytes.saturating_add(FIELD_BYTES);
+            fields.push((key, value));
+        }
+        assert!(fields.len() <= FIELDS_PER_RECORD_MAX);
+        fields
     }
 
     fn widen(&mut self, ts_us: u64) {
@@ -340,15 +417,6 @@ impl Record<'_> {
         }
     }
 
-    fn fields(&self) -> Vec<(String, FieldValue)> {
-        let Some(Json::Obj(fields)) = self.get("fields") else {
-            return Vec::new();
-        };
-        fields
-            .iter()
-            .map(|(k, v)| (k.clone(), field_value(v)))
-            .collect()
-    }
 }
 
 fn field_value(value: &Json) -> FieldValue {

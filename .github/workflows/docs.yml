@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'website/**'
+      - 'xtask/**'
+      - '.cargo/config.toml'
       - '.github/workflows/docs.yml'
   workflow_run:
     workflows: [release]
@@ -32,17 +34,31 @@ jobs:
           ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}
           persist-credentials: false
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-xtask-${{ hashFiles('Cargo.lock') }}
+
+      - name: stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Test the site tooling
+        run: cargo test -p xtask --locked
+
       - name: Check the docs workflow deploys only after a release
-        run: python3 website/tools/test_docs_workflow.py .
+        run: cargo xtask workflow-test .
 
       - name: Check code samples against their sources
-        run: python3 website/tools/check_samples.py .
+        run: cargo xtask samples .
 
       - name: Check theme colour contrast
-        run: python3 website/tools/check_contrast.py .
+        run: cargo xtask contrast .
 
       - name: Convert content to mdBook source
-        run: python3 website/tools/convert.py website/content website/build/src
+        run: cargo xtask convert website/content website/build/src
 
       - name: Install mdBook
         run: |
@@ -59,7 +75,7 @@ jobs:
           mdbook build website
 
       - name: Add PDF cover and contents
-        run: python3 website/tools/pdf_front.py .
+        run: cargo xtask pdf-front .
 
       - name: Build PDF
         run: |
@@ -74,7 +90,7 @@ jobs:
           ls -l "$out/troupekit.pdf"
 
       - name: Check PDF cover, contents and bookmarks
-        run: python3 website/tools/check_pdf.py .
+        run: cargo xtask pdf-check .
 
       - name: Check links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
@@ -85,6 +101,12 @@ jobs:
             --exclude '^https://github\.com/ChaoticQubit/troupekit/blob/main/CONTRIBUTING\.md$'
             --exclude-path 'website/build/html/404\.html'
             'website/build/html/**/*.html'
+
+      - name: Add sitemap, robots.txt and canonical links
+        run: cargo xtask seo .
+
+      - name: Check the sitemap lists every built page
+        run: cargo xtask seo . --check
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:

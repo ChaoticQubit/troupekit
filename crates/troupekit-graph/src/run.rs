@@ -58,13 +58,15 @@ impl Stop {
 
 /// Why a run failed inside a step. `Tool`: a tool node's call failed on a
 /// store or network error; `Transient`: transient retries ran out. Both
-/// can be retried. `Final`: anything else, which a retry would repeat.
+/// can be retried. `Host`: an agent node's host model failed in its own
+/// callback. `Final`: anything else. `Host` and `Final` are not retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
     Final,
     Tool,
     Transient,
+    Host,
 }
 
 impl Failure {
@@ -411,7 +413,7 @@ impl GraphRun {
             return Err(bad("a checkpoint never holds a running step".into()));
         }
         if let Some(saved) = &run.trace {
-            saved.spec().map_err(bad)?;
+            saved.check_loaded().map_err(bad)?;
         }
         for b in &run.branches {
             if let At::Agent { run: agent, .. } = &b.at {
@@ -439,6 +441,13 @@ impl GraphRun {
             step: self.steps,
             state: serde_json::to_value(self).expect("graph run serializes"),
         }
+    }
+
+    /// Whether the run failed because an agent node's host model failed in
+    /// its own callback. Taken from the node's typed failure, never from the
+    /// error text, and saved in every checkpoint.
+    pub fn host_failed(&self) -> bool {
+        self.failure == Some(Failure::Host)
     }
 
     /// Returns the run's id.
@@ -540,6 +549,22 @@ impl GraphRun {
         Ok(())
     }
 
+    /// Tightens the graph limits with `limits`, each layer the stricter of
+    /// the two (`Limits::stricter`), and every agent branch's limits with
+    /// its share of them, so a host that lowered limits binds older runs.
+    /// Input: the limits. Output: none.
+    pub fn tighten(&mut self, limits: &Limits) {
+        self.limits = self.limits.clone().stricter(limits);
+        let spent = self.usage().cost_usd_micros;
+        let base = self.limits.clone();
+        for b in &mut self.branches {
+            if let At::Agent { run, call_cap, run_cap } = &mut b.at {
+                let own = run.usage().cost_usd_micros;
+                run.tighten(&node_limits(&base, spent.saturating_sub(own), *call_cap, *run_cap));
+            }
+        }
+    }
+
     /// Replaces the graph limits with `limits` and resumes every branch
     /// paused on its budget with the new remaining run budget, then queues
     /// the run. Returns `Resume` when the run is finished.
@@ -572,14 +597,17 @@ impl GraphRun {
     /// Runs one step: one unit of work (one agent step or one tool call)
     /// for every branch that can work, concurrently, with control nodes
     /// resolved before and after. Waiting and final runs change nothing.
-    /// With a trace spec the step nests in the active scope, or writes its file.
+    /// With a trace spec the step nests in the active scope, keeping content
+    /// only when both the scope and the spec keep it, or writes its file.
     pub async fn step(&mut self, io: &dyn GraphIo) -> GraphOutcome {
         let working = matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         let Some(spec) = self.trace().filter(|_| working) else {
             return self.step_once(io).await;
         };
         if let Some(scope) = troupekit_trace::current() {
-            let nested = scope.nest(spec.categories(), None);
+            let content = scope.content() && spec.content();
+            let nested = scope.nest(spec.categories(), Some(content));
+            assert!(!nested.content() || scope.content());
             return nested.in_scope(self.step_once(io)).await;
         }
         match open_trace(&spec, &self.workflow.name, self.run_id) {
@@ -692,7 +720,13 @@ impl GraphRun {
                     retry.get_or_insert((error, retry_after_ms));
                 }
                 Work::Agent(StepOutcome::Failed(e)) => {
-                    return GraphOutcome::Failed(format!("node `{}`: {e}", node.id))
+                    let At::Agent { run, .. } = &self.branches[i].at else {
+                        unreachable!("agent work comes from agent branches");
+                    };
+                    if run.host_failed() {
+                        self.failure = Some(Failure::Host);
+                    }
+                    return GraphOutcome::Failed(format!("node `{}`: {e}", node.id));
                 }
                 Work::Tool(Err(f)) => {
                     if f.transient {
@@ -1020,6 +1054,9 @@ async fn call_tool(
     let result = span.instrument(call).await;
     match &result {
         Ok(out) if span.is_enabled() => {
+            if out.is_error {
+                span.fail("tool returned an error");
+            }
             span.record("is_error", out.is_error);
             span.record("output", content(out.content.as_str()));
         }

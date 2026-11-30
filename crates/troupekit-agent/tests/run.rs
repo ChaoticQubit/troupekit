@@ -18,7 +18,10 @@ use troupekit_core::store::CheckpointStore;
 use troupekit_providers::model::{Endpoint, HttpModel};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason};
+use troupekit_providers::{
+    CompletionRequest, CompletionResponse, Delta, FailedCall, MeteredModel, Model, Price,
+    RetryModel, RetryPolicy, StopReason,
+};
 use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput, ToolRegistry};
 
 const PRICE: Price = Price {
@@ -189,6 +192,55 @@ async fn step_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
             return out;
         }
     }
+}
+
+/// A model whose replies already carry the cost of whatever served them,
+/// as a routed model's do.
+struct SelfPriced(Arc<FakeModel>);
+
+#[async_trait]
+impl Model for SelfPriced {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.0.stream(req, on_delta).await
+    }
+
+    fn prices_replies(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn self_priced_model_is_billed_its_reply_cost() {
+    let mut reply = text("hello").unwrap();
+    reply.usage.cost_usd_micros = 7;
+    let model = Arc::new(SelfPriced(FakeModel::new(vec![Ok(reply)])));
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    io.clock = Arc::new(FixedClock::new(1_000));
+    assert_ne!(
+        PRICE.cost_usd_micros(&usage(10, 5)),
+        7,
+        "the handle price differs"
+    );
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hello"))
+    );
+    assert_eq!(run.usage().cost_usd_micros, 7);
 }
 
 #[tokio::test]
@@ -408,6 +460,35 @@ fn search_cap(req: &CompletionRequest) -> Option<u32> {
         .iter()
         .find(|t| t.name == "web_search")
         .map(|t| t.hosted.unwrap().max_uses())
+}
+
+#[tokio::test]
+async fn a_hosted_search_fee_reaches_the_ledger_for_a_plain_model() {
+    let searching = Price {
+        search_usd_micros: 10_000,
+        ..PRICE
+    };
+    let s = setup(vec![searched("", "plan", StopReason::EndTurn)], searching);
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:search".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['web_search']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("plan"))
+    );
+    let want = searching.cost_usd_micros(&usage(10, 5)) + searching.search_usd_micros;
+    assert_eq!(
+        s.ledger.usage("goal:search").cost_usd_micros,
+        want,
+        "the ledger billed tokens only and dropped the search fee"
+    );
 }
 
 #[tokio::test]
@@ -913,6 +994,276 @@ async fn retryable_error_keeps_state() {
     );
 }
 
+/// A model whose calls fail after its provider reported 10 input and 5
+/// output tokens: retryable on the first call, fatal after.
+struct FailsBilled(AtomicUsize);
+
+fn failed_after_usage(calls: &AtomicUsize) -> FailedCall {
+    let kind = match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => ProviderErrorKind::Server,
+        _ => ProviderErrorKind::Decode,
+    };
+    FailedCall {
+        error: ProviderError::new(kind, "cut after usage"),
+        usage: usage(10, 5),
+    }
+}
+
+#[async_trait]
+impl Model for FailsBilled {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        Err(failed_after_usage(&self.0).error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        Err(failed_after_usage(&self.0).error)
+    }
+
+    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+        Err(failed_after_usage(&self.0))
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(failed_after_usage(&self.0))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_call_that_reported_usage_is_billed() {
+    let s = setup(vec![], PRICE);
+    let io = s
+        .io
+        .with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    let one = PRICE.cost_usd_micros(&usage(10, 5));
+    assert!(one > 0);
+    assert!(matches!(run.step(&io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.usage().cost_usd_micros, one, "a retryable failure is billed");
+    assert_eq!(
+        run.step(&io).await,
+        StepOutcome::Failed("Decode: cut after usage".into())
+    );
+    assert_eq!(
+        run.usage(),
+        Usage {
+            input_tokens: 20,
+            output_tokens: 10,
+            cost_usd_micros: 2 * one
+        }
+    );
+    assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
+}
+
+/// Fails its first try after reporting `tokens`, then answers with the
+/// same `tokens`, as a provider cut mid-reply and then retried does.
+struct FailsOnceThenAnswers {
+    calls: AtomicUsize,
+    tokens: Usage,
+}
+
+impl FailsOnceThenAnswers {
+    fn next(&self) -> Result<CompletionResponse, FailedCall> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(FailedCall {
+                error: ProviderError::new(ProviderErrorKind::Server, "cut after usage"),
+                usage: self.tokens,
+            });
+        }
+        let mut reply = text("hi").unwrap();
+        reply.usage = self.tokens;
+        Ok(reply)
+    }
+}
+
+#[async_trait]
+impl Model for FailsOnceThenAnswers {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.next().map_err(|failed| failed.error)
+    }
+
+    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next()
+    }
+}
+
+#[tokio::test]
+async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
+    let long = Price {
+        long_context: Some(troupekit_providers::catalog::LongContextPrice {
+            above_input_tokens: 15,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 8_000_000,
+        }),
+        ..PRICE
+    };
+    let tiny = Price {
+        input_usd_micros_per_mtok: 500_000,
+        output_usd_micros_per_mtok: 0,
+        ..PRICE
+    };
+    for (price, tokens) in [(long, usage(10, 5)), (tiny, usage(1, 0))] {
+        let one = price.cost_usd_micros(&tokens);
+        let summed = Usage {
+            input_tokens: 2 * tokens.input_tokens,
+            output_tokens: 2 * tokens.output_tokens,
+            cost_usd_micros: 0,
+        };
+        assert_ne!(
+            price.cost_usd_micros(&summed),
+            2 * one,
+            "pricing the summed tokens as one call differs"
+        );
+        let tries = FailsOnceThenAnswers {
+            calls: AtomicUsize::new(0),
+            tokens,
+        };
+        let policy = RetryPolicy {
+            max_attempts: 2,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+        };
+        let metered = MeteredModel::new(Box::new(tries), price);
+        let model = RetryModel::new(Box::new(metered), policy).unwrap();
+        let s = setup(vec![], price);
+        let io = s.io.with_model("fake/m", Arc::new(model), price);
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "goal:1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Limits::default()
+        };
+        let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+            .await
+            .unwrap();
+        assert_eq!(
+            run_to_end(&mut run, &io).await,
+            StepOutcome::Done(json!("hi"))
+        );
+        assert_eq!(
+            run.usage(),
+            Usage {
+                cost_usd_micros: 2 * one,
+                ..summed
+            }
+        );
+        assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
+    }
+}
+
+#[tokio::test]
+async fn a_single_metered_call_is_billed_as_before() {
+    let s = setup(vec![], PRICE);
+    let inner = FakeModel::new(vec![text("hi")]);
+    let model = MeteredModel::new(Box::new(SelfPriced(inner)), PRICE);
+    let io = s.io.with_model("fake/m", Arc::new(model), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        PRICE.cost_usd_micros(&usage(10, 5))
+    );
+}
+
+#[tokio::test]
+async fn a_model_metered_at_another_price_is_billed_at_the_handle_price() {
+    let lower = Price {
+        input_usd_micros_per_mtok: 1,
+        output_usd_micros_per_mtok: 1,
+        ..PRICE
+    };
+    let s = setup(vec![], PRICE);
+    let inner = FakeModel::new(vec![text("hi")]);
+    let model = MeteredModel::new(Box::new(SelfPriced(inner)), lower);
+    let io = s.io.with_model("fake/m", Arc::new(model), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        PRICE.cost_usd_micros(&usage(10, 5))
+    );
+}
+
+#[tokio::test]
+async fn retry_count_survives_the_checkpoint() {
+    let limited = Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"));
+    let s = setup(vec![limited, text("hi")], PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    assert!(run.checkpoint().state.get("retries").is_none());
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.retries(), 1);
+    let restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_eq!(restored.retries(), 1);
+    assert_eq!(restored.persona(), run.persona());
+}
+
+#[test]
+fn stricter_limits_tighten_a_shared_key_and_a_new_period_key_replaces_the_saved_one() {
+    let period = |key: &str, max: u64| Some(PeriodLimit { key: key.into(), max_usd_micros: max });
+    let saved = Limits { call: Some(5), run: None, scope: period("goal:1", 100), user: period("u1", 50) };
+    let current = Limits { call: Some(9), run: Some(30), scope: period("goal:1", 40), user: period("u2", 70) };
+    let combined = saved.stricter(&current);
+    assert_eq!(combined.call, Some(5));
+    assert_eq!(combined.run, Some(30));
+    assert_eq!(combined.scope, period("goal:1", 40));
+    assert_eq!(combined.user, period("u2", 70));
+    let kept = Limits { user: period("u1", 50), ..Limits::default() }.stricter(&Limits::default());
+    assert_eq!(kept.user, period("u1", 50));
+}
+
 #[tokio::test]
 async fn unknown_tool_or_eval_fails_at_new() {
     let s = setup(vec![], PRICE);
@@ -1056,6 +1407,45 @@ async fn tool_calls_carry_idempotency_keys() {
     assert_eq!(keys.lock().unwrap()[4], format!("{id}:4:0"));
 }
 
+#[tokio::test]
+async fn retries_count_survives_checkpoints() {
+    let limited =
+        || Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down").with_retry_after(1));
+    let s = setup(vec![limited(), limited(), text("hi")], PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.retries(), 0);
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.retries(), 1);
+    let mut run = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_eq!(run.retries(), 1);
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.retries(), 2);
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert_eq!(run.retries(), 2);
+}
+
+#[tokio::test]
+async fn checkpoint_without_retries_still_loads() {
+    let s = setup(vec![], PRICE);
+    let run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let mut cp = run.checkpoint();
+    let state = cp.state.as_object_mut().unwrap();
+    assert!(
+        state.remove("retries").is_none(),
+        "a run that never retried saves no count"
+    );
+    let old = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(old.retries(), 0);
+    assert_eq!(old.run_id(), run.run_id());
+}
+
 fn traced(content: bool) -> (troupekit_trace::Tracer, Arc<troupekit_trace::MemorySink>) {
     let sink = Arc::new(troupekit_trace::MemorySink::default());
     let tracer = troupekit_trace::Tracer::builder()
@@ -1117,7 +1507,10 @@ async fn model_call_span_has_tokens_and_no_content_by_default() {
     assert!(end["fields"]["ttft_us"].is_u64());
     assert!(end["fields"]["reply"]["bytes"].is_u64());
     for line in sink.lines() {
-        assert!(!line.contains("hello there") && !line.contains("Plan my week"), "{line}");
+        assert!(
+            !line.contains("hello there") && !line.contains("Plan my week"),
+            "{line}"
+        );
     }
 }
 
@@ -1126,9 +1519,14 @@ async fn tool_arguments_are_content() {
     for content in [false, true] {
         let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
         let (tracer, sink) = traced(content);
-        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-            .await
-            .unwrap();
+        let mut run = AgentRun::new(
+            &persona("tools = ['echo']"),
+            ask(),
+            Limits::default(),
+            &s.io,
+        )
+        .await
+        .unwrap();
         tracer.in_scope(run_to_end(&mut run, &s.io)).await;
         drop(tracer);
         let records = trace_records(&sink);
@@ -1160,9 +1558,14 @@ async fn max_turns_law_event_is_emitted() {
         .collect();
     let s = setup(replies, PRICE);
     let (tracer, sink) = traced(false);
-    let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-        .await
-        .unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
     tracer.in_scope(run_to_end(&mut run, &s.io)).await;
     drop(tracer);
     let records = trace_records(&sink);
@@ -1171,8 +1574,14 @@ async fn max_turns_law_event_is_emitted() {
     assert!(laws
         .iter()
         .all(|r| r["fields"]["law"] == "step_keeps_model_calls_within_max_turns"));
-    assert_eq!(laws.iter().filter(|r| r["fields"]["held"] == true).count(), 8);
-    assert_eq!(laws.iter().filter(|r| r["fields"]["held"] == false).count(), 1);
+    assert_eq!(
+        laws.iter().filter(|r| r["fields"]["held"] == true).count(),
+        8
+    );
+    assert_eq!(
+        laws.iter().filter(|r| r["fields"]["held"] == false).count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1261,13 +1670,21 @@ async fn resumed_run_keeps_its_trace_spec() {
     let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
     let store = InMemCheckpoints::default();
     let spec = TraceSpec::new(TraceSet::none().with(Trace::Tools)).with_file("traces/coach.jsonl");
-    let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-        .await
-        .unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
     run.set_trace(spec.clone());
     store.save(run.checkpoint()).await.unwrap();
     let (tracer, sink) = traced(false);
-    assert_eq!(tracer.in_scope(run.step(&s.io)).await, StepOutcome::Continue);
+    assert_eq!(
+        tracer.in_scope(run.step(&s.io)).await,
+        StepOutcome::Continue
+    );
     store.save(run.checkpoint()).await.unwrap();
     let cp = store.latest(run.run_id()).await.unwrap().unwrap();
     let mut resumed = AgentRun::from_checkpoint(&cp).unwrap();
@@ -1275,7 +1692,11 @@ async fn resumed_run_keeps_its_trace_spec() {
     tracer.in_scope(step_to_end(&mut resumed, &s.io)).await;
     drop(tracer);
     let records = trace_records(&sink);
-    assert_eq!(starts(&records, "tool.call").len(), 1, "the resumed run still traces tools");
+    assert_eq!(
+        starts(&records, "tool.call").len(),
+        1,
+        "the resumed run still traces tools"
+    );
 }
 
 #[tokio::test]
@@ -1287,8 +1708,28 @@ async fn set_trace_accepts_an_absolute_file() {
     let spec = troupekit_trace::TraceSpec::default().with_file("/tmp/app sandbox/run.jsonl");
     run.set_trace(spec.clone());
     assert_eq!(run.trace(), Some(spec.clone()));
-    let restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
-    assert_eq!(restored.trace(), Some(spec));
+    let cp = run.checkpoint();
+    assert!(cp.state["trace"]["file"].is_null(), "a code-set absolute path is not stored");
+    let restored = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(restored.trace(), Some(troupekit_trace::TraceSpec::default()));
+}
+
+#[tokio::test]
+async fn checkpoint_with_an_outside_trace_file_is_refused() {
+    let s = setup(vec![text("hi")], PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    run.set_trace(troupekit_trace::TraceSpec::default().with_file("traces/run.jsonl"));
+    for path in ["/tmp/x.jsonl", "../x.jsonl", "traces/../../x.jsonl"] {
+        let mut cp = run.checkpoint();
+        cp.state["trace"]["file"] = serde_json::json!(path);
+        let err = AgentRun::from_checkpoint(&cp).expect_err(path);
+        assert!(matches!(err, AgentError::Checkpoint(_)), "{path}: {err}");
+    }
+    let cp = run.checkpoint();
+    assert_eq!(cp.state["trace"]["file"], "traces/run.jsonl");
+    assert!(AgentRun::from_checkpoint(&cp).is_ok());
 }
 
 struct FailingLedger;
@@ -1348,5 +1789,194 @@ async fn ledger_error_detail_stays_out_of_a_trace_without_content() {
     assert!(
         lines.iter().any(|l| l.contains("sk-PRIVATE-42")),
         "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn only_a_host_kind_marks_the_run_host_failed() {
+    for (kind, host) in [
+        (ProviderErrorKind::Host, true),
+        (ProviderErrorKind::BadRequest, false),
+        (ProviderErrorKind::Auth, false),
+    ] {
+        let s = setup(
+            vec![Err(ProviderError::new(kind, "host model callback failed: offline"))],
+            PRICE,
+        );
+        let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
+            .await
+            .unwrap();
+        let out = run.step(&s.io).await;
+        assert!(
+            matches!(&out, StepOutcome::Failed(e) if e.contains("host model callback failed")),
+            "{out:?}"
+        );
+        assert_eq!(run.host_failed(), host, "{kind:?}");
+        let back = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(back.host_failed(), host, "{kind:?}");
+        assert_eq!(s.model.seen().len(), 1, "{kind:?} is not retried");
+    }
+}
+
+#[tokio::test]
+async fn run_usage_saturates_instead_of_wrapping() {
+    let huge = |reply: Reply| {
+        reply.map(|mut r| {
+            r.usage = usage(u64::MAX, u64::MAX);
+            r
+        })
+    };
+    let s = setup(
+        vec![huge(calls(&[("c1", "echo")])), huge(text("done"))],
+        PRICE,
+    );
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("done"))
+    );
+    assert_eq!(
+        run.usage(),
+        Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            cost_usd_micros: u64::MAX,
+        }
+    );
+}
+
+#[tokio::test]
+async fn step_keeps_content_only_when_scope_and_spec_both_keep_it() {
+    for (scope, spec, kept) in [(true, false, false), (false, true, false), (true, true, true)] {
+        let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
+        let (tracer, sink) = traced(scope);
+        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
+            .await
+            .unwrap();
+        run.set_trace(troupekit_trace::TraceSpec::default().with_content(spec));
+        tracer.in_scope(run_to_end(&mut run, &s.io)).await;
+        drop(tracer);
+        let records = trace_records(&sink);
+        let tool = starts(&records, "tool.call")[0];
+        let args = &tool["fields"]["args"];
+        assert_eq!(args.is_string(), kept, "scope {scope}, spec {spec}: {args}");
+    }
+}
+
+fn text_costing(s: &str, cost_usd_micros: u64) -> Reply {
+    let mut reply = text(s)?;
+    reply.usage.cost_usd_micros = cost_usd_micros;
+    Ok(reply)
+}
+
+#[tokio::test]
+async fn a_self_priced_reply_is_billed_at_its_own_cost() {
+    for cost in [0, 7] {
+        let s = setup(vec![], PRICE);
+        let model = Arc::new(SelfPriced(FakeModel::new(vec![text_costing("hi", cost)])));
+        let io = s.io.with_model("fake/m", model, PRICE);
+        let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+            .await
+            .unwrap();
+        assert_eq!(
+            run_to_end(&mut run, &io).await,
+            StepOutcome::Done(json!("hi"))
+        );
+        assert_eq!(
+            run.usage().cost_usd_micros,
+            cost,
+            "billed the reply's own cost, not the handle price"
+        );
+        assert_ne!(PRICE.cost_usd_micros(&usage(10, 5)), cost);
+    }
+}
+
+/// A model that answers "hi" and reports `extra` further provider calls
+/// per request, as an emulated-tool host model with a repair does.
+struct Resends {
+    extra: u32,
+    seen: Mutex<Vec<CompletionRequest>>,
+}
+
+#[async_trait]
+impl Model for Resends {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    fn extra_calls(&self, _: &CompletionRequest) -> u32 {
+        self.extra
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.seen.lock().unwrap().push(req.clone());
+        text("hi")
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_limit_covers_every_resend_of_one_call() {
+    let probe = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    let sent = probe.seen.lock().unwrap()[0].clone();
+    let one = troupekit_agent::budget::estimate(&sent, &PRICE);
+    assert!(troupekit_agent::budget::estimate_calls(&sent, &PRICE, 1) > one);
+    let limits = Limits {
+        call: Some(one),
+        ..Limits::default()
+    };
+
+    let resends = Arc::new(Resends {
+        extra: 1,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", resends.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), limits.clone(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.step(&io).await,
+        StepOutcome::Paused(PauseReason::Budget {
+            limit: "call".into()
+        })
+    );
+    assert!(resends.seen.lock().unwrap().is_empty());
+
+    let single = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", single.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
     );
 }

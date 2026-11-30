@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{
-    drive, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
+    AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
 };
 use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
@@ -16,6 +16,13 @@ use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::CheckpointStore;
 use troupekit_trace::Trace;
+
+mod start;
+mod stream;
+
+pub use start::{Progress, MAX_STEPS_PER_WINDOW};
+pub(crate) use stream::{detached, Cancel, Queue, StreamIo};
+pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
 const MAX_RETRY_MS: u64 = 30_000;
@@ -232,18 +239,25 @@ impl BuiltAgent {
     async fn run_untraced(&self, input: Input) -> Result<RunOutcome, KitError> {
         let inner = &self.inner;
         let messages = self.messages(input).await?;
-        let mut run =
+        let run =
             AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
-        self.finish(&mut run, store.as_ref()).await
+        let agent = self.clone();
+        detached(run.run_id(), move |stop| async move {
+            let mut run = run;
+            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await
     }
 
     /// Continues run `run_id` from its latest checkpoint, after a crash
     /// or restart, and returns the answer. A finished run returns its
     /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
+    /// Refuses another agent's run; limits become the stricter of the
+    /// run's and this agent's, and the retry budget counts across resumes.
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -264,7 +278,25 @@ impl BuiltAgent {
             ));
         };
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
-        Ok(self.finish(&mut run, store.as_ref()).await?.text)
+        if run.persona() != name {
+            return Err(KitError::config(
+                name,
+                format!(
+                    "run {run_id} was started by agent `{}`; resume it with that agent",
+                    run.persona()
+                ),
+            ));
+        }
+        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        run.tighten(&current);
+        let agent = self.clone();
+        let store = store.clone();
+        let outcome = detached(run_id, move |stop| async move {
+            let mut run = run;
+            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await?;
+        Ok(outcome.text)
     }
 
     /// Returns the validated persona this agent runs.
@@ -281,19 +313,33 @@ impl BuiltAgent {
         &self.inner.laws
     }
 
+    /// Refuses a restored run whose saved retry count is past this agent's
+    /// cap, before any step: an earlier call already ended it with
+    /// `Retries`. A count equal to the cap may still take its last retry.
+    fn refuse_exhausted(&self, run: &AgentRun) -> Result<(), KitError> {
+        let retries = run.retries();
+        if retries <= self.inner.retries {
+            return Ok(());
+        }
+        assert!(retries > 0);
+        Err(KitError::Retries {
+            run_id: run.run_id(),
+            attempts: retries - 1,
+            last_error: "retries were used up by an earlier call".into(),
+        })
+    }
+
     async fn finish(
         &self,
+        io: &dyn AgentIo,
         run: &mut AgentRun,
         store: &dyn CheckpointStore,
+        cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
-        let io: &dyn AgentIo = &self.inner.io;
         match run.state().clone() {
             RunState::Done { output } => return Ok(self.outcome(run, output)),
             RunState::Failed { error } => {
-                return Err(KitError::Failed {
-                    run_id: run.run_id(),
-                    reason: error,
-                })
+                return Err(KitError::failed(run.run_id(), error, run.host_failed()))
             }
             RunState::Paused { reason, .. } => {
                 return Err(KitError::Paused {
@@ -303,14 +349,29 @@ impl BuiltAgent {
             }
             _ => {}
         }
-        let mut attempts = 0u32;
+        self.refuse_exhausted(run)?;
+        let saved_wait = retry_left(run, io.clock().now_ms());
+        if !saved_wait.is_zero() {
+            tokio::time::sleep(saved_wait).await;
+        }
+        run.set_retry_at_ms(None);
         loop {
-            match drive(run, io, store).await? {
+            let step = drive_until(run, io, store, cancel)
+                .await
+                .map_err(|e| KitError::in_run(run.run_id(), e.into()))?;
+            let Some(step) = step else {
+                return Err(KitError::Cancelled {
+                    run_id: run.run_id(),
+                });
+            };
+            match step {
                 StepOutcome::Done(output) => return Ok(self.outcome(run, output)),
                 StepOutcome::Retry {
                     error,
                     retry_after_ms,
                 } => {
+                    assert!(run.retries() > 0);
+                    let attempts = run.retries() - 1;
                     if attempts >= self.inner.retries {
                         return Err(KitError::Retries {
                             run_id: run.run_id(),
@@ -318,8 +379,11 @@ impl BuiltAgent {
                             last_error: error,
                         });
                     }
-                    tokio::time::sleep(retry_delay(attempts, retry_after_ms)).await;
-                    attempts += 1;
+                    if cancel.sleep(retry_delay(attempts, retry_after_ms)).await {
+                        return Err(KitError::Cancelled {
+                            run_id: run.run_id(),
+                        });
+                    }
                 }
                 StepOutcome::Paused(reason) => {
                     return Err(KitError::Paused {
@@ -328,16 +392,13 @@ impl BuiltAgent {
                     })
                 }
                 StepOutcome::Failed(reason) => {
-                    return Err(KitError::Failed {
-                        run_id: run.run_id(),
-                        reason,
-                    })
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
                 }
                 StepOutcome::Continue => {
-                    unreachable!("drive returns only a final, paused or retry outcome")
+                    unreachable!("drive_until returns only a final, paused or retry outcome")
                 }
             }
-            assert!(attempts <= self.inner.retries);
+            assert!(run.retries() <= self.inner.retries);
         }
     }
 
@@ -378,9 +439,66 @@ fn outcome(run: &AgentRun, output: Value) -> RunOutcome {
     }
 }
 
+/// Steps `run`, saving after every step, until a step ends in something
+/// other than `Continue`, as `drive` does, but checks `cancel` around each
+/// step, so a step in flight always finishes, is billed and saved, then
+/// stops. Output: the outcome, `None` once a stop was asked for, or the
+/// store error.
+async fn drive_until(
+    run: &mut AgentRun,
+    io: &dyn AgentIo,
+    store: &dyn CheckpointStore,
+    cancel: &Cancel,
+) -> Result<Option<StepOutcome>, AgentError> {
+    if store.latest(run.run_id()).await?.is_none() {
+        store.save(run.checkpoint()).await?;
+    }
+    loop {
+        if cancel.is_set() {
+            return Ok(None);
+        }
+        let outcome = run.step(io).await;
+        store.save(run.checkpoint()).await?;
+        if cancel.is_set() {
+            return Ok(None);
+        }
+        if outcome != StepOutcome::Continue {
+            return Ok(Some(outcome));
+        }
+    }
+}
+
 fn retry_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
     let backoff = BASE_RETRY_MS.saturating_mul(1u64 << attempt.min(16));
     Duration::from_millis(retry_after_ms.unwrap_or(backoff).min(MAX_RETRY_MS))
+}
+
+/// Records on `run` the wait after `step`, at `now_ms` on the io clock:
+/// the backoff of a `Retry`, cleared for any other outcome, so the next
+/// checkpoint carries it. Output: the wait of a `Retry`, else `None`.
+fn note_retry(run: &mut AgentRun, step: &StepOutcome, now_ms: i64) -> Option<Duration> {
+    let StepOutcome::Retry { retry_after_ms, .. } = step else {
+        run.set_retry_at_ms(None);
+        return None;
+    };
+    assert!(run.retries() > 0, "a retry step is counted");
+    let wait = retry_delay(run.retries() - 1, *retry_after_ms);
+    let wait_ms = i64::try_from(wait.as_millis()).expect("a retry wait is capped");
+    run.set_retry_at_ms(Some(now_ms.saturating_add(wait_ms)));
+    Some(wait)
+}
+
+/// Returns how much of the retry wait saved on `run` is left at `now_ms`,
+/// capped at the longest retry wait so a skewed clock cannot stall a run.
+/// Output: zero when no wait is saved or it has passed.
+fn retry_left(run: &AgentRun, now_ms: i64) -> Duration {
+    let left = run
+        .retry_at_ms()
+        .map_or(0, |at_ms| at_ms.saturating_sub(now_ms))
+        .clamp(0, i64::try_from(MAX_RETRY_MS).expect("the cap fits"));
+    let left = Duration::from_millis(u64::try_from(left).expect("left is clamped to 0 or more"));
+    assert!(left <= Duration::from_millis(MAX_RETRY_MS));
+    left
 }
 
 #[cfg(test)]

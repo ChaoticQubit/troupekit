@@ -25,7 +25,7 @@ cargo add tokio --features rt-multi-thread,macros
 
 ```toml
 [dependencies]
-troupekit = "0.3.1"
+troupekit = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -92,9 +92,11 @@ Run it again. This time the model asks for `add`, the agent calls your fn, and t
 
 ## Run the repository examples
 
-If you would rather not type, both programs ship as examples in the repository:
+If you would rather not type, both programs ship as examples in the troupekit repository. Clone it and run them from its root, not from `hello-agent`:
 
 ```sh
+git clone https://github.com/ChaoticQubit/troupekit
+cd troupekit
 cargo run -p troupekit --example hello
 cargo run -p troupekit --example tool_agent
 ```

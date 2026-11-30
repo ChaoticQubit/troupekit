@@ -250,3 +250,74 @@ fn appended_sessions_keep_both_trees_and_sum_footers() {
     let (dropped, _) = tree.footer_counts().expect("footers read");
     assert_eq!(dropped, 2 * 8, "each session dropped 8 end fields past the cap");
 }
+
+const HEADER_AB: &str = "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000ab\",\"name\":\"demo\",\"started_us\":1}\n";
+
+#[test]
+fn non_json_numbers_are_bad_lines() {
+    let line = "{\"v\":1,\"t\":\"event\",\"trace\":\"00000000000000ab\",\"span\":0,\"parent\":0,\"cat\":\"laws\",\"name\":\"x\",\"ts_us\":1,\"fields\":{\"n\":1.}}\n";
+    let tree = read(line, ViewLimits::default());
+    assert_eq!(tree.bad_lines(), 1);
+    assert!(tree.nodes().is_empty());
+}
+
+#[test]
+fn rejected_header_leaves_accepted_metadata() {
+    let text = format!("{HEADER_AB}{{\"v\":1,\"t\":\"header\",\"name\":\"replacement\"}}\n");
+    let tree = read(&text, ViewLimits::default());
+    assert_eq!(tree.bad_lines(), 1);
+    assert_eq!(tree.name(), Some("demo"));
+    assert_eq!(tree.trace_id(), Some("00000000000000ab"));
+}
+
+#[test]
+fn reader_caps_fields_text_and_memory() {
+    let fields: String = (0..100).map(|i| format!("\"k{i}\":1,")).collect();
+    let long = "n".repeat(20_000);
+    let line = format!(
+        "{{\"v\":1,\"t\":\"start\",\"trace\":\"00000000000000ab\",\"span\":1,\"parent\":0,\"cat\":\"tools\",\"name\":\"{long}\",\"ts_us\":1,\"fields\":{{{fields}\"{long}\":\"{long}\"}}}}\n"
+    );
+    let tree = read(&line, ViewLimits::default());
+    let node = &tree.nodes()[0];
+    assert_eq!(node.fields().len(), 32);
+    assert_eq!(node.name().len(), 16 * 1024);
+    assert_eq!(tree.dropped_and_cut(), (69, 1));
+    let many: String = (1..=1_000).map(|i| start(i, 0, "s", i)).collect();
+    let capped = read(&many, ViewLimits::default().with_bytes_max(10_000));
+    assert!(capped.bytes_limit_hit());
+    assert!(capped.nodes().len() < 100, "{}", capped.nodes().len());
+    assert!(!read(&many, ViewLimits::default()).bytes_limit_hit());
+}
+
+#[test]
+fn terminal_marks_partial_traces() {
+    let truncated = format!("{SAMPLE}{{\"v\":1,\"t\":\"truncated\",\"trace\":\"00000000000000ab\",\"ts_us\":3000}}\n");
+    let out = render_terminal(&read(&truncated, ViewLimits::default()), &plain(40));
+    assert!(out.starts_with("trace demo 00000000000000ab\npartial: the writer stopped at its byte limit\n"), "{out}");
+    let text: String = (1..=10).map(|i| start(i, 0, "s", i)).collect();
+    let limited = read(&text, ViewLimits::default().with_records_max(3));
+    assert!(render_terminal(&limited, &plain(40)).contains("\npartial: the reader stopped at its limit\n"));
+    assert!(!render_terminal(&read(SAMPLE, ViewLimits::default()), &plain(40)).contains("partial"));
+}
+
+#[test]
+fn terminal_header_names_combined_sessions() {
+    let second = SAMPLE.replace("00000000000000ab", "00000000000000cd");
+    let tree = read(&format!("{SAMPLE}{second}"), ViewLimits::default());
+    assert_eq!(tree.sessions(), 2);
+    let out = render_terminal(&tree, &plain(40));
+    assert!(out.starts_with("trace combined 2 sessions, last demo 00000000000000cd\n"), "{out}");
+    assert_eq!(read(SAMPLE, ViewLimits::default()).sessions(), 1);
+}
+
+#[test]
+fn timeline_labels_are_measured_in_columns() {
+    let text = start(1, 0, "\u{51e6}\u{7406}", 1) + &end(1, 5, 4) + &start(2, 0, "ab", 1) + &end(2, 5, 4);
+    let tree = read(&text, ViewLimits::default());
+    let out = render_terminal(&tree, &plain(40));
+    let rows: Vec<&str> = out.lines().filter(|l| l.ends_with('|')).collect();
+    assert_eq!(rows.len(), 2);
+    let wide = rows[0].chars().count() + 2;
+    assert_eq!(wide, rows[1].chars().count(), "{rows:?}");
+    assert_eq!(rows[0].find('|').unwrap(), "\u{51e6}\u{7406}".len() + 20 + 1);
+}

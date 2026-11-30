@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign};
 
 /// Token and cost totals for a step or a run.
-/// Cost is in millionths of a US dollar so sums stay exact.
-/// Totals combine with `+` and `+=`.
+/// Cost is in millionths of a US dollar. Totals combine with `+` and `+=`,
+/// which saturate at `u64::MAX` per field: a total never wraps below the
+/// real spend, so an overflowed cost still crosses every budget limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -16,9 +17,9 @@ impl Add for Usage {
     type Output = Usage;
     fn add(self, o: Usage) -> Usage {
         Usage {
-            input_tokens: self.input_tokens + o.input_tokens,
-            output_tokens: self.output_tokens + o.output_tokens,
-            cost_usd_micros: self.cost_usd_micros + o.cost_usd_micros,
+            input_tokens: self.input_tokens.saturating_add(o.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(o.output_tokens),
+            cost_usd_micros: self.cost_usd_micros.saturating_add(o.cost_usd_micros),
         }
     }
 }
@@ -102,6 +103,18 @@ mod tests {
         let mut u = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 30 };
         u += Usage { input_tokens: 1, output_tokens: 2, cost_usd_micros: 3 };
         assert_eq!(u, Usage { input_tokens: 11, output_tokens: 7, cost_usd_micros: 33 });
+    }
+
+    #[test]
+    fn usage_add_saturates_instead_of_wrapping() {
+        let max = Usage { input_tokens: u64::MAX, output_tokens: u64::MAX - 1, cost_usd_micros: u64::MAX };
+        let one = Usage { input_tokens: 1, output_tokens: 5, cost_usd_micros: 1 };
+        let sum = max + one;
+        assert_eq!(sum, Usage { input_tokens: u64::MAX, output_tokens: u64::MAX, cost_usd_micros: u64::MAX });
+        let mut total = one;
+        total += max;
+        assert_eq!(total, sum);
+        assert!(total.cost_usd_micros >= max.cost_usd_micros);
     }
 
     #[test]

@@ -14,9 +14,9 @@ pub mod fold;
 pub mod middleware;
 pub mod model;
 pub mod request;
-pub mod route;
 #[cfg(feature = "reqwest")]
 pub mod reqwest_transport;
+pub mod route;
 pub mod sse;
 pub mod status;
 pub mod transport;
@@ -26,7 +26,7 @@ pub use catalog::{Catalog, CatalogError, EmbeddingSpec, Price, BUILTIN_CATALOG};
 #[cfg(feature = "embeddings")]
 pub use embed::HttpEmbedder;
 pub use middleware::{FallbackModel, MeteredModel, RetryModel, RetryPolicy};
-pub use model::{Endpoint, HttpModel, Model};
+pub use model::{Endpoint, FailedCall, HttpModel, Model, RESEND_NOTE_BYTES};
 pub use request::{CompletionRequest, CompletionResponse, Delta, StopReason};
 pub use transport::Transport;
 

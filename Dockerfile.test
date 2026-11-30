@@ -4,4 +4,4 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ENV CARGO_TARGET_DIR=/target
 WORKDIR /src
-CMD ["sh", "-c", "sh scripts/check-boundary.sh && cargo test --workspace --locked"]
+CMD ["sh", "-c", "cargo xtask check-boundary && cargo test --workspace --locked"]

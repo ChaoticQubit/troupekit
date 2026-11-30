@@ -45,7 +45,7 @@ You add an agent the same way, with `.agent(id, agent)`. The agent keeps its own
 
 `.edge(from, to)` sets the order explicitly. The edges must form one chain; with no edges, the nodes run in the order you added them. `.checkpoints(..)`, `.limits(..)`, `.ledger(..)`, `.max_steps(..)` and `.retries(..)` work as they do on an agent.
 
-`run` returns the output value. `run_with` returns a `GraphReport`, which also gives you `state()`, `usage()`, `steps()`, `run_id()` and `trace_path()`. To continue a run after a crash, call `BuiltGraph::resume(run_id)`.
+`run` returns the output value. `run_with` returns a `GraphReport`, which also gives you `state()`, `usage()`, `steps()`, `run_id()` and `trace_path()`. To continue a run after a crash, give the graph `.checkpoints(Storage::sqlite(path))` and call `BuiltGraph::resume(run_id)`; the default in-memory store is lost when the process exits.
 
 ## Workflow TOML
 

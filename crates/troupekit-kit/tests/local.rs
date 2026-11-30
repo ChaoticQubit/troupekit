@@ -11,6 +11,7 @@ use troupekit_providers::route::RoutePolicy;
 struct Scripted {
     info: LocalInfo,
     reply: String,
+    saw_sampling: std::sync::Mutex<Vec<(f32, u32)>>,
 }
 
 impl LocalModel for Scripted {
@@ -37,9 +38,13 @@ impl LocalModel for Scripted {
     fn generate(
         &self,
         _prompt: &[u32],
-        _params: &GenParams,
+        params: &GenParams,
         on_token: &mut dyn FnMut(&str) -> Flow,
     ) -> Result<Generation, LocalError> {
+        self.saw_sampling
+            .lock()
+            .expect("lock")
+            .push((params.temperature(), params.seed()));
         on_token(&self.reply);
         Ok(Generation::new(
             self.reply.clone(),
@@ -73,9 +78,14 @@ impl LocalModel for Scripted {
 }
 
 fn on_device(reply: &str, dims: usize) -> Arc<dyn LocalModel> {
+    scripted_device(reply, dims)
+}
+
+fn scripted_device(reply: &str, dims: usize) -> Arc<Scripted> {
     Arc::new(Scripted {
         info: LocalInfo::new(4_096, 256, dims, true),
         reply: reply.to_string(),
+        saw_sampling: std::sync::Mutex::new(Vec::new()),
     })
 }
 
@@ -215,6 +225,54 @@ async fn local_selector_needs_file_or_download() {
     assert!(text.contains("once"), "{text}");
 }
 
+fn toml_persona(model: &str) -> Agent {
+    Agent::from_toml(format!(
+        "name = \"toml\"\ninstructions = \"Answer.\"\nmodel = \"{model}\"\n"
+    ))
+}
+
+#[tokio::test]
+async fn toml_local_model_is_the_on_device_model() {
+    let twice = toml_persona("local/smollm2-135m-instruct-q2k").local(on_device("x", 0));
+    let text = config_error(twice).await;
+    assert!(text.contains("once"), "{text}");
+}
+
+#[cfg(feature = "knowledge")]
+#[tokio::test]
+async fn toml_local_model_loads_from_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
+    let text = config_error(toml_persona("local/smollm2-135m-instruct-q2k")).await;
+    assert!(text.contains(".download(true)"), "{text}");
+}
+
+#[tokio::test]
+async fn toml_cloud_model_with_local_keeps_the_cloud() {
+    let open = scripted();
+    let text = toml_persona("openai/gpt-6-luna")
+        .api_key(secret("sk-local-test"))
+        .transport(open.clone())
+        .local(on_device("from the device", 0))
+        .run("hi")
+        .await
+        .unwrap();
+    assert_eq!(text, "Hi there");
+    assert_eq!(open.sent().len(), 1, "a TOML cloud model is not dropped");
+
+    let private = scripted();
+    let text = toml_persona("openai/gpt-6-luna")
+        .api_key(secret("sk-local-test"))
+        .transport(private.clone())
+        .local(on_device("from the device", 0))
+        .private(true)
+        .run("hi")
+        .await
+        .unwrap();
+    assert_eq!(text, "from the device");
+    assert!(private.sent().is_empty(), "private stays on the device");
+}
+
 #[cfg(not(feature = "llama"))]
 #[tokio::test]
 async fn local_without_llama_feature_names_it() {
@@ -224,6 +282,15 @@ async fn local_without_llama_feature_names_it() {
     let text = config_error(agent).await;
     assert!(text.contains("`llama`"), "{text}");
     assert!(text.contains("model.gguf"), "{text}");
+}
+
+#[tokio::test]
+async fn empty_name_with_local_file_is_a_config_error() {
+    let agent = Agent::new("")
+        .instructions("Answer.")
+        .local(PathBuf::from("missing.gguf"));
+    let text = config_error(agent).await;
+    assert!(text.contains("name must be"), "{text}");
 }
 
 #[tokio::test]
@@ -260,6 +327,40 @@ async fn route_file_binds_local_and_cloud() {
         .route_file(path("solo.toml", "local"));
     let text = config_error(solo).await;
     assert!(text.contains("cloud model"), "{text}");
+}
+
+#[tokio::test]
+async fn routed_run_bills_the_target_that_served() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"local\"\n[[target]]\nid = \"local\"\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        output_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let out = Agent::new("routed")
+        .instructions("Echo the user.")
+        .model("fake/m")
+        .model_client(echo_model())
+        .price(paid)
+        .local(on_device("from the device", 0))
+        .route(policy)
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(out.text(), "from the device");
+    assert!(
+        out.usage().input_tokens > 0,
+        "the device reply reports tokens"
+    );
+    assert_eq!(
+        out.usage().cost_usd_micros,
+        0,
+        "the device served it for free"
+    );
 }
 
 #[tokio::test]
@@ -322,4 +423,23 @@ async fn private_route_needs_no_cloud_key() {
         .await
         .unwrap_err();
     assert!(matches!(err, KitError::MissingKey { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn local_settings_reach_the_on_device_sampler() {
+    let device = scripted_device("from the device", 0);
+    let greedy = troupekit_local::LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(42);
+    let text = Agent::new("solo")
+        .instructions("Answer.")
+        .local(device.clone() as Arc<dyn LocalModel>)
+        .local_settings(greedy)
+        .run("hi")
+        .await
+        .unwrap();
+    assert_eq!(text, "from the device");
+    let saw = device.saw_sampling.lock().expect("lock").clone();
+    assert!(!saw.is_empty(), "the device model was called");
+    assert!(saw.iter().all(|s| *s == (0.0, 42)), "{saw:?}");
 }

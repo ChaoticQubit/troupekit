@@ -3,7 +3,12 @@ use std::fmt;
 #[cfg(feature = "sqlite")]
 use std::path::PathBuf;
 use std::sync::Arc;
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, UsageLedger};
+
+pub(crate) type Opened = (
+    Option<Arc<dyn CheckpointStore>>,
+    Option<Arc<dyn UsageLedger>>,
+);
 
 /// Where an agent or graph keeps run checkpoints.
 /// `memory()` (the default) uses a fresh in-memory store per run, so
@@ -36,8 +41,8 @@ impl Storage {
     }
 
     /// Keeps checkpoints in the SQLite file at `path`, opened at `build`.
-    /// Enables `resume(run_id)`, also from a later process.
-    /// Needs the `sqlite` feature, on by default.
+    /// Enables `resume(run_id)`, also from a later process. A route's daily
+    /// cloud spend is kept there too. Needs the `sqlite` feature, on by default.
     #[cfg(feature = "sqlite")]
     pub fn sqlite(path: impl Into<PathBuf>) -> Self {
         Storage(Kind::Sqlite(path.into()))
@@ -50,15 +55,18 @@ impl Storage {
         Storage(Kind::Custom(store))
     }
 
-    pub(crate) async fn open(&self) -> Result<Option<Arc<dyn CheckpointStore>>, KitError> {
+    /// Opens the checkpoint store and, for `sqlite`, the same file as the
+    /// durable default ledger for a route's daily cloud spend. Output: the
+    /// store and the ledger; `memory` and `custom` give no ledger.
+    pub(crate) async fn open(&self) -> Result<Opened, KitError> {
         match &self.0 {
-            Kind::Memory => Ok(None),
+            Kind::Memory => Ok((None, None)),
             #[cfg(feature = "sqlite")]
             Kind::Sqlite(path) => {
-                let store = troupekit_store_sqlite::SqliteStore::open(path).await?;
-                Ok(Some(Arc::new(store)))
+                let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(path).await?);
+                Ok((Some(store.clone()), Some(store)))
             }
-            Kind::Custom(store) => Ok(Some(store.clone())),
+            Kind::Custom(store) => Ok((Some(store.clone()), None)),
         }
     }
 }

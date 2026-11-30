@@ -1373,6 +1373,26 @@ async fn tool_node_emits_tool_span() {
 }
 
 #[tokio::test]
+async fn tool_error_result_marks_the_tool_span_failed() {
+    let (f, w) = tool_only("x", "string", ToolOutput::error("boom"));
+    let mut run = GraphRun::new(w, Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    let (tracer, sink) = traced();
+    tracer.in_scope(drive(&mut run, &f.io)).await;
+    drop(tracer);
+    let records = trace_records(&sink);
+    let tool = named(&records, "tool.call");
+    assert_eq!(tool.len(), 1);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == tool[0]["span"])
+        .unwrap();
+    assert_eq!(end["ok"], false, "{end}");
+    assert_eq!(end["fields"]["is_error"], true);
+}
+
+#[tokio::test]
 async fn max_steps_law_event_is_emitted() {
     let mut tools = ToolRegistry::new();
     tools
@@ -1421,4 +1441,35 @@ async fn agent_node_applies_persona_trace_keys() {
     assert_eq!(named(&records, "model.call").len(), 1, "the persona's keys add models");
     assert!(named(&records, "graph.step").is_empty(), "the host scope keeps graphs off");
     assert!(named(&records, "tool.call").is_empty());
+}
+
+#[tokio::test]
+async fn only_a_host_kind_marks_the_graph_host_failed() {
+    for (kind, host) in [
+        (ProviderErrorKind::Host, true),
+        (ProviderErrorKind::BadRequest, false),
+        (ProviderErrorKind::Auth, false),
+    ] {
+        let model = FnModel::new("fake/m", move |_| {
+            Err(ProviderError::new(kind, "host model callback failed: offline"))
+        });
+        let tools = saving_tool(Arc::new(Mutex::new(Vec::new())));
+        let f = fixture(model, tools, Conditions::new());
+        let mut run = GraphRun::new(
+            wf(LINEAR),
+            input(&[("goal", json!("run 5k"))]),
+            Limits::default(),
+            &f.io,
+        )
+        .await
+        .unwrap();
+        let GraphOutcome::Failed(error) = drive(&mut run, &f.io).await else {
+            panic!("the plan node fails for {kind:?}");
+        };
+        assert!(error.contains("host model callback failed"), "{error}");
+        assert_eq!(run.host_failed(), host, "{kind:?}");
+        assert!(!run.retryable(), "{kind:?}");
+        let back = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(back.host_failed(), host, "{kind:?}");
+    }
 }

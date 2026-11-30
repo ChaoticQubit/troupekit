@@ -230,11 +230,16 @@ impl NetworkProbe for PassiveProbe {
         }
         state.failures = state.failures.saturating_add(1);
         if state.failures >= self.failures_max {
-            state.offline_since_ms = Some(now);
+            let since = state.offline_since_ms.map_or(now, |s| s.max(now));
+            state.offline_since_ms = Some(since);
         }
         assert!(
             state.offline_since_ms.is_some() || state.failures < self.failures_max,
             "enough failures always mark offline"
+        );
+        assert!(
+            state.offline_since_ms.is_none_or(|s| s >= now),
+            "an older failure never moves the offline start back"
         );
     }
 }
