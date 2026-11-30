@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Add troupekit 0.3 to a Rust project and pick its features.
+description: Add troupekit 0.4 to a Rust project and pick its features.
 ---
 
 # Install

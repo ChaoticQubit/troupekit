@@ -1,6 +1,6 @@
 ---
 title: One core
-description: One Rust library that builds for servers, desktops, iOS and Android, with Swift, Kotlin and Python bindings over the same core coming in 0.4.
+description: One Rust library that builds for servers, desktops, iOS and Android, with Swift, Kotlin and Python bindings over the same core since 0.4.
 ---
 
 # One core
@@ -11,15 +11,15 @@ A Python agent framework needs a Python runtime wherever the agent runs, and a T
 
 CI builds the whole workspace on every pull request for six targets: Linux x86_64 and arm64, macOS, Windows, iOS (`aarch64-apple-ios`) and Android (`aarch64-linux-android`), including a build without the TLS stack and a SQLCipher build for both phones. [Platform support](../reference/platforms.md) lists what each target checks. A build without the TLS stack leaves out `reqwest`, for an app that brings its own HTTP transport.
 
-## Bindings, coming in 0.4
+## Bindings, since 0.4
 
-In 0.3 an app cannot call troupekit from Swift or Kotlin yet. The bindings are being built on the 0.4 release branch, all over one shared layer so that every language sees the same API:
+Since 0.4 an app can call troupekit from Swift and Kotlin, and a script from Python. All three bindings sit over one shared layer, so every language sees the same API:
 
 - [`troupekit-ffi-core`](https://github.com/ChaoticQubit/troupekit/blob/bee50e4e939f4ef296a98d1a946348edb04a717e/crates/troupekit-ffi-core/Cargo.toml), a binding-neutral API of plain Rust handles, records and host traits;
 - [`troupekit-ffi`](https://github.com/ChaoticQubit/troupekit/blob/bee50e4e939f4ef296a98d1a946348edb04a717e/crates/troupekit-ffi/Cargo.toml), the UniFFI adapter for Swift and Kotlin;
 - [`troupekit-py`](https://github.com/ChaoticQubit/troupekit/blob/bee50e4e939f4ef296a98d1a946348edb04a717e/crates/troupekit-py/Cargo.toml), the PyO3 adapter for Python.
 
-Because there is one core, a fix or a new feature lands once, and the durable runs, spend limits and route policy behave the same from every language. Until 0.4 ships, this section describes work in progress, not a release.
+Because there is one core, a fix or a new feature lands once, and the durable runs, spend limits and route policy behave the same from every language. The bindings are built from source; no SPM, Maven or PyPI package is published yet. Build them from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`.
 
 ## What it does not do
 

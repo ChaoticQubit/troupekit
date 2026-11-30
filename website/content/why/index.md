@@ -33,9 +33,9 @@ Many frameworks have one or two of the pieces below. What we did not find in the
 | Bend proofs and laws | CI checks two proofs about the run state machine and the route planner. Law files on an agent are validated, not enforced yet. | [Proofs and laws](proofs.md) |
 | Runtime assertions | Internal invariants are checked while the program runs, in release builds too. | [Assertions](assertions.md) |
 | On-device models | llama.cpp runs a GGUF model inside your process, and a route policy picks device or cloud per call. | [On-device models](on-device.md) |
-| One Rust core | The same crate builds for Linux, macOS, Windows, iOS and Android; Swift, Kotlin and Python bindings are coming in 0.4. | [One core](one-core.md) |
+| One Rust core | The same crate builds for Linux, macOS, Windows, iOS and Android; Swift, Kotlin and Python bindings over it since 0.4, built from source. | [One core](one-core.md) |
 | A real end-to-end suite | Tests that build agents through the public API and run them against a real model and a real GGUF, nothing mocked. In review. | [Tested end to end](tested-end-to-end.md) |
 
 ## What it does not do yet
 
-Being fair works both ways, so here is what is missing, with the release that plans it: Swift, Kotlin and Python bindings (0.4), team and crew patterns (0.5), MCP tools (0.6), `troupekit verify`, record and replay, and an eval harness (0.7), and external vector databases (2.0). The [Roadmap](../roadmap.md) lists them all. Troupekit is young and its community is small; every comparison page says where the other project is the better pick.
+Being fair works both ways, so here is what is missing, with the release that plans it: SPM, Maven and PyPI packages for the bindings (later), team and crew patterns (0.5), MCP tools (0.6), `troupekit verify`, record and replay, and an eval harness (0.7), and external vector databases (2.0). The [Roadmap](../roadmap.md) lists them all. Troupekit is young and its community is small; every comparison page says where the other project is the better pick.

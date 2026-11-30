@@ -1,6 +1,6 @@
 ---
 title: Platform support
-description: The targets CI builds and tests troupekit 0.3 on.
+description: The targets CI builds and tests troupekit 0.4 on.
 ---
 
 # Platform support
@@ -25,4 +25,4 @@ A build "without the TLS stack" is `cargo build -p troupekit --no-default-featur
 Two features get their own Linux jobs, because they pull in C code. The `llama` job fetches llama.cpp and an embedding GGUF and runs the pooled-embedding test of `troupekit-local`. The `sqlcipher` and `sqlcipher-system` jobs run the SQLite store tests with each feature on.
 
 > [!NOTE]
-> CI builds for iOS and Android today, but an app cannot call troupekit from Swift or Kotlin yet. The Swift, Kotlin and Python bindings arrive in 0.4.
+> CI builds for iOS and Android, and since 0.4 an app can call troupekit from Swift or Kotlin, and a script from Python. The bindings are built from source; no SPM, Maven or PyPI package is published yet.

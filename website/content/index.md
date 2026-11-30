@@ -7,7 +7,7 @@ description: What troupekit is, who it is for, what ships today, what comes next
 
 Troupekit is a Rust framework for building LLM agents that run inside your own program. You describe an agent in Rust with the `#[agent]` macro, or in a persona TOML file. You give it tools, documents and memory, and run it on a hosted model, on a model on the device, or on whichever of the two a policy picks for each call. The whole stack is one Rust library: there is no Python runtime, no server to deploy and no separate database. Its state lives in memory, or in one SQLite file when you want it to survive a crash.
 
-It is for Rust developers who want an agent as part of an app or a service rather than as a hosted product. A desktop app, a backend worker and a tool on a small Linux board all link the same crate. Phone apps are where the project is heading: version 0.3 builds for iOS and Android, and 0.4 adds the Swift and Kotlin bindings that let an app call it.
+It is for Rust developers who want an agent as part of an app or a service rather than as a hosted product. A desktop app, a backend worker and a tool on a small Linux board all link the same crate. Phone apps can use it too: version 0.4 builds for iOS and Android and has the Swift and Kotlin bindings that let an app call it, built from source for now.
 
 ## The problem it solves
 
@@ -37,7 +37,7 @@ async fn main() -> Result<(), KitError> {
 
 ## What ships today
 
-Everything below is in the published 0.3 crates on crates.io today.
+Everything below is in 0.4 today. The Rust crates are on crates.io; the Swift, Kotlin and Python bindings are built from source.
 
 | Area | What you get |
 |---|---|
@@ -52,13 +52,14 @@ Everything below is in the published 0.3 crates on crates.io today.
 | Tracing | One call, `.tracing(true)`, records every model call, tool call and graph step as spans in a JSONL file. `troupekit trace` shows them in the terminal or as one HTML page. See [Tracing and budgets](concepts/tracing.md). |
 | Storage | Checkpoints, memory, blobs, a job queue and a usage ledger in memory or in one SQLite file, optionally encrypted with SQLCipher. |
 | Platforms | CI builds for Linux on x86_64 and aarch64, Windows, macOS, Android and iOS. See [Platform support](reference/platforms.md). |
+| Apps | Swift and Kotlin bindings for iOS and Android apps, Python bindings, and adapters for the on-device models that Apple and Android ship. Built from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`. |
 
 > [!NOTE]
-> Laws (`.bend` files) are checked, stored and traced in 0.3, but a run does not prove them yet; that arrives in 0.7.
+> Laws (`.bend` files) are checked, stored and traced in 0.4, but a run does not prove them yet; that arrives in 0.7.
 
 ## What is coming
 
-Version 0.4 brings troupekit into apps. It adds Swift and Kotlin bindings for iOS and Android, Python bindings, and adapters for the on-device models that Apple and Android ship. Version 0.5 is about agents working together: team, crew and handoff patterns in TOML, parallel branches, fan-out over a list, and forking a run from any checkpoint.
+SPM, Maven and PyPI packages for the 0.4 bindings are not published yet. Version 0.5 is about agents working together: team, crew and handoff patterns in TOML, parallel branches, fan-out over a list, and forking a run from any checkpoint.
 
 The [Roadmap](roadmap.md) lists every planned release.
 
@@ -83,7 +84,7 @@ Rust already has good agent frameworks, and most of them cover more ground than 
 | Spend limits in USD or tokens | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> |
 | Tracing of model and tool calls | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
 | MCP tools | <span class="no">✗ 0.6</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
-| Use from Python (bindings or SDK) | <span class="no">✗ 0.4</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
+| Use from Python (bindings or SDK) | <span class="yes">✓ from source</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="yes">✓</span> |
 | Rust builds for iOS or Android | <span class="yes">✓</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="no">✗</span> | <span class="yes">✓</span> | <span class="no">✗</span> |
 
 ✓ has it. ✗ does not. A version after ✗ means planned for that release. Spend limits are marked at each project's latest release: Rig's cap is in its coding agent, not the library, and langchain-rust's token hook is on its main branch only. The [Compare](compare/index.md) section reads twenty frameworks in Rust, Python and TypeScript at their releases, with the same agent built in each.
@@ -92,7 +93,7 @@ Each of the others is the better pick for some jobs. Rig, the largest of these, 
 
 ## The crates
 
-Version 0.3 is a workspace of fifteen crates. You normally depend on `troupekit` only; it re-exports the engines as modules.
+Version 0.4 is a workspace of nineteen crates, seventeen of them on crates.io. You normally depend on `troupekit` only; it re-exports the engines as modules.
 
 | Crate | What it does |
 |---|---|

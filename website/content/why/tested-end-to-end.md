@@ -28,4 +28,4 @@ The [workflow](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c091834
 
 ## What it does not cover yet
 
-The suite names its own gaps. Two tests are skipped with a reason in the code: a local tool call (the small test model answers in prose instead of calling the tool) and the reported cost of an offline routed run (a billing bug with its fix on the way). A generated "Tested end to end" page, built in CI from the suite's own results file so it cannot claim a pass that did not happen, is planned once the suite merges.
+The suite names its own gaps. Two tests are skipped with a reason in the code: a local tool call (the small test model answers in prose instead of calling the tool) and the reported cost of an offline routed run (skipped for a billing bug that 0.4.0 fixes; the test is not turned back on yet). A generated "Tested end to end" page, built in CI from the suite's own results file so it cannot claim a pass that did not happen, is planned once the suite merges.

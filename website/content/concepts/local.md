@@ -15,7 +15,7 @@ An agent with `.local(..)` and no `.model(..)` is local only. If you name a cata
 
 The on-device model samples at temperature 0.7 with a fixed seed when a request sets no temperature. Set `.local_settings(LocalChatSettings::default().with_default_temperature(0.0))` for greedy replies that repeat for the same input; the same settings also carry the seed, tool mode, end-of-text ban and confidence floor.
 
-The local catalog has one row in 0.3, `smollm2-135m-instruct-q2k`, a 135M-parameter model for phones with an 8192-token context:
+The local catalog has one row in 0.4, `smollm2-135m-instruct-q2k`, a 135M-parameter model for phones with an 8192-token context:
 
 ```toml
 [[model]]
@@ -119,4 +119,4 @@ A tier is a label for a kind of task, such as `small` or `large`. `.tier(name)` 
 The network and device rules need to know the state of the machine. Your app knows it best, so it can keep a `NetworkState` handle and pass it with `.network(state)`. Without one, a passive probe infers the network state from network errors. In the same way, `.device(state)` reads battery and thermal state from a `DeviceState` handle; without it both are unknown and the device rules are skipped.
 
 > [!NOTE]
-> Adapters for the on-device models that Apple and Android ship arrive in 0.4.
+> Adapters for the on-device models that Apple and Android ship are in 0.4, in the bindings: `AppleFoundationModel` in the Swift `TroupekitApple` library and `OnDeviceModel` (LiteRT-LM) in the Kotlin `troupekit-android` library. A Rust program cannot use them.
