@@ -21,10 +21,10 @@ Each key does what the builder method of the same name does: `max_turns = 4` in 
 
 | Group | Keys |
 |---|---|
-| Model and limits | `model`, `max_turns`, `max_tokens`, `retries`, `limits`, `local`, `download`, `route`, `private`, `tier` |
+| Model and limits | `model`, `model_client`, `transport`, `max_turns`, `max_tokens`, `retries`, `limits`, `local`, `download`, `route`, `private`, `tier` |
 | Prompt | `name`, `display_name`, `role`, `goal`, `instructions` |
 | Capabilities | `tools`, `evals`, `memory`, `knowledge`, `laws`, `auto_laws` |
-| Storage and tracing | `checkpoints`, `trace`, `trace_content` |
+| Storage and tracing | `checkpoints`, `events`, `trace`, `trace_content` |
 
 One key has no builder twin: `crate` sets the path to the troupekit crate.
 
@@ -73,7 +73,7 @@ Every setting has a default except the three an agent cannot do without: a name,
 
 `build()` checks everything an agent needs before it costs you anything: settings, tools, persona, laws, evals, model, key and storage. It makes no model call. It returns a `BuiltAgent`, which you can share between tasks and run as often as you like.
 
-`run(input)` returns the final answer as a `String`. `run_with(input)` returns a `RunOutcome` with the details: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`, `messages()` and `trace_path()`. If a process dies mid-run, `BuiltAgent::resume(run_id)` continues the run from its latest checkpoint, as long as the checkpoints were in `Storage::sqlite(..)` or `Storage::custom(..)`.
+`run(input)` returns the final answer as a `String`. `run_with(input)` returns a `RunOutcome` with the details: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`, `messages()` and `trace_path()`. If a process dies mid-run, `BuiltAgent::resume(run_id)` continues the run from its latest checkpoint, as long as the checkpoints were in `Storage::sqlite(..)` or `Storage::custom(..)`. To have the run id before the run can die, start it with `BuiltAgent::start(input)`, which saves the first checkpoint and returns the id with no model call, then continue it with `resume(run_id)` or `resume_for(run_id, budget)`.
 
 `Agent::run` and `Agent::run_with` build and run in one call. That is handy for a one-off; keep the `BuiltAgent` when you run the same agent more than once, so it is checked only once.
 
@@ -114,7 +114,7 @@ sources = "list<{title, url}>"
 | Type | Means |
 |---|---|
 | `string`, `int`, `number`, `bool` | a scalar |
-| `list`, `list<T>` | a list, of anything or of `T` |
+| `list`, `list<T>` | a list of strings, or of `T` |
 | `{a, b: T}` | an object; a field without a type is a string |
 | `enum(x, y)` | one of the listed values |
 | any type with a trailing `?` | the value may be null |

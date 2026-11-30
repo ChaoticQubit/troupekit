@@ -9,9 +9,9 @@ An agent that loops on a tool can burn through a budget in minutes, and a turn c
 
 ## How it works
 
-Before every model call, a run estimates the cost of that call and checks it against the limits you set. If the estimate says the call would cross one, the run pauses or fails instead of making the call. With no limits set, an agent's default, nothing is checked. The check lives in [`budget::check`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L127).
+Before every model call, a run estimates the cost of that call and checks it against the limits you set. If the estimate says the call would cross one, the run pauses or fails instead of making the call. With no limits set, an agent's default, nothing is checked. The check lives in [`budget::check`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-agent/src/budget.rs#L273).
 
-- **The estimate never under-counts output.** It counts the input as a quarter of the JSON bytes of the system text, messages and tool specs, rounded up, plus the full `max_tokens` of output and every web search the hosted tools allow. The input count is an approximation, not a bound ([`estimate`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs#L95-L99)).
+- **The estimate never under-counts output.** It counts the input as a quarter of the JSON bytes of the system text, messages and tool specs, rounded up, plus the full `max_tokens` of output and every web search the hosted tools allow. The input count is an approximation, not a bound ([`estimate`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-agent/src/budget.rs#L121-L125)).
 - **Four layers.** `Limits` holds a cap for one call, for the whole run, and two period caps that count spend across runs: one for a scope, such as a goal's month, and one for a user. Amounts are in millionths of a US dollar.
 - **The ledger.** Period caps read their totals from a usage ledger. The SQLite store has one, so a cap holds across restarts, and agents that share the file see each other's recorded spend. Before each call a run holds the call's estimate under the period keys until its cost is recorded, so runs in one process that share the ledger cannot both take the last room.
 - **Unknown prices stop the run.** If a model's price is not verified and the run has limits, the check reports `unverified_price` and the run pauses, rather than guessing.
@@ -52,8 +52,8 @@ A hosted graph run that paused on its budget continues once you raise it with `R
 
 ## Proof
 
-- Unit tests next to the code, such as `each_layer_pauses_by_name` and `persona_budget_only_tightens` in [`budget.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/budget.rs).
-- End-to-end tests, in review in pull request #54: [`run_limit_stops_before_the_call`](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c09183415e648680c28460b8364b8/crates/troupekit-e2e/tests/e2e/spend.rs#L23) and [`scope_limit_on_a_shared_ledger_stops_new_runs`](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c09183415e648680c28460b8364b8/crates/troupekit-e2e/tests/e2e/spend.rs#L45).
+- Unit tests next to the code, such as `each_layer_pauses_by_name` and `persona_budget_only_tightens` in [`budget.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-agent/src/budget.rs).
+- End-to-end tests: [`run_limit_stops_before_the_call`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/spend.rs#L24) and [`scope_limit_on_a_shared_ledger_stops_new_runs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/spend.rs#L46).
 
 ## Elsewhere
 

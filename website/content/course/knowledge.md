@@ -45,7 +45,7 @@ for question in [
 }
 ```
 
-The first two are covered by articles in `examples/support/docs`. The third is not, and that is on purpose.
+The first two are covered by articles in `crates/troupekit/examples/support/docs`. The third is not, and that is on purpose.
 
 ## Try it
 

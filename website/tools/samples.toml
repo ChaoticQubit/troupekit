@@ -31,7 +31,7 @@ files = ["crates/troupekit/examples/support/agent.rs"]
 [[block]]
 page = "concepts/knowledge.md"
 n = 3
-starts = "usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8]"
+starts = "usage: troupekit ingest <dir> [--db FILE] [--index NAME] [--scope NAME] --embedder SELECTOR [--catalog FILE] [--key-env VAR] [--chunk-tokens N] [--overlap-tokens N] [--kind brute|hnsw] [--quant f32|f16|i8] [--max-remove-share PERCENT] [--allow-remove-all]"
 files = ["crates/troupekit-cli/src/args.rs"]
 
 [[block]]

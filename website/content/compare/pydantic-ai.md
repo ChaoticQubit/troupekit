@@ -1,6 +1,6 @@
 ---
 title: Troupekit and PydanticAI
-description: PydanticAI 2.77.0 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: PydanticAI 2.77.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and PydanticAI
@@ -86,7 +86,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -100,14 +100,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | PydanticAI 2.77.0 | Troupekit 0.3 |
+| | PydanticAI 2.77.0 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Through an engine: Temporal, DBOS, Prefect, Restate and five more ([overview.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/durable_execution/overview.md#L7)). DBOS runs in process on SQLite; plain function tools run again on recovery unless wrapped as DBOS steps ([dbos.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/durable_execution/dbos.md#L191-L193)) | Built in, opt-in with `Storage::sqlite`: a checkpoint after every step; tools get an idempotency key for replays |
 | Spend limits | USD and tokens. Limits are checked after a response has arrived and been billed, so the response that crosses one is kept ([agent.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/agent.md#L1097)) | USD only, when you set it; checked before each call on an estimate that counts the full `max_tokens` of output but only approximates input as a quarter of the request's JSON bytes, so a call the estimate says would cross the cap is not made |
 | Tracing | OpenTelemetry, with Logfire as an option ([logfire.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/logfire.md#L168-L172)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | Pydantic Evals, which grades outputs and trajectories ([evals.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/evals.md#L8)) | Evals on the persona, checked on every run; an eval harness is planned for 0.7 |
 | Offline and on-device | Ollama and other servers ([ollama.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/models/ollama.md#L17)); no in-process model, the Outlines integration was removed ([migration.md](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/docs/migration.md#L47)) | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | No iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | No iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Python 3.11 or newer ([pyproject.toml](https://github.com/pydantic/pydantic-ai/blob/435f94ca8864c5d7dea257b130b10744a64bf3ab/pyproject.toml#L48)) | Compiles into your program |
 
 ## Where PydanticAI is better

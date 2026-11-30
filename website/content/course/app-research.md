@@ -84,7 +84,7 @@ You should see the first process end uncleanly, `outline identical in both proce
 
 ## What this buys you in production
 
-A job that runs many agents in a row, such as research, document processing or a migration, can now be stopped at any point: by a deploy, a crash or you. Nothing that finished is lost, and nothing that finished is paid for twice. Two habits keep it that way:
+A job that runs many agents in a row, such as research, document processing or a migration, can now be stopped at any point: by a deploy, a crash or you. No step whose checkpoint was saved is lost or paid for twice. Two habits keep it that way:
 
 - Keep the graph the same between the process that starts a run and the one that resumes it. A changed graph is refused, because its checkpoints would mean something else.
 - Treat the step that was in flight as one that may run twice. Here that is `hold`, which is harmless. A step that sends or charges should use the idempotency key in `ToolContext`.

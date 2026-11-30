@@ -33,7 +33,7 @@ recommended = false
 
 ## The model cache
 
-Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size matches the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download never lands in the cache. A file already in the folder is not hashed again: it is used whenever its size matches, so keep the folder writable only by your own user.
+Downloaded models live in one folder, one `<id>-<sha256>.gguf` file per catalog row. A file is used only when its size and SHA-256 match the catalog, and a download is checked against its SHA-256 before it gets its final name, so a half-finished or tampered download never lands in the cache. A file already in the folder is hashed once per process; later loads skip the hash while the file keeps its device, inode, size and modification time.
 
 The folder is `$TROUPEKIT_MODEL_DIR` when it is set, else `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`. A mobile app has its own storage rules, so it passes its own folder to `ModelCache::new(dir)`.
 
@@ -107,10 +107,10 @@ Whether a target runs on the device is never read from TOML. Your code declares 
 
 ## Private agents
 
-Some data must never leave the device. `.private(true)` keeps an agent's model requests on the device, even on fallback: the route never plans a cloud target. `build` also refuses a private agent that would send text to a cloud model another way: one with no on-device model, a cloud knowledge embedder, or a judge eval that names a cloud model.
+Some data must never leave the device. `.private(true)` keeps an agent's model requests on the device, even on fallback: the route never plans a cloud target. `build` also refuses a private agent that would send text to a cloud model another way: one with no on-device model, a cloud knowledge embedder, a judge eval that names a cloud model, or a network tool.
 
 > [!WARNING]
-> `.private(true)` does not stop tools. `web_fetch`, `web_search` and HTTP tools still send their requests over the network, with whatever the model puts in the arguments. Give a private agent no network tools.
+> `build` refuses `web_fetch`, `web_search`, declarative HTTP tools and hosted tools on a private agent. A tool of your own is trusted: a `#[tool]` fn or a `tool(..)` value is never refused, even when it sends a request. To have `build` refuse one, implement `Tool` yourself and override `uses_network` to return `true`, or give a private agent none of your network tools.
 
 ## Tiers, network and device state
 
@@ -119,4 +119,4 @@ A tier is a label for a kind of task, such as `small` or `large`. `.tier(name)` 
 The network and device rules need to know the state of the machine. Your app knows it best, so it can keep a `NetworkState` handle and pass it with `.network(state)`. Without one, a passive probe infers the network state from network errors. In the same way, `.device(state)` reads battery and thermal state from a `DeviceState` handle; without it both are unknown and the device rules are skipped.
 
 > [!NOTE]
-> Adapters for the on-device models that Apple and Android ship are in 0.4, in the bindings: `AppleFoundationModel` in the Swift `TroupekitApple` library and `OnDeviceModel` (LiteRT-LM) in the Kotlin `troupekit-android` library. A Rust program cannot use them.
+> Adapters for on-device models are in 0.4, in the bindings: `AppleFoundationModel` in the Swift `TroupekitApple` library and `OnDeviceModel` in the Kotlin `troupekit-android` library, which loads a LiteRT-LM model file that your app supplies. A Rust program cannot use them.

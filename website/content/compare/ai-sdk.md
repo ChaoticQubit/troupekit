@@ -1,6 +1,6 @@
 ---
 title: Troupekit and the AI SDK
-description: The Vercel AI SDK 7.0.184 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: The Vercel AI SDK 7.0.184 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and the AI SDK
@@ -86,7 +86,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -100,14 +100,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | AI SDK 7.0.184 | Troupekit 0.3 |
+| | AI SDK 7.0.184 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Separate `@ai-sdk/workflow` and `workflow` packages, tools marked `'use step'`, and a store: local for development, Postgres or your own to self-host | Built in, opt-in: checkpoint after every step once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | None built in; step caps, 20 steps by default ([loop-control.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-agents/04-loop-control.mdx#L53)) | USD per call, per run and per period, when you set them; checked before each call |
 | Tracing | OpenTelemetry through `@ai-sdk/otel`, and DevTools for local development ([telemetry.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/03-ai-sdk-core/60-telemetry.mdx#L8-L19)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | None found in the docs | Evals on the persona, checked on every run |
-| Offline and on-device | Community providers: llama.cpp in Node ([llama-cpp.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/providers/05-community-providers/24-llama-cpp.mdx#L8-L10)), Ollama, and Apple's on-device models from iOS 26 through React Native ([react-native-apple.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/providers/05-community-providers/35-react-native-apple.mdx#L8)) | llama.cpp in process, Ollama, and a route policy per call; Apple and Android on-device models coming in 0.4 |
-| Mobile | An Expo quickstart whose model call runs in a server route ([expo.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/02-getting-started/07-expo.mdx#L65-L67)), plus the community provider above | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Offline and on-device | Community providers: llama.cpp in Node ([llama-cpp.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/providers/05-community-providers/24-llama-cpp.mdx#L8-L10)), Ollama, and Apple's on-device models from iOS 26 through React Native ([react-native-apple.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/providers/05-community-providers/35-react-native-apple.mdx#L8)) | llama.cpp in process, Ollama, and a route policy per call; Apple and Android on-device models through the Swift and Kotlin bindings since 0.4 |
+| Mobile | An Expo quickstart whose model call runs in a server route ([expo.mdx](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/content/docs/02-getting-started/07-expo.mdx#L65-L67)), plus the community provider above | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Node 22 or newer ([package.json](https://github.com/vercel/ai/blob/71aa4dd03a840c9a98bc7426402a96fb9fe147c2/packages/ai/package.json#L90-L92)) | Compiles into your program |
 
 ## Where the AI SDK is better

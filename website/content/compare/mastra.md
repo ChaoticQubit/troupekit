@@ -1,6 +1,6 @@
 ---
 title: Troupekit and Mastra
-description: Mastra 1.86.0 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: Mastra 1.86.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and Mastra
@@ -101,7 +101,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -115,14 +115,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | Mastra 1.86.0 | Troupekit 0.3 |
+| | Mastra 1.86.0 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Workflow snapshots in libSQL, PostgreSQL, Upstash or OracleDB; the server restarts active runs on boot, and a restarted run repeats the interrupted step, so steps with side effects must be idempotent ([overview.mdx](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/docs/workflows/overview.mdx#L521-L525)) | Checkpoint after every step once checkpoints use `Storage::sqlite`; a replayed tool call carries the same idempotency key |
 | Spend limits | `TokenCostControl` in USD; the docs say to "treat `maxCost` as an approximate threshold that fast-running agents may exceed" ([token-cost-control.mdx](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/reference/processors/token-cost-control.mdx#L27)) | USD per call, per run and per period, when you set them; checked before each call on an estimate that counts the full `max_tokens` of output but only approximates input as a quarter of the request's JSON bytes |
 | Tracing | Built in, stored in Mastra storage and viewed in Studio, with Langfuse, Datadog and OpenTelemetry exporters ([observability](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/docs/observability/overview.mdx#L31)) | Built-in tracer, JSONL and an HTML viewer |
 | Evals | Built-in scorers, datasets and experiments ([evals](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/docs/evals/overview.mdx#L13)) | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama and LM Studio as servers ([ollama.mdx](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/docs/src/content/en/models/providers/ollama.mdx#L14)); no in-process model found | llama.cpp in process, Ollama, and a route policy per call |
-| Mobile | No React Native, iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | No React Native, iOS or Android docs found | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Needs Node 22.13 or newer ([package.json](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/packages/core/package.json#L999-L1001)) | Compiles into your program |
 
 ## Where Mastra is better

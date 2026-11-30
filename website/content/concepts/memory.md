@@ -58,6 +58,7 @@ A checkpoint is the saved state of a run after a step. `.checkpoints(storage)` p
 | `max_state_bytes` | 64 MiB per checkpoint state |
 | `max_blob_bytes` | 64 MiB per blob |
 | `max_history_steps` | 100 000 |
+| `max_history_bytes` | 1 GiB of state returned by one `history` call |
 | `busy_timeout_ms` | 5 000 |
 | `secure_delete` | on: deleted rows, including a removed chunk's text and vector, are overwritten |
 | `key` | none; with the `sqlcipher` feature, opens the file encrypted with SQLCipher |

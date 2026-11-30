@@ -41,9 +41,9 @@ The [kill a local model call](../guides/kill-model-call.md) guide walks through 
 
 ## What it guarantees
 
-- **Every step is saved.** A checkpoint is written after each step of the [run state machine](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/run.rs), so a resume repeats at most the step that was running when the process died.
-- **The same answer as an uninterrupted run.** The `kill_resume` example compares the resumed run with one that was never killed, on state, steps and usage, and exits with failure if they differ ([source](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit/examples/kill_resume.rs)).
-- **Commits survive power loss by default.** The SQLite store defaults to `Durability::Full`, which uses `fullfsync` on every commit, as Apple platforms need. `Normal` is faster and can lose the last commits on power loss, never on a process kill ([source](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-store-sqlite/src/lib.rs#L42-L50)).
+- **Every step is saved.** A checkpoint is written after each step of the [run state machine](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-agent/src/run.rs), so a resume repeats at most the step that was running when the process died, including every tool call or parallel branch in that step. Make those side effects safe to repeat.
+- **The same result as an uninterrupted run, in the example.** The `kill_resume` example, whose steps are deterministic, compares the resumed run with one that was never killed, on state, steps and usage, and exits with failure if they differ. A repeated model call can answer differently, so this is not a guarantee for model runs ([source](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit/examples/kill_resume.rs)).
+- **Commits survive power loss by default.** The SQLite store defaults to `Durability::Full`, which uses `fullfsync` on every commit, as Apple platforms need. `Normal` is faster and can lose the last commits on power loss, never on a process kill ([source](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-store-sqlite/src/lib.rs#L44-L54)).
 - **Hosted runs are leased.** In the job queue, a worker holds a lease on a run. When a killed worker's lease expires, another worker claims the job and steps on from the latest checkpoint.
 - **The file can be encrypted.** With the `sqlcipher` feature, the store opens the file with SQLCipher ([feature flags](../reference/feature-flags.md)).
 
@@ -55,8 +55,8 @@ The default checkpoint storage of an agent is in memory, which survives nothing.
 
 ## Proof
 
-- Examples: [`kill_resume.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit/examples/kill_resume.rs) and [`kill_model_call.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit/examples/kill_model_call.rs).
-- End-to-end tests, in review in pull request #54: [`killed_graph_resumes_in_a_new_process`](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c09183415e648680c28460b8364b8/crates/troupekit-e2e/tests/e2e/durable.rs#L108-L120) kills a worker that runs a real hosted model and checks that the resume kept the saved draft and ran the first step once across both processes; [`killed_local_graph_resumes_in_a_new_process`](https://github.com/ChaoticQubit/troupekit/blob/a6144a05859c09183415e648680c28460b8364b8/crates/troupekit-e2e/tests/e2e/durable.rs#L122-L144) does the same on a local GGUF model.
+- Examples: [`kill_resume.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit/examples/kill_resume.rs) and [`kill_model_call.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit/examples/kill_model_call.rs).
+- End-to-end tests: [`killed_graph_resumes_in_a_new_process`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/durable.rs#L108-L118) kills a worker that runs a real hosted model and checks that the resume kept the saved draft and ran the first step once across both processes; [`killed_local_graph_resumes_in_a_new_process`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/durable.rs#L122-L139) does the same on a local GGUF model.
 
 ## Elsewhere
 

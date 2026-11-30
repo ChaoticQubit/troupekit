@@ -6,8 +6,8 @@ Troupekit is before 1.0. Security fixes land in the latest minor release only.
 
 | Version | Supported |
 |---|---|
-| 0.3.x | yes |
-| older than 0.3 | no |
+| 0.4.x | yes |
+| older than 0.4 | no |
 
 ## Reporting a vulnerability
 

@@ -1,6 +1,6 @@
 ---
 title: Troupekit and Rig
-description: Rig 0.47.1 next to troupekit 0.3, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: Rig 0.47.1 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and Rig
@@ -77,7 +77,7 @@ A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and t
 )]
 ```
 
-In 0.3 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
+In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
 
 ```rust
 ("resume", Some(id)) => {
@@ -91,14 +91,14 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 
 ## Side by side
 
-| | Rig 0.47.1 | Troupekit 0.3 |
+| | Rig 0.47.1 | Troupekit 0.4 |
 |---|---|---|
 | Durability | A serializable `AgentRun` and `Agent::resume`; you store the state. The `rig` coding agent resumes sessions after a crash on its own ([agent.md](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/docs/agent.md#L369-L370)) | The framework writes a checkpoint after every step, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
 | Spend limits | Library: a token-cap hook you write. Coding agent: `BudgetPlugin` in USD or tokens | USD per call, per run and per period, when you set them; checked before each call, in the library |
 | Tracing | `tracing` spans following the OpenTelemetry GenAI conventions ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/README.md#L72-L73)) | Own tracer with no third-party dependencies, JSONL and an HTML viewer |
 | Evals | None found; `rig-typesafeai` is experimental typed judgments | Evals on the persona, checked on every run |
 | Offline and on-device | Candle in process through `rig-candle` ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/crates/rig-candle/README.md#L3-L4)), and Ollama and llama.cpp-server providers | llama.cpp in process, Ollama, and a route policy that picks device or cloud per call |
-| Mobile | None found; browser WASM is supported instead ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/README.md#L73-L74)) | Builds for iOS and Android in CI; Swift and Kotlin bindings coming in 0.4 |
+| Mobile | None found; browser WASM is supported instead ([README](https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/README.md#L73-L74)) | Builds for iOS and Android in CI; Swift and Kotlin bindings since 0.4, built from source |
 | Single binary | Yes, it is a Rust library | Yes, it is a Rust library |
 
 ## Where Rig is better

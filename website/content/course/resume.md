@@ -98,6 +98,6 @@ That second point is the one to remember. Resume replays the step that was in fl
 
 ## Agents resume too
 
-Everything here works for a single agent as well. Give it `.checkpoints(Storage::sqlite(path))`, keep the `run_id()` of its outcome, and call `BuiltAgent::resume(run_id)` after a restart. For workflows on a job queue, with a worker killed by a real `SIGKILL`, see [Kill and resume a workflow](../guides/kill-resume.md).
+Everything here works for a single agent as well. Give it `.checkpoints(Storage::sqlite(path))`, start the run with `start(input)`, which saves the first checkpoint and returns the run id before any model call, and keep that id. Then call `resume(run_id)` to run the agent, and call `BuiltAgent::resume(run_id)` again after a restart to finish it. For workflows on a job queue, with a worker killed by a real `SIGKILL`, see [Kill and resume a workflow](../guides/kill-resume.md).
 
 Next: [Budgets across runs](shared-budgets.md).

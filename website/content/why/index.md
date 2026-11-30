@@ -34,7 +34,7 @@ Many frameworks have one or two of the pieces below. What we did not find in the
 | Runtime assertions | Internal invariants are checked while the program runs, in release builds too. | [Assertions](assertions.md) |
 | On-device models | llama.cpp runs a GGUF model inside your process, and a route policy picks device or cloud per call. | [On-device models](on-device.md) |
 | One Rust core | The same crate builds for Linux, macOS, Windows, iOS and Android; Swift, Kotlin and Python bindings over it since 0.4, built from source. | [One core](one-core.md) |
-| A real end-to-end suite | Tests that build agents through the public API and run them against a real model and a real GGUF, nothing mocked. In review. | [Tested end to end](tested-end-to-end.md) |
+| A real end-to-end suite | Tests that build agents through the public API and run them against a real model and a real GGUF, nothing mocked. Shipped in 0.4.0. | [Tested end to end](tested-end-to-end.md) |
 
 ## What it does not do yet
 
