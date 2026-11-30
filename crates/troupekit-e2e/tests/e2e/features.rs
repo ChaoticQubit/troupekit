@@ -214,7 +214,9 @@ async fn graph_stream_sees_both_nodes() {
     let spend = Spend::open().await;
     let writer = ANTHROPIC.node(
         Agent::new("writer")
-            .instructions("Reply with the user's text in upper case and nothing else."),
+            .instructions(
+                "You receive the workflow state as JSON. Reply with the value of its \"neat\" key in upper case and nothing else.",
+            ),
     );
     let built = Graph::new("streamed")
         .step("neat", neat)

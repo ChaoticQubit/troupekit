@@ -491,7 +491,9 @@ async fn graph_pipeline_runs_step_then_agent() {
     let dir = tempfile::tempdir().expect("temp dir");
     let writer = ANTHROPIC.node(
         Agent::new("writer")
-            .instructions("Reply with the user's text in upper case and nothing else."),
+            .instructions(
+                "You receive the workflow state as JSON. Reply with the value of its \"clean\" key in upper case and nothing else.",
+            ),
     );
     let report = Graph::new("pipeline")
         .step("clean", trim_input)
