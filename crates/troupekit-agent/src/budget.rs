@@ -395,15 +395,21 @@ async fn crossed(
 }
 
 /// Adds one call's `usage` to the ledger under the scope and user keys of
-/// `limits`, when they are set.
-/// Returns the first ledger failure.
+/// `limits`, when they are set, once per distinct key, so scope and user
+/// caps on one key charge it once. Returns the first ledger failure.
 pub async fn record(
     limits: &Limits,
     ledger: &dyn UsageLedger,
     usage: Usage,
 ) -> Result<(), CoreError> {
-    for l in [&limits.scope, &limits.user].into_iter().flatten() {
-        ledger.record(&l.key, usage).await?;
+    let mut keys: Vec<&str> = [&limits.scope, &limits.user]
+        .into_iter()
+        .flatten()
+        .map(|l| l.key.as_str())
+        .collect();
+    keys.dedup();
+    for key in keys {
+        ledger.record(key, usage).await?;
     }
     Ok(())
 }
@@ -777,6 +783,31 @@ mod tests {
             }
             assert_eq!(reserved(id, "goal:free"), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn one_key_for_both_caps_is_charged_once() {
+        let ledger = InMemoryLedger::default();
+        let cap = Some(PeriodLimit {
+            key: "goal:shared".into(),
+            max_usd_micros: 1_000,
+        });
+        let limits = Limits {
+            scope: cap.clone(),
+            user: cap,
+            ..Limits::default()
+        };
+        record(
+            &limits,
+            &ledger,
+            Usage {
+                cost_usd_micros: 40,
+                ..Usage::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ledger.usage("goal:shared").cost_usd_micros, 40);
     }
 
     #[test]
