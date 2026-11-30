@@ -89,6 +89,7 @@ const TABLE: &[Row] = &[
     ("troupekit", "course_app_team", "sqlite", "anthropic", ""),
     ("troupekit", "course_app_offline", "llama", "gguf", ""),
     ("troupekit-context", "embed_fixture", "onnx", "none", ""),
+    ("troupekit-ffi", "overhead", "", "none", ""),
     ("troupekit-index", "latency", "", "none", ""),
     ("troupekit-index", "recall", "", "none", "5000"),
     ("troupekit-kit", "kit_loop", "", "none", ""),
