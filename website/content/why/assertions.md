@@ -11,18 +11,18 @@ Most bugs in an agent framework do not crash. A tool step that ran with no calls
 
 These are three of the checks in the code. The run state machine refuses a tool step with no calls, and checks that every call got exactly one output:
 
-- `assert!(!calls.is_empty(), "a tool step has at least one call");` in [`run.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/run.rs#L587)
-- `assert_eq!(outputs.len(), calls.len());` in [`run.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-agent/src/run.rs#L623)
+- `assert!(!calls.is_empty(), "a tool step has at least one call");` in [`run.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-agent/src/run.rs#L676)
+- `assert_eq!(outputs.len(), calls.len());` in [`run.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-agent/src/run.rs#L712)
 
 The SQLite store checks that no call starts inside a transaction or leaves one open, which is what keeps a checkpoint either fully written or not written at all:
 
-- `assert!(conn.is_autocommit(), "a store call left a transaction open");` in [`lib.rs`](https://github.com/ChaoticQubit/troupekit/blob/d60a81aac3c029f039557ae84d07f0504f246af4/crates/troupekit-store-sqlite/src/lib.rs#L382)
+- `assert!(conn.is_autocommit(), "a store call left a transaction open");` in [`lib.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-store-sqlite/src/lib.rs#L438)
 
 ## What it guarantees
 
 - **They run in release builds.** The crates use `assert!`, not `debug_assert!`; the library code has no `debug_assert!` at all. A broken invariant panics in production too, where silent corruption would cost the most.
 - **They check internal invariants, not your input.** Bad input, such as a blank law, a missing model or an over-long tool name, comes back as a named error from `build` or the call. An assertion is for a state that the code itself should make impossible.
-- **There are many of them.** Counting `assert!`, `assert_eq!` and `assert_ne!` in the library sources before their test modules, release/0.3 at d60a81a has about 280.
+- **There are many of them.** Counting `assert!`, `assert_eq!` and `assert_ne!` in the library sources before their test modules, v0.4.0 at 1ba7709 has about 380.
 
 ## What it does not guarantee
 

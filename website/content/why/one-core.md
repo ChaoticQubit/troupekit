@@ -15,9 +15,9 @@ CI builds the whole workspace on every pull request for six targets: Linux x86_6
 
 Since 0.4 an app can call troupekit from Swift and Kotlin, and a script from Python. All three bindings sit over one shared layer, so every language sees the same API:
 
-- [`troupekit-ffi-core`](https://github.com/ChaoticQubit/troupekit/blob/bee50e4e939f4ef296a98d1a946348edb04a717e/crates/troupekit-ffi-core/Cargo.toml), a binding-neutral API of plain Rust handles, records and host traits;
-- [`troupekit-ffi`](https://github.com/ChaoticQubit/troupekit/blob/bee50e4e939f4ef296a98d1a946348edb04a717e/crates/troupekit-ffi/Cargo.toml), the UniFFI adapter for Swift and Kotlin;
-- [`troupekit-py`](https://github.com/ChaoticQubit/troupekit/blob/bee50e4e939f4ef296a98d1a946348edb04a717e/crates/troupekit-py/Cargo.toml), the PyO3 adapter for Python.
+- [`troupekit-ffi-core`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-ffi-core/Cargo.toml), a binding-neutral API of plain Rust handles, records and host traits;
+- [`troupekit-ffi`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-ffi/Cargo.toml), the UniFFI adapter for Swift and Kotlin;
+- [`troupekit-py`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-py/Cargo.toml), the PyO3 adapter for Python.
 
 Because there is one core, a fix or a new feature lands once, and the durable runs, spend limits and route policy behave the same from every language. The bindings are built from source; no SPM, Maven or PyPI package is published yet. Build them from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`.
 
