@@ -18,9 +18,10 @@ fn with_tool() -> CompletionRequest {
 }
 
 fn text_reply(text: &str) -> HostReply {
-    let mut reply = HostReply::default();
-    reply.text = text.into();
-    reply
+    HostReply {
+        text: text.into(),
+        ..HostReply::default()
+    }
 }
 
 #[test]
@@ -83,8 +84,10 @@ fn output_schema_without_tools_goes_to_schema_or_prompt() {
 fn output_schema_with_emulated_tools_types_the_answer() {
     let mut req = with_tool();
     req.output_schema = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
-    let mut caps = HostModelCaps::default();
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     let shape: serde_json::Value = serde_json::from_str(&rendered.schema_json.unwrap()).unwrap();
     assert_eq!(
@@ -113,8 +116,10 @@ fn envelope_keeps_local_refs_of_the_answer_schema() {
             "default": {"$ref": "#/$defs/N"},
         },
     }));
-    let mut caps = HostModelCaps::default();
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     let shape: serde_json::Value = serde_json::from_str(&rendered.schema_json.unwrap()).unwrap();
     let answer = &shape["oneOf"][0]["properties"]["answer"];
@@ -138,8 +143,10 @@ fn envelope_leaves_refs_of_an_own_id_schema() {
         "$defs": {"N": {"type": "integer"}},
         "properties": {"n": {"$ref": "#/$defs/N"}},
     }));
-    let mut caps = HostModelCaps::default();
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     let shape: serde_json::Value = serde_json::from_str(&rendered.schema_json.unwrap()).unwrap();
     let answer = &shape["oneOf"][0]["properties"]["answer"];
@@ -150,9 +157,11 @@ fn envelope_leaves_refs_of_an_own_id_schema() {
 fn output_schema_with_native_tools_sends_both() {
     let mut req = with_tool();
     req.output_schema = Some(json!({"type": "object"}));
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        tools: true,
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     assert!(rendered.tools_json.is_some());
     assert!(rendered.schema_json.is_some());
@@ -245,7 +254,7 @@ impl crate::host::HostModel for Billed {
     }
 
     fn capabilities(&self) -> HostModelCaps {
-        self.caps.clone()
+        self.caps
     }
 
     fn generate(
@@ -313,8 +322,10 @@ async fn unparsed_repair_bills_both_replies() {
 
 #[tokio::test]
 async fn bad_native_tool_calls_bill_the_reply() {
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
+    let caps = HostModelCaps {
+        tools: true,
+        ..HostModelCaps::default()
+    };
     let mut reply = counted("");
     reply.tool_calls_json = Some("not json".into());
     let failed = billed_failure(caps, vec![reply]).await;
@@ -459,8 +470,10 @@ fn a_request_with_tools_may_cost_a_repair_call() {
 #[test]
 fn generated_native_ids_skip_explicit_ids_in_the_reply() {
     let req = with_tool();
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
+    let caps = HostModelCaps {
+        tools: true,
+        ..HostModelCaps::default()
+    };
     let mut reply = text_reply("");
     reply.tool_calls_json =
         Some(r#"[{"id": "call_1", "name": "add"}, {"name": "add"}, {"name": "add"}]"#.into());
@@ -483,8 +496,10 @@ fn generated_ids_skip_explicit_ids_in_the_history() {
     let reply = text_reply(r#"{"tool": "add", "arguments": {}}"#);
     let parts = parse(&req, &HostModelCaps::default(), &reply).unwrap();
     assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
+    let caps = HostModelCaps {
+        tools: true,
+        ..HostModelCaps::default()
+    };
     let mut native = text_reply("");
     native.tool_calls_json = Some(r#"[{"name": "add"}]"#.into());
     let parts = parse(&req, &caps, &native).unwrap();

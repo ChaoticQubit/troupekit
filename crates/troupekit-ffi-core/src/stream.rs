@@ -215,11 +215,13 @@ impl KitStream for troupekit_kit::RunStream<GraphReport> {
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        let mut result = RunResult::default();
-        result.text = text;
-        result.output_json = output.to_string();
-        result.usage = usage_of(report.usage());
-        result.run_id = report.run_id().to_string();
+        let result = RunResult {
+            text,
+            output_json: output.to_string(),
+            usage: usage_of(report.usage()),
+            run_id: report.run_id().to_string(),
+            ..RunResult::default()
+        };
         assert_eq!(result.model_calls, 0);
         Ok(result)
     }

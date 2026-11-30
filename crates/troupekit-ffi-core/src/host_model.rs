@@ -268,10 +268,11 @@ fn reply_bytes(reply: &HostReply) -> usize {
 }
 
 fn host_message(role: &str, text: &str) -> HostMessage {
-    let mut message = HostMessage::default();
-    message.role = role.into();
-    message.text = text.into();
-    message
+    HostMessage {
+        role: role.into(),
+        text: text.into(),
+        ..HostMessage::default()
+    }
 }
 
 /// Renders kit request `req` for a host model with `caps`: native tools
