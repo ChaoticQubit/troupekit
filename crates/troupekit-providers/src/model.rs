@@ -2,7 +2,7 @@ use crate::catalog::Price;
 use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
-use crate::status::{bad_request, decode_error, redacted_status_error};
+use crate::status::{bad_request, decode_error, redact_secret, redacted_status_error};
 use crate::transport::{read_body, HttpRequest, Transport};
 use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
 use async_trait::async_trait;
@@ -227,8 +227,7 @@ impl HttpModel {
     /// carries the key. Input: the failed call. Output: the same, scrubbed.
     fn redact_failed(&self, mut failed: FailedCall) -> FailedCall {
         if let Some(key) = self.exposed_key() {
-            failed.error.message = failed.error.message.replace(key, "[redacted]");
-            assert!(!failed.error.message.contains(key) || "[redacted]".contains(key));
+            failed.error.message = redact_secret(&failed.error.message, key);
         }
         failed
     }

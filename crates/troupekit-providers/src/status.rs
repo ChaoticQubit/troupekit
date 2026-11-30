@@ -58,6 +58,22 @@ pub fn error_detail(body: &[u8]) -> String {
     redacted_detail(body, None)
 }
 
+/// Replaces every `secret` in `text` with `[redacted]`. When a marker
+/// edge and the text beside it form `secret` again, as `]a` does in
+/// `]aa`, the whole text becomes `[redacted]`. Input: text and a non-empty
+/// secret. Output: text without `secret`, unless the marker contains it.
+pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
+    assert!(!secret.is_empty());
+    let once = text.replace(secret, REDACTED);
+    let out = if once.contains(secret) && !REDACTED.contains(secret) {
+        REDACTED.to_owned()
+    } else {
+        once
+    };
+    assert!(!out.contains(secret) || REDACTED.contains(secret));
+    out
+}
+
 /// `error_detail` with every whole `secret` replaced by `[redacted]`
 /// before the cut, so a secret crossing the 300-character mark never
 /// leaves a prefix behind. Input: body and optional non-empty secret.
@@ -65,7 +81,7 @@ pub fn error_detail(body: &[u8]) -> String {
 fn redacted_detail(body: &[u8], secret: Option<&str>) -> String {
     assert!(secret.is_none_or(|s| !s.is_empty()));
     let clean = |text: &str| match secret {
-        Some(s) => cut(&text.replace(s, REDACTED)),
+        Some(s) => cut(&redact_secret(text, s)),
         None => cut(text),
     };
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
