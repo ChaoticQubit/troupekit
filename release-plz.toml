@@ -4,6 +4,7 @@ git_release_enable = false
 changelog_update = false
 semver_check = false
 release_always = true
+features_always_increment_minor = true
 publish_timeout = "30m"
 
 [[package]]
