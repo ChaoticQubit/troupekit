@@ -73,7 +73,7 @@ Every setting has a default except the three an agent cannot do without: a name,
 
 `build()` checks everything an agent needs before it costs you anything: settings, tools, persona, laws, evals, model, key and storage. It makes no model call. It returns a `BuiltAgent`, which you can share between tasks and run as often as you like.
 
-`run(input)` returns the final answer as a `String`. `run_with(input)` returns a `RunOutcome` with the details: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`, `messages()` and `trace_path()`. If a process dies mid-run, `BuiltAgent::resume(run_id)` continues the run from its latest checkpoint, as long as the checkpoints were in `Storage::sqlite(..)` or `Storage::custom(..)`.
+`run(input)` returns the final answer as a `String`. `run_with(input)` returns a `RunOutcome` with the details: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`, `messages()` and `trace_path()`. If a process dies mid-run, `BuiltAgent::resume(run_id)` continues the run from its latest checkpoint, as long as the checkpoints were in `Storage::sqlite(..)` or `Storage::custom(..)`. To have the run id before the run can die, start it with `BuiltAgent::start(input)`, which saves the first checkpoint and returns the id with no model call, then continue it with `resume(run_id)` or `resume_for(run_id, budget)`.
 
 `Agent::run` and `Agent::run_with` build and run in one call. That is handy for a one-off; keep the `BuiltAgent` when you run the same agent more than once, so it is checked only once.
 

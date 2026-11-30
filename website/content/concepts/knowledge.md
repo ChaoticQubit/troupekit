@@ -79,7 +79,7 @@ Keyword search finds exact terms, such as an error code or a product name. Vecto
 | filter pairs | 16 |
 | query length | 2 000 chars |
 
-The keyword list comes from SQLite FTS5 and the vector list from `troupekit-index`. The default vector index, `IndexKind::BruteForce`, is exact. `IndexKind::Hnsw(params)` is an approximate graph index; the tests check that its default settings reach a recall@10 of 0.95 against brute force. Either one stores vectors as `Quantization::F32` by default, or as `F16` or `I8` to save memory.
+The keyword list comes from SQLite FTS5 and the vector list from `troupekit-index`. The default vector index, `IndexKind::BruteForce`, is exact. `IndexKind::Hnsw(params)` is an approximate graph index; the benchmarks check that its default settings reach a recall@10 of 0.95 against brute force. Either one stores vectors as `Quantization::F32` by default, or as `F16` or `I8` to save memory.
 
 ## The engine API
 

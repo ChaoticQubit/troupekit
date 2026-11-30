@@ -19,13 +19,13 @@ Tracing is off by default. Call `.tracing(true)` on an agent or a graph, and `bu
 | `trace_to(sink)` | send records to a `TraceSink` instead of a file | none |
 | `trace_file(path)` | write records to the new file `path`; an existing file is refused at `build` | none |
 
-By default a span records sizes, not text, so a trace does not write your users' prompts to disk unless you ask for it. Turn on `trace_content` when you need the text itself. The model's API key is scrubbed either way when `.api_key(..)` or the vendor's environment variable supplies it. A key that only a custom `.model_client(..)` holds is not scrubbed, and no other secret in the text is either: with `trace_content` on, a password a user types into a message is written to the trace as is. Treat a content trace as sensitive data.
+By default a span records sizes, not text, so a trace does not write your users' prompts to disk unless you ask for it. Turn on `trace_content` when you need the text itself. The model's API key is scrubbed either way when `.api_key(..)`, `.api_key_env(..)` or the vendor's environment variable supplies it. A key that only a custom `.model_client(..)` holds is not scrubbed, and no other secret in the text is either: with `trace_content` on, a password a user types into a message is written to the trace as is. Treat a content trace as sensitive data.
 
 There are eleven categories: `Agents`, `Models`, `Tools`, `Memory`, `Knowledge`, `Graphs`, `Laws`, `Evals`, `Budget`, `Store` and `Routing`. Pick a few with `trace(..)` when the full trace is more than you need.
 
 ## Tracing from the macro
 
-The `#[agent]` macro takes the same settings as keys. The first agent here traces two categories; the second traces everything:
+The `#[agent]` macro takes `trace` and `trace_content` as keys; `trace_to` and `trace_file` have no macro key. The first agent here traces two categories; the second traces everything:
 
 ```rust
 /// Echo the user.

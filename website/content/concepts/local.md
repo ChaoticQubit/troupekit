@@ -110,7 +110,7 @@ Whether a target runs on the device is never read from TOML. Your code declares 
 Some data must never leave the device. `.private(true)` keeps an agent's model requests on the device, even on fallback: the route never plans a cloud target. `build` also refuses a private agent that would send text to a cloud model another way: one with no on-device model, a cloud knowledge embedder, a judge eval that names a cloud model, or a network tool.
 
 > [!WARNING]
-> `build` refuses `web_fetch`, `web_search`, HTTP and hosted tools on a private agent, because each one reports `uses_network`. A custom tool is trusted unless it overrides `uses_network` to return `true`, so set it on any tool of yours that sends a request.
+> `build` refuses `web_fetch`, `web_search`, declarative HTTP tools and hosted tools on a private agent. A tool of your own is trusted: a `#[tool]` fn or a `tool(..)` value is never refused, even when it sends a request. To have `build` refuse one, implement `Tool` yourself and override `uses_network` to return `true`, or give a private agent none of your network tools.
 
 ## Tiers, network and device state
 
