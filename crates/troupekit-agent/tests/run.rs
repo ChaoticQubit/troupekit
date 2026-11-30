@@ -463,6 +463,35 @@ fn search_cap(req: &CompletionRequest) -> Option<u32> {
 }
 
 #[tokio::test]
+async fn a_hosted_search_fee_reaches_the_ledger_for_a_plain_model() {
+    let searching = Price {
+        search_usd_micros: 10_000,
+        ..PRICE
+    };
+    let s = setup(vec![searched("", "plan", StopReason::EndTurn)], searching);
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:search".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['web_search']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("plan"))
+    );
+    let want = searching.cost_usd_micros(&usage(10, 5)) + searching.search_usd_micros;
+    assert_eq!(
+        s.ledger.usage("goal:search").cost_usd_micros,
+        want,
+        "the ledger billed tokens only and dropped the search fee"
+    );
+}
+
+#[tokio::test]
 async fn hosted_search_pauses_resumes_and_stops_at_the_cap() {
     let s = setup(
         vec![
