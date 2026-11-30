@@ -277,8 +277,16 @@ pub async fn admit(
 }
 
 /// Adds `estimate` under each distinct period key of `limits` for the
-/// ledger `id`. Output: the reservation that gives it back.
+/// ledger `id`. A zero estimate holds nothing and takes no slot, so its
+/// release never looks for a key another release already removed.
+/// Output: the reservation that gives it back.
 fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
+    if estimate == 0 {
+        return Reservation {
+            slots: Vec::new(),
+            amount: 0,
+        };
+    }
     let mut slots: Vec<(usize, String)> = [&limits.scope, &limits.user]
         .into_iter()
         .flatten()
@@ -557,6 +565,49 @@ mod tests {
         assert_eq!(reserved(ledger_id(&ledger), "goal:cap"), 0);
         let next = admit(&limits, &PRICE, 0, 100, &ledger).await.unwrap();
         assert!(next.is_ok(), "the recorded cost left room: {next:?}");
+    }
+
+    #[tokio::test]
+    async fn a_zero_estimate_releases_in_any_order() {
+        let ledger = InMemoryLedger::default();
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "goal:free".into(),
+                max_usd_micros: 1_000,
+            }),
+            ..Limits::default()
+        };
+        let id = ledger_id(&ledger);
+        let free = admit(&limits, &Price::FREE, 0, 0, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let paid = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reserved(id, "goal:free"), 100);
+        drop(paid);
+        drop(free);
+        assert_eq!(reserved(id, "goal:free"), 0);
+        for first_out in [true, false] {
+            let a = admit(&limits, &Price::FREE, 0, 0, &ledger)
+                .await
+                .unwrap()
+                .unwrap();
+            let b = admit(&limits, &Price::FREE, 0, 0, &ledger)
+                .await
+                .unwrap()
+                .unwrap();
+            if first_out {
+                drop(a);
+                drop(b);
+            } else {
+                drop(b);
+                drop(a);
+            }
+            assert_eq!(reserved(id, "goal:free"), 0);
+        }
     }
 
     #[test]
