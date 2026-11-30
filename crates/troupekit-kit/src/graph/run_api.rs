@@ -1,5 +1,5 @@
 use super::{input_state, BuiltGraph, Graph, GraphReport};
-use crate::built::{Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
+use crate::built::{detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
 use crate::error::KitError;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -59,18 +59,40 @@ impl BuiltGraph {
     /// done, whatever the budget; a retry wait that would pass the budget
     /// is `Pending`.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
-        let inner = &self.inner;
-        let clock = inner.io.agent.clock();
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
-        let deadline_ms = clock.now_ms().saturating_add(budget_ms);
-        let mut run = self.load(run_id).await?;
+        let deadline_ms = self.inner.io.agent.clock().now_ms().saturating_add(budget_ms);
+        let run = self.load(run_id).await?;
         let store = self.durable("resume_for")?;
+        let graph = self.clone();
+        detached(run_id, move |stop| async move {
+            graph.window(run, store, deadline_ms, &stop).await
+        })
+        .await
+    }
+
+    /// Steps `run` until it ends, the io clock reaches `deadline_ms`,
+    /// `MAX_STEPS_PER_WINDOW` steps ran or `cancel` is set after a step,
+    /// saving after each step. Input: the restored run, its store, the
+    /// deadline and the stop flag. Output: the progress or the error.
+    async fn window(
+        &self,
+        mut run: GraphRun,
+        store: Arc<dyn CheckpointStore>,
+        deadline_ms: i64,
+        cancel: &Cancel,
+    ) -> Result<Progress, KitError> {
+        let inner = &self.inner;
+        let run_id = run.run_id();
+        let clock = inner.io.agent.clock();
         let settled = !matches!(
             run.status(),
             GraphStatus::Queued | GraphStatus::Checkpointed
         );
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && (settled || clock.now_ms() < deadline_ms) {
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             let before = run.steps();
             let outcome = run.step(&inner.io).await;
             if run.steps() != before {
@@ -81,13 +103,18 @@ impl BuiltGraph {
                     .map_err(|e| KitError::in_run(run_id, e.into()))?;
             }
             steps += 1;
+            if cancel.is_set() {
+                return Err(KitError::Cancelled { run_id });
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } if at_ms >= deadline_ms => {
                     return Ok(Progress::Pending { run_id });
                 }
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS).await;
+                    if super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS, cancel).await {
+                        return Err(KitError::Cancelled { run_id });
+                    }
                 }
                 GraphOutcome::Waiting(reason) => return Err(KitError::Paused { run_id, reason }),
                 GraphOutcome::Failed(reason) => {
@@ -143,9 +170,11 @@ impl BuiltGraph {
         };
         store.save(run.checkpoint()).await?;
         let graph = self.clone();
-        let task = async move { graph.finish(&io, &mut run, store.as_ref()).await };
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
+        let task = async move { graph.finish(&io, &mut run, store.as_ref(), &stop).await };
         assert_eq!(queue.dropped(), 0);
-        Ok(RunStream::spawn(run_id, queue, task))
+        Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
 
     async fn load(&self, run_id: RunId) -> Result<GraphRun, KitError> {
@@ -157,7 +186,7 @@ impl BuiltGraph {
                 format!("no checkpoint for run {run_id}"),
             ));
         };
-        let run = GraphRun::from_checkpoint(&checkpoint)?;
+        let mut run = GraphRun::from_checkpoint(&checkpoint)?;
         if run.workflow() != &inner.workflow {
             return Err(KitError::config(
                 &inner.owner,
@@ -166,6 +195,7 @@ impl BuiltGraph {
                 ),
             ));
         }
+        run.tighten(&self.inner.limits);
         assert_eq!(run.run_id(), run_id);
         Ok(run)
     }

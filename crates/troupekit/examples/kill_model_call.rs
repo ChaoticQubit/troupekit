@@ -48,7 +48,7 @@ async fn agent(db: &Path, gguf: &Path) -> Result<BuiltAgent, Box<dyn Error>> {
         }
     });
     let built = Agent::new("storyteller")
-        .instructions("Write a very long story.")
+        .instructions("Write a very long story. /no_think")
         .model("local/test")
         .model_client(Arc::new(chat))
         .max_tokens(MAX_TOKENS)

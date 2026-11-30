@@ -4,9 +4,12 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transact
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use troupekit_core::error::CoreError;
-use troupekit_trace::{trace_span, Trace};
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorRecord, VectorStore};
-use troupekit_index::{new_index, HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex, MAX_DIMS, MAX_K};
+use troupekit_index::{
+    new_index, HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex,
+    MAX_DIMS, MAX_K,
+};
+use troupekit_trace::{trace_span, Trace};
 
 const NAME_BYTES_MAX: usize = 64;
 const ID_BYTES_MAX: usize = 256;
@@ -298,7 +301,11 @@ impl SqliteStore {
     /// Input: a name of 1 to 64 chars in `[a-z0-9_]` and its settings.
     /// Output: a handle, `CoreError::DimensionMismatch` when the stored
     /// index has other dims, or `CoreError::Store` for bad settings.
-    pub async fn vectors(&self, name: &str, settings: VectorSettings) -> Result<SqliteVectors, CoreError> {
+    pub async fn vectors(
+        &self,
+        name: &str,
+        settings: VectorSettings,
+    ) -> Result<SqliteVectors, CoreError> {
         check_name(name)?;
         check_settings(&settings)?;
         let wanted_kind = kind_name(settings.kind())?;
@@ -339,13 +346,13 @@ impl SqliteStore {
                         kind != wanted_kind || params != wanted_params
                     }
                 };
-                let state = {
+                let (state, inserted) = {
                     let mut map = match store.inner.vectors.lock() {
                         Ok(map) => map,
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     match map.get(&name) {
-                        Some(state) => Arc::clone(state),
+                        Some(state) => (Arc::clone(state), false),
                         None => {
                             let placeholder = new_index(&IndexKind::BruteForce, settings.dims, Quantization::F32).map_err(index_err)?;
                             let state = Arc::new(IndexState {
@@ -360,27 +367,35 @@ impl SqliteStore {
                                 }),
                             });
                             map.insert(name.clone(), Arc::clone(&state));
-                            state
+                            (state, true)
                         }
                     }
                 };
                 assert_eq!(state.dims, settings.dims, "cached dims differ from the stored row");
                 let mut cached = write_cached(&state);
+                let previous = cached.settings.clone();
                 if cached.settings != settings {
                     cached.settings = settings;
                     cached.stale = true;
                 }
-                let rebuilt_at = if kind_changed {
+                let loaded = if kind_changed {
                     cached.stale = true;
-                    Some(rebuild_kind(&tx, &state, &mut cached)?)
+                    rebuild_kind(&tx, &state, &mut cached).map(Some)
                 } else {
-                    reload_if_needed(&tx, &state, &mut cached)?;
-                    None
+                    reload_if_needed(&tx, &state, &mut cached).map(|()| None)
                 };
-                if let Err(e) = tx.commit() {
-                    cached.stale = true;
-                    return Err(db(e));
-                }
+                let rebuilt_at = match loaded.and_then(|at| tx.commit().map(|()| at).map_err(db)) {
+                    Ok(at) => at,
+                    Err(e) => {
+                        cached.settings = previous;
+                        cached.stale = true;
+                        drop(cached);
+                        if inserted {
+                            forget_state(&store, &state);
+                        }
+                        return Err(e);
+                    }
+                };
                 if let Some(generation) = rebuilt_at {
                     cached.generation = generation;
                     cached.stale = false;
@@ -390,8 +405,25 @@ impl SqliteStore {
                 Ok(state)
             })
             .await?;
-        Ok(SqliteVectors { store: self.clone(), state })
+        Ok(SqliteVectors {
+            store: self.clone(),
+            state,
+        })
     }
+}
+
+/// Removes the cache entry of `state` that a failed first open put in,
+/// so a later open with other dims or settings starts clean. Only the
+/// same `Arc` is removed. Input: the store and the state. Output: none.
+fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
+    let mut map = match store.inner.vectors.lock() {
+        Ok(map) => map,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if map.get(&state.name).is_some_and(|cached| Arc::ptr_eq(cached, state)) {
+        map.remove(&state.name);
+    }
+    assert!(map.get(&state.name).is_none_or(|cached| !Arc::ptr_eq(cached, state)));
 }
 
 impl SqliteVectors {
@@ -415,16 +447,31 @@ impl SqliteVectors {
             .await
     }
 
+    /// Returns whether the index holds no live ids, after the same
+    /// freshness check as `len`. Input: none. Output: `true` when empty,
+    /// or `CoreError::Store`.
+    pub async fn is_empty(&self) -> Result<bool, CoreError> {
+        Ok(self.len().await? == 0)
+    }
+
     /// Replaces every chunk of one source in one transaction: deletes
     /// the old rows, keyword rows and index entries, writes `records` and
     /// marks the source `done` with `content_hash`. Every record's meta
     /// must carry `scope` and `source` equal to the arguments. Output: the
     /// number of records written, or an error that writes nothing.
-    pub async fn replace_source(&self, scope: &str, source: &str, records: Vec<VectorRecord>, content_hash: &str) -> Result<usize, CoreError> {
+    pub async fn replace_source(
+        &self,
+        scope: &str,
+        source: &str,
+        records: Vec<VectorRecord>,
+        content_hash: &str,
+    ) -> Result<usize, CoreError> {
         let settings = read_cached(&self.state).settings.clone();
         check_source(scope, source, &settings)?;
         if content_hash.is_empty() || content_hash.len() > HASH_BYTES_MAX {
-            return Err(CoreError::Store(format!("content_hash must be 1 to {HASH_BYTES_MAX} bytes")));
+            return Err(CoreError::Store(format!(
+                "content_hash must be 1 to {HASH_BYTES_MAX} bytes"
+            )));
         }
         check_records(&records, &settings, self.state.dims)?;
         for (position, record) in records.iter().enumerate() {
@@ -532,7 +579,11 @@ impl SqliteVectors {
     /// Returns the content hash of a source last replaced with success.
     /// Input: the scope and source. Output: the hash, or `None` when the
     /// source was never ingested or its last attempt failed.
-    pub async fn source_hash(&self, scope: &str, source: &str) -> Result<Option<String>, CoreError> {
+    pub async fn source_hash(
+        &self,
+        scope: &str,
+        source: &str,
+    ) -> Result<Option<String>, CoreError> {
         let name = self.state.name.clone();
         let scope = scope.to_string();
         let source = source.to_string();
@@ -554,11 +605,20 @@ impl SqliteVectors {
     /// 1 024 bytes. The source's chunks stay as they were, and
     /// `source_hash` returns `None` so the next run retries it.
     /// Output: `Ok`, or `CoreError::Store`.
-    pub async fn record_failed_source(&self, scope: &str, source: &str, error: &str) -> Result<(), CoreError> {
+    pub async fn record_failed_source(
+        &self,
+        scope: &str,
+        source: &str,
+        error: &str,
+    ) -> Result<(), CoreError> {
         let settings = read_cached(&self.state).settings.clone();
         check_source(scope, source, &settings)?;
         let error = cut_utf8(error, ERROR_BYTES_MAX);
-        let error = if error.is_empty() { String::from("unknown error") } else { error.to_string() };
+        let error = if error.is_empty() {
+            String::from("unknown error")
+        } else {
+            error.to_string()
+        };
         assert!(error.len() <= ERROR_BYTES_MAX, "error text over its cap");
         let name = self.state.name.clone();
         let scope = scope.to_string();
@@ -604,34 +664,59 @@ impl VectorStore for SqliteVectors {
             return Ok(());
         }
         let state = Arc::clone(&self.state);
-        let mut span = trace_span!(Trace::Knowledge, "vectors.upsert", index = self.state.name.as_str(), records = records.len());
-        let result = span.instrument(self.store.call(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-            let mut cached = write_cached(&state);
-            reload_if_needed(&tx, &state, &mut cached)?;
-            cached.stale = true;
-            let keys = write_rows(&tx, &state.name, &records)?;
-            for (key, record) in keys.iter().zip(&records) {
-                cached.index.insert(*key, &record.vector).map_err(index_err)?;
-            }
-            let changes = cached.index.take_changes();
-            write_pages(&tx, &state.name, changes)?;
-            let generation = bump_generation(&tx, &state.name)?;
-            tx.commit().map_err(db)?;
-            cached.generation = generation;
-            cached.stale = false;
-            Ok(())
-        }))
-        .await;
+        let mut span = trace_span!(
+            Trace::Knowledge,
+            "vectors.upsert",
+            index = self.state.name.as_str(),
+            records = records.len()
+        );
+        let result = span
+            .instrument(self.store.call(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db)?;
+                let mut cached = write_cached(&state);
+                reload_if_needed(&tx, &state, &mut cached)?;
+                cached.stale = true;
+                let keys = write_rows(&tx, &state.name, &records)?;
+                for (key, record) in keys.iter().zip(&records) {
+                    cached
+                        .index
+                        .insert(*key, &record.vector)
+                        .map_err(index_err)?;
+                }
+                let changes = cached.index.take_changes();
+                write_pages(&tx, &state.name, changes)?;
+                let generation = bump_generation(&tx, &state.name)?;
+                tx.commit().map_err(db)?;
+                cached.generation = generation;
+                cached.stale = false;
+                Ok(())
+            }))
+            .await;
         if let Err(e) = &result {
             span.fail(e.to_string());
         }
         result
     }
 
-    async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError> {
+    async fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError> {
         if query.len() != self.state.dims {
-            return Err(CoreError::DimensionMismatch { expected: self.state.dims, actual: query.len() });
+            return Err(CoreError::DimensionMismatch {
+                expected: self.state.dims,
+                actual: query.len(),
+            });
+        }
+        if !query.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::Store("query vector must be finite".into()));
+        }
+        if k > MAX_K {
+            return Err(CoreError::Store(format!("k must be at most {MAX_K}, got {k}")));
         }
         let settings = read_cached(&self.state).settings.clone();
         if filter.0.len() > settings.max_meta_pairs {
@@ -643,14 +728,19 @@ impl VectorStore for SqliteVectors {
         }
         let state = Arc::clone(&self.state);
         let query = query.to_vec();
-        let pairs: Vec<(String, String)> = filter.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let pairs: Vec<(String, String)> = filter
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         self.store
             .call(move |conn| {
                 for _ in 0..SNAPSHOT_TRIES {
                     let tx = conn.transaction().map_err(db)?;
                     let generation = read_generation(&tx, &state.name)?;
                     let cached = read_cached(&state);
-                    if state.cached.is_poisoned() || cached.stale || cached.generation != generation {
+                    if state.cached.is_poisoned() || cached.stale || cached.generation != generation
+                    {
                         drop(cached);
                         drop(tx);
                         refresh(conn, &state)?;
@@ -658,7 +748,9 @@ impl VectorStore for SqliteVectors {
                     }
                     return search_snapshot(&tx, &state, &cached, &query, k, &pairs);
                 }
-                Err(CoreError::Store(format!("index changed under {SNAPSHOT_TRIES} searches in a row; try again")))
+                Err(CoreError::Store(format!(
+                    "index changed under {SNAPSHOT_TRIES} searches in a row; try again"
+                )))
             })
             .await
     }
@@ -668,7 +760,13 @@ impl VectorStore for SqliteVectors {
 /// and removes the chunks from the cached index, inside the caller's
 /// write transaction. Input: the transaction, state, cache, scope and
 /// source. Output: the number of chunks deleted.
-fn delete_source_rows(tx: &Connection, state: &IndexState, cached: &mut Cached, scope: &str, source: &str) -> Result<usize, CoreError> {
+fn delete_source_rows(
+    tx: &Connection,
+    state: &IndexState,
+    cached: &mut Cached,
+    scope: &str,
+    source: &str,
+) -> Result<usize, CoreError> {
     assert!(cached.stale, "source rows change only under a stale cache");
     let old: Vec<(i64, String)> = {
         let mut stmt = tx
@@ -680,7 +778,10 @@ fn delete_source_rows(tx: &Connection, state: &IndexState, cached: &mut Cached, 
             )
             .map_err(db)?;
         let rows = stmt
-            .query_map(params![state.name, SCOPE_KEY, scope, SOURCE_KEY, source], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(
+                params![state.name, SCOPE_KEY, scope, SOURCE_KEY, source],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .map_err(db)?;
         rows.collect::<Result<_, _>>().map_err(db)?
     };
@@ -695,14 +796,29 @@ fn delete_source_rows(tx: &Connection, state: &IndexState, cached: &mut Cached, 
 /// transaction whose generation matches the cache, so a hit's score and
 /// its text come from the same committed version. Input: the open
 /// transaction, the state, its matching cache, query, k and filter pairs.
-fn search_snapshot(tx: &rusqlite::Transaction<'_>, state: &IndexState, cached: &Cached, query: &[f32], k: usize, pairs: &[(String, String)]) -> Result<Vec<Scored>, CoreError> {
-    let allowed = if pairs.is_empty() { None } else { Some(allowed_keys(tx, &state.name, pairs)?) };
+fn search_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    state: &IndexState,
+    cached: &Cached,
+    query: &[f32],
+    k: usize,
+    pairs: &[(String, String)],
+) -> Result<Vec<Scored>, CoreError> {
+    let allowed = if pairs.is_empty() {
+        None
+    } else {
+        Some(allowed_keys(tx, &state.name, pairs)?)
+    };
     if allowed.as_ref().is_some_and(HashSet::is_empty) {
         return Ok(Vec::new());
     }
     let neighbors = {
         let allow_fn = |id: u64| allowed.as_ref().is_none_or(|set| set.contains(&id));
-        let allow: Option<&dyn Fn(u64) -> bool> = if allowed.is_some() { Some(&allow_fn) } else { None };
+        let allow: Option<&dyn Fn(u64) -> bool> = if allowed.is_some() {
+            Some(&allow_fn)
+        } else {
+            None
+        };
         cached.index.search(query, k, allow).map_err(index_err)?
     };
     let mut stmt = tx
@@ -710,17 +826,25 @@ fn search_snapshot(tx: &rusqlite::Transaction<'_>, state: &IndexState, cached: &
         .map_err(db)?;
     let mut hits = Vec::with_capacity(neighbors.len());
     for neighbor in &neighbors {
-        let key = i64::try_from(neighbor.id).map_err(|_| CoreError::Store("index id out of range".into()))?;
+        let key = i64::try_from(neighbor.id)
+            .map_err(|_| CoreError::Store("index id out of range".into()))?;
         let row: Option<(String, String, String)> = stmt
-            .query_row(params![key, state.name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_row(params![key, state.name], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()
             .map_err(db)?;
         let Some((id, text, meta_json)) = row else {
             continue;
         };
-        let meta: BTreeMap<String, String> =
-            serde_json::from_str(&meta_json).map_err(|e| CoreError::Store(format!("corrupt store: chunk meta: {e}")))?;
-        hits.push(Scored { id, score: neighbor.score, text, meta });
+        let meta: BTreeMap<String, String> = serde_json::from_str(&meta_json)
+            .map_err(|e| CoreError::Store(format!("corrupt store: chunk meta: {e}")))?;
+        hits.push(Scored {
+            id,
+            score: neighbor.score,
+            text,
+            meta,
+        });
     }
     assert!(hits.len() <= k, "search returned more than k hits");
     Ok(hits)
@@ -728,14 +852,24 @@ fn search_snapshot(tx: &rusqlite::Transaction<'_>, state: &IndexState, cached: &
 
 #[async_trait]
 impl KeywordStore for SqliteVectors {
-    async fn search_text(&self, query: &str, k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError> {
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError> {
         let settings = read_cached(&self.state).settings.clone();
         let chars = query.chars().count();
         if chars > settings.max_query_chars {
-            return Err(CoreError::Store(format!("query is {chars} chars, above max_query_chars {}", settings.max_query_chars)));
+            return Err(CoreError::Store(format!(
+                "query is {chars} chars, above max_query_chars {}",
+                settings.max_query_chars
+            )));
         }
         if k > MAX_K {
-            return Err(CoreError::Store(format!("k must be at most {MAX_K}, got {k}")));
+            return Err(CoreError::Store(format!(
+                "k must be at most {MAX_K}, got {k}"
+            )));
         }
         if filter.0.len() > settings.max_meta_pairs {
             return Err(CoreError::Store(format!(
@@ -756,7 +890,11 @@ impl KeywordStore for SqliteVectors {
             return Ok(Vec::new());
         }
         let name = self.state.name.clone();
-        let pairs: Vec<(String, String)> = filter.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let pairs: Vec<(String, String)> = filter
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         self.store
             .call(move |conn| {
                 let limit = 3 + 2 * pairs.len();
@@ -776,18 +914,31 @@ impl KeywordStore for SqliteVectors {
                 let mut stmt = conn.prepare(&sql).map_err(db)?;
                 let rows = stmt
                     .query_map(params_from_iter(values), |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, f64>(3)?))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, f64>(3)?,
+                        ))
                     })
                     .map_err(db)?;
                 let mut hits = Vec::new();
                 for row in rows {
                     let (id, text, meta_json, score) = row.map_err(db)?;
-                    let meta: BTreeMap<String, String> =
-                        serde_json::from_str(&meta_json).map_err(|e| CoreError::Store(format!("corrupt store: chunk meta: {e}")))?;
-                    hits.push(Scored { id, score: score as f32, text, meta });
+                    let meta: BTreeMap<String, String> = serde_json::from_str(&meta_json)
+                        .map_err(|e| CoreError::Store(format!("corrupt store: chunk meta: {e}")))?;
+                    hits.push(Scored {
+                        id,
+                        score: score as f32,
+                        text,
+                        meta,
+                    });
                 }
                 assert!(hits.len() <= k, "keyword search returned more than k hits");
-                assert!(hits.windows(2).all(|w| w[0].score >= w[1].score), "keyword hits sorted by score");
+                assert!(
+                    hits.windows(2).all(|w| w[0].score >= w[1].score),
+                    "keyword hits sorted by score"
+                );
                 Ok(hits)
             })
             .await
@@ -830,7 +981,9 @@ fn refresh(conn: &mut Connection, state: &IndexState) -> Result<(), CoreError> {
             return Ok(());
         }
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
     let mut cached = write_cached(state);
     reload_if_needed(&tx, state, &mut cached)?;
     tx.commit().map_err(db)?;
@@ -841,13 +994,18 @@ fn refresh(conn: &mut Connection, state: &IndexState) -> Result<(), CoreError> {
 /// cached one or the cache is stale. Pages refused as corrupt are
 /// rebuilt from vectors and rewritten. Input: a connection inside a
 /// write transaction. Output: `Ok` with `cached` fresh.
-fn reload_if_needed(conn: &Connection, state: &IndexState, cached: &mut Cached) -> Result<(), CoreError> {
+fn reload_if_needed(
+    conn: &Connection,
+    state: &IndexState,
+    cached: &mut Cached,
+) -> Result<(), CoreError> {
     let generation = read_generation(conn, &state.name)?;
     if cached.generation == generation && !cached.stale {
         return Ok(());
     }
     let kind = stored_kind(conn, &state.name)?;
-    let mut index = new_index(&kind, state.dims, cached.settings.quantization).map_err(index_err)?;
+    let mut index =
+        new_index(&kind, state.dims, cached.settings.quantization).map_err(index_err)?;
     let vectors = load_vectors(conn, &state.name, state.dims)?;
     let pages = load_pages(conn, &state.name)?;
     let rebuilt = match index.restore(&mut vectors.into_iter(), &mut pages.into_iter()) {
@@ -856,13 +1014,23 @@ fn reload_if_needed(conn: &Connection, state: &IndexState, cached: &mut Cached) 
             false
         }
         Err(IndexError::CorruptPage(_)) => {
-            index = build_from_file(conn, &kind, state.dims, cached.settings.quantization, &state.name)?;
+            index = build_from_file(
+                conn,
+                &kind,
+                state.dims,
+                cached.settings.quantization,
+                &state.name,
+            )?;
             true
         }
         Err(e) => return Err(index_err(e)),
     };
     if rebuilt {
-        conn.execute("DELETE FROM index_page WHERE index_name = ?1", [&state.name]).map_err(db)?;
+        conn.execute(
+            "DELETE FROM index_page WHERE index_name = ?1",
+            [&state.name],
+        )
+        .map_err(db)?;
         let changes = index.take_changes();
         write_pages(conn, &state.name, changes)?;
         cached.report.rebuilds += 1;
@@ -878,16 +1046,30 @@ fn reload_if_needed(conn: &Connection, state: &IndexState, cached: &mut Cached) 
 /// pages and stores the new kind, all in the caller's transaction. The
 /// cache stays stale: the caller publishes the generation after commit.
 /// Input: a connection inside a write transaction. Output: the new generation.
-fn rebuild_kind(conn: &Connection, state: &IndexState, cached: &mut Cached) -> Result<i64, CoreError> {
+fn rebuild_kind(
+    conn: &Connection,
+    state: &IndexState,
+    cached: &mut Cached,
+) -> Result<i64, CoreError> {
     let kind = cached.settings.kind.clone();
-    let index = build_from_file(conn, &kind, state.dims, cached.settings.quantization, &state.name)?;
+    let index = build_from_file(
+        conn,
+        &kind,
+        state.dims,
+        cached.settings.quantization,
+        &state.name,
+    )?;
     conn.execute(
         "UPDATE vector_index SET kind = ?2, params_json = ?3 WHERE name = ?1",
         params![state.name, kind_name(&kind)?, params_json(&kind)?],
     )
     .map_err(db)?;
     cached.index = index;
-    conn.execute("DELETE FROM index_page WHERE index_name = ?1", [&state.name]).map_err(db)?;
+    conn.execute(
+        "DELETE FROM index_page WHERE index_name = ?1",
+        [&state.name],
+    )
+    .map_err(db)?;
     let changes = cached.index.take_changes();
     write_pages(conn, &state.name, changes)?;
     let generation = bump_generation(conn, &state.name)?;
@@ -899,7 +1081,13 @@ fn rebuild_kind(conn: &Connection, state: &IndexState, cached: &mut Cached) -> R
 /// Builds a fresh index by inserting every stored vector of `name`.
 /// Input: the connection, kind, dims, format and name. Output: the index
 /// with its page changes not yet taken.
-fn build_from_file(conn: &Connection, kind: &IndexKind, dims: usize, quantization: Quantization, name: &str) -> Result<Box<dyn VectorIndex>, CoreError> {
+fn build_from_file(
+    conn: &Connection,
+    kind: &IndexKind,
+    dims: usize,
+    quantization: Quantization,
+    name: &str,
+) -> Result<Box<dyn VectorIndex>, CoreError> {
     let mut index = new_index(kind, dims, quantization).map_err(index_err)?;
     for (id, vector) in load_vectors(conn, name, dims)? {
         index.insert(id, &vector).map_err(index_err)?;
@@ -910,9 +1098,19 @@ fn build_from_file(conn: &Connection, kind: &IndexKind, dims: usize, quantizatio
 /// Reads every stored vector of `name` in key order, checking each blob
 /// is `4 * dims` bytes. Input: the connection, name and dims. Output:
 /// pairs of index id and vector, or `CoreError::Store` on a bad blob.
-fn load_vectors(conn: &Connection, name: &str, dims: usize) -> Result<Vec<(u64, Vec<f32>)>, CoreError> {
-    let mut stmt = conn.prepare("SELECT key, vector FROM chunk WHERE index_name = ?1 ORDER BY key").map_err(db)?;
-    let rows = stmt.query_map([name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))).map_err(db)?;
+fn load_vectors(
+    conn: &Connection,
+    name: &str,
+    dims: usize,
+) -> Result<Vec<(u64, Vec<f32>)>, CoreError> {
+    let mut stmt = conn
+        .prepare("SELECT key, vector FROM chunk WHERE index_name = ?1 ORDER BY key")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map([name], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(db)?;
     let mut out = Vec::new();
     for row in rows {
         let (key, bytes) = row.map_err(db)?;
@@ -925,12 +1123,22 @@ fn load_vectors(conn: &Connection, name: &str, dims: usize) -> Result<Vec<(u64, 
 /// header and page `n >= 1` is node `n`. Input: the connection and the
 /// name. Output: the pages, or `CoreError::Store`.
 fn load_pages(conn: &Connection, name: &str) -> Result<Vec<(PageKey, Vec<u8>)>, CoreError> {
-    let mut stmt = conn.prepare("SELECT page, bytes FROM index_page WHERE index_name = ?1 ORDER BY page").map_err(db)?;
-    let rows = stmt.query_map([name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))).map_err(db)?;
+    let mut stmt = conn
+        .prepare("SELECT page, bytes FROM index_page WHERE index_name = ?1 ORDER BY page")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map([name], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(db)?;
     let mut out = Vec::new();
     for row in rows {
         let (page, bytes) = row.map_err(db)?;
-        let key = if page == 0 { PageKey::Header } else { PageKey::Node(to_id(page)?) };
+        let key = if page == 0 {
+            PageKey::Header
+        } else {
+            PageKey::Node(to_id(page)?)
+        };
         out.push((key, bytes));
     }
     Ok(out)
@@ -969,7 +1177,9 @@ fn write_pages(conn: &Connection, name: &str, changes: Vec<PageChange>) -> Resul
 fn page_number(key: PageKey) -> Result<i64, CoreError> {
     match key {
         PageKey::Header => Ok(0),
-        PageKey::Node(n) if n >= 1 => i64::try_from(n).map_err(|_| CoreError::Store("page number out of range".into())),
+        PageKey::Node(n) if n >= 1 => {
+            i64::try_from(n).map_err(|_| CoreError::Store("page number out of range".into()))
+        }
         _ => Err(CoreError::Store("unknown index page key".into())),
     }
 }
@@ -978,27 +1188,38 @@ fn page_number(key: PageKey) -> Result<i64, CoreError> {
 /// and its keyword row. An existing id keeps its key, so the index entry
 /// is replaced in place. Input: a connection inside a write transaction.
 /// Output: the index id of each record, in order.
-fn write_rows(conn: &Connection, name: &str, records: &[VectorRecord]) -> Result<Vec<u64>, CoreError> {
+fn write_rows(
+    conn: &Connection,
+    name: &str,
+    records: &[VectorRecord],
+) -> Result<Vec<u64>, CoreError> {
     let mut keys = Vec::with_capacity(records.len());
     for record in records {
-        let meta_json = serde_json::to_string(&record.meta).map_err(|e| CoreError::Store(format!("chunk meta: {e}")))?;
+        let meta_json = serde_json::to_string(&record.meta)
+            .map_err(|e| CoreError::Store(format!("chunk meta: {e}")))?;
         let vector = encode(&record.vector);
         let old: Option<(i64, String)> = conn
             .prepare_cached("SELECT key, text FROM chunk WHERE index_name = ?1 AND id = ?2")
             .map_err(db)?
-            .query_row(params![name, record.id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![name, record.id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()
             .map_err(db)?;
         let key = match old {
             Some((key, old_text)) => {
-                conn.prepare_cached("INSERT INTO chunk_fts (chunk_fts, rowid, text) VALUES ('delete', ?1, ?2)")
-                    .map_err(db)?
-                    .execute(params![key, old_text])
-                    .map_err(db)?;
-                conn.prepare_cached("UPDATE chunk SET text = ?2, meta_json = ?3, vector = ?4 WHERE key = ?1")
-                    .map_err(db)?
-                    .execute(params![key, record.text, meta_json, vector])
-                    .map_err(db)?;
+                conn.prepare_cached(
+                    "INSERT INTO chunk_fts (chunk_fts, rowid, text) VALUES ('delete', ?1, ?2)",
+                )
+                .map_err(db)?
+                .execute(params![key, old_text])
+                .map_err(db)?;
+                conn.prepare_cached(
+                    "UPDATE chunk SET text = ?2, meta_json = ?3, vector = ?4 WHERE key = ?1",
+                )
+                .map_err(db)?
+                .execute(params![key, record.text, meta_json, vector])
+                .map_err(db)?;
                 conn.prepare_cached("DELETE FROM chunk_meta WHERE chunk_key = ?1")
                     .map_err(db)?
                     .execute([key])
@@ -1015,10 +1236,12 @@ fn write_rows(conn: &Connection, name: &str, records: &[VectorRecord]) -> Result
         };
         assert!(key >= 1, "chunk keys start at 1");
         for (meta_key, value) in &record.meta {
-            conn.prepare_cached("INSERT INTO chunk_meta (chunk_key, key, value) VALUES (?1, ?2, ?3)")
-                .map_err(db)?
-                .execute(params![key, meta_key, value])
-                .map_err(db)?;
+            conn.prepare_cached(
+                "INSERT INTO chunk_meta (chunk_key, key, value) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(db)?
+            .execute(params![key, meta_key, value])
+            .map_err(db)?;
         }
         conn.prepare_cached("INSERT INTO chunk_fts (rowid, text) VALUES (?1, ?2)")
             .map_err(db)?
@@ -1038,8 +1261,15 @@ fn delete_row(conn: &Connection, key: i64, text: &str) -> Result<(), CoreError> 
         .map_err(db)?
         .execute(params![key, text])
         .map_err(db)?;
-    conn.prepare_cached("DELETE FROM chunk_meta WHERE chunk_key = ?1").map_err(db)?.execute([key]).map_err(db)?;
-    let deleted = conn.prepare_cached("DELETE FROM chunk WHERE key = ?1").map_err(db)?.execute([key]).map_err(db)?;
+    conn.prepare_cached("DELETE FROM chunk_meta WHERE chunk_key = ?1")
+        .map_err(db)?
+        .execute([key])
+        .map_err(db)?;
+    let deleted = conn
+        .prepare_cached("DELETE FROM chunk WHERE key = ?1")
+        .map_err(db)?
+        .execute([key])
+        .map_err(db)?;
     assert_eq!(deleted, 1, "deleted chunk exists");
     Ok(())
 }
@@ -1047,16 +1277,25 @@ fn delete_row(conn: &Connection, key: i64, text: &str) -> Result<(), CoreError> 
 /// Returns the keys of chunks of `name` whose meta has every pair.
 /// Values are bound as parameters; only the pair count shapes the SQL.
 /// Input: a connection, the name and at least one pair. Output: the keys.
-fn allowed_keys(conn: &Connection, name: &str, pairs: &[(String, String)]) -> Result<HashSet<u64>, CoreError> {
+fn allowed_keys(
+    conn: &Connection,
+    name: &str,
+    pairs: &[(String, String)],
+) -> Result<HashSet<u64>, CoreError> {
     assert!(!pairs.is_empty(), "an empty filter allows every key");
-    let sql = format!("SELECT key FROM chunk WHERE index_name = ?1{}", meta_clauses("key", pairs.len(), 2));
+    let sql = format!(
+        "SELECT key FROM chunk WHERE index_name = ?1{}",
+        meta_clauses("key", pairs.len(), 2)
+    );
     let mut values: Vec<&str> = vec![name];
     for (key, value) in pairs {
         values.push(key);
         values.push(value);
     }
     let mut stmt = conn.prepare(&sql).map_err(db)?;
-    let rows = stmt.query_map(params_from_iter(values), |row| row.get::<_, i64>(0)).map_err(db)?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| row.get::<_, i64>(0))
+        .map_err(db)?;
     let mut out = HashSet::new();
     for row in rows {
         out.insert(to_id(row.map_err(db)?)?);
@@ -1072,7 +1311,10 @@ fn meta_clauses(column: &str, pairs: usize, first: usize) -> String {
     let mut sql = String::new();
     for position in 0..pairs {
         let k = first + 2 * position;
-        sql.push_str(&format!(" AND {column} IN (SELECT chunk_key FROM chunk_meta WHERE key = ?{k} AND value = ?{})", k + 1));
+        sql.push_str(&format!(
+            " AND {column} IN (SELECT chunk_key FROM chunk_meta WHERE key = ?{k} AND value = ?{})",
+            k + 1
+        ));
     }
     sql
 }
@@ -1082,19 +1324,34 @@ fn meta_clauses(column: &str, pairs: usize, first: usize) -> String {
 /// No operator, column filter, prefix or `NEAR` survives. Input: the
 /// text. Output: the terms and the query, empty when no term is left.
 fn fts_query(text: &str) -> (Vec<String>, String) {
-    let terms: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect();
+    let terms: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(str::to_lowercase)
+        .collect();
     let quoted: Vec<String> = terms.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect();
     (terms, quoted.join(" OR "))
+}
+
+/// Tells whether `c` is in a combining diacritical mark block, so a
+/// decomposed `e` plus U+0301 stays one term and the unicode61 tokenizer
+/// folds it like the composed form. Input: a char. Output: the answer.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
 }
 
 /// Reads the generation of index `name`. Input: a connection and the
 /// name. Output: the generation, or `CoreError::Store` when the row is
 /// gone.
 fn read_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
-    conn.query_row("SELECT generation FROM vector_index WHERE name = ?1", [name], |row| row.get(0))
-        .optional()
-        .map_err(db)?
-        .ok_or_else(|| CoreError::Store(format!("vector index {name} is missing")))
+    conn.query_row(
+        "SELECT generation FROM vector_index WHERE name = ?1",
+        [name],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(db)?
+    .ok_or_else(|| CoreError::Store(format!("vector index {name} is missing")))
 }
 
 /// Raises the generation of index `name` by one, so other connections
@@ -1102,7 +1359,12 @@ fn read_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
 /// Output: the new generation.
 fn bump_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
     let before = read_generation(conn, name)?;
-    let updated = conn.execute("UPDATE vector_index SET generation = generation + 1 WHERE name = ?1", [name]).map_err(db)?;
+    let updated = conn
+        .execute(
+            "UPDATE vector_index SET generation = generation + 1 WHERE name = ?1",
+            [name],
+        )
+        .map_err(db)?;
     assert_eq!(updated, 1, "vector index row exists");
     let after = read_generation(conn, name)?;
     assert_eq!(after, before + 1, "generation rises by one");
@@ -1114,16 +1376,29 @@ fn bump_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
 /// an unknown kind or params that do not parse.
 fn stored_kind(conn: &Connection, name: &str) -> Result<IndexKind, CoreError> {
     let (kind, params): (String, String) = conn
-        .query_row("SELECT kind, params_json FROM vector_index WHERE name = ?1", [name], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row(
+            "SELECT kind, params_json FROM vector_index WHERE name = ?1",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(db)?;
     match kind.as_str() {
         KIND_BRUTE => Ok(IndexKind::BruteForce),
         KIND_HNSW => {
             let corrupt = || CoreError::Store(format!("corrupt store: hnsw params of {name}"));
             let value: serde_json::Value = serde_json::from_str(&params).map_err(|_| corrupt())?;
-            let uint = |field: &str| value.get(field).and_then(serde_json::Value::as_u64).ok_or_else(corrupt);
-            let size = |field: &str| uint(field).and_then(|n| usize::try_from(n).map_err(|_| corrupt()));
-            let fraction = value.get("max_deleted_fraction").and_then(serde_json::Value::as_f64).ok_or_else(corrupt)?;
+            let uint = |field: &str| {
+                value
+                    .get(field)
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(corrupt)
+            };
+            let size =
+                |field: &str| uint(field).and_then(|n| usize::try_from(n).map_err(|_| corrupt()));
+            let fraction = value
+                .get("max_deleted_fraction")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(corrupt)?;
             let params = HnswParams::default()
                 .with_m(size("m")?)
                 .with_ef_construction(size("ef_construction")?)
@@ -1132,7 +1407,9 @@ fn stored_kind(conn: &Connection, name: &str) -> Result<IndexKind, CoreError> {
                 .with_max_deleted_fraction(fraction as f32);
             Ok(IndexKind::Hnsw(params))
         }
-        _ => Err(CoreError::Store(format!("corrupt store: unknown index kind of {name}"))),
+        _ => Err(CoreError::Store(format!(
+            "corrupt store: unknown index kind of {name}"
+        ))),
     }
 }
 
@@ -1170,7 +1447,9 @@ fn params_json(kind: &IndexKind) -> Result<String, CoreError> {
 /// Input: the index error. Output: the core error.
 fn index_err(e: IndexError) -> CoreError {
     match e {
-        IndexError::DimensionMismatch { expected, actual } => CoreError::DimensionMismatch { expected, actual },
+        IndexError::DimensionMismatch { expected, actual } => {
+            CoreError::DimensionMismatch { expected, actual }
+        }
         other => CoreError::Store(format!("vector index: {other}")),
     }
 }
@@ -1178,11 +1457,16 @@ fn index_err(e: IndexError) -> CoreError {
 /// Checks an index name: 1 to 64 chars, each a lowercase ASCII letter,
 /// a digit or `_`. Input: the name. Output: `Ok`, or `CoreError::Store`.
 fn check_name(name: &str) -> Result<(), CoreError> {
-    let ok = (1..=NAME_BYTES_MAX).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let ok = (1..=NAME_BYTES_MAX).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     if ok {
         Ok(())
     } else {
-        Err(CoreError::Store(format!("vector index name must match [a-z0-9_]{{1,{NAME_BYTES_MAX}}}")))
+        Err(CoreError::Store(format!(
+            "vector index name must match [a-z0-9_]{{1,{NAME_BYTES_MAX}}}"
+        )))
     }
 }
 
@@ -1191,7 +1475,10 @@ fn check_name(name: &str) -> Result<(), CoreError> {
 /// first bad value.
 fn check_settings(settings: &VectorSettings) -> Result<(), CoreError> {
     if settings.dims == 0 || settings.dims > MAX_DIMS {
-        return Err(CoreError::Store(format!("dims must be 1 to {MAX_DIMS}, got {}", settings.dims)));
+        return Err(CoreError::Store(format!(
+            "dims must be 1 to {MAX_DIMS}, got {}",
+            settings.dims
+        )));
     }
     for (field, value) in [
         ("max_text_bytes", settings.max_text_bytes),
@@ -1215,7 +1502,10 @@ fn check_settings(settings: &VectorSettings) -> Result<(), CoreError> {
 fn check_source(scope: &str, source: &str, settings: &VectorSettings) -> Result<(), CoreError> {
     for (field, value) in [(SCOPE_KEY, scope), (SOURCE_KEY, source)] {
         if value.is_empty() || value.len() > settings.max_meta_value_bytes {
-            return Err(CoreError::Store(format!("{field} must be 1 to {} bytes", settings.max_meta_value_bytes)));
+            return Err(CoreError::Store(format!(
+                "{field} must be 1 to {} bytes",
+                settings.max_meta_value_bytes
+            )));
         }
     }
     Ok(())
@@ -1225,19 +1515,34 @@ fn check_source(scope: &str, source: &str, settings: &VectorSettings) -> Result<
 /// the id length, dimension, finite components, text bytes and meta
 /// bounds. Input: the records, settings and dims. Output: `Ok`, or the
 /// first failure, naming the record position and never its text.
-fn check_records(records: &[VectorRecord], settings: &VectorSettings, dims: usize) -> Result<(), CoreError> {
+fn check_records(
+    records: &[VectorRecord],
+    settings: &VectorSettings,
+    dims: usize,
+) -> Result<(), CoreError> {
     if records.len() > settings.max_batch {
-        return Err(CoreError::Store(format!("batch of {} records, above max_batch {}", records.len(), settings.max_batch)));
+        return Err(CoreError::Store(format!(
+            "batch of {} records, above max_batch {}",
+            records.len(),
+            settings.max_batch
+        )));
     }
     for (position, record) in records.iter().enumerate() {
         if record.id.is_empty() || record.id.len() > ID_BYTES_MAX {
-            return Err(CoreError::Store(format!("record {position}: id must be 1 to {ID_BYTES_MAX} bytes")));
+            return Err(CoreError::Store(format!(
+                "record {position}: id must be 1 to {ID_BYTES_MAX} bytes"
+            )));
         }
         if record.vector.len() != dims {
-            return Err(CoreError::DimensionMismatch { expected: dims, actual: record.vector.len() });
+            return Err(CoreError::DimensionMismatch {
+                expected: dims,
+                actual: record.vector.len(),
+            });
         }
         if record.vector.iter().any(|x| !x.is_finite()) {
-            return Err(CoreError::Store(format!("record {position}: vector has a non-finite component")));
+            return Err(CoreError::Store(format!(
+                "record {position}: vector has a non-finite component"
+            )));
         }
         if record.text.len() > settings.max_text_bytes {
             return Err(CoreError::Store(format!(
@@ -1255,10 +1560,16 @@ fn check_records(records: &[VectorRecord], settings: &VectorSettings, dims: usiz
         }
         for (key, value) in &record.meta {
             if key.is_empty() || key.len() > settings.max_meta_key_bytes {
-                return Err(CoreError::Store(format!("record {position}: meta key must be 1 to {} bytes", settings.max_meta_key_bytes)));
+                return Err(CoreError::Store(format!(
+                    "record {position}: meta key must be 1 to {} bytes",
+                    settings.max_meta_key_bytes
+                )));
             }
             if value.len() > settings.max_meta_value_bytes {
-                return Err(CoreError::Store(format!("record {position}: meta value above {} bytes", settings.max_meta_value_bytes)));
+                return Err(CoreError::Store(format!(
+                    "record {position}: meta value above {} bytes",
+                    settings.max_meta_value_bytes
+                )));
             }
         }
     }
@@ -1279,9 +1590,13 @@ fn encode(vector: &[f32]) -> Vec<u8> {
 /// `4 * dims` bytes. The inverse of `encode`.
 fn decode(bytes: &[u8], dims: usize) -> Result<Vec<f32>, CoreError> {
     if bytes.len() != dims * 4 {
-        return Err(CoreError::Store(format!("corrupt store: vector of {} bytes, expected {}", bytes.len(), dims * 4)));
+        return Err(CoreError::Store(format!(
+            "corrupt store: vector of {} bytes, expected {}",
+            bytes.len(),
+            dims * 4
+        )));
     }
-    Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
 /// Converts a stored chunk key or page number to an index id.
@@ -1329,20 +1644,34 @@ mod tests {
 
     #[test]
     fn hnsw_params_round_trip_through_json() {
-        let kind = IndexKind::Hnsw(HnswParams::default().with_m(8).with_seed(u64::MAX).with_max_deleted_fraction(0.3));
+        let kind = IndexKind::Hnsw(
+            HnswParams::default()
+                .with_m(8)
+                .with_seed(u64::MAX)
+                .with_max_deleted_fraction(0.3),
+        );
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE vector_index (name TEXT, kind TEXT, params_json TEXT)").unwrap();
-        conn.execute("INSERT INTO vector_index VALUES ('x', ?1, ?2)", params![kind_name(&kind).unwrap(), params_json(&kind).unwrap()])
+        conn.execute_batch("CREATE TABLE vector_index (name TEXT, kind TEXT, params_json TEXT)")
             .unwrap();
+        conn.execute(
+            "INSERT INTO vector_index VALUES ('x', ?1, ?2)",
+            params![kind_name(&kind).unwrap(), params_json(&kind).unwrap()],
+        )
+        .unwrap();
         assert_eq!(stored_kind(&conn, "x").unwrap(), kind);
     }
 
     #[test]
     fn fts_query_quotes_plain_terms() {
         assert_eq!(fts_query("NEAR(a b)").1, "\"near\" OR \"a\" OR \"b\"");
-        assert_eq!(fts_query("text:secret a*").1, "\"text\" OR \"secret\" OR \"a\"");
+        assert_eq!(
+            fts_query("text:secret a*").1,
+            "\"text\" OR \"secret\" OR \"a\""
+        );
         assert_eq!(fts_query("\" ^ * ()").0.len(), 0);
         assert_eq!(fts_query("Café-au-lait").0, ["café", "au", "lait"]);
+        assert_eq!(fts_query("Re\u{301}sume\u{301} x").0, ["re\u{301}sume\u{301}", "x"]);
+        assert_eq!(fts_query("a \u{301} b").0, ["a", "b"]);
     }
 
     #[test]

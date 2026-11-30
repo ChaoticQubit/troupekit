@@ -2,6 +2,10 @@
 //! A disabled trace point costs one atomic load and a branch.
 //! Records go to sinks as JSON lines; the `view` module reads them back.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
 #![forbid(unsafe_code)]
 
 mod category;
@@ -32,15 +36,16 @@ pub use value::{content, Value};
 /// Keys are identifiers; values are anything that converts into `Value`.
 #[macro_export]
 macro_rules! trace {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {
-        if $crate::enabled($cat) {
+    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+        let cat: $crate::Trace = $cat;
+        if $crate::enabled(cat) {
             $crate::point(
-                $cat,
+                cat,
                 $name,
                 ::std::vec![$((::core::stringify!($key), $crate::Value::from($value))),*],
             );
         }
-    };
+    }};
 }
 
 /// Opens a span: `let span = trace_span!(Trace::Models, "model.call", model = id);`.
@@ -48,15 +53,16 @@ macro_rules! trace {
 /// otherwise the macro returns a disabled `Span`.
 #[macro_export]
 macro_rules! trace_span {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {
-        if $crate::enabled($cat) {
+    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+        let cat: $crate::Trace = $cat;
+        if $crate::enabled(cat) {
             $crate::Span::open(
-                $cat,
+                cat,
                 $name,
                 ::std::vec![$((::core::stringify!($key), $crate::Value::from($value))),*],
             )
         } else {
             $crate::Span::none()
         }
-    };
+    }};
 }

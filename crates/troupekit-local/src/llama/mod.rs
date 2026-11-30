@@ -6,10 +6,14 @@
 pub(crate) mod ffi;
 mod metrics;
 mod model;
+mod pooling;
 mod sampler;
+mod text;
 mod width;
 
 pub use model::{LlamaModel, LlamaSettings};
+
+use crate::model::Flow;
 
 use std::ffi::CStr;
 use std::sync::{Mutex, Once};

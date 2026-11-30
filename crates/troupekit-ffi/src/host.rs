@@ -64,7 +64,9 @@ impl TokenSink {
 }
 
 /// Where a host transport pushes the reply, wrapping the neutral sink.
-/// Input: the head once, then body chunks. Output: none; Rust caps the body.
+/// Input: the head once, then body chunks. Output: `chunk` returns false
+/// once Rust stops reading (closed, cancelled or over the cap), and the
+/// host must then stop reading and cancel the request.
 /// Created by Rust and handed to `HostTransport::send`.
 #[derive(Debug, uniffi::Object)]
 pub struct HttpSink(Arc<neutral::HttpSink>);
@@ -76,7 +78,7 @@ impl HttpSink {
             .head(status, url, headers.into_iter().map(Into::into).collect())
     }
 
-    pub fn chunk(&self, bytes: Vec<u8>) {
+    pub fn chunk(&self, bytes: Vec<u8>) -> bool {
         self.0.chunk(bytes)
     }
 }

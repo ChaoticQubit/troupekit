@@ -226,6 +226,60 @@ async fn transport_refuses_a_reported_redirect() {
     }
 }
 
+#[tokio::test]
+async fn sink_tells_the_host_to_stop_once_over_the_cap() {
+    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let record = seen.clone();
+    let host = host(Box::new(move |request, sink| {
+        sink.head(200, request.url, Vec::new());
+        for _ in 0..4 {
+            record.lock().unwrap().push(sink.chunk(vec![b'a'; 400]));
+        }
+        Ok(())
+    }));
+    let transport = wrap_transport(host, BASE, false, 1000);
+    let err = body_of(&*transport, &format!("{BASE}/chat"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, HttpErrorKind::Rejected);
+    assert_eq!(*seen.lock().unwrap(), vec![true, true, false, false]);
+}
+
+#[tokio::test]
+async fn sink_tells_the_host_to_stop_once_the_reader_drops_the_body() {
+    let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<bool>();
+    let dropped_rx = Mutex::new(dropped_rx);
+    let seen_tx = Mutex::new(seen_tx);
+    let host = host(Box::new(move |request, sink| {
+        sink.head(200, request.url, Vec::new());
+        sink.chunk(b"first".to_vec());
+        dropped_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| HostError::new("reader never dropped the body"))?;
+        let more = sink.chunk(b"second".to_vec());
+        seen_tx.lock().unwrap().send(more).unwrap();
+        Ok(())
+    }));
+    let transport = wrap_transport(host, BASE, false, 1024);
+    let mut reply = transport.send(post(&format!("{BASE}/chat"))).await.unwrap();
+    assert_eq!(
+        reply.body.chunk().await.unwrap().unwrap(),
+        b"first".to_vec()
+    );
+    drop(reply);
+    dropped_tx.send(()).unwrap();
+    let more = seen_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        !more,
+        "the sink kept accepting bytes after the body was dropped"
+    );
+}
+
 #[test]
 fn origin_drops_only_the_default_port() {
     let plain = origin("https://api.vendor.test/v1/chat");

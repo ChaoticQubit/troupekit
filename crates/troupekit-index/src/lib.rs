@@ -2,6 +2,11 @@
 //! Sync and pure: no I/O, no async. A store persists the vectors and the
 //! opaque pages an index emits, and hands both back on open.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
+
 mod brute;
 mod hnsw;
 mod page;

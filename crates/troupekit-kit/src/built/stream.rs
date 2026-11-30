@@ -2,9 +2,11 @@ use super::{BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
 use async_trait::async_trait;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 use troupekit_agent::{
     AgentError, AgentIo, AgentRun, EvalRegistry, EventSink, ModelHandle, UsageLedger,
 };
@@ -61,18 +63,94 @@ impl Default for StreamSettings {
     }
 }
 
+/// A stop request shared by a stream and its run task. The run checks it
+/// between steps, never inside one, so a model call in flight finishes and
+/// is billed before the run stops. Setting it twice is a no-op.
+#[derive(Clone, Default)]
+pub(crate) struct Cancel(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    set: AtomicBool,
+    changed: Notify,
+}
+
+impl Cancel {
+    /// Asks the run to stop at its next step boundary and wakes a retry
+    /// wait. Input: none. Output: none. Never blocks.
+    pub(crate) fn set(&self) {
+        self.0.set.store(true, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Whether a stop was asked for. Input: none.
+    /// Output: true once `set` was called.
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.set.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_set() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Sleeps for `duration` unless a stop is asked for first.
+    /// Input: the wait. Output: true when a stop cut the wait short.
+    pub(crate) async fn sleep(&self, duration: Duration) -> bool {
+        tokio::time::timeout(duration, self.wait()).await.is_ok()
+    }
+}
+
+/// Runs `work` on its own task and waits for it. Dropping the returned
+/// future sets `work`'s stop flag instead of dropping `work`, so a model
+/// call in flight finishes and is billed before the run ends Cancelled.
+/// Input: the run id and the work given its flag. Output: its result.
+pub(crate) async fn detached<T, F>(
+    run_id: RunId,
+    work: impl FnOnce(Cancel) -> F,
+) -> Result<T, KitError>
+where
+    F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let cancel = Cancel::default();
+    let work = work(cancel.clone());
+    let task = match troupekit_trace::current() {
+        Some(scope) => tokio::spawn(scope.in_scope(work)),
+        None => tokio::spawn(work),
+    };
+    let _cancel = CancelOnDrop(&cancel);
+    match task.await {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => Err(KitError::Cancelled { run_id }),
+    }
+}
+
 /// A run in progress that yields its events in `seq` order. Every method
 /// takes `&self`, so one task may read events while another cancels or
 /// waits in `finish`. Dropping the last owner cancels the run.
 pub struct RunStream<T = RunOutcome> {
     run_id: RunId,
     queue: Arc<Queue>,
-    abort: AbortHandle,
+    cancel: Cancel,
     task: tokio::sync::Mutex<Option<JoinHandle<Result<T, KitError>>>>,
 }
 
 impl<T> RunStream<T> {
-    pub(crate) fn spawn<F>(run_id: RunId, queue: Arc<Queue>, task: F) -> RunStream<T>
+    pub(crate) fn spawn<F>(
+        run_id: RunId,
+        queue: Arc<Queue>,
+        cancel: Cancel,
+        task: F,
+    ) -> RunStream<T>
     where
         F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
         T: Send + 'static,
@@ -85,7 +163,7 @@ impl<T> RunStream<T> {
         RunStream {
             run_id,
             queue,
-            abort: task.abort_handle(),
+            cancel,
             task: tokio::sync::Mutex::new(Some(task)),
         }
     }
@@ -111,11 +189,12 @@ impl<T> RunStream<T> {
         self.queue.dropped()
     }
 
-    /// Stops the run at its next await point, also while another task
-    /// waits in `next` or `finish`. The last saved checkpoint stays, so
-    /// `resume` can continue it. Calling it twice, or after the end, is a no-op.
+    /// Stops the run after the step in flight, also while another task
+    /// waits in `next` or `finish`. A model call already sent finishes and
+    /// is billed and saved first, so `resume` never sends it again.
+    /// Calling it twice, or after the end, is a no-op.
     pub fn cancel(&self) {
-        self.abort.abort();
+        self.cancel.set();
     }
 
     /// Waits for the run to end and returns its result, once. Dropping
@@ -130,7 +209,7 @@ impl<T> RunStream<T> {
                 "finish was already called for this stream",
             ));
         };
-        let _abort = AbortOnDrop(&self.abort);
+        let _cancel = CancelOnDrop(&self.cancel);
         let joined = task.await;
         *slot = None;
         match joined {
@@ -143,26 +222,26 @@ impl<T> RunStream<T> {
     }
 }
 
-/// Aborts the run when dropped. Held by `finish` while it joins, so a
-/// `finish` future dropped mid-join (a timeout) stops the run; once the
-/// join is done the abort is a no-op on the finished task.
-struct AbortOnDrop<'a>(&'a AbortHandle);
+/// Cancels the run when dropped. Held by `finish` while it joins, so a
+/// `finish` future dropped mid-join (a timeout) stops the run after the
+/// step in flight; once the join is done the cancel is a no-op.
+struct CancelOnDrop<'a>(&'a Cancel);
 
-impl Drop for AbortOnDrop<'_> {
-    /// Aborts the run task. Output: none.
-    /// Safe on a task that has already ended.
+impl Drop for CancelOnDrop<'_> {
+    /// Asks the run to stop at its next step boundary. Output: none.
+    /// Safe on a run that has already ended.
     /// Never blocks.
     fn drop(&mut self) {
-        self.0.abort();
+        self.0.set();
     }
 }
 
 impl<T> Drop for RunStream<T> {
     /// Cancels the run when the stream is dropped, so an unread stream
-    /// never keeps calling the model; `finish` guards its own future the
-    /// same way. The checkpoint stays. A no-op once the run has ended.
+    /// stops calling the model after the step in flight, which is billed;
+    /// `finish` guards its own future the same way. A no-op once it ended.
     fn drop(&mut self) {
-        self.abort.abort();
+        self.cancel.set();
     }
 }
 
@@ -210,9 +289,11 @@ impl BuiltAgent {
         };
         store.save(run.checkpoint()).await?;
         let agent = self.clone();
-        let task = async move { agent.finish(&io, &mut run, store.as_ref()).await };
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
+        let task = async move { agent.finish(&io, &mut run, store.as_ref(), &stop).await };
         assert_eq!(queue.dropped(), 0);
-        Ok(RunStream::spawn(run_id, queue, task))
+        Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
 }
 

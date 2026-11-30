@@ -296,3 +296,30 @@ async fn trace_sink_takes_toml_traced_runs() {
     assert_eq!(count("model.call"), 0, "only the spec's categories");
     assert_eq!(lines.iter().filter(|l| l.contains("\"t\":\"header\"")).count(), 3);
 }
+
+#[tokio::test]
+async fn trace_sink_keeps_content_only_when_the_host_allows_it() {
+    use troupekit_trace::{MemorySink, TraceSet, TraceSpec};
+    for (host, kept) in [(false, false), (true, true)] {
+        let (tools, _) = saving_tools(false);
+        let s = stack(planner_model(), tools);
+        let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+        let input = [("goal".to_string(), json!("run 5k"))].into_iter().collect();
+        let mut run = troupekit_graph::GraphRun::new(wf, input, troupekit_agent::Limits::default(), s.io.as_ref())
+            .await
+            .unwrap();
+        run.set_trace(TraceSpec::new(TraceSet::all()).with_content(true));
+        s.runner().enqueue(&run).await.unwrap();
+        let sink = Arc::new(MemorySink::default());
+        let runner = s.runner().with_trace_sink(sink.clone()).with_trace_content(host);
+        runner.tick(TickOptions::default()).await.unwrap();
+        let headers: Vec<String> = sink
+            .lines()
+            .into_iter()
+            .filter(|l| l.contains("\"t\":\"header\""))
+            .collect();
+        assert!(!headers.is_empty());
+        let expected = format!("\"content\":{kept}");
+        assert!(headers.iter().all(|h| h.contains(&expected)), "{headers:?}");
+    }
+}

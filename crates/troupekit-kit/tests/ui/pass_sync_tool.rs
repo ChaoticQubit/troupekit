@@ -1,5 +1,5 @@
 extern crate troupekit_kit as troupekit;
-use troupekit::{agent, tool};
+use troupekit::tool;
 
 /// Shouts.
 #[tool]

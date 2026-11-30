@@ -301,7 +301,9 @@ impl AgentBuilder {
         if !self.is_open() {
             return self.clone();
         }
-        let wrapped = crate::host::guarded("model", || crate::host_model::wrap_model(model));
+        let priced = price.input_usd_micros_per_mtok > 0 || price.output_usd_micros_per_mtok > 0;
+        let wrapped =
+            crate::host::guarded("model", || crate::host_model::wrap_model(model, priced));
         self.update(|agent| {
             let (client, id) = wrapped?;
             Ok(agent.model(id).model_client(client).price(price))

@@ -1,13 +1,13 @@
 [package]
 name = "troupekit-tools"
-description = "Tools for the Troupekit agent framework: tool trait, registry, guarded web fetch, web search and declarative HTTP tools."
+description = "Tools for the Troupekit LLM agent framework: tool trait, registry, guarded web fetch, web search and declarative HTTP tools."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["llm", "tools", "tool-calling", "web-search", "agents"]
+categories = ["web-programming::http-client"]
 rust-version.workspace = true
 
 [dependencies]
@@ -31,3 +31,6 @@ reqwest = ["dep:reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

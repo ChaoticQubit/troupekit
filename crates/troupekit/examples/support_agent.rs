@@ -16,7 +16,7 @@ use troupekit::context::embed::{Embedder, HashingEmbedder};
 use troupekit::core::secret::Secret;
 use troupekit_providers::catalog::Catalog;
 
-const CATALOG: &str = include_str!("../../../catalog/providers.toml");
+const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
 const EMBEDDER_DEFAULT: &str = "hashing:256";
 const USER: &str = "demo-user";
 const SESSION: &str = "demo-session";

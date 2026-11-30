@@ -76,15 +76,16 @@ impl Transport for HostTransportAdapter {
         self.check(&req.url)?;
         let asked = origin(&req.url);
         assert!(asked.is_some());
-        let mut request = HostHttpRequest::default();
-        request.method = req.method.as_str().to_string();
-        request.url = req.url.clone();
-        request.headers = req
-            .headers
-            .iter()
-            .map(|(name, value)| HostHeader::new(name.clone(), value.clone()))
-            .collect();
-        request.body = req.body.clone().unwrap_or_default();
+        let request = HostHttpRequest {
+            method: req.method.as_str().to_string(),
+            url: req.url.clone(),
+            headers: req
+                .headers
+                .iter()
+                .map(|(name, value)| HostHeader::new(name.clone(), value.clone()))
+                .collect(),
+            body: req.body.clone().unwrap_or_default(),
+        };
         let (head_tx, mut head_rx) = oneshot::channel();
         let (chunk_tx, chunk_rx) = mpsc::channel(CHUNK_QUEUE);
         let sink = Arc::new(HttpSink::open(head_tx, chunk_tx, self.cap));

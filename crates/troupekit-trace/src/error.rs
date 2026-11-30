@@ -13,6 +13,7 @@ pub enum TraceError {
     TooManyNames(usize),
     TooManySecrets(usize),
     MissingSink,
+    InsideSink,
 }
 
 impl TraceError {
@@ -28,6 +29,9 @@ impl fmt::Display for TraceError {
             TraceError::TooManyNames(n) => write!(f, "{n} trace names, at most 64"),
             TraceError::TooManySecrets(n) => write!(f, "{n} scrubbed secrets, at most 1024"),
             TraceError::MissingSink => f.write_str("a tracer needs a sink"),
+            TraceError::InsideSink => {
+                f.write_str("a tracer cannot be built inside a sink write or flush")
+            }
         }
     }
 }

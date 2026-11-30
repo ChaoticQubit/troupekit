@@ -1,13 +1,13 @@
 [package]
 name = "troupekit-trace"
-description = "Zero-dependency trace spans, sinks and viewers for the Troupekit agent framework."
+description = "Zero-dependency trace spans, sinks and viewers for the Troupekit LLM agent framework."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["tracing", "observability", "spans", "llm", "agents"]
+categories = ["development-tools::debugging"]
 rust-version.workspace = true
 autotests = false
 
@@ -19,3 +19,6 @@ serde_json.workspace = true
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

@@ -82,6 +82,18 @@ async fn name_with_uppercase_fails_at_build() {
 }
 
 #[tokio::test]
+async fn explicit_client_runs_a_local_selector() {
+    let built = Agent::new("calc")
+        .instructions("x")
+        .model("local/custom")
+        .model_client(echo_model())
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("hi").await.unwrap(), "Hello! You said: hi");
+}
+
+#[tokio::test]
 async fn missing_instructions_or_model_fail_at_build() {
     let no_instructions = Agent::new("calc")
         .model("fake/m")

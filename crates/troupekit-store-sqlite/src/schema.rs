@@ -131,21 +131,19 @@ pub(crate) struct Header {
     pub(crate) has_tables: bool,
 }
 
-/// Reads `application_id`, `user_version` and whether the file has tables.
-/// Input: an open connection. Output: the header, or `CoreError::Store`
-/// when the file cannot be read, for example a wrong key.
+/// Reads `application_id`, `user_version` and whether the file has tables
+/// in one statement, so one snapshot: another connection's migration that
+/// commits meanwhile is seen whole or not at all. Input: an open
+/// connection. Output: the header, or `CoreError::Store` when the file
+/// cannot be read, for example a wrong key.
 pub(crate) fn read_header(conn: &Connection) -> Result<Header, CoreError> {
-    let application_id: i32 = conn
-        .pragma_query_value(None, "application_id", |row| row.get(0))
-        .map_err(db)?;
-    let user_version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(db)?;
-    let has_tables: bool = conn
+    let (application_id, user_version, has_tables): (i32, i64, bool) = conn
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\')",
+            "SELECT a.application_id, v.user_version, \
+             EXISTS (SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\') \
+             FROM pragma_application_id AS a, pragma_user_version AS v",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(db)?;
     let user_version = u32::try_from(user_version)
@@ -257,6 +255,55 @@ mod tests {
             .query_row("SELECT last FROM lease_token", [], |r| r.get(0))
             .unwrap();
         assert_eq!(last, 0);
+    }
+
+    #[test]
+    fn header_read_beside_a_first_migration_is_never_mixed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        let files: u32 = 200;
+        for _ in 0..files {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("race.db");
+            let mut writer = Connection::open(&path).unwrap();
+            let mode: String = writer
+                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+                .unwrap();
+            assert!(mode.eq_ignore_ascii_case("wal"));
+            let reader = Connection::open(&path).unwrap();
+            reader
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let started = Arc::new(Barrier::new(2));
+            let migrated = Arc::new(AtomicBool::new(false));
+            let watcher = std::thread::spawn({
+                let started = Arc::clone(&started);
+                let migrated = Arc::clone(&migrated);
+                move || {
+                    let mut reads: u64 = 0;
+                    loop {
+                        let last = migrated.load(Ordering::Acquire);
+                        let header = read_header(&reader).unwrap();
+                        let checked = check_header(header, crate::SCHEMA_VERSION);
+                        assert!(checked.is_ok(), "mixed header {header:?}: {checked:?}");
+                        reads += 1;
+                        if reads == 1 {
+                            started.wait();
+                        }
+                        if last {
+                            return (reads, header);
+                        }
+                    }
+                }
+            });
+            started.wait();
+            migrate(&mut writer, STEPS).unwrap();
+            migrated.store(true, Ordering::Release);
+            let (reads, last) = watcher.join().unwrap();
+            assert!(reads >= 2);
+            assert_eq!(last.user_version, crate::SCHEMA_VERSION);
+            assert_eq!(last.application_id, APPLICATION_ID);
+        }
     }
 
     #[test]

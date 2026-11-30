@@ -1,16 +1,19 @@
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const IOS_MIN: &str = "16.4";
 const ANDROID_PLATFORM: &str = "android-28";
 
 /// Everything the build script learned about its environment: features,
 /// override variables, whether the llama.cpp source and `cmake` exist,
-/// and the target triple parts. `decide` turns it into a `Plan`.
+/// and the target triple parts. `docs_rs` is set when docs.rs builds the
+/// documentation, where no native library is needed or reachable.
+/// `decide` turns it into a `Plan`.
 #[derive(Debug, Clone)]
 pub struct Probe {
     pub llama: bool,
+    pub docs_rs: bool,
     pub vulkan: bool,
     pub lib_dir: Option<PathBuf>,
     pub src: PathBuf,
@@ -39,8 +42,8 @@ pub struct Link {
     pub frameworks: Vec<String>,
 }
 
-/// What the build script does: nothing without the `llama` feature,
-/// link a prebuilt library folder, or configure and build with `cmake`
+/// What the build script does: nothing without the `llama` feature or
+/// on docs.rs, link a prebuilt library folder, or configure and build with `cmake`
 /// using `cmake_args` and then link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
@@ -60,7 +63,7 @@ pub enum Plan {
 /// Input: the probe. Output: the plan, or one line naming the fix
 /// (the fetch script and both override variables) when a tool is missing.
 pub fn decide(p: &Probe) -> Result<Plan, String> {
-    if !p.llama {
+    if !p.llama || p.docs_rs {
         return Ok(Plan::Skip);
     }
     let apple = p.target_os == "macos" || p.target_os == "ios";
@@ -74,7 +77,7 @@ pub fn decide(p: &Probe) -> Result<Plan, String> {
     }
     if !p.src_exists {
         return Err(format!(
-            "llama.cpp source not found at {}: run scripts/fetch-llama.sh, or set TROUPEKIT_LLAMA_SRC to a llama.cpp checkout, or set TROUPEKIT_LLAMA_LIB_DIR to a folder with a prebuilt libllama and tk_llama",
+            "llama.cpp source not found at {}: run cargo xtask fetch-llama, or set TROUPEKIT_LLAMA_SRC to a llama.cpp checkout, or set TROUPEKIT_LLAMA_LIB_DIR to a folder with a prebuilt libllama and tk_llama",
             p.src.display()
         ));
     }
@@ -137,7 +140,7 @@ pub fn decide(p: &Probe) -> Result<Plan, String> {
             let visual_studio = p
                 .cmake_generator
                 .as_deref()
-                .map_or(true, |g| g.starts_with("Visual Studio"));
+                .is_none_or(|g| g.starts_with("Visual Studio"));
             if visual_studio {
                 args.push("-A".to_string());
                 args.push(platform.to_string());
@@ -268,4 +271,33 @@ fn android_abi(arch: &str) -> Result<&'static str, String> {
             "Android target arch {other} has no NDK ABI name; build for aarch64 or x86_64"
         )),
     }
+}
+
+/// Resolves the llama.cpp source folder the build uses. Input: the
+/// package folder and the `TROUPEKIT_LLAMA_SRC` value, if set. Output:
+/// an absolute override kept as is, a relative one joined to the package
+/// folder (Cargo's working folder, not cmake's), or `llama.cpp` under it.
+pub fn source_dir(manifest: &Path, source_override: Option<PathBuf>) -> PathBuf {
+    match source_override.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => manifest.join(p),
+        None => manifest.join("llama.cpp"),
+    }
+}
+
+/// Picks a compiler setting. Input: the target-specific value
+/// (`CC_<target>`) and the generic one (`TARGET_CC`). Output: the first
+/// non-empty value, target-specific first, or `None` when both are unset
+/// or empty.
+pub fn first_set(specific: Option<String>, generic: Option<String>) -> Option<String> {
+    specific
+        .filter(|v| !v.is_empty())
+        .or_else(|| generic.filter(|v| !v.is_empty()))
+}
+
+/// The paths whose change reruns the build script for a source build.
+/// Input: the llama.cpp source folder. Output: the folder itself, so an
+/// edit to any CMake file or source under it rebuilds the library.
+pub fn watched(src: &Path) -> Vec<PathBuf> {
+    vec![src.to_path_buf()]
 }

@@ -419,7 +419,7 @@ impl SearchToolkit {
                 }
             },
         );
-        Toolkit::new("search").with(Arc::new(tool))
+        Toolkit::new("search").with(crate::tool::networked(Arc::new(tool)))
     }
 }
 
@@ -477,7 +477,7 @@ mod tests {
     const BRAVE_EMPTY: &str = include_str!("../tests/fixtures/brave_no_web.json");
     const SEARXNG: &str = include_str!("../tests/fixtures/searxng.json");
     #[cfg(feature = "reqwest")]
-    const CATALOG: &str = include_str!("../../../catalog/search.toml");
+    const CATALOG: &str = include_str!("../catalog/search.toml");
 
     fn key(v: &str) -> Secret {
         Secret::new(v.into()).unwrap()
@@ -778,6 +778,13 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn web_search_reports_the_network() {
+        let (a, _) = fake_provider("a", vec![]);
+        let kit = SearchToolkit::new(vec![a]).unwrap().into_toolkit();
+        assert!(kit.tools()[0].uses_network());
     }
 
     #[tokio::test]

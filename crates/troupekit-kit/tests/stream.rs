@@ -210,7 +210,7 @@ async fn full_buffer_drops_deltas_not_lifecycle() {
 #[tokio::test]
 async fn cancel_keeps_last_checkpoint() {
     let store = Arc::new(InMemCheckpoints::default());
-    let slow = chunky(1, Duration::from_secs(600))
+    let slow = chunky(1, Duration::from_millis(300))
         .checkpoints(Storage::custom(store.clone()))
         .build()
         .await
@@ -327,7 +327,7 @@ async fn graph_stream_builds_then_streams() {
 
 #[tokio::test]
 async fn cancel_wakes_a_pending_next_on_another_task() {
-    let built = chunky(1, Duration::from_secs(600)).build().await.unwrap();
+    let built = chunky(1, Duration::from_millis(300)).build().await.unwrap();
     let stream = Arc::new(built.stream("hi").await.unwrap());
     let reader = stream.clone();
     let pending = tokio::spawn(async move {
@@ -376,8 +376,8 @@ async fn graph_stream_with_checks_capacity() {
 }
 
 #[tokio::test]
-async fn dropped_finish_future_aborts_the_run() {
-    let built = chunky(1, Duration::from_secs(600)).build().await.unwrap();
+async fn dropped_finish_future_cancels_the_run() {
+    let built = chunky(1, Duration::from_millis(500)).build().await.unwrap();
     let mut stream = built.stream("hi").await.unwrap();
     let waited = tokio::time::timeout(Duration::from_millis(50), stream.finish()).await;
     assert!(waited.is_err(), "slow run finished");
@@ -465,4 +465,128 @@ async fn graph_resume_for_save_failure_keeps_the_run_id() {
         matches!(err, troupekit::KitError::InRun { run_id: id, .. } if id == run_id),
         "{err:?}"
     );
+}
+
+#[derive(Default)]
+struct Gated {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl troupekit_providers::Model for Gated {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(
+        &self,
+        req: &troupekit_providers::CompletionRequest,
+    ) -> Result<troupekit_providers::CompletionResponse, troupekit_core::error::ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        calc_model().complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &troupekit_providers::CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d troupekit_providers::Delta) + Send),
+    ) -> Result<troupekit_providers::CompletionResponse, troupekit_core::error::ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn cancel_mid_call_bills_the_call_and_stops_before_the_next() {
+    use troupekit_core::store::UsageLedger;
+    let gated = Arc::new(Gated::default());
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let built = Agent::new("gated")
+        .instructions("Add.")
+        .model("fake/m")
+        .model_client(gated.clone())
+        .price(paid)
+        .tool(add_tool())
+        .limits(limits)
+        .ledger(ledger.clone())
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("add 2 and 40").await.unwrap();
+    gated.entered.notified().await;
+    stream.cancel();
+    gated.release.notify_one();
+    let err = tokio::time::timeout(Duration::from_secs(10), stream.finish())
+        .await
+        .expect("finish ended after the call in flight")
+        .unwrap_err();
+    assert!(
+        matches!(err, troupekit::KitError::Cancelled { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        ledger.period_total("u").await.unwrap(),
+        10,
+        "the call in flight is billed"
+    );
+    assert_eq!(gated.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_run_future_bills_its_call_and_stops() {
+    use troupekit_core::store::UsageLedger;
+    let gated = Arc::new(Gated::default());
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let built = Agent::new("gated")
+        .instructions("Add.")
+        .model("fake/m")
+        .model_client(gated.clone())
+        .price(paid)
+        .tool(add_tool())
+        .limits(limits)
+        .ledger(ledger.clone())
+        .build()
+        .await
+        .unwrap();
+    let caller = tokio::spawn(async move { built.run("add 2 and 40").await });
+    gated.entered.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    gated.release.notify_one();
+    let mut billed = 0;
+    for _ in 0..500 {
+        billed = ledger.period_total("u").await.unwrap();
+        if billed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(billed, 10, "the call in flight is billed after its caller left");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gated.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

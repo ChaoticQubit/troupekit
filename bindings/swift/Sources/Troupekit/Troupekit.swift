@@ -3180,19 +3180,23 @@ public func FfiConverterTypeHostTransport_lift(_ handle: UInt64) throws -> HostT
 
 /**
  * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: none; Rust caps the body.
+ * Input: the head once, then body chunks. Output: `chunk` returns false
+ * once Rust stops reading (closed, cancelled or over the cap), and the
+ * host must then stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 public protocol HttpSinkProtocol: AnyObject, Sendable {
     
-    func chunk(bytes: Data) 
+    func chunk(bytes: Data)  -> Bool
     
     func head(status: UInt16, url: String, headers: [HostHeader]) 
     
 }
 /**
  * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: none; Rust caps the body.
+ * Input: the head once, then body chunks. Output: `chunk` returns false
+ * once Rust stops reading (closed, cancelled or over the cap), and the
+ * host must then stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 open class HttpSink: HttpSinkProtocol, @unchecked Sendable {
@@ -3248,13 +3252,14 @@ open class HttpSink: HttpSinkProtocol, @unchecked Sendable {
     
 
     
-open func chunk(bytes: Data)  {try! rustCall() {
+open func chunk(bytes: Data) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_troupekit_ffi_fn_method_httpsink_chunk(
             self.uniffiCloneHandle(),
         FfiConverterData.lower(bytes),uniffiCallStatus
     )
-}
+})
 }
     
 open func head(status: UInt16, url: String, headers: [HostHeader])  {try! rustCall() {
@@ -5924,7 +5929,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_hosttransport_send() != 21499) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_httpsink_chunk() != 29630) {
+    if (uniffi_troupekit_ffi_checksum_method_httpsink_chunk() != 4443) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_httpsink_head() != 6259) {

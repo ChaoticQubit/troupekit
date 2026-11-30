@@ -14,7 +14,7 @@ use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::{Checkpoint, CheckpointStore};
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, StopReason};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
@@ -121,7 +121,7 @@ pub struct AgentRun {
     usage: Usage,
     seq: u64,
     steps: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     retries: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_at_ms: Option<i64>,
@@ -129,6 +129,13 @@ pub struct AgentRun {
     trace: Option<SavedTrace>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_failed: bool,
+}
+
+/// Tells serde to leave a zero retry count out of the checkpoint, so a
+/// run that never retried saves the same state as before the count.
+/// Input: the count. Output: whether it is zero.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl AgentRun {
@@ -208,7 +215,7 @@ impl AgentRun {
             ));
         }
         if let Some(saved) = &run.trace {
-            saved.spec().map_err(AgentError::Checkpoint)?;
+            saved.check_loaded().map_err(AgentError::Checkpoint)?;
         }
         Ok(run)
     }
@@ -288,6 +295,21 @@ impl AgentRun {
         self.model_calls
     }
 
+    /// Returns the persona name the run was started with.
+    /// Hosts compare it before resuming a checkpoint.
+    /// It never changes.
+    pub fn persona(&self) -> &str {
+        &self.spec.persona
+    }
+
+    /// Tightens the run's limits with `limits`, each layer the stricter
+    /// of the two (see `Limits::stricter`). A period limit with a different
+    /// key replaces the saved one, moving the run to the host's current
+    /// ledger, and is not a tightening. Input: the limits. Output: none.
+    pub fn tighten(&mut self, limits: &Limits) {
+        self.limits = self.limits.clone().stricter(limits);
+    }
+
     /// Leaves a pause with new `limits` (for example after an owner raised
     /// a budget), back in the state that paused. The next step checks the
     /// budget again. Returns `Setup` when the run is not paused.
@@ -319,7 +341,8 @@ impl AgentRun {
     /// Runs one step: one model call, one tool batch, one output check or
     /// one repair prompt, emitting its events through `io`. Final and paused
     /// runs return their outcome again and change nothing. With a trace
-    /// spec the step nests in the active scope, or writes its trace file.
+    /// spec the step nests in the active scope, keeping content only when
+    /// both the scope and the spec keep it, or writes its trace file.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -329,7 +352,9 @@ impl AgentRun {
             return self.step_once(io).await;
         };
         if let Some(scope) = troupekit_trace::current() {
-            let nested = scope.nest(spec.categories(), None);
+            let content = scope.content() && spec.content();
+            let nested = scope.nest(spec.categories(), Some(content));
+            assert!(!nested.content() || scope.content());
             return nested.in_scope(self.step_once(io)).await;
         }
         match open_trace(&spec, &self.spec.persona, self.run_id) {
@@ -529,7 +554,7 @@ impl AgentRun {
         used: &mut Usage,
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
-        let estimate = budget::estimate(req, &handle.price);
+        let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
         match budget::check(
             &self.limits,
             &handle.price,
@@ -584,32 +609,40 @@ impl AgentRun {
                     *seq += 1;
                 }
             };
-            span.instrument(handle.model.stream(req, &mut on_delta)).await
+            span.instrument(handle.model.stream_billed(req, &mut on_delta))
+                .await
         } else {
-            span.instrument(handle.model.complete(req)).await
+            span.instrument(handle.model.complete_billed(req)).await
         };
         if let (Some(started), Some(at)) = (started, first_delta) {
-            span.record("ttft_us", at.saturating_duration_since(started).as_micros() as u64);
+            span.record(
+                "ttft_us",
+                at.saturating_duration_since(started).as_micros() as u64,
+            );
         }
-        if let Err(e) = &result {
+        if let Err(FailedCall { error: e, .. }) = &result {
             span.fail("model call failed");
             span.record("retryable", e.is_retryable());
             span.record("error", content(e.to_string()));
         }
         let mut reply = match result {
             Ok(r) => r,
-            Err(e) if e.is_retryable() => {
-                return Err(StepOutcome::Retry {
-                    error: e.to_string(),
-                    retry_after_ms: e.retry_after_ms,
-                })
-            }
-            Err(e) => {
+            Err(FailedCall { error: e, usage }) => {
+                drop(span);
+                if usage != Usage::default() {
+                    self.bill(io, handle, usage, used).await?;
+                }
+                if e.is_retryable() {
+                    return Err(StepOutcome::Retry {
+                        error: e.to_string(),
+                        retry_after_ms: e.retry_after_ms,
+                    });
+                }
                 self.host_failed = e.kind == ProviderErrorKind::Host;
                 return Err(self.fail(e.to_string()));
             }
         };
-        reply.usage.cost_usd_micros = handle.price.cost_usd_micros(&reply.usage);
+        reply.usage = priced(handle, reply.usage);
         if span.is_enabled() {
             span.record("input_tokens", reply.usage.input_tokens);
             span.record("output_tokens", reply.usage.output_tokens);
@@ -618,12 +651,27 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.usage += reply.usage;
-        *used += reply.usage;
-        if let Err(e) = budget::record(&self.limits, io.ledger(), reply.usage).await {
+        self.bill(io, handle, reply.usage, used).await?;
+        Ok(reply)
+    }
+
+    /// Adds `usage`, a reply's or a failed call's, to the run, to `used`
+    /// and to the ledger, pricing it at the handle unless the model prices
+    /// its own replies. Output: the failed outcome when the ledger fails.
+    async fn bill(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        usage: Usage,
+        used: &mut Usage,
+    ) -> Result<(), StepOutcome> {
+        let usage = priced(handle, usage);
+        self.usage += usage;
+        *used += usage;
+        if let Err(e) = budget::record(&self.limits, io.ledger(), usage).await {
             return Err(self.fail(format!("usage ledger: {e}")));
         }
-        Ok(reply)
+        Ok(())
     }
 
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
@@ -772,7 +820,10 @@ impl AgentRun {
         let resume = RunState::Check {
             answer: answer.to_string(),
         };
-        let reply = match span.instrument(self.call(io, &handle, &req, false, used, resume)).await {
+        let reply = match span
+            .instrument(self.call(io, &handle, &req, false, used, resume))
+            .await
+        {
             Ok(reply) => reply,
             Err(outcome) => {
                 span.fail("judge call did not complete");
@@ -809,4 +860,18 @@ pub async fn drive(
             return Ok(outcome);
         }
     }
+}
+
+/// `usage` with its cost from `handle`'s price, or as the model set it
+/// when it routes or is metered at the handle price. Input: the handle
+/// and usage. Output: the usage to bill.
+fn priced(handle: &ModelHandle, mut usage: Usage) -> Usage {
+    let metered_elsewhere = handle
+        .model
+        .meter_price()
+        .is_some_and(|p| p != handle.price);
+    if !handle.model.prices_replies() || metered_elsewhere {
+        usage.cost_usd_micros = handle.price.cost_usd_micros(&usage);
+    }
+    usage
 }

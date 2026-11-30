@@ -18,9 +18,10 @@ fn with_tool() -> CompletionRequest {
 }
 
 fn text_reply(text: &str) -> HostReply {
-    let mut reply = HostReply::default();
-    reply.text = text.into();
-    reply
+    HostReply {
+        text: text.into(),
+        ..HostReply::default()
+    }
 }
 
 #[test]
@@ -83,8 +84,10 @@ fn output_schema_without_tools_goes_to_schema_or_prompt() {
 fn output_schema_with_emulated_tools_types_the_answer() {
     let mut req = with_tool();
     req.output_schema = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
-    let mut caps = HostModelCaps::default();
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     let shape: serde_json::Value = serde_json::from_str(&rendered.schema_json.unwrap()).unwrap();
     assert_eq!(
@@ -113,8 +116,10 @@ fn envelope_keeps_local_refs_of_the_answer_schema() {
             "default": {"$ref": "#/$defs/N"},
         },
     }));
-    let mut caps = HostModelCaps::default();
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     let shape: serde_json::Value = serde_json::from_str(&rendered.schema_json.unwrap()).unwrap();
     let answer = &shape["oneOf"][0]["properties"]["answer"];
@@ -138,8 +143,10 @@ fn envelope_leaves_refs_of_an_own_id_schema() {
         "$defs": {"N": {"type": "integer"}},
         "properties": {"n": {"$ref": "#/$defs/N"}},
     }));
-    let mut caps = HostModelCaps::default();
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     let shape: serde_json::Value = serde_json::from_str(&rendered.schema_json.unwrap()).unwrap();
     let answer = &shape["oneOf"][0]["properties"]["answer"];
@@ -150,9 +157,11 @@ fn envelope_leaves_refs_of_an_own_id_schema() {
 fn output_schema_with_native_tools_sends_both() {
     let mut req = with_tool();
     req.output_schema = Some(json!({"type": "object"}));
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
-    caps.json_schema = true;
+    let caps = HostModelCaps {
+        tools: true,
+        json_schema: true,
+        ..HostModelCaps::default()
+    };
     let rendered = render(&req, &caps).unwrap();
     assert!(rendered.tools_json.is_some());
     assert!(rendered.schema_json.is_some());
@@ -232,6 +241,117 @@ fn history_without_tools_in_request_stays_text_for_a_plain_model() {
     assert!(rendered.messages.iter().all(|m| m.role != "tool"));
     assert!(rendered.messages[1].text.contains(r#""tool":"add""#));
     assert!(rendered.messages[2].text.contains('3'));
+}
+
+struct Billed {
+    caps: HostModelCaps,
+    replies: std::sync::Mutex<Vec<HostReply>>,
+}
+
+impl crate::host::HostModel for Billed {
+    fn id(&self) -> String {
+        "host/billed".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        self.caps
+    }
+
+    fn generate(
+        &self,
+        _request: crate::records::HostRequest,
+        _sink: std::sync::Arc<TokenSink>,
+    ) -> Result<HostReply, crate::records::HostError> {
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            return Err(crate::records::HostError::new("script ran out"));
+        }
+        Ok(replies.remove(0))
+    }
+}
+
+fn counted(text: &str) -> HostReply {
+    let mut reply = text_reply(text);
+    reply.input_tokens = 10;
+    reply.output_tokens = 2;
+    reply
+}
+
+async fn billed_failure(
+    caps: HostModelCaps,
+    replies: Vec<HostReply>,
+) -> troupekit_providers::FailedCall {
+    let host = std::sync::Arc::new(Billed {
+        caps,
+        replies: std::sync::Mutex::new(replies),
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    model.complete_billed(&with_tool()).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn failed_repair_bills_the_first_reply() {
+    let failed = billed_failure(HostModelCaps::default(), vec![counted("three")]).await;
+    assert!(
+        failed.error.message.contains("script ran out"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (10, 2)
+    );
+}
+
+#[tokio::test]
+async fn unparsed_repair_bills_both_replies() {
+    let failed = billed_failure(
+        HostModelCaps::default(),
+        vec![counted("three"), counted("still three")],
+    )
+    .await;
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Decode
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (20, 4)
+    );
+}
+
+#[tokio::test]
+async fn bad_native_tool_calls_bill_the_reply() {
+    let caps = HostModelCaps {
+        tools: true,
+        ..HostModelCaps::default()
+    };
+    let mut reply = counted("");
+    reply.tool_calls_json = Some("not json".into());
+    let failed = billed_failure(caps, vec![reply]).await;
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Decode
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (10, 2)
+    );
+}
+
+#[tokio::test]
+async fn reply_over_the_cap_bills_the_reply() {
+    let huge = counted(&"a".repeat(troupekit_providers::model::MAX_REPLY_BYTES + 1));
+    let failed = billed_failure(HostModelCaps::default(), vec![huge]).await;
+    assert!(
+        failed.error.message.contains("reply cap"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (10, 2)
+    );
 }
 
 fn assistant(parts: Vec<ContentPart>) -> Message {
@@ -337,10 +457,23 @@ fn text_mode_replay_keeps_assistant_text_before_calls() {
 }
 
 #[test]
+fn a_request_with_tools_may_cost_a_repair_call() {
+    let host = std::sync::Arc::new(Billed {
+        caps: HostModelCaps::default(),
+        replies: std::sync::Mutex::new(Vec::new()),
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    assert_eq!(model.extra_calls(&with_tool()), 1);
+    assert_eq!(model.extra_calls(&CompletionRequest::user("hi", 10)), 0);
+}
+
+#[test]
 fn generated_native_ids_skip_explicit_ids_in_the_reply() {
     let req = with_tool();
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
+    let caps = HostModelCaps {
+        tools: true,
+        ..HostModelCaps::default()
+    };
     let mut reply = text_reply("");
     reply.tool_calls_json =
         Some(r#"[{"id": "call_1", "name": "add"}, {"name": "add"}, {"name": "add"}]"#.into());
@@ -363,8 +496,10 @@ fn generated_ids_skip_explicit_ids_in_the_history() {
     let reply = text_reply(r#"{"tool": "add", "arguments": {}}"#);
     let parts = parse(&req, &HostModelCaps::default(), &reply).unwrap();
     assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
-    let mut caps = HostModelCaps::default();
-    caps.tools = true;
+    let caps = HostModelCaps {
+        tools: true,
+        ..HostModelCaps::default()
+    };
     let mut native = text_reply("");
     native.tool_calls_json = Some(r#"[{"name": "add"}]"#.into());
     let parts = parse(&req, &caps, &native).unwrap();

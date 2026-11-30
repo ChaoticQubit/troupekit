@@ -45,11 +45,12 @@ public final class URLSessionTransport: HostTransport, @unchecked Sendable {
     }
 
     /// Sends one request and streams the reply: `head` once, then `chunk` per body piece.
-    /// Input: the request and the two callbacks. Output: returns when the body ends; throws on failure.
+    /// Input: the request and the two callbacks; `chunk` returns false to cancel the request.
+    /// Output: returns when the body ends; throws on failure or cancel.
     func perform(
         _ request: HostHttpRequest,
         head: @escaping (Int, String, [HostHeader]) -> Void,
-        chunk: @escaping (Data) -> Void
+        chunk: @escaping (Data) -> Bool
     ) async throws {
         guard let url = URL(string: request.url) else {
             throw AppleAdapterError("transport error: bad url")
@@ -115,7 +116,9 @@ final class TransportRouter: NSObject, URLSessionDataDelegate, @unchecked Sendab
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        task(dataTask.taskIdentifier)?.receive(data)
+        if task(dataTask.taskIdentifier)?.receive(data) == false {
+            dataTask.cancel()
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -128,13 +131,14 @@ final class TransportRouter: NSObject, URLSessionDataDelegate, @unchecked Sendab
 final class TransportTask: @unchecked Sendable {
     private let requestURL: String
     private let head: (Int, String, [HostHeader]) -> Void
-    private let chunk: (Data) -> Void
+    private let chunk: (Data) -> Bool
     private let continuation: CheckedContinuation<Void, Error>
+    private var stopped = false
 
     init(
         requestURL: String,
         head: @escaping (Int, String, [HostHeader]) -> Void,
-        chunk: @escaping (Data) -> Void,
+        chunk: @escaping (Data) -> Bool,
         continuation: CheckedContinuation<Void, Error>
     ) {
         self.requestURL = requestURL
@@ -151,13 +155,16 @@ final class TransportTask: @unchecked Sendable {
         head(response.statusCode, response.url?.absoluteString ?? requestURL, headers)
     }
 
-    func receive(_ data: Data) {
+    /// Splits `data` into chunks of at most 16 KiB and passes them on until `chunk` refuses one.
+    /// Input: the received bytes. Output: false once the sink refused, so the caller cancels.
+    func receive(_ data: Data) -> Bool {
         var start = data.startIndex
-        while start < data.endIndex {
+        while !stopped && start < data.endIndex {
             let end = data.index(start, offsetBy: URLSessionTransport.chunkBytes, limitedBy: data.endIndex) ?? data.endIndex
-            chunk(data.subdata(in: start..<end))
+            stopped = !chunk(data.subdata(in: start..<end))
             start = end
         }
+        return !stopped
     }
 
     func complete(_ error: Error?) {

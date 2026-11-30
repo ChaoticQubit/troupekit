@@ -338,6 +338,7 @@ pub struct Knowledge {
     pub(crate) load: LoadSettings,
     pub(crate) chunk: ChunkConfig,
     pub(crate) allow_failed: bool,
+    pub(crate) allow_remove_all: bool,
 }
 
 impl Knowledge {
@@ -357,6 +358,7 @@ impl Knowledge {
             load: defaults.load().clone(),
             chunk: defaults.chunk(),
             allow_failed: false,
+            allow_remove_all: defaults.allow_remove_all(),
         }
     }
 
@@ -441,6 +443,14 @@ impl Knowledge {
         self.allow_failed = allow;
         self
     }
+
+    /// Lets `build` re-ingest a folder that lost more than half its files,
+    /// or all of them, removing those sources from the index. Default
+    /// `false`: such a build fails, guarding against a wrong folder.
+    pub fn allow_remove_all(mut self, allow: bool) -> Self {
+        self.allow_remove_all = allow;
+        self
+    }
 }
 
 impl From<&str> for Knowledge {
@@ -470,6 +480,7 @@ impl fmt::Debug for Knowledge {
             .field("embedder", &self.embedder.is_some())
             .field("on_device", &self.on_device)
             .field("allow_failed", &self.allow_failed)
+            .field("allow_remove_all", &self.allow_remove_all)
             .finish_non_exhaustive()
     }
 }

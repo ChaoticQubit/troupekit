@@ -201,6 +201,22 @@ async fn history_above_the_setting_is_rejected() {
     assert_eq!(s.history(run).await.unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn history_above_the_byte_setting_is_rejected() {
+    let t = temp();
+    let one = serde_json::to_vec(&cp(RunId::new(), 0).state).unwrap().len() as u64;
+    let s = t.with(|b| b.max_history_bytes(2 * one + 1)).await;
+    let run = RunId::new();
+    save_steps(&s, run, 0..=2).await;
+    let err = s.history(run).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Store(m) if m.contains("max_history_bytes")),
+        "{err:?}"
+    );
+    s.prune(run, 2).await.unwrap();
+    assert_eq!(s.history(run).await.unwrap().len(), 2);
+}
+
 use std::sync::Arc;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 
@@ -282,6 +298,33 @@ async fn unknown_log_reads_empty() {
     let m = t.open().await;
     assert!(m.read("nobody").await.unwrap().is_empty());
     assert_eq!(m.append("fresh", 0, Vec::new()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn append_reads_the_length_from_the_last_index() {
+    let t = temp();
+    let m = t.open().await;
+    m.append("gap", 0, vec![Message::text(Role::User, "a")])
+        .await
+        .unwrap();
+    drop(m);
+    {
+        let conn = rusqlite::Connection::open(&t.path).unwrap();
+        conn.execute(
+            "INSERT INTO memory_entry (log, idx, message_json) SELECT log, 4, message_json \
+             FROM memory_entry WHERE log = 'gap' AND idx = 0",
+            [],
+        )
+        .unwrap();
+    }
+    let m = t.open().await;
+    let more = vec![Message::text(Role::User, "b")];
+    assert_eq!(m.append("gap", 5, more).await.unwrap(), 6);
+    let err = m.append("gap", 2, Vec::new()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Conflict { expected: 2, actual: 6 }),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -587,11 +630,17 @@ async fn message_too_deep_to_read_back_is_rejected() {
 }
 
 fn trace_records(sink: &troupekit_trace::MemorySink) -> Vec<serde_json::Value> {
-    sink.lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect()
+    sink.lines()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 fn named<'a>(records: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
-    let found: Vec<&serde_json::Value> = records.iter().filter(|r| r["t"] != "end" && r["name"] == name).collect();
+    let found: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] != "end" && r["name"] == name)
+        .collect();
     assert_eq!(found.len(), 1, "{name}: {records:?}");
     found[0]
 }
@@ -615,16 +664,25 @@ async fn checkpoint_save_emits_store_span() {
     s.save(cp(run, 1)).await.unwrap();
     drop(tracer);
     let records = trace_records(&sink);
-    let saves: Vec<&serde_json::Value> = records.iter().filter(|r| r["t"] == "start" && r["name"] == "checkpoint.save").collect();
+    let saves: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] == "start" && r["name"] == "checkpoint.save")
+        .collect();
     assert_eq!(saves.len(), 2, "the untraced save records nothing");
     assert_eq!(saves[0]["cat"], "store");
     assert_eq!(saves[0]["fields"]["run"], run.to_string().as_str());
     assert_eq!(saves[0]["fields"]["step"], 0);
     assert!(saves[0]["fields"]["bytes"].as_u64().unwrap() > 0);
     let latest = named(&records, "checkpoint.latest");
-    let end = records.iter().find(|r| r["t"] == "end" && r["span"] == latest["span"]).unwrap();
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == latest["span"])
+        .unwrap();
     assert_eq!(end["fields"]["found_step"], 0);
-    let failed = records.iter().filter(|r| r["t"] == "end" && r["ok"] == false).count();
+    let failed = records
+        .iter()
+        .filter(|r| r["t"] == "end" && r["ok"] == false)
+        .count();
     assert_eq!(failed, 1);
 }
 
@@ -642,9 +700,20 @@ async fn blocking_store_call_keeps_parent_span() {
     let outer_id = tracer
         .in_scope(async {
             let outer = trace_span!(Trace::Knowledge, "test.outer");
-            let record = VectorRecord { id: "a".into(), vector: vec![1.0, 0.0, 0.0, 0.0], text: "a".into(), meta: Default::default() };
-            outer.instrument(vectors.upsert(vec![record])).await.unwrap();
-            let hits = outer.instrument(vectors.search(&[1.0, 0.0, 0.0, 0.0], 3, &Filter::default())).await.unwrap();
+            let record = VectorRecord {
+                id: "a".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                text: "a".into(),
+                meta: Default::default(),
+            };
+            outer
+                .instrument(vectors.upsert(vec![record]))
+                .await
+                .unwrap();
+            let hits = outer
+                .instrument(vectors.search(&[1.0, 0.0, 0.0, 0.0], 3, &Filter::default()))
+                .await
+                .unwrap();
             assert_eq!(hits.len(), 1);
             outer.id()
         })
@@ -655,6 +724,9 @@ async fn blocking_store_call_keeps_parent_span() {
     assert_eq!(upsert["parent"], outer_id);
     assert_eq!(upsert["fields"]["records"], 1);
     let search = named(&records, "index.search");
-    assert_eq!(search["parent"], outer_id, "the span from inside spawn_blocking keeps the caller as parent");
+    assert_eq!(
+        search["parent"], outer_id,
+        "the span from inside spawn_blocking keeps the caller as parent"
+    );
     assert_eq!(search["cat"], "knowledge");
 }

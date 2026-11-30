@@ -6,8 +6,8 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["job-queue", "workflow", "serverless", "llm", "agents"]
+categories = ["asynchronous"]
 rust-version.workspace = true
 autotests = false
 
@@ -34,3 +34,6 @@ troupekit-providers = { path = "../troupekit-providers", version = "0.3.0", defa
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

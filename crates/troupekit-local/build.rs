@@ -1,12 +1,13 @@
 #[path = "build/plan.rs"]
 mod plan;
 
-use plan::{decide, Link, Plan, Probe};
+use plan::{decide, first_set, source_dir, watched, Link, Plan, Probe};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ENVS: [&str; 9] = [
+const ENVS: [&str; 10] = [
+    "DOCS_RS",
     "TROUPEKIT_LLAMA_SRC",
     "TROUPEKIT_LLAMA_LIB_DIR",
     "TROUPEKIT_LLAMA_METAL",
@@ -40,10 +41,9 @@ fn main() {
             cmake_args,
             link,
         }) => {
-            println!(
-                "cargo:rerun-if-changed={}",
-                src.join("include/llama.h").display()
-            );
+            for path in watched(&src) {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
             let lib_dir = build(&cmake_args);
             emit_link(&lib_dir, &link);
         }
@@ -57,18 +57,21 @@ fn main() {
 fn probe() -> Probe {
     let manifest =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
-    let src = env::var_os("TROUPEKIT_LLAMA_SRC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("llama.cpp"));
+    let src = source_dir(
+        &manifest,
+        env::var_os("TROUPEKIT_LLAMA_SRC").map(PathBuf::from),
+    );
     let var = |name: &str| env::var(name).unwrap_or_default();
     let llama = env::var_os("CARGO_FEATURE_LLAMA").is_some();
+    let docs_rs = env::var_os("DOCS_RS").is_some();
     Probe {
         llama,
+        docs_rs,
         vulkan: env::var_os("CARGO_FEATURE_LLAMA_VULKAN").is_some(),
         lib_dir: env::var_os("TROUPEKIT_LLAMA_LIB_DIR").map(PathBuf::from),
         src_exists: src.join("CMakeLists.txt").is_file() && src.join("include/llama.h").is_file(),
         src,
-        cmake_found: llama && cmake_found(),
+        cmake_found: llama && !docs_rs && cmake_found(),
         target_os: var("CARGO_CFG_TARGET_OS"),
         target_arch: var("CARGO_CFG_TARGET_ARCH"),
         target_env: var("CARGO_CFG_TARGET_ENV"),
@@ -93,10 +96,10 @@ fn target_var(tool: &str) -> String {
 }
 
 fn target_tool(tool: &str) -> Option<String> {
-    env::var(target_var(tool))
-        .or_else(|_| env::var(format!("TARGET_{tool}")))
-        .ok()
-        .filter(|v| !v.is_empty())
+    first_set(
+        env::var(target_var(tool)).ok(),
+        env::var(format!("TARGET_{tool}")).ok(),
+    )
 }
 
 fn cmake_program() -> String {

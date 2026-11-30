@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::tool::WEB_SEARCH;
-use troupekit_providers::{CompletionRequest, Price};
+use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
 use troupekit_trace::{content, trace_span, Trace};
 
 /// A spend limit for one period, such as a goal's or a user's month.
@@ -43,6 +43,32 @@ impl Limits {
         self.call = stricter(self.call, budget.call_usd_micros);
         self.run = stricter(self.run, budget.run_usd_micros);
         self
+    }
+
+    /// Combines two limit sets, each layer the stricter: the lower `call`
+    /// and `run`, and per period the lower amount when both name the same
+    /// key. A period whose key differs is replaced by `other`'s, the host's
+    /// current ledger (for example a new day): a replacement, not a
+    /// tightening. Input: the other set. Output: the combined limits.
+    pub fn stricter(self, other: &Limits) -> Limits {
+        let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        let period = |a: Option<PeriodLimit>, b: &Option<PeriodLimit>| match (a, b) {
+            (Some(x), Some(y)) if x.key == y.key => Some(PeriodLimit {
+                key: x.key,
+                max_usd_micros: x.max_usd_micros.min(y.max_usd_micros),
+            }),
+            (x, None) => x,
+            (_, Some(y)) => Some(y.clone()),
+        };
+        Limits {
+            call: lower(self.call, other.call),
+            run: lower(self.run, other.run),
+            scope: period(self.scope, &other.scope),
+            user: period(self.user, &other.user),
+        }
     }
 
     /// Reports whether no layer has a limit.
@@ -121,6 +147,27 @@ pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
         .saturating_add(searches.saturating_mul(price.search_usd_micros))
 }
 
+/// Worst-case cost of one call with `req` at `price` that makes `extra`
+/// more provider calls: `estimate` for the first, and for each extra one
+/// `estimate` again plus the previous reply (`max_tokens`) and
+/// `RESEND_NOTE_BYTES` as input. Equals `estimate` when `extra` is 0.
+pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64 {
+    let first = estimate(req, price);
+    if extra == 0 {
+        return first;
+    }
+    let resent = price.cost_usd_micros(&Usage {
+        input_tokens: u64::from(req.max_tokens)
+            + u64::try_from(RESEND_NOTE_BYTES.div_ceil(4)).expect("note bytes fit in u64"),
+        output_tokens: 0,
+        cost_usd_micros: 0,
+    });
+    let each = first.saturating_add(resent);
+    let total = first.saturating_add(each.saturating_mul(u64::from(extra)));
+    assert!(total >= first);
+    total
+}
+
 /// Checks a call costing up to `estimate` against every layer of `limits`,
 /// given `run_spent` so far and the ledger's period totals. Returns the
 /// first crossed layer: `unverified_price`, `call`, `run`, `scope`, `user`.
@@ -137,7 +184,9 @@ pub async fn check(
         estimate = estimate,
         run_spent = run_spent,
     );
-    let result = span.instrument(crossed(limits, price, run_spent, estimate, ledger)).await;
+    let result = span
+        .instrument(crossed(limits, price, run_spent, estimate, ledger))
+        .await;
     match &result {
         Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
         Err(e) => {
@@ -208,6 +257,17 @@ mod tests {
 
     fn req() -> CompletionRequest {
         CompletionRequest::user("x".repeat(400), 1000)
+    }
+
+    #[test]
+    fn estimate_calls_adds_each_resend() {
+        let r = req();
+        let one = estimate(&r, &PRICE);
+        assert_eq!(estimate_calls(&r, &PRICE, 0), one);
+        let resend = (1000 + RESEND_NOTE_BYTES.div_ceil(4)) as u64;
+        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + resend);
+        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + resend));
+        assert_eq!(estimate_calls(&r, &Price::FREE, 3), 0);
     }
 
     #[test]

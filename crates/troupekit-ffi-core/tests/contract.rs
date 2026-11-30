@@ -558,11 +558,12 @@ async fn cancel_keeps_checkpoint_and_resumes() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     stream.cancel();
+    open.send(()).unwrap();
     let err = stream.result().await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(err.run_id.as_deref(), Some(run_id.as_str()));
-    open.send(()).unwrap();
-    assert_eq!(handle.resume(run_id).await.unwrap(), "back");
+    assert_eq!(handle.resume(run_id).await.unwrap(), "late");
+    assert_eq!(*gated.calls.lock().unwrap(), 1, "the call in flight is never sent again");
 }
 
 const PERSONA: &str = r#"

@@ -1,0 +1,74 @@
+[workspace]
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
+semver_check = false
+release_always = true
+publish_timeout = "30m"
+
+[[package]]
+name = "troupekit"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+  "troupekit-agent",
+  "troupekit-cli",
+  "troupekit-context",
+  "troupekit-core",
+  "troupekit-graph",
+  "troupekit-host",
+  "troupekit-index",
+  "troupekit-kit",
+  "troupekit-local",
+  "troupekit-macros",
+  "troupekit-providers",
+  "troupekit-store-sqlite",
+  "troupekit-tools",
+  "troupekit-trace",
+]
+
+[[package]]
+name = "xtask"
+release = false
+
+[[package]]
+name = "troupekit-e2e"
+release = false
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+"""
+body = """
+## [{{ version }}]{%- if release_link -%}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group }}
+
+{% for commit in commits -%}
+- {{ commit.message | upper_first }}
+{% endfor -%}
+{% endfor %}
+"""
+trim = true
+sort_commits = "oldest"
+protect_breaking_commits = true
+commit_preprocessors = [
+  { pattern = '(?m)\s*\((?:[A-Z]{1,4}[0-9]+[a-z0-9-]*(?:,\s*)?)+\)\s*$', replace = "" },
+]
+commit_parsers = [
+  { message = '^Merge ', skip = true },
+  { message = '^chore\(release\)', skip = true },
+  { message = '^[a-z]+\(security\)', group = "Security" },
+  { message = '\bSEC-[0-9]', group = "Security" },
+  { body = '\bSEC-[0-9]', group = "Security" },
+  { body = '(?i)\bsecurity row\b', group = "Security" },
+  { message = '^feat', group = "Added" },
+  { message = '^fix', group = "Fixed" },
+  { message = '^(perf|refactor)', group = "Changed" },
+  { message = '^(docs|ci|chore|test|style|build|proof|revert)', skip = true },
+  { message = '.*', skip = true },
+]

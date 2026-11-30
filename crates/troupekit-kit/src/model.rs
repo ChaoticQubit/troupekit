@@ -3,9 +3,10 @@ use std::sync::{Arc, OnceLock};
 use troupekit_agent::ModelHandle;
 use troupekit_core::secret::Secret;
 use troupekit_providers::wire::AuthStyle;
-use troupekit_providers::{Catalog, CatalogError, Model, Price, Transport};
+use troupekit_providers::{
+    Catalog, CatalogError, MeteredModel, Model, Price, Transport, BUILTIN_CATALOG,
+};
 
-const BUILTIN_CATALOG: &str = include_str!("../../../catalog/providers.toml");
 
 pub(crate) fn builtin_catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
@@ -62,6 +63,11 @@ pub(crate) fn resolve(choice: ModelChoice<'_>) -> Result<ModelHandle, KitError> 
         .catalog
         .connect_with(selector, key, transport)
         .map_err(|source| catalog_error(agent, choice.catalog, source))?;
+    let model = if price == catalog_price {
+        model
+    } else {
+        Box::new(MeteredModel::new(model, price))
+    };
     Ok(ModelHandle {
         model: Arc::from(model),
         price,

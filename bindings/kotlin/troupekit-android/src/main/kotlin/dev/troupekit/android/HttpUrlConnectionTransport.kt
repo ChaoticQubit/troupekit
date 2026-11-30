@@ -39,13 +39,14 @@ class HttpUrlConnectionTransport(
 
     /**
      * Sends one request and streams the reply: `head` once, then `chunk` per body piece.
-     * Input: the request and the two callbacks. Output: returns when the body ends; throws on failure.
+     * Input: the request and the two callbacks; `chunk` returns false to stop reading.
+     * Output: returns when the body ends or `chunk` stops it; throws on failure.
      * A redirect is reported as its own status, never followed.
      */
     fun perform(
         request: HostHttpRequest,
         head: (Int, String, List<HostHeader>) -> Unit,
-        chunk: (ByteArray) -> Unit,
+        chunk: (ByteArray) -> Boolean,
     ) {
         val connection = URL(request.url).openConnection() as? HttpURLConnection
             ?: throw HostException.Failed("transport error: not an http url")
@@ -88,15 +89,15 @@ class HttpUrlConnectionTransport(
         return headers
     }
 
-    private fun copy(input: InputStream, chunk: (ByteArray) -> Unit) {
+    private fun copy(input: InputStream, chunk: (ByteArray) -> Boolean) {
         val buffer = ByteArray(CHUNK_BYTES)
         while (true) {
             val read = input.read(buffer)
             if (read < 0) {
                 return
             }
-            if (read > 0) {
-                chunk(buffer.copyOf(read))
+            if (read > 0 && !chunk(buffer.copyOf(read))) {
+                return
             }
         }
     }

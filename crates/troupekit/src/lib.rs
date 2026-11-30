@@ -1,14 +1,25 @@
-//! Troupekit entry crate. `use troupekit::prelude::*;` gives the `#[agent]`
+//! Troupekit is an open-source Rust framework for LLM agents that run inside
+//! your own program. Write an agent as a Rust function with `#[agent]` or as a
+//! persona TOML file, give it tools, memory and documents, and run it in graph
+//! workflows that survive a restart. Guide: <https://chaoticqubit.github.io/troupekit/>.
+//!
+//! This is the entry crate. `use troupekit::prelude::*;` gives the `#[agent]`
 //! and `#[tool]` macros and the `Agent` and `Graph` builders (feature `kit`,
 //! on by default). `Troupe::builder()` wires the five stores, in memory by
 //! default or in one SQLite file with `sqlite(path)`, and hands out a
 //! `Runner` over them. The engines are re-exported as modules.
+
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
+)]
 
 pub use troupekit_agent as agent;
 pub use troupekit_core as core;
 pub use troupekit_graph as graph;
 pub use troupekit_host as host;
 pub use troupekit_providers as providers;
+pub use troupekit_tools as tools;
 pub use troupekit_trace as trace;
 #[cfg(feature = "local")]
 pub use troupekit_local as local;
@@ -20,6 +31,8 @@ pub use troupekit_kit::{
     agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Graph, GraphReport, Input,
     IntoToolOutput, Json, KitError, Laws, RunOutcome, Storage, Tool, ToolContext, ToolOutput,
 };
+#[cfg(feature = "local")]
+pub use troupekit_kit::LocalChoice;
 #[cfg(feature = "knowledge")]
 pub use troupekit_kit::{knowledge, AgentMemory, Knowledge};
 

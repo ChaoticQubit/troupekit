@@ -57,6 +57,24 @@ fn unknown_tool_in_local_reply_is_refused() {
 }
 
 #[test]
+fn local_call_with_a_repeated_member_is_refused() {
+    let err = parse_reply(
+        r#"{"tool":"get_weather","tool":"get_weather","arguments":{}}"#,
+        &tools(),
+    )
+    .expect_err("repeated tool");
+    assert!(matches!(err, LocalError::Decode(_)), "{err:?}");
+    let parts = parse_reply(r#"{"a":1,"a":2}"#, &tools()).expect("plain json stays text");
+    assert!(matches!(&parts[0], ContentPart::Text { .. }), "{parts:?}");
+    let parts =
+        parse_reply(r#"{"tool":"get_weather","arguments":{}}"#, &tools()).expect("valid call");
+    assert!(
+        matches!(&parts[0], ContentPart::ToolCall { .. }),
+        "{parts:?}"
+    );
+}
+
+#[test]
 fn oversized_reply_is_refused() {
     let text = "a".repeat(REPLY_MAX_BYTES + 1);
     let err = parse_reply(&text, &tools()).expect_err("too big");
@@ -138,9 +156,61 @@ fn required_mode_has_no_text_branch() {
     assert_eq!(auto_branches.len(), tools().len() + 1, "{}", auto.gbnf());
     assert_eq!(required_branches.len(), tools().len());
     let text = rule_body(auto.gbnf(), auto_branches.last().expect("text branch"));
-    assert!(text.starts_with(r"[^{ \t\r\n\x00]"), "{text}");
+    assert!(text.contains(r"([^{< \t\r\n\x00]"), "{text}");
     for branch in &required_branches {
-        assert!(!rule_body(required.gbnf(), branch).starts_with("[^{"));
+        assert!(!rule_body(required.gbnf(), branch).contains("[^{"));
+    }
+}
+
+#[test]
+fn every_branch_may_follow_one_think_block() {
+    for mode in [ToolMode::Auto, ToolMode::Required] {
+        let grammar = tool_grammar(&tools(), mode).expect("grammar");
+        let gbnf = grammar.gbnf();
+        let branches = root_branches(gbnf);
+        let think = rule_body(gbnf, branches[0].as_str())
+            .split('?')
+            .next()
+            .expect("a think reference")
+            .to_string();
+        assert!(
+            rule_body(gbnf, &think).starts_with(r#""<think>""#),
+            "{gbnf}"
+        );
+        for branch in &branches {
+            let body = rule_body(gbnf, branch);
+            assert!(body.starts_with(&format!("{think}? ")), "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_leading_think_block_is_not_the_answer() {
+    let call = r#"{"tool":"get_weather","arguments":{"city":"Lisbon"}}"#;
+    for think in [
+        "<think>\n\n</think>\n\n",
+        "<think>x < 3, so call</think>",
+        " <think></think>",
+    ] {
+        let parts = parse_reply(&format!("{think}{call}"), &tools()).expect(think);
+        assert!(
+            matches!(&parts[0], ContentPart::ToolCall { name, .. } if name == "get_weather"),
+            "{think:?}: {parts:?}"
+        );
+    }
+    let text = |reply: &str, tools: &[ToolSpec]| match &parse_reply(reply, tools).expect(reply)[..]
+    {
+        [ContentPart::Text { text }] => text.clone(),
+        other => panic!("{reply:?}: {other:?}"),
+    };
+    assert_eq!(text("<think>\nhm\n</think>\n\nSunny.", &tools()), "Sunny.");
+    assert_eq!(text("<b>hi</b>", &tools()), "<b>hi</b>");
+    assert_eq!(text("<think></think>\n", &tools()), "");
+    let bare = format!("<think></think>{call}");
+    assert_eq!(text(&bare, &[]), call, "no tools: stripped, still text");
+    for tools in [vec![], tools()] {
+        let err = parse_reply(" <think>cut off", &tools).expect_err("no answer");
+        assert!(matches!(err, LocalError::Decode(_)), "{err:?}");
     }
 }
 
@@ -197,4 +267,76 @@ fn admitted_replies_parse_into_valid_messages() {
         let parts = parse_reply(sample, &tools()).expect(sample);
         assert!(Message::new(Role::Assistant, parts).is_ok(), "{sample}");
     }
+}
+
+fn knowledge_and_memory_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "search_knowledge".into(),
+            description: "Search the knowledge base".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "minLength": 1, "maxLength": 512 },
+                    "filters": {
+                        "type": "object",
+                        "propertyNames": { "enum": ["source"] },
+                        "additionalProperties": { "type": "string", "maxLength": 4096 },
+                        "maxProperties": 1
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            hosted: None,
+        },
+        ToolSpec {
+            name: "remember_fact".into(),
+            description: "Remember one fact".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "value": { "type": "string", "maxLength": 256 },
+                    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                },
+                "required": ["key", "value"],
+                "additionalProperties": false
+            }),
+            hosted: None,
+        },
+    ]
+}
+
+#[test]
+fn tool_grammar_takes_the_knowledge_and_memory_tool_schemas() {
+    let grammar = tool_grammar(&knowledge_and_memory_tools(), ToolMode::Auto)
+        .expect("the built-in tool shapes convert");
+    let text = grammar.gbnf();
+    assert!(text.contains("search_knowledge") && text.contains("remember_fact"));
+    assert!(text.contains("confidence") && text.contains("limit"));
+}
+
+#[test]
+fn tool_grammar_keeps_a_property_named_like_a_keyword() {
+    let tools = vec![ToolSpec {
+        name: "rename".into(),
+        description: "A property named minLength".into(),
+        schema: json!({
+            "type": "object",
+            "properties": { "minLength": { "type": "integer", "minimum": 0, "maximum": 9 } },
+            "required": ["minLength"]
+        }),
+        hosted: None,
+    }];
+    let grammar = tool_grammar(&tools, ToolMode::Required).expect("converts");
+    assert!(grammar.gbnf().contains("minLength"));
+}
+
+#[test]
+fn output_grammar_still_refuses_what_it_cannot_express() {
+    let err = output_grammar(&json!({ "type": "string", "minLength": 1 }))
+        .expect_err("an output schema is enforced exactly");
+    assert!(matches!(err, LocalError::Grammar(_)), "{err:?}");
 }

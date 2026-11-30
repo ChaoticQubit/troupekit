@@ -1,13 +1,13 @@
 [package]
 name = "troupekit-context"
-description = "Memory scopes, chunking, embeddings and hybrid retrieval for the Troupekit agent framework."
+description = "Memory scopes, chunking, embeddings and hybrid retrieval for the Troupekit LLM agent framework."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-keywords.workspace = true
-categories.workspace = true
+keywords = ["rag", "embeddings", "hybrid-search", "memory", "llm"]
+categories = ["text-processing"]
 rust-version.workspace = true
 autotests = false
 
@@ -21,9 +21,10 @@ thiserror.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 fastembed = { version = "7", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"], optional = true }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"], optional = true }
 
 [features]
-onnx = ["dep:fastembed"]
+onnx = ["dep:fastembed", "dep:tokenizers"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -37,3 +38,6 @@ path = "tests/main.rs"
 [[example]]
 name = "embed_fixture"
 required-features = ["onnx"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

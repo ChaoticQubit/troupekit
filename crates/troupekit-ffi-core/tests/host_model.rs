@@ -255,7 +255,27 @@ async fn repair_usage_saturates_instead_of_wrapping() {
 
 #[tokio::test]
 async fn priced_host_model_charges_its_price() {
-    let model = scripted(HostModelCaps::default(), vec![(vec![], reply("hi"))]);
+    let mut counted = reply("hi");
+    counted.input_tokens = 1_000;
+    counted.output_tokens = 200;
+    let model = scripted(HostModelCaps::default(), vec![(vec![], counted)]);
+    let handle = AgentBuilder::new("greeter".into())
+        .instructions("Say hello.".into())
+        .host_model_priced(model, 1_000_000, 2_000_000)
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_outcome("hi".into()).await.unwrap();
+    assert_eq!(result.usage.input_tokens, 1_000);
+    assert_eq!(result.usage.output_tokens, 200);
+    assert_eq!(result.usage.cost_usd_micros, 1_400);
+}
+
+#[tokio::test]
+async fn priced_host_model_without_token_counts_is_not_free() {
+    let mut silent = HostReply::default();
+    silent.text = "Hello there, how can I help you today?".into();
+    let model = scripted(HostModelCaps::default(), vec![(vec![], silent)]);
     let handle = AgentBuilder::new("greeter".into())
         .instructions("Say hello.".into())
         .host_model_priced(model, 1_000_000, 1_000_000)
@@ -263,7 +283,9 @@ async fn priced_host_model_charges_its_price() {
         .await
         .unwrap();
     let result = handle.run_outcome("hi".into()).await.unwrap();
-    assert_eq!(result.usage.cost_usd_micros, 12);
+    assert!(result.usage.input_tokens >= 4, "{:?}", result.usage);
+    assert!(result.usage.output_tokens >= 10, "{:?}", result.usage);
+    assert!(result.usage.cost_usd_micros >= 14, "{:?}", result.usage);
 }
 
 #[tokio::test]

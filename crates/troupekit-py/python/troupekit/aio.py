@@ -73,18 +73,21 @@ class AgentHandle:
         self._inner = inner
 
     async def run(self, input):
-        """Runs the agent.
+        """Runs the agent; cancelling the awaiting task cancels the run.
 
         Input: the user text. Output: the answer text.
         """
-        return await asyncio.to_thread(self._inner.run, input)
+        return (await self.run_outcome(input)).text
 
     async def run_outcome(self, input):
-        """Runs the agent.
+        """Runs the agent as a stream, so cancelling the awaiting task, as
+        `asyncio.wait_for` does on a timeout, cancels the run after its step
+        in flight, which is billed.
 
         Input: the user text. Output: a `RunResult`.
         """
-        return await asyncio.to_thread(self._inner.run_outcome, input)
+        stream = await self.stream(input)
+        return await stream.result()
 
     async def start(self, input):
         """Starts a run without a model call.
@@ -246,14 +249,26 @@ class RunStream:
 
         Input: none. Output: an `Event` or None at the end.
         """
-        return await asyncio.to_thread(self._inner.next)
+        return await self._until_cancelled(self._inner.next)
 
     async def result(self):
         """Waits for the run to end.
 
         Input: none. Output: its `RunResult`.
         """
-        return await asyncio.to_thread(self._inner.result)
+        return await self._until_cancelled(self._inner.result)
+
+    async def _until_cancelled(self, call):
+        """Runs `call` on a thread; a cancelled awaiting task cancels the run.
+
+        Input: the blocking stream method. Output: its value; re-raises
+        `CancelledError` after asking the run to stop.
+        """
+        try:
+            return await asyncio.to_thread(call)
+        except asyncio.CancelledError:
+            self._inner.cancel()
+            raise
 
     def set_listener(self, listener):
         """Pushes events to `listener.on_event`.
