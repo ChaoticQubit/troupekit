@@ -25,7 +25,7 @@ cargo add tokio --features rt-multi-thread,macros
 
 ```toml
 [dependencies]
-troupekit = "0.3"
+troupekit = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

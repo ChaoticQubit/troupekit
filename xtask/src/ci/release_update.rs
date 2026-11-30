@@ -208,18 +208,24 @@ fn members(dir: &Path) -> Result<Vec<(String, String)>, u8> {
     Ok(out)
 }
 
-/// The members new since the latest v0.x.y tag merged into HEAD, the tag
-/// release-plz finds with git_tag_name "v{{ version }}". Input: the
-/// repository. Output: the new package names, none without such a tag.
-fn new_members(dir: &Path) -> Result<Vec<String>, u8> {
+/// The latest v0.x.y tag merged into HEAD, the tag release-plz finds
+/// with git_tag_name "v{{ version }}". Input: the repository. Output: the
+/// tag, None when there is none, or the exit code.
+fn last_tag(dir: &Path) -> Result<Option<String>, u8> {
     let tags = capture(&mut git(
         dir,
         &["tag", "-l", "v*", "--merged", "HEAD", "--sort=-v:refname"],
     ))?;
-    let Some(tag) = tags
+    Ok(tags
         .lines()
         .find(|t| t.strip_prefix('v').and_then(parse).is_some())
-    else {
+        .map(str::to_string))
+}
+
+/// The members new since the last tag. Input: the repository and that
+/// tag. Output: the new package names, none without a tag.
+fn new_members(dir: &Path, tag: Option<&str>) -> Result<Vec<String>, u8> {
+    let Some(tag) = tag else {
         return Ok(Vec::new());
     };
     let at_tag: HashSet<String> = capture(&mut git(dir, &["ls-tree", "-r", "--name-only", tag]))?
@@ -269,7 +275,11 @@ fn update(
             "release-plz.toml must not set git_only or git_tag_name; the update config adds them",
         ));
     }
-    let before = workspace_version(&capture(&mut git(dir, &["show", "HEAD:Cargo.toml"]))?);
+    let tag = last_tag(dir)?;
+    let before = match &tag {
+        Some(t) => t[1..].to_string(),
+        None => workspace_version(&capture(&mut git(dir, &["show", "HEAD:Cargo.toml"]))?),
+    };
     let Some(before_num) = parse(&before) else {
         return Err(fail(
             1,
@@ -279,7 +289,7 @@ fn update(
     let mut config =
         tempfile::NamedTempFile::new().map_err(|e| fail(1, &format!("temp config: {e}")))?;
     config
-        .write_all(update_config(&config_text, &new_members(dir)?).as_bytes())
+        .write_all(update_config(&config_text, &new_members(dir, tag.as_deref())?).as_bytes())
         .map_err(|e| fail(1, &format!("temp config: {e}")))?;
 
     let out = Command::new(release_plz)
@@ -548,6 +558,47 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_set_version_counts_against_the_last_tag() {
+        let w = Work::new();
+        let keep = w.fake(
+            "keep",
+            r#"printf "\n## [0.4.0] - 2026-11-29\n\n### Added\n\n- A feature\n" >> CHANGELOG.md"#,
+        );
+        let dir = w.repo("hand");
+        tgit(&dir, &["tag", "v0.3.2"]);
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.4.0\"\n",
+        )
+        .unwrap();
+        tgit(
+            &dir,
+            &[
+                "commit",
+                "-qam",
+                "chore(release): set the workspace version to 0.4.0",
+            ],
+        );
+        assert_eq!(
+            update(&dir, "release/0.4", &keep, &mut Vec::new()),
+            Ok(Some("release-update/0.4.0".into()))
+        );
+        let dir = w.repo("released");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.4.0\"\n",
+        )
+        .unwrap();
+        tgit(&dir, &["commit", "-qam", "chore(release): 0.4.0"]);
+        tgit(&dir, &["tag", "v0.4.0"]);
+        assert_eq!(
+            update(&dir, "release/0.4", &keep, &mut Vec::new()),
+            Err(1),
+            "a version already tagged was released again"
+        );
+    }
+
+    #[test]
     fn new_members_reads_the_tag_tree() {
         let w = Work::new();
         let dir = w.repo("tagged");
@@ -572,8 +623,13 @@ mod tests {
         tgit(&dir, &["add", "-A"]);
         tgit(&dir, &["commit", "-qm", "feat: fresh"]);
         tgit(&dir, &["tag", "not-a-release"]);
-        assert_eq!(new_members(&dir), Ok(vec!["fresh".to_string()]));
-        assert_eq!(new_members(&w.repo("untagged")), Ok(Vec::new()));
+        let tag = last_tag(&dir).unwrap();
+        assert_eq!(tag.as_deref(), Some("v0.3.2"));
+        assert_eq!(
+            new_members(&dir, tag.as_deref()),
+            Ok(vec!["fresh".to_string()])
+        );
+        assert_eq!(last_tag(&w.repo("untagged")), Ok(None));
     }
 
     #[test]

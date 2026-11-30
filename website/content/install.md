@@ -26,7 +26,7 @@ That gives you these lines in `Cargo.toml`:
 
 ```toml
 [dependencies]
-troupekit = "0.3"
+troupekit = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -37,7 +37,7 @@ To try unreleased changes on `main`, depend on the repository instead: `troupeki
 The defaults, `sqlite`, `reqwest` and `kit`, give you agents, tools, hosted models and the SQLite store. Add other features in the dependency line:
 
 ```toml
-troupekit = { version = "0.3", features = ["knowledge"] }
+troupekit = { version = "0.4", features = ["knowledge"] }
 ```
 
 With `cargo add`, that is `cargo add troupekit --features knowledge`.
