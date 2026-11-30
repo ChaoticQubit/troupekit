@@ -207,14 +207,16 @@ impl Agent {
     }
 
     /// Loads the on-device model named by `.local(..)` or a
-    /// `local/<id>` selector into the route's on-device slot; without a
-    /// cloud model the agent becomes local only. Output: the agent.
+    /// `local/<id>` selector, from `.model(..)` or a TOML persona, into
+    /// the route's on-device slot; without a cloud model the agent becomes
+    /// local only. Output: the agent.
     pub(crate) async fn load_local(mut self, loads: &mut Loads) -> Result<Self, KitError> {
         if self.route.local_model.is_some() {
             return Ok(self);
         }
-        let from_selector = self
-            .explicit_selector()
+        let selector = self.selector();
+        let from_selector = selector
+            .as_deref()
             .and_then(|s| s.strip_prefix("local/"))
             .filter(|_| !self.has_client())
             .map(str::to_string);
@@ -229,20 +231,16 @@ impl Agent {
             (None, Some(choice)) => choice,
             (None, None) => return Ok(self),
         };
-        let local_only =
-            !self.has_client() && (self.explicit_selector().is_none() || from_selector.is_some());
+        let local_only = !self.has_client() && (selector.is_none() || from_selector.is_some());
         let model = load(&choice, &self.fetch(), loads, false).await?;
-        if self.explicit_selector().is_none() {
+        if selector.is_none() {
             self.set_selector(choice.chat_id());
         }
         let chat = LocalChat::new(model.clone(), choice.chat_id());
         self.route.on_device = Some((Arc::new(chat), Price::FREE));
         self.route.local_model = Some(model);
         self.route.local_only = local_only;
-        assert!(
-            self.explicit_selector().is_some(),
-            "a loaded agent has a selector"
-        );
+        assert!(self.selector().is_some(), "a loaded agent has a selector");
         Ok(self)
     }
 

@@ -327,6 +327,11 @@ impl BuiltAgent {
             _ => {}
         }
         self.refuse_exhausted(run)?;
+        let saved_wait = retry_left(run, io.clock().now_ms());
+        if !saved_wait.is_zero() {
+            tokio::time::sleep(saved_wait).await;
+        }
+        run.set_retry_at_ms(None);
         loop {
             let step = drive(run, io, store)
                 .await
@@ -405,6 +410,34 @@ fn outcome(run: &AgentRun, output: Value) -> RunOutcome {
 fn retry_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
     let backoff = BASE_RETRY_MS.saturating_mul(1u64 << attempt.min(16));
     Duration::from_millis(retry_after_ms.unwrap_or(backoff).min(MAX_RETRY_MS))
+}
+
+/// Records on `run` the wait after `step`, at `now_ms` on the io clock:
+/// the backoff of a `Retry`, cleared for any other outcome, so the next
+/// checkpoint carries it. Output: the wait of a `Retry`, else `None`.
+fn note_retry(run: &mut AgentRun, step: &StepOutcome, now_ms: i64) -> Option<Duration> {
+    let StepOutcome::Retry { retry_after_ms, .. } = step else {
+        run.set_retry_at_ms(None);
+        return None;
+    };
+    assert!(run.retries() > 0, "a retry step is counted");
+    let wait = retry_delay(run.retries() - 1, *retry_after_ms);
+    let wait_ms = i64::try_from(wait.as_millis()).expect("a retry wait is capped");
+    run.set_retry_at_ms(Some(now_ms.saturating_add(wait_ms)));
+    Some(wait)
+}
+
+/// Returns how much of the retry wait saved on `run` is left at `now_ms`,
+/// capped at the longest retry wait so a skewed clock cannot stall a run.
+/// Output: zero when no wait is saved or it has passed.
+fn retry_left(run: &AgentRun, now_ms: i64) -> Duration {
+    let left = run
+        .retry_at_ms()
+        .map_or(0, |at_ms| at_ms.saturating_sub(now_ms))
+        .clamp(0, i64::try_from(MAX_RETRY_MS).expect("the cap fits"));
+    let left = Duration::from_millis(u64::try_from(left).expect("left is clamped to 0 or more"));
+    assert!(left <= Duration::from_millis(MAX_RETRY_MS));
+    left
 }
 
 #[cfg(test)]

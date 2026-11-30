@@ -215,6 +215,54 @@ async fn local_selector_needs_file_or_download() {
     assert!(text.contains("once"), "{text}");
 }
 
+fn toml_persona(model: &str) -> Agent {
+    Agent::from_toml(format!(
+        "name = \"toml\"\ninstructions = \"Answer.\"\nmodel = \"{model}\"\n"
+    ))
+}
+
+#[tokio::test]
+async fn toml_local_model_is_the_on_device_model() {
+    let twice = toml_persona("local/smollm2-135m-instruct-q2k").local(on_device("x", 0));
+    let text = config_error(twice).await;
+    assert!(text.contains("once"), "{text}");
+}
+
+#[cfg(feature = "knowledge")]
+#[tokio::test]
+async fn toml_local_model_loads_from_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
+    let text = config_error(toml_persona("local/smollm2-135m-instruct-q2k")).await;
+    assert!(text.contains(".download(true)"), "{text}");
+}
+
+#[tokio::test]
+async fn toml_cloud_model_with_local_keeps_the_cloud() {
+    let open = scripted();
+    let text = toml_persona("openai/gpt-6-luna")
+        .api_key(secret("sk-local-test"))
+        .transport(open.clone())
+        .local(on_device("from the device", 0))
+        .run("hi")
+        .await
+        .unwrap();
+    assert_eq!(text, "Hi there");
+    assert_eq!(open.sent().len(), 1, "a TOML cloud model is not dropped");
+
+    let private = scripted();
+    let text = toml_persona("openai/gpt-6-luna")
+        .api_key(secret("sk-local-test"))
+        .transport(private.clone())
+        .local(on_device("from the device", 0))
+        .private(true)
+        .run("hi")
+        .await
+        .unwrap();
+    assert_eq!(text, "from the device");
+    assert!(private.sent().is_empty(), "private stays on the device");
+}
+
 #[cfg(not(feature = "llama"))]
 #[tokio::test]
 async fn local_without_llama_feature_names_it() {

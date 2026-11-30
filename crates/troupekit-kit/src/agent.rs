@@ -578,11 +578,6 @@ impl Agent {
     }
 
     #[cfg(feature = "local")]
-    pub(crate) fn explicit_selector(&self) -> Option<&str> {
-        self.model.as_deref()
-    }
-
-    #[cfg(feature = "local")]
     pub(crate) fn set_selector(&mut self, selector: String) {
         assert!(self.model.is_none(), "an explicit .model(..) is kept");
         self.model = Some(selector);

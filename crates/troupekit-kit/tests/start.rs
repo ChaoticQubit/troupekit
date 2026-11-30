@@ -147,14 +147,41 @@ fn defaults_are_the_safe_values() {
     assert_eq!(troupekit::MAX_PERSONA_BYTES, 1024 * 1024);
 }
 
-#[tokio::test]
-async fn retry_cap_holds_across_resume_for_windows() {
-    let model = Arc::new(FnModel::new("fake/m", |_req| {
+fn rate_limited(retry_after_ms: u64) -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", move |_req| {
         Err(
             ProviderError::new(ProviderErrorKind::RateLimited, "slow down")
-                .with_retry_after(20_000),
+                .with_retry_after(retry_after_ms),
         )
-    }));
+    }))
+}
+
+#[tokio::test]
+async fn resume_for_keeps_the_retry_wait_across_windows() {
+    let model = rate_limited(20_000);
+    let built = Agent::new("limited")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .retries(5)
+        .checkpoints(Storage::custom(Arc::new(InMemCheckpoints::default())))
+        .build()
+        .await
+        .unwrap();
+    let run_id = built.start("hello").await.unwrap();
+    for _ in 0..3 {
+        let progress = built
+            .resume_for(run_id, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(progress, Progress::Pending { run_id });
+    }
+    assert_eq!(model.calls(), 1, "a saved retry wait is not skipped");
+}
+
+#[tokio::test]
+async fn retry_cap_holds_across_resume_for_windows() {
+    let model = rate_limited(150);
     let built = Agent::new("limited")
         .instructions("Answer.")
         .model("fake/m")
@@ -165,10 +192,11 @@ async fn retry_cap_holds_across_resume_for_windows() {
         .await
         .unwrap();
     let run_id = built.start("hello").await.unwrap();
-    let window = Duration::from_secs(1);
+    let window = Duration::from_millis(100);
     for _ in 0..2 {
         let progress = built.resume_for(run_id, window).await.unwrap();
         assert_eq!(progress, Progress::Pending { run_id });
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let err = built.resume_for(run_id, window).await.unwrap_err();
     assert!(
@@ -180,12 +208,7 @@ async fn retry_cap_holds_across_resume_for_windows() {
 
 #[tokio::test]
 async fn resume_keeps_retries_counted_by_resume_for() {
-    let model = Arc::new(FnModel::new("fake/m", |_req| {
-        Err(
-            ProviderError::new(ProviderErrorKind::RateLimited, "slow down")
-                .with_retry_after(20_000),
-        )
-    }));
+    let model = rate_limited(300);
     let built = Agent::new("limited")
         .instructions("Answer.")
         .model("fake/m")
@@ -197,11 +220,16 @@ async fn resume_keeps_retries_counted_by_resume_for() {
         .unwrap();
     let run_id = built.start("hello").await.unwrap();
     let progress = built
-        .resume_for(run_id, Duration::from_secs(1))
+        .resume_for(run_id, Duration::from_millis(100))
         .await
         .unwrap();
     assert_eq!(progress, Progress::Pending { run_id });
+    let waited = std::time::Instant::now();
     let err = built.resume(run_id).await.unwrap_err();
+    assert!(
+        waited.elapsed() >= Duration::from_millis(150),
+        "resume waits out the saved retry wait"
+    );
     assert!(
         matches!(err, KitError::Retries { attempts: 1, .. }),
         "{err:?}"
@@ -293,4 +321,16 @@ fn assert_in_run(err: KitError, store: &FailingSaves) {
         }
         other => panic!("expected InRun, got {other:?}"),
     }
+}
+
+#[test]
+fn successful_run_needs_no_timer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let answer = runtime.block_on(async {
+        let built = greeter().build().await.unwrap();
+        built.run("I am Ada").await.unwrap()
+    });
+    assert_eq!(answer, "Hello! You said: I am Ada");
 }
