@@ -70,7 +70,7 @@ impl HostModel for Scripted {
     }
 
     fn capabilities(&self) -> HostModelCaps {
-        self.caps.clone()
+        self.caps
     }
 
     fn generate(&self, request: HostRequest, sink: Arc<TokenSink>) -> Result<HostReply, HostError> {
@@ -432,7 +432,7 @@ async fn heard_finish(recorder: &Recorder) -> Vec<FfiEvent> {
 async fn listener_sees_same_events_as_pull() {
     let reply = || vec![(vec!["a".to_string(), "b".to_string()], "ab".to_string())];
     let pulled = agent(model(reply(), "")).build().await.unwrap();
-    let pulled = pull(&*pulled.stream("hi".into()).await.unwrap()).await;
+    let pulled = pull(&pulled.stream("hi".into()).await.unwrap()).await;
     let handle = agent(model(reply(), "")).build().await.unwrap();
     let stream = handle.stream("hi".into()).await.unwrap();
     let recorder = Arc::new(Recorder::default());

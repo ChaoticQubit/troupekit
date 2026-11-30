@@ -16,7 +16,7 @@ impl HostModel for Scripted {
     }
 
     fn capabilities(&self) -> HostModelCaps {
-        self.caps.clone()
+        self.caps
     }
 
     fn generate(&self, request: HostRequest, sink: Arc<TokenSink>) -> Result<HostReply, HostError> {

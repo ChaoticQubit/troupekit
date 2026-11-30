@@ -57,9 +57,12 @@ fn init_twice_with_other_settings_is_refused() {
     assert!(err.message.contains("already"), "{err}");
 }
 
+/// One out-of-range settings edit and the field name its error must cite.
+type SettingCase = (fn(&mut RuntimeSettings), &'static str);
+
 #[test]
 fn settings_out_of_range_are_refused() {
-    let cases: [(fn(&mut RuntimeSettings), &str); 6] = [
+    let cases: [SettingCase; 6] = [
         (|s| s.worker_threads = 0, "worker_threads"),
         (|s| s.worker_threads = 65, "worker_threads"),
         (|s| s.max_input_bytes = 1023, "max_input_bytes"),

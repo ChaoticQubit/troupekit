@@ -181,7 +181,7 @@ impl neutral::HostTool for PyTool {
         Python::attach(|py| {
             self.object
                 .call_method1(py, "call", (args_json,))
-                .and_then(|out| out.extract::<String>(py).map_err(PyErr::from))
+                .and_then(|out| out.extract::<String>(py))
                 .map_err(|error| host_error(py, error))
         })
     }
@@ -268,7 +268,7 @@ impl neutral::HostEmbedder for PyEmbedder {
         Python::attach(|py| {
             self.object
                 .call_method1(py, "embed", (texts,))
-                .and_then(|out| out.extract::<Vec<Vec<f32>>>(py).map_err(PyErr::from))
+                .and_then(|out| out.extract::<Vec<Vec<f32>>>(py))
                 .map_err(|error| host_error(py, error))
         })
     }
