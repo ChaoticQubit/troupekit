@@ -1,7 +1,7 @@
 use crate::host::EventListener;
 use crate::records::{FfiEvent, FfiEventKind, FfiPause, FfiUsage};
 use crate::stream::{mirror, RunStream};
-use crate::ErrorCode;
+use crate::{ErrorCode, FfiError};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -274,24 +274,49 @@ fn mirror_covers_every_event_body() {
     }
 }
 
-#[derive(Default)]
 struct PanicsOnce {
     calls: Mutex<u32>,
+    called: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 impl EventListener for PanicsOnce {
     fn on_event(&self, _event: FfiEvent) {
         *self.calls.lock().unwrap() += 1;
+        let _ = self.called.send(());
         panic!("host listener bug");
     }
 }
 
 #[tokio::test]
 async fn listener_panic_stops_delivery_not_the_run() {
-    let listener = Arc::new(PanicsOnce::default());
+    let (called, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let listener = Arc::new(PanicsOnce {
+        calls: Mutex::new(0),
+        called,
+    });
     let stream = stream_of(3, Duration::ZERO).await;
     stream.set_listener(listener.clone()).unwrap();
     let result = stream.result().await.unwrap();
     assert_eq!(result.text, "aaa");
+    tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .expect("the listener was called within 10 s")
+        .expect("the listener sent its signal");
     assert_eq!(*listener.calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn failed_listener_setup_leaves_the_stream_usable() {
+    let stream = stream_of(1, Duration::ZERO).await;
+    let err = stream
+        .listen_with(|| Err(FfiError::new(ErrorCode::Internal, "no thread")))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    let err = stream
+        .listen_with(|| Err(FfiError::new(ErrorCode::Internal, "no thread")))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(stream.next().await.unwrap().is_some());
+    let err = stream.listen_with(|| Ok(())).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
 }

@@ -37,6 +37,14 @@ impl GraphBuilder {
         })
     }
 
+    /// Reports whether the builder still takes nodes, so host code runs
+    /// only for a builder that is neither built nor broken. The lock is
+    /// released before the caller runs host code. Output: the flag.
+    fn is_open(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(*state, State::Open(_))
+    }
+
     fn update(
         self: &Arc<Self>,
         change: impl FnOnce(Graph) -> Result<Graph, FfiError>,
@@ -68,6 +76,9 @@ impl GraphBuilder {
     /// must be the ids of the nodes that feed it (`input` for the first).
     /// Output: the same builder, for chaining.
     pub fn step(self: &Arc<Self>, id: String, tool: Arc<dyn HostTool>) -> Arc<Self> {
+        if !self.is_open() {
+            return self.clone();
+        }
         let wrapped = guarded("tool", || host_tool(tool));
         self.update(|graph| {
             check_input("node id", &id)?;

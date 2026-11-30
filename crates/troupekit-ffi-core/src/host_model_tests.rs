@@ -186,6 +186,7 @@ fn unknown_tool_or_bad_shape_does_not_parse() {
         "[1]",
         r#"{"tool": "sub", "arguments": {}}"#,
         r#"{"tool": "add", "arguments": 1}"#,
+        r#"{"tool": "add"}"#,
         r#"{"other": 1}"#,
     ] {
         assert!(parse(&req, &caps, &text_reply(text)).is_none(), "{text}");
@@ -231,4 +232,141 @@ fn history_without_tools_in_request_stays_text_for_a_plain_model() {
     assert!(rendered.messages.iter().all(|m| m.role != "tool"));
     assert!(rendered.messages[1].text.contains(r#""tool":"add""#));
     assert!(rendered.messages[2].text.contains('3'));
+}
+
+fn assistant(parts: Vec<ContentPart>) -> Message {
+    Message::new(Role::Assistant, parts).unwrap()
+}
+
+fn add_call(id: &str) -> ContentPart {
+    ContentPart::ToolCall {
+        id: id.into(),
+        name: "add".into(),
+        arguments: json!({"a": 1}),
+    }
+}
+
+#[test]
+fn typed_answer_replays_as_json_value() {
+    let mut req = with_tool();
+    req.output_schema = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+    req.messages.push(assistant(vec![ContentPart::Text {
+        text: r#"{"n":3}"#.into(),
+    }]));
+    let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(&rendered.messages[1].text).unwrap();
+    assert_eq!(replayed, json!({"answer": {"n": 3}}));
+}
+
+#[test]
+fn text_answer_replays_as_string() {
+    let mut req = with_tool();
+    req.messages.push(assistant(vec![ContentPart::Text {
+        text: r#"{"n":3}"#.into(),
+    }]));
+    let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    let replayed: serde_json::Value = serde_json::from_str(&rendered.messages[1].text).unwrap();
+    assert_eq!(replayed, json!({"answer": r#"{"n":3}"#}));
+}
+
+#[test]
+fn typed_answers_keep_their_json_type_for_every_schema_shape() {
+    let strings = json!({"type": "string"});
+    let values = ["true", "3", r#"{"n":3}"#];
+    let shapes = [
+        (
+            "$ref",
+            json!({"$ref": "#/$defs/s", "$defs": {"s": {"type": "string"}}}),
+        ),
+        (
+            "anyOf",
+            json!({"anyOf": [strings.clone(), {"type": "integer"}]}),
+        ),
+        ("enum", json!({"enum": values})),
+        ("type array", json!({"type": ["string", "integer"]})),
+        ("type string", strings),
+    ];
+    let caps = HostModelCaps::default();
+    for (shape, schema) in shapes {
+        for answer in values.map(|v| json!(v)).into_iter().chain([json!(3)]) {
+            let mut req = with_tool();
+            req.output_schema = Some(schema.clone());
+            let reply = text_reply(&json!({ "answer": answer }).to_string());
+            let parts = parse(&req, &caps, &reply).unwrap();
+            let [ContentPart::Text { text }] = parts.as_slice() else {
+                panic!("{shape}: {parts:?}");
+            };
+            let checked: Option<serde_json::Value> = serde_json::from_str(text).ok();
+            assert_eq!(checked.as_ref(), Some(&answer), "{shape}: {text}");
+            req.messages.push(assistant(parts.clone()));
+            let rendered = render(&req, &caps).unwrap();
+            let last = rendered.messages.last().unwrap();
+            assert_eq!(last.role, "assistant", "{shape}");
+            let replayed: serde_json::Value = serde_json::from_str(&last.text).unwrap();
+            assert_eq!(replayed, json!({ "answer": answer }), "{shape}");
+        }
+    }
+}
+
+#[test]
+fn text_mode_replay_keeps_assistant_text_before_calls() {
+    let mut req = CompletionRequest::user("1 + 2", 100);
+    req.messages.push(assistant(vec![
+        ContentPart::Text {
+            text: "Let me add.".into(),
+        },
+        add_call("call_0"),
+    ]));
+    let envelope = json!({"tool": "add", "arguments": {"a": 1}});
+    let rendered = render(&req, &HostModelCaps::default()).unwrap();
+    let (said, call) = rendered.messages[1].text.split_once('\n').unwrap();
+    assert_eq!(said, "Let me add.");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(call).unwrap(),
+        envelope
+    );
+    let mut bare = CompletionRequest::user("1 + 2", 100);
+    bare.messages.push(assistant(vec![add_call("call_0")]));
+    let rendered = render(&bare, &HostModelCaps::default()).unwrap();
+    let text = &rendered.messages[1].text;
+    assert!(!text.contains('\n'), "{text}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        envelope
+    );
+}
+
+#[test]
+fn generated_native_ids_skip_explicit_ids_in_the_reply() {
+    let req = with_tool();
+    let mut caps = HostModelCaps::default();
+    caps.tools = true;
+    let mut reply = text_reply("");
+    reply.tool_calls_json =
+        Some(r#"[{"id": "call_1", "name": "add"}, {"name": "add"}, {"name": "add"}]"#.into());
+    let parts = parse(&req, &caps, &reply).unwrap();
+    let ids: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| match p {
+            ContentPart::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec!["call_1", "call_2", "call_3"]);
+    assert_eq!(parse(&req, &caps, &reply).unwrap(), parts);
+}
+
+#[test]
+fn generated_ids_skip_explicit_ids_in_the_history() {
+    let mut req = with_tool();
+    req.messages.push(assistant(vec![add_call("call_1")]));
+    let reply = text_reply(r#"{"tool": "add", "arguments": {}}"#);
+    let parts = parse(&req, &HostModelCaps::default(), &reply).unwrap();
+    assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
+    let mut caps = HostModelCaps::default();
+    caps.tools = true;
+    let mut native = text_reply("");
+    native.tool_calls_json = Some(r#"[{"name": "add"}]"#.into());
+    let parts = parse(&req, &caps, &native).unwrap();
+    assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
 }

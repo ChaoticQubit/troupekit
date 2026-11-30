@@ -1,12 +1,22 @@
+use crate::host_transport::Offline;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 #[cfg(feature = "sqlite")]
 use troupekit_ffi_core::Progress;
-use troupekit_ffi_core::{init, AgentBuilder, ErrorCode, RuntimeSettings};
+use troupekit_ffi_core::{
+    init, AgentBuilder, ErrorCode, GraphBuilder, HostError, HostModel, HostModelCaps, HostReply,
+    HostRequest, HostTool, RuntimeSettings, TokenSink,
+};
 
-fn calc() -> std::sync::Arc<AgentBuilder> {
+/// Builds the test agent with a host transport that never reaches the
+/// network, so a successful `build` needs no `reqwest` feature.
+/// Output: the builder.
+fn calc() -> Arc<AgentBuilder> {
     AgentBuilder::new("calc".into())
         .instructions("Add numbers.".into())
         .model("openai/gpt-6-luna".into())
         .api_key("k".into())
+        .host_transport(Arc::new(Offline))
 }
 
 #[tokio::test]
@@ -166,4 +176,111 @@ async fn law_input_checks_run_before_unsupported() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Config);
     assert!(err.message.contains(".."), "{err}");
+}
+
+/// A host tool and host model that count every host call made on them,
+/// so a test can prove no host code ran. Output: the counter.
+#[derive(Default)]
+struct Counted {
+    calls: AtomicU32,
+}
+
+impl Counted {
+    fn hit(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl HostTool for Counted {
+    fn name(&self) -> String {
+        self.hit();
+        "count".into()
+    }
+
+    fn description(&self) -> String {
+        self.hit();
+        "Counts.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        self.hit();
+        r#"{"type":"object"}"#.into()
+    }
+
+    fn call(&self, _args_json: String) -> Result<String, HostError> {
+        self.hit();
+        Ok(String::new())
+    }
+}
+
+impl HostModel for Counted {
+    fn id(&self) -> String {
+        self.hit();
+        "host/count".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        self.hit();
+        HostModelCaps::default()
+    }
+
+    fn generate(
+        &self,
+        _request: HostRequest,
+        _sink: Arc<TokenSink>,
+    ) -> Result<HostReply, HostError> {
+        self.hit();
+        Ok(HostReply::default())
+    }
+}
+
+#[tokio::test]
+async fn built_builder_runs_no_host_code() {
+    let builder = calc();
+    builder.build().await.unwrap();
+    let counted = Arc::new(Counted::default());
+    builder.tool(counted.clone());
+    builder.host_model(counted.clone());
+    builder.host_model_priced(counted.clone(), 1, 1);
+    assert_eq!(counted.calls.load(Ordering::SeqCst), 0);
+    let err = builder.build().await.unwrap_err();
+    assert_eq!(err.message, "builder already built");
+}
+
+#[tokio::test]
+async fn broken_builder_runs_no_host_code() {
+    let builder = calc().law("never refund".into());
+    let counted = Arc::new(Counted::default());
+    builder.tool(counted.clone());
+    builder.host_model(counted.clone());
+    assert_eq!(counted.calls.load(Ordering::SeqCst), 0);
+    let err = builder.build().await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported);
+}
+
+#[test]
+fn broken_graph_builder_runs_no_host_code() {
+    let cap = RuntimeSettings::default().max_input_bytes;
+    let graph = GraphBuilder::new("x".repeat(cap + 1));
+    let counted = Arc::new(Counted::default());
+    graph.step("count".into(), counted.clone());
+    assert_eq!(counted.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn built_builder_keeps_no_host_transport() {
+    let builder = calc();
+    builder.build().await.unwrap();
+    let transport = Arc::new(Offline);
+    builder.host_transport(transport.clone());
+    assert_eq!(Arc::strong_count(&transport), 1);
+    assert!(format!("{builder:?}").contains("host_transport: false"));
+}
+
+#[test]
+fn open_builder_keeps_its_host_transport() {
+    let builder = AgentBuilder::new("calc".into());
+    let transport = Arc::new(Offline);
+    builder.host_transport(transport.clone());
+    assert_eq!(Arc::strong_count(&transport), 2);
 }
