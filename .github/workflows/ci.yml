@@ -748,8 +748,16 @@ jobs:
           tag="$(git describe --tags --abbrev=0 --match 'v*' "origin/$BASE")"
           echo "baseline: $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          exclude="troupekit-cli,troupekit-macros,xtask"
+          for manifest in crates/*/Cargo.toml; do
+            if ! git cat-file -e "$tag:$manifest" 2>/dev/null; then
+              exclude="$exclude,$(basename "$(dirname "$manifest")")"
+            fi
+          done
+          echo "exclude: $exclude"
+          echo "exclude=$exclude" >> "$GITHUB_OUTPUT"
       - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239
         with:
           baseline-rev: ${{ steps.baseline.outputs.tag }}
-          exclude: troupekit-cli,troupekit-macros,xtask
+          exclude: ${{ steps.baseline.outputs.exclude }}
           feature-group: default-features
