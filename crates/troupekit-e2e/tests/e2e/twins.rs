@@ -4,12 +4,13 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use troupekit::agent::VecSink;
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
 use troupekit::trace::view::{read_jsonl, render_html, render_terminal, TermOptions, ViewLimits};
 use troupekit::trace::MemorySink;
-use troupekit::SqliteStore;
+use troupekit::{Progress, SqliteStore};
 
 const CHAT: &str = "TROUPEKIT_TEST_GGUF";
 
@@ -59,6 +60,41 @@ async fn failing_eval_fails_the_local_run() {
 }
 
 #[tokio::test]
+async fn local_start_then_resume_for_finishes() {
+    let row = row!(
+        "agent.start.resume_for",
+        "twins::local_start_then_resume_for_finishes",
+        Mode::Offline
+    );
+    let Some(path) = gguf() else {
+        return row.skip();
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (built, run_id) = pocket(&path)
+        .checkpoints(Storage::sqlite(dir.path().join("runs.db")))
+        .start("Hello!")
+        .await
+        .expect("start saves a run");
+    let mut answer = None;
+    for _ in 0..10 {
+        match built
+            .resume_for(run_id, Duration::from_secs(120))
+            .await
+            .expect("window")
+        {
+            Progress::Done(text) => {
+                answer = Some(text);
+                break;
+            }
+            Progress::Pending { .. } => continue,
+            other => panic!("unexpected progress {other:?}"),
+        }
+    }
+    let answer = answer.expect("the run finished within ten windows");
+    assert!(!answer.trim().is_empty());
+}
+
+#[tokio::test]
 async fn local_agent_keeps_its_inline_law() {
     let row = row!(
         "laws.inline",
@@ -71,6 +107,39 @@ async fn local_agent_keeps_its_inline_law() {
     let law = "def law_greets() -> Bool:\n  return True\n";
     let built = pocket(&path).law(law).build().await.expect("build");
     assert_eq!(built.laws().inline(), [law.to_string()]);
+}
+
+const PERSONA: &str = "name = 'librarian'\ndisplay_name = 'Librarian'\nrole = 'Finds books.'\ngoal = 'One short answer.'\ninstructions_file = 'librarian.md'\nmodel = 'anthropic/claude-haiku-5-5'\n";
+
+#[tokio::test]
+async fn persona_file_runs_on_the_device() {
+    let row = row!(
+        "agent.persona.dir",
+        "twins::persona_file_runs_on_the_device",
+        Mode::Offline
+    );
+    let Some(path) = gguf() else {
+        return row.skip();
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("librarian.toml"), PERSONA).expect("persona");
+    std::fs::write(
+        dir.path().join("librarian.md"),
+        "Suggest one book in one short sentence.\n",
+    )
+    .expect("instructions");
+    let built = Agent::from_toml_file(dir.path().join("librarian.toml"))
+        .api_key_env("E2E_KEY_THAT_IS_NEVER_SET")
+        .max_tokens(LOCAL_MAX_TOKENS)
+        .local(path)
+        .private(true)
+        .build()
+        .await
+        .expect("build from the file");
+    assert_eq!(built.persona().display_name, "Librarian");
+    let outcome = built.run_with("Suggest a novel.").await.expect("answer");
+    assert!(!outcome.text().trim().is_empty());
+    assert_eq!(outcome.usage().cost_usd_micros, 0);
 }
 
 #[tokio::test]
@@ -258,6 +327,45 @@ async fn local_trace_file_and_sink_render() {
     assert!(sink.lines().iter().any(|l| l.contains("model.call")));
 }
 
+/// Trims the run input.
+#[tool]
+fn twin_trim(input: String) -> String {
+    input.trim().to_string()
+}
+
+#[tokio::test]
+async fn local_graph_stream_sees_both_nodes() {
+    let row = row!(
+        "graph.stream",
+        "twins::local_graph_stream_sees_both_nodes",
+        Mode::Offline
+    );
+    let Some(path) = gguf() else {
+        return row.skip();
+    };
+    let built = Graph::new("streamed")
+        .step("neat", twin_trim)
+        .agent("writer", pocket(&path))
+        .edge("neat", "writer")
+        .build()
+        .await
+        .expect("build");
+    let stream = built.stream("  Hello!  ").await.expect("stream");
+    let mut steps = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let EventBody::StepStarted { step, .. } = &event.body {
+            steps.push(step.clone());
+        }
+    }
+    let report = stream.finish().await.expect("finish");
+    assert!(
+        steps.iter().any(|n| n.starts_with("neat/"))
+            && steps.iter().any(|n| n.starts_with("writer/")),
+        "{steps:?}"
+    );
+    assert_eq!(report.usage().cost_usd_micros, 0);
+}
+
 #[tokio::test]
 async fn local_run_on_custom_storage_finishes() {
     let row = row!(
@@ -272,11 +380,12 @@ async fn local_run_on_custom_storage_finishes() {
     let store = SqliteStore::open(dir.path().join("own.db"))
         .await
         .expect("open my own store");
-    let answer = pocket(&path)
+    let (built, run_id) = pocket(&path)
         .checkpoints(Storage::custom(Arc::new(store)))
-        .run("Hello!")
+        .start("Hello!")
         .await
-        .expect("run on my store");
+        .expect("start on my store");
+    let answer = built.resume(run_id).await.expect("resume to the answer");
     assert!(!answer.trim().is_empty(), "an empty answer: {answer:?}");
 }
 

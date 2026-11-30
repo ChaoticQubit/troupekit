@@ -1,9 +1,9 @@
-use crate::harness::{child, is_role, run_id, Mode, Spend, ANTHROPIC};
+use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
 use crate::row;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
-use troupekit::ToolContext;
 
 const DB: &str = "E2E_DURABLE_DB";
 const MARKER: &str = "E2E_DURABLE_MARKER";
@@ -45,17 +45,13 @@ fn stamp(input: String) -> String {
     input
 }
 
-/// Passes the draft on. With the gate set it first writes the run id to
-/// the out file and the draft to the marker file, then never returns, so
-/// the test kills the worker inside it and knows which run to resume and
-/// which draft the model wrote before the kill.
+/// Passes the draft on. With the gate set it first writes the draft to
+/// the marker file and then never returns, so the test kills the worker
+/// inside it and knows which draft the model wrote before the kill.
 #[tool]
-async fn hold(draft: String, ctx: &ToolContext) -> String {
+async fn hold(draft: String) -> String {
     if let Ok(marker) = std::env::var(MARKER) {
         if std::env::var(GATE).is_ok() {
-            let run_id = ctx.run_id.expect("a graph step runs inside a run");
-            let out = std::env::var(OUT).expect("out path");
-            std::fs::write(out, run_id.to_string()).expect("save the run id");
             std::fs::write(marker, draft.as_bytes()).expect("write the marker");
             std::future::pending::<()>().await;
         }
@@ -211,10 +207,15 @@ async fn durable_worker() {
     let out = PathBuf::from(std::env::var(OUT).expect("out path"));
     let built = pipeline(&db, &spend).build().await.expect("build");
     if first {
-        let _ = built.run_with("the sea").await;
+        let run_id = built.start("the sea").await.expect("start");
+        std::fs::write(&out, run_id.to_string()).expect("save the run id");
+        let _ = built.resume(run_id).await;
         panic!("the gate should have held the run");
     }
-    let run_id = run_id(&std::env::var("E2E_DURABLE_RUN").expect("run id"));
+    let run_id: RunId = std::env::var("E2E_DURABLE_RUN")
+        .expect("run id")
+        .parse()
+        .expect("a run id");
     let answer = built.resume(run_id).await.expect("resume finishes the run");
     std::fs::write(&out, answer.as_str().expect("a text answer")).expect("write the answer");
 }

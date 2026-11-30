@@ -73,6 +73,33 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: "cargo test -p troupekit-e2e --features cipher --locked --test e2e -- --nocapture cipher::"
+      - name: python binding rows
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          target/debug/xtask build-wheel "$RUNNER_TEMP/dist"
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        if: always()
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+        if: always()
+      - name: kotlin binding rows
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -eu
+          cargo build -p troupekit-ffi --release --locked
+          test -f bindings/kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt
+          cd bindings/kotlin
+          ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.contract.RealModelTest
       - name: examples
         id: examples
         if: always()
@@ -95,7 +122,7 @@ jobs:
           ledger="$(target/debug/xtask e2e-ledger)"
           jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
-            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8) spends outside this ledger", results: .}' \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8) and the Python and Kotlin rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
             "$E2E_RESULTS" > e2e-results.json
           jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
           echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"

@@ -1,10 +1,13 @@
 use crate::harness::{nonce, Mode, Online, Spend, ANTHROPIC, GEMINI, OPENAI};
 use crate::row;
+use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use troupekit::context::embed::HashingEmbedder;
+use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
 use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};
-use troupekit::RunOutcome;
+use troupekit::{Progress, RunOutcome};
 
 static VAULT_NONCE: OnceLock<String> = OnceLock::new();
 static VAULT_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -167,6 +170,62 @@ async fn builder_agent_keeps_its_persona() {
     );
 }
 
+/// The typed answer the structured output row asks for.
+#[derive(Debug, Deserialize)]
+struct Capital {
+    capital: String,
+    country: String,
+}
+
+const CAPITAL_TOML: &str = r#"
+name = "geo"
+display_name = "Geo"
+role = "Geography helper."
+goal = "Name a capital and its country."
+instructions = "Answer geography questions with the capital and its country."
+model = "anthropic/claude-haiku-5-5"
+
+[output]
+capital = "string"
+country = "string"
+"#;
+
+#[tokio::test]
+async fn toml_agent_returns_typed_output() {
+    let row = row!(
+        "agent.toml.output",
+        "agents::toml_agent_returns_typed_output",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let outcome = spend
+        .cap(Agent::from_toml(CAPITAL_TOML))
+        .run_with("Which country has Paris as its capital?")
+        .await
+        .expect("typed answer");
+    charge(&row, &outcome);
+    let typed: Capital =
+        serde_json::from_value(outcome.output().clone()).expect("output matches the schema");
+    assert!(typed.country.to_lowercase().contains("france"), "{typed:?}");
+    assert!(typed.capital.to_lowercase().contains("paris"), "{typed:?}");
+}
+
+const LIST_TOML: &str = r#"
+name = "lister"
+display_name = "Lister"
+role = "List maker."
+goal = "List what the user asks for."
+instructions = "List what the user asks for, one item per entry."
+model = "anthropic/claude-haiku-5-5"
+evals = ["min_items(items, 3)"]
+
+[output]
+items = "list"
+"#;
+
 #[tokio::test]
 async fn evals_pass_and_fail_a_run() {
     let row = row!(
@@ -178,27 +237,23 @@ async fn evals_pass_and_fail_a_run() {
         return row.skip();
     }
     let spend = Spend::open().await;
-    let names_ada: troupekit::agent::EvalFn = Arc::new(|out, _args| {
-        if out.to_string().contains("Ada") {
-            Ok(())
-        } else {
-            Err(format!("the greeting does not name Ada: {out}"))
-        }
-    });
     let outcome = spend
-        .cap(
-            greeter()
-                .eval_fn("names_ada", names_ada)
-                .eval("names_ada()"),
-        )
-        .run_with("Hi, I am Ada.")
+        .cap(Agent::from_toml(LIST_TOML))
+        .run_with("List the three primary colors of light.")
         .await
-        .expect("names_ada() passes on a greeting that names Ada");
+        .expect("min_items(items, 3) passes on three colors");
     charge(&row, &outcome);
+    assert!(outcome.output()["items"]
+        .as_array()
+        .is_some_and(|a| a.len() >= 3));
     let strict: troupekit::agent::EvalFn = Arc::new(|_out, _args| Err("never good enough".into()));
     let failed = spend
-        .cap(greeter().eval_fn("strict", strict).eval("strict()"))
-        .run("Hi, I am Ada.")
+        .cap(
+            Agent::from_toml(LIST_TOML)
+                .eval_fn("strict", strict)
+                .eval("strict()"),
+        )
+        .run("List the three primary colors of light.")
         .await;
     assert!(matches!(failed, Err(KitError::Failed { .. })), "{failed:?}");
 }
@@ -281,6 +336,31 @@ async fn knowledge_answers_from_documents() {
 }
 
 #[tokio::test]
+async fn stream_delivers_text_deltas() {
+    let row = row!(
+        "agent.stream",
+        "agents::stream_delivers_text_deltas",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let built = spend.cap(greeter()).build().await.expect("build");
+    let stream = built.stream("Hi, I am Grace.").await.expect("stream");
+    let mut streamed = String::new();
+    while let Some(event) = stream.next().await {
+        if let EventBody::TextDelta { text, .. } = &event.body {
+            streamed.push_str(text);
+        }
+    }
+    let outcome = stream.finish().await.expect("finish");
+    charge(&row, &outcome);
+    assert!(!streamed.is_empty(), "no text delta arrived");
+    assert!(outcome.text().contains("Grace"), "{}", outcome.text());
+}
+
+#[tokio::test]
 async fn tracing_writes_a_trace_file() {
     let row = row!(
         "trace.file",
@@ -355,6 +435,42 @@ async fn inline_law_is_kept_on_the_built_agent() {
     assert_eq!(built.laws().inline(), [law.to_string()]);
 }
 
+#[tokio::test]
+async fn start_then_resume_for_finishes() {
+    let row = row!(
+        "agent.start.resume_for",
+        "agents::start_then_resume_for_finishes",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (built, run_id) = spend
+        .cap(greeter().checkpoints(Storage::sqlite(dir.path().join("runs.db"))))
+        .start("Hi, I am Barbara.")
+        .await
+        .expect("start saves a run");
+    let mut answer = None;
+    for _ in 0..10 {
+        match built
+            .resume_for(run_id, Duration::from_secs(60))
+            .await
+            .expect("window")
+        {
+            Progress::Done(text) => {
+                answer = Some(text);
+                break;
+            }
+            Progress::Pending { .. } => continue,
+            other => panic!("unexpected progress {other:?}"),
+        }
+    }
+    let answer = answer.expect("the run finished within ten windows");
+    assert!(answer.contains("Barbara"), "{answer}");
+}
+
 /// Trims the run input.
 #[tool]
 fn trim_input(input: String) -> String {
@@ -375,7 +491,9 @@ async fn graph_pipeline_runs_step_then_agent() {
     let dir = tempfile::tempdir().expect("temp dir");
     let writer = ANTHROPIC.node(
         Agent::new("writer")
-            .instructions("Reply with the user's text in upper case and nothing else."),
+            .instructions(
+                "You receive the workflow state as JSON. Reply with the value of its \"clean\" key in upper case and nothing else.",
+            ),
     );
     let report = Graph::new("pipeline")
         .step("clean", trim_input)

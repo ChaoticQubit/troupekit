@@ -3,7 +3,7 @@ use crate::row;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use troupekit::agent::{DirSource, PersonaLoader, SimpleIo};
+use troupekit::agent::{PersonaLoader, SimpleIo};
 use troupekit::core::event::{EventBody, PauseReason};
 use troupekit::core::ids::RunId;
 use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
@@ -321,12 +321,12 @@ async fn setup_mistakes_come_back_as_named_errors() {
         "engine::setup_mistakes_come_back_as_named_errors",
         Mode::Offline
     );
-    let persona = troupekit::Agent::new("x")
-        .instructions("i")
-        .model("not a model")
-        .build()
-        .await;
-    let error = persona.expect_err("an agent with a bad model selector never builds");
+    let persona = troupekit::Agent::from_toml(
+        "name = 'x'\ndisplay_name = 'X'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'not a model'\n",
+    )
+    .build()
+    .await;
+    let error = persona.expect_err("a persona with a bad model selector never builds");
     assert!(
         error.to_string().contains("not a model"),
         "the error names the bad selector: {error}"
@@ -340,45 +340,4 @@ async fn setup_mistakes_come_back_as_named_errors() {
         Err(troupekit::host::HostError::NoCheckpoint(id)) => assert_eq!(id, unknown),
         other => panic!("resuming an unknown run is NoCheckpoint: {other:?}"),
     }
-}
-
-const LIBRARIAN: &str = "name = 'librarian'\ndisplay_name = 'Librarian'\nrole = 'Finds books.'\ngoal = 'One short answer.'\ninstructions_file = 'librarian.md'\nmodel = 'anthropic/claude-haiku-5-5'\n\n[output]\ntitle = 'string'\nauthor = 'string'\n";
-
-#[tokio::test]
-async fn persona_directory_reads_instructions_file_and_output() {
-    let _row = row!(
-        "engine.persona.dir",
-        "engine::persona_directory_reads_instructions_file_and_output",
-        Mode::Offline
-    );
-    let dir = tempfile::tempdir().expect("temp dir");
-    std::fs::write(dir.path().join("librarian.toml"), LIBRARIAN).expect("persona");
-    std::fs::write(
-        dir.path().join("librarian.md"),
-        "Suggest one classic novel and its author.\n",
-    )
-    .expect("instructions");
-    let loader = PersonaLoader::new(vec![Arc::new(DirSource::new(dir.path()))]);
-    let persona = loader
-        .load("librarian")
-        .await
-        .expect("load from the folder");
-    assert_eq!(persona.display_name, "Librarian");
-    assert!(
-        persona.instructions.contains("classic novel"),
-        "the instructions file was not read: {:?}",
-        persona.instructions
-    );
-    let schema = persona.output.expect("the [output] table becomes a schema");
-    let text = schema.to_string();
-    assert!(text.contains("title") && text.contains("author"), "{text}");
-    std::fs::remove_file(dir.path().join("librarian.md")).expect("remove the instructions");
-    let missing = loader
-        .load("librarian")
-        .await
-        .expect_err("a missing instructions file is an error");
-    assert!(
-        missing.to_string().contains("librarian.md"),
-        "the error names the missing file: {missing}"
-    );
 }

@@ -30,15 +30,12 @@ async fn encrypted_store_keeps_the_run_unreadable_at_rest() {
         .open()
         .await
         .expect("open the encrypted store");
-    let built = spend
+    let (built, run_id) = spend
         .cap(echo().checkpoints(Storage::custom(Arc::new(store))))
-        .build()
+        .start(format!("Say {word}"))
         .await
-        .expect("build on the encrypted store");
-    let answer = built
-        .run(format!("Say {word}"))
-        .await
-        .expect("run saved to the encrypted store");
+        .expect("start on the encrypted store");
+    let answer = built.resume(run_id).await.expect("resume to the answer");
     assert!(answer.contains(&word), "{answer}");
     drop(built);
     let bytes = std::fs::read(&path).expect("read the file");
