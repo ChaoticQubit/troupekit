@@ -23,7 +23,7 @@ fn member(name: &str, instructions: &str) -> Agent {
 
 Each member is a small agent with one job. None of them has its own limits. That is not an oversight: a graph refuses an agent that brings its own limits or ledger, so the team's cap is never quietly replaced by a member's.
 
-`max_tokens(500)` matters more here than it looks. Every model call is checked against an estimate of its cost, and the estimate counts the full `max_tokens` of output. A team with the default of 4 096 would hit a small cap after a single step.
+`max_tokens(500)` matters more here than it looks. Every model call is checked against an estimate of its cost, and the estimate counts the full `max_tokens` of output. With the default of 4 096, one call's estimate is 2 048 millionths of a dollar, so this team would stop at its cap before its first call.
 
 ## The team
 

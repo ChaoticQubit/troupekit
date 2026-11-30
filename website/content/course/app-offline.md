@@ -1,6 +1,6 @@
 ---
 title: Build an offline assistant
-description: A help assistant whose model runs on the device through llama.cpp, kept private so no request can reach a cloud model; the Swift and Kotlin bindings add the on-device models that Apple and Android ship.
+description: A help assistant whose model runs on the device through llama.cpp, kept private so no request can reach a cloud model; the Swift and Kotlin bindings add Apple Foundation Models and LiteRT-LM models on Android.
 ---
 
 # Build an offline assistant
@@ -10,7 +10,7 @@ Every application so far sent its prompts to a hosted model. Sometimes that is n
 This lesson builds a help assistant whose model runs on the same machine as the program. Search happens in plain Rust, the answer comes from a GGUF model through llama.cpp, and the agent is marked private, so troupekit refuses any setup that would send its text to a cloud model.
 
 > [!NOTE]
-> This lesson runs with llama.cpp on a desktop or server. Since 0.4, troupekit can also be called from Swift, Kotlin and Python, and the Swift and Kotlin bindings can use the on-device models that Apple and Android ship. The shape of this program stays the same; the model behind it changes.
+> This lesson runs with llama.cpp on a desktop or server. Since 0.4, troupekit can also be called from Swift, Kotlin and Python. The Swift binding can use Apple Foundation Models through `AppleFoundationModel`, and the Kotlin binding a LiteRT-LM model file on Android through `OnDeviceModel`. The bindings are built from source; there is no SPM, Maven or PyPI package yet. The shape of this program stays the same; the model behind it changes.
 
 ## Be honest about the model
 
@@ -56,7 +56,7 @@ There is no `.model(..)` here, only `.local(..)`, which makes the agent local on
 
 `.private(true)` is the promise. A private agent's model requests stay on the device, even on fallback, and `build` refuses a private agent that would send text to a cloud model another way. If you later give this agent a cloud knowledge embedder, or a judge eval that names a cloud model, the program fails at `build` instead of leaking. A cloud `.model(..)` added next to `.local(..)` is never planned for a private agent.
 
-One warning that belongs in every private app: `.private(true)` covers model requests, not tools. A web or HTTP tool still sends whatever the model puts in its arguments. This assistant has no network tools, and yours should not either.
+`.private(true)` covers tools too, as far as troupekit can see them: `build` refuses a private agent with `web_fetch`, `web_search`, an HTTP tool, a hosted tool, or any tool that reports `uses_network`. A tool you write counts as local unless it reports that, so a function of yours that calls the network still sends whatever the model puts in its arguments. This assistant has no network tools, and yours should not either.
 
 ## Try it
 

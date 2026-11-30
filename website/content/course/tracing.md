@@ -31,7 +31,7 @@ let agent = Agent::new("stock")
 
 `.tracing(true)` records every category. Without `.trace_file(..)`, spans go to `./traces/<name>-<trace id>.jsonl`; here we pick the file, in the temp folder, so the example leaves nothing in your working directory.
 
-By default a span records sizes, not text. The trace knows how many bytes a prompt had, not what it said, so turning tracing on does not write your users' messages to disk. Add `.trace_content(true)` when you need the text itself while debugging. The model's API key is scrubbed either way, but no other secret in the text is: with `.trace_content(true)`, a password a user types into a message is written to the trace as is. Treat a content trace as sensitive data.
+By default a span records sizes, not text. The trace knows how many bytes a prompt had, not what it said, so turning tracing on does not write your users' messages to disk. Add `.trace_content(true)` when you need the text itself while debugging. The model's API key is scrubbed either way when `.api_key(..)` or the vendor's environment variable supplies it. A key that only a custom `.model_client(..)` holds is not scrubbed, and neither is any other secret in the text: with `.trace_content(true)`, a password a user types into a message is written to the trace as is. Treat a content trace as sensitive data.
 
 ## Reading the file
 
