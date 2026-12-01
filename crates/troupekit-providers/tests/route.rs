@@ -914,10 +914,50 @@ async fn a_failed_remote_call_before_a_fallback_is_charged_and_billed() {
 }
 
 #[tokio::test]
-async fn failed_calls_without_usage_or_on_device_charge_nothing() {
+async fn a_failed_remote_call_is_charged_its_bound_and_every_allowed_search() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
     let ledger = Arc::new(RecordingLedger::default());
     let (local, _) = scripted("local", vec![]);
     let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let searched = Price {
+        search_usd_micros: 10_000,
+        ..price(1_000_000, 2_000_000)
+    };
+    let model = RoutedModel::builder(pair_policy("[fallback]\non_error = false\n"))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, searched)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let mut r = req();
+    r.tools.push(ToolSpec {
+        name: "web_search".into(),
+        description: String::new(),
+        schema: serde_json::json!({}),
+        hosted: Some(HostedTool::WebSearch { max_uses: 2 }),
+    });
+    let failed = model.complete_billed(&r).await.unwrap_err();
+    let tokens = Usage {
+        input_tokens: r.max_input_tokens(),
+        output_tokens: u64::from(r.max_tokens),
+        cost_usd_micros: 0,
+    };
+    let want = searched.cost_usd_micros(&tokens) + 2 * 10_000;
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (tokens.input_tokens, tokens.output_tokens),
+        "a failed call of a model that reports no usage was billed nothing"
+    );
+    assert_eq!(failed.usage.cost_usd_micros, want, "the search fees were dropped");
+    assert_eq!(ledger.costs(), [want]);
+}
+
+#[tokio::test]
+async fn failed_calls_without_usage_or_on_device_charge_nothing() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
     let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
     let failed = model.complete_billed(&req()).await.unwrap_err();
     assert_eq!(failed.usage, Usage::default());
@@ -1418,8 +1458,8 @@ async fn a_reply_carries_the_cost_of_the_target_that_served_it() {
         "cloud",
         vec![
             Step::Reply(0),
-            Step::Fail(ProviderErrorKind::Server),
-            Step::Fail(ProviderErrorKind::Server),
+            Step::Fail(ProviderErrorKind::RateLimited),
+            Step::Fail(ProviderErrorKind::RateLimited),
         ],
     );
     let model = priced(local, cloud);

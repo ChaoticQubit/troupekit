@@ -368,8 +368,21 @@ impl MeteredModel {
         reply
     }
 
-    fn priced_failure(&self, mut failed: FailedCall) -> FailedCall {
-        failed.usage.cost_usd_micros = self.price.cost_usd_micros(&failed.usage);
+    /// Prices a failed call at this price: its tokens and, when the call
+    /// reached the provider (it carries usage), the fee of every hosted
+    /// web search `req` allows, since no reply says how many ran.
+    /// Input: the request and the failed call. Output: the priced call.
+    fn priced_failure(&self, req: &CompletionRequest, mut failed: FailedCall) -> FailedCall {
+        let fees = if failed.usage == Usage::default() {
+            0
+        } else {
+            req.max_web_searches()
+                .saturating_mul(self.price.search_usd_micros)
+        };
+        failed.usage.cost_usd_micros = self
+            .price
+            .cost_usd_micros(&failed.usage)
+            .saturating_add(fees);
         failed
     }
 }
@@ -414,7 +427,7 @@ impl Model for MeteredModel {
             .complete_billed(req)
             .await
             .map(|reply| self.priced(reply))
-            .map_err(|failed| self.priced_failure(failed))
+            .map_err(|failed| self.priced_failure(req, failed))
     }
 
     async fn stream_billed(
@@ -426,6 +439,6 @@ impl Model for MeteredModel {
             .stream_billed(req, on_delta)
             .await
             .map(|reply| self.priced(reply))
-            .map_err(|failed| self.priced_failure(failed))
+            .map_err(|failed| self.priced_failure(req, failed))
     }
 }

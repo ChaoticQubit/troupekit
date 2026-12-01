@@ -10,7 +10,7 @@ use troupekit_providers::request::{CompletionRequest, CompletionResponse, Delta}
 use troupekit_providers::route::{
     DeviceState, NetworkState, RouteError, RoutePolicy, RouteTags, RoutedModel,
 };
-use troupekit_providers::{Model, Price};
+use troupekit_providers::{FailedCall, Model, Price};
 
 const LOCAL: &str = "local";
 const CLOUD: &str = "cloud";
@@ -240,6 +240,25 @@ impl Model for Unreachable {
         _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
         Err(unreachable_call())
+    }
+
+    /// Fails like `complete`, billed nothing, since no request is sent.
+    /// Output: the failed call with zero usage.
+    async fn complete_billed(
+        &self,
+        _req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(FailedCall::from(unreachable_call()))
+    }
+
+    /// Fails like `stream`, billed nothing, since no request is sent.
+    /// Output: the failed call with zero usage.
+    async fn stream_billed(
+        &self,
+        _req: &CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(FailedCall::from(unreachable_call()))
     }
 }
 
