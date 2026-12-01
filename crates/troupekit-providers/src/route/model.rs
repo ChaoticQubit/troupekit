@@ -63,9 +63,10 @@ struct Shared {
 /// see it. When the ledger keeps holds, `stored` names the hold in the
 /// store, which other processes on the store see: `charge` hands it to
 /// the parked spend, which releases it once written, and `release` ends
-/// it for a call that spent nothing. A stored hold dropped any other way
-/// lasts until the store expires it. Otherwise `amount` is held in this
-/// process, and dropping releases it.
+/// it for a call that spent nothing. A stored hold dropped any other way,
+/// as by a cancelled call, is released by a spawned task, and the store
+/// expires it after a crash or a failed release. Otherwise `amount` is
+/// held in this process, and dropping releases it.
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
@@ -97,7 +98,26 @@ async fn release_hold(shared: &Shared, id: u64) {
 }
 
 impl Drop for Reservation<'_> {
+    /// Releases the in-process amount, and a store hold that `charge` or
+    /// `release` did not take, such as a cancelled call's: the release is
+    /// spawned on the current runtime, best effort. Without a runtime, or
+    /// when that release fails, the store expires the hold. Output: none.
     fn drop(&mut self) {
+        if let Some(id) = self.stored.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let ledger = Arc::clone(&self.shared.ledger);
+                runtime.spawn(async move {
+                    if ledger.release(id).await.is_err() {
+                        trace!(
+                            Trace::Laws,
+                            "law.check",
+                            law = "route_hold_released",
+                            held = false,
+                        );
+                    }
+                });
+            }
+        }
         let mut reserved = self
             .shared
             .reserved

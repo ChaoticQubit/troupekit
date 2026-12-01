@@ -300,3 +300,62 @@ async fn two_store_handles_cannot_both_start_the_last_cloud_call() {
     assert_eq!(running.await.unwrap(), "paid");
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_cancelled_cloud_call_gives_its_cap_room_back() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel.db");
+    let model = Arc::new(GatedModel {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let capped = troupekit_providers::route::RoutePolicy::parse(
+        "route.toml",
+        "name = \"office\"\n[budget]\ncloud_usd_per_day = 0.0001\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap());
+    let agent = troupekit::Agent::new("router")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .price(paid)
+        .retries(0)
+        .route(capped)
+        .ledger(store)
+        .build()
+        .await
+        .unwrap();
+    let mut cancelled = Box::pin(agent.run("hi"));
+    tokio::select! {
+        done = &mut cancelled => panic!("the run ended with the gate shut: {done:?}"),
+        () = model.entered.notified() => {}
+    }
+    drop(cancelled);
+    model.gate.add_permits(16);
+    let mut answer = None;
+    for _ in 0..100 {
+        match agent.run("hi").await {
+            Ok(text) => {
+                answer = Some(text);
+                break;
+            }
+            Err(e) => {
+                assert!(e.to_string().contains("in-flight"), "{e}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+    assert_eq!(
+        answer.as_deref(),
+        Some("paid"),
+        "the cancelled call still holds the day's cloud room"
+    );
+}
