@@ -1068,6 +1068,7 @@ mod split {
     struct Rig {
         io: SimpleGraphIo,
         seen: Arc<Mutex<Vec<u64>>>,
+        tool_caps: Arc<Mutex<Vec<Option<u64>>>>,
     }
 
     impl Rig {
@@ -1099,6 +1100,14 @@ mod split {
         tools
             .register(gates.tool("s", |_| ToolOutput::text("seeded")))
             .unwrap();
+        let tool_caps = Arc::new(Mutex::new(Vec::new()));
+        let caps = tool_caps.clone();
+        tools
+            .register(troupekit_graph::testing::FnTool::new("t", move |_, ctx| {
+                caps.lock().unwrap().push(ctx.max_usd_micros);
+                async { Ok(ToolOutput::text("tooled")) }
+            }))
+            .unwrap();
         let agent = SimpleIo::new(tools).with_model("fake/m", Arc::new(model), PRICE);
         let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
             "test",
@@ -1107,6 +1116,7 @@ mod split {
         Rig {
             io: SimpleGraphIo::new(Arc::new(agent), personas),
             seen,
+            tool_caps,
         }
     }
 
@@ -1338,6 +1348,22 @@ mod split {
             run.usage().cost_usd_micros <= budget,
             "spent {} of {budget}",
             run.usage().cost_usd_micros
+        );
+    }
+
+    #[tokio::test]
+    async fn even_split_tool_branch_never_takes_an_agent_share() {
+        let text = "name = 'mix'\nstart = 's'\n[state]\nseed = 'string'\na = 'string'\nx = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Go.'\nwrites = 'a'\n[[nodes]]\nid = 't'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 't'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 't'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+        assert_eq!(
+            Flow::parse("test/mix.toml", text).unwrap().budget_split(),
+            BudgetSplit::Even
+        );
+        let (rig, _, _) = run_flow(text, Map::new(), cap(1_000_000)).await;
+        let caps = rig.tool_caps.lock().unwrap().clone();
+        assert_eq!(
+            caps,
+            [Some(0)],
+            "the agent branch holds the whole free budget, so the tool beside it gets none"
         );
     }
 
