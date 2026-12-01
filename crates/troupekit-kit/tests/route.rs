@@ -73,6 +73,28 @@ async fn route_file_reads_and_bounds_the_policy() {
     assert!(err.to_string().contains("colour"), "{err}");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_named_pipe_route_file_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("route.toml");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tx.send(runtime.block_on(config_error(echo().route_file(&fifo))))
+            .unwrap();
+    });
+    let text = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("build blocked on a named pipe route file");
+    assert!(text.contains("is not a regular file"), "{text}");
+}
+
 #[cfg(feature = "knowledge")]
 #[tokio::test]
 async fn private_agent_refuses_cloud_embedder() {

@@ -1,6 +1,7 @@
 use crate::agent::Agent;
 use crate::error::KitError;
 use crate::graph::Graph;
+use crate::laws::open_nonblocking;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,10 +40,18 @@ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     }
 }
 
+/// Reads and parses the route policy file at `path`: a regular file of at
+/// most `RoutePolicy::MAX_BYTES`, opened without waiting on a named pipe.
+/// Input: the owner for errors and the path. Output: the policy or the
+/// reason it was refused.
 fn read_policy(owner: &str, path: &Path) -> Result<RoutePolicy, KitError> {
     let shown = path.display().to_string();
     let fail = |m: String| KitError::config(owner, format!("route file `{shown}` {m}"));
-    let file = std::fs::File::open(path).map_err(|e| fail(format!("cannot be read: {e}")))?;
+    let file = open_nonblocking(path).map_err(|e| fail(format!("cannot be read: {e}")))?;
+    let meta = file.metadata().map_err(|e| fail(format!("cannot be read: {e}")))?;
+    if !meta.is_file() {
+        return Err(fail("is not a regular file".into()));
+    }
     let limit = u64::try_from(RoutePolicy::MAX_BYTES).expect("64 KiB fits in u64");
     let mut text = String::new();
     file.take(limit + 1)
