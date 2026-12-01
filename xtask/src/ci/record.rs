@@ -10,7 +10,7 @@
 //! Every file is named `slug(test name)` plus its extension, the same key
 //! `recordings-index` joins on.
 //!
-//! The cast header captures no environment variable, a command that
+//! The cast header captures only TERM, a command that
 //! dumps the environment is refused, and a cast is rendered to video only
 //! after `scan-secrets` finds no secret in it; a cast that fails the scan
 //! stays on disk unrendered, so the upload scan fails the job.
@@ -158,7 +158,7 @@ pub fn record(out: &Path, name: &str, command: &[String]) -> Result<u8, String> 
     .map(|a| quote(&a))
     .collect();
     let ran = Command::new("asciinema")
-        .args(["rec", "--headless", "--overwrite", "--capture-env="])
+        .args(["rec", "--headless", "--overwrite", "--capture-env=TERM"])
         .args(["--window-size", WINDOW])
         .args(["--title", name, "--command", &inner.join(" ")])
         .arg(&cast)
