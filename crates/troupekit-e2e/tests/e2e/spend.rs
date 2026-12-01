@@ -415,12 +415,12 @@ async fn estimate_counts_every_allowed_web_search() {
     let spend = Spend::open().await;
     let user = nonce("search");
     let cap = Limits {
-        call: Some(5_000),
+        call: Some(25_000),
         ..user_cap(&spend, &user, 100_000)
     };
     let searching = troupekit::tools::tool::hosted(
         web_search.into_arc(),
-        troupekit::core::tool::HostedTool::WebSearch { max_uses: 1 },
+        troupekit::core::tool::HostedTool::WebSearch { max_uses: 3 },
     );
     let result = capped(&spend, cap, 200)
         .tool_arc(searching)
@@ -429,7 +429,7 @@ async fn estimate_counts_every_allowed_web_search() {
     assert_eq!(
         paused_on(&result),
         "call",
-        "one allowed search at 0.01 USD must not fit a 5000 micro-USD call cap: {result:?}"
+        "three allowed searches at 0.01 USD each must not fit a 25000 micro-USD call cap, two would: {result:?}"
     );
     assert_eq!(
         spend.ledger.period_total(&user).await.expect("read"),

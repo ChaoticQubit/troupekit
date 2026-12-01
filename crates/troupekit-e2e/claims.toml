@@ -319,6 +319,7 @@ claims = ["A17"]
 [[test]]
 name = "agents::start_then_resume_for_finishes"
 claims = ["D1"]
+partial = ["D1"]
 
 [[test]]
 name = "agents::graph_pipeline_runs_step_then_agent"
