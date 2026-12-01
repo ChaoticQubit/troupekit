@@ -308,6 +308,26 @@ impl AgentRun {
         self.host_failed
     }
 
+    /// Returns true while a call's cost is not yet in the ledger: the
+    /// next `step` records it before anything else, even on a run that is
+    /// done, failed or paused. A restored checkpoint keeps it.
+    pub fn owes(&self) -> bool {
+        !self.unrecorded.is_empty()
+    }
+
+    /// Records the cost this run still owes and nothing else: no model or
+    /// tool call. For a caller holding a run it will not step again, such
+    /// as a failed graph's agent node or a run past its retry cap. A run
+    /// that owed takes the next step, so a caller saves it as such.
+    /// Output: the first ledger failure, with the rest still owed.
+    pub async fn settle_owed(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+        if !self.owes() {
+            return Ok(());
+        }
+        self.steps += 1;
+        self.settle(io).await
+    }
+
     /// Returns the run's id.
     /// Every event and checkpoint of the run carries it.
     /// It never changes.
@@ -414,10 +434,12 @@ impl AgentRun {
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
         if !self.unrecorded.is_empty() {
             if let Err(e) = self.settle(io).await {
+                self.steps += 1;
                 self.retries = self.retries.saturating_add(1);
                 return unrecorded_retry(&e);
             }
             if let Some(outcome) = self.finished_outcome() {
+                self.steps += 1;
                 self.emit_finish(io, &outcome);
                 return outcome;
             }

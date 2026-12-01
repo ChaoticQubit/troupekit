@@ -403,33 +403,58 @@ impl HttpModel {
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
         let mut fold = Fold::new();
-        let read: Result<(), ProviderError> = async {
+        let read: Result<(), StreamError> = async {
             let mut received = 0usize;
-            while let Some(chunk) = reply.body.chunk().await? {
+            while let Some(chunk) = reply.body.chunk().await.map_err(StreamError::local)? {
                 received += chunk.len();
                 stats.reply_bytes = received;
                 if received > MAX_REPLY_BYTES {
-                    return Err(decode_error("reply stream is too large"));
+                    return Err(StreamError::local(decode_error("reply stream is too large")));
                 }
-                apply(parser.push(&chunk)?, &mut decoder, &mut fold, on_delta)?;
+                let events = parser.push(&chunk).map_err(StreamError::local)?;
+                apply(events, &mut decoder, &mut fold, on_delta)?;
             }
-            apply(parser.finish()?, &mut decoder, &mut fold, on_delta)
+            let events = parser.finish().map_err(StreamError::local)?;
+            apply(events, &mut decoder, &mut fold, on_delta)
         }
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => whole(req, fold.usage()),
-            Err(error) if declared(error) => fold.usage(),
+            Err(StreamError { declared: true, .. }) => fold.usage(),
             _ => cut_off(req, fold.usage()),
         };
-        read.and_then(|()| fold.finish())
+        read.map_err(|e| e.error)
+            .and_then(|()| fold.finish())
             .map_err(|error| FailedCall { error, usage })
     }
 }
 
-/// Reports whether `error` is one the provider declared in its reply,
-/// such as an overloaded or rate-limit error event, rather than a cut,
-/// stall or unreadable reply. A declared error keeps the usage the reply
-/// reported. Output: true for a declared error.
+/// An error that ended an accepted stream. `declared` is true only for an
+/// error the provider declared in the reply, decoded by `Decoder::sse`;
+/// a transport, chunk, SSE parser or fold error is local and bills the
+/// cut-off bound.
+struct StreamError {
+    error: ProviderError,
+    declared: bool,
+}
+
+impl StreamError {
+    /// Wraps an error that did not come from the provider's reply.
+    /// Input: the error. Output: a local stream error.
+    fn local(error: impl Into<ProviderError>) -> StreamError {
+        StreamError {
+            error: error.into(),
+            declared: false,
+        }
+    }
+}
+
+/// Reports whether `error`, decoded from the provider's reply by
+/// `wire::decode_body` or `Decoder::sse`, is one the provider declared,
+/// such as an overloaded or rate-limit error event. Call it only on
+/// errors of that origin: the same kinds from a transport or a parser
+/// are local. A declared error keeps the usage the reply reported.
+/// Output: true for a declared error.
 fn declared(error: &ProviderError) -> bool {
     matches!(
         error.kind,
@@ -479,10 +504,14 @@ fn apply(
     decoder: &mut Decoder,
     fold: &mut Fold,
     on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-) -> Result<(), ProviderError> {
+) -> Result<(), StreamError> {
     for event in &events {
-        for delta in decoder.sse(event)? {
-            fold.push(&delta)?;
+        let deltas = decoder.sse(event).map_err(|error| StreamError {
+            declared: declared(&error),
+            error,
+        })?;
+        for delta in deltas {
+            fold.push(&delta).map_err(StreamError::local)?;
             on_delta(&delta);
         }
     }

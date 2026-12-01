@@ -35,6 +35,14 @@ pub struct CompletionRequest {
     pub output_schema: Option<Value>,
 }
 
+/// Whether `media_type` names an image: `image/` (any case) followed by
+/// a subtype. Input: the media type. Output: true for an image type.
+fn is_image_type(media_type: &str) -> bool {
+    media_type
+        .split_once('/')
+        .is_some_and(|(kind, sub)| kind.eq_ignore_ascii_case("image") && !sub.trim().is_empty())
+}
+
 impl CompletionRequest {
     /// Builds a request holding one user message with `text`, capped at
     /// `max_tokens` output tokens. Every other field starts empty.
@@ -99,7 +107,9 @@ impl CompletionRequest {
 
     /// Checks the request before any protocol encodes it.
     /// Returns `BadRequest` for no messages, a zero token cap, a temperature
-    /// outside 0 to 2, or a blank or repeated tool name.
+    /// outside 0 to 2, a blank or repeated tool name, or a media part sent
+    /// by URL whose type is not `image/*`, since `max_input_tokens` bounds
+    /// such a part only as an image.
     pub fn validate(&self) -> Result<(), ProviderError> {
         if self.messages.is_empty() {
             return Err(bad_request("request has no messages"));
@@ -110,6 +120,19 @@ impl CompletionRequest {
         if let Some(t) = self.temperature {
             if !(0.0..=2.0).contains(&t) {
                 return Err(bad_request("temperature must be between 0 and 2"));
+            }
+        }
+        for part in self.messages.iter().flat_map(|m| &m.parts) {
+            if let ContentPart::Image {
+                media_type,
+                source: MediaSource::Url { .. },
+            } = part
+            {
+                if !is_image_type(media_type) {
+                    return Err(bad_request(format!(
+                        "media type {media_type:?} sent by URL is not an image"
+                    )));
+                }
             }
         }
         let mut names = HashSet::new();

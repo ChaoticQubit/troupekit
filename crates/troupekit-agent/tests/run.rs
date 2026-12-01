@@ -2118,3 +2118,73 @@ async fn a_failed_record_keeps_the_hold_and_the_cost_until_recorded() {
     assert_eq!(ledger.total("u9"), cost);
     assert_eq!(ledger.holds(), 0, "the hold ends once the cost is recorded");
 }
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct DownLedger {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl UsageLedger for DownLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// Every step that only retries the ledger record advances the run's
+/// step, so a host saving after each step never saves one step twice.
+#[tokio::test]
+async fn a_step_that_only_retries_the_record_saves_as_the_next_step() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:7".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let mut last = run.checkpoint().step;
+    for _ in 0..3 {
+        let out = run.step(&s.io).await;
+        assert!(!matches!(out, StepOutcome::Done(_)), "{out:?}");
+        let step = run.checkpoint().step;
+        assert_eq!(step, last + 1, "each step saves as the next step: {out:?}");
+        last = step;
+    }
+    assert!(run.owes());
+    ledger.down.store(false, Ordering::SeqCst);
+    for turn in 0.. {
+        assert!(turn < 10, "the run ends within ten steps");
+        let out = run.step(&s.io).await;
+        let step = run.checkpoint().step;
+        assert_eq!(step, last + 1, "each step saves as the next step: {out:?}");
+        last = step;
+        if out != StepOutcome::Continue {
+            assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+            break;
+        }
+    }
+    assert!(!run.owes());
+    assert!(ledger.period_total("goal:7").await.unwrap() > 0);
+}
