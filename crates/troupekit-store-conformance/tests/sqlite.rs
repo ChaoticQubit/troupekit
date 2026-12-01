@@ -99,7 +99,7 @@ impl Opened for SqliteFile {
             lines.push(
                 stdout
                     .lines()
-                    .filter_map(|l| l.strip_prefix(PEER_LINE))
+                    .filter_map(|l| l.split_once(PEER_LINE).map(|(_, rest)| rest))
                     .map(str::to_string)
                     .collect(),
             );
