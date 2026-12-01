@@ -283,11 +283,13 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
 }
 
 /// Returns the run id of the agent run that run `parent` makes at agent
-/// node `node` in step `step` with agent count `nth`. A restore makes the
-/// same id again, so a kept write of that agent still matches it, and a
-/// step that `restore_dropping_kept` moves on makes a new one.
-fn agent_id(parent: RunId, node: &str, step: u64, nth: u64) -> RunId {
-    RunId::derived(parent, &format!("{node}:agent:{step}:{nth}"))
+/// node `node` with agent count `nth`. The id does not depend on the step,
+/// so a restore makes the same id again even after an edit, a budget
+/// raise or a stop moved the step on, and a kept write of that agent still
+/// matches it; `restore_dropping_kept` skips the count ahead, so the re-run
+/// makes a new one.
+fn agent_id(parent: RunId, node: &str, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:agent:{nth}"))
 }
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
@@ -1577,6 +1579,10 @@ impl GraphRun {
                 .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many child runs")))?;
             run.gone = std::mem::take(&mut run.made);
         }
+        run.agents = run
+            .agents
+            .checked_add(CHILD_STRIDE)
+            .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many agent runs")))?;
         let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
@@ -1660,6 +1666,11 @@ impl GraphRun {
                         .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many child runs")))?;
                     child.gone = std::mem::take(&mut child.made);
                 }
+                let id = child.run_id;
+                child.agents = child
+                    .agents
+                    .checked_add(CHILD_STRIDE)
+                    .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many agent runs")))?;
                 if let Some(r) = child.reserve.as_mut().filter(|r| r.step == next) {
                     r.step += 1;
                 }
@@ -2941,12 +2952,7 @@ impl GraphRun {
                             }
                         }
                         .map_err(|e| fail(e.to_string()))?
-                        .with_run_id(agent_id(
-                            self.run_id,
-                            &node.id,
-                            self.steps,
-                            self.agents,
-                        ));
+                        .with_run_id(agent_id(self.run_id, &node.id, self.agents));
                         self.agents = self
                             .agents
                             .checked_add(1)
@@ -3277,8 +3283,9 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// How far `restore_dropping_kept` moves the child count, so every child
-/// id the next step makes is new: far more children than one step makes.
+/// How far `restore_dropping_kept` moves the child and agent counts, so
+/// every child and agent id the next step makes is new: far more than one
+/// step makes.
 const CHILD_STRIDE: u64 = 1 << 32;
 
 /// The `below` bound that drops every kept write of a run: `i64::MAX`,

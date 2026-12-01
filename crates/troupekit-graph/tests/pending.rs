@@ -1610,3 +1610,79 @@ async fn dropped_kept_results_two_subflows_deep_count_each_call_once() {
         "the dropped judge call counts once"
     );
 }
+
+/// An agent made in the step that crashed keeps its id across a budget
+/// raise between the restore and the next step, which moves the step on:
+/// the kept write still matches and no model call is paid again.
+#[tokio::test]
+async fn agent_made_in_the_crashed_step_survives_a_budget_raise_before_the_re_run() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let workflow = Workflow::parse("test/solo.toml", AGENT_START).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let id = run.run_id();
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 1, 0), "the agent's finished write is kept");
+    let calls = model.calls();
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.raise_budget(Limits::default()).unwrap();
+    let mut run = restart(&store, &run).await;
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert_eq!(model.calls(), calls, "the restore pays no model call again");
+}
+
+fn run_ids(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                match x.as_str() {
+                    Some(id) if k == "run_id" => out.push(id.to_string()),
+                    _ => run_ids(x, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| run_ids(x, out)),
+        _ => {}
+    }
+}
+
+/// After `restore_dropping_kept` the re-run agent gets a new id, never the
+/// id of the agent whose kept result was dropped.
+#[tokio::test]
+async fn a_re_run_after_dropping_kept_makes_a_new_agent_id() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let workflow = Workflow::parse("test/solo.toml", AGENT_START).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let id = run.run_id();
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 1, 0), "the agent's finished write is kept");
+    drop(run);
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["a".to_string()]);
+    let mut run = restart(&store, &run).await;
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 2, 0), "the re-run agent's write is kept");
+    let mut first = Vec::new();
+    run_ids(store.take(id, 1, 0).write(), &mut first);
+    let mut again = Vec::new();
+    run_ids(store.take(id, 2, 0).write(), &mut again);
+    let graph = id.to_string();
+    first.retain(|r| *r != graph);
+    again.retain(|r| *r != graph);
+    assert!(!first.is_empty() && !again.is_empty(), "{first:?} {again:?}");
+    assert!(
+        first.iter().all(|r| !again.contains(r)),
+        "the re-run agent reuses the dropped agent's id: {first:?} {again:?}"
+    );
+}
