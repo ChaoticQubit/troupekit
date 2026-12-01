@@ -12,6 +12,7 @@ use troupekit_core::tool::{HostedTool, ToolSpec};
 /// replayed call and new for every other; `max_usd_micros` caps the call's
 /// spend; `ledger` and `ledger_keys` name the caller's ledger and keys.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ToolContext {
     pub run_id: Option<RunId>,
     pub idempotency_key: Option<String>,
@@ -58,6 +59,7 @@ impl ToolContext {
 /// the caller adds to its own; `recorded_keys` are caller keys the tool
 /// already recorded that spend under in the caller's ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,

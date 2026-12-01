@@ -142,13 +142,7 @@ mod tests {
             tokio::task::yield_now().await;
             Ok(ToolOutput::text(format!("{:?}", ctx.run_id.is_some())))
         });
-        let ctx = ToolContext {
-            run_id: Some(RunId::new()),
-            idempotency_key: None,
-            max_usd_micros: None,
-            ledger: None,
-            ledger_keys: Vec::new(),
-        };
+        let ctx = ToolContext::for_call(RunId::new(), 0, 0);
         assert_eq!(
             tool.call(json!({"city":"x"}), &ctx).await.unwrap().content,
             "true"
