@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use troupekit_core::clock::{Clock, FixedClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::secret::Secret;
-use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, START_MS};
+use troupekit_store_conformance::{
+    run, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, START_MS,
+};
 use troupekit_store_postgres::PgStore;
 
 /// Opens fresh schemas on the server at `url`.
@@ -31,8 +33,16 @@ struct PgSchema {
 /// Returns a schema name no other case or run uses.
 fn fresh_schema() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    format!("c_{}_{}_{}", std::process::id(), nanos, N.fetch_add(1, Ordering::Relaxed))
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "c_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[async_trait]
@@ -107,7 +117,11 @@ async fn postgres_backend_passes_the_suite() {
                 std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
                 "TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
             );
-            writeln!(std::io::stderr(), "SKIP postgres_backend_passes_the_suite: TROUPEKIT_PG_URL is not set").unwrap();
+            writeln!(
+                std::io::stderr(),
+                "SKIP postgres_backend_passes_the_suite: TROUPEKIT_PG_URL is not set"
+            )
+            .unwrap();
             return;
         }
     };

@@ -27,7 +27,10 @@ fn lock_order<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
 /// on a key holds this lock until commit, so the spent total and the live
 /// holds a cap check reads cannot change before the hold is written.
 async fn lock_keys(tx: &Transaction<'_>, s: &str, keys: &[&str]) -> Result<(), CoreError> {
-    assert!(keys.windows(2).all(|w| w[0] < w[1]), "keys come in lock order");
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "keys come in lock order"
+    );
     for key in keys {
         tx.execute_typed(
             &format!(
@@ -86,7 +89,12 @@ async fn held_in(tx: &Transaction<'_>, s: &str, key: &str, now_ms: i64) -> Resul
 
 /// Adds `usage` to the total of the locked `key`. Postgres refuses a total
 /// past `i64::MAX` with SQLSTATE 22003, which rolls the whole step back.
-async fn add_usage(tx: &Transaction<'_>, s: &str, key: &str, usage: Usage) -> Result<(), CoreError> {
+async fn add_usage(
+    tx: &Transaction<'_>,
+    s: &str,
+    key: &str,
+    usage: Usage,
+) -> Result<(), CoreError> {
     let input = to_sql_int("input_tokens", usage.input_tokens)?;
     let output = to_sql_int("output_tokens", usage.output_tokens)?;
     let cost = to_sql_int("cost_usd_micros", usage.cost_usd_micros)?;
@@ -116,7 +124,11 @@ impl PgStore {
     /// Output: `Ok(Ok(id))` when held, `Ok(Err(i))` with the index of the
     /// first cap it would cross, which map onto `Hold::Held` and
     /// `Hold::Crossed` of the 0.4 ledger trait.
-    pub async fn try_hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Result<u64, usize>, CoreError> {
+    pub async fn try_hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<Result<u64, usize>, CoreError> {
         if amount == 0 {
             return Err(CoreError::Store("a hold amount must be above zero".into()));
         }
@@ -124,11 +136,13 @@ impl PgStore {
         let s = self.schema();
         let keys = lock_order(caps.iter().map(|(k, _)| *k));
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let now = self.now_in(&tx).await?;
-        let expires_at_ms = now
-            .checked_add(self.hold_ms())
-            .ok_or_else(|| CoreError::Store(format!("hold of {} ms overflows the clock", self.hold_ms())))?;
+        let expires_at_ms = now.checked_add(self.hold_ms()).ok_or_else(|| {
+            CoreError::Store(format!("hold of {} ms overflows the clock", self.hold_ms()))
+        })?;
         assert!(expires_at_ms > now, "a hold outlives its admission");
         lock_keys(&tx, s, &keys).await?;
         tx.execute_typed(
@@ -168,7 +182,10 @@ impl PgStore {
             .map_err(pg)?;
         }
         for key in &keys {
-            assert!(held_in(&tx, s, key, now).await? >= amount, "the hold counts");
+            assert!(
+                held_in(&tx, s, key, now).await? >= amount,
+                "the hold counts"
+            );
         }
         tx.commit().await.map_err(pg)?;
         Ok(Ok(from_sql_int("hold id", id)?))
@@ -178,7 +195,9 @@ impl PgStore {
     /// by the database clock. Read only.
     pub async fn held_total(&self, key: &str) -> Result<u64, CoreError> {
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, true).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, true)
+            .await?;
         let now = self.now_in(&tx).await?;
         let held = held_in(&tx, self.schema(), key, now).await?;
         tx.commit().await.map_err(pg)?;
@@ -191,8 +210,12 @@ impl PgStore {
         let Ok(id) = i64::try_from(id) else {
             return Ok(());
         };
-        self.one(&format!("DELETE FROM {}.usage_hold WHERE id = $1", self.schema()), &[(&id, INT8)], false)
-            .await?;
+        self.one(
+            &format!("DELETE FROM {}.usage_hold WHERE id = $1", self.schema()),
+            &[(&id, INT8)],
+            false,
+        )
+        .await?;
         Ok(())
     }
 
@@ -204,15 +227,20 @@ impl PgStore {
         let s = self.schema();
         let keys = lock_order(keys.iter().copied());
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         lock_keys(&tx, s, &keys).await?;
         for key in &keys {
             add_usage(&tx, s, key, usage).await?;
         }
         if let Ok(id) = i64::try_from(id) {
-            tx.execute_typed(&format!("DELETE FROM {s}.usage_hold WHERE id = $1"), &[(&id, INT8)])
-                .await
-                .map_err(pg)?;
+            tx.execute_typed(
+                &format!("DELETE FROM {s}.usage_hold WHERE id = $1"),
+                &[(&id, INT8)],
+            )
+            .await
+            .map_err(pg)?;
         }
         tx.commit().await.map_err(pg)
     }
@@ -223,7 +251,10 @@ impl UsageLedger for PgStore {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         let rows = self
             .one(
-                &format!("SELECT cost_usd_micros FROM {}.usage_total WHERE ledger_key = $1", self.schema()),
+                &format!(
+                    "SELECT cost_usd_micros FROM {}.usage_total WHERE ledger_key = $1",
+                    self.schema()
+                ),
                 &[(&key, TEXT)],
                 true,
             )
@@ -237,7 +268,9 @@ impl UsageLedger for PgStore {
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         add_usage(&tx, self.schema(), key, usage).await?;
         tx.commit().await.map_err(pg)
     }
@@ -249,7 +282,10 @@ mod tests {
 
     #[test]
     fn keys_lock_in_one_byte_order_without_repeats() {
-        assert_eq!(lock_order(["user:b", "scope:a", "user:b", "Z"]), ["Z", "scope:a", "user:b"]);
+        assert_eq!(
+            lock_order(["user:b", "scope:a", "user:b", "Z"]),
+            ["Z", "scope:a", "user:b"]
+        );
         assert!(lock_order([]).is_empty());
     }
 }

@@ -87,9 +87,12 @@ const APPLICATION: &str = "troupekit";
 /// transaction and the bare schema name.
 async fn lock(tx: &Transaction<'_>, schema: &str) -> Result<(), CoreError> {
     let key = format!("troupekit-migrate:{schema}");
-    tx.query_typed("SELECT pg_advisory_xact_lock(hashtext($1))", &[(&key, TEXT)])
-        .await
-        .map_err(pg)?;
+    tx.query_typed(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        &[(&key, TEXT)],
+    )
+    .await
+    .map_err(pg)?;
     Ok(())
 }
 
@@ -102,7 +105,10 @@ async fn version(tx: &Transaction<'_>, store: &PgStore) -> Result<u32, CoreError
     let s = store.schema();
     let name = store.schema_name();
     let exists = tx
-        .query_typed_one("SELECT count(*) FROM pg_namespace WHERE nspname = $1", &[(&name, TEXT)])
+        .query_typed_one(
+            "SELECT count(*) FROM pg_namespace WHERE nspname = $1",
+            &[(&name, TEXT)],
+        )
         .await
         .map_err(pg)?
         .try_get::<_, i64>(0)
@@ -123,7 +129,10 @@ async fn version(tx: &Transaction<'_>, store: &PgStore) -> Result<u32, CoreError
         .map_err(pg)?;
     if meta == 0 {
         let others = tx
-            .query_typed_one("SELECT count(*) FROM pg_tables WHERE schemaname = $1", &[(&name, TEXT)])
+            .query_typed_one(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = $1",
+                &[(&name, TEXT)],
+            )
             .await
             .map_err(pg)?
             .try_get::<_, i64>(0)
@@ -163,9 +172,11 @@ async fn version(tx: &Transaction<'_>, store: &PgStore) -> Result<u32, CoreError
             "schema {name} belongs to another application"
         )));
     }
-    let version: u32 = version
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| CoreError::Store(format!("corrupt store: schema {name} has no valid schema_version")))?;
+    let version: u32 = version.and_then(|v| v.parse().ok()).ok_or_else(|| {
+        CoreError::Store(format!(
+            "corrupt store: schema {name} has no valid schema_version"
+        ))
+    })?;
     let newest = STEPS.len() as u32;
     if version > newest {
         return Err(CoreError::Store(format!(

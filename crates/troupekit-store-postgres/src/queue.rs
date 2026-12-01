@@ -19,20 +19,27 @@ fn to_state(row: &Row, at: usize) -> Result<(JobState, u32), CoreError> {
     let next_due_ms: Option<i64> = row.try_get(at + 3).map_err(pg)?;
     let error: Option<String> = row.try_get(at + 4).map_err(pg)?;
     let attempts: i64 = row.try_get(at + 5).map_err(pg)?;
-    let attempts = u32::try_from(attempts).map_err(|_| corrupt(format!("job attempts {attempts}")))?;
+    let attempts =
+        u32::try_from(attempts).map_err(|_| corrupt(format!("job attempts {attempts}")))?;
     let token = token
         .map(|t| u64::try_from(t).map_err(|_| corrupt(format!("job token {t}"))))
         .transpose()?;
     let job = match (state.as_str(), claim_at_ms, token, next_due_ms, error) {
         ("pending", Some(due_ms), None, None, None) => JobState::Pending { due_ms },
-        ("leased", Some(until_ms), Some(token), next_due_ms, None) if token > 0 => JobState::Leased {
-            token,
-            until_ms,
-            next_due_ms,
-        },
+        ("leased", Some(until_ms), Some(token), next_due_ms, None) if token > 0 => {
+            JobState::Leased {
+                token,
+                until_ms,
+                next_due_ms,
+            }
+        }
         ("done", None, None, None, None) => JobState::Done,
         ("failed", None, None, None, Some(error)) => JobState::Failed { error },
-        (state, ..) => return Err(corrupt(format!("job row in state {state:?} has a bad shape"))),
+        (state, ..) => {
+            return Err(corrupt(format!(
+                "job row in state {state:?} has a bad shape"
+            )))
+        }
     };
     Ok((job, attempts))
 }
@@ -46,19 +53,28 @@ async fn write_job(
     state: &JobState,
     attempts: u32,
 ) -> Result<(), CoreError> {
-    let (name, claim_at_ms, token, next_due_ms, error): (&str, Option<i64>, Option<i64>, Option<i64>, Option<&str>) =
-        match state {
-            JobState::Pending { due_ms } => ("pending", Some(*due_ms), None, None, None),
-            JobState::Leased { token, until_ms, next_due_ms } => (
-                "leased",
-                Some(*until_ms),
-                Some(crate::stores::to_sql_int("token", *token)?),
-                *next_due_ms,
-                None,
-            ),
-            JobState::Done => ("done", None, None, None, None),
-            JobState::Failed { error } => ("failed", None, None, None, Some(error.as_str())),
-        };
+    let (name, claim_at_ms, token, next_due_ms, error): (
+        &str,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<&str>,
+    ) = match state {
+        JobState::Pending { due_ms } => ("pending", Some(*due_ms), None, None, None),
+        JobState::Leased {
+            token,
+            until_ms,
+            next_due_ms,
+        } => (
+            "leased",
+            Some(*until_ms),
+            Some(crate::stores::to_sql_int("token", *token)?),
+            *next_due_ms,
+            None,
+        ),
+        JobState::Done => ("done", None, None, None, None),
+        JobState::Failed { error } => ("failed", None, None, None, Some(error.as_str())),
+    };
     let attempts = i64::from(attempts);
     let updated = tx
         .execute_typed(
@@ -84,7 +100,11 @@ async fn write_job(
 
 /// Locks the job row of `run` and returns its state, or `None` when the
 /// run has no job. Input: the open transaction.
-async fn lock_job(tx: &Transaction<'_>, s: &str, run: &str) -> Result<Option<(JobState, u32)>, CoreError> {
+async fn lock_job(
+    tx: &Transaction<'_>,
+    s: &str,
+    run: &str,
+) -> Result<Option<(JobState, u32)>, CoreError> {
     let row = tx
         .query_typed_opt(
             &format!("SELECT {JOB_COLUMNS} FROM {s}.job WHERE run_id = $1 FOR UPDATE"),
@@ -104,8 +124,14 @@ fn earlier(a: Option<i64>, b: i64) -> i64 {
 /// an ended or missing one. Same rule as the SQLite and in-memory queues.
 fn enqueued(state: JobState, due_ms: i64) -> JobState {
     match state {
-        JobState::Pending { due_ms: d } => JobState::Pending { due_ms: d.min(due_ms) },
-        JobState::Leased { token, until_ms, next_due_ms } => JobState::Leased {
+        JobState::Pending { due_ms: d } => JobState::Pending {
+            due_ms: d.min(due_ms),
+        },
+        JobState::Leased {
+            token,
+            until_ms,
+            next_due_ms,
+        } => JobState::Leased {
             token,
             until_ms,
             next_due_ms: Some(earlier(next_due_ms, due_ms)),
@@ -121,32 +147,52 @@ impl PgStore {
         let run = run_id.to_string();
         let rows = self
             .one(
-                &format!("SELECT {JOB_COLUMNS} FROM {}.job WHERE run_id = $1", self.schema()),
+                &format!(
+                    "SELECT {JOB_COLUMNS} FROM {}.job WHERE run_id = $1",
+                    self.schema()
+                ),
                 &[(&run, TEXT)],
                 true,
             )
             .await?;
         assert!(rows.len() <= 1);
-        rows.first().map(|r| to_state(r, 0).map(|(state, _)| state)).transpose()
+        rows.first()
+            .map(|r| to_state(r, 0).map(|(state, _)| state))
+            .transpose()
     }
 
     /// Ends `lease` with the state `f` builds from its next due time, when
     /// the lease is still the live one. Output: `Ok`, `NotFound` for an
     /// unknown run, `Conflict` for a stale or ended lease.
-    async fn end_lease(&self, lease: &Lease, f: impl FnOnce(Option<i64>) -> JobState + Send) -> Result<(), CoreError> {
+    async fn end_lease(
+        &self,
+        lease: &Lease,
+        f: impl FnOnce(Option<i64>) -> JobState + Send,
+    ) -> Result<(), CoreError> {
         let s = self.schema();
         let run = lease.run_id.to_string();
         let actual = lease.token;
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let (state, _) = lock_job(&tx, s, &run)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("job for run {}", lease.run_id)))?;
-        let JobState::Leased { token, next_due_ms, .. } = state else {
-            return Err(CoreError::Conflict { expected: 0, actual });
+        let JobState::Leased {
+            token, next_due_ms, ..
+        } = state
+        else {
+            return Err(CoreError::Conflict {
+                expected: 0,
+                actual,
+            });
         };
         if token != actual {
-            return Err(CoreError::Conflict { expected: token, actual });
+            return Err(CoreError::Conflict {
+                expected: token,
+                actual,
+            });
         }
         write_job(&tx, s, &run, &f(next_due_ms), 0).await?;
         tx.commit().await.map_err(pg)
@@ -159,7 +205,9 @@ impl JobQueue for PgStore {
         let s = self.schema();
         let run = run_id.to_string();
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let inserted = tx
             .execute_typed(
                 &format!(
@@ -187,11 +235,13 @@ impl JobQueue for PgStore {
         let s = self.schema();
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let now = self.now_in(&tx).await?;
-        let until_ms = now
-            .checked_add(lease_ms)
-            .ok_or_else(|| CoreError::Store(format!("lease of {lease_ms} ms overflows the clock")))?;
+        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
+            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+        })?;
         assert!(until_ms > now, "a lease ends after it starts");
         let rows = tx
             .query_typed(
@@ -209,7 +259,11 @@ impl JobQueue for PgStore {
             let run: String = row.try_get(0).map_err(pg)?;
             let (state, attempts) = to_state(row, 1)?;
             let next_due_ms = match state {
-                JobState::Leased { until_ms, next_due_ms, .. } => {
+                JobState::Leased {
+                    until_ms,
+                    next_due_ms,
+                    ..
+                } => {
                     assert!(until_ms <= now, "only expired leases are claimed");
                     next_due_ms
                 }
@@ -230,10 +284,26 @@ impl JobQueue for PgStore {
                 .map_err(pg)?
                 .try_get(0)
                 .map_err(pg)?;
-            let token = u64::try_from(token).map_err(|_| corrupt(format!("lease token {token}")))?;
+            let token =
+                u64::try_from(token).map_err(|_| corrupt(format!("lease token {token}")))?;
             assert!(token > 0, "tokens start at 1");
-            write_job(&tx, s, &run, &JobState::Leased { token, until_ms, next_due_ms }, attempts).await?;
-            leases.push(Lease { run_id: parse_run_id(run, "job run_id")?, token, attempts });
+            write_job(
+                &tx,
+                s,
+                &run,
+                &JobState::Leased {
+                    token,
+                    until_ms,
+                    next_due_ms,
+                },
+                attempts,
+            )
+            .await?;
+            leases.push(Lease {
+                run_id: parse_run_id(run, "job run_id")?,
+                token,
+                attempts,
+            });
         }
         assert!(leases.len() <= limit);
         tx.commit().await.map_err(pg)?;
@@ -250,11 +320,14 @@ impl JobQueue for PgStore {
 
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
         let error = error.to_string();
-        self.end_lease(lease, move |_| JobState::Failed { error }).await
+        self.end_lease(lease, move |_| JobState::Failed { error })
+            .await
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
-        self.end_lease(lease, move |next| JobState::Pending { due_ms: earlier(next, due_ms) })
-            .await
+        self.end_lease(lease, move |next| JobState::Pending {
+            due_ms: earlier(next, due_ms),
+        })
+        .await
     }
 }

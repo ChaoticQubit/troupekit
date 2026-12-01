@@ -57,7 +57,9 @@ pub(crate) fn mode(config: &mut Config, asked: Option<Tls>) -> Result<Tls, CoreE
         SslMode::Require => Some(Tls::Require),
         _ => None,
     };
-    let tls = asked.or(from_url).unwrap_or(if local { Tls::Disable } else { Tls::Require });
+    let tls = asked
+        .or(from_url)
+        .unwrap_or(if local { Tls::Disable } else { Tls::Require });
     if tls == Tls::Disable && !local {
         return Err(CoreError::Store(
             "postgres: TLS can be turned off only for localhost, loopback addresses and Unix sockets".into(),
@@ -115,30 +117,62 @@ mod tests {
     fn decide(url: &str, asked: Option<Tls>) -> Result<Tls, CoreError> {
         let mut config = Config::from_str(url).unwrap();
         let tls = mode(&mut config, asked)?;
-        let want = if tls == Tls::Require { SslMode::Require } else { SslMode::Disable };
+        let want = if tls == Tls::Require {
+            SslMode::Require
+        } else {
+            SslMode::Disable
+        };
         assert_eq!(config.get_ssl_mode(), want);
         Ok(tls)
     }
 
     #[test]
     fn tls_is_on_for_remote_hosts_and_off_only_for_local_ones() {
-        assert_eq!(decide("postgres://u@db.example.com/a", None).unwrap(), Tls::Require);
-        assert_eq!(decide("postgres://u@db.example.com/a?sslmode=prefer", None).unwrap(), Tls::Require);
-        assert_eq!(decide("postgres://u@localhost/a", None).unwrap(), Tls::Disable);
-        assert_eq!(decide("postgres://u@127.0.0.1/a", None).unwrap(), Tls::Disable);
+        assert_eq!(
+            decide("postgres://u@db.example.com/a", None).unwrap(),
+            Tls::Require
+        );
+        assert_eq!(
+            decide("postgres://u@db.example.com/a?sslmode=prefer", None).unwrap(),
+            Tls::Require
+        );
+        assert_eq!(
+            decide("postgres://u@localhost/a", None).unwrap(),
+            Tls::Disable
+        );
+        assert_eq!(
+            decide("postgres://u@127.0.0.1/a", None).unwrap(),
+            Tls::Disable
+        );
         assert_eq!(decide("postgres://u@[::1]/a", None).unwrap(), Tls::Disable);
-        assert_eq!(decide("postgres://u@localhost/a", Some(Tls::Require)).unwrap(), Tls::Require);
-        assert_eq!(decide("postgres://u@localhost/a?sslmode=require", None).unwrap(), Tls::Require);
+        assert_eq!(
+            decide("postgres://u@localhost/a", Some(Tls::Require)).unwrap(),
+            Tls::Require
+        );
+        assert_eq!(
+            decide("postgres://u@localhost/a?sslmode=require", None).unwrap(),
+            Tls::Require
+        );
         assert!(decide("postgres://u@db.example.com/a?sslmode=disable", None).is_err());
         assert!(decide("postgres://u@db.example.com/a", Some(Tls::Disable)).is_err());
-        assert!(decide("postgres://u@localhost,db.example.com/a", Some(Tls::Disable)).is_err());
-        assert!(decide("host=localhost hostaddr=10.1.2.3 user=u sslmode=disable", None).is_err());
+        assert!(decide(
+            "postgres://u@localhost,db.example.com/a",
+            Some(Tls::Disable)
+        )
+        .is_err());
+        assert!(decide(
+            "host=localhost hostaddr=10.1.2.3 user=u sslmode=disable",
+            None
+        )
+        .is_err());
         assert!(decide("postgres://u@localhost.example.com/a", Some(Tls::Disable)).is_err());
     }
 
     #[test]
     fn a_root_file_without_a_certificate_is_refused() {
-        let err = connector(&[b"not a certificate".to_vec()]).map(|_| ()).unwrap_err();
+        let err = connector(&[b"not a certificate".to_vec()])
+            .map(|_| ())
+            .unwrap_err();
         assert!(err.to_string().contains("no certificate"), "{err}");
     }
 }

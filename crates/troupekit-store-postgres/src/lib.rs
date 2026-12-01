@@ -15,7 +15,9 @@ mod schema;
 mod stores;
 mod tls;
 
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime};
+use deadpool_postgres::{
+    Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime,
+};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -260,7 +262,9 @@ impl PgStoreBuilder {
         };
         let manager = match tls {
             Tls::Disable => Manager::from_config(config, NoTls, manager_config),
-            Tls::Require => Manager::from_config(config, tls::connector(&self.tls_roots)?, manager_config),
+            Tls::Require => {
+                Manager::from_config(config, tls::connector(&self.tls_roots)?, manager_config)
+            }
         };
         let wait = Duration::from_millis(u64::from(self.connect_timeout_ms));
         let pool = Pool::builder(manager)
@@ -297,8 +301,9 @@ impl PgStoreBuilder {
             ));
         }
         let mut config = match &self.url {
-            Some(url) => Config::from_str(url.expose())
-                .map_err(|_| CoreError::Store("postgres: the connection url is not valid".into()))?,
+            Some(url) => Config::from_str(url.expose()).map_err(|_| {
+                CoreError::Store("postgres: the connection url is not valid".into())
+            })?,
             None => Config::new(),
         };
         if let Some(host) = &self.host {
@@ -362,7 +367,9 @@ fn validate(b: &PgStoreBuilder) -> Result<(), CoreError> {
         )));
     }
     if b.connect_timeout_ms == 0 {
-        return Err(CoreError::Store("connect_timeout_ms must be at least 1".into()));
+        return Err(CoreError::Store(
+            "connect_timeout_ms must be at least 1".into(),
+        ));
     }
     for (name, value) in [
         ("max_state_bytes", b.limits.state_bytes_max),
@@ -376,10 +383,14 @@ fn validate(b: &PgStoreBuilder) -> Result<(), CoreError> {
         }
     }
     if b.limits.history_steps_max == 0 {
-        return Err(CoreError::Store("max_history_steps must be at least 1".into()));
+        return Err(CoreError::Store(
+            "max_history_steps must be at least 1".into(),
+        ));
     }
     if b.limits.history_bytes_max == 0 {
-        return Err(CoreError::Store("max_history_bytes must be at least 1".into()));
+        return Err(CoreError::Store(
+            "max_history_bytes must be at least 1".into(),
+        ));
     }
     Ok(())
 }
@@ -472,7 +483,11 @@ impl PgStore {
             return Ok(clock.now_ms());
         }
         let rows = self
-            .one("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint", &[], true)
+            .one(
+                "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+                &[],
+                true,
+            )
             .await?;
         assert_eq!(rows.len(), 1);
         rows[0].try_get::<_, i64>(0).map_err(pg)
@@ -492,11 +507,14 @@ impl PgStore {
         if let Some(clock) = &self.inner.clock {
             return Ok(clock.now_ms());
         }
-        tx.query_typed_one("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint", &[])
-            .await
-            .map_err(pg)?
-            .try_get::<_, i64>(0)
-            .map_err(pg)
+        tx.query_typed_one(
+            "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+            &[],
+        )
+        .await
+        .map_err(pg)?
+        .try_get::<_, i64>(0)
+        .map_err(pg)
     }
 
     /// Returns the quoted schema name, ready to prefix a table name.
@@ -549,7 +567,9 @@ impl PgStore {
         read_only: bool,
     ) -> Result<Vec<Row>, CoreError> {
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, read_only).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, read_only)
+            .await?;
         let rows = tx.query_typed(sql, params).await.map_err(pg)?;
         tx.commit().await.map_err(pg)?;
         Ok(rows)
@@ -563,10 +583,15 @@ impl PgStore {
 pub(crate) fn pg(e: tokio_postgres::Error) -> CoreError {
     match e.code() {
         Some(code) => match code.code() {
-            "28P01" | "28000" => CoreError::Store(format!("postgres: login refused (SQLSTATE {})", code.code())),
+            "28P01" | "28000" => CoreError::Store(format!(
+                "postgres: login refused (SQLSTATE {})",
+                code.code()
+            )),
             "57014" => CoreError::Store("postgres: statement timeout (SQLSTATE 57014)".into()),
             "22003" => CoreError::Store("postgres: a total would overflow (SQLSTATE 22003)".into()),
-            "40P01" => CoreError::Store("postgres: deadlock, nothing was written (SQLSTATE 40P01)".into()),
+            "40P01" => {
+                CoreError::Store("postgres: deadlock, nothing was written (SQLSTATE 40P01)".into())
+            }
             other => CoreError::Store(format!("postgres: SQLSTATE {other}")),
         },
         None => CoreError::Store(format!("postgres: {e}")),
@@ -578,7 +603,9 @@ pub(crate) fn pg(e: tokio_postgres::Error) -> CoreError {
 fn pool_error(e: PoolError) -> CoreError {
     match e {
         PoolError::Backend(e) => pg(e),
-        PoolError::Timeout(_) => CoreError::Store("postgres: timed out waiting for a connection".into()),
+        PoolError::Timeout(_) => {
+            CoreError::Store("postgres: timed out waiting for a connection".into())
+        }
         PoolError::Closed => CoreError::Store("postgres: the connection pool is closed".into()),
         _ => CoreError::Store("postgres: cannot get a connection".into()),
     }
@@ -609,28 +636,38 @@ mod tests {
         let msg = err(PgStore::open(Secret::new(url).unwrap()).await);
         assert!(msg.contains("TLS"), "{msg}");
         assert!(!msg.contains(CANARY) && !msg.contains("example"), "{msg}");
-        let msg = err(
-            PgStore::builder()
-                .host("10.0.0.7")
-                .user("app")
-                .password(Secret::new(CANARY.into()).unwrap())
-                .tls(Tls::Disable)
-                .open()
-                .await,
+        let msg = err(PgStore::builder()
+            .host("10.0.0.7")
+            .user("app")
+            .password(Secret::new(CANARY.into()).unwrap())
+            .tls(Tls::Disable)
+            .open()
+            .await);
+        assert!(
+            msg.contains("TLS") && !msg.contains(CANARY) && !msg.contains("10.0"),
+            "{msg}"
         );
-        assert!(msg.contains("TLS") && !msg.contains(CANARY) && !msg.contains("10.0"), "{msg}");
     }
 
     #[tokio::test]
     async fn a_bad_url_is_refused_without_echoing_it() {
-        let msg = err(PgStore::open(Secret::new(format!("postgres://a:{CANARY}@h:notaport/db")).unwrap()).await);
-        assert_eq!(msg, "store error: postgres: the connection url is not valid");
+        let msg = err(PgStore::open(
+            Secret::new(format!("postgres://a:{CANARY}@h:notaport/db")).unwrap(),
+        )
+        .await);
+        assert_eq!(
+            msg,
+            "store error: postgres: the connection url is not valid"
+        );
     }
 
     #[tokio::test]
     async fn a_url_with_host_or_port_setters_is_refused() {
         let url = || Secret::new("postgres://u@db.example.com/app".into()).unwrap();
-        for b in [PgStore::builder().url(url()).host("other"), PgStore::builder().url(url()).port(6543)] {
+        for b in [
+            PgStore::builder().url(url()).host("other"),
+            PgStore::builder().url(url()).port(6543),
+        ] {
             assert!(err(b.open().await).contains("not both"));
         }
     }
@@ -644,7 +681,10 @@ mod tests {
             .database("app")
             .password(Secret::new(CANARY.into()).unwrap());
         let text = format!("{b:?}");
-        assert_eq!(text, "PgStoreBuilder { backend: \"postgres\", database: Some(\"app\"), .. }");
+        assert_eq!(
+            text,
+            "PgStoreBuilder { backend: \"postgres\", database: Some(\"app\"), .. }"
+        );
     }
 
     #[tokio::test]
@@ -657,10 +697,16 @@ mod tests {
             (base().schema("a".repeat(64)), "schema"),
             (base().pool_size(0), "pool_size"),
             (base().statement_timeout_ms(0), "statement_timeout_ms"),
-            (base().statement_timeout_ms(u32::MAX), "statement_timeout_ms"),
+            (
+                base().statement_timeout_ms(u32::MAX),
+                "statement_timeout_ms",
+            ),
             (base().connect_timeout_ms(0), "connect_timeout_ms"),
             (base().max_state_bytes(0), "max_state_bytes"),
-            (base().max_blob_bytes(BYTES_LIMIT_POSTGRES + 1), "max_blob_bytes"),
+            (
+                base().max_blob_bytes(BYTES_LIMIT_POSTGRES + 1),
+                "max_blob_bytes",
+            ),
             (base().max_history_steps(0), "max_history_steps"),
             (base().hold_ms(0), "hold_ms"),
             (base().hold_ms(u64::MAX), "hold_ms"),

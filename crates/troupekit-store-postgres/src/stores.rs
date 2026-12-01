@@ -5,7 +5,9 @@ use tokio_postgres::{IsolationLevel, Transaction};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
-use troupekit_core::store::{BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, MemoryLog};
+use troupekit_core::store::{
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, MemoryLog,
+};
 use troupekit_trace::{trace_span, Trace};
 
 const STATE_DEPTH_MAX: usize = 127;
@@ -33,10 +35,17 @@ pub(crate) fn corrupt(what: String) -> CoreError {
 /// Tells whether `value` nests arrays and objects at most `levels_left`
 /// deep. Recursion stops one level past the limit, so it is bounded.
 fn fits_depth(value: &Value, levels_left: usize) -> bool {
-    assert!(levels_left <= STATE_DEPTH_MAX, "depth budget above the limit");
+    assert!(
+        levels_left <= STATE_DEPTH_MAX,
+        "depth budget above the limit"
+    );
     match value {
-        Value::Array(items) => levels_left > 0 && items.iter().all(|v| fits_depth(v, levels_left - 1)),
-        Value::Object(map) => levels_left > 0 && map.values().all(|v| fits_depth(v, levels_left - 1)),
+        Value::Array(items) => {
+            levels_left > 0 && items.iter().all(|v| fits_depth(v, levels_left - 1))
+        }
+        Value::Object(map) => {
+            levels_left > 0 && map.values().all(|v| fits_depth(v, levels_left - 1))
+        }
         _ => true,
     }
 }
@@ -60,7 +69,8 @@ fn decode_state(bytes: &[u8]) -> Result<Value, CoreError> {
 /// Input: the text and the column it came from.
 /// Output: the id, or `CoreError::Store("corrupt store: ...")`.
 pub(crate) fn parse_run_id(text: String, column: &str) -> Result<RunId, CoreError> {
-    serde_json::from_value(Value::String(text)).map_err(|_| corrupt(format!("{column} is not a run id")))
+    serde_json::from_value(Value::String(text))
+        .map_err(|_| corrupt(format!("{column} is not a run id")))
 }
 
 /// Refuses a list longer than `max` rows, read with `LIMIT max + 1`.
@@ -108,7 +118,9 @@ async fn lock_run(tx: &Transaction<'_>, s: &str, run: &str) -> Result<u64, CoreE
 /// returns `len`. Same rule as `lock_run`, for `append`.
 async fn lock_log(tx: &Transaction<'_>, s: &str, log: &str) -> Result<u64, CoreError> {
     tx.execute_typed(
-        &format!("INSERT INTO {s}.memory_head (log, len) VALUES ($1, 0) ON CONFLICT (log) DO NOTHING"),
+        &format!(
+            "INSERT INTO {s}.memory_head (log, len) VALUES ($1, 0) ON CONFLICT (log) DO NOTHING"
+        ),
         &[(&log, TEXT)],
     )
     .await
@@ -131,12 +143,22 @@ impl PgStore {
         let run = cp.run_id.to_string();
         let step = to_sql_int("step", cp.step)?;
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let expected = lock_run(&tx, s, &run).await?;
         if cp.step != expected {
-            return Err(CoreError::Conflict { expected, actual: cp.step });
+            return Err(CoreError::Conflict {
+                expected,
+                actual: cp.step,
+            });
         }
-        let next = to_sql_int("step", cp.step.checked_add(1).ok_or_else(|| corrupt("step at u64::MAX".into()))?)?;
+        let next = to_sql_int(
+            "step",
+            cp.step
+                .checked_add(1)
+                .ok_or_else(|| corrupt("step at u64::MAX".into()))?,
+        )?;
         let inserted = tx
             .execute_typed(
                 &format!("INSERT INTO {s}.checkpoint (run_id, step, state) VALUES ($1, $2, $3)"),
@@ -169,12 +191,14 @@ impl PgStore {
             )
             .await?;
         assert!(rows.len() <= 1);
-        rows.into_iter().next().map(|row| {
-            let step: i64 = row.try_get(0).map_err(pg)?;
-            let bytes: Vec<u8> = row.try_get(1).map_err(pg)?;
-            row_checkpoint(run_id, step, &bytes)
-        })
-        .transpose()
+        rows.into_iter()
+            .next()
+            .map(|row| {
+                let step: i64 = row.try_get(0).map_err(pg)?;
+                let bytes: Vec<u8> = row.try_get(1).map_err(pg)?;
+                row_checkpoint(run_id, step, &bytes)
+            })
+            .transpose()
     }
 }
 
@@ -210,7 +234,12 @@ impl CheckpointStore for PgStore {
 
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         let run = run_id.to_string();
-        let mut span = trace_span!(Trace::Store, "checkpoint.latest", store = "postgres", run = run.as_str());
+        let mut span = trace_span!(
+            Trace::Store,
+            "checkpoint.latest",
+            store = "postgres",
+            run = run.as_str()
+        );
         let result = span.instrument(self.latest_checkpoint(run_id)).await;
         match &result {
             Ok(Some(cp)) => span.record("found_step", cp.step),
@@ -226,7 +255,9 @@ impl CheckpointStore for PgStore {
         let max = self.limits().history_steps_max;
         let max_bytes = self.limits().history_bytes_max;
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::RepeatableRead, true).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::RepeatableRead, true)
+            .await?;
         let sizes = tx
             .query_typed_one(
                 &format!(
@@ -270,7 +301,11 @@ impl CheckpointStore for PgStore {
             out.push(row_checkpoint(run_id, step, &bytes)?);
         }
         tx.commit().await.map_err(pg)?;
-        assert_eq!(out.len() as u64, count, "one snapshot gives the count and the rows");
+        assert_eq!(
+            out.len() as u64,
+            count,
+            "one snapshot gives the count and the rows"
+        );
         assert!(out.windows(2).all(|w| w[0].step < w[1].step));
         Ok(out)
     }
@@ -280,27 +315,36 @@ impl CheckpointStore for PgStore {
         let step_sql = to_sql_int("step", step)?;
         let rows = self
             .one(
-                &format!("SELECT state FROM {}.checkpoint WHERE run_id = $1 AND step = $2", self.schema()),
+                &format!(
+                    "SELECT state FROM {}.checkpoint WHERE run_id = $1 AND step = $2",
+                    self.schema()
+                ),
                 &[(&run, TEXT), (&step_sql, INT8)],
                 true,
             )
             .await?;
         assert!(rows.len() <= 1);
-        rows.into_iter().next().map(|row| {
-            let bytes: Vec<u8> = row.try_get(0).map_err(pg)?;
-            row_checkpoint(run_id, step_sql, &bytes)
-        })
-        .transpose()
+        rows.into_iter()
+            .next()
+            .map(|row| {
+                let bytes: Vec<u8> = row.try_get(0).map_err(pg)?;
+                row_checkpoint(run_id, step_sql, &bytes)
+            })
+            .transpose()
     }
 
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         if keep_last == 0 {
-            return Err(CoreError::Store("prune keep_last must be at least 1".into()));
+            return Err(CoreError::Store(
+                "prune keep_last must be at least 1".into(),
+            ));
         }
         let s = self.schema();
         let run = run_id.to_string();
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let head = tx
             .query_typed_opt(
                 &format!("SELECT next_step FROM {s}.run_head WHERE run_id = $1 FOR UPDATE"),
@@ -334,13 +378,20 @@ impl CheckpointStore for PgStore {
             .await
             .map_err(pg)?;
         if kept.is_none() {
-            return Err(corrupt(format!("run head says step {latest} but it is missing")));
+            return Err(corrupt(format!(
+                "run head says step {latest} but it is missing"
+            )));
         }
         tx.commit().await.map_err(pg)?;
         Ok(deleted)
     }
 
-    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
         let step_sql = to_sql_int("step", step)?;
         check_depth(write.write(), "branch write")?;
         let bytes = serde_json::to_vec(write.write())
@@ -354,14 +405,20 @@ impl CheckpointStore for PgStore {
         }
         let s = self.schema();
         let run = run_id.to_string();
-        let branch = i32::try_from(write.branch())
-            .map_err(|_| CoreError::Store(format!("branch index {} is above i32::MAX", write.branch())))?;
+        let branch = i32::try_from(write.branch()).map_err(|_| {
+            CoreError::Store(format!("branch index {} is above i32::MAX", write.branch()))
+        })?;
         let node = write.node().to_string();
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let next = lock_run(&tx, s, &run).await?;
         if step < next {
-            return Err(CoreError::Conflict { expected: next, actual: step });
+            return Err(CoreError::Conflict {
+                expected: next,
+                actual: step,
+            });
         }
         let inserted = tx
             .execute_typed(
@@ -390,7 +447,10 @@ impl CheckpointStore for PgStore {
         if kept_node == node && kept_bytes == bytes {
             return Ok(true);
         }
-        Err(CoreError::Conflict { expected: step, actual: step })
+        Err(CoreError::Conflict {
+            expected: step,
+            actual: step,
+        })
     }
 
     async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
@@ -414,9 +474,10 @@ impl CheckpointStore for PgStore {
             let branch: i32 = row.try_get(0).map_err(pg)?;
             let node: String = row.try_get(1).map_err(pg)?;
             let bytes: Vec<u8> = row.try_get(2).map_err(pg)?;
-            let branch = u32::try_from(branch).map_err(|_| corrupt(format!("branch index {branch}")))?;
-            let write: Value =
-                serde_json::from_slice(&bytes).map_err(|e| corrupt(format!("branch write is not JSON: {e}")))?;
+            let branch =
+                u32::try_from(branch).map_err(|_| corrupt(format!("branch index {branch}")))?;
+            let write: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| corrupt(format!("branch write is not JSON: {e}")))?;
             out.push(BranchWrite::new(branch, node, write));
             check_rows(&out, max, "step")?;
         }
@@ -429,7 +490,9 @@ impl CheckpointStore for PgStore {
         let below = to_sql_int("step", below)?;
         let run = run_id.to_string();
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         lock_run(&tx, s, &run).await?;
         let deleted = tx
             .execute_typed(
@@ -454,14 +517,18 @@ impl CheckpointStore for PgStore {
 
     async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
         if link.child() == link.parent() {
-            return Err(CoreError::Store("a run cannot be forked from itself".into()));
+            return Err(CoreError::Store(
+                "a run cannot be forked from itself".into(),
+            ));
         }
         let s = self.schema();
         let parent_step = to_sql_int("parent_step", link.parent_step())?;
         let child = link.child().to_string();
         let parent = link.parent().to_string();
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let inserted = tx
             .execute_typed(
                 &format!(
@@ -513,7 +580,11 @@ impl CheckpointStore for PgStore {
         for row in rows {
             let child = parse_run_id(row.try_get(0).map_err(pg)?, "run_fork child")?;
             let step: i64 = row.try_get(1).map_err(pg)?;
-            out.push(ForkLink::new(child, parent, from_sql_int("parent_step", step)?));
+            out.push(ForkLink::new(
+                child,
+                parent,
+                from_sql_int("parent_step", step)?,
+            ));
             check_rows(&out, max, "fork list")?;
         }
         assert!(out.windows(2).all(|w| w[0].child() < w[1].child()));
@@ -523,24 +594,40 @@ impl CheckpointStore for PgStore {
 
 #[async_trait]
 impl MemoryLog for PgStore {
-    async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError> {
+    async fn append(
+        &self,
+        log: &str,
+        expected_len: u64,
+        entries: Vec<Message>,
+    ) -> Result<u64, CoreError> {
         let mut encoded = Vec::with_capacity(entries.len());
         for message in &entries {
             let value = serde_json::to_value(message)
                 .map_err(|e| CoreError::Store(format!("cannot encode message: {e}")))?;
             check_depth(&value, "message")?;
-            encoded.push(serde_json::to_vec(&value).map_err(|e| CoreError::Store(format!("cannot encode message: {e}")))?);
+            encoded.push(
+                serde_json::to_vec(&value)
+                    .map_err(|e| CoreError::Store(format!("cannot encode message: {e}")))?,
+            );
         }
         let s = self.schema();
         let mut client = self.client().await?;
-        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
         let actual = lock_log(&tx, s, log).await?;
         if actual != expected_len {
-            return Err(CoreError::Conflict { expected: expected_len, actual });
+            return Err(CoreError::Conflict {
+                expected: expected_len,
+                actual,
+            });
         }
         let added = encoded.len() as u64;
-        let len = actual.checked_add(added).ok_or_else(|| corrupt("log index at u64::MAX".into()))?;
-        let insert = format!("INSERT INTO {s}.memory_entry (log, idx, message) VALUES ($1, $2, $3)");
+        let len = actual
+            .checked_add(added)
+            .ok_or_else(|| corrupt("log index at u64::MAX".into()))?;
+        let insert =
+            format!("INSERT INTO {s}.memory_entry (log, idx, message) VALUES ($1, $2, $3)");
         for (offset, bytes) in encoded.iter().enumerate() {
             let idx = to_sql_int("log index", actual + offset as u64)?;
             let inserted = tx
@@ -565,7 +652,10 @@ impl MemoryLog for PgStore {
     async fn read(&self, log: &str) -> Result<Vec<Message>, CoreError> {
         let rows = self
             .one(
-                &format!("SELECT idx, message FROM {}.memory_entry WHERE log = $1 ORDER BY idx", self.schema()),
+                &format!(
+                    "SELECT idx, message FROM {}.memory_entry WHERE log = $1 ORDER BY idx",
+                    self.schema()
+                ),
                 &[(&log, TEXT)],
                 true,
             )
@@ -577,7 +667,10 @@ impl MemoryLog for PgStore {
                 return Err(corrupt(format!("log has a gap at index {}", out.len())));
             }
             let bytes: Vec<u8> = row.try_get(1).map_err(pg)?;
-            out.push(serde_json::from_slice(&bytes).map_err(|e| corrupt(format!("message is not valid: {e}")))?);
+            out.push(
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| corrupt(format!("message is not valid: {e}")))?,
+            );
         }
         Ok(out)
     }
@@ -611,7 +704,10 @@ impl BlobStore for PgStore {
     async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
         let rows = self
             .one(
-                &format!("SELECT bytes FROM {}.blob_entry WHERE path = $1", self.schema()),
+                &format!(
+                    "SELECT bytes FROM {}.blob_entry WHERE path = $1",
+                    self.schema()
+                ),
                 &[(&path, TEXT)],
                 true,
             )
