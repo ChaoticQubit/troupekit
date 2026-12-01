@@ -357,6 +357,47 @@ async fn a_delegated_member_is_admitted_against_the_graph_user_cap() {
 }
 
 #[tokio::test]
+async fn an_admitted_member_s_spend_is_recorded_once_under_the_user_key() {
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
+    let mut agent = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", leader_model(), PRICE)
+        .with_model("fake/h", helper.clone(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [
+            ("writer.toml".to_string(), WRITER.to_string()),
+            ("helper.toml".to_string(), HELPER.to_string()),
+        ],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 100_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = Flow::parse("test/r.toml", &delegate_flow()).unwrap();
+    let mut graph = GraphRun::start(flow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut graph, &io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(helper.calls(), 1);
+    let total = graph.usage().cost_usd_micros;
+    assert!(total > 0);
+    assert_eq!(
+        ledger.usage("user:u").cost_usd_micros,
+        total,
+        "the member records its spend and the leader skips that key"
+    );
+}
+
+#[tokio::test]
 async fn member_events_stream_through_graph_sink() {
     let d = delegating_io();
     let flow = Flow::parse("test/r.toml", &delegate_flow()).unwrap();
