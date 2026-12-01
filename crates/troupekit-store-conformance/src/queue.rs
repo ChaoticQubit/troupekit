@@ -52,6 +52,11 @@ pub(crate) fn cases() -> Vec<Case> {
             body: reschedule_and_fail,
         },
         Case {
+            name: "retry_keeps_the_attempt_count",
+            needs: &[Cap::Queue],
+            body: retry_keeps_attempts,
+        },
+        Case {
             name: "four_claimers_lease_each_job_once",
             needs: &[Cap::Queue],
             body: four_claimers,
@@ -247,6 +252,32 @@ fn enqueue_while_leased(opened: &dyn Opened) -> CaseFuture<'_> {
             "the enqueue during the lease was lost"
         );
         ensure!(next[0].attempts == 1, "attempts were not reset on complete");
+        Ok(())
+    })
+}
+
+fn retry_keeps_attempts(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
+        let first = claim(q.as_ref()).await?.pop().ok_or("the due job was not claimed")?;
+        ok(q.retry(&first, opened.now_ms()).await, "retry")?;
+        let second = claim(q.as_ref()).await?.pop().ok_or("the retried job was not claimed")?;
+        ensure!(
+            second.attempts == first.attempts + 1,
+            "a retry did not keep the count: {} then {}",
+            first.attempts,
+            second.attempts
+        );
+        ensure!(
+            is_conflict(&q.retry(&first, opened.now_ms()).await),
+            "a stale lease retried the job"
+        );
+        ok(q.reschedule(&second, opened.now_ms()).await, "reschedule")?;
+        let third = claim(q.as_ref()).await?.pop().ok_or("the rescheduled job was not claimed")?;
+        ensure!(third.attempts == 1, "a reschedule kept the count: {}", third.attempts);
+        ok(q.complete(&third).await, "complete")?;
         Ok(())
     })
 }

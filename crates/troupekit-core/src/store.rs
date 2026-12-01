@@ -311,6 +311,11 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError>;
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError>;
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
+    /// Ends `lease` as `reschedule` does but keeps the job's attempt count,
+    /// so the next claim's `attempts` counts this try too: a host retrying
+    /// paid work that could not be saved bounds it across workers and
+    /// restarts. Returns `Conflict` for a stale or ended lease.
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
     /// Leases the job of `run_id` now for `lease_ms`, due or not, so a
     /// change made between steps holds the run as a worker does. Returns
     /// the lease and the state it replaced (`None` for a run never
