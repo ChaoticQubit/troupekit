@@ -1,6 +1,10 @@
+import asyncio
 import inspect
 import json
 import os
+import signal
+import subprocess
+import sys
 import time
 
 import pytest
@@ -188,3 +192,187 @@ def test_python_run_budget_pauses_after_real_spend():
         record("bindings.python.budget", test, line, "fail", started)
         raise
     record("bindings.python.budget", test, line, "pass", started)
+
+
+ROAMER = """
+name = "roamer"
+display_name = "Roamer"
+role = "Follows hints"
+goal = "Keep calling the hint tool"
+instructions = "Call next_hint. Whenever it says not done, call it again. Never stop on your own."
+model = "anthropic/claude-haiku-5-5"
+max_turns = 8
+max_tokens = 200
+
+[budget]
+run_usd = 0.05
+"""
+CANCEL_WAIT_S = 120
+AFTER_CANCEL_S = 20
+
+
+async def cancel_resume_after_first_call(tool):
+    """Resumes a started run in a task and cancels the task once the run
+    has called the tool, then waits for any run still going on its own.
+
+    Input: the hint tool. Output: the tool's call count at the cancel.
+    """
+    from troupekit import aio
+
+    agent = await aio.AgentBuilder.from_toml(ROAMER).api_key_env(KEY_ENV).tool(tool).build()
+    run_id = await agent.start("Start the hunt.")
+    task = asyncio.create_task(agent.resume(run_id))
+    deadline = time.monotonic() + CANCEL_WAIT_S
+    while tool.calls < 1:
+        assert not task.done(), f"the run ended before its first tool call: {task.result()!r}"
+        assert time.monotonic() < deadline, "the run never called the tool"
+        await asyncio.sleep(0.1)
+    at_cancel = tool.calls
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(AFTER_CANCEL_S)
+    return at_cancel
+
+
+def test_python_cancelled_async_resume_stops_the_run():
+    """Cancelling the task awaiting an async resume stops the run (#157).
+
+    Input: a tool loop with room for 8 turns, resumed through
+    `troupekit.aio` and cancelled after its first tool call. Output:
+    passes when at most the step in flight at the cancel runs after it,
+    so the run stops spending.
+    """
+    started = time.monotonic()
+    line = inspect.currentframe().f_lineno
+    test = "test_python_cancelled_async_resume_stops_the_run"
+    need_key("bindings.python.cancel", test, line, started)
+    try:
+        tool = HintTool()
+        at_cancel = asyncio.run(cancel_resume_after_first_call(tool))
+        assert tool.calls <= at_cancel + 1, (
+            f"the run went on after its task was cancelled: {at_cancel} tool calls at the "
+            f"cancel, {tool.calls} after {AFTER_CANCEL_S} s (#157)"
+        )
+    except BaseException:
+        record("bindings.python.cancel", test, line, "fail", started)
+        raise
+    record("bindings.python.cancel", test, line, "pass", started)
+
+
+KEEPER = """
+name = "keeper"
+display_name = "Keeper"
+role = "Reads the lockbox"
+goal = "Report the lockbox code"
+instructions = "Call lockbox once, then reply with the code it returns and nothing else."
+model = "anthropic/claude-haiku-5-5"
+max_turns = 4
+max_tokens = 200
+
+[budget]
+run_usd = 0.05
+"""
+KILL_WAIT_S = 120
+
+
+class LockboxTool:
+    """Returns a fixed code. With `marker` set it writes the marker and
+    then hangs, so the test kills the process inside the tool call.
+
+    Input: the code and an optional marker path. Output: `calls` counts
+    the calls.
+    """
+
+    def __init__(self, code, marker=None):
+        self.code = code
+        self.marker = marker
+        self.calls = 0
+
+    def name(self):
+        """Returns the tool name. Output: `lockbox`."""
+        return "lockbox"
+
+    def description(self):
+        """Returns the description shown to the model. Output: one sentence."""
+        return "Opens the lockbox and returns its code."
+
+    def schema_json(self):
+        """Returns the JSON Schema of the arguments. Output: an empty object."""
+        return json.dumps({"type": "object", "properties": {}})
+
+    def call(self, args_json):
+        """Counts the call, or marks and hangs. Input: the arguments.
+        Output: the code.
+        """
+        self.calls += 1
+        if self.marker:
+            with open(self.marker, "w", encoding="utf-8") as out:
+                out.write("inside")
+            time.sleep(3600)
+        return f"The code is {self.code}."
+
+
+def keeper(database, tool):
+    """Builds the keeper on the SQLite file. Input: the file and the tool.
+    Output: a built `AgentHandle`.
+    """
+    return (
+        troupekit.AgentBuilder.from_toml(KEEPER)
+        .api_key_env(KEY_ENV)
+        .sqlite(str(database))
+        .tool(tool)
+        .build()
+    )
+
+
+def keeper_worker(database, marker, id_file):
+    """The process the test kills: starts the run, saves its id and
+    resumes it until the tool hangs. Input: the paths. Output: none.
+    """
+    agent = keeper(database, LockboxTool("unused", marker))
+    run_id = agent.start("Open the lockbox.")
+    with open(id_file, "w", encoding="utf-8") as out:
+        out.write(run_id)
+    agent.resume(run_id)
+
+
+def test_python_killed_run_resumes_in_a_new_process(tmp_path):
+    """A run killed by SIGKILL inside a tool call resumes from its
+    checkpoint in another process and finishes with the tool's answer.
+
+    Input: a worker process killed inside `lockbox` after a real model
+    call. Output: passes when this process resumes the run by id, runs
+    the tool once and answers with its code.
+    """
+    started = time.monotonic()
+    line = inspect.currentframe().f_lineno
+    test = "test_python_killed_run_resumes_in_a_new_process"
+    need_key("bindings.python.durable", test, line, started)
+    try:
+        database = tmp_path / "runs.db"
+        marker = tmp_path / "marker"
+        id_file = tmp_path / "run-id"
+        worker = subprocess.Popen(
+            [sys.executable, __file__, "keeper-worker", str(database), str(marker), str(id_file)]
+        )
+        deadline = time.monotonic() + KILL_WAIT_S
+        while not marker.exists():
+            assert worker.poll() is None, f"the worker ended before the tool call: {worker.returncode}"
+            assert time.monotonic() < deadline, "the worker never reached the tool"
+            time.sleep(0.1)
+        worker.send_signal(signal.SIGKILL)
+        worker.wait()
+        code = f"K{os.getpid()}{int(time.time())}"
+        tool = LockboxTool(code)
+        answer = keeper(database, tool).resume(id_file.read_text(encoding="utf-8").strip())
+        assert tool.calls >= 1, "the resumed run never ran the tool"
+        assert code in answer, f"the resumed run did not answer from the tool: {answer!r}"
+    except BaseException:
+        record("bindings.python.durable", test, line, "fail", started)
+        raise
+    record("bindings.python.durable", test, line, "pass", started)
+
+
+if __name__ == "__main__" and len(sys.argv) == 5 and sys.argv[1] == "keeper-worker":
+    keeper_worker(sys.argv[2], sys.argv[3], sys.argv[4])

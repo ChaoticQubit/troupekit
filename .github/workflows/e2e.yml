@@ -29,7 +29,7 @@ jobs:
     environment: e2e
     timeout-minutes: 120
     env:
-      E2E_REQUIRE: anthropic,gguf,ollama
+      E2E_REQUIRE: anthropic,gguf,ollama,strace
       E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
       E2E_RECORD: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
     steps:
@@ -38,6 +38,8 @@ jobs:
         run: |
           echo "E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db" >> "$GITHUB_ENV"
           echo "E2E_RESULTS=$RUNNER_TEMP/e2e-results.jsonl" >> "$GITHUB_ENV"
+      - name: strace for the private egress row
+        run: command -v strace || { sudo apt-get update -q && sudo apt-get install -y -q strace; }
       - name: terminal recorders, pinned
         if: env.E2E_RECORD == 'true'
         run: |

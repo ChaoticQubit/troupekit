@@ -281,6 +281,7 @@ claims = ["P2"]
 [[test]]
 name = "agents::builder_agent_keeps_its_persona"
 claims = ["A2"]
+partial = ["A2"]
 
 [[test]]
 name = "agents::toml_agent_returns_typed_output"
@@ -293,10 +294,12 @@ claims = ["A15"]
 [[test]]
 name = "agents::memory_recalls_across_runs"
 claims = ["A8"]
+partial = ["A8"]
 
 [[test]]
 name = "agents::knowledge_answers_from_documents"
 claims = ["A9"]
+partial = ["A9"]
 
 [[test]]
 name = "agents::stream_delivers_text_deltas"
@@ -315,6 +318,7 @@ partial = ["L2"]
 [[test]]
 name = "agents::inline_law_is_kept_on_the_built_agent"
 claims = ["A17"]
+partial = ["A17"]
 
 [[test]]
 name = "agents::start_then_resume_for_finishes"
@@ -324,6 +328,7 @@ partial = ["D1"]
 [[test]]
 name = "agents::graph_pipeline_runs_step_then_agent"
 claims = ["A7"]
+partial = ["A7"]
 
 [[test]]
 name = "durable::killed_graph_resumes_in_a_new_process"
@@ -392,6 +397,7 @@ claims = ["M10", "L2"]
 [[test]]
 name = "workflow::approval_pauses_then_resumes_in_a_new_process"
 claims = ["D10", "A7"]
+partial = ["A7"]
 
 [[test]]
 name = "workflow::local_approval_pauses_then_resumes_in_a_new_process"
@@ -404,11 +410,12 @@ claims = ["M12"]
 [[test]]
 name = "features::closure_tool_round_trip"
 claims = ["A5"]
+partial = ["A5"]
 
 [[test]]
 name = "features::trace_sink_never_holds_the_api_key"
 claims = ["P5", "A10"]
-partial = ["A10"]
+partial = ["A10", "P5"]
 
 [[test]]
 name = "features::trace_file_renders_in_terminal_and_html"
@@ -423,14 +430,17 @@ partial = ["A10"]
 [[test]]
 name = "features::persona_file_with_instructions_file_answers"
 claims = ["A2"]
+partial = ["A2"]
 
 [[test]]
 name = "features::graph_stream_sees_both_nodes"
 claims = ["A7"]
+partial = ["A7"]
 
 [[test]]
 name = "features::custom_storage_and_catalog_run_the_agent"
 claims = ["A2"]
+partial = ["A2"]
 
 [[test]]
 name = "features::max_turns_stops_an_endless_tool_loop"
@@ -439,18 +449,22 @@ claims = ["A16"]
 [[test]]
 name = "features::wrong_api_key_is_a_clear_error_without_the_key"
 claims = ["P5"]
+partial = ["P5"]
 
 [[test]]
 name = "engine::urgent_answer_escalates_after_both_branches"
 claims = ["A7"]
+partial = ["A7"]
 
 [[test]]
 name = "engine::calm_answer_takes_the_other_route"
 claims = ["A7"]
+partial = ["A7"]
 
 [[test]]
 name = "engine::setup_mistakes_come_back_as_named_errors"
 claims = ["A3"]
+partial = ["A3"]
 
 [[test]]
 name = "offline::local_agent_answers_offline"
@@ -481,10 +495,12 @@ claims = ["M10"]
 [[test]]
 name = "offline::local_graph_pipeline_finishes"
 claims = ["L1", "A7"]
+partial = ["A7"]
 
 [[test]]
 name = "offline::local_knowledge_agent_answers"
 claims = ["L1", "A9"]
+partial = ["A9"]
 
 [[test]]
 name = "offline::toml_agent_returns_typed_output_on_the_device"
@@ -494,6 +510,7 @@ partial = ["L3"]
 [[test]]
 name = "offline::catalog_model_downloads_and_answers"
 claims = ["L4"]
+partial = ["L4"]
 
 [[test]]
 name = "twins::failing_eval_fails_the_local_run"
@@ -502,14 +519,17 @@ claims = ["A15"]
 [[test]]
 name = "twins::local_start_then_resume_for_finishes"
 claims = ["D1"]
+partial = ["D1"]
 
 [[test]]
 name = "twins::local_agent_keeps_its_inline_law"
 claims = ["A17"]
+partial = ["A17"]
 
 [[test]]
 name = "twins::persona_file_runs_on_the_device"
 claims = ["A2"]
+partial = ["A2"]
 
 [[test]]
 name = "twins::event_sink_sees_the_local_run"
@@ -523,6 +543,7 @@ claims = ["L5"]
 [[test]]
 name = "twins::memory_is_kept_on_the_device"
 claims = ["A8"]
+partial = ["A8"]
 
 [[test]]
 name = "twins::local_trace_file_and_sink_render"
@@ -532,10 +553,12 @@ partial = ["A10"]
 [[test]]
 name = "twins::local_graph_stream_sees_both_nodes"
 claims = ["A7"]
+partial = ["A7"]
 
 [[test]]
 name = "twins::local_run_on_custom_storage_finishes"
 claims = ["A2"]
+partial = ["A2"]
 
 [[test]]
 name = "twins::max_turns_stops_a_local_tool_loop"
@@ -544,10 +567,12 @@ claims = ["A16"]
 [[test]]
 name = "retrieval::hybrid_search_finds_the_ingested_doc"
 claims = ["A9"]
+partial = ["A9"]
 
 [[test]]
 name = "tools::web_fetch_reads_a_public_page"
 claims = ["A12"]
+partial = ["A12"]
 
 [[test]]
 name = "tools::declarative_http_tool_calls_the_endpoint"
@@ -630,6 +655,7 @@ claims = ["P4"]
 [[test]]
 name = "cargo xtask run-examples troupekit-index/recall"
 claims = ["A9"]
+partial = ["A9"]
 
 [[test]]
 name = "cargo xtask run-examples troupekit-cli/ingest"
@@ -679,10 +705,12 @@ partial = ["D6"]
 [[test]]
 name = "spend::estimate_counts_the_full_max_tokens_before_the_call"
 claims = ["M1", "M2"]
+partial = ["M1", "M2"]
 
 [[test]]
 name = "spend::estimate_counts_every_allowed_web_search"
 claims = ["M2"]
+partial = ["M2"]
 
 [[test]]
 name = "spend::user_cap_on_the_sqlite_ledger_holds_after_a_restart"
@@ -692,3 +720,28 @@ claims = ["M4", "M5"]
 name = "spend::suite_cap_stops_a_new_process_on_its_run_key"
 claims = ["M13"]
 partial = ["M13"]
+
+[[test]]
+name = "test_python_cancelled_async_resume_stops_the_run"
+claims = ["M14"]
+partial = ["M14"]
+
+[[test]]
+name = "features::one_setting_traces_every_model_call_and_tool_call_without_content"
+claims = ["A10"]
+partial = ["A10"]
+
+[[test]]
+name = "features::one_setting_traces_every_graph_step"
+claims = ["A10"]
+partial = ["A10"]
+
+[[test]]
+name = "offline::private_agent_with_a_cloud_route_connects_nowhere_off_the_device"
+claims = ["L3"]
+partial = ["L3"]
+
+[[test]]
+name = "test_python_killed_run_resumes_in_a_new_process"
+claims = ["B4", "D1"]
+partial = ["B4"]
