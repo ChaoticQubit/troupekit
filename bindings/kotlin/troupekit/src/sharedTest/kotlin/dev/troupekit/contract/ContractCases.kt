@@ -6,6 +6,7 @@ import dev.troupekit.ErrorCode
 import dev.troupekit.Event
 import dev.troupekit.EventKind
 import dev.troupekit.EventListener
+import dev.troupekit.ForkLink
 import dev.troupekit.GraphBuilder
 import dev.troupekit.HostEmbedder
 import dev.troupekit.HostException
@@ -23,6 +24,7 @@ import dev.troupekit.MemoryConfig
 import dev.troupekit.Progress
 import dev.troupekit.RunStream
 import dev.troupekit.RuntimeSettings
+import dev.troupekit.TeamMode
 import dev.troupekit.TokenSink
 import dev.troupekit.TroupekitException
 import dev.troupekit.initialize
@@ -374,6 +376,52 @@ fun deltaText(events: List<Event>): String =
     events.mapNotNull { (it.kind as? EventKind.TextDelta)?.text }.joinToString("")
 
 /**
+ * Builds an agent called `name` on a host model.
+ * Input: the agent name and a model. Output: the unbuilt `AgentBuilder`.
+ * Team cases give every member its own name.
+ */
+fun named(name: String, model: HostModel): AgentBuilder =
+    AgentBuilder(name).instructions("Do the work.").hostModel(model)
+
+/**
+ * A step tool named after its node that combines the nodes it reads.
+ * Input: the node name, the feed node names and a function of their
+ * outputs. Output: the function's text.
+ */
+class CombineTool(
+    private val toolName: String,
+    private val feeds: List<String>,
+    private val combine: (List<String>) -> String,
+) : HostTool {
+    override fun name(): String = toolName
+
+    override fun description(): String = "Combines the outputs it is fed."
+
+    override fun schemaJson(): String {
+        val properties = feeds.joinToString(",") { "${jsonString(it)}:{\"type\":\"string\"}" }
+        val required = feeds.joinToString(",") { jsonString(it) }
+        return """{"type":"object","properties":{$properties},"required":[$required]}"""
+    }
+
+    override fun call(argsJson: String): String = combine(feeds.map { stringField(argsJson, it) })
+}
+
+/**
+ * Builds writer, then `upper` and `count` in parallel, joined into `report`.
+ * Input: none. Output: the unbuilt `GraphBuilder`.
+ * Same graph as the other runners' `parallel_graph`.
+ */
+fun parallelGraph(): GraphBuilder =
+    GraphBuilder("fan")
+        .agent("writer", named("writer", ScriptedModel(listOf("draft"))))
+        .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+        .step("count", CombineTool("count", listOf("writer")) { "n${it[0].length}" })
+        .step("report", CombineTool("report", listOf("upper", "count")) { "${it[0]}:${it[1]}" })
+        .parallel("writer", listOf("upper", "count"))
+        .join("both", listOf("upper", "count"))
+        .edge("both", "report")
+
+/**
  * Runs `body` and returns its `TroupekitException.Failure`.
  * Input: a suspending body. Output: the failure; fails the test when the
  * body returns normally. Every body is built (K10), so no code skips.
@@ -388,7 +436,7 @@ suspend fun expectFailure(body: suspend () -> Unit): TroupekitException.Failure 
 }
 
 /**
- * The 25 contract cases of `troupekit-ffi-core/contract/cases.txt`, through
+ * Every contract case of `troupekit-ffi-core/contract/cases.txt`, through
  * the UniFFI Kotlin bindings. The JVM and Android runners subclass it and
  * supply the shared files and a scratch directory.
  */
@@ -695,6 +743,104 @@ abstract class ContractCases {
             assertFalse(text, text.contains("sk-flagged-secret"))
         }
         assertTrue(texts[0], texts[0].contains("application/json"))
+    }
+
+    @Test
+    fun test_team_route_picks_one_member() = runBlocking<Unit> {
+        val billing = ScriptedModel(listOf("Billing here."))
+        val tech = ScriptedModel(listOf("Replace the screen."))
+        val router = ScriptedModel(listOf("""{"next":"tech","reason":"broken device"}"""))
+        val team = named("desk", router)
+            .members(listOf(named("billing", billing), named("tech", tech)), TeamMode.ROUTE)
+        assertEquals("Replace the screen.", team.build().run("My laptop broke"))
+        assertEquals(0, billing.requests.size)
+        assertTrue(tech.requests.joinToString("\n").contains("My laptop broke"))
+    }
+
+    @Test
+    fun test_crew_manager_delegates_to_member() = runBlocking<Unit> {
+        val tech = ScriptedModel(listOf("The cable is loose."))
+        val manager = ScriptedModel(
+            listOf(
+                toolReply("delegate_work", mapOf("coworker" to "tech", "task" to "check the cable")),
+                "Fixed: the cable was loose.",
+            ),
+        )
+        val crew = named("manager", manager).manages(listOf(named("tech", tech)))
+        assertEquals("Fixed: the cable was loose.", crew.build().run("Fix my network"))
+        assertTrue(tech.requests.joinToString("\n").contains("check the cable"))
+    }
+
+    @Test
+    fun test_handoff_answers_from_target() = runBlocking<Unit> {
+        val billing = ScriptedModel(listOf("""{"next":"end","reason":"done","answer":"Refunded."}"""))
+        val tech =
+            ScriptedModel(listOf("""{"next":"end","reason":"done","answer":"Replace the screen."}"""))
+        val desk = ScriptedModel(listOf("""{"next":"tech","reason":"hardware","answer":""}"""))
+        val agent = named("desk", desk).handoffs(listOf(named("billing", billing), named("tech", tech)))
+        assertEquals("Replace the screen.", agent.build().run("My laptop broke"))
+        assertEquals(0, billing.requests.size)
+    }
+
+    @Test
+    fun test_agent_tool_member_answers() = runBlocking<Unit> {
+        val researcher = ScriptedModel(listOf("Rust 1.0 shipped in 2015."))
+        val lead = ScriptedModel(
+            listOf(
+                toolReply("researcher", mapOf("task" to "find when Rust 1.0 shipped")),
+                "It shipped in 2015.",
+            ),
+        )
+        val agent = named("lead", lead).agentTool(named("researcher", researcher))
+        val result = agent.build().runOutcome("When did Rust 1.0 ship?")
+        assertEquals("It shipped in 2015.", result.text)
+        assertEquals(1, result.memberRuns.size)
+        assertEquals(36, result.memberRuns[0].length)
+        assertTrue(researcher.requests.joinToString("\n").contains("find when Rust 1.0 shipped"))
+    }
+
+    @Test
+    fun test_member_cannot_be_its_leader() = runBlocking<Unit> {
+        val lead = named("lead", ScriptedModel(listOf("hi")))
+        val error = expectFailure { lead.members(listOf(lead), TeamMode.ROUTE).build() }
+        assertEquals(CODES["InvalidArgument"], error.code)
+        assertTrue(error.detail, error.detail.contains("own member"))
+    }
+
+    @Test
+    fun test_parallel_join_runs_both_branches() = runBlocking<Unit> {
+        val output = parallelGraph().build().run("go")
+        assertTrue(output, output.contains("DRAFT:n5"))
+    }
+
+    @Test
+    fun test_agent_fork_resumes_from_step() = runBlocking<Unit> {
+        val database = File(scratch(), "runs.db").path
+        val agent = named("helper", ScriptedModel(listOf("hello"))).sqlite(database).build()
+        val result = agent.runOutcome("hi")
+        val history = agent.history(result.runId)
+        assertTrue(history.size >= 2)
+        assertTrue(history.all { it.runId == result.runId })
+        assertEquals(history.map { it.step }.sorted(), history.map { it.step })
+        val child = agent.fork(result.runId, history[0].step)
+        assertNotEquals(result.runId, child)
+        assertEquals("hello", agent.resume(child))
+        val error = expectFailure { agent.fork(result.runId, 10_000uL) }
+        assertEquals(CODES["Config"], error.code)
+    }
+
+    @Test
+    fun test_graph_fork_is_listed_in_forks() = runBlocking<Unit> {
+        val database = File(scratch(), "graph.db").path
+        val graph = parallelGraph().sqlite(database).build()
+        val result = graph.runResult("go")
+        val history = graph.history(result.runId)
+        assertTrue(history.size >= 2)
+        val step = history[0].step
+        val child = graph.fork(result.runId, step)
+        assertEquals(listOf(ForkLink(child, result.runId, step)), graph.forks(result.runId))
+        val replayed = graph.resume(child)
+        assertTrue(replayed, replayed.contains("DRAFT:n5"))
     }
 
     @Test
