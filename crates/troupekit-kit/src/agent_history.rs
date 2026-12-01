@@ -65,10 +65,14 @@ impl BuiltAgent {
 
     /// Returns every kept checkpoint of run `run_id`, oldest step first.
     /// A store without history returns only the latest step. Needs
-    /// `Storage::sqlite(..)` or `Storage::custom(..)` checkpoints.
+    /// `Storage::sqlite(..)` or `Storage::custom(..)` checkpoints. Returns
+    /// a config error for a run another agent started.
     pub async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, KitError> {
         let store = self.durable("history")?;
         let history = store.history(run_id).await?;
+        if let Some(first) = history.first() {
+            self.own_run(first)?;
+        }
         assert!(history.iter().all(|cp| cp.run_id == run_id));
         Ok(history)
     }
