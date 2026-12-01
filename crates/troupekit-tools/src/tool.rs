@@ -237,10 +237,17 @@ mod tests {
 
     #[test]
     fn hosted_stand_in_reports_the_network() {
+        /// Arguments of the stand-in search tool.
+        #[derive(serde::Deserialize, crate::JsonSchema)]
+        #[schema(crate = "crate")]
+        struct Query {
+            /// The search words.
+            q: String,
+        }
         let inner = crate::typed::typed_tool(
             "web_search",
             "Search.",
-            |_a: serde_json::Value, _c: ToolContext| async { Ok(ToolOutput::text("x")) },
+            |a: Query, _c: ToolContext| async move { Ok(ToolOutput::text(a.q)) },
         );
         let inner: Arc<dyn Tool> = Arc::new(inner);
         assert!(!inner.uses_network(), "a plain tool stays local by default");

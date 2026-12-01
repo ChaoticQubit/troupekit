@@ -60,6 +60,7 @@ mod tests {
             web_fetch(fake, 10).spec().schema,
             json!({
                 "type": "object",
+                "description": "Arguments of the `web_fetch` tool.",
                 "additionalProperties": false,
                 "properties": {
                     "url": {"type": "string", "description": "Absolute http or https URL of a public page."}

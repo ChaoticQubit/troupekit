@@ -796,6 +796,7 @@ mod tests {
             kit.tools()[0].spec().schema,
             json!({
                 "type": "object",
+                "description": "Arguments of the `web_search` tool.",
                 "additionalProperties": false,
                 "properties": {
                     "query": {"type": "string", "description": "What to search the web for.", "minLength": 1},
