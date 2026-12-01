@@ -778,6 +778,52 @@ impl VectorStore for SqliteVectors {
             })
             .await
     }
+
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let settings = read_cached(&self.state).settings.clone();
+        if ids.len() > settings.max_batch {
+            return Err(CoreError::Store(format!(
+                "delete of {} ids, above max_batch {}",
+                ids.len(),
+                settings.max_batch
+            )));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let state = Arc::clone(&self.state);
+        let ids = ids.to_vec();
+        self.store
+            .call(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+                let mut cached = write_cached(&state);
+                reload_if_needed(&tx, &state, &mut cached)?;
+                cached.stale = true;
+                let mut removed = 0u64;
+                for id in &ids {
+                    let old: Option<(i64, String)> = tx
+                        .prepare_cached("SELECT key, text FROM chunk WHERE index_name = ?1 AND id = ?2")
+                        .map_err(db)?
+                        .query_row(params![state.name, id], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()
+                        .map_err(db)?;
+                    if let Some((key, text)) = old {
+                        delete_row(&tx, key, &text)?;
+                        cached.index.remove(to_id(key)?);
+                        removed += 1;
+                    }
+                }
+                assert!(removed <= ids.len() as u64);
+                let changes = cached.index.take_changes();
+                write_pages(&tx, &state.name, changes)?;
+                let generation = bump_generation(&tx, &state.name)?;
+                tx.commit().map_err(db)?;
+                cached.generation = generation;
+                cached.stale = false;
+                Ok(removed)
+            })
+            .await
+    }
 }
 
 /// Deletes every chunk of one source, with its meta and keyword rows,

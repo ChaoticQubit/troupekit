@@ -149,6 +149,32 @@ async fn upsert_then_search_matches_brute_force_in_memory() {
 }
 
 #[tokio::test]
+async fn a_delete_is_seen_by_a_second_handle_and_after_a_reopen() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let vectors = docs(&store).await;
+    vectors
+        .upsert(vec![
+            rec("a", vec![1.0; DIMS], "alpha", &[("k", "v")]),
+            rec("b", vec![0.5; DIMS], "beta", &[("k", "v")]),
+        ])
+        .await
+        .unwrap();
+    let other = SqliteStore::open(&t.path).await.unwrap();
+    let second = docs(&other).await;
+    assert_eq!(second.search(&[1.0; DIMS], 8, &filter(&[])).await.unwrap().len(), 2);
+    assert_eq!(vectors.delete(&["a".into(), "missing".into()]).await.unwrap(), 1);
+    let hits = second.search(&[1.0; DIMS], 8, &filter(&[])).await.unwrap();
+    assert_eq!(ids(&hits), vec!["b"]);
+    assert!(second.search_text("alpha", 8, &filter(&[])).await.unwrap().is_empty());
+    drop((vectors, second, store, other));
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let hits = docs(&store).await.search(&[1.0; DIMS], 8, &filter(&[])).await.unwrap();
+    assert_eq!(ids(&hits), vec!["b"]);
+    assert_eq!(count(&t.path, "SELECT count(*) FROM chunk_meta"), 1);
+}
+
+#[tokio::test]
 async fn text_and_meta_round_trip() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();

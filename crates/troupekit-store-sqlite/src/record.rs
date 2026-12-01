@@ -215,4 +215,30 @@ impl ResponseCache for SqliteStore {
         })
         .await
     }
+
+    async fn expired_keys(
+        &self,
+        now_ms: i64,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        let prefix = prefix.to_vec();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT key FROM response_cache \
+                     WHERE expires_ms <= ?1 AND substr(key, 1, ?3) = ?2 \
+                     ORDER BY expires_ms, id LIMIT ?4",
+                )
+                .map_err(db)?;
+            let rows = stmt
+                .query_map(params![now_ms, prefix, prefix.len() as i64, limit], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .map_err(db)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db)
+        })
+        .await
+    }
 }

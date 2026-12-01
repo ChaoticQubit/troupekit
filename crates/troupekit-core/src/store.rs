@@ -232,12 +232,18 @@ impl Filter {
 
 /// Object-safe vector index of a fixed dimension, so a store can be chosen
 /// at runtime. `upsert` and `search` return `CoreError::DimensionMismatch`
-/// for vectors whose length is not `dims`.
+/// for vectors whose length is not `dims`. `delete` removes the records
+/// with the given ids, skips unknown ids and returns how many it removed;
+/// the default removes nothing, so a store without it keeps every record.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
     fn dims(&self) -> usize;
     async fn upsert(&self, records: Vec<VectorRecord>) -> Result<(), CoreError>;
     async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError>;
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let _ = ids;
+        Ok(0)
+    }
 }
 
 /// Object-safe keyword search over stored text, so a store can be chosen
@@ -474,9 +480,16 @@ pub struct CacheEntry {
 /// stored under exactly `key` in `scope` while `now_ms` is before its
 /// expiry; `cache` replaces any entry with the same scope and key;
 /// `prune_cache` deletes every entry expired at `now_ms` and returns how many.
+/// `expired_keys` lists at most `limit` keys starting with `prefix` of
+/// entries expired at `now_ms`, oldest expiry first, without deleting
+/// them; the default lists none.
 #[async_trait]
 pub trait ResponseCache: Send + Sync {
     async fn cached(&self, scope: &str, hash: u64, key: &[u8], now_ms: i64) -> Result<Option<Value>, CoreError>;
     async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError>;
     async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError>;
+    async fn expired_keys(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+        let _ = (now_ms, prefix, limit);
+        Ok(Vec::new())
+    }
 }

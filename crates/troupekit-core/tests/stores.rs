@@ -48,6 +48,17 @@ async fn vector_search_ranks_and_filters() {
 }
 
 #[tokio::test]
+async fn vector_delete_removes_only_known_ids() {
+    let v = InMemVectors::new(2);
+    let rec = |id: &str| VectorRecord { id: id.into(), vector: vec![1.0, 0.0], text: String::new(), meta: BTreeMap::new() };
+    v.upsert(vec![rec("a"), rec("b")]).await.unwrap();
+    assert_eq!(v.delete(&["a".into(), "zzz".into()]).await.unwrap(), 1);
+    let hits = v.search(&[1.0, 0.0], 8, &Filter::default()).await.unwrap();
+    assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+    assert_eq!(v.delete(&[]).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn blobs_round_trip() {
     let b = InMemBlobs::default();
     b.put("goals/1/plan.pdf", vec![1, 2, 3]).await.unwrap();

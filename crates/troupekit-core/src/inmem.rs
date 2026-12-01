@@ -243,6 +243,12 @@ impl VectorStore for InMemVectors {
         hits.truncate(k);
         Ok(hits)
     }
+
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let mut map = self.records.lock().await;
+        let removed = ids.iter().filter(|id| map.remove(id.as_str()).is_some()).count();
+        Ok(u64::try_from(removed).expect("record count fits in u64"))
+    }
 }
 
 /// In-memory `BlobStore` for tests and examples.
@@ -340,5 +346,17 @@ impl ResponseCache for InMemResponseCache {
         let before = entries.len();
         entries.retain(|_, e| now_ms < e.expires_ms);
         Ok(u64::try_from(before - entries.len()).expect("entry count fits in u64"))
+    }
+
+    async fn expired_keys(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+        let entries = self.0.lock().await;
+        let mut expired: Vec<(i64, &Vec<u8>)> = entries
+            .values()
+            .filter(|e| e.expires_ms <= now_ms && e.key.starts_with(prefix))
+            .map(|e| (e.expires_ms, &e.key))
+            .collect();
+        expired.sort();
+        expired.truncate(limit);
+        Ok(expired.into_iter().map(|(_, key)| key.clone()).collect())
     }
 }

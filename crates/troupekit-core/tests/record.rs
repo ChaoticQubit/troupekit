@@ -118,3 +118,26 @@ async fn cache_answers_only_the_exact_key_in_its_scope_until_expiry() {
         "pruned"
     );
 }
+
+#[tokio::test]
+async fn expired_keys_lists_expired_keys_with_the_prefix_oldest_first() {
+    let c = InMemResponseCache::default();
+    c.cache(entry("coach", 1, b"similar:b", 150)).await.unwrap();
+    c.cache(entry("coach", 2, b"similar:a", 120)).await.unwrap();
+    c.cache(entry("coach", 3, b"similar:c", 300)).await.unwrap();
+    c.cache(entry("coach", 4, b"exact", 100)).await.unwrap();
+    let keys = c.expired_keys(200, b"similar:", 8).await.unwrap();
+    assert_eq!(keys, vec![b"similar:a".to_vec(), b"similar:b".to_vec()]);
+    assert_eq!(
+        c.expired_keys(200, b"similar:", 1).await.unwrap(),
+        vec![b"similar:a".to_vec()]
+    );
+    assert_eq!(c.expired_keys(200, b"", 8).await.unwrap().len(), 3);
+    assert!(
+        c.cached("coach", 2, b"similar:a", 0)
+            .await
+            .unwrap()
+            .is_some(),
+        "listing deletes nothing"
+    );
+}
