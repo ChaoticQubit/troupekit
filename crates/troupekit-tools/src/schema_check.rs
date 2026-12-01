@@ -146,8 +146,10 @@ struct Node {
 /// annotations `$schema`, `$comment`, `title`, `description`, `default`,
 /// `examples`, `deprecated`, `readOnly`, `writeOnly` and `format` are
 /// ignored, and so are `unevaluatedProperties` and `unevaluatedItems`
-/// when `true`, which allow everything. Any other keyword or value is
-/// refused when the schema compiles.
+/// when `true`, which allow everything. `format` is an annotation, as in
+/// draft 2020-12, and never asserted. `pattern` is refused, so a schema
+/// that needs a regex fails closed rather than going unchecked. Any
+/// other keyword or value is refused when the schema compiles.
 #[derive(Debug)]
 pub struct Schema {
     nodes: Vec<Node>,
