@@ -43,7 +43,7 @@ protocol = "openai"
 base_url = "https://api.openai.com/v1"
 auth = "bearer"
 price_source = "https://developers.openai.com/api/docs/pricing"
-quirks = { max_tokens_field = "max_completion_tokens", temperature = false }
+quirks = { max_tokens_field = "max_completion_tokens", temperature = false, prompt_cache_key = true }
 
 [[vendor.model]]
 id = "gpt-6.2-sol"

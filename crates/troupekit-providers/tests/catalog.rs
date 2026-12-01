@@ -90,6 +90,11 @@ fn shipped_catalog_loads_with_every_required_vendor() {
         c.vendor("openai").unwrap().quirks.max_tokens_field,
         MaxTokensField::MaxCompletionTokens
     );
+    assert!(c.vendor("openai").unwrap().quirks.prompt_cache_key);
+    assert!(
+        !c.vendor("deepseek").unwrap().quirks.prompt_cache_key,
+        "only OpenAI gets the key"
+    );
     assert_eq!(c.vendor("google").unwrap().protocol, Protocol::Gemini);
     assert_eq!(
         c.vendor("deepseek").unwrap().quirks.output_schema,

@@ -697,6 +697,7 @@ impl AgentRun {
             temperature: None,
             output_schema: self.spec.output.clone(),
             cache: None,
+            cache_scope: Some(self.spec.persona.clone()),
         }
     }
 

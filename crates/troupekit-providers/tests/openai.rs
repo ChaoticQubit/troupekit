@@ -258,3 +258,48 @@ fn reasoning_parts_are_never_sent_to_openai() {
     .unwrap();
     assert_eq!(body["messages"][1]["content"], "ok");
 }
+
+#[test]
+fn request_sends_a_stable_prompt_cache_key_without_user_text() {
+    use troupekit_providers::CacheMode;
+    let quirks = Quirks {
+        prompt_cache_key: true,
+        ..openai_quirks()
+    };
+    let key_of = |scope: Option<&str>, model: &str, mode: Option<CacheMode>, quirks: &Quirks| {
+        let mut req = rich_request();
+        req.cache_scope = scope.map(str::to_string);
+        req.cache = mode;
+        encode(Protocol::OpenAi, quirks, model, &req, false).unwrap()["prompt_cache_key"].clone()
+    };
+    let key = key_of(Some("coach"), "gpt-6.2-sol", None, &quirks);
+    let text = key.as_str().unwrap();
+    assert_eq!(text.len(), 16);
+    assert!(text.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(!text.contains("coach") && !text.contains("Plan"));
+    assert_eq!(
+        key,
+        key_of(Some("coach"), "gpt-6.2-sol", Some(CacheMode::Both), &quirks)
+    );
+    assert_ne!(key, key_of(Some("writer"), "gpt-6.2-sol", None, &quirks));
+    assert_ne!(key, key_of(Some("coach"), "gpt-6.1-terra", None, &quirks));
+    assert!(key_of(Some("coach"), "m", Some(CacheMode::Off), &quirks).is_null());
+    assert!(key_of(Some("coach"), "m", Some(CacheMode::Local), &quirks).is_null());
+    assert!(key_of(None, "m", None, &quirks).is_null());
+    assert!(
+        key_of(Some("coach"), "m", None, &openai_quirks()).is_null(),
+        "quirk off"
+    );
+}
+
+#[test]
+fn the_prompt_cache_key_is_fnv_1a_of_scope_and_model() {
+    let mut req = rich_request();
+    req.cache_scope = Some("a".into());
+    let quirks = Quirks {
+        prompt_cache_key: true,
+        ..openai_quirks()
+    };
+    let body = encode(Protocol::OpenAi, &quirks, "b", &req, false).unwrap();
+    assert_eq!(body["prompt_cache_key"], "e5d29919042666b2");
+}

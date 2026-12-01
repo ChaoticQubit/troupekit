@@ -71,6 +71,7 @@ pub fn rich_request() -> CompletionRequest {
         temperature: Some(0.5),
         output_schema: Some(json!({"type":"object","properties":{"plan":{"type":"string"}}})),
         cache: None,
+        cache_scope: None,
     }
 }
 

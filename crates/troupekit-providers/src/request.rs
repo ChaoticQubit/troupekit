@@ -53,6 +53,8 @@ pub struct CompletionRequest {
     pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
 }
 
 impl CompletionRequest {
@@ -69,6 +71,7 @@ impl CompletionRequest {
             temperature: None,
             output_schema: None,
             cache: None,
+            cache_scope: None,
         }
     }
 
