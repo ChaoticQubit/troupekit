@@ -84,11 +84,6 @@ impl Reservation<'_> {
         assert!(self.ledger_hold.is_none());
     }
 
-    /// Keeps the ledger hold until it expires, so spend still parked in
-    /// this process stays visible to the other processes. Output: none.
-    fn keep_ledger_hold(&mut self) {
-        self.ledger_hold = None;
-    }
 }
 
 impl Drop for Reservation<'_> {
@@ -443,6 +438,9 @@ impl RoutedModel {
     /// so a cancelled call never drops it, then writes the parked totals and
     /// releases `held` under the admission lock, so an admission sees the
     /// charge or the reservation. Reads count parked spend until written.
+    /// A ledger hold is released in the write's own task once today's
+    /// parked spend is written, so a cancelled caller never writes twice;
+    /// spend still parked keeps the hold until it expires.
     async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
         let key = self.day_key();
         *self
@@ -453,20 +451,37 @@ impl RoutedModel {
             .entry(key.clone())
             .or_default() += usage;
         let _admit = self.shared.admit.lock().await;
-        if held.ledger_hold.is_none() {
+        let Some(id) = held.ledger_hold.take() else {
             self.flush().await;
             drop(held);
             return;
-        }
-        let io = Arc::clone(&self.shared.ledger_io).lock_owned().await;
-        write_parked(&self.shared).await;
-        drop(io);
-        if self.unrecorded(&key).cost_usd_micros == 0 {
-            held.release_ledger_hold().await;
-        } else {
-            held.keep_ledger_hold();
-        }
+        };
+        let shared = Arc::clone(&self.shared);
+        let scope = troupekit_trace::current();
+        let write = tokio::spawn(async move {
+            let io = Arc::clone(&shared.ledger_io).lock_owned().await;
+            let parked = write_parked(&shared);
+            match scope {
+                Some(scope) => scope.in_scope(parked).await,
+                None => parked.await,
+            }
+            drop(io);
+            let left = shared
+                .unrecorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .map_or(0, |u| u.cost_usd_micros);
+            if left == 0 {
+                let _ = shared.ledger.release(id).await;
+            }
+        });
         drop(held);
+        if let Err(e) = write.await {
+            if e.is_panic() {
+                std::panic::resume_unwind(e.into_panic());
+            }
+        }
     }
 
     /// Writes every parked total to the ledger under the ledger lock. The
@@ -859,6 +874,9 @@ impl RoutedModel {
                 }
                 if remote && failed.usage != Usage::default() {
                     self.charge(failed.usage, held).await;
+                } else {
+                    let mut held = held;
+                    held.release_ledger_hold().await;
                 }
                 return Err(failed);
             }
