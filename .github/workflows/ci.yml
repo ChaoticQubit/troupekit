@@ -187,6 +187,78 @@ jobs:
         shell: bash
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features llama,knowledge --examples
 
+  postgres:
+    name: postgres store
+    runs-on: ubuntu-latest
+    env:
+      TROUPEKIT_PG_URL: postgres://postgres:troupekit-ci@127.0.0.1:5432/postgres
+      TROUPEKIT_PG_TLS_URL: postgres://postgres:troupekit-ci@localhost:5432/postgres?sslmode=require
+      TROUPEKIT_PG_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: gate
+        id: gate
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_REF" == release/* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          pkgs="$(cargo xtask changed-crates "$BASE")"
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
+            echo "changed-crates failed with exit $code"
+            exit "$code"
+          fi
+          case " $pkgs " in
+            *" troupekit-store-postgres "*|*" troupekit-store-conformance "*|*" troupekit-core "*) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.gate.outputs.run == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-postgres-${{ hashFiles('Cargo.lock') }}
+      - name: start postgres with tls
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/pg"
+          mkdir -p "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=troupekit-ci-ca" -keyout "$dir/ca.key" -out "$dir/ca.crt"
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$dir/server.key" -out "$dir/server.csr"
+          printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$dir/server.ext"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 -extfile "$dir/server.ext" -out "$dir/server.crt"
+          sudo chown 999:999 "$dir/server.key" "$dir/server.crt"
+          sudo chmod 600 "$dir/server.key"
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=troupekit-ci -v "$dir:/certs:ro" \
+            pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for _ in $(seq 1 60); do
+            if docker exec pg pg_isready -U postgres -h 127.0.0.1; then break; fi
+            sleep 1
+          done
+          docker exec pg pg_isready -U postgres -h 127.0.0.1
+          echo "TROUPEKIT_PG_ROOT_PEM=$dir/ca.crt" >> "$GITHUB_ENV"
+      - name: store tests against postgres
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: cargo xtask no-warnings cargo test -p troupekit-store-postgres --locked
+      - name: postgres log
+        if: ${{ failure() && steps.gate.outputs.run == 'true' }}
+        run: docker logs pg
+
   cipher:
     name: cipher ${{ matrix.feature }}
     runs-on: ubuntu-latest
