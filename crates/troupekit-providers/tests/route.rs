@@ -1534,7 +1534,22 @@ async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_pri
     let (model, ledger) = declared_cloud("", retried_at(lower), declared);
     let reply = model.complete(&req()).await.unwrap();
     assert_eq!(text(&reply), "cloud");
-    assert_eq!(reply.usage.cost_usd_micros, 60, "two tries of 30 at the declared price");
+    assert_eq!(reply.usage.cost_usd_micros, 30, "the reply's own try at the declared price");
+    assert_eq!(ledger.costs(), [60], "the ledger bills both tries");
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let (reply, spent) = model.complete_split(&req()).await.unwrap();
+    assert_eq!((reply.usage.cost_usd_micros, spent.cost_usd_micros), (30, 30));
+    assert_eq!(ledger.costs(), [60]);
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let billed = model.complete_billed(&req()).await.unwrap();
+    assert_eq!(billed.usage.cost_usd_micros, 60, "two tries of 30 at the declared price");
+    assert_eq!(ledger.costs(), [60]);
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed.usage.cost_usd_micros, 30);
     assert_eq!(ledger.costs(), [60]);
 }
 

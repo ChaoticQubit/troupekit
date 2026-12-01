@@ -83,6 +83,32 @@ pub trait Model: Send + Sync {
     ) -> Result<CompletionResponse, FailedCall> {
         self.stream(req, on_delta).await.map_err(FailedCall::from)
     }
+
+    /// Runs `complete_billed` but keeps apart `spent`, the usage of the
+    /// failed tries made before the reply, so a caller can return the
+    /// reply's own usage and still bill the sum. Output: the reply and
+    /// `spent`, or the failed call billed with every try. Default:
+    /// `complete_billed` with zero `spent`; a model that retries overrides it.
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.complete_billed(req)
+            .await
+            .map(|reply| (reply, Usage::default()))
+    }
+
+    /// Runs `stream_billed` and keeps `spent` apart as `complete_split`
+    /// does. Default: `stream_billed` with zero `spent`.
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.stream_billed(req, on_delta)
+            .await
+            .map(|reply| (reply, Usage::default()))
+    }
 }
 
 /// A failed model call and the usage its provider reported before it
