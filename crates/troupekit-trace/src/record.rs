@@ -200,7 +200,7 @@ fn push_clean(out: &mut String, clean: Clean) {
 }
 
 fn scrub(inner: &Inner, text: &str) -> String {
-    let (clean, was_cut) = redact::cut(redact::scrub(text, &inner.scrub));
+    let (clean, was_cut) = redact::scrub_cut(text, &inner.scrub);
     if was_cut {
         inner.shared.truncated.fetch_add(1, Ordering::Relaxed);
     }
