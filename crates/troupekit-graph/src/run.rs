@@ -1238,9 +1238,11 @@ impl GraphRun {
     /// Tightens the graph limits with `limits`, each layer the stricter of
     /// the two (`Limits::stricter`), and every agent branch's and subflow
     /// child's limits with its share of them, so a host that lowered limits
-    /// binds older runs. Input: the limits. Output: none.
+    /// binds older runs; delegate members get the new limits from the next
+    /// step. Input: the limits. Output: none.
     pub fn tighten(&mut self, limits: &Limits) {
         self.limits = self.limits.clone().stricter(limits);
+        self.registries.0.clear();
         let spent = self.usage().cost_usd_micros;
         let base = self.limits.clone();
         for b in &mut self.branches {
@@ -1260,12 +1262,14 @@ impl GraphRun {
 
     /// Replaces the graph limits with `limits` and resumes every branch
     /// paused on its budget with the new remaining run budget, then queues
-    /// the run. Returns `Resume` when the run is finished.
+    /// the run; delegate members get the new limits from the next step.
+    /// Returns `Resume` when the run is finished.
     pub fn raise_budget(&mut self, limits: Limits) -> Result<(), GraphError> {
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
             return Err(GraphError::Resume("the run is finished".into()));
         }
         self.limits = limits;
+        self.registries.0.clear();
         if self.even() {
             self.top_up(true).map_err(GraphError::Resume)?;
             self.queue();
@@ -2468,7 +2472,7 @@ impl GraphRun {
             let fail = |m: String| format!("node `{id}`: {m}");
             let p = io.persona(persona).await.map_err(|e| fail(e.to_string()))?;
             let delegates = node_delegates(self.flow.as_deref(), &id).to_vec();
-            let (reg, _) = node_registry(io, &delegates, &p.tools).await.map_err(fail)?;
+            let (reg, _) = node_registry(io, &delegates, &p.tools, &self.limits).await.map_err(fail)?;
             self.registries.0.insert(id, Arc::new(reg));
         }
         Ok(())
@@ -2863,7 +2867,7 @@ impl GraphRun {
                         let tools = if delegates.is_empty() {
                             None
                         } else {
-                            let (reg, names) = node_registry(io, &delegates, &p.tools).await.map_err(fail)?;
+                            let (reg, names) = node_registry(io, &delegates, &p.tools, &self.limits).await.map_err(fail)?;
                             p.tools.extend(names);
                             let reg = Arc::new(reg);
                             self.registries.0.insert(node.id.clone(), reg.clone());
@@ -3018,15 +3022,23 @@ fn node_delegates<'f>(flow: Option<&'f Flow>, id: &str) -> &'f [String] {
     }
 }
 
+/// Builds the tool registry of an agent node with `delegates`: its
+/// persona tools plus the delegation tools. Members run under the graph's
+/// call, scope and user `limits`; their run cap is the caller's share,
+/// set per call. Output: the registry and the delegation tool names.
 async fn node_registry(
     io: &dyn GraphIo,
     delegates: &[String],
     persona_tools: &[String],
+    limits: &Limits,
 ) -> Result<(ToolRegistry, Vec<String>), String> {
     let shared = io
         .agent_arc()
         .ok_or("delegates need a GraphIo that shares its AgentIo (agent_arc)")?;
-    let mut settings = DelegateSettings::default();
+    let mut settings = DelegateSettings::default().with_limits(Limits {
+        run: None,
+        ..limits.clone()
+    });
     if let Some(store) = io.checkpoints() {
         settings = settings.with_store(store);
     }

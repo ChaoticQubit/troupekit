@@ -403,6 +403,64 @@ async fn member_run_resumes_from_its_checkpoint_after_a_crash() {
     assert_eq!(model.seen().len(), 3);
 }
 
+#[tokio::test]
+async fn a_restored_member_takes_the_current_period_key() {
+    use troupekit_agent::budget::{PeriodLimit, UsageLedger};
+    let transient = Err(ProviderError::new(
+        ProviderErrorKind::RateLimited,
+        "slow down",
+    ));
+    let s = setup(
+        vec![calls(&[("c1", "echo")]), transient, text("done")],
+        PRICE,
+    );
+    let (model, ledger) = (s.model.clone(), s.ledger.clone());
+    let io: Arc<dyn AgentIo> = Arc::new(s.io);
+    let store = Arc::new(InMemCheckpoints::default());
+    let day = |key: &str, max: u64| {
+        DelegateSettings::default()
+            .with_store(store.clone())
+            .with_limits(Limits {
+                user: Some(PeriodLimit {
+                    key: key.into(),
+                    max_usd_micros: max,
+                }),
+                ..Limits::default()
+            })
+    };
+    let persona = member("helper", "fake/m", "tools = ['echo']");
+    let (_, ctx) = ctx();
+    let monday = AgentTool::new(
+        "helper",
+        "Asks.",
+        persona.clone(),
+        io.clone(),
+        day("user:u:d1", 1_000_000),
+    )
+    .unwrap();
+    let first = monday.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert!(first.is_error, "the member stopped on the transient error");
+    assert_eq!(model.seen().len(), 2);
+    ledger
+        .record(
+            "user:u:d2",
+            Usage {
+                cost_usd_micros: 1_000_000,
+                ..Usage::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tuesday =
+        AgentTool::new("helper", "Asks.", persona, io, day("user:u:d2", 1_000_000)).unwrap();
+    tuesday.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert_eq!(
+        model.seen().len(),
+        2,
+        "the resumed member is admitted against the spent d2 key, not the d1 key it saved"
+    );
+}
+
 #[test]
 fn defaults_are_the_safe_values() {
     let d = DelegateSettings::default();
