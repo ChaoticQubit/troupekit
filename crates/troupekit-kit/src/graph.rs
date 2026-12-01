@@ -268,7 +268,7 @@ impl Graph {
             Some(flow) => flow.workflow().clone(),
             None => self.workflow(&order, &names, &outputs)?,
         };
-        let (opened, durable_ledger, _) = self.storage.open().await?;
+        let (opened, durable_ledger, _, _) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()

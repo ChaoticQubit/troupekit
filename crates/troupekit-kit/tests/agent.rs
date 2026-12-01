@@ -340,3 +340,45 @@ async fn record_file_reads_the_redaction_rules_at_build() {
     let on = agent().record_enabled(true).build().await.unwrap();
     assert!(on.persona().record.as_ref().unwrap().kinds.is_empty());
 }
+
+#[tokio::test]
+async fn local_cache_from_the_builder_answers_a_repeat_run() {
+    use std::time::Duration;
+    use troupekit_core::redact::RedactConfig;
+    use troupekit_providers::CacheMode;
+    let built = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig::default())
+        .cache_mode(CacheMode::Local)
+        .cache_ttl(Duration::from_secs(600))
+        .build()
+        .await
+        .unwrap();
+    let first = built.run_with("What is 2 + 40?").await.unwrap();
+    let second = built.run_with("What is 2 + 40?").await.unwrap();
+    assert_eq!(first.usage().local_cache_hits, 0);
+    assert_eq!(
+        second.usage().local_cache_hits,
+        2,
+        "both model calls answered locally"
+    );
+    assert_eq!(second.usage().cost_usd_micros, 0);
+    assert_eq!(second.text(), "The sum is 42");
+}
+
+#[tokio::test]
+async fn a_sub_second_cache_ttl_fails_build() {
+    use std::time::Duration;
+    let err = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .cache_ttl(Duration::from_millis(1500))
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cache_ttl"), "{err}");
+}

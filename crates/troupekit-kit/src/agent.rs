@@ -7,18 +7,19 @@ use crate::tool::AsTool;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use toml::Value as Toml;
 use troupekit_agent::{
     AgentRun, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona, SimpleIo,
     UsageLedger,
 };
-use troupekit_core::inmem::InMemInteractions;
+use troupekit_core::inmem::{InMemInteractions, InMemResponseCache};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::redact::RedactConfig;
-use troupekit_core::store::InteractionStore;
+use troupekit_core::store::{InteractionStore, ResponseCache};
 use troupekit_core::secret::Secret;
 use troupekit_providers::catalog::VendorSpec;
-use troupekit_providers::{Catalog, Model, Price, Transport};
+use troupekit_providers::{CacheMode, Catalog, Model, Price, Transport};
 use troupekit_tools::{Tool, ToolRegistry, Toolkit};
 
 mod from_toml;
@@ -91,6 +92,10 @@ pub struct Agent {
     record: Option<RedactConfig>,
     record_file: Option<PathBuf>,
     interactions: Option<Arc<dyn InteractionStore>>,
+    cache_mode: Option<CacheMode>,
+    cache_ttl: Option<Duration>,
+    cache_similar: Option<f32>,
+    response_cache: Option<Arc<dyn ResponseCache>>,
 }
 
 impl Agent {
@@ -142,6 +147,10 @@ impl Agent {
             record: None,
             record_file: None,
             interactions: None,
+            cache_mode: None,
+            cache_ttl: None,
+            cache_similar: None,
+            response_cache: None,
         }
     }
 
@@ -320,6 +329,36 @@ impl Agent {
         self
     }
 
+    /// Sets which caches the agent uses: `Off`, `Local`, `Provider` (the
+    /// default) or `Both`. The local cache also needs the record on and
+    /// `cache_ttl`; without them it does nothing.
+    pub fn cache_mode(mut self, mode: CacheMode) -> Self {
+        self.cache_mode = Some(mode);
+        self
+    }
+
+    /// Sets how long a local cache entry answers. No default; whole
+    /// seconds, at least one, checked at `build`.
+    pub fn cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Matches local cache entries by meaning: a hit needs a similarity
+    /// of at least `threshold`, between 0.0 and 1.0. Needs an embedder.
+    pub fn cache_similar(mut self, threshold: f32) -> Self {
+        self.cache_similar = Some(threshold);
+        self
+    }
+
+    /// Keeps the local response cache in `store`. Default: the `sqlite`
+    /// storage file, or memory for `memory` storage; `custom` storage
+    /// needs this when the local cache is on, or `build` fails.
+    pub fn response_cache(mut self, store: Arc<dyn ResponseCache>) -> Self {
+        self.response_cache = Some(store);
+        self
+    }
+
     /// Sets where run checkpoints live.
     /// Defaults to `Storage::memory()`, fresh per run.
     /// Returns the builder.
@@ -475,7 +514,7 @@ impl Agent {
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
         let this = self;
-        let (store, durable, opened_record) = this.storage.open().await?;
+        let (store, durable, opened_record, opened_cache) = this.storage.open().await?;
         let ledger = this
             .ledger
             .clone()
@@ -502,6 +541,10 @@ impl Agent {
         io.interactions = this.interactions.clone().or(opened_record).or_else(|| {
             let in_memory = this.storage.is_memory() && prepared.persona.record.is_some();
             in_memory.then(|| Arc::new(InMemInteractions::default()) as Arc<dyn InteractionStore>)
+        });
+        io.response_cache = this.response_cache.clone().or(opened_cache).or_else(|| {
+            let in_memory = this.storage.is_memory() && prepared.persona.cache.mode.uses_local();
+            in_memory.then(|| Arc::new(InMemResponseCache::default()) as Arc<dyn ResponseCache>)
         });
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
@@ -814,6 +857,26 @@ impl Agent {
         }
         if let Some(tokens) = self.max_tokens {
             table.insert("max_tokens".into(), Toml::Integer(i64::from(tokens)));
+        }
+        if self.cache_mode.is_some() || self.cache_ttl.is_some() || self.cache_similar.is_some() {
+            let mut cache = toml::Table::new();
+            if let Some(mode) = self.cache_mode {
+                let mode = Toml::try_from(mode).expect("a cache mode serializes");
+                cache.insert("mode".into(), mode);
+            }
+            if let Some(ttl) = self.cache_ttl {
+                let secs = ttl.as_secs();
+                if secs == 0 || ttl.subsec_nanos() != 0 {
+                    return Err(KitError::config(&self.name, format!("cache_ttl must be whole seconds, at least 1, got {ttl:?}")));
+                }
+                cache.insert("ttl".into(), Toml::String(format!("{secs}s")));
+            }
+            if let Some(threshold) = self.cache_similar {
+                let mut similar = toml::Table::new();
+                similar.insert("similar".into(), Toml::Float(f64::from(threshold)));
+                cache.insert("match".into(), Toml::Table(similar));
+            }
+            table.insert("cache".into(), Toml::Table(cache));
         }
         let from_file = match &self.record_file {
             Some(path) => {

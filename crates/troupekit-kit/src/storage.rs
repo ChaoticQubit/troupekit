@@ -3,12 +3,13 @@ use std::fmt;
 #[cfg(feature = "sqlite")]
 use std::path::PathBuf;
 use std::sync::Arc;
-use troupekit_core::store::{CheckpointStore, InteractionStore, UsageLedger};
+use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache, UsageLedger};
 
 pub(crate) type Opened = (
     Option<Arc<dyn CheckpointStore>>,
     Option<Arc<dyn UsageLedger>>,
     Option<Arc<dyn InteractionStore>>,
+    Option<Arc<dyn ResponseCache>>,
 );
 
 /// Where an agent or graph keeps run checkpoints. `memory()` (the
@@ -66,17 +67,23 @@ impl Storage {
 
     /// Opens the checkpoint store and, for `sqlite`, the same file as the
     /// durable default ledger for a route's daily cloud spend and as the
-    /// interaction record. Output: the store, the ledger and the record
-    /// store; `memory` and `custom` give no ledger and no record store.
+    /// interaction record and the local response cache. Output: the store,
+    /// the ledger, the record store and the response cache; `memory` and
+    /// `custom` give only the checkpoint store, if any.
     pub(crate) async fn open(&self) -> Result<Opened, KitError> {
         match &self.0 {
-            Kind::Memory => Ok((None, None, None)),
+            Kind::Memory => Ok((None, None, None, None)),
             #[cfg(feature = "sqlite")]
             Kind::Sqlite(path) => {
                 let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(path).await?);
-                Ok((Some(store.clone()), Some(store.clone()), Some(store)))
+                Ok((
+                    Some(store.clone()),
+                    Some(store.clone()),
+                    Some(store.clone()),
+                    Some(store),
+                ))
             }
-            Kind::Custom(store) => Ok((Some(store.clone()), None, None)),
+            Kind::Custom(store) => Ok((Some(store.clone()), None, None, None)),
         }
     }
 }
