@@ -143,3 +143,48 @@ async fn tool_spend_the_ledger_refuses_is_kept_owed() {
         "the refused tool spend never reached the ledger"
     );
 }
+
+/// A stored member that owes hands its debt over and is saved without it,
+/// so a later restore of the member never records it a second time.
+#[tokio::test]
+async fn a_stored_member_is_saved_without_the_debt_it_hands_over() {
+    let ledger = FailsOnce::new(1);
+    let model = FakeModel::new(vec![text("member answer")]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let store = Arc::new(troupekit_core::inmem::InMemCheckpoints::default());
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default().with_store(store.clone()),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0)
+        .with_ledger(
+            troupekit_core::store::LedgerId::of(ledger.as_ref()),
+            vec!["goal:1".into()],
+        )
+        .with_periods(goal().scope, None);
+    let out = troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(out.recorded_keys, ["goal:1"]);
+    assert_eq!(
+        out.owed,
+        [("goal:1".to_string(), out.usage)],
+        "the stored member kept the debt instead of handing it over"
+    );
+    let body: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+    let id = body["member_run_id"].as_str().unwrap().parse().unwrap();
+    let cp = troupekit_core::store::CheckpointStore::latest(store.as_ref(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !AgentRun::from_checkpoint(&cp).unwrap().owes(),
+        "the saved member still owes what it handed over"
+    );
+    assert_eq!(ledger.cost("goal:1"), 0);
+}
