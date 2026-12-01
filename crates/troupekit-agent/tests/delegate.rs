@@ -722,7 +722,7 @@ async fn a_restored_member_takes_the_callers_current_period() {
 }
 
 #[tokio::test]
-async fn a_member_leaves_a_key_it_still_owes_to_the_caller() {
+async fn a_member_hands_what_it_still_owes_to_the_caller() {
     let mut s = setup(vec![text("member answer")], PRICE);
     let down = Arc::new(crate::run::DownLedger::default());
     down.down.store(true, Ordering::SeqCst);
@@ -743,9 +743,10 @@ async fn a_member_leaves_a_key_it_still_owes_to_the_caller() {
         "the member paid for one call"
     );
     assert_eq!(down.inner.usage("goal:1").cost_usd_micros, 0);
-    assert!(
-        out.recorded_keys.is_empty(),
-        "an owed key is the caller's to record: {:?}",
-        out.recorded_keys
+    assert_eq!(out.recorded_keys, ["goal:1"]);
+    assert_eq!(
+        out.owed,
+        [("goal:1".to_string(), out.usage)],
+        "the owed call is the caller's to record"
     );
 }

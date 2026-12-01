@@ -431,15 +431,34 @@ impl AgentRun {
         self.settle(io).await
     }
 
-    /// Returns the period keys this run still owes a recorded cost under,
-    /// without repeats. A member run reports only its other keys as
-    /// recorded, so its caller records these itself.
-    pub(crate) fn owed_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.unrecorded.iter().map(|(k, _)| k.clone()).collect();
-        keys.sort();
-        keys.dedup();
-        assert_eq!(keys.is_empty(), !self.owes());
-        keys
+    /// Removes and returns what this run owes under `keys`, per key, for
+    /// a caller that takes the debt over, such as the caller of a member
+    /// run on its ledger. Entries under other keys stay owed here.
+    /// Output: the entries taken, in the order they were owed.
+    pub(crate) fn hand_over_owed(&mut self, keys: &[String]) -> Vec<(String, Usage)> {
+        let before = self.unrecorded.len();
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
+            .into_iter()
+            .partition(|(k, _)| keys.contains(k));
+        self.unrecorded = kept;
+        assert_eq!(taken.len() + self.unrecorded.len(), before);
+        taken
+    }
+
+    /// Puts back entries `hand_over_owed` took when the caller could not
+    /// take them over, such as when the member checkpoint failed to save.
+    /// Input: the entries. Output: none.
+    pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage)>) {
+        self.unrecorded.splice(0..0, owed);
+    }
+
+    /// Releases the holds kept for owed cost once nothing is owed, after
+    /// the debt was handed over. Input: the io. Output: none.
+    pub(crate) async fn release_if_settled(&mut self, io: &dyn AgentIo) {
+        if !self.owes() {
+            let settled = self.settle(io).await;
+            assert!(settled.is_ok(), "settling nothing records nothing");
+        }
     }
 
     /// Returns the run's id.
@@ -955,8 +974,9 @@ impl AgentRun {
 
     /// Runs the step's tool `calls` at once, each allowed an even part of
     /// the remaining run budget, then adds the spend they report to the run
-    /// and to each ledger key the tool did not record already. Returns
-    /// `Continue`, or `Failed` when the ledger refuses the spend.
+    /// and to each ledger key the tool did not record already, plus what a
+    /// tool hands over as owed. A key the ledger refuses stays owed, as in
+    /// `bill`, and the next step records it first. Returns `Continue`.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
         let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
@@ -1013,11 +1033,21 @@ impl AgentRun {
         let before = self.usage.cost_usd_micros;
         self.usage += spent;
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
-        for out in outputs.iter().filter(|o| o.usage != Usage::default()) {
-            let skip = &out.recorded_keys;
-            if let Err(e) = budget::record_except(&self.limits, io.ledger(), out.usage, skip).await {
-                return self.fail(format!("usage ledger: {e}"));
-            }
+        for out in &outputs {
+            let unrecorded = keys.iter().filter(|k| !out.recorded_keys.contains(k));
+            let spent = unrecorded.filter(|_| out.usage != Usage::default());
+            self.unrecorded
+                .extend(spent.map(|k| (k.clone(), out.usage)));
+            self.unrecorded
+                .extend(out.owed.iter().filter(|(k, _)| keys.contains(k)).cloned());
+        }
+        if let Err(e) = self.settle(io).await {
+            trace!(
+                Trace::Budget,
+                "budget.record",
+                ok = false,
+                error = content(e.to_string()),
+            );
         }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
