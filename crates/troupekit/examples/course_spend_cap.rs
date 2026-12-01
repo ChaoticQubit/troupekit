@@ -1,4 +1,5 @@
 use troupekit::agent::Limits;
+use troupekit::core::event::PauseReason;
 use troupekit::prelude::*;
 
 const MODEL: &str = "anthropic/claude-haiku-5-5";
@@ -24,22 +25,42 @@ async fn capped(max_tokens: u32) -> Result<BuiltAgent, KitError> {
 /// Runs the same question twice. With 4 096 output tokens the worst case
 /// of one call is over the cap, so the run stops before calling the model.
 /// With 256 it fits, so the run answers. Input: ANTHROPIC_API_KEY.
-/// Output: what happened to each run.
+/// Output: what happened to each run; an error exit when either run did
+/// not do what this lesson claims.
 #[tokio::main]
-async fn main() -> Result<(), KitError> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let call_limit = PauseReason::Budget {
+        limit: "call".to_string(),
+    };
+    let mut answered = Vec::new();
     for max_tokens in [4_096, 256] {
         let agent = capped(max_tokens).await?;
         match agent.run_with("Why do agents need spend limits?").await {
-            Ok(outcome) => println!(
-                "max_tokens {max_tokens}: answered for {} millionths of a dollar: {}",
-                outcome.usage().cost_usd_micros,
-                outcome.text()
-            ),
+            Err(KitError::Paused { reason, .. }) if reason != call_limit => {
+                return Err(format!(
+                    "max_tokens {max_tokens}: paused on {reason:?}, expected the call limit"
+                )
+                .into());
+            }
+            Ok(outcome) => {
+                let cost = outcome.usage().cost_usd_micros;
+                println!(
+                    "max_tokens {max_tokens}: answered for {cost} millionths of a dollar: {}",
+                    outcome.text()
+                );
+                if cost == 0 || cost > 1_000 {
+                    return Err(format!("max_tokens {max_tokens}: a real call cost {cost}, expected 1 to 1000 millionths").into());
+                }
+                answered.push(max_tokens);
+            }
             Err(KitError::Paused { run_id, reason }) => {
                 println!("max_tokens {max_tokens}: run {run_id} paused before any model call: {reason:?}")
             }
-            Err(other) => return Err(other),
+            Err(other) => return Err(other.into()),
         }
+    }
+    if answered != [256] {
+        return Err(format!("expected only the 256-token run to answer, got {answered:?}").into());
     }
     Ok(())
 }
