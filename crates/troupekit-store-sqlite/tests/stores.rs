@@ -791,6 +791,47 @@ async fn an_expired_hold_stops_counting() {
     assert_eq!(store.held("user:3").await.unwrap(), 100, "a stale release frees no newer hold");
 }
 
+/// A clock that reads `CALLER_MS` on the thread that built it and
+/// `WORKER_MS` on any other thread, so a test can tell a time read before
+/// the store queues its write from one read inside the write.
+struct ThreadClock(std::thread::ThreadId);
+
+const CALLER_MS: i64 = 1_000;
+const WORKER_MS: i64 = 900_000;
+
+impl troupekit_core::clock::Clock for ThreadClock {
+    fn now_ms(&self) -> i64 {
+        if std::thread::current().id() == self.0 {
+            CALLER_MS
+        } else {
+            WORKER_MS
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hold_expires_hold_ms_after_its_write_runs() {
+    let t = temp();
+    let clock = std::sync::Arc::new(ThreadClock(std::thread::current().id()));
+    let store = t.with(|b| b.clock(clock).hold_ms(60_000)).await;
+    let Hold::Held(id) = store.hold(&[("user:4", 100)], 10).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let expires: i64 = conn
+        .query_row(
+            "SELECT expires_at_ms FROM usage_hold WHERE id = ?1",
+            [i64::try_from(id).unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        expires,
+        WORKER_MS + 60_000,
+        "the hold must run hold_ms from its write, not from before the write was queued"
+    );
+}
+
 #[tokio::test]
 async fn hold_ms_of_zero_is_refused() {
     let t = temp();

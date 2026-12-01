@@ -496,11 +496,13 @@ impl UsageLedger for SqliteStore {
         }
         let held_amount = to_sql_int("hold amount", amount)?;
         let caps: Vec<(String, u64)> = caps.iter().map(|(k, max)| ((*k).to_owned(), *max)).collect();
-        let now_ms = self.inner.clock.now_ms();
-        let expires_at_ms = now_ms.saturating_add(self.inner.hold_ms);
-        assert!(expires_at_ms > now_ms, "a hold outlives its admission");
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        let hold_ms = self.inner.hold_ms;
         self.call(move |conn| {
             let tx = immediate(conn)?;
+            let now_ms = clock.now_ms();
+            let expires_at_ms = now_ms.saturating_add(hold_ms);
+            assert!(expires_at_ms > now_ms, "a hold outlives its admission");
             drop_expired(&tx, now_ms)?;
             for (at, (key, max)) in caps.iter().enumerate() {
                 let spent = read_usage(&tx, key)?.cost_usd_micros;
