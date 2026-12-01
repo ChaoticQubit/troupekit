@@ -3,7 +3,8 @@ use troupekit_core::ids::RunId;
 use troupekit_graph::GraphError;
 
 /// Why a host call failed: a graph error (bad checkpoint, resume that does
-/// not fit), a store or queue failure, or a run with no checkpoint.
+/// not fit), a store or queue failure, a run with no checkpoint, or a run
+/// a worker is stepping, which a change between steps waits out.
 /// A run that fails during a step is not an error: its job fails instead.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum HostError {
@@ -13,4 +14,6 @@ pub enum HostError {
     Store(#[from] CoreError),
     #[error("run {0} has no checkpoint")]
     NoCheckpoint(RunId),
+    #[error("run {0} is being stepped by a worker; try again after its step")]
+    Busy(RunId),
 }

@@ -311,6 +311,15 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError>;
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError>;
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
+    /// Leases the job of `run_id` now for `lease_ms`, due or not, so a
+    /// change made between steps holds the run as a worker does. Returns
+    /// the lease and the state it replaced (`None` for a run never
+    /// enqueued), or `None` while an unexpired lease holds the job.
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
 }
 
 /// What `UsageLedger::hold` did with an amount.

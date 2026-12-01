@@ -361,10 +361,19 @@ async fn kill_round(dir: &Path, round: usize, kind: Kind, bump: bool) -> Ended {
     if bump {
         let troupe = troupe_on(&path).await;
         let before = watcher.latest(id).await.unwrap().unwrap().step;
-        runner(&troupe, kind, &gate)
-            .raise_budget(id, Limits::default())
-            .await
-            .unwrap();
+        let bumper = runner(&troupe, kind, &gate);
+        let started = std::time::Instant::now();
+        loop {
+            match bumper.raise_budget(id, Limits::default()).await {
+                Ok(()) => break,
+                Err(troupekit::host::HostError::Busy(_))
+                    if started.elapsed() < Duration::from_secs(10) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("raise_budget after the kill: {e}"),
+            }
+        }
         assert_eq!(watcher.latest(id).await.unwrap().unwrap().step, before + 1);
     }
     std::fs::write(&gate, b"open").unwrap();

@@ -339,6 +339,47 @@ impl JobQueue for SqliteStore {
         })
         .await
     }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let clock = self.inner.clock.clone();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let now = clock.now_ms();
+            let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
+                CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+            })?;
+            let run = run_id.to_string();
+            let current = read_job(&tx, &run)?;
+            let next_due_ms = match &current {
+                Some((JobState::Leased { until_ms: held, .. }, _)) if *held > now => {
+                    return Ok(None)
+                }
+                Some((JobState::Leased { next_due_ms, .. }, _)) => *next_due_ms,
+                _ => None,
+            };
+            let attempts = current.as_ref().map_or(0, |(_, a)| *a);
+            let token = next_token(&tx)?;
+            let state = JobState::Leased {
+                token,
+                until_ms,
+                next_due_ms,
+            };
+            write_job(&tx, &run, &state, attempts)?;
+            tx.commit().map_err(db)?;
+            let lease = Lease {
+                run_id,
+                token,
+                attempts,
+            };
+            Ok(Some((lease, current.map(|(s, _)| s))))
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
