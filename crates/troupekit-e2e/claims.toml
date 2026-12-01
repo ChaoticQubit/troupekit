@@ -718,3 +718,16 @@ claims = ["M4", "M5"]
 name = "spend::suite_cap_stops_a_new_process_on_its_run_key"
 claims = ["M13"]
 partial = ["M13"]
+
+[[test]]
+name = "test_python_cancelled_async_resume_stops_the_run"
+claims = ["M14"]
+partial = ["M14"]
+
+[[test]]
+name = "features::one_setting_traces_every_model_call_and_tool_call_without_content"
+claims = ["A10"]
+
+[[test]]
+name = "features::one_setting_traces_every_graph_step"
+claims = ["A10"]

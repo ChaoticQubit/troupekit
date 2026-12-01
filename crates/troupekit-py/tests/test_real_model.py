@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import os
@@ -188,3 +189,69 @@ def test_python_run_budget_pauses_after_real_spend():
         record("bindings.python.budget", test, line, "fail", started)
         raise
     record("bindings.python.budget", test, line, "pass", started)
+
+
+ROAMER = """
+name = "roamer"
+display_name = "Roamer"
+role = "Follows hints"
+goal = "Keep calling the hint tool"
+instructions = "Call next_hint. Whenever it says not done, call it again. Never stop on your own."
+model = "anthropic/claude-haiku-5-5"
+max_turns = 8
+max_tokens = 200
+
+[budget]
+run_usd = 0.05
+"""
+CANCEL_WAIT_S = 120
+AFTER_CANCEL_S = 20
+
+
+async def cancel_resume_after_first_call(tool):
+    """Resumes a started run in a task and cancels the task once the run
+    has called the tool, then waits for any run still going on its own.
+
+    Input: the hint tool. Output: the tool's call count at the cancel.
+    """
+    from troupekit import aio
+
+    agent = await aio.AgentBuilder.from_toml(ROAMER).api_key_env(KEY_ENV).tool(tool).build()
+    run_id = await agent.start("Start the hunt.")
+    task = asyncio.create_task(agent.resume(run_id))
+    deadline = time.monotonic() + CANCEL_WAIT_S
+    while tool.calls < 1:
+        assert not task.done(), f"the run ended before its first tool call: {task.result()!r}"
+        assert time.monotonic() < deadline, "the run never called the tool"
+        await asyncio.sleep(0.1)
+    at_cancel = tool.calls
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(AFTER_CANCEL_S)
+    return at_cancel
+
+
+def test_python_cancelled_async_resume_stops_the_run():
+    """Cancelling the task awaiting an async resume stops the run (#157).
+
+    Input: a tool loop with room for 8 turns, resumed through
+    `troupekit.aio` and cancelled after its first tool call. Output:
+    passes when at most the step in flight at the cancel runs after it,
+    so the run stops spending.
+    """
+    started = time.monotonic()
+    line = inspect.currentframe().f_lineno
+    test = "test_python_cancelled_async_resume_stops_the_run"
+    need_key("bindings.python.cancel", test, line, started)
+    try:
+        tool = HintTool()
+        at_cancel = asyncio.run(cancel_resume_after_first_call(tool))
+        assert tool.calls <= at_cancel + 1, (
+            f"the run went on after its task was cancelled: {at_cancel} tool calls at the "
+            f"cancel, {tool.calls} after {AFTER_CANCEL_S} s (#157)"
+        )
+    except BaseException:
+        record("bindings.python.cancel", test, line, "fail", started)
+        raise
+    record("bindings.python.cancel", test, line, "pass", started)
