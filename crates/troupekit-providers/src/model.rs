@@ -364,11 +364,14 @@ impl HttpModel {
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
+            let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
             if declared(&error) {
-                let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
                 FailedCall { error, usage }
             } else {
-                cut(error)
+                FailedCall {
+                    error,
+                    usage: cut_off(req, usage),
+                }
             }
         })?;
         let stopped = deltas.iter().any(|d| matches!(d, Delta::Stop { .. }));
