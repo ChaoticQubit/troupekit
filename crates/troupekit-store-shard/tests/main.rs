@@ -299,3 +299,132 @@ async fn directory_routes_tenants_and_refuses_what_would_leak() {
         .unwrap();
     assert!(hash.assign(RunId::new(), "acme").await.is_err());
 }
+
+/// One `SqliteShards` folder: every handle is a new `Sharded` over new
+/// connections to the same files, as a second host is.
+struct ShardFiles {
+    dir: tempfile::TempDir,
+    clock: Arc<FixedClock>,
+}
+
+impl ShardFiles {
+    fn shards(&self) -> troupekit_store_shard::SqliteShards {
+        let clock = self.clock.clone();
+        troupekit_store_shard::SqliteShards::new(self.dir.path())
+            .max_open(2)
+            .configure(move |b| b.clock(clock.clone()))
+    }
+}
+
+#[async_trait]
+impl Opened for ShardFiles {
+    async fn handle(&self) -> Result<Stores, CoreError> {
+        let store = Arc::new(self.shards().hash(3).await?);
+        Ok(Stores {
+            checkpoints: Some(store.clone()),
+            memory: Some(store.clone()),
+            blobs: Some(store.clone()),
+            queue: Some(store),
+            ..Stores::default()
+        })
+    }
+
+    fn advance(&self, ms: i64) {
+        self.clock.advance(ms);
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+}
+
+struct SqliteFactory;
+
+#[async_trait]
+impl StoreFactory for SqliteFactory {
+    fn name(&self) -> &str {
+        "sharded-sqlite"
+    }
+
+    fn caps(&self) -> BTreeSet<Cap> {
+        BTreeSet::from([
+            Cap::Checkpoints,
+            Cap::History,
+            Cap::BranchWrites,
+            Cap::Forks,
+            Cap::Memory,
+            Cap::Blobs,
+            Cap::Queue,
+        ])
+    }
+
+    async fn open(&self) -> Result<Box<dyn Opened>, CoreError> {
+        Ok(Box::new(ShardFiles {
+            dir: tempfile::tempdir().map_err(|e| CoreError::Store(e.to_string()))?,
+            clock: Arc::new(FixedClock::new(START_MS)),
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_shards_pass_the_suite() {
+    assert_sharded(&run(&SqliteFactory, Cases::all()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_shards_close_old_files_and_keep_their_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let shards = || troupekit_store_shard::SqliteShards::new(dir.path()).max_open(2);
+    let store = shards().hash(4).await.unwrap();
+    assert_eq!(store.open_count(), 1, "only shard 0 opens at once");
+    let runs: Vec<RunId> = (0..60).map(|_| RunId::new()).collect();
+    for run in &runs {
+        store.save(cp(*run, 0)).await.unwrap();
+        assert!(store.open_count() <= 2);
+    }
+    for run in &runs {
+        assert!(store.latest(*run).await.unwrap().is_some(), "lost {run}");
+    }
+    for i in 0..4 {
+        assert!(dir.path().join(format!("s{i}.db")).exists(), "s{i}.db");
+    }
+    let other = shards().hash(4).await.unwrap();
+    assert!(other.latest(runs[0]).await.unwrap().is_some());
+    let err = shards().hash(3).await.unwrap_err();
+    assert!(err.to_string().contains("count=4"), "{err}");
+    assert!(shards().max_open(0).hash(4).await.is_err());
+    assert!(shards().hash(0).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_shards_keep_each_tenant_in_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = Directory::new("main")
+        .tenant("acme", "acme")
+        .tenant("globex", "globex");
+    let store = troupekit_store_shard::SqliteShards::new(dir.path())
+        .directory(directory)
+        .await
+        .unwrap();
+    let run = RunId::new();
+    store.assign(run, "acme").await.unwrap();
+    store.save(cp(run, 0)).await.unwrap();
+    store.put("tenant:globex:report", vec![7]).await.unwrap();
+    let acme = troupekit_store_sqlite::SqliteStore::open(dir.path().join("acme.db"))
+        .await
+        .unwrap();
+    assert!(acme.latest(run).await.unwrap().is_some());
+    let globex = troupekit_store_sqlite::SqliteStore::open(dir.path().join("globex.db"))
+        .await
+        .unwrap();
+    assert_eq!(globex.get("tenant:globex:report").await.unwrap(), vec![7]);
+    let main = troupekit_store_sqlite::SqliteStore::open(dir.path().join("main.db"))
+        .await
+        .unwrap();
+    assert!(main.latest(run).await.unwrap().is_none());
+    let bad = Directory::new("main").tenant("x", "../escape");
+    assert!(troupekit_store_shard::SqliteShards::new(dir.path())
+        .directory(bad)
+        .await
+        .is_err());
+}
