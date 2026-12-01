@@ -2,7 +2,8 @@ use crate::error::HostError;
 use crate::queue::{JobQueue, JobState, Lease};
 use futures_util::future::join_all;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::Limits;
@@ -14,6 +15,11 @@ use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
+
+/// Store failures in a row after a step's paid work before the job fails:
+/// each retry runs the unsaved branches again and pays again, while the
+/// run total never records it.
+const PAID_STORE_FAILURES_MAX: u32 = 5;
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
@@ -81,6 +87,7 @@ pub struct Runner {
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
     trace_content: bool,
+    paid_store_failures: Mutex<HashMap<RunId, u32>>,
 }
 
 impl Runner {
@@ -99,6 +106,7 @@ impl Runner {
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
             trace_content: false,
+            paid_store_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -165,7 +173,8 @@ impl Runner {
     /// step durably (timed as active work, or stopped once over its time
     /// limit), save when it moved, then queue the outcome. A conflict
     /// returns `Lost`; backend store errors reschedule after one second,
-    /// unsaved; an error no retry fixes fails the job.
+    /// unsaved, at most five times in a row once the step's paid work ran;
+    /// an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
@@ -211,7 +220,7 @@ impl Runner {
         let outcome = match stepped {
             Ok(outcome) => outcome,
             Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
-            Err(GraphError::Store(e)) => return Err(self.store_failed(lease, e).await),
+            Err(GraphError::Store(e)) => return Err(self.paid_store_failed(lease, e).await),
             Err(e) => return Err(self.step_failed(lease, e).await),
         };
         let moved = run.steps() != before;
@@ -219,9 +228,10 @@ impl Runner {
             match self.save_run(&run).await {
                 Ok(()) => {}
                 Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
-                Err(e) => return Err(self.store_failed(lease, e).await),
+                Err(e) => return Err(self.paid_store_failed(lease, e).await),
             }
         }
+        self.paid_failures().remove(&lease.run_id);
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
@@ -242,6 +252,37 @@ impl Runner {
 
     async fn store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
         self.step_failed(lease, e.into()).await
+    }
+
+    /// Queues a store failure `e` that came after the step's paid work: a
+    /// backend error is retried as `step_failed` does until it has failed
+    /// `PAID_STORE_FAILURES_MAX` times in a row for this run on this
+    /// runner, then the job fails, so a store that keeps failing cannot
+    /// make the step pay again without end. Returns the error.
+    async fn paid_store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
+        if !matches!(e, CoreError::Store(_)) {
+            return self.store_failed(lease, e).await;
+        }
+        let failures = {
+            let mut counts = self.paid_failures();
+            let count = counts.entry(lease.run_id).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        assert!(failures >= 1, "this failure is counted");
+        if failures < PAID_STORE_FAILURES_MAX {
+            return self.store_failed(lease, e).await;
+        }
+        self.paid_failures().remove(&lease.run_id);
+        let error = format!("{e} ({failures} store failures in a row after paid work)");
+        let _ = self.queue.fail(lease, &error).await;
+        e.into()
+    }
+
+    fn paid_failures(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, u32>> {
+        self.paid_store_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Queues the outcome of a failed step or store call `e` on `lease`: a

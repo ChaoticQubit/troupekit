@@ -399,6 +399,28 @@ async fn branch_write_above_a_cap_fails_the_job_instead_of_looping() {
 }
 
 #[tokio::test]
+async fn a_branch_write_that_keeps_failing_fails_the_job_after_five_paid_tries() {
+    let (tools, fast, _slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let id = s.start(FORK, "g").await;
+    let failing = Runner::new(
+        s.queue.clone(),
+        Arc::new(FailingBranches(s.checkpoints.clone(), CoreError::Store("disk full".into()))),
+        s.io.clone(),
+    );
+    for _ in 0..20 {
+        failing.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(1_000);
+    }
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { error }) if error.contains("disk full")),
+        "{:?}",
+        s.queue.job(id)
+    );
+    assert_eq!(fast.lock().unwrap().len(), 5, "each paid try ran the branch once, then the job failed");
+}
+
+#[tokio::test]
 async fn branch_write_error_reschedules_without_saving() {
     let (tools, fast, slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
