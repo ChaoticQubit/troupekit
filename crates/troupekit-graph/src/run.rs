@@ -1506,9 +1506,13 @@ impl GraphRun {
     /// child its next step makes gets a new id and never reads a kept write
     /// of a child the dropped attempt made, such as one from a changed
     /// flow: that child runs again. The children the dropped attempt made
-    /// join `child_writes`, so the save drops their writes. Returns the run
-    /// and the node of each dropped parent result; the step stays put when
-    /// both are empty.
+    /// join `child_writes`, so the save drops their writes. Kept results of
+    /// the child runs this run holds are dropped the same way, at any depth,
+    /// and each such child moves on by one step, so a refused kept write
+    /// inside a child step also has this escape. Returns the run and the
+    /// node of each dropped result, as `node` for this run and
+    /// `node/child node` for a child's; the step stays put when both are
+    /// empty.
     pub async fn restore_dropping_kept(
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -1521,7 +1525,8 @@ impl GraphRun {
         let makes_children = queued
             && run.workflow.nodes.iter().any(|n| matches!(run.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
         let marks = run.marks.take();
-        if marks.is_none() && !makes_children {
+        let child_dropped = run.drop_child_marks()?;
+        if marks.is_none() && child_dropped.is_empty() && !makes_children {
             return Ok((run, Vec::new()));
         }
         let next = run.steps + 1;
@@ -1532,13 +1537,14 @@ impl GraphRun {
                 .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many child runs")))?;
             run.gone = std::mem::take(&mut run.made);
         }
-        let dropped: Vec<String> = match marks {
+        let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
                 m.done.into_keys().map(|slot| slot.node).collect()
             }
             None => Vec::new(),
         };
+        dropped.extend(child_dropped);
         if let Some(r) = run.reserve.as_mut().filter(|r| r.step == next) {
             r.step += 1;
         }
@@ -1547,6 +1553,51 @@ impl GraphRun {
         run.status = GraphStatus::Queued;
         assert!(run.kept_writes_from() > next, "no dropped write is read again");
         Ok((run, dropped))
+    }
+
+    /// Takes the kept results the next step of each child run this run
+    /// holds would apply, at any depth, and moves each child whose results
+    /// it took on by one step, so `child_writes` drops them after the save
+    /// and no restore reads them again. A moved child that makes child runs
+    /// of its own skips its child ids ahead, as the parent does, so the
+    /// re-run never reads rows of a grandchild the cut step began. Returns
+    /// the dropped nodes as `parent node/child node` paths, or the error
+    /// when a child has made too many child runs.
+    fn drop_child_marks(&mut self) -> Result<Vec<String>, GraphError> {
+        let mut out = Vec::new();
+        for b in &mut self.branches {
+            let At::Flow { run: child } = &mut b.at else {
+                continue;
+            };
+            let mut dropped = Vec::new();
+            if let Some(m) = child.marks.take() {
+                let next = child.steps + 1;
+                assert_eq!(m.step, next, "a child's marks are for its next step");
+                dropped.extend(m.done.into_keys().map(|slot| slot.node));
+                let makes_children = child
+                    .workflow
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(child.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
+                if makes_children {
+                    let id = child.run_id;
+                    child.children = child
+                        .children
+                        .checked_add(CHILD_STRIDE)
+                        .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many child runs")))?;
+                    child.gone = std::mem::take(&mut child.made);
+                }
+                if let Some(r) = child.reserve.as_mut().filter(|r| r.step == next) {
+                    r.step += 1;
+                }
+                child.recovered.clear();
+                child.steps = next;
+                assert!(child.kept_writes_from() > next, "no dropped child write is read again");
+            }
+            dropped.extend(child.drop_child_marks()?);
+            out.extend(dropped.into_iter().map(|n| format!("{}/{n}", b.node)));
+        }
+        Ok(out)
     }
 
     /// Runs `step_with_once`, under the run's trace spec when it has one and
@@ -1790,6 +1841,14 @@ impl GraphRun {
                 return Err(bad(format!("node `{node}` is not in the workflow")));
             }
             let Some(i) = live.iter().position(|s| *s == slot) else {
+                trace!(
+                    Trace::Graphs,
+                    "graph.kept_dropped",
+                    node = node.as_str(),
+                    step = self.steps,
+                    nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
+                    mapped = slot.item.is_some(),
+                );
                 continue;
             };
             let b = &self.branches[i];

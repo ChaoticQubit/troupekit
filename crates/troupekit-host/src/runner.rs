@@ -342,8 +342,10 @@ impl Runner {
     /// refused on every attempt, then saves it and enqueues it now. The
     /// dropped branches run again, so their side effects can repeat; so do
     /// the children a queued run with subflow nodes makes next, such as
-    /// one whose flow changed since its kept write. Returns the node of
-    /// each dropped parent result; nothing changes when the step stays put.
+    /// one whose flow changed since its kept write, and the child runs whose
+    /// own kept results were dropped. Returns the node of each dropped
+    /// result, as `node/child node` for a child's; nothing changes when the
+    /// step stays put.
     pub async fn drop_kept(&self, run_id: RunId) -> Result<Vec<String>, HostError> {
         let Some(cp) = self.checkpoints.latest(run_id).await? else {
             return Err(HostError::NoCheckpoint(run_id));
