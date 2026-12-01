@@ -336,7 +336,7 @@ async fn file_reopens_at_the_same_version() {
     let tables = table_names(&path);
     drop(SqliteStore::open(&path).await.unwrap());
     assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 5);
     assert_eq!(table_names(&path), tables);
     assert_eq!(
         tables,
@@ -353,11 +353,14 @@ async fn file_reopens_at_the_same_version() {
             "chunk_meta",
             "index_page",
             "ingest_source",
+            "interaction",
             "job",
             "lease_token",
             "memory_entry",
+            "response_cache",
             "run_fork",
             "sqlite_sequence",
+            "tool_interaction",
             "usage_total",
             "vector_index"
         ]

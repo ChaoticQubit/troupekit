@@ -64,7 +64,7 @@ fn fits_depth(value: &Value, levels_left: usize) -> bool {
 /// Refuses JSON the read path could not decode because it nests too
 /// deep. Input: the value and what it is, for the message. Output: `Ok`
 /// when it fits, `CoreError::TooLarge` naming the limit otherwise.
-fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
+pub(crate) fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
     if fits_depth(value, STATE_DEPTH_MAX) {
         return Ok(());
     }

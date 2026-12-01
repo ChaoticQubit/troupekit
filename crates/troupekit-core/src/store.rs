@@ -398,3 +398,85 @@ mod tests {
         assert!(store.forks(parent).await.unwrap().is_empty());
     }
 }
+
+/// Where a recorded reply came from: the model, or the local response
+/// cache without a model call. Serializes in snake case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    Model,
+    LocalCache,
+}
+
+/// One recorded model call of a run. `request` and `response` are the
+/// provider-neutral request and reply as JSON, already redacted, so any
+/// store keeps them without knowing their types. `seq` orders the calls
+/// of one step; times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InteractionRow {
+    pub run_id: RunId,
+    pub step: u64,
+    pub seq: u64,
+    pub persona: String,
+    pub model: String,
+    pub source: ReplySource,
+    pub request: Value,
+    pub response: Value,
+    pub usage: Usage,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+}
+
+/// One recorded tool call of a run: its arguments and its result, already
+/// redacted. Times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolRow {
+    pub run_id: RunId,
+    pub step: u64,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub result: String,
+    pub is_error: bool,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+}
+
+/// The record of every model and tool call of a run. `record_call` keeps the
+/// first row for a run, step and seq and `record_tool` the first for a
+/// run, step and call id; both return false for a later duplicate, so a
+/// resumed step that records again changes nothing. Reads list rows in
+/// step order, then seq or call id order; `delete_run` returns the rows
+/// it removed.
+#[async_trait]
+pub trait InteractionStore: Send + Sync {
+    async fn record_call(&self, row: InteractionRow) -> Result<bool, CoreError>;
+    async fn record_tool(&self, row: ToolRow) -> Result<bool, CoreError>;
+    async fn interactions(&self, run_id: RunId) -> Result<Vec<InteractionRow>, CoreError>;
+    async fn tool_calls(&self, run_id: RunId) -> Result<Vec<ToolRow>, CoreError>;
+    async fn delete_run(&self, run_id: RunId) -> Result<u64, CoreError>;
+}
+
+/// One stored reply of the local response cache. `key` is the canonical
+/// request bytes and `hash` an index over them; a lookup compares `key`
+/// byte for byte, so two keys with one hash never share a reply.
+/// `expires_ms` is when the entry stops answering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheEntry {
+    pub scope: String,
+    pub hash: u64,
+    pub key: Vec<u8>,
+    pub reply: Value,
+    pub expires_ms: i64,
+}
+
+/// Local response cache, partitioned by `scope`. `cached` returns the reply
+/// stored under exactly `key` in `scope` while `now_ms` is before its
+/// expiry; `cache` replaces any entry with the same scope and key;
+/// `prune_cache` deletes every entry expired at `now_ms` and returns how many.
+#[async_trait]
+pub trait ResponseCache: Send + Sync {
+    async fn cached(&self, scope: &str, hash: u64, key: &[u8], now_ms: i64) -> Result<Option<Value>, CoreError>;
+    async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError>;
+    async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError>;
+}

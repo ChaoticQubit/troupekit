@@ -5,6 +5,7 @@ mod branch_writes_example;
 mod cipher;
 mod handles;
 mod queue;
+mod record;
 mod schema;
 mod smoke;
 mod stores;

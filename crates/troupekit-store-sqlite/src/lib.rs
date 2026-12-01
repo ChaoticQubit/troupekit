@@ -9,6 +9,7 @@
 )]
 
 mod queue;
+mod record;
 mod schema;
 mod stores;
 mod vectors;

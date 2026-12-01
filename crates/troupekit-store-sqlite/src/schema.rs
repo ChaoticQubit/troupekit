@@ -141,10 +141,40 @@ const STEP_4: &str = "
 ALTER TABLE vector_index ADD COLUMN embedder TEXT CHECK (embedder IS NULL OR length(embedder) BETWEEN 1 AND 256);
 ";
 
+const STEP_5: &str = "
+CREATE TABLE interaction (
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL CHECK (step >= 0),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  row_json BLOB NOT NULL,
+  PRIMARY KEY (run_id, step, seq)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE tool_interaction (
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL CHECK (step >= 0),
+  call_id TEXT NOT NULL,
+  row_json BLOB NOT NULL,
+  PRIMARY KEY (run_id, step, call_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE response_cache (
+  scope TEXT NOT NULL,
+  key BLOB NOT NULL,
+  key_hash INTEGER NOT NULL,
+  reply_json BLOB NOT NULL,
+  expires_ms INTEGER NOT NULL,
+  PRIMARY KEY (scope, key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX response_cache_hash ON response_cache (scope, key_hash);
+CREATE INDEX response_cache_expiry ON response_cache (expires_ms);
+";
+
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
 /// appended at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5];
 
 /// What the header of a store file says before any migration.
 /// Read by `read_header` on any connection, keyed or not.
