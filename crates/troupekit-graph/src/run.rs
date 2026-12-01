@@ -1842,14 +1842,17 @@ impl GraphRun {
     }
 
     /// Matches each kept write of the step to its live branch and checks it
-    /// fits that branch. A write with no live branch is traced as
+    /// fits that branch. A kept agent or child run takes the branch's
+    /// current limits where they are stricter, so a load-time `tighten`
+    /// never refuses it and it never runs on looser limits than the
+    /// branch. A write with no live branch is traced as
     /// `graph.kept_dropped` and refused, as its row would conflict with the
     /// branch that reruns. Output: the kept results by branch index.
     fn check_marks(&self, done: BTreeMap<Slot, Finished>) -> Result<BTreeMap<usize, Finished>, GraphError> {
         let mut out = BTreeMap::new();
         let workers = self.workers();
         let live = slots(&self.branches);
-        for (slot, finished) in done {
+        for (slot, mut finished) in done {
             let node = slot.node.clone();
             let bad = |m: String| GraphError::Checkpoint(format!("kept write for `{node}` at step {}: {m}", self.steps));
             if self.workflow.node(&node).is_none() {
@@ -1870,7 +1873,7 @@ impl GraphRun {
             if !workers[i] {
                 return Err(bad(format!("the branch at `{node}` has no work this step")));
             }
-            match (&finished, &b.at) {
+            match (&mut finished, &b.at) {
                 (Finished::Tool { .. }, At::Enter) => {}
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
@@ -1879,10 +1882,19 @@ impl GraphRun {
                     let same = k.run_id == c.run_id
                         && k.step >= c.step
                         && k.state["spec"] == c.state["spec"]
-                        && matches!((caps(&k), caps(&c)), (Some(kl), Some(cl)) if limits_within(&kl, &cl));
+                        && caps(&k).is_some()
+                        && caps(&c).is_some();
                     if !same {
-                        return Err(bad("it is not this branch's agent run (run id, step or persona differ, or its limits exceed the branch's)".into()));
+                        return Err(bad(
+                            "it is not this branch's agent run (run id, step or persona differ)"
+                                .into(),
+                        ));
                     }
+                    kept.tighten(current.limits());
+                    assert!(
+                        limits_within(kept.limits(), current.limits()),
+                        "a tightened kept run is within the branch"
+                    );
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
                     if kept.run_id == current.run_id && (kept.workflow != current.workflow || kept.flow != current.flow) {
@@ -1892,11 +1904,18 @@ impl GraphRun {
                         && kept.run_id == current.run_id
                         && kept.steps >= current.steps
                         && kept.workflow == current.workflow
-                        && kept.flow == current.flow
-                        && limits_within(&kept.limits, &current.limits);
+                        && kept.flow == current.flow;
                     if !same {
-                        return Err(bad("it is not this branch's child run (run id, step or flow differ, or its limits exceed the branch's)".into()));
+                        return Err(bad(
+                            "it is not this branch's child run (run id, step or flow differ)"
+                                .into(),
+                        ));
                     }
+                    kept.tighten(&current.limits);
+                    assert!(
+                        limits_within(&kept.limits, &current.limits),
+                        "a tightened kept child is within the branch"
+                    );
                 }
                 _ => return Err(bad(format!("its kind does not fit the work at `{node}`"))),
             }
