@@ -242,7 +242,7 @@ fn log_step(line: &str) {
 
 /// The step before the assertion: logs `before` and passes the input on.
 #[tool]
-fn before(input: String) -> String {
+fn open_step(input: String) -> String {
     log_step("before");
     format!("{}!", input.trim())
 }
@@ -251,27 +251,27 @@ fn before(input: String) -> String {
 /// fails, as a broken internal state would; otherwise it logs `checked`
 /// and passes the input on.
 #[tool]
-fn checked(input: String) -> String {
+fn check_step(before: String) -> String {
     let broken = std::env::var(PANIC_BOOM).is_ok();
     log_step(if broken { "panicked" } else { "checked" });
     assert!(!broken, "invariant broken inside step `check`");
-    input
+    before
 }
 
 /// The step after the assertion: wraps the input in brackets.
 #[tool]
-fn after(input: String) -> String {
+fn close_step(check: String) -> String {
     log_step("after");
-    format!("[{input}]")
+    format!("[{check}]")
 }
 
 /// A tool-only graph saved to one SQLite file: `before`, then `check`
 /// (the assertion), then `after`. Input: the file. Output: the graph.
 fn asserting(db: &Path) -> Graph {
     Graph::new("asserting")
-        .step("before", before)
-        .step("check", checked)
-        .step("after", after)
+        .step("before", open_step)
+        .step("check", check_step)
+        .step("after", close_step)
         .edge("before", "check")
         .edge("check", "after")
         .checkpoints(Storage::sqlite(db))
@@ -318,7 +318,9 @@ fn panic_then_resume(spend: &Spend, abort: bool) {
         first.env(PANIC_ABORT, "1");
     }
     let status = first.status().expect("run the first worker");
-    let run_id = std::fs::read_to_string(&out).expect("the first worker saved its run id");
+    let run_id = std::fs::read_to_string(&out).unwrap_or_else(|e| {
+        panic!("the first worker saved no run id ({e}); it exited with {status}")
+    });
     let ran = std::fs::read_to_string(&log).expect("the step log");
     assert_eq!(
         ran.lines().collect::<Vec<_>>(),
