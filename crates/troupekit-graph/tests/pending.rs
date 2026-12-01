@@ -1304,3 +1304,22 @@ async fn agent_made_in_the_crashed_step_restores_without_a_second_call() {
     assert_eq!(state["x"], json!("written"));
     assert_eq!(model.calls(), calls, "the restore pays no model call again");
 }
+
+#[tokio::test]
+async fn kept_agent_write_survives_a_load_time_tighten() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let id = crash_after_branch_a(AGENT_FAN, &io, &store, &gates).await;
+    let calls = model.calls();
+    assert!(calls >= 1, "the agent called its model before the crash");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.tighten(&Limits {
+        run: Some(900_000),
+        ..Limits::default()
+    });
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert_eq!(model.calls(), calls, "the reload pays no model call again");
+}
