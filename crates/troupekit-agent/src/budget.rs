@@ -2,7 +2,11 @@ use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::tool::WEB_SEARCH;
@@ -285,7 +289,10 @@ pub async fn check(
 /// Checks a call like `check` and, when it fits, reserves `estimate`
 /// under the scope and user keys in the same step: admissions on one
 /// ledger run one at a time, so two runs can never both take the last
-/// room under a cap, and admissions on other ledgers do not wait. Keep the reservation until the call's cost is
+/// room under a cap, and admissions on other ledgers do not wait. The
+/// wait for the turn plus the ledger reads is bounded by the ledger's
+/// `admission_timeout`; past it the admission fails with a ledger error
+/// and reserves nothing. Keep the reservation until the call's cost is
 /// recorded. Output: the reservation, or the first crossed layer.
 pub(crate) async fn admit(
     limits: &Limits,
@@ -302,14 +309,29 @@ pub(crate) async fn admit(
     );
     let periodic = limits.scope.is_some() || limits.user.is_some();
     let id = ledger_id(ledger);
-    let _turn = if periodic {
-        Some(Turn::take(id).await)
-    } else {
-        None
-    };
-    let result = span
-        .instrument(crossed(limits, price, run_spent, estimate, ledger, id))
+    let limit = ledger.admission_timeout();
+    let checked = span
+        .instrument(within(limit, async {
+            let turn = if periodic {
+                Some(Turn::take(id).await)
+            } else {
+                None
+            };
+            (
+                turn,
+                crossed(limits, price, run_spent, estimate, ledger, id).await,
+            )
+        }))
         .await;
+    let (_turn, result) = checked.unwrap_or_else(|| {
+        let waited = limit.as_millis();
+        (
+            None,
+            Err(CoreError::Store(format!(
+                "usage ledger did not answer within {waited} ms"
+            ))),
+        )
+    });
     match &result {
         Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
         Err(e) => {
@@ -321,6 +343,18 @@ pub(crate) async fn admit(
         Some(layer) => Err(layer),
         None => Ok(reserve(limits, id, estimate)),
     })
+}
+
+/// Runs `work` until it ends or `limit` passes. The timer starts only
+/// once `work` pends, so work that ends on its first poll, such as an
+/// in-memory ledger read, needs no timer driver. Dropping `work` at the
+/// limit releases what it holds. Output: its result, or None past `limit`.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
+    if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
+        return Some(done);
+    }
+    tokio::time::timeout(limit, work).await.ok()
 }
 
 /// Adds `estimate` under each distinct period key of `limits` for the
@@ -500,6 +534,65 @@ mod tests {
             !TURNS.lock().unwrap().contains_key(&id),
             "an unused lock stayed in the table"
         );
+    }
+
+    /// A ledger whose reads never return, as a remote store that stopped
+    /// answering, with a short admission timeout.
+    struct HungLedger;
+
+    #[async_trait]
+    impl UsageLedger for HungLedger {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            std::future::pending().await
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn admission_timeout(&self) -> Duration {
+            Duration::from_millis(50)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_ledger_fails_its_admissions_and_frees_the_turn() {
+        let ledger = HungLedger;
+        let limits = capped("goal:hung", 150);
+        let (holder, waiter) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                admit(&limits, &PRICE, 0, 100, &ledger),
+                admit(&limits, &PRICE, 0, 100, &ledger)
+            )
+        })
+        .await
+        .expect("an admission waited on a hung ledger without end");
+        let id = ledger_id(&ledger);
+        for admitted in [holder, waiter] {
+            let err = admitted.expect_err("a hung ledger read admitted a call");
+            assert!(matches!(err, CoreError::Store(_)), "{err:?}");
+        }
+        assert_eq!(reserved(id, "goal:hung"), 0);
+        assert!(
+            !TURNS.lock().unwrap().contains_key(&id),
+            "a timed-out admission kept the ledger's lock"
+        );
+    }
+
+    #[test]
+    fn a_capped_admission_on_a_ready_ledger_needs_no_timer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ledger = InMemoryLedger::default();
+        let admitted = runtime.block_on(admit(
+            &capped("goal:timerless", 150),
+            &PRICE,
+            0,
+            100,
+            &ledger,
+        ));
+        assert!(admitted.unwrap().is_ok());
     }
 
     #[tokio::test]
