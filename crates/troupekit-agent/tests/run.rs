@@ -811,6 +811,92 @@ async fn budget_pauses_and_resumes() {
     );
 }
 
+/// A model that answers "hi" and holds its first call until released,
+/// so a test can keep one run's call in flight.
+#[derive(Default)]
+struct HoldsFirst {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Model for HoldsFirst {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        text("hi")
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_pause_from_another_runs_hold_is_held_and_clears_on_resume() {
+    let probe = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    let one = troupekit_agent::budget::estimate(&probe.seen.lock().unwrap()[0], &PRICE);
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:shared".into(),
+            max_usd_micros: one + one / 2,
+        }),
+        ..Limits::default()
+    };
+
+    let gate = Arc::new(HoldsFirst::default());
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", gate.clone(), PRICE);
+    let mut first = AgentRun::new(&persona(""), ask(), limits.clone(), &io)
+        .await
+        .unwrap();
+    let mut second = AgentRun::new(&persona(""), ask(), limits.clone(), &io)
+        .await
+        .unwrap();
+    let (done, paused) = tokio::join!(step_to_end(&mut first, &io), async {
+        gate.entered.notified().await;
+        let out = second.step(&io).await;
+        gate.release.notify_one();
+        out
+    });
+    assert_eq!(done, StepOutcome::Done(json!("hi")));
+    assert_eq!(
+        paused,
+        StepOutcome::Paused(PauseReason::Budget {
+            limit: "scope_held".into()
+        }),
+        "a pause another run's hold caused reads like a spent cap"
+    );
+    second.resume(limits).unwrap();
+    assert_eq!(
+        step_to_end(&mut second, &io).await,
+        StepOutcome::Done(json!("hi")),
+        "the held room did not come back once the other call was billed"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn checkpoint_every_step_matches_uninterrupted() {
     let script = || {

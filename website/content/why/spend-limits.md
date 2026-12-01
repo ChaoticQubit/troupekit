@@ -15,6 +15,7 @@ Before every model call, a run estimates the cost of that call and checks it aga
 - **Four layers.** `Limits` holds a cap for one call, for the whole run, and two period caps that count spend across runs: one for a scope, such as a goal's month, and one for a user. Amounts are in millionths of a US dollar.
 - **The ledger.** Period caps read their totals from a usage ledger. The SQLite store has one, so a cap holds across restarts, and agents that share the file see each other's recorded spend. Before each call a run holds the call's estimate under the period keys until its cost is recorded, so runs in one process that share the ledger cannot both take the last room.
 - **Unknown prices stop the run.** If a model's price is not verified and the run has limits, the check reports `unverified_price` and the run pauses, rather than guessing.
+- **A held cap can clear.** When only another call's held estimate crosses a scope or user cap, the run pauses with `scope_held` or `user_held` instead of `scope` or `user`. The room comes back once that call's cost is recorded, so resume the run with the same limits: `AgentRun::resume`, or `Runner::raise_budget` for a hosted graph run.
 - **Personas only tighten.** A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` combines with limits set in code, and the stricter of the two wins.
 - **Routing respects money too.** A route policy's `[budget] cloud_usd_per_day` caps remote spend per day; at the cap, remote targets are skipped and the agent stays on the device.
 
