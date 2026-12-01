@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
-use troupekit_core::tool::WEB_SEARCH;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
 use troupekit_trace::{content, trace_span, Trace};
 
@@ -119,51 +118,42 @@ impl UsageLedger for InMemoryLedger {
     }
 }
 
-/// Worst-case cost of sending `req` at `price`: input tokens counted as
-/// a quarter of the JSON bytes of system text, messages and tool specs,
-/// rounded up, plus `max_tokens` output tokens and every web search the
-/// hosted tools allow. Never under-counts output.
+/// Cost bound of sending `req` at `price`: `max_input_tokens` input
+/// tokens, one per request byte plus the provider overhead, `max_tokens`
+/// output tokens and every web search the hosted tools allow. It does not
+/// count the search results a hosted search adds to the input.
 pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
-    let bytes = req.system.as_ref().map_or(0, String::len)
-        + serde_json::to_string(&req.messages)
-            .expect("messages serialize")
-            .len()
-        + serde_json::to_string(&req.tools)
-            .expect("tool specs serialize")
-            .len();
-    let input_tokens = u64::try_from(bytes.div_ceil(4)).expect("byte count fits in u64");
-    let searches: u64 = req
-        .tools
-        .iter()
-        .filter_map(|t| t.hosted)
-        .filter(|h| h.name() == WEB_SEARCH)
-        .map(|h| u64::from(h.max_uses()))
-        .sum();
+    priced_with(req, price, 0)
+}
+
+/// Cost of `req` at `price` with `extra_input` more input tokens:
+/// `max_input_tokens` plus `extra_input` in, `max_tokens` out, priced
+/// together so a long-context rate applies to the whole call, plus every
+/// web search the hosted tools allow. Output: the cost bound.
+fn priced_with(req: &CompletionRequest, price: &Price, extra_input: u64) -> u64 {
+    let searches = req.max_web_searches();
     price
         .cost_usd_micros(&Usage {
-            input_tokens,
+            input_tokens: req.max_input_tokens().saturating_add(extra_input),
             output_tokens: u64::from(req.max_tokens),
             cost_usd_micros: 0,
         })
         .saturating_add(searches.saturating_mul(price.search_usd_micros))
 }
 
-/// Worst-case cost of one call with `req` at `price` that makes `extra`
-/// more provider calls: `estimate` for the first, and for each extra one
-/// `estimate` again plus the previous reply (`max_tokens`) and
-/// `RESEND_NOTE_BYTES` as input. Equals `estimate` when `extra` is 0.
+/// Cost bound of one call with `req` at `price` that makes `extra` more
+/// provider calls: `estimate` for the first, and for each extra one the
+/// same request with the previous reply (`max_tokens`) and
+/// `RESEND_NOTE_BYTES` of note added to its input, one token per byte.
+/// Equals `estimate` when `extra` is 0.
 pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64 {
     let first = estimate(req, price);
     if extra == 0 {
         return first;
     }
-    let resent = price.cost_usd_micros(&Usage {
-        input_tokens: u64::from(req.max_tokens)
-            + u64::try_from(RESEND_NOTE_BYTES.div_ceil(4)).expect("note bytes fit in u64"),
-        output_tokens: 0,
-        cost_usd_micros: 0,
-    });
-    let each = first.saturating_add(resent);
+    let resent = u64::from(req.max_tokens)
+        + u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
+    let each = priced_with(req, price, resent);
     let total = first.saturating_add(each.saturating_mul(u64::from(extra)));
     assert!(total >= first);
     total
@@ -522,6 +512,7 @@ pub async fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use troupekit_providers::request::{IMAGE_URL_TOKENS, REQUEST_OVERHEAD_TOKENS};
 
     /// A ledger whose `period_total` reads its total, signals `read` and
     /// then yields once before returning, like a store whose read is a
@@ -774,7 +765,7 @@ mod tests {
         let r = req();
         let one = estimate(&r, &PRICE);
         assert_eq!(estimate_calls(&r, &PRICE, 0), one);
-        let resend = (1000 + RESEND_NOTE_BYTES.div_ceil(4)) as u64;
+        let resend = (1000 + RESEND_NOTE_BYTES) as u64;
         assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + resend);
         assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + resend));
         assert_eq!(estimate_calls(&r, &Price::FREE, 3), 0);
@@ -784,7 +775,7 @@ mod tests {
     fn estimate_is_worst_case() {
         let r = req();
         let bytes = serde_json::to_string(&r.messages).unwrap().len() + 2;
-        let input = bytes.div_ceil(4) as u64;
+        let input = bytes as u64 + REQUEST_OVERHEAD_TOKENS;
         assert_eq!(
             estimate(&r, &PRICE),
             PRICE.cost_usd_micros(&Usage {
@@ -814,7 +805,47 @@ mod tests {
         });
         let tools = serde_json::to_string(&r.tools).unwrap().len() as u64;
         assert!(estimate(&r, &priced) >= base + 30_000);
-        assert!(estimate(&r, &priced) <= base + 30_000 + tools.div_ceil(4) + 1);
+        assert!(estimate(&r, &priced) <= base + 30_000 + tools);
+    }
+
+    #[test]
+    fn dense_script_input_is_counted_at_one_token_per_byte() {
+        let text = "漢字かな".repeat(250);
+        let r = CompletionRequest::user(text.clone(), 1);
+        let floor = PRICE.cost_usd_micros(&Usage {
+            input_tokens: text.len() as u64 + REQUEST_OVERHEAD_TOKENS,
+            output_tokens: 1,
+            cost_usd_micros: 0,
+        });
+        assert!(
+            estimate(&r, &PRICE) >= floor,
+            "a token-dense input was estimated below one token per byte"
+        );
+    }
+
+    #[test]
+    fn output_schema_and_url_images_are_counted() {
+        use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
+        let mut r = req();
+        let base = estimate(&r, &PRICE);
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let schema_bytes = serde_json::to_string(&schema).unwrap().len() as u64;
+        r.output_schema = Some(schema);
+        assert_eq!(estimate(&r, &PRICE), base + schema_bytes);
+        let with_schema = estimate(&r, &PRICE);
+        r.messages.push(
+            Message::new(
+                Role::User,
+                vec![ContentPart::Image {
+                    media_type: "image/png".into(),
+                    source: MediaSource::Url {
+                        url: "https://x.test/a.png".into(),
+                    },
+                }],
+            )
+            .unwrap(),
+        );
+        assert!(estimate(&r, &PRICE) >= with_schema + IMAGE_URL_TOKENS);
     }
 
     #[tokio::test]

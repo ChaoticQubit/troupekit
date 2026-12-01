@@ -85,9 +85,13 @@ pub trait Model: Send + Sync {
     }
 }
 
-/// A failed model call and the usage its provider reported before it
-/// failed, zero when none arrived. `cost_usd_micros` is set by whatever
-/// prices the call, as for a reply. Returned by the `*_billed` calls.
+/// A failed model call and the usage to bill for it: what its provider
+/// reported, zero when the provider never accepted the request. An
+/// `HttpModel` reply accepted and then cut off, unread or reporting no
+/// usage bills the request bound, `max_input_tokens` in and
+/// `max_tokens` out. A provider-declared error, such as an in-band
+/// overloaded event, keeps the usage the reply reported. `cost_usd_micros` is set by whatever prices the
+/// call, as for a reply. Returned by the `*_billed` calls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailedCall {
     pub error: ProviderError,
@@ -343,15 +347,30 @@ impl HttpModel {
         let request = self.prepare(req, false)?;
         let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
         stats.status = Some(reply.status);
-        let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await?;
+        let accepted = (200..300).contains(&reply.status);
+        let cut = |error: ProviderError| FailedCall {
+            error,
+            usage: cut_off(req, Usage::default()),
+        };
+        let body = match read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await {
+            Ok(body) => body,
+            Err(error) if accepted => return Err(cut(error)),
+            Err(error) => return Err(error.into()),
+        };
         stats.reply_bytes = body.len();
-        if !(200..300).contains(&reply.status) {
+        if !accepted {
             return Err(self.status_error(reply.status, &reply.headers, &body).into());
         }
         let value: Value = serde_json::from_slice(&body)
-            .map_err(|e| decode_error(format!("reply is not JSON: {e}")))?;
-        let deltas = wire::decode_body(self.endpoint.protocol, &value)?;
-        let usage = reported(&deltas);
+            .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
+        let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
+            if declared(&error) {
+                FailedCall::from(error)
+            } else {
+                cut(error)
+            }
+        })?;
+        let usage = whole(req, reported(&deltas));
         let mut fold = Fold::new();
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
         folded
@@ -391,9 +410,50 @@ impl HttpModel {
             apply(parser.finish()?, &mut decoder, &mut fold, on_delta)
         }
         .await;
-        let usage = fold.usage();
+        let usage = match &read {
+            Ok(()) if fold.stopped() => whole(req, fold.usage()),
+            Err(error) if declared(error) => fold.usage(),
+            _ => cut_off(req, fold.usage()),
+        };
         read.and_then(|()| fold.finish())
             .map_err(|error| FailedCall { error, usage })
+    }
+}
+
+/// Reports whether `error` is one the provider declared in its reply,
+/// such as an overloaded or rate-limit error event, rather than a cut,
+/// stall or unreadable reply. A declared error keeps the usage the reply
+/// reported. Output: true for a declared error.
+fn declared(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited
+            | ProviderErrorKind::Auth
+            | ProviderErrorKind::BadRequest
+            | ProviderErrorKind::Server
+    )
+}
+
+/// The usage to bill for an accepted reply that was cut off before it
+/// ended: each of `reported` raised to the request bound,
+/// `max_input_tokens` in and `max_tokens` out, since the provider counts
+/// what it generated, not what arrived. Output: the usage.
+fn cut_off(req: &CompletionRequest, reported: Usage) -> Usage {
+    Usage {
+        input_tokens: reported.input_tokens.max(req.max_input_tokens()),
+        output_tokens: reported.output_tokens.max(u64::from(req.max_tokens)),
+        cost_usd_micros: 0,
+    }
+}
+
+/// The usage to bill for a reply that arrived whole but failed to fold:
+/// what it `reported`, or `cut_off` when it reported none.
+/// Output: the usage.
+fn whole(req: &CompletionRequest, reported: Usage) -> Usage {
+    if reported == Usage::default() {
+        cut_off(req, reported)
+    } else {
+        reported
     }
 }
 

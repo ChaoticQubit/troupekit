@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
-use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model};
+use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
 use troupekit_providers::request::{CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
 use troupekit_providers::wire::{anthropic, AuthStyle, Protocol, Quirks};
@@ -230,10 +230,11 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
     assert_eq!(
         failed.usage,
         Usage {
-            input_tokens: 7,
-            output_tokens: 0,
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
             cost_usd_micros: 0
-        }
+        },
+        "a stream cut before its stop is billed the most it can cost"
     );
     let failed = model
         .stream_billed(&req, &mut |_: &Delta| {})
@@ -255,6 +256,75 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
         failed.error,
         "complete returns the same error"
     );
+}
+
+#[tokio::test]
+async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: 10,
+        cost_usd_micros: 0,
+    };
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![
+            Scripted::body(200, r#"{"choices":[{"message":{"content":"par"#),
+            Scripted::body(200, vec![b' '; MAX_REPLY_BYTES + 1]),
+            Scripted::body(500, "upstream down"),
+        ],
+    );
+    let truncated = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(truncated.error.kind, ProviderErrorKind::Decode);
+    assert_eq!(truncated.usage, bound, "a truncated body was billed nothing");
+    let oversized = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(oversized.error.kind, ProviderErrorKind::Decode);
+    assert_eq!(oversized.usage, bound, "a body over the size cap was billed nothing");
+    let refused = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(refused.error.kind, ProviderErrorKind::Server);
+    assert_eq!(refused.usage, Usage::default(), "a refused call is never billed");
+
+    let cut_mid_text = concat!(
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+    );
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(cut_mid_text, 16)]);
+    let cut = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(cut.error.kind, ProviderErrorKind::Network);
+    assert_eq!(cut.usage, bound, "a stream cut mid-reply was billed nothing");
+}
+
+#[tokio::test]
+async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
+    let overloaded = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+    );
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![
+        Scripted::chunked(overloaded, 16),
+        Scripted::body(200, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+    ]);
+    let req = CompletionRequest::user("hi", 10);
+    let streamed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(streamed.error.kind, ProviderErrorKind::Server);
+    assert_eq!(
+        streamed.usage,
+        Usage {
+            input_tokens: 7,
+            output_tokens: 0,
+            cost_usd_micros: 0
+        },
+        "a declared error was billed as a cut-off reply"
+    );
+    let unary = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(unary.error.kind, ProviderErrorKind::Server);
+    assert_eq!(unary.usage, Usage::default());
 }
 
 #[tokio::test]
