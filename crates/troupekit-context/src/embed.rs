@@ -1,6 +1,16 @@
 use crate::error::ContextError;
 use crate::text::{stable_hash, terms};
 use async_trait::async_trait;
+use std::sync::Mutex;
+use troupekit_core::event::Usage;
+
+/// Vectors plus what the call that made them cost: tokens in
+/// `input_tokens` and money in `cost_usd_micros`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Embedded {
+    pub vectors: Vec<Vec<f32>>,
+    pub usage: Usage,
+}
 
 /// Turns texts into fixed-length vectors for a `VectorStore`.
 /// Object safe, so the model can be chosen at runtime as `Arc<dyn Embedder>`.
@@ -15,6 +25,104 @@ pub trait Embedder: Send + Sync {
     /// Output: the id, or None for an unnamed embedder, which no index checks.
     fn id(&self) -> Option<String> {
         None
+    }
+
+    /// Embeds like `embed` and reports what the call cost. Default: the
+    /// vectors of `embed` with zero usage, right for an embedder that runs
+    /// on this device; an embedder that bills per token overrides it.
+    /// Output: the vectors and usage, or the error of `embed`.
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+        Ok(Embedded { vectors: self.embed(texts).await?, usage: Usage::default() })
+    }
+
+    /// The price per million input tokens, in USD micros, used to check a
+    /// call against a spend cap before it is sent. Default: 0, free.
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        0
+    }
+
+    /// The most texts one vendor request takes, so a `Meter` can send and
+    /// bill one request at a time and a later failure never hides what an
+    /// earlier request cost. Default: no limit, one call.
+    fn max_batch(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// An upper bound on what embedding `texts` costs at `price` per million
+/// tokens: one token per byte, rounded up, so a cap check never lets an
+/// over-cap call through. Output: USD micros.
+pub fn worst_cost_usd_micros(texts: &[String], price: u64) -> u64 {
+    let bytes: u128 = texts.iter().map(|t| t.len() as u128).sum();
+    u64::try_from((bytes * u128::from(price)).div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
+/// Wraps an embedder for one operation and adds what each call costs to
+/// `used`, so code that takes a plain `&dyn Embedder` is metered without
+/// change. With a cap, a call whose worst cost would take the total past
+/// it is refused with `ContextError::Embed` and never sent.
+pub struct Meter<'a> {
+    inner: &'a dyn Embedder,
+    used: &'a Mutex<Usage>,
+    cap_usd_micros: Option<u64>,
+}
+
+impl<'a> Meter<'a> {
+    /// Meters `inner` into `used`, with no cap. Output: the meter.
+    pub fn new(inner: &'a dyn Embedder, used: &'a Mutex<Usage>) -> Self {
+        Self { inner, used, cap_usd_micros: None }
+    }
+
+    /// Refuses calls once the total in `used` plus a call's worst cost
+    /// would pass `cap` USD micros; `None` means no cap. Output: the meter.
+    pub fn with_cap(mut self, cap: Option<u64>) -> Self {
+        self.cap_usd_micros = cap;
+        self
+    }
+
+    fn spent(&self) -> Usage {
+        *self.used.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[async_trait]
+impl Embedder for Meter<'_> {
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.inner.id()
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        self.inner.price_usd_micros_per_mtok()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        Ok(self.embed_metered(texts).await?.vectors)
+    }
+
+    fn max_batch(&self) -> Option<usize> {
+        self.inner.max_batch()
+    }
+
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+        let size = self.inner.max_batch().filter(|n| *n > 0).unwrap_or(texts.len().max(1));
+        let mut all = Embedded::default();
+        for batch in texts.chunks(size) {
+            if let Some(cap) = self.cap_usd_micros {
+                let worst = worst_cost_usd_micros(batch, self.inner.price_usd_micros_per_mtok());
+                if self.spent().cost_usd_micros.saturating_add(worst) > cap {
+                    return Err(ContextError::Embed(format!("embedding would pass the spend cap of {cap} USD micros")));
+                }
+            }
+            let out = self.inner.embed_metered(batch).await?;
+            *self.used.lock().unwrap_or_else(|p| p.into_inner()) += out.usage;
+            all.usage += out.usage;
+            all.vectors.extend(out.vectors);
+        }
+        Ok(all)
     }
 }
 
@@ -136,6 +244,43 @@ mod tests {
         assert!(matches!(embed_checked(&Bad { count: 1, len: 4 }, &texts).await, Err(ContextError::Embed(_))));
         assert!(matches!(embed_checked(&Bad { count: 2, len: 3 }, &texts).await, Err(ContextError::Embed(_))));
         assert_eq!(embed_checked(&Bad { count: 2, len: 4 }, &texts).await.unwrap().len(), 2);
+    }
+
+    struct Priced;
+
+    #[async_trait]
+    impl Embedder for Priced {
+        fn dims(&self) -> usize {
+            2
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+            Ok(vec![vec![1.0, 0.0]; texts.len()])
+        }
+
+        async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+            let usage = Usage { input_tokens: 10, cost_usd_micros: 7, ..Usage::default() };
+            Ok(Embedded { vectors: self.embed(texts).await?, usage })
+        }
+
+        fn price_usd_micros_per_mtok(&self) -> u64 {
+            1_000_000
+        }
+    }
+
+    #[tokio::test]
+    async fn meter_adds_every_call_and_refuses_past_its_cap() {
+        let used = Mutex::new(Usage::default());
+        let meter = Meter::new(&Priced, &used).with_cap(Some(17));
+        let text = vec!["abcd".to_string()];
+        assert_eq!(embed_checked(&meter, &text).await.unwrap().len(), 1);
+        assert_eq!(embed_checked(&meter, &text).await.unwrap().len(), 1);
+        assert_eq!(used.lock().unwrap().cost_usd_micros, 14);
+        assert_eq!(used.lock().unwrap().input_tokens, 20);
+        assert!(matches!(embed_checked(&meter, &text).await, Err(ContextError::Embed(_))), "14 spent plus a worst of 4 passes 17");
+        assert_eq!(used.lock().unwrap().cost_usd_micros, 14, "a refused call is never sent");
+        assert_eq!(worst_cost_usd_micros(&["ab".into(), "c".into()], 1_000_000), 3);
+        assert_eq!(worst_cost_usd_micros(&["a".into()], 1), 1, "rounded up");
     }
 
     #[tokio::test]

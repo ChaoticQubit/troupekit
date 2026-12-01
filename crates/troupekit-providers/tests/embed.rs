@@ -235,3 +235,55 @@ async fn echoed_key_is_redacted_from_error_text() {
         assert!(text.contains("HTTP 40"), "{text}");
     }
 }
+
+#[tokio::test]
+async fn reply_usage_is_charged_at_the_catalog_price_per_batch() {
+    let priced = SMALL.replace(
+        "input_usd_micros_per_mtok = 0",
+        "input_usd_micros_per_mtok = 20000",
+    );
+    let with_usage = |vectors: &[(usize, Vec<f32>)], tokens: u64| {
+        let data: Vec<Value> = vectors
+            .iter()
+            .map(|(i, v)| json!({ "object": "embedding", "index": i, "embedding": v }))
+            .collect();
+        Scripted::body(
+            200,
+            json!({ "object": "list", "data": data, "usage": { "prompt_tokens": tokens, "total_tokens": tokens } })
+                .to_string(),
+        )
+    };
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        with_usage(&[(0, vec![0.0, 0.0]), (1, vec![1.0, 1.0])], 600_000),
+        with_usage(&[(0, vec![2.0, 2.0])], 400_000),
+    ]));
+    let e = Catalog::load(&priced)
+        .unwrap()
+        .embedder_with("v/e", key("test-key"), transport)
+        .unwrap();
+    assert_eq!(e.price_usd_micros_per_mtok(), 20_000);
+    assert_eq!(e.max_batch(), Some(2));
+    let out = e.embed_metered(&texts(3)).await.unwrap();
+    assert_eq!(out.vectors.len(), 3);
+    assert_eq!(out.usage.input_tokens, 1_000_000);
+    assert_eq!(out.usage.cost_usd_micros, 12_000 + 8_000);
+}
+
+#[tokio::test]
+async fn a_reply_without_usage_is_charged_one_token_per_byte() {
+    let priced = SMALL.replace(
+        "input_usd_micros_per_mtok = 0",
+        "input_usd_micros_per_mtok = 1000000",
+    );
+    let transport = Arc::new(ScriptedTransport::new(vec![openai_reply(&[(
+        0,
+        vec![0.0, 0.0],
+    )])]));
+    let e = Catalog::load(&priced)
+        .unwrap()
+        .embedder_with("v/e", key("test-key"), transport)
+        .unwrap();
+    let out = e.embed_metered(&["abcdef".to_string()]).await.unwrap();
+    assert_eq!(out.usage.input_tokens, 6);
+    assert_eq!(out.usage.cost_usd_micros, 6);
+}

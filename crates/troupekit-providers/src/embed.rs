@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use troupekit_context::embed::Embedder;
+use troupekit_context::embed::{Embedded, Embedder};
 use troupekit_context::ContextError;
+use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
 
 use crate::model::{Endpoint, MAX_REPLY_BYTES};
@@ -27,6 +28,7 @@ pub struct HttpEmbedder {
     transport: Arc<dyn Transport>,
     dims: usize,
     max_batch: usize,
+    price_usd_micros_per_mtok: u64,
 }
 
 impl fmt::Debug for HttpEmbedder {
@@ -41,8 +43,10 @@ impl fmt::Debug for HttpEmbedder {
 
 impl HttpEmbedder {
     /// Builds an embedder from a resolved catalog row.
-    /// Input: selector, wire model id, endpoint, key, transport, dims and
-    /// batch size, all checked by the catalog. Output: the embedder.
+    /// Input: selector, wire model id, endpoint, key, transport, dims,
+    /// batch size and the price per million input tokens, all checked by
+    /// the catalog. Output: the embedder.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         selector: String,
         model: String,
@@ -51,6 +55,7 @@ impl HttpEmbedder {
         transport: Arc<dyn Transport>,
         dims: usize,
         max_batch: usize,
+        price_usd_micros_per_mtok: u64,
     ) -> Self {
         assert!(
             endpoint.protocol != Protocol::Anthropic,
@@ -72,6 +77,26 @@ impl HttpEmbedder {
             transport,
             dims,
             max_batch,
+            price_usd_micros_per_mtok,
+        }
+    }
+
+    /// What one request for `batch` cost: the input tokens the reply's
+    /// `usage` names, or one token per byte when it names none, so a
+    /// vendor that reports nothing is never under-charged; priced at the
+    /// catalog rate, rounded up. Output: the usage.
+    fn batch_usage(&self, value: &Value, batch: &[String]) -> Usage {
+        let reported = value
+            .pointer("/usage/prompt_tokens")
+            .or_else(|| value.pointer("/usage/total_tokens"))
+            .and_then(Value::as_u64);
+        let tokens = reported.unwrap_or_else(|| batch.iter().map(|t| t.len() as u64).sum());
+        let cost =
+            (u128::from(tokens) * u128::from(self.price_usd_micros_per_mtok)).div_ceil(1_000_000);
+        Usage {
+            input_tokens: tokens,
+            cost_usd_micros: u64::try_from(cost).unwrap_or(u64::MAX),
+            ..Usage::default()
         }
     }
 
@@ -194,7 +219,7 @@ impl HttpEmbedder {
         Ok(out)
     }
 
-    async fn embed_batch(&self, batch: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+    async fn embed_batch(&self, batch: &[String]) -> Result<Embedded, ContextError> {
         assert!(
             !batch.is_empty() && batch.len() <= self.max_batch,
             "batch size out of range"
@@ -217,7 +242,11 @@ impl HttpEmbedder {
         }
         let value: Value =
             serde_json::from_slice(&body).map_err(|_| self.fail("reply is not JSON"))?;
-        self.decode(&value, batch.len())
+        let vectors = self.decode(&value, batch.len())?;
+        Ok(Embedded {
+            vectors,
+            usage: self.batch_usage(&value, batch),
+        })
     }
 }
 
@@ -233,14 +262,30 @@ impl Embedder for HttpEmbedder {
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        Ok(self.embed_metered(texts).await?.vectors)
+    }
+
+    /// Embeds in requests of at most `max_batch` texts and adds up what
+    /// each reply says it used, priced at the catalog rate.
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
         if texts.iter().any(|t| t.trim().is_empty()) {
             return Err(ContextError::Invalid("cannot embed a blank text".into()));
         }
-        let mut out = Vec::with_capacity(texts.len());
+        let mut out = Embedded::default();
         for batch in texts.chunks(self.max_batch) {
-            out.extend(self.embed_batch(batch).await?);
+            let one = self.embed_batch(batch).await?;
+            out.vectors.extend(one.vectors);
+            out.usage += one.usage;
         }
-        assert_eq!(out.len(), texts.len(), "one vector per input text");
+        assert_eq!(out.vectors.len(), texts.len(), "one vector per input text");
         Ok(out)
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        self.price_usd_micros_per_mtok
+    }
+
+    fn max_batch(&self) -> Option<usize> {
+        Some(self.max_batch)
     }
 }

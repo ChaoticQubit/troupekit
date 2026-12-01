@@ -419,6 +419,7 @@ impl Catalog {
             transport,
             spec.dims,
             spec.max_batch,
+            spec.input_usd_micros_per_mtok,
         ))
     }
 
