@@ -262,6 +262,27 @@ text = "Assertions run in release builds; the library has no debug_assert!"
 id = "A20"
 text = "The e2e suite builds agents through the public API and runs them on a real model and a real GGUF, nothing mocked"
 
+[[set]]
+claim = "A10"
+tests = [
+    "features::one_setting_traces_every_model_call_and_tool_call_without_content",
+    "features::one_setting_traces_every_graph_step",
+]
+
+[[set]]
+claim = "M2"
+tests = [
+    "spend::estimate_counts_the_full_max_tokens_before_the_call",
+    "spend::estimate_counts_every_allowed_web_search",
+]
+
+[[set]]
+claim = "P5"
+tests = [
+    "features::trace_sink_never_holds_the_api_key",
+    "features::wrong_api_key_is_a_clear_error_without_the_key",
+]
+
 [[test]]
 name = "retry::a_rate_limited_call_waits_the_server_delay_then_answers"
 claims = ["P6"]
