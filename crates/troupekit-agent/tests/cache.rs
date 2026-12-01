@@ -562,3 +562,43 @@ async fn expired_near_matches_beyond_one_search_do_not_hide_a_live_entry() {
     );
     assert_eq!(all_vectors(&vectors).await, vec![live[0].id.clone()]);
 }
+
+#[tokio::test]
+async fn more_expired_entries_than_one_batch_lose_every_vector() {
+    let mut c = cached(vec![text("dinner")]);
+    let store = Arc::new(InMemResponseCache::default());
+    c.s.io.response_cache = Some(store.clone());
+    let vectors = Arc::new(InMemVectors::new(256));
+    c.s.io.cache_vectors = Some(vectors.clone());
+    c.s.io.cache_embedder = Some(hashing());
+    let mut old = Vec::new();
+    for i in 0..70 {
+        let key = format!("similar:old:{i}");
+        store
+            .cache(CacheEntry {
+                scope: "old".into(),
+                hash: i,
+                key: key.clone().into_bytes(),
+                reply: serde_json::json!({}),
+                expires_ms: 1_500,
+            })
+            .await
+            .unwrap();
+        old.push(VectorRecord {
+            id: key,
+            vector: vec![1.0; 256],
+            text: String::new(),
+            meta: Default::default(),
+        });
+    }
+    vectors.upsert(old).await.unwrap();
+    c.s.io.clock = Arc::new(FixedClock::new(2_000));
+    ask(&c, SIMILAR, "Cook dinner tonight").await;
+    let left = all_vectors(&vectors).await;
+    assert_eq!(
+        left.len(),
+        1,
+        "only the fresh reply's vector stays: {left:?}"
+    );
+    assert!(!left[0].starts_with("similar:old:"));
+}

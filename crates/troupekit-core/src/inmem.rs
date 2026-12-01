@@ -348,15 +348,20 @@ impl ResponseCache for InMemResponseCache {
         Ok(u64::try_from(before - entries.len()).expect("entry count fits in u64"))
     }
 
-    async fn expired_keys(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
-        let entries = self.0.lock().await;
-        let mut expired: Vec<(i64, &Vec<u8>)> = entries
-            .values()
-            .filter(|e| e.expires_ms <= now_ms && e.key.starts_with(prefix))
-            .map(|e| (e.expires_ms, &e.key))
+    async fn take_expired(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+        let mut entries = self.0.lock().await;
+        let mut expired: Vec<(i64, (String, Vec<u8>))> = entries
+            .iter()
+            .filter(|(_, e)| e.expires_ms <= now_ms && e.key.starts_with(prefix))
+            .map(|(k, e)| (e.expires_ms, k.clone()))
             .collect();
         expired.sort();
         expired.truncate(limit);
-        Ok(expired.into_iter().map(|(_, key)| key.clone()).collect())
+        let keys: Vec<Vec<u8>> = expired
+            .into_iter()
+            .filter_map(|(_, k)| entries.remove(&k).map(|e| e.key))
+            .collect();
+        assert!(keys.len() <= limit);
+        Ok(keys)
     }
 }

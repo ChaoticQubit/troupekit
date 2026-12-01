@@ -120,24 +120,35 @@ async fn cache_answers_only_the_exact_key_in_its_scope_until_expiry() {
 }
 
 #[tokio::test]
-async fn expired_keys_lists_expired_keys_with_the_prefix_oldest_first() {
+async fn take_expired_deletes_expired_keys_with_the_prefix_oldest_first() {
     let c = InMemResponseCache::default();
     c.cache(entry("coach", 1, b"similar:b", 150)).await.unwrap();
     c.cache(entry("coach", 2, b"similar:a", 120)).await.unwrap();
     c.cache(entry("coach", 3, b"similar:c", 300)).await.unwrap();
     c.cache(entry("coach", 4, b"exact", 100)).await.unwrap();
-    let keys = c.expired_keys(200, b"similar:", 8).await.unwrap();
-    assert_eq!(keys, vec![b"similar:a".to_vec(), b"similar:b".to_vec()]);
     assert_eq!(
-        c.expired_keys(200, b"similar:", 1).await.unwrap(),
+        c.take_expired(200, b"similar:", 1).await.unwrap(),
         vec![b"similar:a".to_vec()]
     );
-    assert_eq!(c.expired_keys(200, b"", 8).await.unwrap().len(), 3);
+    assert_eq!(
+        c.take_expired(200, b"similar:", 8).await.unwrap(),
+        vec![b"similar:b".to_vec()]
+    );
+    assert!(c
+        .take_expired(200, b"similar:", 8)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(
-        c.cached("coach", 2, b"similar:a", 0)
+        c.cached("coach", 3, b"similar:c", 200)
             .await
             .unwrap()
             .is_some(),
-        "listing deletes nothing"
+        "a live entry stays"
+    );
+    assert_eq!(
+        c.prune_cache(200).await.unwrap(),
+        1,
+        "only the exact entry was left expired"
     );
 }

@@ -148,8 +148,12 @@ const SIMILAR_CANDIDATES: usize = 8;
 /// not hide a live one below them.
 const SIMILAR_ROUNDS: usize = 4;
 
-/// Most expired cache vectors one stored reply deletes before pruning.
+/// How many expired similar entries one batch of the sweep takes.
 const EXPIRED_VECTORS_BATCH: usize = 64;
+
+/// Most batches one stored reply sweeps before it leaves the rest of the
+/// expired similar entries, and the prune, to the next stored reply.
+const EXPIRED_VECTORS_ROUNDS: usize = 16;
 
 /// The key prefix of every entry stored for matching by meaning.
 const SIMILAR_PREFIX: &str = "similar:";
@@ -1138,10 +1142,13 @@ impl AgentRun {
             reply: serde_json::to_value(reply).expect("a reply serializes"),
             expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
         };
-        if let Some(vectors) = io.cache_vectors() {
-            delete_expired_vectors(store, vectors, now).await;
+        let swept = match io.cache_vectors() {
+            Some(vectors) => delete_expired_vectors(store, vectors, now).await,
+            None => true,
+        };
+        if swept {
+            let _ = store.prune_cache(now).await;
         }
-        let _ = store.prune_cache(now).await;
         if store.cache(entry).await.is_err() {
             return;
         }
@@ -1550,9 +1557,9 @@ async fn similar_hit(
     now: i64,
 ) -> Option<CompletionResponse> {
     for _ in 0..SIMILAR_ROUNDS {
-        let hits = vectors.search(vector, SIMILAR_CANDIDATES, &similar.filter).await.ok()?;
-        assert!(hits.len() <= SIMILAR_CANDIDATES);
-        let full = hits.len() == SIMILAR_CANDIDATES;
+        let mut hits = vectors.search(vector, SIMILAR_CANDIDATES, &similar.filter).await.ok()?;
+        let full = hits.len() >= SIMILAR_CANDIDATES;
+        hits.truncate(SIMILAR_CANDIDATES);
         let mut dead = Vec::new();
         let mut found = None;
         for hit in hits.into_iter().filter(|h| h.score >= similar.threshold) {
@@ -1579,20 +1586,28 @@ async fn similar_hit(
     None
 }
 
-/// Deletes the vectors of at most `EXPIRED_VECTORS_BATCH` expired
-/// entries stored for matching by meaning, before the cache prunes the
-/// entries, so a crash leaves entries the next prune removes and never
-/// vectors nothing can find. An error only leaves the vectors for the
-/// lookup to delete. Input: the cache, the vectors and the time.
-async fn delete_expired_vectors(store: &dyn ResponseCache, vectors: &dyn VectorStore, now: i64) {
-    let Ok(keys) = store.expired_keys(now, SIMILAR_PREFIX.as_bytes(), EXPIRED_VECTORS_BATCH).await else {
-        return;
-    };
-    assert!(keys.len() <= EXPIRED_VECTORS_BATCH);
-    let ids: Vec<String> = keys.into_iter().filter_map(|k| String::from_utf8(k).ok()).collect();
-    if !ids.is_empty() {
-        let _ = vectors.delete(&ids).await;
+/// Takes expired entries stored for matching by meaning out of the cache
+/// in batches of `EXPIRED_VECTORS_BATCH`, at most `EXPIRED_VECTORS_ROUNDS`
+/// times, and deletes their vectors, so no expired entry is pruned
+/// before its vector is deleted. Output: true when every expired similar
+/// entry was taken, so the caller may prune the rest; false on an error
+/// or when entries are left for the next stored reply.
+async fn delete_expired_vectors(store: &dyn ResponseCache, vectors: &dyn VectorStore, now: i64) -> bool {
+    for _ in 0..EXPIRED_VECTORS_ROUNDS {
+        let Ok(mut keys) = store.take_expired(now, SIMILAR_PREFIX.as_bytes(), EXPIRED_VECTORS_BATCH).await else {
+            return false;
+        };
+        let full = keys.len() >= EXPIRED_VECTORS_BATCH;
+        keys.truncate(EXPIRED_VECTORS_BATCH);
+        let ids: Vec<String> = keys.into_iter().filter_map(|k| String::from_utf8(k).ok()).collect();
+        if !ids.is_empty() && vectors.delete(&ids).await.is_err() {
+            return false;
+        }
+        if !full {
+            return true;
+        }
     }
+    false
 }
 
 /// The text a lookup by meaning embeds: the text parts of the latest user
