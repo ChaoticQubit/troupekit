@@ -203,6 +203,7 @@ jobs:
   crates:
     needs: [verify, cli, sbom]
     runs-on: ubuntu-latest
+    timeout-minutes: 330
     environment: release
     permissions:
       contents: read
@@ -221,7 +222,10 @@ jobs:
         env:
           CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: target/release/xtask publish-crates "${TAG#v}"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          target/release/xtask publish-crates "${TAG#v}"
       - name: every crate is on crates.io
         shell: bash
         run: |
