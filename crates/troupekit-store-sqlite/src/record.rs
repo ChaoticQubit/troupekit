@@ -160,7 +160,7 @@ impl ResponseCache for SqliteStore {
             let bytes: Option<Vec<u8>> = conn
                 .query_row(
                     "SELECT reply_json FROM response_cache \
-                     WHERE scope = ?1 AND key = ?2 AND key_hash = ?3 AND expires_ms > ?4",
+                     WHERE scope = ?1 AND key_hash = ?3 AND key = ?2 AND expires_ms > ?4",
                     params![scope, key, hash_bits(hash), now_ms],
                     |r| r.get(0),
                 )
@@ -183,16 +183,22 @@ impl ResponseCache for SqliteStore {
             )));
         }
         self.call(move |conn| {
-            let written = conn
+            let tx = crate::stores::immediate(conn)?;
+            let hash = hash_bits(entry.hash);
+            tx.execute(
+                "DELETE FROM response_cache WHERE scope = ?1 AND key_hash = ?2 AND key = ?3",
+                params![entry.scope, hash, entry.key],
+            )
+            .map_err(db)?;
+            let written = tx
                 .execute(
                     "INSERT INTO response_cache (scope, key, key_hash, reply_json, expires_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (scope, key) DO UPDATE SET \
-                     key_hash = excluded.key_hash, reply_json = excluded.reply_json, expires_ms = excluded.expires_ms",
-                    params![entry.scope, entry.key, hash_bits(entry.hash), reply, entry.expires_ms],
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![entry.scope, entry.key, hash, reply, entry.expires_ms],
                 )
                 .map_err(db)?;
             assert_eq!(written, 1);
-            Ok(())
+            tx.commit().map_err(db)
         })
         .await
     }

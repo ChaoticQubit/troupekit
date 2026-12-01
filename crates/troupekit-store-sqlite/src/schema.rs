@@ -159,13 +159,13 @@ CREATE TABLE tool_interaction (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE response_cache (
+  id INTEGER PRIMARY KEY,
   scope TEXT NOT NULL,
   key BLOB NOT NULL,
   key_hash INTEGER NOT NULL,
   reply_json BLOB NOT NULL,
-  expires_ms INTEGER NOT NULL,
-  PRIMARY KEY (scope, key)
-) STRICT, WITHOUT ROWID;
+  expires_ms INTEGER NOT NULL
+) STRICT;
 
 CREATE INDEX response_cache_hash ON response_cache (scope, key_hash);
 CREATE INDEX response_cache_expiry ON response_cache (expires_ms);
