@@ -299,6 +299,11 @@ claims = ["P6"]
 partial = ["P6"]
 
 [[test]]
+name = "retry::an_agent_never_resends_a_stream_after_text_reached_the_caller"
+claims = ["P6"]
+partial = ["P6"]
+
+[[test]]
 name = "agents::macro_agent_greets_by_name"
 claims = ["A1", "P1"]
 

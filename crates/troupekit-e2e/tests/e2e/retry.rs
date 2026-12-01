@@ -297,3 +297,49 @@ async fn retry_model_never_resends_a_stream_after_a_delta() {
         "a stream that had shown text was sent again"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_never_resends_a_stream_after_text_reached_the_caller() {
+    let row = row!(
+        "agent.no_retry_after_delta",
+        "retry::an_agent_never_resends_a_stream_after_text_reached_the_caller",
+        Mode::Offline
+    );
+    let Some(model) = ollama() else {
+        return row.skip();
+    };
+    let spend = Spend::open().await;
+    let proxy = Proxy::start(vec![Step::CutAfterFirstDelta]).await;
+    let built = through(&spend, &model, proxy.port)
+        .instructions("Write three sentences about the sea. /no_think")
+        .build()
+        .await
+        .expect("build");
+    let stream = built
+        .stream("Tell me about the sea.")
+        .await
+        .expect("stream");
+    let mut texts = 0usize;
+    while let Some(event) = stream.next().await {
+        if matches!(
+            event.body,
+            troupekit::core::event::EventBody::TextDelta { .. }
+        ) {
+            texts += 1;
+        }
+    }
+    let result = stream.finish().await;
+    assert!(
+        texts >= 1,
+        "the cut came before any text reached the caller, so it proves nothing"
+    );
+    assert_eq!(
+        proxy.arrivals().len(),
+        1,
+        "the agent sent a stream again after its text reached the caller, so a UI shows the reply's start twice: {result:?}"
+    );
+    assert!(
+        result.is_err(),
+        "a stream cut after its text was shown finished: {result:?}"
+    );
+}
