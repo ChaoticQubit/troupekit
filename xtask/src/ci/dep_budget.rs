@@ -1,9 +1,10 @@
 //! `cargo xtask dep-budget [--record]`: fails when the published crates
 //! resolve to an external package that `xtask/dep-budget.txt` does not
-//! list, or no longer resolve to one it does. It reads `cargo metadata`
-//! for every platform, once with default features and once with every
-//! feature, and follows normal and build edges from each published
-//! workspace member. `--record` rewrites the list instead.
+//! list, or no longer resolve to one it does. It runs `cargo tree` over
+//! normal and build edges of every published workspace member, for every
+//! target, once with default features and once with every feature, so
+//! only packages that compile are counted. `--record` rewrites the list
+//! instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use serde_json::Value;
 use super::{capture, cargo, code, fail, repo_root};
 
 /// The two feature sets the budget records, as the section name in the
-/// list file and the extra `cargo metadata` arguments.
+/// list file and the extra `cargo tree` arguments.
 const SETS: [(&str, &[&str]); 2] = [("default", &[]), ("all-features", &["--all-features"])];
 
 /// Runs the command. Input: `--record` or nothing. Output: 0, 1 naming
@@ -61,69 +62,47 @@ fn budget_file(root: &Path) -> PathBuf {
 /// `dir`. Input: the workspace folder. Output: set name to names, or
 /// cargo's exit code.
 fn resolve(dir: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, u8> {
+    let mut cmd = cargo();
+    cmd.current_dir(dir)
+        .args(["metadata", "--no-deps", "--format-version", "1", "--locked"]);
+    let meta: Value = serde_json::from_str(&capture(&mut cmd)?)
+        .map_err(|e| fail(1, &format!("cargo metadata is not JSON: {e}")))?;
+    let empty = Vec::new();
+    let packages = meta["packages"].as_array().unwrap_or(&empty);
+    let members: BTreeSet<String> = packages
+        .iter()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    let published: Vec<&str> = packages
+        .iter()
+        .filter(|p| p["publish"].is_null())
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(!published.is_empty(), "the workspace publishes a crate");
     let mut sets = BTreeMap::new();
     for (name, extra) in SETS {
         let mut cmd = cargo();
         cmd.current_dir(dir)
-            .args(["metadata", "--format-version", "1", "--locked"])
+            .args(["tree", "-e", "normal,build", "--target", "all"])
+            .args(["--prefix", "none", "--locked"])
             .args(extra);
-        let meta: Value = serde_json::from_str(&capture(&mut cmd)?)
-            .map_err(|e| fail(1, &format!("cargo metadata is not JSON: {e}")))?;
-        sets.insert(name.to_string(), external(&meta));
+        for package in &published {
+            cmd.args(["-p", package]);
+        }
+        sets.insert(name.to_string(), external(&capture(&mut cmd)?, &members));
     }
     Ok(sets)
 }
 
-/// External packages reachable from the published workspace members
-/// over normal and build edges. Input: cargo metadata JSON with a
-/// resolve graph. Output: their names.
-fn external(meta: &Value) -> BTreeSet<String> {
-    let empty = Vec::new();
-    let packages: BTreeMap<&str, &Value> = meta["packages"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .filter_map(|p| p["id"].as_str().map(|id| (id, p)))
-        .collect();
-    let nodes: BTreeMap<&str, &Value> = meta["resolve"]["nodes"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .filter_map(|n| n["id"].as_str().map(|id| (id, n)))
-        .collect();
-    let mut queue: Vec<&str> = meta["workspace_members"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|id| packages.get(id).is_some_and(|p| p["publish"].is_null()))
-        .collect();
-    assert!(
-        !queue.is_empty() || packages.is_empty(),
-        "a workspace with packages has a published member"
-    );
-    let mut seen: BTreeSet<&str> = queue.iter().copied().collect();
-    let mut names = BTreeSet::new();
-    while let Some(id) = queue.pop() {
-        let Some(node) = nodes.get(id) else { continue };
-        for dep in node["deps"].as_array().unwrap_or(&empty) {
-            let shipped = dep["dep_kinds"]
-                .as_array()
-                .unwrap_or(&empty)
-                .iter()
-                .any(|k| k["kind"].is_null() || k["kind"] == "build");
-            let Some(pkg) = dep["pkg"].as_str() else {
-                continue;
-            };
-            if shipped && seen.insert(pkg) {
-                queue.push(pkg);
-                if let Some(p) = packages.get(pkg).filter(|p| !p["source"].is_null()) {
-                    names.insert(p["name"].as_str().unwrap_or(pkg).to_string());
-                }
-            }
-        }
-    }
-    names
+/// External package names in `cargo tree --prefix none` output. Input:
+/// the tree text and the workspace member names. Output: the first word
+/// of every line that does not name a workspace member.
+fn external(tree: &str, members: &BTreeSet<String>) -> BTreeSet<String> {
+    tree.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !members.contains(*name))
+        .map(String::from)
+        .collect()
 }
 
 /// Rows for every package that differs. Input: the recorded and the
@@ -194,53 +173,11 @@ fn summary(sets: &BTreeMap<String, BTreeSet<String>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn package(id: &str, publish: Value, registry: bool) -> Value {
-        let source = if registry {
-            json!("registry+https://github.com/rust-lang/crates.io-index")
-        } else {
-            Value::Null
-        };
-        json!({"id": id, "name": id, "publish": publish, "source": source})
-    }
+    const TREE: &str = "app v0.1.0 (/w/app)\nserde v1.0.0\nserde_derive v1.0.0 (proc-macro)\nlib v0.1.0 (/w/lib)\ncc v1.2.0\nserde v1.0.0 (*)\n";
 
-    fn edge(pkg: &str, kind: Value) -> Value {
-        json!({"name": pkg, "pkg": pkg, "dep_kinds": [{"kind": kind, "target": null}]})
-    }
-
-    fn workspace(extra: bool) -> Value {
-        let mut app_deps = vec![
-            edge("serde", Value::Null),
-            edge("cc", json!("build")),
-            edge("tempfile", json!("dev")),
-        ];
-        if extra {
-            app_deps.push(edge("left-pad", Value::Null));
-        }
-        json!({
-            "workspace_members": ["app", "tool"],
-            "packages": [
-                package("app", Value::Null, false),
-                package("tool", json!([]), false),
-                package("serde", Value::Null, true),
-                package("serde_derive", Value::Null, true),
-                package("cc", Value::Null, true),
-                package("tempfile", Value::Null, true),
-                package("walkdir", Value::Null, true),
-                package("left-pad", Value::Null, true),
-            ],
-            "resolve": {"nodes": [
-                {"id": "app", "deps": app_deps},
-                {"id": "tool", "deps": [edge("walkdir", Value::Null)]},
-                {"id": "serde", "deps": [edge("serde_derive", Value::Null)]},
-                {"id": "serde_derive", "deps": []},
-                {"id": "cc", "deps": []},
-                {"id": "tempfile", "deps": []},
-                {"id": "walkdir", "deps": []},
-                {"id": "left-pad", "deps": []},
-            ]}
-        })
+    fn members() -> BTreeSet<String> {
+        ["app", "lib", "tool"].map(String::from).into()
     }
 
     fn both(names: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
@@ -250,16 +187,16 @@ mod tests {
     }
 
     #[test]
-    fn follows_normal_and_build_edges_of_published_members_only() {
-        let names = external(&workspace(false));
+    fn keeps_external_packages_and_drops_workspace_members() {
         let want: BTreeSet<String> = ["cc", "serde", "serde_derive"].map(String::from).into();
-        assert_eq!(names, want);
+        assert_eq!(external(TREE, &members()), want);
     }
 
     #[test]
     fn a_workspace_with_one_extra_dependency_fails() {
-        let recorded = both(&external(&workspace(false)));
-        let now = both(&external(&workspace(true)));
+        let recorded = both(&external(TREE, &members()));
+        let extra = format!("{TREE}left-pad v1.0.0\n");
+        let now = both(&external(&extra, &members()));
         assert_eq!(
             compare(&recorded, &now),
             vec![
@@ -279,7 +216,7 @@ mod tests {
 
     #[test]
     fn the_list_file_round_trips() {
-        let sets = both(&external(&workspace(true)));
+        let sets = both(&external(TREE, &members()));
         assert_eq!(parse(&render(&sets)), Ok(sets));
         assert!(parse("serde\n").is_err());
         assert!(parse("[nightly]\nserde\n").is_err());
