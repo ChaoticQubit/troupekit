@@ -1980,3 +1980,43 @@ async fn an_unread_daily_spend_stays_retryable() {
     assert!(err.is_retryable(), "the ledger may answer on the next try");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_failed_remote_call_bills_the_search_allowance() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses: 2 };
+    let mut search = req();
+    search.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    for stream in [false, true] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let (local, _) = scripted("local", vec![]);
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let model = RoutedModel::builder(pair_policy("[fallback]\non_error = false\n"))
+            .on_device("local", local, Price::FREE)
+            .remote(
+                "cloud",
+                cloud,
+                Price {
+                    search_usd_micros: 10_000,
+                    ..price(1_000_000, 2_000_000)
+                },
+            )
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap();
+        let failed = if stream {
+            model.stream_billed(&search, &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&search).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "stream {stream}");
+        assert_eq!(ledger.costs(), [30 + 20_000], "stream {stream}");
+    }
+}
