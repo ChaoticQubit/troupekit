@@ -51,8 +51,8 @@ impl Handoff {
         self
     }
 
-    /// Caps the handoffs in one run, 1 to 100, checked at `build`.
-    /// Defaults to 8.
+    /// Caps the handoffs in one run, 1 to 100, checked at `build`; a run
+    /// that tries one more fails. Defaults to 8.
     /// Returns the builder.
     pub fn max_handoffs(mut self, handoffs: u32) -> Self {
         self.max_handoffs = Some(handoffs);

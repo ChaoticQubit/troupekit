@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit::{Agent, AsTool, KitError, Storage, TeamMode, Tool, ToolContext};
-use troupekit_agent::Limits;
+use troupekit_agent::{Limits, PeriodLimit};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
@@ -727,6 +727,65 @@ async fn team_usage_includes_member_spend() {
         60,
         "two manager calls and one member call, 20 micros each"
     );
+}
+
+fn user_cap(max_usd_micros: u64) -> Limits {
+    Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros,
+        }),
+        ..Limits::default()
+    }
+}
+
+fn costly_member(count: Arc<AtomicUsize>) -> Agent {
+    team_agent("tech", counted_echo(count))
+        .role("A technician.")
+        .goal("Fix it.")
+        .price(PAID)
+        .max_tokens(8192)
+}
+
+#[tokio::test]
+async fn a_tool_member_without_limits_stays_within_the_leader_user_cap() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("lead", call_then_answer("tech", json!({"task": "fix it"})))
+        .price(PAID)
+        .limits(user_cap(12_000))
+        .agent_tool(costly_member(tech.clone()))
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(
+        tech.load(Ordering::SeqCst),
+        0,
+        "the member estimate is above what the user has left"
+    );
+    assert!(out.text().contains("paused"), "{}", out.text());
+    assert!(out.text().contains("user"), "{}", out.text());
+    assert!(out.usage().cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn a_managed_member_stays_within_the_manager_user_cap() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(user_cap(12_000))
+        .manages([costly_member(tech.clone())])
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(
+        tech.load(Ordering::SeqCst),
+        0,
+        "the member estimate is above what the user has left"
+    );
+    assert!(out.text().contains("paused"), "{}", out.text());
+    assert!(out.usage().cost_usd_micros <= 12_000);
 }
 
 #[tokio::test]

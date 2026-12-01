@@ -34,7 +34,8 @@ struct HandoffRaw {
 /// Compiles handoff pattern `text` read from `file` into a flow table:
 /// one goto agent per agent, whose targets are its `allow` list and
 /// `end`, its `answer` set to `output`, and, with `receipts`, its reply
-/// appended to `handoffs`. Returns the table or the first problem.
+/// appended to `handoffs`. `max_handoffs` caps the goto moves; a run that
+/// tries one more fails. Returns the table or the first problem.
 pub fn compile(file: &str, text: &str) -> Result<Table, WorkflowError> {
     let raw: HandoffFile = toml::from_str(text).map_err(|e| from_toml(file, text, &e))?;
     let h = raw.handoff;
@@ -56,6 +57,7 @@ pub fn compile(file: &str, text: &str) -> Result<Table, WorkflowError> {
     let receipts = h.receipts.unwrap_or(true);
     let mut t = FlowTable::new(file, &raw.name, &node_id(&h.start));
     t.max_steps((max + 1) * STEPS_PER_HANDOFF);
+    t.max_gotos(max);
     if receipts {
         t.state(
             "handoff.receipts",

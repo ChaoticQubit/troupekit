@@ -322,6 +322,16 @@ pub trait JobQueue: Send + Sync {
     ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
 }
 
+/// A spend limit for one period, such as a goal's or a user's month.
+/// `key` names the ledger total (for example `goal:42`); the ledger decides
+/// what the period is. Amounts are millionths of a US dollar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodLimit {
+    pub key: String,
+    pub max_usd_micros: u64,
+}
+
 /// What `UsageLedger::hold` did with an amount.
 /// `Held` names the hold to release; `Crossed` gives the index of the
 /// first cap the amount would cross; `Unsupported` means the ledger keeps

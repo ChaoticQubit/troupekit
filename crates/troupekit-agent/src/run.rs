@@ -431,6 +431,17 @@ impl AgentRun {
         self.settle(io).await
     }
 
+    /// Returns the period keys this run still owes a recorded cost under,
+    /// without repeats. A member run reports only its other keys as
+    /// recorded, so its caller records these itself.
+    pub(crate) fn owed_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.unrecorded.iter().map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.is_empty(), !self.owes());
+        keys
+    }
+
     /// Returns the run's id.
     /// Every event and checkpoint of the run carries it.
     /// It never changes.
@@ -955,6 +966,8 @@ impl AgentRun {
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
+        let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());
+        let (scope, user) = (&scope, &user);
         for c in calls {
             self.emit(
                 io,
@@ -969,7 +982,8 @@ impl AgentRun {
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
-                .with_ledger(ledger, keys.clone());
+                .with_ledger(ledger, keys.clone())
+                .with_periods(scope.clone(), user.clone());
             async move {
                 let mut span = trace_span!(
                     Trace::Tools,

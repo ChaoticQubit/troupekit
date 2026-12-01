@@ -326,6 +326,8 @@ pub struct Flow {
     untracked: Vec<String>,
     budget_split: BudgetSplit,
     nested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_gotos: Option<u32>,
 }
 
 /// The serialized fields of a `Flow` before they are checked again. A
@@ -339,6 +341,8 @@ struct FlowParts {
     untracked: Vec<String>,
     budget_split: BudgetSplit,
     nested: bool,
+    #[serde(default)]
+    max_gotos: Option<u32>,
 }
 
 impl TryFrom<FlowParts> for Flow {
@@ -362,7 +366,8 @@ impl TryFrom<FlowParts> for Flow {
             parts.untracked,
             parts.budget_split,
             parts.nested,
-        ))
+        )
+        .with_max_gotos(parts.max_gotos))
     }
 }
 
@@ -415,7 +420,22 @@ impl Flow {
             untracked,
             budget_split,
             nested,
+            max_gotos: None,
         }
+    }
+
+    /// Sets `max`, the most goto moves from one node to another a run of
+    /// this flow takes before it fails; `None` leaves only `max_steps`.
+    /// Returns the flow.
+    pub(crate) fn with_max_gotos(mut self, max: Option<u32>) -> Flow {
+        self.max_gotos = max;
+        self
+    }
+
+    /// Returns the most goto moves a run of this flow takes, such as a
+    /// handoff's `max_handoffs`, or `None` for no cap besides `max_steps`.
+    pub fn max_gotos(&self) -> Option<u32> {
+        self.max_gotos
     }
 
     /// Checks a 0.1 workflow kept in a checkpoint as `Flow::parse` would
@@ -532,6 +552,7 @@ impl From<Workflow> for Flow {
             untracked: Vec::new(),
             budget_split: BudgetSplit::default(),
             nested: false,
+            max_gotos: None,
         }
     }
 }
