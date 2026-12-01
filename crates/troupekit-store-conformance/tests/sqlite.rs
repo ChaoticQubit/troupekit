@@ -5,9 +5,9 @@ use std::sync::Arc;
 use troupekit_core::clock::{Clock, FixedClock};
 use troupekit_core::error::CoreError;
 use troupekit_store_conformance::{
-    run, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, START_MS,
+    run, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, DIMS, START_MS,
 };
-use troupekit_store_sqlite::SqliteStore;
+use troupekit_store_sqlite::{SqliteStore, VectorSettings};
 
 /// SQLite files, one per opened store.
 struct Sqlite;
@@ -29,14 +29,15 @@ impl Opened for SqliteFile {
                 .open()
                 .await?,
         );
+        let index = Arc::new(store.vectors("docs", VectorSettings::new(DIMS)).await?);
         Ok(Stores {
             checkpoints: Some(store.clone()),
             memory: Some(store.clone()),
             blobs: Some(store.clone()),
             queue: Some(store.clone()),
             ledger: Some(store),
-            vectors: None,
-            keyword: None,
+            vectors: Some(index.clone()),
+            keyword: Some(index),
         })
     }
 
@@ -66,6 +67,8 @@ impl StoreFactory for Sqlite {
             Cap::BlobCap,
             Cap::Queue,
             Cap::Ledger,
+            Cap::Vectors,
+            Cap::Keyword,
         ])
     }
 

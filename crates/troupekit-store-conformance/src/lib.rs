@@ -18,6 +18,7 @@ mod checkpoints;
 mod ledger;
 mod memory;
 mod queue;
+mod vectors;
 
 /// The time every store opened for a case starts at, in Unix milliseconds.
 /// Cases compute due times and expiries from it and `Opened::advance`.
@@ -49,7 +50,7 @@ pub enum Cap {
 
 /// The stores one handle reaches. A slot is `None` when the backend does
 /// not implement that trait; every handle of one `Opened` reaches the same
-/// data.
+/// data. `keyword` searches the records upserted through `vectors`.
 #[derive(Clone, Default)]
 pub struct Stores {
     pub checkpoints: Option<Arc<dyn CheckpointStore>>,
@@ -165,6 +166,7 @@ fn cases() -> Vec<Case> {
     all.extend(blobs::cases());
     all.extend(queue::cases());
     all.extend(ledger::cases());
+    all.extend(vectors::cases());
     assert!(all.iter().map(|c| c.name).collect::<BTreeSet<_>>().len() == all.len());
     all
 }
