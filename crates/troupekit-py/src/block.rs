@@ -1,5 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
+use pyo3::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
@@ -45,6 +47,34 @@ fn poll_for<F: Future>(mut future: Pin<&mut F>, slice: Duration) -> Option<F::Ou
     }
 }
 
+/// A stop flag that `troupekit.aio` hands to a blocking call it runs on a
+/// thread and sets when the awaiting task is cancelled. Input: none.
+/// Output: `set` asks the call to drop its run at the next signal check.
+#[pyclass(frozen, name = "_Cancel", module = "troupekit")]
+pub struct Cancel(Arc<AtomicBool>);
+
+#[pymethods]
+impl Cancel {
+    #[new]
+    fn new() -> Self {
+        Cancel(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst)
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Copies the flag out of an optional `_Cancel`, so the wait can read it
+/// with the GIL released. Input: the argument. Output: the shared flag.
+pub(crate) fn flag(cancel: Option<PyRef<'_, Cancel>>) -> Option<Arc<AtomicBool>> {
+    cancel.map(|cancel| cancel.0.clone())
+}
+
 /// Runs one neutral call with the GIL released, then raises its error.
 /// Every `SIGNAL_POLL` it checks for a signal; a raised one, such as
 /// `KeyboardInterrupt`, drops the call, which cancels the run after its
@@ -55,8 +85,32 @@ where
     T: Send,
     F: Future<Output = Result<T, troupekit_ffi_core::FfiError>> + Send,
 {
+    wait_or_cancel(py, future, None)
+}
+
+/// Runs one neutral call as `wait` does, and also drops it once `cancel`
+/// is set, checked before the first poll and after every `SIGNAL_POLL`,
+/// so the run stops after its step in flight, which is billed. Output: the
+/// value, the signal's error, or `TroupekitError` with code `Cancelled`.
+pub(crate) fn wait_or_cancel<T, F>(
+    py: pyo3::Python<'_>,
+    future: F,
+    cancel: Option<Arc<AtomicBool>>,
+) -> pyo3::PyResult<T>
+where
+    T: Send,
+    F: Future<Output = Result<T, troupekit_ffi_core::FfiError>> + Send,
+{
+    let cancelled = || cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst));
     let mut future = std::pin::pin!(future);
     loop {
+        if cancelled() {
+            let error = troupekit_ffi_core::FfiError::new(
+                troupekit_ffi_core::ErrorCode::Cancelled,
+                "cancelled by the caller",
+            );
+            return Err(crate::error::raise(py, error));
+        }
         let polled = py.detach(|| poll_for(future.as_mut(), SIGNAL_POLL));
         if let Some(result) = polled {
             return result.map_err(|error| crate::error::raise(py, error));

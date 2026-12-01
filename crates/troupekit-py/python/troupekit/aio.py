@@ -9,6 +9,22 @@ import asyncio
 from troupekit import _troupekit
 
 
+async def _until_cancelled(call, *args):
+    """Runs a blocking native call on a thread; a cancelled awaiting task,
+    as `asyncio.wait_for` cancels it on a timeout, stops the run after its
+    step in flight, which is billed.
+
+    Input: the native method and its arguments. Output: its value;
+    re-raises `CancelledError` after setting the call's stop flag.
+    """
+    cancel = _troupekit._Cancel()
+    try:
+        return await asyncio.to_thread(call, *args, cancel=cancel)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
+
+
 class AgentBuilder:
     """Async-building form of `troupekit.AgentBuilder`.
 
@@ -97,18 +113,18 @@ class AgentHandle:
         return await asyncio.to_thread(self._inner.start, input)
 
     async def resume(self, run_id):
-        """Resumes a run to its end.
+        """Resumes a run to its end; cancelling the awaiting task stops it.
 
         Input: the run id. Output: the answer text.
         """
-        return await asyncio.to_thread(self._inner.resume, run_id)
+        return await _until_cancelled(self._inner.resume, run_id)
 
     async def resume_for(self, run_id, budget_ms):
-        """Resumes a run for one window.
+        """Resumes a run for one window; cancelling the awaiting task stops it.
 
         Input: run id, budget. Output: a `Progress`.
         """
-        return await asyncio.to_thread(self._inner.resume_for, run_id, budget_ms)
+        return await _until_cancelled(self._inner.resume_for, run_id, budget_ms)
 
     async def stream(self, input):
         """Starts a streamed run once its run id is known.
@@ -174,18 +190,18 @@ class GraphHandle:
         self._inner = inner
 
     async def run(self, input):
-        """Runs the graph.
+        """Runs the graph; cancelling the awaiting task stops the run.
 
         Input: the input text. Output: the output text.
         """
-        return await asyncio.to_thread(self._inner.run, input)
+        return await _until_cancelled(self._inner.run, input)
 
     async def run_result(self, input):
-        """Runs the graph.
+        """Runs the graph; cancelling the awaiting task stops the run.
 
         Input: the input text. Output: a `GraphResult`.
         """
-        return await asyncio.to_thread(self._inner.run_result, input)
+        return await _until_cancelled(self._inner.run_result, input)
 
     async def start(self, input):
         """Starts a run without running a step.
@@ -195,18 +211,18 @@ class GraphHandle:
         return await asyncio.to_thread(self._inner.start, input)
 
     async def resume(self, run_id):
-        """Resumes a run to its end.
+        """Resumes a run to its end; cancelling the awaiting task stops it.
 
         Input: the run id. Output: the output text.
         """
-        return await asyncio.to_thread(self._inner.resume, run_id)
+        return await _until_cancelled(self._inner.resume, run_id)
 
     async def resume_for(self, run_id, budget_ms):
-        """Resumes a run for one window.
+        """Resumes a run for one window; cancelling the awaiting task stops it.
 
         Input: run id, budget. Output: a `Progress`.
         """
-        return await asyncio.to_thread(self._inner.resume_for, run_id, budget_ms)
+        return await _until_cancelled(self._inner.resume_for, run_id, budget_ms)
 
     async def stream(self, input):
         """Starts a streamed graph run once its run id is known.

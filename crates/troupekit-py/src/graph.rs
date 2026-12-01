@@ -1,5 +1,5 @@
 use crate::agent::AgentBuilder;
-use crate::block::wait;
+use crate::block::{flag, wait, wait_or_cancel, Cancel};
 use crate::host::{PyTool, PyTraceListener};
 use crate::records::{GraphResult, Progress};
 use crate::stream::RunStream;
@@ -90,24 +90,44 @@ pub struct GraphHandle(Arc<neutral::GraphHandle>);
 
 #[pymethods]
 impl GraphHandle {
-    fn run(&self, py: Python<'_>, input: String) -> PyResult<String> {
-        wait(py, self.0.run(input))
+    #[pyo3(signature = (input, *, cancel=None))]
+    fn run(&self, py: Python<'_>, input: String, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<String> {
+        wait_or_cancel(py, self.0.run(input), flag(cancel))
     }
 
-    fn run_result(&self, py: Python<'_>, input: String) -> PyResult<GraphResult> {
-        wait(py, self.0.run_result(input)).map(Into::into)
+    #[pyo3(signature = (input, *, cancel=None))]
+    fn run_result(
+        &self,
+        py: Python<'_>,
+        input: String,
+        cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<GraphResult> {
+        wait_or_cancel(py, self.0.run_result(input), flag(cancel)).map(Into::into)
     }
 
     fn start(&self, py: Python<'_>, input: String) -> PyResult<String> {
         wait(py, self.0.start(input))
     }
 
-    fn resume(&self, py: Python<'_>, run_id: String) -> PyResult<String> {
-        wait(py, self.0.resume(run_id))
+    #[pyo3(signature = (run_id, *, cancel=None))]
+    fn resume(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.resume(run_id), flag(cancel))
     }
 
-    fn resume_for(&self, py: Python<'_>, run_id: String, budget_ms: u64) -> PyResult<Progress> {
-        wait(py, self.0.resume_for(run_id, budget_ms)).map(Into::into)
+    #[pyo3(signature = (run_id, budget_ms, *, cancel=None))]
+    fn resume_for(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        budget_ms: u64,
+        cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<Progress> {
+        wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(cancel)).map(Into::into)
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {
