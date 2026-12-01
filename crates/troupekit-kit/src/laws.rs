@@ -166,10 +166,10 @@ const O_NONBLOCK: i32 = 0o4000;
 ))]
 const O_NONBLOCK: i32 = 0;
 
-/// Opens a law file for reading without waiting on a FIFO, as the context
-/// loader does; the caller then checks the handle is a regular file.
-/// Input: the absolute path. Output: the file or the I/O error.
-fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+/// Opens a user-named file for reading without waiting on a FIFO, as the
+/// context loader does; the caller then checks the handle is a regular
+/// file. Input: the path. Output: the file or the I/O error.
+pub(crate) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
