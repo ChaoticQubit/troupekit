@@ -264,15 +264,19 @@ impl AgentRun {
 
     /// Copies this run under a new run id: steps and the event sequence
     /// restart at 0; messages, state, counters and usage are kept; the
-    /// parent is this run at its current step. Tool calls of the copy get
-    /// new idempotency keys, which contain the run id. Returns the copy.
+    /// parent is this run at its current step. Spend the parent still owes
+    /// the ledger stays with the parent, so it is recorded once. Tool calls
+    /// of the copy get new idempotency keys, which contain the run id.
+    /// Returns the copy.
     pub fn fork(&self) -> AgentRun {
         let mut child = self.clone();
         child.run_id = RunId::new();
         child.steps = 0;
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
+        child.unrecorded.clear();
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
+        assert!(!child.owes(), "the parent alone records what it owes");
         assert_eq!(
             child.messages, self.messages,
             "a fork keeps the conversation"

@@ -2204,3 +2204,37 @@ async fn a_step_that_only_retries_the_record_saves_as_the_next_step() {
     assert!(!run.owes());
     assert!(ledger.period_total("goal:7").await.unwrap() > 0);
 }
+
+/// A fork of a run that owes spend never owes it too: the parent records
+/// the cost once, and the fork's settle records nothing.
+#[tokio::test]
+async fn a_fork_never_owes_its_parents_unrecorded_spend() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:8".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let _ = run.step(&s.io).await;
+    assert!(run.owes(), "the model call's cost is owed");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    let mut child = run.fork();
+    assert!(!child.owes(), "the fork does not owe the parent's spend");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap().fork();
+    assert!(!restored.owes(), "a fork of the saved run does not owe it either");
+    ledger.down.store(false, Ordering::SeqCst);
+    run.settle_owed(&s.io).await.unwrap();
+    child.settle_owed(&s.io).await.unwrap();
+    restored.settle_owed(&s.io).await.unwrap();
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("goal:8").await.unwrap(), cost, "charged once");
+}
