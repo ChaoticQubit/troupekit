@@ -550,7 +550,14 @@ impl RoutedModel {
             if spent.saturating_add(*reserved) >= cap {
                 return Err(held_cap());
             }
-            amount = b.price.cost_usd_micros(&worst).min(cap);
+            let fees = req
+                .max_web_searches()
+                .saturating_mul(b.price.search_usd_micros);
+            amount = b
+                .price
+                .cost_usd_micros(&worst)
+                .saturating_add(fees)
+                .min(cap);
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {
@@ -651,7 +658,7 @@ impl RoutedModel {
                 }
             };
             let result = b.model.complete_billed(req).await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, held, req, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -702,7 +709,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, held, req, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -749,12 +756,15 @@ impl RoutedModel {
     /// highest price, then charges remote spend and tells the probes. A
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
-    /// target is never billed below its declared price. `held` is released
-    /// with the charge. Output: `result` with the cost set.
+    /// target is never billed below its declared price. A failed call that
+    /// carries usage also bills the fee of every hosted web search `req`
+    /// allows. `held` is released with the charge. Output: `result` with
+    /// the cost set.
     async fn settle(
         &self,
         b: &Bound,
         held: Reservation<'_>,
+        req: &CompletionRequest,
         result: Result<CompletionResponse, FailedCall>,
     ) -> Result<CompletionResponse, FailedCall> {
         let shared = &self.shared;
@@ -770,7 +780,16 @@ impl RoutedModel {
                     }
                 }
                 if !own {
-                    let cost = b.price.cost_usd_micros(&failed.usage);
+                    let fees = if failed.usage == Usage::default() {
+                        0
+                    } else {
+                        req.max_web_searches()
+                            .saturating_mul(b.price.search_usd_micros)
+                    };
+                    let cost = b
+                        .price
+                        .cost_usd_micros(&failed.usage)
+                        .saturating_add(fees);
                     failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
                     assert!(
                         failed.usage.cost_usd_micros >= cost,

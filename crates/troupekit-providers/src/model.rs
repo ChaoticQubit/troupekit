@@ -64,34 +64,66 @@ pub trait Model: Send + Sync {
 
     /// Runs `complete` and, when the call fails, keeps the usage the
     /// provider reported before it failed, so a caller can bill it.
-    /// Default: `complete` with zero usage. A model that sees usage
+    /// Default: `complete`, with a failure billed as `unreported` bills
+    /// it, since this model reports no usage. A model that sees usage
     /// overrides it, and a wrapper forwards it to its inner model.
     async fn complete_billed(
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        self.complete(req).await.map_err(FailedCall::from)
+        self.complete(req)
+            .await
+            .map_err(|error| unreported(req, error))
     }
 
     /// Runs `stream` and, when the call fails, keeps the usage the
     /// provider reported before it failed, as `complete_billed` does.
-    /// Default: `stream` with zero usage.
+    /// Default: `stream`, with a failure billed as `unreported` bills it.
     async fn stream_billed(
         &self,
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        self.stream(req, on_delta).await.map_err(FailedCall::from)
+        self.stream(req, on_delta)
+            .await
+            .map_err(|error| unreported(req, error))
     }
 }
 
+/// The failed call of a model that reports no usage of its own: zero
+/// usage when the provider refused `req` (rate limit, auth or bad
+/// request), else the request bound, `max_input_tokens` in and
+/// `max_tokens` out, since the call may have reached the provider and
+/// been billed. Input: the request and the error. Output: the call.
+fn unreported(req: &CompletionRequest, error: ProviderError) -> FailedCall {
+    let usage = if refused(&error) {
+        Usage::default()
+    } else {
+        cut_off(req, Usage::default())
+    };
+    FailedCall { error, usage }
+}
+
+/// Reports whether `error` says the provider refused the request before
+/// generating anything: a rate limit, auth or bad-request error.
+/// Output: true for a refusal.
+fn refused(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited | ProviderErrorKind::Auth | ProviderErrorKind::BadRequest
+    )
+}
+
 /// A failed model call and the usage to bill for it: what its provider
-/// reported, zero when the provider never accepted the request. An
+/// reported, zero when the provider never accepted the request. A model
+/// that keeps the default `*_billed` methods bills a failure that is not
+/// a refusal at the request bound, as `unreported` does. An
 /// `HttpModel` reply accepted and then cut off, unread or reporting no
 /// usage bills the request bound, `max_input_tokens` in and
 /// `max_tokens` out. A provider-declared error, such as an in-band
-/// overloaded event, keeps the usage the reply reported. `cost_usd_micros` is set by whatever prices the
-/// call, as for a reply. Returned by the `*_billed` calls.
+/// overloaded event, keeps the usage the reply reported.
+/// `cost_usd_micros` is set by whatever prices the call, as for a
+/// reply. Returned by the `*_billed` calls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailedCall {
     pub error: ProviderError,
