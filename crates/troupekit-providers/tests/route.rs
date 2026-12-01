@@ -1094,6 +1094,98 @@ async fn in_flight_remote_call_holds_the_cap() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
 }
 
+/// A ledger that keeps holds, as one shared by several processes does:
+/// a hold fits when the total plus the live holds plus the amount stays
+/// within the cap.
+#[derive(Default)]
+struct HoldingLedger {
+    total: Mutex<u64>,
+    holds: Mutex<std::collections::BTreeMap<u64, u64>>,
+    next: AtomicUsize,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for HoldingLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let mut holds = self.holds.lock().unwrap();
+        let used = *self.total.lock().unwrap() + holds.values().sum::<u64>();
+        if let Some(at) = caps.iter().position(|(_, max)| used + amount > *max) {
+            return Ok(troupekit_core::store::Hold::Crossed(at));
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst) as u64;
+        holds.insert(id, amount);
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn held(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.holds.lock().unwrap().values().sum())
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.holds.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_in_flight_call_in_one_process_holds_the_cap_for_another() {
+    let ledger = Arc::new(HoldingLedger::default());
+    let gate = Arc::new(Gated::default());
+    let costly = price(0, 100_000_000_000);
+    let host = |cloud: Arc<dyn Model>, local: Arc<dyn Model>| {
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud, costly)
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap()
+    };
+    let (local_a, _) = scripted("local", vec![]);
+    let (local_b, local_b_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud_b, cloud_b_calls) = scripted("cloud", vec![Step::Reply(0)]);
+    let a = host(gate.clone(), local_a);
+    let b = host(cloud_b, local_b);
+    let request = req();
+    let first = a.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        assert!(
+            *ledger.holds.lock().unwrap().values().next().unwrap() > 0,
+            "the in-flight call holds in the ledger"
+        );
+        let reply = b.complete(&req()).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(
+        text(&second.unwrap()),
+        "local",
+        "the other process sees the hold"
+    );
+    assert_eq!(cloud_b_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(local_b_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        ledger.holds.lock().unwrap().is_empty(),
+        "a charged call releases its hold"
+    );
+}
+
 const LOCAL_FIRST: &str = r#"
 name = "office"
 default = "local"
