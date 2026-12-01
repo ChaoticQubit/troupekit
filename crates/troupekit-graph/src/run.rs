@@ -1830,6 +1830,10 @@ impl GraphRun {
         Ok(self.apply(io, results).await)
     }
 
+    /// Matches each kept write of the step to its live branch and checks it
+    /// fits that branch. A write with no live branch is traced as
+    /// `graph.kept_dropped` and refused, as its row would conflict with the
+    /// branch that reruns. Output: the kept results by branch index.
     fn check_marks(&self, done: BTreeMap<Slot, Finished>) -> Result<BTreeMap<usize, Finished>, GraphError> {
         let mut out = BTreeMap::new();
         let workers = self.workers();
@@ -1849,7 +1853,7 @@ impl GraphRun {
                     nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
                     mapped = slot.item.is_some(),
                 );
-                continue;
+                return Err(bad("it matches no branch of this step; restore_dropping_kept drops it".into()));
             };
             let b = &self.branches[i];
             if !workers[i] {
