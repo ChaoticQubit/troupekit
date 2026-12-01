@@ -262,6 +262,43 @@ mod tests {
         assert_eq!(scrub("no match", &secrets), "no match");
     }
 
+    fn clean_text(text: &str, secrets: &[String]) -> String {
+        let policy = Policy {
+            secrets,
+            content: false,
+        };
+        match value("output", Value::from(text), &policy).0 {
+            Clean::Str(text) => text,
+            _ => unreachable!("a string field stays a string"),
+        }
+    }
+
+    #[test]
+    fn a_long_value_is_scrubbed_only_up_to_the_cut() {
+        let secret = "s3cret-0123456789-abcdef".to_owned();
+        let text = format!("{}{}", "x".repeat(FIELD_BYTES_MAX - 4), secret.repeat(1001));
+        let clean = clean_text(&text, &[secret]);
+        assert!(!clean.contains("s3cret"));
+        assert!(
+            clean.ends_with("[red...[cut 24006 bytes]"),
+            "the writer scrubbed past the part it keeps: {}",
+            &clean[clean.len() - 40..]
+        );
+    }
+
+    #[test]
+    fn secrets_that_shrink_the_value_never_leave_a_fragment() {
+        let secret = "k".repeat(200);
+        let text = format!("{secret}-").repeat(3000);
+        let clean = clean_text(&text, &[secret]);
+        assert!(!clean.contains("kk"), "a secret fragment was kept");
+        assert!(clean.starts_with("[redacted]-[redacted]-"));
+        assert!(clean.len() <= FIELD_BYTES_MAX + 32);
+        let straddle = format!("{}{}", "x".repeat(FIELD_BYTES_MAX - 3), "pass-word-1");
+        let clean = clean_text(&straddle, &["pass-word-1".to_owned()]);
+        assert!(!clean.contains("pas"), "a secret across the cut was kept");
+    }
+
     #[test]
     #[should_panic(expected = "empty secret")]
     fn empty_secret_is_a_bug() {

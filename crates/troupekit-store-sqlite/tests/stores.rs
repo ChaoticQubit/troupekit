@@ -695,6 +695,36 @@ async fn checkpoint_save_emits_store_span() {
 }
 
 #[tokio::test]
+async fn failed_save_keeps_error_text_out_of_the_trace() {
+    use std::sync::Arc;
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    let run = RunId::new();
+    let sink = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer
+        .in_scope(async {
+            s.save(cp(run, 0)).await.unwrap();
+            s.save(cp(run, 3)).await.unwrap_err().to_string()
+        })
+        .await;
+    drop(tracer);
+    let records = trace_records(&sink);
+    let failed: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] == "end" && r["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["err"], "checkpoint save failed");
+    assert_eq!(failed[0]["fields"]["error"]["bytes"], error.len());
+    assert!(
+        sink.lines().iter().all(|l| !l.contains(&error)),
+        "the store error text reached a trace with content off"
+    );
+}
+
+#[tokio::test]
 async fn blocking_store_call_keeps_parent_span() {
     use std::sync::Arc;
     use troupekit_core::store::{Filter, VectorRecord, VectorStore};
