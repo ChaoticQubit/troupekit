@@ -13,6 +13,7 @@ use troupekit_agent::{
     AgentRun, Embedder, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona,
     SimpleIo, UsageLedger,
 };
+use troupekit_agent::persona::CacheMatch;
 use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::redact::RedactConfig;
@@ -371,8 +372,9 @@ impl Agent {
     }
 
     /// Keeps the vectors of `cache_similar` in `store`, which should hold
-    /// nothing else. Default: memory, sized to the cache embedder, so
-    /// matches by meaning last as long as the process. Returns the builder.
+    /// nothing else. Default: the `sqlite` storage file, in an index per
+    /// cache embedder, so matches by meaning outlive the process; memory
+    /// for other storage. Returns the builder.
     pub fn cache_vectors(mut self, store: Arc<dyn VectorStore>) -> Self {
         self.cache_vectors = Some(store);
         self
@@ -582,10 +584,20 @@ impl Agent {
             in_memory.then(|| Arc::new(InMemResponseCache::default()) as Arc<dyn ResponseCache>)
         });
         io.cache_embedder = this.cache_embedder.as_ref().map(|(e, _)| e.clone());
-        io.cache_vectors = this.cache_vectors.clone().or_else(|| {
-            let dims = io.cache_embedder.as_ref()?.dims();
-            (dims > 0).then(|| Arc::new(InMemVectors::new(dims)) as Arc<dyn VectorStore>)
-        });
+        io.cache_vectors = match (this.cache_vectors.clone(), io.cache_embedder.as_ref()) {
+            (Some(vectors), _) => Some(vectors),
+            (None, Some(embedder)) if embedder.dims() > 0 => {
+                let dims = embedder.dims();
+                let similar = matches!(prepared.persona.cache.matching, CacheMatch::Similar(_));
+                let durable = if similar {
+                    this.storage.cache_vectors(dims, embedder.id().as_deref()).await?
+                } else {
+                    None
+                };
+                Some(durable.unwrap_or_else(|| Arc::new(InMemVectors::new(dims)) as Arc<dyn VectorStore>))
+            }
+            (None, _) => None,
+        };
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
         let member_tools = this.members.tool_names().to_vec();

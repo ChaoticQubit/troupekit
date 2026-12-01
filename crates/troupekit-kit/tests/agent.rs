@@ -443,6 +443,36 @@ async fn similar_cache_from_the_builder_answers_a_reworded_run() {
 }
 
 #[tokio::test]
+async fn similar_cache_on_sqlite_storage_answers_after_a_rebuild() {
+    use troupekit::Storage;
+    use troupekit_context::embed::HashingEmbedder;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.db");
+    let first = similar_calc()
+        .checkpoints(Storage::sqlite(&path))
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let fresh = first.run_with("What is 2 + 40?").await.unwrap();
+    assert_eq!(fresh.usage().local_cache_hits, 0);
+    drop(first);
+    let second = similar_calc()
+        .checkpoints(Storage::sqlite(&path))
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let near = second.run_with("What is 2 + 40 please?").await.unwrap();
+    assert_eq!(
+        near.usage().local_cache_hits,
+        1,
+        "the vectors outlive the first build"
+    );
+    assert_eq!(near.text(), "The sum is 42");
+}
+
+#[tokio::test]
 async fn similar_cache_without_an_embedder_fails_build() {
     let err = similar_calc().build().await.unwrap_err();
     assert!(err.to_string().contains("cache.match"), "{err}");
