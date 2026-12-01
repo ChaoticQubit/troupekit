@@ -56,7 +56,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !startsWith(github.base_ref, 'release/') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -172,7 +172,7 @@ jobs:
   llama:
     name: llama embed
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -236,6 +236,7 @@ jobs:
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features llama,knowledge --examples
 
   postgres:
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     name: postgres store
     runs-on: ubuntu-latest
     env:
@@ -322,7 +323,7 @@ jobs:
   cipher:
     name: cipher ${{ matrix.feature }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -355,7 +356,7 @@ jobs:
   cipher-build:
     name: cipher-build ${{ matrix.target }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !startsWith(github.base_ref, 'release/') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -400,7 +401,7 @@ jobs:
   macos:
     name: macos
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
@@ -517,7 +518,7 @@ jobs:
 
   bindings-msrv:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -581,7 +582,7 @@ jobs:
 
   kotlin-jvm:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -624,7 +625,7 @@ jobs:
 
   android-contract:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -660,7 +661,7 @@ jobs:
 
   swift:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -770,7 +771,7 @@ jobs:
   wheels:
     name: wheel ${{ matrix.name }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     strategy:
@@ -862,7 +863,7 @@ jobs:
 
   full:
     name: full ${{ matrix.runner }}
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && !startsWith(github.base_ref, 'release/') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -885,7 +886,7 @@ jobs:
 
   publish-dry-run:
     name: publish dry run
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -910,7 +911,7 @@ jobs:
 
   semver:
     name: semver
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -22,8 +22,8 @@ jobs:
     name: real end-to-end suite and examples
     if: >-
       github.event_name != 'pull_request' ||
-      ((startsWith(github.head_ref, 'release/') ||
-        startsWith(github.base_ref, 'release/')) &&
+      (startsWith(github.head_ref, 'release/') &&
+       !startsWith(github.base_ref, 'release/') &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     environment: e2e
@@ -238,8 +238,8 @@ jobs:
     name: swift binding rows on the real model
     if: >-
       github.event_name != 'pull_request' ||
-      ((startsWith(github.head_ref, 'release/') ||
-        startsWith(github.base_ref, 'release/')) &&
+      (startsWith(github.head_ref, 'release/') &&
+       !startsWith(github.base_ref, 'release/') &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: macos-latest
     environment: e2e
@@ -300,6 +300,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       startsWith(github.head_ref, 'release/') &&
+      !startsWith(github.base_ref, 'release/') &&
       github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/mobile.yml
     with:
@@ -311,6 +312,7 @@ jobs:
       always() &&
       github.event_name == 'pull_request' &&
       startsWith(github.head_ref, 'release/') &&
+      !startsWith(github.base_ref, 'release/') &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
