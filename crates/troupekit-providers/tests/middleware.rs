@@ -419,6 +419,37 @@ async fn retries_bill_every_failed_try() {
 }
 
 #[tokio::test]
+async fn plain_calls_return_the_replys_own_usage() {
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+}
+
+#[tokio::test]
+async fn split_keeps_every_nested_failed_try_apart_from_the_reply() {
+    let (plain, _) = retrying(billed(vec![Ok(reply())]), policy());
+    let (got, kept) = plain.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), Usage::default()));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let (outer, _) = retrying(Box::new(inner), policy());
+    let (got, kept) = outer.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), spent(5).usage));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let model = FallbackModel::new(billed(vec![Err(spent(2))]), vec![Box::new(inner)]);
+    let (got, kept) = model.stream_split(&req(), &mut |_: &Delta| {}).await.unwrap();
+    let mut want = spent(2).usage;
+    want += spent(5).usage;
+    assert_eq!((got, kept), (reply(), want));
+}
+
+#[tokio::test]
 async fn fallback_bills_every_failed_model() {
     let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
     let mut want = reply().usage;

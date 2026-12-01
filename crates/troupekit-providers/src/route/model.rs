@@ -219,6 +219,9 @@ impl RoutedModelBuilder {
 /// A `Model` that routes each request by a `RoutePolicy`: it plans the
 /// eligible targets with `decide` and tries them in order. A private
 /// request never reaches a remote target, even when every local one fails.
+/// A plain `complete` or `stream` returns the reply's own usage, priced
+/// at its target; `complete_billed` and the ledger keep the sum with every
+/// failed try and target before it, and `complete_split` returns both.
 #[derive(Clone)]
 pub struct RoutedModel {
     shared: Arc<Shared>,
@@ -625,7 +628,7 @@ impl RoutedModel {
         &self,
         req: &CompletionRequest,
         stats: &mut RouteStats,
-    ) -> Result<CompletionResponse, FailedCall> {
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let plan = self.plan(req, stats).await?;
         let fallback = self.shared.policy.fallback().on_error();
         let mut spent = Usage::default();
@@ -635,13 +638,13 @@ impl RoutedModel {
             let Some(held) = self.starts(at, b, req, last.as_ref()).await else {
                 continue;
             };
-            let result = b.model.complete_billed(req).await;
+            let result = b.model.complete_split(req).await;
             let result = self.settle(b, held, result).await;
             match result {
-                Ok(mut reply) => {
+                Ok((reply, more)) => {
                     stats.chosen = Some(target.id().to_owned());
-                    reply.usage += spent;
-                    return Ok(reply);
+                    spent += more;
+                    return Ok((reply, spent));
                 }
                 Err(failed) => {
                     spent += failed.usage;
@@ -661,7 +664,7 @@ impl RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
         stats: &mut RouteStats,
-    ) -> Result<CompletionResponse, FailedCall> {
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let plan = self.plan(req, stats).await?;
         let fallback = self.shared.policy.fallback().on_error();
         let mut spent = Usage::default();
@@ -674,17 +677,17 @@ impl RoutedModel {
             let mut emitted = false;
             let result = b
                 .model
-                .stream_billed(req, &mut |d: &Delta| {
+                .stream_split(req, &mut |d: &Delta| {
                     emitted = true;
                     on_delta(d);
                 })
                 .await;
             let result = self.settle(b, held, result).await;
             match result {
-                Ok(mut reply) => {
+                Ok((reply, more)) => {
                     stats.chosen = Some(target.id().to_owned());
-                    reply.usage += spent;
-                    return Ok(reply);
+                    spent += more;
+                    return Ok((reply, spent));
                 }
                 Err(failed) => {
                     spent += failed.usage;
@@ -724,18 +727,21 @@ impl RoutedModel {
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
     /// target is never billed below its declared price. `held` is released
-    /// with the charge. Output: `result` with the cost set.
+    /// with the charge. A reply comes with `spent`, its target's failed
+    /// tries: the sum is priced and charged as one billed reply, then split
+    /// back into the reply at its own usage and price and the rest as
+    /// spent. Output: `result` with the cost set.
     async fn settle(
         &self,
         b: &Bound,
         held: Reservation<'_>,
-        result: Result<CompletionResponse, FailedCall>,
-    ) -> Result<CompletionResponse, FailedCall> {
+        result: Result<(CompletionResponse, Usage), FailedCall>,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let shared = &self.shared;
         let remote = !b.target.is_on_device();
-        let own = b.model.meter_price() == Some(b.price);
-        let mut reply = match result {
-            Ok(reply) => reply,
+        let metered = b.model.meter_price() == Some(b.price);
+        let (mut own, spent) = match result {
+            Ok(split) => split,
             Err(mut failed) => {
                 if remote && failed.error.kind == ProviderErrorKind::Network {
                     shared.passive.record_remote(true);
@@ -743,7 +749,7 @@ impl RoutedModel {
                         p.record_remote(true);
                     }
                 }
-                if !own {
+                if !metered {
                     let cost = b.price.cost_usd_micros(&failed.usage);
                     failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
                     assert!(
@@ -757,22 +763,39 @@ impl RoutedModel {
                 return Err(failed);
             }
         };
-        if !own {
-            let cost = b.price.reply_cost_usd_micros(&reply);
-            reply.usage.cost_usd_micros = reply.usage.cost_usd_micros.max(cost);
+        let mut billed = own.clone();
+        billed.usage += spent;
+        if !metered {
+            let cost = b.price.reply_cost_usd_micros(&billed);
+            billed.usage.cost_usd_micros = billed.usage.cost_usd_micros.max(cost);
             assert!(
-                reply.usage.cost_usd_micros >= cost,
+                billed.usage.cost_usd_micros >= cost,
                 "never bill below the target's price"
             );
+            let cost = b.price.reply_cost_usd_micros(&own);
+            own.usage.cost_usd_micros = own.usage.cost_usd_micros.max(cost);
+            billed.usage.cost_usd_micros = billed
+                .usage
+                .cost_usd_micros
+                .max(own.usage.cost_usd_micros);
         }
         if remote {
             shared.passive.record_remote(false);
             if let Some(p) = &shared.app_probe {
                 p.record_remote(false);
             }
-            self.charge(reply.usage, held).await;
+            self.charge(billed.usage, held).await;
         }
-        Ok(reply)
+        assert!(
+            billed.usage.cost_usd_micros >= own.usage.cost_usd_micros,
+            "the billed sum is never below the reply's own cost"
+        );
+        let rest = billed.usage.cost_usd_micros - own.usage.cost_usd_micros;
+        let spent = Usage {
+            cost_usd_micros: rest,
+            ..spent
+        };
+        Ok((own, spent))
     }
 }
 
@@ -856,7 +879,10 @@ impl Model for RoutedModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_split(req)
+            .await
+            .map(|(reply, _)| reply)
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -864,8 +890,9 @@ impl Model for RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
-        self.stream_billed(req, on_delta)
+        self.stream_split(req, on_delta)
             .await
+            .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
     }
 
@@ -873,11 +900,10 @@ impl Model for RoutedModel {
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        let mut span = self.decide_span();
-        let mut stats = RouteStats::default();
-        let result = span.instrument(self.complete_routed(req, &mut stats)).await;
-        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
-        result
+        self.complete_split(req).await.map(|(mut reply, spent)| {
+            reply.usage += spent;
+            reply
+        })
     }
 
     async fn stream_billed(
@@ -885,6 +911,28 @@ impl Model for RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
+        self.stream_split(req, on_delta).await.map(|(mut reply, spent)| {
+            reply.usage += spent;
+            reply
+        })
+    }
+
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        let mut span = self.decide_span();
+        let mut stats = RouteStats::default();
+        let result = span.instrument(self.complete_routed(req, &mut stats)).await;
+        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
+        result
+    }
+
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let mut span = self.decide_span();
         let mut stats = RouteStats::default();
         let result = span
