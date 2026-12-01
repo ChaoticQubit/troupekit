@@ -584,3 +584,49 @@ async fn a_strict_directory_refuses_writes_without_a_tenant() {
     .unwrap();
     assert!(hash.tenant("acme").is_err());
 }
+
+#[tokio::test]
+async fn a_lease_naming_another_shard_reads_like_a_wrong_token() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let store = Sharded::open(shards(3, &clock), Router::Hash)
+        .await
+        .unwrap();
+    let unknown = RunId::new();
+    for token in 0..3 {
+        let lease = Lease {
+            run_id: unknown,
+            token,
+            attempts: 1,
+        };
+        assert!(
+            matches!(store.complete(&lease).await, Err(CoreError::NotFound(_))),
+            "token {token} of an unknown job"
+        );
+    }
+    let run = RunId::new();
+    store.enqueue(run, START_MS).await.unwrap();
+    let lease = store.claim_due(1, 60_000).await.unwrap().remove(0);
+    for token in [lease.token + 1, lease.token + 2] {
+        let forged = Lease {
+            run_id: run,
+            token,
+            attempts: lease.attempts,
+        };
+        assert!(
+            matches!(
+                store.complete(&forged).await,
+                Err(CoreError::Conflict { .. })
+            ),
+            "token {token} completed the job"
+        );
+        assert!(matches!(
+            store.reschedule(&forged, START_MS).await,
+            Err(CoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.fail(&forged, "x").await,
+            Err(CoreError::Conflict { .. })
+        ));
+    }
+    store.complete(&lease).await.unwrap();
+}

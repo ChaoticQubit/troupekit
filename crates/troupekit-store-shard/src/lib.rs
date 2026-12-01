@@ -46,6 +46,13 @@ const TENANT_LOG: &str = "troupekit:tenant:";
 /// The prefix that routes a log name or blob path to a tenant's shard.
 const TENANT_PREFIX: &str = "tenant:";
 
+/// The shard token sent for a lease whose token names another shard than
+/// its run's. No lease of this store carries it: a mismatch needs at least
+/// two shards, and `outer_lease` refuses any shard token above
+/// `u64::MAX / 2` then. The shard answers `NotFound` for an unknown job and
+/// `Conflict` for a known one, as for any wrong token.
+const FOREIGN_TOKEN: u64 = u64::MAX;
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -621,21 +628,24 @@ impl Sharded {
         Ok(lease)
     }
 
-    /// Finds the shard of `lease` and the shard's own lease. Output: both,
-    /// or `CoreError::Conflict` when the token names another shard than the
-    /// run's, which no lease of this store does.
+    /// Finds the shard of `lease` and the shard's own lease. A token
+    /// naming another shard than the run's comes from no lease of this
+    /// store; it is sent on as `FOREIGN_TOKEN`, so the run's shard still
+    /// tells an unknown job (`NotFound`) from a known one (`Conflict`).
+    /// Output: both, or the routing error.
     async fn inner_lease(&self, lease: &Lease) -> Result<(usize, Lease), CoreError> {
         let index = self.route_run(lease.run_id).await?;
         let n = self.n() as u64;
-        if lease.token % n != index as u64 {
-            return Err(CoreError::Conflict {
-                expected: 0,
-                actual: lease.token,
-            });
-        }
+        let token = if lease.token % n == index as u64 {
+            lease.token / n
+        } else {
+            assert!(n >= 2, "one shard names every token");
+            assert!(FOREIGN_TOKEN.checked_mul(n).is_none());
+            FOREIGN_TOKEN
+        };
         let inner = Lease {
             run_id: lease.run_id,
-            token: lease.token / n,
+            token,
             attempts: lease.attempts,
         };
         Ok((index, inner))
