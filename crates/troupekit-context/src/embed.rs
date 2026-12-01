@@ -41,6 +41,13 @@ pub trait Embedder: Send + Sync {
         0
     }
 
+    /// Whether the price is confirmed. Under a cap, a `Meter` refuses an
+    /// unconfirmed price, as a budget refuses a model with one. Default:
+    /// true, for a free embedder.
+    fn price_verified(&self) -> bool {
+        true
+    }
+
     /// The most texts one vendor request takes, so a `Meter` can send and
     /// bill one request at a time and a later failure never hides what an
     /// earlier request cost. Default: no limit, one call.
@@ -60,7 +67,8 @@ pub fn worst_cost_usd_micros(texts: &[String], price: u64) -> u64 {
 /// Wraps an embedder for one operation and adds what each call costs to
 /// `used`, so code that takes a plain `&dyn Embedder` is metered without
 /// change. With a cap, a call whose worst cost would take the total past
-/// it is refused with `ContextError::Embed` and never sent.
+/// it, or any call at an unconfirmed price, is refused with
+/// `ContextError::Embed` and never sent.
 pub struct Meter<'a> {
     inner: &'a dyn Embedder,
     used: &'a Mutex<Usage>,
@@ -99,6 +107,10 @@ impl Embedder for Meter<'_> {
         self.inner.price_usd_micros_per_mtok()
     }
 
+    fn price_verified(&self) -> bool {
+        self.inner.price_verified()
+    }
+
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         Ok(self.embed_metered(texts).await?.vectors)
     }
@@ -112,6 +124,9 @@ impl Embedder for Meter<'_> {
         let mut all = Embedded::default();
         for batch in texts.chunks(size) {
             if let Some(cap) = self.cap_usd_micros {
+                if !self.inner.price_verified() {
+                    return Err(ContextError::Embed("the embedder's price is not confirmed, so it cannot run under a spend cap".into()));
+                }
                 let worst = worst_cost_usd_micros(batch, self.inner.price_usd_micros_per_mtok());
                 if self.spent().cost_usd_micros.saturating_add(worst) > cap {
                     return Err(ContextError::Embed(format!("embedding would pass the spend cap of {cap} USD micros")));
@@ -281,6 +296,32 @@ mod tests {
         assert_eq!(used.lock().unwrap().cost_usd_micros, 14, "a refused call is never sent");
         assert_eq!(worst_cost_usd_micros(&["ab".into(), "c".into()], 1_000_000), 3);
         assert_eq!(worst_cost_usd_micros(&["a".into()], 1), 1, "rounded up");
+    }
+
+    struct Unconfirmed;
+
+    #[async_trait]
+    impl Embedder for Unconfirmed {
+        fn dims(&self) -> usize {
+            2
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+            Ok(vec![vec![1.0, 0.0]; texts.len()])
+        }
+
+        fn price_verified(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn meter_refuses_an_unconfirmed_price_only_under_a_cap() {
+        let used = Mutex::new(Usage::default());
+        let text = vec!["abcd".to_string()];
+        assert!(embed_checked(&Meter::new(&Unconfirmed, &used), &text).await.is_ok());
+        let capped = Meter::new(&Unconfirmed, &used).with_cap(Some(u64::MAX));
+        assert!(matches!(embed_checked(&capped, &text).await, Err(ContextError::Embed(_))));
     }
 
     #[tokio::test]

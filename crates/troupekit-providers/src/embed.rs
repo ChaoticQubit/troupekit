@@ -29,6 +29,7 @@ pub struct HttpEmbedder {
     dims: usize,
     max_batch: usize,
     price_usd_micros_per_mtok: u64,
+    price_verified: bool,
 }
 
 impl fmt::Debug for HttpEmbedder {
@@ -44,8 +45,8 @@ impl fmt::Debug for HttpEmbedder {
 impl HttpEmbedder {
     /// Builds an embedder from a resolved catalog row.
     /// Input: selector, wire model id, endpoint, key, transport, dims,
-    /// batch size and the price per million input tokens, all checked by
-    /// the catalog. Output: the embedder.
+    /// batch size, the price per million input tokens and whether it is
+    /// confirmed, all checked by the catalog. Output: the embedder.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         selector: String,
@@ -56,6 +57,7 @@ impl HttpEmbedder {
         dims: usize,
         max_batch: usize,
         price_usd_micros_per_mtok: u64,
+        price_verified: bool,
     ) -> Self {
         assert!(
             endpoint.protocol != Protocol::Anthropic,
@@ -78,6 +80,7 @@ impl HttpEmbedder {
             dims,
             max_batch,
             price_usd_micros_per_mtok,
+            price_verified,
         }
     }
 
@@ -287,5 +290,9 @@ impl Embedder for HttpEmbedder {
 
     fn max_batch(&self) -> Option<usize> {
         Some(self.max_batch)
+    }
+
+    fn price_verified(&self) -> bool {
+        self.price_verified
     }
 }

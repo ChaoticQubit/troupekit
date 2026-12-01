@@ -356,8 +356,8 @@ impl Agent {
     }
 
     /// Embeds request text for `cache_similar` with `embedder`, a cloud
-    /// one, so a private agent refuses it at `build`. Embed calls are not
-    /// metered. Returns the builder.
+    /// one, so a private agent refuses it at `build`. Each embed is billed
+    /// to the run and its ledger keys. Returns the builder.
     pub fn cache_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.cache_embedder = Some((embedder, false));
         self

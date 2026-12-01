@@ -420,6 +420,7 @@ impl Catalog {
             spec.dims,
             spec.max_batch,
             spec.input_usd_micros_per_mtok,
+            spec.price_verified,
         ))
     }
 

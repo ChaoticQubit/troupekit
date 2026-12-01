@@ -1012,9 +1012,11 @@ impl AgentRun {
     /// Looks `k` up in the host's response cache. Matching by meaning
     /// embeds the text, keeps the vector in `k` for storing, and takes the
     /// first live entry among the nearest with a score at or above the
-    /// threshold. A failed embed, a store error or a stored reply that no
-    /// longer decodes is a miss. Output: the reply, and what embedding
-    /// cost, which the caller bills hit or miss.
+    /// threshold. With limits set, the embed is capped at the run's
+    /// remaining budget and refused at an unconfirmed price. A failed or
+    /// refused embed, a store error or a stored reply that no longer
+    /// decodes is a miss. Output: the reply, and what embedding cost,
+    /// which the caller bills hit or miss.
     async fn cached_reply(&self, io: &dyn AgentIo, k: &mut LocalKey) -> (Option<CompletionResponse>, Usage) {
         let Some(store) = io.response_cache() else {
             return (None, Usage::default());
@@ -1031,8 +1033,14 @@ impl AgentRun {
             .filter
             .0
             .insert("cache_embedder".to_string(), embedder.id().unwrap_or_default());
+        let cap = (!self.limits.is_empty()).then(|| {
+            self.limits
+                .run
+                .map_or(u64::MAX, |max| max.saturating_sub(self.usage.cost_usd_micros))
+        });
         let spent = std::sync::Mutex::new(Usage::default());
-        let embedded = embed_checked(&Meter::new(embedder, &spent), std::slice::from_ref(&similar.text)).await;
+        let meter = Meter::new(embedder, &spent).with_cap(cap);
+        let embedded = embed_checked(&meter, std::slice::from_ref(&similar.text)).await;
         let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
         let vector = match embedded {
             Ok(mut v) => v.pop().expect("one vector per text"),

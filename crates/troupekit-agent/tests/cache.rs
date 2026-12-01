@@ -348,6 +348,56 @@ async fn every_lookup_by_meaning_bills_its_embed_to_the_run_and_ledger() {
     );
 }
 
+struct Unconfirmed;
+
+#[async_trait::async_trait]
+impl Embedder for Unconfirmed {
+    fn dims(&self) -> usize {
+        256
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        Priced.embed(texts).await
+    }
+
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        Priced.embed_metered(texts).await
+    }
+
+    fn price_verified(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn under_limits_an_unconfirmed_embed_price_is_a_miss_and_never_billed() {
+    use troupekit_agent::budget::PeriodLimit;
+    let c = similar(vec![text("done"), text("again")], Arc::new(Unconfirmed));
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let p = persona(SIMILAR);
+    let mut total = 0;
+    for _ in 0..2 {
+        let mut run = AgentRun::new(&p, crate::run::ask(), limits.clone(), &c.s.io)
+            .await
+            .unwrap();
+        run_to_end(&mut run, &c.s.io).await;
+        assert_eq!(run.usage().local_cache_hits, 0);
+        total += run.usage().cost_usd_micros;
+    }
+    assert_eq!(c.s.model.seen().len(), 2);
+    assert_eq!(c.s.ledger.usage("team").cost_usd_micros, total);
+    assert_eq!(total % 20, 0, "only the two model calls, no embed of 3");
+}
+
 #[tokio::test]
 async fn a_failed_embed_is_a_miss_not_a_failure() {
     let c = similar(vec![text("done"), text("again")], Arc::new(Down));

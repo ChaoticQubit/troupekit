@@ -262,6 +262,7 @@ async fn reply_usage_is_charged_at_the_catalog_price_per_batch() {
         .embedder_with("v/e", key("test-key"), transport)
         .unwrap();
     assert_eq!(e.price_usd_micros_per_mtok(), 20_000);
+    assert!(!e.price_verified(), "the row says price_verified = false");
     assert_eq!(e.max_batch(), Some(2));
     let out = e.embed_metered(&texts(3)).await.unwrap();
     assert_eq!(out.vectors.len(), 3);
