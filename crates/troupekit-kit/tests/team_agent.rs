@@ -423,7 +423,7 @@ async fn handoffs_in_one_line() {
         )
         .build()
         .await;
-    let message = team_config(both.err().expect("members and handoffs together"));
+    let message = team_config(both.expect_err("members and handoffs together"));
     assert!(
         message.contains("members or handoffs, not both"),
         "{message}"

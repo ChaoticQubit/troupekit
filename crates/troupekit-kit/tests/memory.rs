@@ -213,8 +213,7 @@ async fn knowledge_refuses_an_index_built_by_another_embedder() {
     let err = reader("local/all-minilm")
         .build()
         .await
-        .err()
-        .expect("an index built by another embedder of the same size was searched");
+        .expect_err("an index built by another embedder of the same size was searched");
     let text = err.to_string();
     assert!(text.contains("onnx/e5-small"), "{text}");
     assert!(text.contains("re-ingest"), "{text}");
