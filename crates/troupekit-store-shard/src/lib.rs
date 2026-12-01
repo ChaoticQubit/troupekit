@@ -21,7 +21,8 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{
-    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, JobState, Lease,
+    MemoryLog,
 };
 use troupekit_trace::{point, Trace, Value};
 
@@ -840,6 +841,18 @@ impl JobQueue for Sharded {
             .queue
             .reschedule(&inner, due_ms)
             .await
+    }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        match self.shard(index).await?.queue.claim(run_id, lease_ms).await? {
+            Some((lease, prior)) => Ok(Some((self.outer_lease(lease, index)?, prior))),
+            None => Ok(None),
+        }
     }
 }
 

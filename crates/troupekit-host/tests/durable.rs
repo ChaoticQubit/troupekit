@@ -207,10 +207,10 @@ async fn budget_raise_after_crash_keeps_the_finished_branch() {
     assert_eq!(writes.len(), 1, "{writes:?}");
     let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
     let fresh = s.runner();
+    s.clock.advance(1_000);
     fresh.raise_budget(id, Limits::default()).await.unwrap();
     assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
     assert_eq!(node_writes(&s, id, held + 1).await, writes, "the bump keeps the carried write");
-    s.clock.advance(1_000);
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(s.queue.job(id), Some(JobState::Done));
@@ -237,13 +237,18 @@ async fn state_edit_after_crash_keeps_the_finished_branch() {
     assert_eq!(writes.len(), 1, "{writes:?}");
     let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
     let fresh = s.runner();
+    let busy = fresh.update_state(id, "goal", json!("edited"), None).await.unwrap_err();
+    assert!(matches!(busy, HostError::Busy(r) if r == id), "{busy}");
+    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a busy run is not touched");
+    assert_eq!(node_writes(&s, id, held + 1).await, writes, "the worker's kept write stays");
+    s.clock.advance(1_000);
     let refused = fresh.update_state(id, "a", json!("edited"), None).await.unwrap_err();
     assert!(matches!(refused, HostError::Graph(_)), "{refused}");
     assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a refused edit saves nothing");
+    assert!(matches!(s.queue.job(id), Some(JobState::Pending { .. })), "a refused edit leaves the job due");
     fresh.update_state(id, "goal", json!("edited"), None).await.unwrap();
     assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
     assert_eq!(node_writes(&s, id, held + 1).await, writes, "the bump keeps the carried write");
-    s.clock.advance(1_000);
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let done = s.saved(id).await;
@@ -266,10 +271,15 @@ async fn drop_kept_reruns_the_finished_branch_and_finishes() {
     wait_for_write(&s, id, "left").await;
     let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
     let fresh = s.runner();
+    assert!(
+        matches!(fresh.drop_kept(id).await, Err(HostError::Busy(r)) if r == id),
+        "the crashed worker's lease still holds the run"
+    );
+    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a busy run is not touched");
+    s.clock.advance(1_000);
     assert_eq!(fresh.drop_kept(id).await.unwrap(), vec!["left".to_string()]);
     assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
     assert!(node_writes(&s, id, held + 1).await.is_empty(), "the dropped write is gone");
-    s.clock.advance(1_000);
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let done = s.saved(id).await;

@@ -1,12 +1,13 @@
 //! Job queue cases: one job per run, due order, lease expiry, stale
-//! tokens, enqueue during a lease and one lease per job across handles.
+//! tokens, enqueue during a lease, one lease per job across handles and
+//! claiming one run between steps.
 
 use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{JobQueue, Lease};
+use troupekit_core::store::{JobQueue, JobState, Lease};
 
 /// How long a lease lasts in these cases, in milliseconds.
 const LEASE_MS: i64 = 1_000;
@@ -54,6 +55,11 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "four_claimers_lease_each_job_once",
             needs: &[Cap::Queue],
             body: four_claimers,
+        },
+        Case {
+            name: "claim_holds_one_run_unless_a_live_lease_does",
+            needs: &[Cap::Queue],
+            body: claim_one_run,
         },
     ]
 }
@@ -279,6 +285,71 @@ fn reschedule_and_fail(opened: &dyn Opened) -> CaseFuture<'_> {
             claim(q.as_ref()).await?.len() == 1,
             "a failed job did not take a new enqueue"
         );
+        Ok(())
+    })
+}
+
+async fn claim_run(
+    q: &dyn JobQueue,
+    run: RunId,
+) -> Result<Option<(Lease, Option<JobState>)>, String> {
+    ok(q.claim(run, LEASE_MS).await, "claim")
+}
+
+fn claim_one_run(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let (held, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ensure!(held.run_id == run, "claim leased another run");
+        ensure!(
+            prior.is_none(),
+            "a run never enqueued had a job: {prior:?}"
+        );
+        ensure!(
+            claim_run(q.as_ref(), run).await?.is_none(),
+            "a held run was claimed twice"
+        );
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker claimed a held run"
+        );
+        ok(q.reschedule(&held, opened.now_ms()).await, "reschedule")?;
+        let worker = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the released job was not claimed")?;
+        ensure!(
+            claim_run(q.as_ref(), run).await?.is_none(),
+            "claim took a worker's live lease"
+        );
+        opened.advance(LEASE_MS);
+        let (taken, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("an expired lease was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Leased { .. })),
+            "the expired lease was not the prior state: {prior:?}"
+        );
+        ensure!(
+            is_conflict(&q.complete(&worker).await),
+            "the expired worker lease still ended the job"
+        );
+        ok(q.complete(&taken).await, "complete")?;
+        ok(
+            q.enqueue(run, opened.now_ms() + 5_000).await,
+            "enqueue later",
+        )?;
+        let (early, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a job not yet due was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Pending { .. })),
+            "the pending job was not the prior state: {prior:?}"
+        );
+        ok(q.complete(&early).await, "complete")?;
         Ok(())
     })
 }

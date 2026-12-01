@@ -324,6 +324,64 @@ impl JobQueue for PgStore {
             .await
     }
 
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let s = self.schema();
+        let run = run_id.to_string();
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        let now = self.now_in(&tx).await?;
+        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
+            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+        })?;
+        let inserted = tx
+            .execute_typed(
+                &format!(
+                    "INSERT INTO {s}.job (run_id, state, attempts) VALUES ($1, 'done', 0) \
+                     ON CONFLICT (run_id) DO NOTHING"
+                ),
+                &[(&run, TEXT)],
+            )
+            .await
+            .map_err(pg)?;
+        let (state, attempts) = lock_job(&tx, s, &run)
+            .await?
+            .ok_or_else(|| corrupt(format!("job {run} vanished under its insert")))?;
+        let prior = (inserted == 0).then_some(state);
+        let next_due_ms = match &prior {
+            Some(JobState::Leased { until_ms: held, .. }) if *held > now => return Ok(None),
+            Some(JobState::Leased { next_due_ms, .. }) => *next_due_ms,
+            _ => None,
+        };
+        let token: i64 = tx
+            .query_typed_one(&format!("SELECT nextval('{s}.lease_token')"), &[])
+            .await
+            .map_err(pg)?
+            .try_get(0)
+            .map_err(pg)?;
+        let token = u64::try_from(token).map_err(|_| corrupt(format!("lease token {token}")))?;
+        assert!(token > 0, "tokens start at 1");
+        let leased = JobState::Leased {
+            token,
+            until_ms,
+            next_due_ms,
+        };
+        write_job(&tx, s, &run, &leased, attempts).await?;
+        tx.commit().await.map_err(pg)?;
+        let lease = Lease {
+            run_id,
+            token,
+            attempts,
+        };
+        Ok(Some((lease, prior)))
+    }
+
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
         self.end_lease(lease, move |next| JobState::Pending {
             due_ms: earlier(next, due_ms),
