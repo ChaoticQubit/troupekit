@@ -452,6 +452,45 @@ fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Adds `usage` to the total of `key` inside the open transaction.
+/// Input: the transaction, the key and the usage. Output: `Ok`, or
+/// `CoreError::Store` when a counter would overflow.
+fn add_usage(tx: &Transaction<'_>, key: &str, usage: Usage) -> Result<(), CoreError> {
+    let total = read_usage(tx, key)?;
+    let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
+    let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
+    let cost = add_counter(
+        "cost_usd_micros",
+        total.cost_usd_micros,
+        usage.cost_usd_micros,
+    )?;
+    let written = tx
+        .execute(
+            "INSERT INTO usage_total \
+             (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
+             input_tokens = excluded.input_tokens, \
+             output_tokens = excluded.output_tokens, \
+             cost_usd_micros = excluded.cost_usd_micros",
+            params![key, input, output, cost],
+        )
+        .map_err(db)?;
+    assert_eq!(written, 1);
+    assert_eq!(read_usage(tx, key)?, total + usage);
+    Ok(())
+}
+
+/// Deletes the hold `id` and its keys inside the open transaction. An
+/// unknown id deletes nothing. Input: the transaction and the id.
+/// Output: `Ok` or the error.
+fn delete_hold(tx: &Transaction<'_>, id: i64) -> Result<(), CoreError> {
+    tx.execute("DELETE FROM usage_hold_key WHERE hold = ?1", [id])
+        .map_err(db)?;
+    tx.execute("DELETE FROM usage_hold WHERE id = ?1", [id])
+        .map_err(db)?;
+    Ok(())
+}
+
 #[async_trait]
 impl UsageLedger for SqliteStore {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
@@ -464,27 +503,23 @@ impl UsageLedger for SqliteStore {
         let key = key.to_string();
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let total = read_usage(&tx, &key)?;
-            let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
-            let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
-            let cost = add_counter(
-                "cost_usd_micros",
-                total.cost_usd_micros,
-                usage.cost_usd_micros,
-            )?;
-            let written = tx
-                .execute(
-                    "INSERT INTO usage_total \
-                     (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
-                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
-                     input_tokens = excluded.input_tokens, \
-                     output_tokens = excluded.output_tokens, \
-                     cost_usd_micros = excluded.cost_usd_micros",
-                    params![key, input, output, cost],
-                )
-                .map_err(db)?;
-            assert_eq!(written, 1);
-            assert_eq!(read_usage(&tx, &key)?, total + usage);
+            add_usage(&tx, &key, usage)?;
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn settle(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
+        let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+        let id = i64::try_from(id).ok();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            for key in &keys {
+                add_usage(&tx, key, usage)?;
+            }
+            if let Some(id) = id {
+                delete_hold(&tx, id)?;
+            }
             tx.commit().map_err(db)
         })
         .await
@@ -548,10 +583,7 @@ impl UsageLedger for SqliteStore {
         };
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            tx.execute("DELETE FROM usage_hold_key WHERE hold = ?1", [id])
-                .map_err(db)?;
-            tx.execute("DELETE FROM usage_hold WHERE id = ?1", [id])
-                .map_err(db)?;
+            delete_hold(&tx, id)?;
             tx.commit().map_err(db)
         })
         .await

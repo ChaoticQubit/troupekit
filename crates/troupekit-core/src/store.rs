@@ -188,8 +188,9 @@ pub enum Hold {
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A ledger
-/// shared by several processes overrides `hold`, `held` and `release`, so
-/// a call's worst case is held where every process sees it.
+/// shared by several processes overrides `hold`, `held`, `release` and
+/// `settle`, so a call's worst case is held where every process sees it
+/// and its cost replaces the hold in one step.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
@@ -216,5 +217,17 @@ pub trait UsageLedger: Send + Sync {
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
+    }
+
+    /// Adds `usage` under each of the distinct `keys` and ends the hold
+    /// `id` in one step, so no reader sees the cost both recorded and
+    /// held. An unknown or expired id still records. A ledger that keeps
+    /// holds overrides it so that an error records nothing and keeps the
+    /// hold. Default: `record` per key, then `release`, two steps.
+    async fn settle(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
+        for key in keys {
+            self.record(key, usage).await?;
+        }
+        self.release(id).await
     }
 }
