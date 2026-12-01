@@ -20,6 +20,8 @@ pub struct Usage {
     pub cache_write_tokens: u64,
     #[serde(default)]
     pub local_cache_hits: u64,
+    #[serde(default)]
+    pub cache_write_1h_tokens: u64,
 }
 
 impl Add for Usage {
@@ -32,6 +34,7 @@ impl Add for Usage {
             cache_read_tokens: self.cache_read_tokens.saturating_add(o.cache_read_tokens),
             cache_write_tokens: self.cache_write_tokens.saturating_add(o.cache_write_tokens),
             local_cache_hits: self.local_cache_hits.saturating_add(o.local_cache_hits),
+            cache_write_1h_tokens: self.cache_write_1h_tokens.saturating_add(o.cache_write_1h_tokens),
         }
     }
 }

@@ -300,6 +300,7 @@ fn reports_cache_reads_and_writes_apart_inside_the_input_total() {
             output_tokens: Some(5),
             cache_read_tokens: Some(7),
             cache_write_tokens: Some(100),
+            cache_write_1h_tokens: Some(100),
         }
     );
 }
@@ -323,6 +324,7 @@ fn streamed_cache_counts_match_the_reply() {
         output_tokens: Some(1),
         cache_read_tokens: Some(7),
         cache_write_tokens: Some(100),
+        cache_write_1h_tokens: Some(100),
     }));
 }
 
@@ -344,7 +346,8 @@ fn opus_5_5() -> troupekit_providers::catalog::Price {
 fn cache_writes_and_reads_are_charged_at_their_own_prices() {
     let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
         "usage": {"input_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000,
-            "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
+            "cache_creation_input_tokens": 1_000_000, "output_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 0}}});
     let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
     assert_eq!(
         opus_5_5().reply_cost_usd_micros(&reply),
@@ -365,6 +368,38 @@ fn an_unpriced_cache_write_is_charged_at_twice_the_input_price() {
             "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
     let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
     assert_eq!(price.reply_cost_usd_micros(&reply), 4_000_000 + 8_000_000);
+}
+
+#[test]
+fn one_hour_cache_writes_are_charged_at_twice_the_input_price() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 3_000_000, "output_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 2_000_000}}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(reply.usage.cache_write_tokens, 3_000_000);
+    assert_eq!(reply.usage.cache_write_1h_tokens, 2_000_000);
+    assert_eq!(
+        opus_5_5().reply_cost_usd_micros(&reply),
+        5_000_000 + 2 * 8_000_000,
+        "1M 5-minute writes at $5, 2M 1-hour writes at $8"
+    );
+}
+
+#[test]
+fn cache_writes_without_a_ttl_breakdown_are_charged_as_one_hour_writes() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(opus_5_5().reply_cost_usd_micros(&reply), 8_000_000);
+}
+
+#[test]
+fn the_worst_case_estimate_covers_a_one_hour_cold_write() {
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(opus_5_5().worst_case_cost_usd_micros(&usage), 8_000_000);
 }
 
 /// A reply that thinks, hides part of its thinking and calls a tool.
@@ -415,6 +450,7 @@ fn streamed_thinking_folds_like_the_reply() {
         output_tokens: None,
         cache_read_tokens: None,
         cache_write_tokens: None,
+        cache_write_1h_tokens: None,
     }];
     for e in &events {
         deltas.extend(decoder.event(e).unwrap());

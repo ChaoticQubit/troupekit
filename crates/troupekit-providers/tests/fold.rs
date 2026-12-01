@@ -50,12 +50,14 @@ fn joins_text_and_keeps_part_order() {
             output_tokens: Some(1),
             cache_read_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         },
         Delta::Usage {
             input_tokens: None,
             output_tokens: Some(9),
             cache_read_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         },
         stop(StopReason::EndTurn),
     ])

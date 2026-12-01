@@ -194,6 +194,7 @@ impl StreamDecoder {
                 output_tokens: output,
                 cache_read_tokens: u64_at(u, "/cachedContentTokenCount"),
                 cache_write_tokens: None,
+                cache_write_1h_tokens: None,
             });
         }
         Ok(out)

@@ -244,6 +244,7 @@ fn usage(u: &Value) -> Delta {
         output_tokens: u64_at(u, "/completion_tokens"),
         cache_read_tokens: u64_at(u, "/prompt_tokens_details/cached_tokens"),
         cache_write_tokens: u64_at(u, "/prompt_tokens_details/cache_write_tokens"),
+        cache_write_1h_tokens: None,
     }
 }
 

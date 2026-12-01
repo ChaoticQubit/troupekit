@@ -227,6 +227,7 @@ fn streamed_usage_carries_the_cached_count() {
         output_tokens: Some(30),
         cache_read_tokens: Some(8),
         cache_write_tokens: None,
+        cache_write_1h_tokens: None,
     }));
 }
 

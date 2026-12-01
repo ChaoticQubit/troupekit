@@ -103,6 +103,7 @@ impl Fold {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                cache_write_1h_tokens,
             } => {
                 let u = &mut self.usage;
                 for (slot, value) in [
@@ -110,6 +111,7 @@ impl Fold {
                     (&mut u.output_tokens, output_tokens),
                     (&mut u.cache_read_tokens, cache_read_tokens),
                     (&mut u.cache_write_tokens, cache_write_tokens),
+                    (&mut u.cache_write_1h_tokens, cache_write_1h_tokens),
                 ] {
                     if let Some(n) = value {
                         *slot = *n;

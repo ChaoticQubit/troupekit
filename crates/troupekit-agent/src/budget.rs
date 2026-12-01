@@ -578,7 +578,11 @@ mod tests {
         };
         let r = req();
         let prompt = estimate(&r, &PRICE) - 2_000;
-        assert_eq!(estimate(&r, &cached), (prompt * 5).div_ceil(4) + 2_000);
+        assert_eq!(
+            estimate(&r, &cached),
+            prompt * 2 + 2_000,
+            "a cold 1-hour write costs twice the input"
+        );
         assert!(estimate_calls(&r, &cached, 1) > estimate_calls(&r, &PRICE, 1));
     }
 

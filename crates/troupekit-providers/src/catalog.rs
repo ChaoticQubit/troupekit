@@ -94,19 +94,23 @@ impl Price {
 
     /// Cost of `usage` in millionths of a dollar, rounded up so budgets
     /// never under-count. Uncached input, cache reads and cache writes are
-    /// each charged at their own rate. Long-context rates apply to the
+    /// each charged at their own rate; the 1-hour part of the writes is
+    /// charged at twice the input rate. Long-context rates apply to the
     /// whole call once input passes their threshold; the result saturates
     /// at `u64::MAX`.
     pub fn cost_usd_micros(&self, usage: &Usage) -> u64 {
         let rates = self.rates(usage.input_tokens);
         let read = usage.cache_read_tokens.min(usage.input_tokens);
         let write = usage.cache_write_tokens.min(usage.input_tokens - read);
+        let write_1h = usage.cache_write_1h_tokens.min(write);
         let plain = usage.input_tokens - read - write;
         assert_eq!(plain + read + write, usage.input_tokens);
+        assert!(write_1h <= write, "1-hour writes are a part of all writes");
         let total = [
             (plain, rates.input),
             (read, rates.cache_read),
-            (write, rates.cache_write),
+            (write - write_1h, rates.cache_write),
+            (write_1h, rates.input.saturating_mul(2)),
             (usage.output_tokens, rates.output),
         ]
         .into_iter()
@@ -117,7 +121,7 @@ impl Price {
 
     /// Worst-case cost of `usage` before the call is made: `cost_usd_micros`,
     /// or, when the model prices cache writes, the whole prompt written to a
-    /// cold cache if that costs more. Pre-flight budget checks use it so a
+    /// cold cache, as 5-minute or as 1-hour writes, if that costs more. Pre-flight budget checks use it so a
     /// cache write never pushes the real bill past the estimate.
     /// Output: the cost in millionths of a dollar.
     pub fn worst_case_cost_usd_micros(&self, usage: &Usage) -> u64 {
@@ -131,12 +135,15 @@ impl Price {
         if !writes_priced {
             return plain;
         }
-        let cold = self.cost_usd_micros(&Usage {
-            cache_read_tokens: 0,
-            cache_write_tokens: usage.input_tokens,
-            ..*usage
-        });
-        plain.max(cold)
+        let cold = |write_1h_tokens| {
+            self.cost_usd_micros(&Usage {
+                cache_read_tokens: 0,
+                cache_write_tokens: usage.input_tokens,
+                cache_write_1h_tokens: write_1h_tokens,
+                ..*usage
+            })
+        };
+        plain.max(cold(0)).max(cold(usage.input_tokens))
     }
 
     /// The per-million-token rates that apply to a call with

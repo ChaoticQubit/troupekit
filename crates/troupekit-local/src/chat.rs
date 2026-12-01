@@ -337,6 +337,7 @@ impl LocalChat {
             output_tokens: Some(usage.output_tokens),
             cache_read_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         });
         on_delta(&Delta::Stop {
             reason: stop.clone(),

@@ -218,6 +218,8 @@ pub enum Delta {
         cache_read_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_write_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_1h_tokens: Option<u64>,
     },
     Stop {
         reason: StopReason,

@@ -244,6 +244,10 @@ fn started(index: u32, block: &Value) -> Delta {
 fn usage(u: &Value) -> Delta {
     let read = u64_at(u, "/cache_read_input_tokens");
     let write = u64_at(u, "/cache_creation_input_tokens");
+    let write_1h = match u.get("cache_creation").filter(|c| c.is_object()) {
+        Some(c) => u64_at(c, "/ephemeral_1h_input_tokens").or(write.map(|_| 0)),
+        None => write,
+    };
     let input = [u64_at(u, "/input_tokens"), read, write]
         .into_iter()
         .flatten()
@@ -253,6 +257,7 @@ fn usage(u: &Value) -> Delta {
         output_tokens: u64_at(u, "/output_tokens"),
         cache_read_tokens: read,
         cache_write_tokens: write,
+        cache_write_1h_tokens: write_1h,
     }
 }
 
