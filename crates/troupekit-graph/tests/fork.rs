@@ -306,6 +306,8 @@ async fn fork_rekeys_a_live_agent_run() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let writer = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
     let model = Arc::new(FnModel::new("fake/m", |_| text_reply("ok", 10)));
@@ -483,6 +485,8 @@ fn writer_io(tools: ToolRegistry) -> SimpleGraphIo {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let personas = PersonaLoader::new(vec![Arc::new(troupekit_agent::MemorySource::new(
         "test",

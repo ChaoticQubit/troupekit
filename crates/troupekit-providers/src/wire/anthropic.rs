@@ -215,35 +215,23 @@ fn started(index: u32, block: &Value) -> Delta {
     }
 }
 
-/// Maps an Anthropic `usage` object to a usage delta whose input count is
-/// priced at the plain input rate: cache reads count once, cache writes
-/// count 1.25 times for the 5-minute TTL and twice for the 1-hour TTL or
-/// an unknown TTL, rounded up, so the charge never falls below the bill.
-/// Input: the `usage` JSON. Output: the delta, with `None` for absent counts.
+/// Maps an Anthropic `usage` object to a usage delta. Anthropic reports
+/// the uncached prompt, cache reads and cache writes apart; the delta's
+/// input is their sum and the two cache counts say how much of it each
+/// cache part was. Input: the `usage` JSON. Output: the delta, with
+/// `None` for counts the object does not carry.
 fn usage(u: &Value) -> Delta {
-    let written = u64_at(u, "/cache_creation_input_tokens");
-    let five_min = u64_at(u, "/cache_creation/ephemeral_5m_input_tokens")
-        .unwrap_or(0)
-        .min(written.unwrap_or(0));
-    let longer = written.unwrap_or(0) - five_min;
-    let write_charge = written.map(|_| {
-        five_min
-            .saturating_mul(5)
-            .div_ceil(4)
-            .saturating_add(longer.saturating_mul(2))
-    });
-    let input = [
-        u64_at(u, "/input_tokens"),
-        u64_at(u, "/cache_read_input_tokens"),
-        write_charge,
-    ]
-    .into_iter()
-    .flatten()
-    .reduce(u64::saturating_add);
-    assert!(input.unwrap_or(0) >= written.unwrap_or(0));
+    let read = u64_at(u, "/cache_read_input_tokens");
+    let write = u64_at(u, "/cache_creation_input_tokens");
+    let input = [u64_at(u, "/input_tokens"), read, write]
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add);
     Delta::Usage {
         input_tokens: input,
         output_tokens: u64_at(u, "/output_tokens"),
+        cache_read_tokens: read,
+        cache_write_tokens: write,
     }
 }
 

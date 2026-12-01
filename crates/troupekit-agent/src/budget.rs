@@ -121,7 +121,8 @@ impl UsageLedger for InMemoryLedger {
 /// Worst-case cost of sending `req` at `price`: input tokens counted as
 /// a quarter of the JSON bytes of system text, messages and tool specs,
 /// rounded up, plus `max_tokens` output tokens and every web search the
-/// hosted tools allow. Never under-counts output.
+/// hosted tools allow, with the prompt priced as a cold cache write when
+/// the model prices cache writes. Never under-counts output.
 pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
     let bytes = req.system.as_ref().map_or(0, String::len)
         + serde_json::to_string(&req.messages)
@@ -139,10 +140,11 @@ pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
         .map(|h| u64::from(h.max_uses()))
         .sum();
     price
-        .cost_usd_micros(&Usage {
+        .worst_case_cost_usd_micros(&Usage {
             input_tokens,
             output_tokens: u64::from(req.max_tokens),
             cost_usd_micros: 0,
+            ..Default::default()
         })
         .saturating_add(searches.saturating_mul(price.search_usd_micros))
 }
@@ -156,11 +158,12 @@ pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64
     if extra == 0 {
         return first;
     }
-    let resent = price.cost_usd_micros(&Usage {
+    let resent = price.worst_case_cost_usd_micros(&Usage {
         input_tokens: u64::from(req.max_tokens)
             + u64::try_from(RESEND_NOTE_BYTES.div_ceil(4)).expect("note bytes fit in u64"),
         output_tokens: 0,
         cost_usd_micros: 0,
+        ..Default::default()
     });
     let each = first.saturating_add(resent);
     let total = first.saturating_add(each.saturating_mul(u64::from(extra)));
@@ -563,7 +566,21 @@ mod tests {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
+
+    #[test]
+    fn estimate_prices_the_prompt_as_a_cold_cache_write() {
+        let cached = Price {
+            cache_write_usd_micros_per_mtok: Some(1_250_000),
+            ..PRICE
+        };
+        let r = req();
+        let prompt = estimate(&r, &PRICE) - 2_000;
+        assert_eq!(estimate(&r, &cached), (prompt * 5).div_ceil(4) + 2_000);
+        assert!(estimate_calls(&r, &cached, 1) > estimate_calls(&r, &PRICE, 1));
+    }
 
     fn req() -> CompletionRequest {
         CompletionRequest::user("x".repeat(400), 1000)
@@ -590,7 +607,8 @@ mod tests {
             PRICE.cost_usd_micros(&Usage {
                 input_tokens: input,
                 output_tokens: 1000,
-                cost_usd_micros: 0
+                cost_usd_micros: 0,
+                ..Default::default()
             })
         );
         assert!(estimate(&r, &PRICE) >= 2000 + 100);
@@ -905,6 +923,7 @@ mod tests {
             input_tokens: 3,
             output_tokens: 4,
             cost_usd_micros: 7,
+            ..Default::default()
         };
         record(&limits, &ledger, u).await.unwrap();
         record(&limits, &ledger, u).await.unwrap();

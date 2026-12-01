@@ -493,6 +493,7 @@ async fn write_parked(shared: &Shared) {
             input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
             output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
             cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+            ..Default::default()
         };
         if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
             owed.remove(&key);
@@ -534,13 +535,14 @@ impl RoutedModel {
                 input_tokens: estimate_prompt_tokens(req),
                 output_tokens: u64::from(req.max_tokens),
                 cost_usd_micros: 0,
+                ..Default::default()
             };
             let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
             let spent = spent.saturating_add(self.unrecorded(&key).cost_usd_micros);
             if spent.saturating_add(*reserved) >= cap {
                 return None;
             }
-            amount = b.price.cost_usd_micros(&worst).min(cap);
+            amount = b.price.worst_case_cost_usd_micros(&worst).min(cap);
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {

@@ -18,6 +18,8 @@ const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 const WRITER: &str = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";

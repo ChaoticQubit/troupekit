@@ -176,6 +176,8 @@ impl StreamDecoder {
             out.push(Delta::Usage {
                 input_tokens: u64_at(u, "/promptTokenCount"),
                 output_tokens: output,
+                cache_read_tokens: u64_at(u, "/cachedContentTokenCount"),
+                cache_write_tokens: None,
             });
         }
         Ok(out)

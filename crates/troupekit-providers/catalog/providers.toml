@@ -14,6 +14,8 @@ context_window = 1000000
 input_usd_micros_per_mtok = 4000000
 output_usd_micros_per_mtok = 20000000
 price_verified = true
+cache_read_usd_micros_per_mtok = 200000
+cache_write_usd_micros_per_mtok = 5000000
 
 [[vendor.model]]
 id = "claude-sonnet-5-5"
@@ -21,6 +23,8 @@ context_window = 1000000
 input_usd_micros_per_mtok = 2000000
 output_usd_micros_per_mtok = 10000000
 price_verified = true
+cache_read_usd_micros_per_mtok = 100000
+cache_write_usd_micros_per_mtok = 2500000
 
 [[vendor.model]]
 id = "claude-haiku-5-5"
@@ -28,7 +32,9 @@ context_window = 1000000
 input_usd_micros_per_mtok = 100000
 output_usd_micros_per_mtok = 500000
 price_verified = true
-long_context = { above_input_tokens = 100000, input_usd_micros_per_mtok = 500000, output_usd_micros_per_mtok = 2500000 }
+cache_read_usd_micros_per_mtok = 10000
+cache_write_usd_micros_per_mtok = 125000
+long_context = { above_input_tokens = 100000, input_usd_micros_per_mtok = 500000, output_usd_micros_per_mtok = 2500000 , cache_read_usd_micros_per_mtok = 50000, cache_write_usd_micros_per_mtok = 625000 }
 
 [[vendor]]
 id = "openai"
@@ -45,7 +51,9 @@ context_window = 1050000
 input_usd_micros_per_mtok = 2000000
 output_usd_micros_per_mtok = 10000000
 price_verified = true
-long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 4000000, output_usd_micros_per_mtok = 15000000 }
+cache_read_usd_micros_per_mtok = 100000
+cache_write_usd_micros_per_mtok = 2500000
+long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 4000000, output_usd_micros_per_mtok = 15000000 , cache_read_usd_micros_per_mtok = 200000, cache_write_usd_micros_per_mtok = 5000000 }
 
 [[vendor.model]]
 id = "gpt-6.1-terra"
@@ -53,7 +61,9 @@ context_window = 1050000
 input_usd_micros_per_mtok = 1000000
 output_usd_micros_per_mtok = 5000000
 price_verified = true
-long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 2000000, output_usd_micros_per_mtok = 7500000 }
+cache_read_usd_micros_per_mtok = 50000
+cache_write_usd_micros_per_mtok = 1250000
+long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 2000000, output_usd_micros_per_mtok = 7500000 , cache_read_usd_micros_per_mtok = 100000, cache_write_usd_micros_per_mtok = 2500000 }
 
 [[vendor.model]]
 id = "gpt-6-luna"
@@ -61,7 +71,9 @@ context_window = 1050000
 input_usd_micros_per_mtok = 100000
 output_usd_micros_per_mtok = 500000
 price_verified = true
-long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000, output_usd_micros_per_mtok = 750000 }
+cache_read_usd_micros_per_mtok = 10000
+cache_write_usd_micros_per_mtok = 125000
+long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000, output_usd_micros_per_mtok = 750000 , cache_read_usd_micros_per_mtok = 20000, cache_write_usd_micros_per_mtok = 250000 }
 
 [[vendor]]
 id = "google"

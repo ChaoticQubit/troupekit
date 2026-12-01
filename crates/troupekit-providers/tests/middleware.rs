@@ -41,6 +41,7 @@ fn reply() -> CompletionResponse {
             input_tokens: 1000,
             output_tokens: 2000,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     }
@@ -308,6 +309,8 @@ async fn meter_fills_in_the_cost() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let (inner, _) = fake("a", vec![Step::Reply, Step::Reply]);
     let model = MeteredModel::new(inner, price);
@@ -356,6 +359,7 @@ fn spent(tokens: u64) -> FailedCall {
             input_tokens: tokens,
             output_tokens: tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         },
     }
 }
@@ -442,6 +446,8 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&req()).await.unwrap_err();

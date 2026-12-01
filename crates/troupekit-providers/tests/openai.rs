@@ -187,3 +187,45 @@ fn maps_errors_and_finish_reasons() {
         );
     }
 }
+
+/// GPT-6.2 Sol list prices: $2 in, $10 out, cached reads at 0.05x and
+/// cache writes at 1.25x of the input price.
+fn sol() -> troupekit_providers::catalog::Price {
+    troupekit_providers::catalog::Price {
+        input_usd_micros_per_mtok: 2_000_000,
+        output_usd_micros_per_mtok: 10_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: Some(100_000),
+        cache_write_usd_micros_per_mtok: Some(2_500_000),
+    }
+}
+
+#[test]
+fn cached_and_written_prompt_tokens_are_reported_and_charged_apart() {
+    let body = json!({"id": "c", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3_000_000, "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 1_000_000, "cache_write_tokens": 1_000_000}}});
+    let reply = fold_all(&decode_body(Protocol::OpenAi, &body).unwrap());
+    assert_eq!(reply.usage.input_tokens, 3_000_000);
+    assert_eq!(reply.usage.cache_read_tokens, 1_000_000);
+    assert_eq!(reply.usage.cache_write_tokens, 1_000_000);
+    assert_eq!(
+        sol().reply_cost_usd_micros(&reply),
+        2_000_000 + 100_000 + 2_500_000
+    );
+}
+
+#[test]
+fn streamed_usage_carries_the_cached_count() {
+    let last = json!({"id": "c", "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 30,
+        "prompt_tokens_details": {"cached_tokens": 8}}});
+    let deltas = Decoder::new(Protocol::OpenAi).event(&last).unwrap();
+    assert!(deltas.contains(&Delta::Usage {
+        input_tokens: Some(12),
+        output_tokens: Some(30),
+        cache_read_tokens: Some(8),
+        cache_write_tokens: None,
+    }));
+}

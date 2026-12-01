@@ -23,6 +23,7 @@ pub fn text_reply(text: &str, input_tokens: u64) -> Result<CompletionResponse, P
             input_tokens,
             output_tokens: 5,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     })

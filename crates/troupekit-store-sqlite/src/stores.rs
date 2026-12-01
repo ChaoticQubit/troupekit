@@ -639,6 +639,7 @@ fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
         input_tokens: from_sql_int("input_tokens", input)?,
         output_tokens: from_sql_int("output_tokens", output)?,
         cost_usd_micros: from_sql_int("cost_usd_micros", cost)?,
+        ..Default::default()
     })
 }
 

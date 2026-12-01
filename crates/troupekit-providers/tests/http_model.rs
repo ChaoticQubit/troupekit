@@ -232,7 +232,8 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
         Usage {
             input_tokens: 7,
             output_tokens: 0,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         }
     );
     let failed = model

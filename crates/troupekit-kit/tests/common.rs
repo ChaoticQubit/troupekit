@@ -66,6 +66,7 @@ pub fn calc_model() -> Arc<dyn Model> {
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),

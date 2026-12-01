@@ -82,6 +82,7 @@ fn shouting_model() -> Arc<dyn Model> {
                     input_tokens: 3,
                     output_tokens: 1,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),
@@ -318,6 +319,7 @@ async fn graph_ledger_carries_period_spend_and_agent_ledgers_are_refused() {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd_micros: 1_000,
+                ..Default::default()
             },
         )
         .await
@@ -665,7 +667,7 @@ async fn graph_resume_applies_the_stricter_current_limits() {
     let run_id = store.run.lock().unwrap().expect("the run saved a checkpoint");
     store.ok.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
     let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000 };
+    let spent = Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000, ..Default::default() };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
         user: Some(troupekit_agent::PeriodLimit { key: "user-1".into(), max_usd_micros: 10 }),

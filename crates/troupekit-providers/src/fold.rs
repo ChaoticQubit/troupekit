@@ -14,8 +14,7 @@ pub struct Fold {
     parts: Vec<ContentPart>,
     calls: BTreeMap<u32, (usize, String)>,
     hosted: BTreeMap<u32, (usize, String)>,
-    input_tokens: u64,
-    output_tokens: u64,
+    usage: Usage,
     stop: Option<StopReason>,
 }
 
@@ -81,12 +80,19 @@ impl Fold {
             Delta::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
             } => {
-                if let Some(n) = input_tokens {
-                    self.input_tokens = *n;
-                }
-                if let Some(n) = output_tokens {
-                    self.output_tokens = *n;
+                let u = &mut self.usage;
+                for (slot, value) in [
+                    (&mut u.input_tokens, input_tokens),
+                    (&mut u.output_tokens, output_tokens),
+                    (&mut u.cache_read_tokens, cache_read_tokens),
+                    (&mut u.cache_write_tokens, cache_write_tokens),
+                ] {
+                    if let Some(n) = value {
+                        *slot = *n;
+                    }
                 }
             }
             Delta::Stop { reason } => self.stop = Some(reason.clone()),
@@ -99,9 +105,8 @@ impl Fold {
     /// totals the last usage delta set, zero before any.
     pub fn usage(&self) -> Usage {
         Usage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
             cost_usd_micros: 0,
+            ..self.usage
         }
     }
 
@@ -113,8 +118,7 @@ impl Fold {
             mut parts,
             calls,
             hosted,
-            input_tokens,
-            output_tokens,
+            usage,
             stop,
         } = self;
         let Some(mut stop) = stop else {
@@ -156,9 +160,8 @@ impl Fold {
         Ok(CompletionResponse {
             message,
             usage: Usage {
-                input_tokens,
-                output_tokens,
                 cost_usd_micros: 0,
+                ..usage
             },
             stop,
         })

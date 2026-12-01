@@ -33,19 +33,28 @@ pub enum CatalogError {
 
 /// Higher rates a model charges for a whole call once its input passes
 /// `above_input_tokens`, in millionths of a dollar per million tokens.
-/// Written inline as `long_context = { ... }` on a catalog model.
+/// Written inline as `long_context = { ... }` on a catalog model. The
+/// cache prices replace the model's own above the threshold; unset, they
+/// fall back as on `Price`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LongContextPrice {
     pub above_input_tokens: u64,
     pub input_usd_micros_per_mtok: u64,
     pub output_usd_micros_per_mtok: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
 /// A model's prices in millionths of a US dollar per million tokens.
 /// `verified` is false when nobody checked them against the vendor's
 /// price page: budgets must not read an unverified zero as free.
 /// `search_usd_micros` is the vendor's fee per hosted web search.
+/// Cache reads and writes have their own prices; an unset read price is
+/// the input price and an unset write price twice the input price, the
+/// highest write multiplier our wires can trigger, so neither under-counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Price {
     pub input_usd_micros_per_mtok: u64,
@@ -54,6 +63,10 @@ pub struct Price {
     pub long_context: Option<LongContextPrice>,
     #[serde(default)]
     pub search_usd_micros: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
 impl Price {
@@ -66,6 +79,8 @@ impl Price {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
 
     /// Cost of one finished `reply`: its tokens plus the fee of every
@@ -78,22 +93,88 @@ impl Price {
     }
 
     /// Cost of `usage` in millionths of a dollar, rounded up so budgets
-    /// never under-count. Long-context rates apply to the whole call once
-    /// input passes their threshold; the result saturates at `u64::MAX`.
+    /// never under-count. Uncached input, cache reads and cache writes are
+    /// each charged at their own rate. Long-context rates apply to the
+    /// whole call once input passes their threshold; the result saturates
+    /// at `u64::MAX`.
     pub fn cost_usd_micros(&self, usage: &Usage) -> u64 {
-        let (input, output) = match self.long_context {
+        let rates = self.rates(usage.input_tokens);
+        let read = usage.cache_read_tokens.min(usage.input_tokens);
+        let write = usage.cache_write_tokens.min(usage.input_tokens - read);
+        let plain = usage.input_tokens - read - write;
+        assert_eq!(plain + read + write, usage.input_tokens);
+        let total = [
+            (plain, rates.input),
+            (read, rates.cache_read),
+            (write, rates.cache_write),
+            (usage.output_tokens, rates.output),
+        ]
+        .into_iter()
+        .map(|(tokens, rate)| u128::from(tokens) * u128::from(rate))
+        .fold(0u128, u128::saturating_add);
+        u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+
+    /// Worst-case cost of `usage` before the call is made: `cost_usd_micros`,
+    /// or, when the model prices cache writes, the whole prompt written to a
+    /// cold cache if that costs more. Pre-flight budget checks use it so a
+    /// cache write never pushes the real bill past the estimate.
+    /// Output: the cost in millionths of a dollar.
+    pub fn worst_case_cost_usd_micros(&self, usage: &Usage) -> u64 {
+        let plain = self.cost_usd_micros(usage);
+        let writes_priced = match self.long_context {
             Some(lc) if usage.input_tokens > lc.above_input_tokens => {
-                (lc.input_usd_micros_per_mtok, lc.output_usd_micros_per_mtok)
+                lc.cache_write_usd_micros_per_mtok.is_some()
             }
+            _ => self.cache_write_usd_micros_per_mtok.is_some(),
+        };
+        if !writes_priced {
+            return plain;
+        }
+        let cold = self.cost_usd_micros(&Usage {
+            cache_read_tokens: 0,
+            cache_write_tokens: usage.input_tokens,
+            ..*usage
+        });
+        plain.max(cold)
+    }
+
+    /// The per-million-token rates that apply to a call with
+    /// `input_tokens` of prompt: the long-context ones above their
+    /// threshold, else the base ones, with unset cache rates filled in.
+    /// Output: the rates.
+    pub fn rates(&self, input_tokens: u64) -> Rates {
+        let (input, output, read, write) = match self.long_context {
+            Some(lc) if input_tokens > lc.above_input_tokens => (
+                lc.input_usd_micros_per_mtok,
+                lc.output_usd_micros_per_mtok,
+                lc.cache_read_usd_micros_per_mtok,
+                lc.cache_write_usd_micros_per_mtok,
+            ),
             _ => (
                 self.input_usd_micros_per_mtok,
                 self.output_usd_micros_per_mtok,
+                self.cache_read_usd_micros_per_mtok,
+                self.cache_write_usd_micros_per_mtok,
             ),
         };
-        let total = (u128::from(usage.input_tokens) * u128::from(input))
-            .saturating_add(u128::from(usage.output_tokens) * u128::from(output));
-        u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        Rates {
+            input,
+            output,
+            cache_read: read.unwrap_or(input),
+            cache_write: write.unwrap_or(input.saturating_mul(2)),
+        }
     }
+}
+
+/// Per-million-token rates in millionths of a dollar for one call, cache
+/// rates already resolved. Built by `Price::rates`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rates {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
 }
 
 /// One model a vendor serves: its wire id, its context window in tokens
@@ -109,6 +190,10 @@ pub struct ModelSpec {
     pub price_verified: bool,
     #[serde(default)]
     pub long_context: Option<LongContextPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
 impl ModelSpec {
@@ -122,6 +207,8 @@ impl ModelSpec {
             verified: self.price_verified,
             long_context: self.long_context,
             search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: self.cache_read_usd_micros_per_mtok,
+            cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok,
         }
     }
 }

@@ -274,60 +274,95 @@ fn pause_turn_keeps_the_hosted_call() {
     assert_eq!(reply.message.hosted_calls("web_search"), 1);
 }
 
-/// Decodes a one-block reply whose `usage` is `usage`.
-/// Returns the input token count the wire reports for it.
-fn input_tokens_of(usage: serde_json::Value) -> Option<u64> {
+/// Decodes a reply with no content whose `usage` is `usage`.
+/// Returns the usage delta the wire reports for it.
+fn usage_delta_of(usage: serde_json::Value) -> Delta {
     let body = json!({"type": "message", "content": [], "stop_reason": "end_turn", "usage": usage});
     decode_body(Protocol::Anthropic, &body)
         .unwrap()
         .into_iter()
-        .find_map(|d| match d {
-            Delta::Usage { input_tokens, .. } => input_tokens,
-            _ => None,
-        })
+        .find(|d| matches!(d, Delta::Usage { .. }))
+        .unwrap()
 }
 
 #[test]
-fn cache_write_without_a_ttl_breakdown_counts_at_the_one_hour_rate() {
-    let usage = json!({"input_tokens": 10, "cache_creation_input_tokens": 100, "output_tokens": 5});
-    assert_eq!(input_tokens_of(usage), Some(210));
-}
-
-#[test]
-fn cache_writes_count_at_their_ttl_rates_and_reads_at_one() {
+fn reports_cache_reads_and_writes_apart_inside_the_input_total() {
     let usage = json!({
         "input_tokens": 10,
         "cache_read_input_tokens": 7,
         "cache_creation_input_tokens": 100,
-        "cache_creation": {"ephemeral_5m_input_tokens": 61, "ephemeral_1h_input_tokens": 39},
         "output_tokens": 5
     });
-    assert_eq!(input_tokens_of(usage), Some(10 + 7 + 77 + 78));
+    assert_eq!(
+        usage_delta_of(usage),
+        Delta::Usage {
+            input_tokens: Some(117),
+            output_tokens: Some(5),
+            cache_read_tokens: Some(7),
+            cache_write_tokens: Some(100),
+        }
+    );
 }
 
 #[test]
-fn streamed_cache_write_counts_like_the_reply() {
+fn the_golden_reply_reports_its_cache_read() {
+    let reply =
+        fold_all(&decode_body(Protocol::Anthropic, &golden("anthropic_reply.json")).unwrap());
+    assert_eq!(reply.usage.input_tokens, 12);
+    assert_eq!(reply.usage.cache_read_tokens, 2);
+    assert_eq!(reply.usage.cache_write_tokens, 0);
+}
+
+#[test]
+fn streamed_cache_counts_match_the_reply() {
     let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [],
-        "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "output_tokens": 1}}});
+        "usage": {"input_tokens": 10, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 100, "output_tokens": 1}}});
     let deltas = Decoder::new(Protocol::Anthropic).event(&start).unwrap();
     assert!(deltas.contains(&Delta::Usage {
-        input_tokens: Some(210),
-        output_tokens: Some(1)
+        input_tokens: Some(117),
+        output_tokens: Some(1),
+        cache_read_tokens: Some(7),
+        cache_write_tokens: Some(100),
     }));
 }
 
-#[test]
-fn cache_write_is_never_charged_below_the_vendor_write_price() {
-    let price = troupekit_providers::catalog::Price {
+/// Opus 5.5 list prices: $4 in, $20 out, $5 per million 5-minute cache
+/// writes (1.25x) and $0.20 per million cache reads.
+fn opus_5_5() -> troupekit_providers::catalog::Price {
+    troupekit_providers::catalog::Price {
         input_usd_micros_per_mtok: 4_000_000,
         output_usd_micros_per_mtok: 20_000_000,
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: Some(200_000),
+        cache_write_usd_micros_per_mtok: Some(5_000_000),
+    }
+}
+
+#[test]
+fn cache_writes_and_reads_are_charged_at_their_own_prices() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000,
+            "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(
+        opus_5_5().reply_cost_usd_micros(&reply),
+        4_000_000 + 200_000 + 5_000_000,
+        "1M plain at $4, 1M read at $0.20, 1M written at $5"
+    );
+}
+
+#[test]
+fn an_unpriced_cache_write_is_charged_at_twice_the_input_price() {
+    let price = troupekit_providers::catalog::Price {
+        cache_write_usd_micros_per_mtok: None,
+        cache_read_usd_micros_per_mtok: None,
+        ..opus_5_5()
     };
     let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
-        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 1_000_000,
-            "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000}, "output_tokens": 0}});
+        "usage": {"input_tokens": 0, "cache_read_input_tokens": 1_000_000,
+            "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
     let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
-    assert_eq!(price.reply_cost_usd_micros(&reply), 5_000_000);
+    assert_eq!(price.reply_cost_usd_micros(&reply), 4_000_000 + 8_000_000);
 }

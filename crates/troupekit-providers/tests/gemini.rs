@@ -110,3 +110,23 @@ fn maps_errors_blocks_and_finish_reasons() {
         );
     }
 }
+
+#[test]
+fn cached_content_tokens_are_reported_and_charged_at_the_read_price() {
+    let price = troupekit_providers::catalog::Price {
+        input_usd_micros_per_mtok: 2_000_000,
+        output_usd_micros_per_mtok: 12_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: Some(200_000),
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let body = json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP", "index": 0}],
+        "usageMetadata": {"promptTokenCount": 2_000_000, "cachedContentTokenCount": 1_000_000, "candidatesTokenCount": 0}});
+    let reply = fold_all(&decode_body(Protocol::Gemini, &body).unwrap());
+    assert_eq!(reply.usage.input_tokens, 2_000_000);
+    assert_eq!(reply.usage.cache_read_tokens, 1_000_000);
+    assert_eq!(reply.usage.cache_write_tokens, 0);
+    assert_eq!(price.reply_cost_usd_micros(&reply), 2_000_000 + 200_000);
+}

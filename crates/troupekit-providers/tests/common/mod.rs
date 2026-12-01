@@ -129,6 +129,7 @@ pub fn expected_reply(call_id: &str) -> CompletionResponse {
             input_tokens: 12,
             output_tokens: 30,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::ToolUse,
     }

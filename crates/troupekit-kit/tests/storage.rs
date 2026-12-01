@@ -137,7 +137,7 @@ async fn resume_applies_the_stricter_current_limits() {
         panic!("expected Retries, got {err}");
     };
     let ledger = std::sync::Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = troupekit_core::event::Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000 };
+    let spent = troupekit_core::event::Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000, ..Default::default() };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
         user: Some(troupekit_agent::PeriodLimit { key: "user-1".into(), max_usd_micros: 10 }),

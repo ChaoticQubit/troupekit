@@ -496,6 +496,7 @@ fn answer(text: &str, cost_usd_micros: u64) -> CompletionResponse {
             input_tokens: 10,
             output_tokens: 10,
             cost_usd_micros,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     }
@@ -573,6 +574,8 @@ fn price(input: u64, output: u64) -> Price {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     }
 }
 
@@ -798,6 +801,7 @@ fn cut_after_usage() -> FailedCall {
             input_tokens: 10,
             output_tokens: 10,
             cost_usd_micros: 0,
+            ..Default::default()
         },
     }
 }
@@ -906,7 +910,8 @@ async fn a_failed_remote_call_before_a_fallback_is_charged_and_billed() {
         Usage {
             input_tokens: 20,
             output_tokens: 20,
-            cost_usd_micros: 30
+            cost_usd_micros: 30,
+            ..Default::default()
         },
         "the reply bills the failed cloud try too"
     );
@@ -1545,6 +1550,8 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
             above_input_tokens: 15,
             input_usd_micros_per_mtok: 4_000_000,
             output_usd_micros_per_mtok: 8_000_000,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         }),
         ..price(1_000_000, 2_000_000)
     };
@@ -1552,6 +1559,7 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
         input_tokens: 20,
         output_tokens: 20,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     assert_eq!(declared.cost_usd_micros(&summed), 240, "the sum priced as one long call");
     let (model, ledger) = declared_cloud("", retried_at(declared), declared);

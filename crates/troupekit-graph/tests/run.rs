@@ -21,6 +21,8 @@ const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 fn last_user(req: &CompletionRequest) -> String {
@@ -1521,6 +1523,7 @@ async fn tool_node_spend_is_capped_and_charged_to_the_run() {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 700,
+        ..Default::default()
     };
     let limits = Limits {
         run: Some(1_000),
@@ -1554,6 +1557,7 @@ async fn tool_node_spend_is_recorded_once_per_ledger_key() {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 700,
+        ..Default::default()
     };
     let limits = Limits {
         scope: Some(troupekit_agent::PeriodLimit {
@@ -1591,6 +1595,7 @@ async fn a_failed_fan_out_still_charges_every_tool_branch() {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros,
+        ..Default::default()
     };
     let mut tools = ToolRegistry::new();
     tools

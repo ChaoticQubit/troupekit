@@ -330,10 +330,13 @@ impl LocalChat {
             input_tokens: prompt_tokens as u64,
             output_tokens: generation.tokens() as u64,
             cost_usd_micros: 0,
+            ..Default::default()
         };
         on_delta(&Delta::Usage {
             input_tokens: Some(usage.input_tokens),
             output_tokens: Some(usage.output_tokens),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         });
         on_delta(&Delta::Stop {
             reason: stop.clone(),

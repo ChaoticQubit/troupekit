@@ -470,6 +470,7 @@ async fn ledger_sums_per_key() {
         input_tokens: 3,
         output_tokens: 4,
         cost_usd_micros: 7,
+        ..Default::default()
     };
     for _ in 0..2 {
         ledger.record("goal:1", u).await.unwrap();
@@ -487,6 +488,7 @@ async fn ledger_survives_reopen() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: 250,
+        ..Default::default()
     };
     t.open().await.record("k", u).await.unwrap();
     let ledger = t.open().await;
@@ -508,12 +510,14 @@ async fn usage_overflow_is_an_error() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: i64::MAX as u64,
+        ..Default::default()
     };
     ledger.record("k", big).await.unwrap();
     let one = Usage {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1,
+        ..Default::default()
     };
     let err = ledger.record("k", one).await.unwrap_err();
     assert!(matches!(err, CoreError::Store(_)), "{err:?}");
@@ -522,6 +526,7 @@ async fn usage_overflow_is_an_error() {
         input_tokens: u64::MAX,
         output_tokens: 0,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     assert!(matches!(
         ledger.record("other", huge).await,
@@ -543,6 +548,7 @@ async fn hostile_names_are_stored_as_plain_data() {
         input_tokens: 1,
         output_tokens: 2,
         cost_usd_micros: 3,
+        ..Default::default()
     };
     for name in names {
         s.append(name, 0, vec![Message::text(Role::User, name)])

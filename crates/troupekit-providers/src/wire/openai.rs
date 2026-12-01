@@ -234,10 +234,16 @@ fn arguments(raw: &Value) -> String {
     }
 }
 
+/// Maps a Chat Completions `usage` object to a usage delta. The prompt
+/// count already includes cached tokens; `prompt_tokens_details` says how
+/// many were read from or written to the cache. Input: the `usage` JSON.
+/// Output: the delta, with `None` for counts the object does not carry.
 fn usage(u: &Value) -> Delta {
     Delta::Usage {
         input_tokens: u64_at(u, "/prompt_tokens"),
         output_tokens: u64_at(u, "/completion_tokens"),
+        cache_read_tokens: u64_at(u, "/prompt_tokens_details/cached_tokens"),
+        cache_write_tokens: u64_at(u, "/prompt_tokens_details/cache_write_tokens"),
     }
 }
 

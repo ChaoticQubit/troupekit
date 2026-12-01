@@ -45,6 +45,7 @@ fn calling(tool: &'static str, args: Value) -> Arc<dyn Model> {
                     input_tokens: 3,
                     output_tokens: 1,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),

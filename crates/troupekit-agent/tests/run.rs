@@ -30,6 +30,8 @@ pub(crate) const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 pub(crate) type Reply = Result<CompletionResponse, ProviderError>;
@@ -91,6 +93,7 @@ pub(crate) fn usage(input: u64, output: u64) -> Usage {
         input_tokens: input,
         output_tokens: output,
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
@@ -274,7 +277,8 @@ async fn answers_without_tools_and_streams_events() {
         Usage {
             input_tokens: 10,
             output_tokens: 5,
-            cost_usd_micros: cost
+            cost_usd_micros: cost,
+            ..Default::default()
         }
     );
     let req = &s.model.seen()[0];
@@ -648,7 +652,8 @@ async fn judge_eval_runs_and_counts_usage() {
         Usage {
             input_tokens: 13,
             output_tokens: 7,
-            cost_usd_micros: total
+            cost_usd_micros: total,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), total);
@@ -911,6 +916,8 @@ async fn max_tokens_fits_a_tight_call_budget() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let s = setup(vec![text("hi")], opus);
     let mut run = AgentRun::new(
@@ -1070,7 +1077,8 @@ async fn a_failed_call_that_reported_usage_is_billed() {
         Usage {
             input_tokens: 20,
             output_tokens: 10,
-            cost_usd_micros: 2 * one
+            cost_usd_micros: 2 * one,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
@@ -1135,6 +1143,8 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             above_input_tokens: 15,
             input_usd_micros_per_mtok: 4_000_000,
             output_usd_micros_per_mtok: 8_000_000,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         }),
         ..PRICE
     };
@@ -1149,6 +1159,7 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             input_tokens: 2 * tokens.input_tokens,
             output_tokens: 2 * tokens.output_tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         };
         assert_ne!(
             price.cost_usd_micros(&summed),
@@ -1849,6 +1860,7 @@ async fn run_usage_saturates_instead_of_wrapping() {
             input_tokens: u64::MAX,
             output_tokens: u64::MAX,
             cost_usd_micros: u64::MAX,
+            ..Default::default()
         }
     );
 }

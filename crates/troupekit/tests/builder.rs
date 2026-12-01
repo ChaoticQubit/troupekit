@@ -43,6 +43,7 @@ async fn builder_without_sqlite_uses_memory_stores() {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd_micros: 5,
+                ..Default::default()
             },
         )
         .await
@@ -146,6 +147,7 @@ async fn troupe_ledger_plugged_into_the_io_is_durable() {
         input_tokens: 10,
         output_tokens: 20,
         cost_usd_micros: 30,
+        ..Default::default()
     };
     {
         let troupe = Troupe::builder().sqlite(&path).build().await.unwrap();
