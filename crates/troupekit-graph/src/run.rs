@@ -2339,10 +2339,15 @@ impl GraphRun {
         let live = slots(&self.branches);
         let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
             .expect("a step has far fewer than 2^64 branches");
-        let tool_cap = self
-            .limits
-            .run
-            .map(|max| max.saturating_sub(self.usage().cost_usd_micros) / working);
+        let even = self.even();
+        let tool_cap = self.limits.run.map(|max| {
+            let left = match even {
+                true => self.free(false),
+                false => max.saturating_sub(self.usage().cost_usd_micros),
+            };
+            left / working
+        });
+        assert!(!even || tool_cap.is_some_and(|c| c <= self.free(false)));
         let ledger = LedgerId::of(io.agent().ledger());
         let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
         let ledger_keys = &ledger_keys;
