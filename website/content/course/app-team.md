@@ -67,7 +67,7 @@ The first changes come back as short release notes, each with its step count and
 
 ## Taking it further
 
-- Use a durable ledger file, and the cap holds across restarts, as the budgets lesson showed. Runs in one process that share the ledger hold each call's estimate until its cost is recorded, so they cannot both take the last room. Runs in separate processes do not see each other's holds, so the cap is not enforced across them: run the team from one process ([issue #79](https://github.com/ChaoticQubit/troupekit/issues/79)).
+- Use a durable ledger file, and the cap holds across restarts, as the budgets lesson showed. Each call's estimate is held in that file until its cost is recorded, so two runs cannot both take the last room, even from separate processes.
 - Give each customer or project its own `scope` key, and every team you run for them shares that budget.
 - A run stopped by its budget can be given more room and continued: for hosted runs, `Runner::raise_budget(run_id, limits)` does that. [Tracing and budgets](../concepts/tracing.md#spend-limits) has the details.
 
