@@ -156,11 +156,22 @@ pub struct Stack {
 /// persona, at clock time 1_000_000.
 /// Returns the stack.
 pub fn stack(model: FnModel, tools: ToolRegistry) -> Stack {
+    stack_with_ledger(model, tools, Arc::new(troupekit_agent::InMemoryLedger::default()))
+}
+
+/// Builds a stack as `stack` does, recording usage in `ledger`.
+/// Returns the stack.
+pub fn stack_with_ledger(
+    model: FnModel,
+    tools: ToolRegistry,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> Stack {
     let model = Arc::new(model);
     let clock = Arc::new(FixedClock::new(1_000_000));
     let events = Arc::new(EventLog::default());
     let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
     agent.events = events.clone();
+    agent.ledger = ledger;
     agent.clock = clock.clone();
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",

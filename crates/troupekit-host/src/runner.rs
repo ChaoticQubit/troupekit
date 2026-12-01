@@ -215,6 +215,11 @@ impl Runner {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
             GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => self.queue.complete(lease).await,
+            GraphOutcome::Failed(_) if run.owes() => {
+                self.queue
+                    .reschedule(lease, self.now() + STORE_RETRY_MS)
+                    .await
+            }
             GraphOutcome::Failed(error) => self.queue.fail(lease, error).await,
         };
         match queued {

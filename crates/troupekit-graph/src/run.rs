@@ -481,6 +481,15 @@ impl GraphRun {
         })
     }
 
+    /// Returns true while an agent node holds a call cost the ledger has
+    /// not taken: the next `step` records it first, even on a failed run,
+    /// so a host keeps the job queued until it does.
+    pub fn owes(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
+    }
+
     /// Returns the step number: how many durable changes the run has had.
     /// It is the step of the next checkpoint.
     /// Starts at 0.
