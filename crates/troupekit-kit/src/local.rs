@@ -279,7 +279,11 @@ impl Agent {
         choice: &LocalChoice,
     ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
         let model = load(choice, &self.fetch(), &mut Loads::new(), true).await?;
-        embedder_of(self.name(), &model)
+        let id = match choice {
+            LocalChoice::Model(_) => None,
+            named => Some(named.chat_id()),
+        };
+        named_embedder_of(self.name(), &model, id)
     }
 }
 
@@ -291,8 +295,22 @@ pub(crate) fn embedder_of(
     owner: &str,
     model: &Arc<dyn LocalModel>,
 ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
+    named_embedder_of(owner, model, None)
+}
+
+/// Wraps `model` as an on-device embedder for agent `owner`, named `id`
+/// so its vector index refuses another model. Output: as `embedder_of`.
+#[cfg(feature = "knowledge")]
+fn named_embedder_of(
+    owner: &str,
+    model: &Arc<dyn LocalModel>,
+    id: Option<String>,
+) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
     match troupekit_local::LocalEmbedder::new(model.clone()) {
-        Ok(embedder) => Ok(Arc::new(embedder)),
+        Ok(embedder) => Ok(Arc::new(match id {
+            Some(id) => embedder.with_id(id),
+            None => embedder,
+        })),
         Err(troupekit_local::LocalError::Unsupported(_)) => Err(KitError::config(
             owner,
             "the local model cannot embed: call Knowledge::dir(..).local_embedder(..) \

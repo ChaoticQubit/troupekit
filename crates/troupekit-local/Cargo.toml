@@ -41,6 +41,10 @@ path = "tests/main.rs"
 name = "local_bench"
 required-features = ["llama"]
 
+[[example]]
+name = "embed_fixture"
+required-features = ["llama", "embed"]
+
 [package.metadata.docs.rs]
 features = ["llama", "embed"]
 targets = ["x86_64-unknown-linux-gnu"]

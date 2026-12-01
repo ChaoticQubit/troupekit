@@ -9,6 +9,13 @@ use async_trait::async_trait;
 pub trait Embedder: Send + Sync {
     fn dims(&self) -> usize;
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError>;
+
+    /// Names the model behind the vectors, such as `openai/text-embedding-3-small`,
+    /// so an index built with one embedder refuses another of the same size.
+    /// Output: the id, or None for an unnamed embedder, which no index checks.
+    fn id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Calls `embedder` on `texts` and checks the shape of what comes back.
@@ -68,6 +75,11 @@ impl Embedder for HashingEmbedder {
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         Ok(texts.iter().map(|t| self.vector(t)).collect())
+    }
+
+    /// Names the hashing embedder by its size, `hashing:<dims>`.
+    fn id(&self) -> Option<String> {
+        Some(format!("hashing:{}", self.dims))
     }
 }
 

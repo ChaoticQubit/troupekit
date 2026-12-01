@@ -13,6 +13,7 @@ const BATCH: usize = 32;
 pub struct LocalEmbedder {
     model: Arc<dyn LocalModel>,
     dims: usize,
+    id: Option<String>,
 }
 
 impl LocalEmbedder {
@@ -24,7 +25,19 @@ impl LocalEmbedder {
         if dims == 0 {
             return Err(LocalError::Unsupported("embeddings"));
         }
-        Ok(Self { model, dims })
+        Ok(Self {
+            model,
+            dims,
+            id: None,
+        })
+    }
+
+    /// Names the model, such as `local/all-minilm`, so a vector index built
+    /// with it refuses another model of the same size. Default: unnamed.
+    /// Input: the id. Output: the embedder.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 }
 
@@ -40,6 +53,11 @@ impl std::fmt::Debug for LocalEmbedder {
 impl Embedder for LocalEmbedder {
     fn dims(&self) -> usize {
         self.dims
+    }
+
+    /// Returns the id set with `with_id`, or None.
+    fn id(&self) -> Option<String> {
+        self.id.clone()
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {

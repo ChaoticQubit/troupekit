@@ -144,7 +144,10 @@ async fn run(call: &IngestArgs) -> Result<IngestReport, String> {
         ingest = ingest.with_chunk(chunk);
     }
     let store = SqliteStore::open(&call.db).await.map_err(|e| format!("cannot open {}: {e}", call.db.display()))?;
-    let settings = VectorSettings::new(embedder.dims()).with_kind(kind).with_quantization(quantization);
+    let mut settings = VectorSettings::new(embedder.dims()).with_kind(kind).with_quantization(quantization);
+    if let Some(id) = embedder.id() {
+        settings = settings.with_embedder(id);
+    }
     let vectors = store.vectors(&call.index, settings).await.map_err(|e| format!("index {}: {e}", call.index))?;
     let report = ingest_dir(&vectors, embedder.as_ref(), &call.dir, &ingest).await.map_err(|e| format!("ingest of {}: {e}", call.dir.display()))?;
     Ok(report)

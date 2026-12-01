@@ -172,6 +172,55 @@ async fn preamble_is_prepended_when_on() {
     assert!(!seen.contains("blue"), "{seen}");
 }
 
+/// A hashing embedder that reports `id` as its model, so two of one size
+/// can stand for two different models.
+struct Named {
+    inner: HashingEmbedder,
+    id: &'static str,
+}
+
+#[async_trait::async_trait]
+impl Embedder for Named {
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.inner.embed(texts).await
+    }
+
+    fn id(&self) -> Option<String> {
+        Some(self.id.to_string())
+    }
+}
+
+#[tokio::test]
+async fn knowledge_refuses_an_index_built_by_another_embedder() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = docs(dir.path());
+    let reader = |id: &'static str| {
+        Agent::new("reader")
+            .instructions("Read.")
+            .model("fake/m")
+            .model_client(echo_user_text())
+            .checkpoints(Storage::sqlite(dir.path().join("kb.db")))
+            .knowledge(Knowledge::dir(&docs).embedder(Arc::new(Named {
+                inner: HashingEmbedder::new(32),
+                id,
+            })))
+    };
+    reader("onnx/e5-small").build().await.unwrap();
+    let err = reader("local/all-minilm")
+        .build()
+        .await
+        .err()
+        .expect("an index built by another embedder of the same size was searched");
+    let text = err.to_string();
+    assert!(text.contains("onnx/e5-small"), "{text}");
+    assert!(text.contains("re-ingest"), "{text}");
+    reader("onnx/e5-small").build().await.unwrap();
+}
+
 #[tokio::test]
 async fn knowledge_dir_ingests_once_then_skips() {
     let dir = tempfile::tempdir().unwrap();

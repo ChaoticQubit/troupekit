@@ -25,7 +25,7 @@ fn corpus() -> PathBuf {
 fn read_json(relative: &str) -> Value {
     let path = root().join(relative);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!("{}: {e}; record it with `cargo run -p troupekit-context --features onnx --example embed_fixture`", path.display())
+        panic!("{}: {e}; record it with `cargo run -p troupekit-local --features llama,embed --example embed_fixture -- <embedding.gguf>`", path.display())
     });
     serde_json::from_str(&text).unwrap()
 }
@@ -92,11 +92,11 @@ fn ndcg_of_a_perfect_ranking_is_one() {
 }
 
 #[test]
-#[ignore = "needs tests/fixtures/ndcg/embeddings.json: cargo run -p troupekit-context --features onnx --example embed_fixture"]
+#[ignore = "needs tests/fixtures/ndcg/embeddings.json: cargo run -p troupekit-local --features llama,embed --example embed_fixture -- <embedding.gguf>"]
 fn fixture_matches_corpus_and_chunk_config() {
     let fixture = fixture();
-    assert_eq!(fixture["model"], "intfloat/multilingual-e5-small");
-    assert!(fixture["fastembed"].as_str().is_some_and(|v| !v.is_empty()), "fixture names its fastembed version");
+    assert!(fixture["model"].as_str().is_some_and(|m| m.ends_with(".gguf")), "fixture names its GGUF model file");
+    assert_eq!(fixture["embedder"], "llama.cpp", "fixture was recorded with LocalEmbedder");
     assert_eq!(fixture["chunk"]["max_tokens"].as_u64(), Some(CHUNK.max_tokens as u64));
     assert_eq!(fixture["chunk"]["overlap_tokens"].as_u64(), Some(CHUNK.overlap_tokens as u64));
     let walked = walk(&corpus(), &LoadSettings::default()).unwrap();
@@ -122,7 +122,7 @@ fn fixture_matches_corpus_and_chunk_config() {
 }
 
 #[tokio::test]
-#[ignore = "needs tests/fixtures/ndcg/embeddings.json: cargo run -p troupekit-context --features onnx --example embed_fixture"]
+#[ignore = "needs tests/fixtures/ndcg/embeddings.json: cargo run -p troupekit-local --features llama,embed --example embed_fixture -- <embedding.gguf>"]
 async fn hybrid_beats_keyword_and_vector_on_ndcg_at_10() {
     let fixture = fixture();
     let labels = labels();
