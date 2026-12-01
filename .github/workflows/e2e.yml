@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  E2E_SECRET_ENV: ANTHROPIC_API_KEY,OPENAI_API_KEY,GEMINI_API_KEY,GH_TOKEN
 
 jobs:
   e2e:
@@ -34,6 +35,16 @@ jobs:
       E2E_RECORD: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: mask every secret before any recording
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          for name in ${E2E_SECRET_ENV//,/ }; do
+            value="${!name:-}"
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
       - name: run files
         run: |
           echo "E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db" >> "$GITHUB_ENV"
@@ -219,16 +230,31 @@ jobs:
             --arg cap_usd_micros 5000000 \
             '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8), the Python and Kotlin rows (run_usd 0.05 or 0.0013 each) and the rows of the Swift job spend outside this ledger", results: .}' \
             "$E2E_RESULTS" > e2e-results.json
-          jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
-          echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          {
+            jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json
+            echo "run: $RUN_URL"
+          } > "$RUNNER_TEMP/summary.md"
+      - name: scan results, recordings and summary for secrets
+        id: scan
         if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          paths=(e2e-results.json "$RUNNER_TEMP/summary.md")
+          if [ "$E2E_RECORD" = true ] && [ -d "${E2E_RECORD_DIR:-}" ]; then paths+=("$E2E_RECORD_DIR"); fi
+          target/debug/xtask scan-secrets "${paths[@]}"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan.outcome == 'success'
         with:
           name: e2e-results
           path: e2e-results.json
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always() && env.E2E_RECORD == 'true'
+        if: always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'
         with:
           name: recordings-e2e
           path: ${{ runner.temp }}/recordings
@@ -249,6 +275,14 @@ jobs:
       E2E_RECORD: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: mask every secret before any recording
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          for name in ${E2E_SECRET_ENV//,/ }; do
+            value="${!name:-}"
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
       - name: terminal recorders, pinned
         if: env.E2E_RECORD == 'true'
         run: |
@@ -283,15 +317,21 @@ jobs:
           else
             swift test --filter 'RealModelTests|KillResumeRealTests'
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: scan results and recordings for secrets
+        id: scan
         if: always() && env.E2E_RECORD == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: target/debug/xtask scan-secrets "$RUNNER_TEMP/recordings/swift" "$RUNNER_TEMP/e2e-results-swift.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'
         with:
           name: recordings-swift
           path: ${{ runner.temp }}/recordings/swift
           retention-days: 30
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
+        if: always() && (env.E2E_RECORD != 'true' || steps.scan.outcome == 'success')
         with:
           name: e2e-results-swift
           path: ${{ runner.temp }}/e2e-results-swift.jsonl
@@ -343,6 +383,14 @@ jobs:
           target/debug/xtask recordings-index --run-url "$RUN_URL" --artifacts "$RUNNER_TEMP/artifacts.txt" \
             crates/troupekit-e2e/claims.toml recordings recordings/index.json \
             results/e2e-results.json results/e2e-results-swift.jsonl recordings/recordings-*/*/results.jsonl recordings/recordings-*/results.jsonl
+      - name: scan the index, summary and recordings for secrets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          paths=(recordings)
+          if [ -d results ]; then paths+=(results); fi
+          target/debug/xtask scan-secrets "${paths[@]}"
           cat recordings/index.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

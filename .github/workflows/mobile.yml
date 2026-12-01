@@ -189,19 +189,32 @@ jobs:
             'dev.troupekit.demo.e2e.KillResumeTest#android_key_changed_mid_run_rebuilds_next_call' \
             'dev.troupekit.demo.e2e.KillResumeTest#android_stream_shows_deltas' \
             'dev.troupekit.demo.e2e.KillResumeTest#android_worker_resume_for_pending'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: dump the emulator logcat
+        if: always()
+        shell: bash
+        run: timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d -v threadtime > "$RUNNER_TEMP/logcat.txt" 2>&1 || true
+      - name: scan recordings, reports and logs for secrets
+        id: scan
         if: ${{ always() && inputs.record }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in "$RUNNER_TEMP/recordings/android" "$RUNNER_TEMP/logcat.txt" "$RUNNER_TEMP/emulator.log" \
+            examples/android/app/build/reports/tests examples/android/app/build/test-results \
+            examples/android/e2e/build/reports/androidTests examples/android/e2e/build/outputs/androidTest-results; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          cargo xtask scan-secrets "${paths[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && inputs.record && steps.scan.outcome == 'success' }}
         with:
           name: recordings-android
           path: ${{ runner.temp }}/recordings/android
           retention-days: 30
           if-no-files-found: error
-      - name: dump the emulator logcat
-        if: always()
-        shell: bash
-        run: timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d -v threadtime > "$RUNNER_TEMP/logcat.txt" 2>&1 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
+        if: ${{ always() && (!inputs.record || steps.scan.outcome == 'success') }}
         with:
           name: example-android-e2e-reports
           path: |
@@ -257,8 +270,18 @@ jobs:
             TroupekitDemoUITests/KillResumeTests/test_ios_key_changed_mid_run_rebuilds_next_call \
             TroupekitDemoUITests/KillResumeTests/test_ios_stream_shows_deltas \
             TroupekitDemoUITests/KillResumeTests/test_ios_resume_for_returns_pending_on_zero_budget
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: scan recordings and logs for secrets
+        id: scan
         if: ${{ always() && inputs.record }}
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in "$RUNNER_TEMP/recordings/ios" build/ios-demo.log build/ios-demo-tests.log build/ios-demo-tests.xcresult; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          cargo xtask scan-secrets "${paths[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && inputs.record && steps.scan.outcome == 'success' }}
         with:
           name: recordings-ios
           path: ${{ runner.temp }}/recordings/ios
@@ -281,7 +304,7 @@ jobs:
           grep -E 'error: |failed \(' build/ios-demo-tests.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
+        if: ${{ always() && (!inputs.record || steps.scan.outcome == 'success') }}
         with:
           name: ios-demo-test-results
           path: |
