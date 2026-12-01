@@ -230,7 +230,6 @@ async fn route_falls_back_to_local_when_offline() {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E2: a routed run reports the highest reachable price, not the serving target's"]
 async fn offline_routed_run_reports_no_cost() {
     let row = row!(
         "route.offline.cost",

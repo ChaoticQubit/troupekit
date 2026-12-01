@@ -8,6 +8,8 @@ mod harness;
 #[cfg(feature = "local")]
 mod offline;
 mod retrieval;
+#[cfg(feature = "local")]
+mod route_spend;
 mod spend;
 mod spend_truth;
 mod tools;
