@@ -4,6 +4,6 @@ plugins {
 }
 
 subprojects {
-    group = "dev.troupekit"
-    version = "0.4.0"
+    group = providers.gradleProperty("troupekitGroup").get()
+    version = providers.gradleProperty("troupekitVersion").getOrElse("0.4.0")
 }
