@@ -316,6 +316,36 @@ async fn directory_routes_tenants_and_refuses_what_would_leak() {
     assert!(hash.assign(RunId::new(), "acme").await.is_err());
 }
 
+/// A tenant whose directory entry is the default shard cannot adopt a
+/// run saved there with no tenant, so it never reads that run's history.
+#[tokio::test]
+async fn a_default_shard_tenant_cannot_claim_an_untenanted_run() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let main = Arc::new(InMemCheckpoints::with_history());
+    let parts = vec![Shard::from_parts(
+        "main",
+        main.clone(),
+        Arc::new(InMemMemory::default()),
+        Arc::new(InMemBlobs::default()),
+        Arc::new(InMemQueue::new(clock.clone())),
+    )];
+    let router = Router::Directory(Directory::new("main").tenant("hooli", "main"));
+    let store = Sharded::open(parts, router).await.unwrap();
+    let plain = RunId::new();
+    store.save(cp(plain, 0)).await.unwrap();
+    let hooli = store.tenant("hooli").unwrap();
+    let err = hooli.save(cp(plain, 1)).await.unwrap_err();
+    assert!(err.to_string().contains("before the first save"), "{err}");
+    assert!(
+        hooli.latest(plain).await.unwrap().is_none(),
+        "the run stays outside the tenant"
+    );
+    assert_eq!(main.latest(plain).await.unwrap().unwrap().step, 0);
+    let own = RunId::new();
+    hooli.save(cp(own, 0)).await.unwrap();
+    assert!(hooli.latest(own).await.unwrap().is_some());
+}
+
 /// One `SqliteShards` folder: every handle is a new `Sharded` over new
 /// connections to the same files, as a second host is.
 struct ShardFiles {
