@@ -32,8 +32,7 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 | `troupekit-providers` | `reqwest`, `embeddings` | `reqwest` |
 | `troupekit-store-sqlite` | `sqlcipher`, `sqlcipher-system` | none |
 | `troupekit-local` | `llama`, `llama-vulkan`, `embed` | none |
-| `troupekit-context` | `onnx`, the fastembed ONNX embedder | none |
-| `troupekit-core`, `troupekit-index`, `troupekit-trace`, `troupekit-macros`, `troupekit-cli` | none | none |
+| `troupekit-context`, `troupekit-core`, `troupekit-index`, `troupekit-trace`, `troupekit-macros`, `troupekit-cli` | none | none |
 
 ## Binding crates
 
@@ -46,5 +45,7 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 ## Build notes
 
 The default build needs a C compiler, for the bundled SQLite and for `aws-lc-sys` in the TLS stack. `llama` adds a C++ compiler and CMake; [Install](../install.md) has the details. `llama-vulkan` builds llama.cpp with its Vulkan backend.
+
+To embed text on the device, turn on `embed` and `llama` in `troupekit-local` and use its llama.cpp `LocalEmbedder`. To embed through a vendor's API, turn on `embeddings` in `troupekit-providers` and use `HttpEmbedder`. Version 0.5 removed the `onnx` feature of `troupekit-context` and its `OnnxEmbedder`.
 
 `sqlite` uses rusqlite with the bundled SQLite, which means you do not need SQLite installed on the system. `troupekit` with no default features and `sqlite` alone is the phone build that CI checks: it has no TLS stack.

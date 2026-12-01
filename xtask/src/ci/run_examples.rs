@@ -88,13 +88,19 @@ const TABLE: &[Row] = &[
     ),
     ("troupekit", "course_app_team", "sqlite", "anthropic", ""),
     ("troupekit", "course_app_offline", "llama", "gguf", ""),
-    ("troupekit-context", "embed_fixture", "onnx", "none", ""),
     ("troupekit-ffi", "overhead", "", "none", ""),
     ("troupekit-index", "latency", "", "none", ""),
     ("troupekit-index", "recall", "", "none", "5000"),
     ("troupekit-kit", "kit_loop", "", "none", ""),
     ("troupekit-kit", "kit_loop_traced", "", "none", ""),
     ("troupekit-kit", "kit_overhead", "", "none", ""),
+    (
+        "troupekit-local",
+        "embed_fixture",
+        "llama,embed",
+        "gguf-embed",
+        "",
+    ),
     (
         "troupekit-local",
         "local_bench",
@@ -223,6 +229,7 @@ fn ready(need: &str) -> Ready {
         "anthropic" => ("anthropic", "ANTHROPIC_API_KEY"),
         "openai" => ("openai", "OPENAI_API_KEY"),
         "gguf" | "gguf-test" => ("gguf", "TROUPEKIT_TEST_GGUF"),
+        "gguf-embed" => ("gguf", "TROUPEKIT_TEST_EMBED_GGUF"),
         other => {
             fail(2, &format!("FAIL unknown need {other}"));
             return Ready::Fail;
@@ -372,6 +379,7 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
                 .args(&words);
         }
         "embed_fixture" => {
+            cmd.arg(std::env::var("TROUPEKIT_TEST_EMBED_GGUF").unwrap_or_default());
             let ok = run(&mut cmd).is_ok();
             let _ = run(Command::new("git").current_dir(root).args([
                 "checkout",

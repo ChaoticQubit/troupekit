@@ -16,8 +16,6 @@ pub mod hybrid;
 pub mod ingest;
 pub mod load;
 pub mod memory;
-#[cfg(feature = "onnx")]
-pub mod onnx;
 pub mod retrieve;
 pub mod summary;
 pub mod text;
