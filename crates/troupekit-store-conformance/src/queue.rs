@@ -116,6 +116,9 @@ fn due_order(opened: &dyn Opened) -> CaseFuture<'_> {
         );
         let one = ok(q.claim_due(1, LEASE_MS).await, "claim_due")?;
         ensure!(one.is_empty(), "a job not yet due was claimed");
+        for lease in &leases {
+            ok(q.complete(lease).await, "complete")?;
+        }
         opened.advance(5_000);
         let leases = claim(q.as_ref()).await?;
         ensure!(
