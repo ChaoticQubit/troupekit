@@ -305,6 +305,28 @@ async fn streamed_agent_run_writes_its_spans() {
 }
 
 #[tokio::test]
+async fn streamed_run_that_fails_to_start_writes_a_failed_root_span() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let no_input: Vec<troupekit_core::message::Message> = Vec::new();
+    assert!(built.stream(no_input).await.is_err());
+    drop(built);
+    let records = records(&sink.lines());
+    let run = root(&records, "agent.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["ok"], false);
+}
+
+#[tokio::test]
 async fn streamed_graph_run_writes_its_spans() {
     let sink = Arc::new(MemorySink::default());
     let built = Graph::new("pipe")

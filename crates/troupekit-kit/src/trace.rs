@@ -7,7 +7,7 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
-    default_trace_path, trace_span, JsonlSink, Trace, TraceSet, TraceSink, Tracer,
+    default_trace_path, trace_span, JsonlSink, Span, Trace, TraceSet, TraceSink, Tracer,
 };
 
 #[derive(Clone, Default)]
@@ -73,6 +73,47 @@ impl TraceConfig {
         );
         Ok(Some(Traced { tracer, path }))
     }
+}
+
+/// Opens the root span `span_name` of a streamed run before its setup,
+/// as the root of `traced`, or a disabled span when tracing is off. Input: the trace, category, span and owner names.
+/// Output: the span, for `in_trace` and `close_root`.
+pub(crate) fn open_root(
+    traced: Option<&Traced>,
+    cat: Trace,
+    span_name: &'static str,
+    owner: &str,
+) -> Span {
+    match traced {
+        Some(traced) => traced
+            .tracer
+            .enter(|| trace_span!(cat, span_name, name = owner)),
+        None => Span::none(),
+    }
+}
+
+/// Runs `fut` with `traced` as the current trace scope, or as it is when
+/// tracing is off, so spans of a category the root span lacks still reach
+/// the sink. Input: the trace and the future. Output: its output.
+pub(crate) async fn in_trace<F: Future>(traced: Option<Traced>, fut: F) -> F::Output {
+    match traced {
+        Some(traced) => traced.tracer.in_scope(fut).await,
+        None => fut.await,
+    }
+}
+
+/// Runs `work` inside the open root `span`, whose run id is already
+/// recorded, marks a failed run and ends the span.
+/// Input: the span and the work. Output: the result of `work`.
+pub(crate) async fn close_root<T>(
+    mut span: Span,
+    work: impl Future<Output = Result<T, KitError>>,
+) -> Result<T, KitError> {
+    let result = span.instrument(work).await;
+    if result.is_err() {
+        span.fail("run did not finish");
+    }
+    result
 }
 
 /// Runs `work` as one root span `span_name` in `traced`, or untraced when

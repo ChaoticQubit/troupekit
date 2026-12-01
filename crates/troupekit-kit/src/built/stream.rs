@@ -1,5 +1,6 @@
 use super::{BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
+use crate::trace::{close_root, in_trace, open_root};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::CheckpointStore;
 use troupekit_tools::ToolRegistry;
+use troupekit_trace::Trace;
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
 /// `MIN_CAPACITY` to `MAX_CAPACITY`) bounds queued events: when full a new
@@ -279,26 +281,44 @@ impl BuiltAgent {
     ) -> Result<RunStream, KitError> {
         let inner = &self.inner;
         settings.check(&inner.persona.name)?;
-        let messages = self.messages(input.into()).await?;
+        let traced = inner.trace.clone();
+        let mut span = open_root(
+            traced.as_ref(),
+            Trace::Agents,
+            "agent.run",
+            &inner.persona.name,
+        );
         let queue = Arc::new(Queue::new(settings.capacity));
         let io = StreamIo {
             base: self.clone(),
             queue: queue.clone(),
         };
-        let mut run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &io).await?;
-        let run_id = run.run_id();
-        let store: Arc<dyn CheckpointStore> = match &inner.store {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
+        let setup = async {
+            let messages = self.messages(input.into()).await?;
+            let run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &io).await?;
+            let store: Arc<dyn CheckpointStore> = match &inner.store {
+                Some(store) => store.clone(),
+                None => Arc::new(InMemCheckpoints::default()),
+            };
+            store.save(run.checkpoint()).await?;
+            Ok::<_, KitError>((run, store))
         };
-        store.save(run.checkpoint()).await?;
+        let (mut run, store) = match in_trace(traced.clone(), span.instrument(setup)).await {
+            Ok(ready) => ready,
+            Err(err) => {
+                span.fail("run did not start");
+                return Err(err);
+            }
+        };
+        let run_id = run.run_id();
+        span.record("run_id", run_id.to_string());
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move {
+        let task = in_trace(traced, async move {
             let work = agent.finish(&io, &mut run, store.as_ref(), &stop);
-            agent.traced(None, work, RunOutcome::run_id).await
-        };
+            close_root(span, work).await
+        });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
