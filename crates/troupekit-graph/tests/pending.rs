@@ -1400,3 +1400,109 @@ async fn kept_agent_write_survives_a_load_time_tighten() {
     assert_eq!(state["x"], json!("written"));
     assert_eq!(model.calls(), calls, "the reload pays no model call again");
 }
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: troupekit_core::event::Usage) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+const OWING_FAN: &str = "name = 'owing'\nstart = 's'\n[state]\nseed = 'string'\nmore = 'string'\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'g'\nkind = 'agent'\npersona = 'writer'\nreads = ['seed']\nwrites = 'x'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'more'\n[[nodes]]\nid = 'bn'\nkind = 'tool'\ntool = 'a'\nwrites = 'y'\n[[nodes]]\nid = 'dn'\nkind = 'tool'\ntool = 'b'\nwrites = 'z'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'g'\n[[edges]]\nfrom = 's'\nto = 'p'\n[[edges]]\nfrom = 'p'\nto = 'bn'\n[[edges]]\nfrom = 'p'\nto = 'dn'\n[[edges]]\nfrom = 'g'\nto = 'j'\n[[edges]]\nfrom = 'bn'\nto = 'j'\n[[edges]]\nfrom = 'dn'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// A stopped run whose agent still owes, picked up on a down ledger,
+/// takes a settle-only step: that step keeps the kept result of the step
+/// it stopped in, so the host's save does not drop it and the retry
+/// applies it instead of running its tool again.
+#[tokio::test]
+async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("a", |_| ToolOutput::text("a1")))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "writer.toml".to_string(),
+            "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n".to_string(),
+        )],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/owing.toml", OWING_FAN).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io).await.unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.down.store(true, Ordering::SeqCst);
+    assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(run.steps(), 2);
+    assert!(run.owes(), "the agent's cost is refused");
+    gates.open("a");
+    let bn_kept = || store.writes.lock().unwrap().iter().any(|((r, step, _), w)| *r == id && *step == 3 && w.node() == "bn");
+    let kept = async {
+        while !bn_kept() {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("bn's kept write", || format!("a finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while dn waits: {out:?}"),
+            () = kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.stop(Stop::Cancelled).unwrap();
+    let mut run = restart(&store, &run).await;
+    assert!(run.owes());
+    assert!(matches!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Failed(_)));
+    assert!(run.owes(), "the ledger is still down");
+    store.save(run.checkpoint()).await.unwrap();
+    store.drop_branch_writes(id, run.kept_writes_from()).await.unwrap();
+    assert!(bn_kept(), "the settle-only step keeps bn's result");
+    ledger.down.store(false, Ordering::SeqCst);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.retry(None).unwrap();
+    let mut run = restart(&store, &run).await;
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 1, "bn's kept result is applied, not re-run");
+    assert_eq!(state["y"], json!("a1"));
+    assert!(!run.owes());
+}

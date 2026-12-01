@@ -1702,6 +1702,7 @@ impl GraphRun {
     ) -> Result<GraphOutcome, GraphError> {
         let finished = !matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         if finished && self.settle_owed(io).await {
+            self.carry_recovered();
             self.steps += 1;
         }
         match &self.status {
