@@ -11,6 +11,11 @@ use troupekit_core::store::{Hold, UsageLedger};
 /// the sweep never waits and never joins a lock cycle with `settle_hold`.
 const EXPIRED_SWEEP_MAX: i64 = 1_000;
 
+/// How long an expired hold row stays before a `try_hold` sweep deletes
+/// it: 30 days. `held_in` already skips expired holds, so caps never see
+/// it; the row only tells `record_held` that a key was recorded once.
+const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
+
 /// Returns `keys` sorted by byte and without repeats: the one order every
 /// transaction locks ledger rows in, so two writers never wait on each
 /// other in a cycle.
@@ -145,12 +150,14 @@ impl PgStore {
         })?;
         assert!(expires_at_ms > now, "a hold outlives its admission");
         lock_keys(&tx, s, &keys).await?;
+        let cutoff = now.saturating_sub(HOLD_RETENTION_MS);
+        assert!(cutoff <= now);
         tx.execute_typed(
             &format!(
                 "DELETE FROM {s}.usage_hold WHERE id IN (SELECT id FROM {s}.usage_hold \
                  WHERE expires_at_ms <= $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)"
             ),
-            &[(&now, INT8), (&EXPIRED_SWEEP_MAX, INT8)],
+            &[(&cutoff, INT8), (&EXPIRED_SWEEP_MAX, INT8)],
         )
         .await
         .map_err(pg)?;

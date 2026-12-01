@@ -692,16 +692,25 @@ fn read_held(conn: &Connection, key: &str, now_ms: i64) -> Result<u64, CoreError
     from_sql_int("held", sum)
 }
 
-/// Deletes every hold that expired at or before `now_ms`, with its keys.
+/// How long an expired hold row stays before `drop_expired` deletes it:
+/// 30 days. `read_held` already skips expired holds, so caps never see
+/// it; the row only tells `record_held` that a key was recorded once.
+const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
+
+/// Deletes every hold that expired at or before `now_ms` minus
+/// `HOLD_RETENTION_MS`, with its keys, so a settle retried after its hold
+/// expired still finds the hold and never records a key twice.
 /// Input: the open transaction and the time. Output: `Ok` or the error.
 fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
+    let cutoff = now_ms.saturating_sub(HOLD_RETENTION_MS);
+    assert!(cutoff <= now_ms);
     tx.execute(
         "DELETE FROM usage_hold_key WHERE hold IN \
          (SELECT id FROM usage_hold WHERE expires_at_ms <= ?1)",
-        [now_ms],
+        [cutoff],
     )
     .map_err(db)?;
-    tx.execute("DELETE FROM usage_hold WHERE expires_at_ms <= ?1", [now_ms])
+    tx.execute("DELETE FROM usage_hold WHERE expires_at_ms <= ?1", [cutoff])
         .map_err(db)?;
     Ok(())
 }
