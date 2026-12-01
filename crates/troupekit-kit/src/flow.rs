@@ -1264,8 +1264,11 @@ fn feed_input(table: &mut toml::Table, prefix: &str, feed: &str) -> Result<(), S
         return Err(format!("its nodes use `{SUB_INPUT}`; rename that node"));
     }
     nodes.insert(0, Toml::Table(node));
-    let Some(Toml::Array(edges)) = table.get_mut("edges") else {
-        unreachable!("a flow table has edges");
+    let Toml::Array(edges) = table
+        .entry("edges")
+        .or_insert_with(|| Toml::Array(Vec::new()))
+    else {
+        unreachable!("a flow table's edges are a list");
     };
     edges.push(edge(SUB_INPUT, &start, None));
     table.insert("start".into(), text(SUB_INPUT));
