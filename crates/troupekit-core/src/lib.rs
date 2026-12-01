@@ -15,6 +15,7 @@ pub mod http;
 pub mod ids;
 pub mod inmem;
 pub mod message;
+pub mod redact;
 pub mod secret;
 pub mod store;
 pub mod tool;
