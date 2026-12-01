@@ -644,6 +644,10 @@ impl RoutedModel {
                 return Err(unread_cap());
             };
             let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            let spent = written.saturating_add(self.unrecorded(&key).cost_usd_micros);
+            if spent >= cap {
+                return Err(over_cap());
+            }
             if spent.saturating_add(stored).saturating_add(*reserved) >= cap {
                 return Err(held_cap());
             }
