@@ -4,6 +4,11 @@
 //! next to the videos. Results are the e2e-results.json object or JSON
 //! lines files. A video belongs to a test when its file stem is
 //! `slug(test name)`.
+//!
+//! A `[[test]]` may list some of its claims under `partial`: the test
+//! touches the claim but does not prove all of it. A claim is `covered`
+//! only when a test linked to it in full passed in this run; a partial
+//! link never covers a claim.
 
 use super::record::slug;
 use serde_json::{json, Map, Value};
@@ -126,33 +131,64 @@ fn build(
         })
         .collect::<Result<_, &str>>()?;
     let ids: BTreeSet<&str> = claim_list.iter().map(|(id, _)| id.as_str()).collect();
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let strings = |t: &toml::Value, k: &str| -> Vec<String> {
+        t.get(k)
+            .and_then(toml::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
     for t in list("test") {
         let name = text_of(&t, "name").ok_or("a test without name")?;
-        let ids_of: Vec<String> = t
-            .get("claims")
-            .and_then(toml::Value::as_array)
-            .ok_or_else(|| format!("test {name} has no claims"))?
-            .iter()
-            .filter_map(|c| c.as_str().map(str::to_string))
-            .collect();
+        let ids_of = strings(&t, "claims");
+        if ids_of.is_empty() {
+            return Err(format!("test {name} has no claims"));
+        }
         if let Some(bad) = ids_of.iter().find(|c| !ids.contains(c.as_str())) {
             return Err(format!("test {name} names unknown claim {bad}"));
         }
-        map.insert(name, ids_of);
+        let partial = strings(&t, "partial");
+        if let Some(bad) = partial.iter().find(|c| !ids_of.contains(c)) {
+            return Err(format!(
+                "test {name} marks {bad} partial but does not claim it"
+            ));
+        }
+        let full = ids_of
+            .into_iter()
+            .filter(|c| !partial.contains(c))
+            .collect();
+        map.insert(name, (full, partial));
     }
     let mut tests = Vec::new();
     let mut by_claim: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut partial_by_claim: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut covered: BTreeSet<&str> = BTreeSet::new();
     let mut unmapped = Vec::new();
     for row in rows {
         let name = row.get("test").and_then(Value::as_str).unwrap_or_default();
-        let claims_of = map.get(name).cloned().unwrap_or_default();
-        if claims_of.is_empty() {
+        let (claims_of, partial_of) = map.get(name).cloned().unwrap_or_default();
+        if claims_of.is_empty() && partial_of.is_empty() {
             unmapped.push(name.to_string());
         }
+        let passed = row.get("status").and_then(Value::as_str) == Some("pass");
         for id in &claims_of {
             if let Some(key) = ids.get(id.as_str()) {
                 by_claim.entry(key).or_default().push(name.to_string());
+                if passed {
+                    covered.insert(key);
+                }
+            }
+        }
+        for id in &partial_of {
+            if let Some(key) = ids.get(id.as_str()) {
+                partial_by_claim
+                    .entry(key)
+                    .or_default()
+                    .push(name.to_string());
             }
         }
         tests.push(json!({
@@ -162,13 +198,20 @@ fn build(
             "status": row.get("status"),
             "cost_usd_micros": row.get("cost_usd_micros"),
             "claims": claims_of,
+            "partial_claims": partial_of,
             "videos": videos.get(&slug(name)).cloned().unwrap_or_default(),
         }));
     }
     let claims_out: Vec<Value> = claim_list
         .iter()
         .map(|(id, text)| {
-            json!({"id": id, "text": text, "tests": by_claim.get(id.as_str()).cloned().unwrap_or_default()})
+            json!({
+                "id": id,
+                "text": text,
+                "covered": covered.contains(id.as_str()),
+                "tests": by_claim.get(id.as_str()).cloned().unwrap_or_default(),
+                "partial_tests": partial_by_claim.get(id.as_str()).cloned().unwrap_or_default(),
+            })
         })
         .collect();
     let without: Vec<&str> = claim_list
@@ -176,12 +219,18 @@ fn build(
         .map(|(id, _)| id.as_str())
         .filter(|id| !by_claim.contains_key(id))
         .collect();
+    let not_covered: Vec<&str> = claim_list
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !covered.contains(id))
+        .collect();
     Ok(json!({
         "run": run,
         "claims": claims_out,
         "tests": tests,
         "tests_without_claims": unmapped,
         "claims_without_tests": without,
+        "claims_not_covered": not_covered,
     }))
 }
 
@@ -225,6 +274,59 @@ mod tests {
         );
         assert_eq!(index["claims_without_tests"], json!(["D6"]));
         assert_eq!(index["tests_without_claims"], json!(["other"]));
+    }
+
+    #[test]
+    fn partial_link_never_covers_a_claim() {
+        let claims: toml::Table = r#"
+            [[claim]]
+            id = "M1"
+            text = "caps stop runs"
+            [[claim]]
+            id = "M5"
+            text = "caps hold across restarts"
+            [[test]]
+            name = "a"
+            claims = ["M1", "M5"]
+            partial = ["M5"]
+            [[test]]
+            name = "b"
+            claims = ["M1"]
+        "#
+        .parse()
+        .unwrap();
+        let (_, rows) = parse_results(
+            "{\"test\":\"a\",\"status\":\"pass\"}\n{\"test\":\"b\",\"status\":\"skip\"}\n",
+        )
+        .unwrap();
+        let index = build(&claims, &rows, &BTreeMap::new(), Value::Null).unwrap();
+        assert_eq!(index["claims"][0]["covered"], json!(true));
+        assert_eq!(index["claims"][0]["tests"], json!(["a", "b"]));
+        assert_eq!(index["claims"][1]["covered"], json!(false));
+        assert_eq!(index["claims"][1]["tests"], json!([]));
+        assert_eq!(index["claims"][1]["partial_tests"], json!(["a"]));
+        assert_eq!(index["tests"][0]["partial_claims"], json!(["M5"]));
+        assert_eq!(index["claims_without_tests"], json!(["M5"]));
+        assert_eq!(index["claims_not_covered"], json!(["M5"]));
+    }
+
+    #[test]
+    fn skipped_test_never_covers_a_claim() {
+        let claims: toml::Table =
+            "[[claim]]\nid = \"P2\"\ntext = \"t\"\n[[test]]\nname = \"x\"\nclaims = [\"P2\"]\n"
+                .parse()
+                .unwrap();
+        let (_, rows) = parse_results("{\"test\":\"x\",\"status\":\"skip\"}\n").unwrap();
+        let index = build(&claims, &rows, &BTreeMap::new(), Value::Null).unwrap();
+        assert_eq!(index["claims"][0]["covered"], json!(false));
+    }
+
+    #[test]
+    fn refuses_a_partial_claim_the_test_does_not_name() {
+        let claims: toml::Table = "[[claim]]\nid = \"M1\"\ntext = \"t\"\n[[test]]\nname = \"x\"\nclaims = [\"M1\"]\npartial = [\"M5\"]\n"
+            .parse()
+            .unwrap();
+        assert!(build(&claims, &[], &BTreeMap::new(), Value::Null).is_err());
     }
 
     #[test]

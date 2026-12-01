@@ -305,10 +305,12 @@ claims = ["P1"]
 [[test]]
 name = "agents::tracing_writes_a_trace_file"
 claims = ["A10"]
+partial = ["A10"]
 
 [[test]]
 name = "agents::route_policy_sends_to_cloud_when_online"
 claims = ["L2"]
+partial = ["L2"]
 
 [[test]]
 name = "agents::inline_law_is_kept_on_the_built_agent"
@@ -333,10 +335,12 @@ claims = ["D1", "D3", "L1"]
 [[test]]
 name = "spend::run_limit_stops_before_the_call"
 claims = ["M1"]
+partial = ["M1"]
 
 [[test]]
 name = "spend::scope_limit_on_a_shared_ledger_stops_new_runs"
 claims = ["M1", "M4", "M5"]
+partial = ["M1", "M5"]
 
 [[test]]
 name = "spend::run_limit_stops_a_tool_loop_after_real_spend"
@@ -345,10 +349,12 @@ claims = ["M1", "M4"]
 [[test]]
 name = "spend::call_limit_pauses_a_call_whose_estimate_is_over_it"
 claims = ["M1", "M2", "M4"]
+partial = ["M2"]
 
 [[test]]
 name = "spend::user_limit_stops_the_next_run_after_real_spend"
 claims = ["M4", "M5"]
+partial = ["M5"]
 
 [[test]]
 name = "spend::concurrent_runs_never_share_the_last_room"
@@ -401,14 +407,17 @@ claims = ["A5"]
 [[test]]
 name = "features::trace_sink_never_holds_the_api_key"
 claims = ["P5", "A10"]
+partial = ["A10"]
 
 [[test]]
 name = "features::trace_file_renders_in_terminal_and_html"
 claims = ["A10"]
+partial = ["A10"]
 
 [[test]]
 name = "features::event_sink_sees_the_run"
 claims = ["A10"]
+partial = ["A10"]
 
 [[test]]
 name = "features::persona_file_with_instructions_file_answers"
@@ -449,6 +458,7 @@ claims = ["L1"]
 [[test]]
 name = "offline::private_agent_stays_on_device_without_a_key"
 claims = ["L3"]
+partial = ["L3"]
 
 [[test]]
 name = "offline::local_tool_call_runs_the_tool"
@@ -461,6 +471,7 @@ claims = ["L1"]
 [[test]]
 name = "offline::route_falls_back_to_local_when_offline"
 claims = ["L2"]
+partial = ["L2"]
 
 [[test]]
 name = "offline::offline_routed_run_reports_no_cost"
@@ -477,6 +488,7 @@ claims = ["L1", "A9"]
 [[test]]
 name = "offline::toml_agent_returns_typed_output_on_the_device"
 claims = ["L1", "A2", "L3"]
+partial = ["L3"]
 
 [[test]]
 name = "offline::catalog_model_downloads_and_answers"
@@ -501,6 +513,7 @@ claims = ["A2"]
 [[test]]
 name = "twins::event_sink_sees_the_local_run"
 claims = ["A10"]
+partial = ["A10"]
 
 [[test]]
 name = "twins::closure_tool_runs_on_the_device"
@@ -513,6 +526,7 @@ claims = ["A8"]
 [[test]]
 name = "twins::local_trace_file_and_sink_render"
 claims = ["A10"]
+partial = ["A10"]
 
 [[test]]
 name = "twins::local_graph_stream_sees_both_nodes"
@@ -553,6 +567,7 @@ claims = ["B1"]
 [[test]]
 name = "test_python_run_budget_pauses_after_real_spend"
 claims = ["M14", "B1"]
+partial = ["M14"]
 
 [[test]]
 name = "RealModelTest.kotlinAgentAnswersFromTheRealModel"
@@ -561,6 +576,7 @@ claims = ["B2"]
 [[test]]
 name = "RealModelTest.kotlinRunBudgetPausesAfterRealSpend"
 claims = ["M14", "B2"]
+partial = ["M14"]
 
 [[test]]
 name = "RealModelTests.testSwiftAgentAnswersFromTheRealModel"
@@ -569,6 +585,7 @@ claims = ["B3"]
 [[test]]
 name = "RealModelTests.testSwiftRunBudgetPausesAfterRealSpend"
 claims = ["M14", "B3"]
+partial = ["M14"]
 
 [[test]]
 name = "cargo xtask run-examples troupekit/kill_resume"
@@ -589,14 +606,17 @@ claims = ["D3", "D1"]
 [[test]]
 name = "cargo xtask run-examples troupekit/course_spend_cap"
 claims = ["M1", "M2"]
+partial = ["M2"]
 
 [[test]]
 name = "cargo xtask run-examples troupekit/course_shared_budget"
 claims = ["M5", "M6"]
+partial = ["M5", "M6"]
 
 [[test]]
 name = "cargo xtask run-examples troupekit/course_app_team"
 claims = ["M6"]
+partial = ["M6"]
 
 [[test]]
 name = "cargo xtask run-examples troupekit/hello"
@@ -653,3 +673,4 @@ claims = ["B6"]
 [[test]]
 name = "durability::normal_durability_keeps_every_commit_through_a_kill"
 claims = ["D6"]
+partial = ["D6"]
