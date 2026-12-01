@@ -61,12 +61,17 @@ impl BuiltAgent {
         }
         let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
         run.tighten(&current);
-        match run.state().clone() {
-            RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output).text)),
-            RunState::Failed { error } => {
+        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        match settled {
+            Some(RunState::Done { output }) => {
+                return Ok(Progress::Done(outcome(&run, output).text))
+            }
+            Some(RunState::Failed { error }) => {
                 return Err(KitError::failed(run_id, error, run.host_failed()))
             }
-            RunState::Paused { reason, .. } => return Err(KitError::Paused { run_id, reason }),
+            Some(RunState::Paused { reason, .. }) => {
+                return Err(KitError::Paused { run_id, reason })
+            }
             _ => {}
         }
         self.refuse_exhausted(&run)?;
