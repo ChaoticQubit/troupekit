@@ -27,13 +27,20 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         .map_err(|e| format!("recordings-index: {claims}: {e}"))?;
     let mut rows = Vec::new();
     let mut run = Map::new();
+    let mut missing = Vec::new();
     for file in results {
+        if !Path::new(file).is_file() {
+            eprintln!("recordings-index: {file} is missing, its job left no results");
+            missing.push(file.clone());
+            continue;
+        }
         let (meta, found) = parse_results(&read(Path::new(file))?)
             .map_err(|e| format!("recordings-index: {file}: {e}"))?;
         run.extend(meta);
         rows.extend(found);
     }
     let videos = list_videos(Path::new(videos))?;
+    run.insert("missing_results".into(), json!(missing));
     let index = build(&claims, &rows, &videos, Value::Object(run))?;
     let text = serde_json::to_string_pretty(&index).expect("index serializes");
     std::fs::write(out, text).map_err(|e| format!("recordings-index: {out}: {e}"))?;

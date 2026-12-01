@@ -18,6 +18,7 @@ pub mod fetch_llama;
 pub mod fetch_test_model;
 pub mod kiri;
 pub mod record;
+pub mod record_device;
 pub mod recordings_index;
 pub mod no_warnings;
 pub mod release_push;
@@ -41,6 +42,7 @@ pub const USAGE: &str = "repository and CI commands:
   kiri <command> [args...]          runs a command in the test container
   record <out> <name> -- <cmd...>   one test in a terminal recording
   record-each <out> cargo|pytest -- <args...>   each test in its own recording
+  record-device <out> ios <udid>|android <adb> <test...>   each device test on screen video
   recordings-index <claims> <videos> <out.json> <results...>   video to test to claim index
   build-aar [--check] [--emulator]  Android AAR
   build-xcframework [--check]       Swift XCFramework
@@ -66,6 +68,7 @@ pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
         "kiri" => kiri::main(args),
         "record" => record::main(args),
         "record-each" => record::each(args),
+        "record-device" => record_device::main(args),
         "exit-code" => record::exit_code(args),
         "recordings-index" => recordings_index::main(args),
         "build-aar" => build_aar::main(args),

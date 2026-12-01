@@ -131,7 +131,13 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         }
         return Ok(failed);
     }
+    if let [flag, one] = args {
+        if flag == "--one" {
+            return run_single(&root, one);
+        }
+    }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
+    let record_dir = std::env::var_os("E2E_RECORD_DIR").map(std::path::PathBuf::from);
     for &(krate, name, features, need, rest) in TABLE {
         let mode = if matches!(need, "anthropic" | "openai") {
             "online"
@@ -144,7 +150,11 @@ pub fn main(args: &[String]) -> Result<u8, String> {
             continue;
         }
         let start = Instant::now();
-        let passed = state == Ready::Yes && run_one(&root, krate, name, features, need, rest);
+        let passed = state == Ready::Yes
+            && match &record_dir {
+                Some(dir) => recorded(dir, krate, name)?,
+                None => run_one(&root, krate, name, features, need, rest),
+            };
         let status = if passed { "pass" } else { "fail" };
         if !passed {
             failed = 1;
@@ -161,6 +171,38 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         println!("{status} example {krate}/{name}");
     }
     Ok(failed)
+}
+
+/// Runs `--one <crate>/<name>`: that table row alone, with no results
+/// row. Input: the root and the row key. Output: 0 on pass, 1 on fail.
+fn run_single(root: &Path, one: &str) -> Result<u8, String> {
+    let (krate, name) = one
+        .split_once('/')
+        .ok_or_else(|| format!("run-examples --one <crate>/<name>, got {one}"))?;
+    let &(krate, name, features, need, rest) = TABLE
+        .iter()
+        .find(|row| row.0 == krate && row.1 == name)
+        .ok_or_else(|| format!("run-examples: {one} is not in the table"))?;
+    Ok(if run_one(root, krate, name, features, need, rest) {
+        0
+    } else {
+        1
+    })
+}
+
+/// Runs one row inside a terminal recording in `dir`, by running this
+/// program with `--one`. The video is named after the row's results test
+/// name. Input: dir, crate, example. Output: whether the row passed.
+fn recorded(dir: &Path, krate: &str, name: &str) -> Result<bool, String> {
+    let me = std::env::current_exe().map_err(|e| format!("run-examples: own path: {e}"))?;
+    let command = [
+        me.to_string_lossy().into_owned(),
+        "run-examples".into(),
+        "--one".into(),
+        format!("{krate}/{name}"),
+    ];
+    let test = format!("cargo xtask run-examples {krate}/{name}");
+    Ok(super::record::record(dir, &test, &command)? == 0)
 }
 
 /// Every example on disk as "crate|name". Input: the repository root.
