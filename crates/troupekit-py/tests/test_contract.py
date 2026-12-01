@@ -1039,6 +1039,180 @@ def test_graph_fork_is_listed_in_forks(tmp_path):
     assert "DRAFT:n5" in with_deadline(lambda: graph.resume(child))
 
 
+def test_delegates_coworker_answers():
+    """A coworker behind `delegate_work` answers the task it was handed.
+
+    Input: leader delegating to `checker`, coworkers `researcher` and
+    `checker`. Output: passes when the leader answers, one member run is
+    listed, checker saw the task and researcher was never called.
+    """
+    researcher = ScriptedModel(["Found it."])
+    checker = ScriptedModel(["Facts hold."])
+    lead = ScriptedModel(
+        [
+            tool_reply("delegate_work", {"coworker": "checker", "task": "check facts"}),
+            answer_reply("Checked."),
+        ]
+    )
+    agent = named("lead", lead).delegates([named("researcher", researcher), named("checker", checker)])
+    result = with_deadline(lambda: agent.build().run_outcome("Go"))
+    assert result.text == "Checked."
+    assert len(result.member_runs) == 1
+    assert "check facts" in "\n".join(checker.requests)
+    assert researcher.requests == []
+
+
+class PickTool(troupekit.HostTool):
+    """Reads `upper` and `count`, either may be null, and joins them with `|`.
+
+    Input: none. Output: the joined text.
+    """
+
+    def name(self):
+        """Returns the node name. Input: none. Output: `pick`."""
+        return "pick"
+
+    def description(self):
+        """Returns the description. Input: none. Output: one sentence."""
+        return "Joins the branches that arrived."
+
+    def schema_json(self):
+        """Returns two nullable string arguments. Input: none. Output: JSON text."""
+        either = {"type": ["string", "null"]}
+        properties = {"upper": either, "count": either}
+        return json.dumps({"type": "object", "properties": properties, "required": ["upper", "count"]})
+
+    def call(self, args_json):
+        """Joins the arrived branches. Input: JSON text. Output: the text."""
+        args = json.loads(args_json)
+        return f"{args.get('upper') or ''}|{args.get('count') or ''}"
+
+
+class GlueTool(troupekit.HostTool):
+    """Reads the list a reducing join `both` wrote and joins it with `+`.
+
+    Input: none. Output: the joined text.
+    """
+
+    def name(self):
+        """Returns the node name. Input: none. Output: `glue`."""
+        return "glue"
+
+    def description(self):
+        """Returns the description. Input: none. Output: one sentence."""
+        return "Joins the reduced list."
+
+    def schema_json(self):
+        """Returns one string-list argument. Input: none. Output: JSON text."""
+        both = {"type": "array", "items": {"type": "string"}}
+        return json.dumps({"type": "object", "properties": {"both": both}, "required": ["both"]})
+
+    def call(self, args_json):
+        """Joins the list. Input: JSON text. Output: the text."""
+        return "+".join(json.loads(args_json)["both"])
+
+
+def branches(second):
+    """Builds writer fanned out into `upper` and a lower-casing `second`.
+
+    Input: the second branch's node name. Output: the unbuilt `GraphBuilder`.
+    """
+    writer = named("writer", ScriptedModel(["draft"]))
+    return (
+        troupekit.GraphBuilder("fan")
+        .agent("writer", writer)
+        .step("upper", CombineTool("upper", ["writer"], lambda w: w.upper()))
+        .step(second, CombineTool(second, ["writer"], lambda w: w.lower()))
+        .parallel("writer", ["upper", second])
+    )
+
+
+def test_join_any_takes_first_branch():
+    """An any-join passes on the first branch to arrive.
+
+    Input: writer fanned into `upper` and `count`, any-join into `pick`.
+    Output: passes when the output holds the upper branch.
+    """
+    graph = (
+        branches("count")
+        .step("pick", PickTool())
+        .join_any("first", ["upper", "count"])
+        .edge("first", "pick")
+    )
+    assert "DRAFT|" in with_deadline(lambda: graph.build().run("go"))
+
+
+def test_reducer_appends_branch_outputs():
+    """An append reducer gives the next node the branch outputs in order.
+
+    Input: writer fanned into `upper` and `lower`, joined with `Append`.
+    Output: passes when the output is both, upper first.
+    """
+    graph = (
+        branches("lower")
+        .step("glue", GlueTool())
+        .join("both", ["upper", "lower"])
+        .reducer("both", troupekit.Reducer.Append)
+        .edge("both", "glue")
+    )
+    assert "DRAFT+draft" in with_deadline(lambda: graph.build().run("go"))
+
+
+def test_continue_from_runs_from_message(tmp_path):
+    """`continue_from` runs a new run from a kept message, with or without input.
+
+    Input: one SQLite run, continued at message 1 with no input and with
+    one. Output: passes when each continuation answers, the input reaches
+    the model and a cut after the answer is refused.
+    """
+    model = ScriptedModel(["hello", "second", "third"])
+    agent = named("helper", model).sqlite(str(tmp_path / "runs.db")).build()
+    first = with_deadline(lambda: agent.run_outcome("hi"))
+    again = with_deadline(lambda: agent.continue_from(first.run_id, 1, ""))
+    assert again.run_id != first.run_id
+    assert again.text == "second"
+    asked = with_deadline(lambda: agent.continue_from(first.run_id, 1, "and again"))
+    assert asked.text == "third"
+    assert "and again" in model.requests[-1]
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        agent.continue_from(first.run_id, 2, "x")
+    assert "user or tool message" in excinfo.value.message
+
+
+def test_replay_from_reruns_node():
+    """`replay_from` forks a graph run before a node so it runs again.
+
+    Input: the parallel graph, replayed from `report`, then from its first
+    node. Output: passes when the replay resumes to the same output and
+    the first node is `Config`.
+    """
+    graph = parallel_graph().build()
+    result = with_deadline(lambda: graph.run_result("go"))
+    child = graph.replay_from(result.run_id, "report")
+    assert child != result.run_id
+    assert "DRAFT:n5" in with_deadline(lambda: graph.resume(child))
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        graph.replay_from(result.run_id, "writer")
+    assert code_of(excinfo) == CODES["Config"]
+
+
+def test_update_state_refuses_finished_run():
+    """`update_state` refuses a finished run and text that is not JSON.
+
+    Input: one finished graph run. Output: passes when the finished run is
+    `Graph` and bad JSON is `InvalidArgument` without echoing it.
+    """
+    graph = parallel_graph().build()
+    result = with_deadline(lambda: graph.run_result("go"))
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        graph.update_state(result.run_id, "upper", '"EDITED"')
+    assert code_of(excinfo) == CODES["Graph"]
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        graph.update_state(result.run_id, "upper", "{not json sk-update-state-0001")
+    assert code_of(excinfo) == CODES["InvalidArgument"]
+    assert "sk-update-state-0001" not in excinfo.value.message
+
+
 def test_every_case_is_implemented():
     """Every contract case name has a test in this runner.
 

@@ -22,6 +22,7 @@ import dev.troupekit.HttpSink
 import dev.troupekit.KnowledgeConfig
 import dev.troupekit.MemoryConfig
 import dev.troupekit.Progress
+import dev.troupekit.Reducer
 import dev.troupekit.RunStream
 import dev.troupekit.RuntimeSettings
 import dev.troupekit.TeamMode
@@ -420,6 +421,55 @@ fun parallelGraph(): GraphBuilder =
         .parallel("writer", listOf("upper", "count"))
         .join("both", listOf("upper", "count"))
         .edge("both", "report")
+
+/**
+ * Reads `upper` and `count`, either may be null, and joins them with `|`.
+ * Input: none. Output: the joined text; a null branch reads as "".
+ * The step after an any-join, whose dropped branch reads as null.
+ */
+class PickTool : HostTool {
+    override fun name(): String = "pick"
+
+    override fun description(): String = "Joins the branches that arrived."
+
+    override fun schemaJson(): String =
+        """{"properties":{"count":{"type":["string","null"]},"upper":{"type":["string","null"]}},""" +
+            """"required":["upper","count"],"type":"object"}"""
+
+    override fun call(argsJson: String): String =
+        "${stringField(argsJson, "upper")}|${stringField(argsJson, "count")}"
+}
+
+/**
+ * Reads the list a reducing join `both` wrote and joins it with `+`.
+ * Input: none. Output: the joined text.
+ * The list holds plain strings, so a string match reads it.
+ */
+class GlueTool : HostTool {
+    override fun name(): String = "glue"
+
+    override fun description(): String = "Joins the reduced list."
+
+    override fun schemaJson(): String =
+        """{"properties":{"both":{"items":{"type":"string"},"type":"array"}},"required":["both"],"type":"object"}"""
+
+    override fun call(argsJson: String): String {
+        val list = Regex("\"both\"\\s*:\\s*\\[([^\\]]*)\\]").find(argsJson)?.groupValues?.get(1) ?: ""
+        return Regex("\"((?:[^\"\\\\]|\\\\.)*)\"").findAll(list).joinToString("+") { it.groupValues[1] }
+    }
+}
+
+/**
+ * Builds writer fanned out into `upper` and a lower-casing `second`.
+ * Input: the second branch's node name. Output: the unbuilt `GraphBuilder`.
+ * Same graph as the other runners' `branches`.
+ */
+fun branches(second: String): GraphBuilder =
+    GraphBuilder("fan")
+        .agent("writer", named("writer", ScriptedModel(listOf("draft"))))
+        .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+        .step(second, CombineTool(second, listOf("writer")) { it[0].lowercase() })
+        .parallel("writer", listOf("upper", second))
 
 /**
  * Runs `body` and returns its `TroupekitException.Failure`.
@@ -841,6 +891,83 @@ abstract class ContractCases {
         assertEquals(listOf(ForkLink(child, result.runId, step)), graph.forks(result.runId))
         val replayed = graph.resume(child)
         assertTrue(replayed, replayed.contains("DRAFT:n5"))
+    }
+
+    @Test
+    fun test_delegates_coworker_answers() = runBlocking<Unit> {
+        val researcher = ScriptedModel(listOf("Found it."))
+        val checker = ScriptedModel(listOf("Facts hold."))
+        val lead = ScriptedModel(
+            listOf(
+                toolReply("delegate_work", mapOf("coworker" to "checker", "task" to "check facts")),
+                answerReply("Checked."),
+            ),
+        )
+        val agent = named("lead", lead)
+            .delegates(listOf(named("researcher", researcher), named("checker", checker)))
+        val result = agent.build().runOutcome("Go")
+        assertEquals("Checked.", result.text)
+        assertEquals(1, result.memberRuns.size)
+        assertTrue(checker.requests.joinToString("\n").contains("check facts"))
+        assertEquals(0, researcher.requests.size)
+    }
+
+    @Test
+    fun test_join_any_takes_first_branch() = runBlocking<Unit> {
+        val graph = branches("count").step("pick", PickTool())
+            .joinAny("first", listOf("upper", "count")).edge("first", "pick")
+        val output = graph.build().run("go")
+        assertTrue(output, output.contains("DRAFT|"))
+    }
+
+    @Test
+    fun test_reducer_appends_branch_outputs() = runBlocking<Unit> {
+        val graph = branches("lower").step("glue", GlueTool())
+            .join("both", listOf("upper", "lower")).reducer("both", Reducer.APPEND)
+            .edge("both", "glue")
+        val output = graph.build().run("go")
+        assertTrue(output, output.contains("DRAFT+draft"))
+    }
+
+    @Test
+    fun test_continue_from_runs_from_message() = runBlocking<Unit> {
+        val database = File(scratch(), "runs.db").path
+        val model = ScriptedModel(listOf("hello", "second", "third"))
+        val agent = named("helper", model).sqlite(database).build()
+        val first = agent.runOutcome("hi")
+        val again = agent.continueFrom(first.runId, 1uL, "")
+        assertNotEquals(first.runId, again.runId)
+        assertEquals("second", again.text)
+        val asked = agent.continueFrom(first.runId, 1uL, "and again")
+        assertEquals("third", asked.text)
+        assertTrue(model.requests.last().contains("and again"))
+        val cut = expectFailure { agent.continueFrom(first.runId, 2uL, "x") }
+        assertTrue(cut.detail, cut.detail.contains("user or tool message"))
+    }
+
+    @Test
+    fun test_replay_from_reruns_node() = runBlocking<Unit> {
+        val graph = parallelGraph().build()
+        val result = graph.runResult("go")
+        val child = graph.replayFrom(result.runId, "report")
+        assertNotEquals(result.runId, child)
+        val replayed = graph.resume(child)
+        assertTrue(replayed, replayed.contains("DRAFT:n5"))
+        val first = expectFailure { graph.replayFrom(result.runId, "writer") }
+        assertEquals(CODES["Config"], first.code)
+    }
+
+    @Test
+    fun test_update_state_refuses_finished_run() = runBlocking<Unit> {
+        val graph = parallelGraph().build()
+        val result = graph.runResult("go")
+        val finished = expectFailure { graph.updateState(result.runId, "upper", "\"EDITED\"") }
+        assertEquals(CODES["Graph"], finished.code)
+        val bad = expectFailure {
+            graph.updateState(result.runId, "upper", "{not json sk-update-state-0001")
+        }
+        assertEquals(CODES["InvalidArgument"], bad.code)
+        assertFalse(bad.detail, bad.detail.contains("sk-update-state-0001"))
     }
 
     @Test

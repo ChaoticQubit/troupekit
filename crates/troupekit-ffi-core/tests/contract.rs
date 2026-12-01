@@ -3,12 +3,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_ffi_core::{
-    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, FfiTeamMode, GraphBuilder,
-    HostError, HostHeader, HostHttpRequest, HostModel, HostModelCaps, HostReply, HostRequest,
-    HostTool, HostTransport, HttpSink, TokenSink,
+    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, FfiReducer, FfiTeamMode,
+    GraphBuilder, HostError, HostHeader, HostHttpRequest, HostModel, HostModelCaps, HostReply,
+    HostRequest, HostTool, HostTransport, HttpSink, TokenSink,
 };
 
-const CASES: [&str; 34] = [
+const CASES: [&str; 40] = [
     "version_matches_core",
     "missing_model_is_config_error",
     "missing_key_names_env_not_value",
@@ -43,6 +43,12 @@ const CASES: [&str; 34] = [
     "parallel_join_runs_both_branches",
     "agent_fork_resumes_from_step",
     "graph_fork_is_listed_in_forks",
+    "delegates_coworker_answers",
+    "join_any_takes_first_branch",
+    "reducer_appends_branch_outputs",
+    "continue_from_runs_from_message",
+    "replay_from_reruns_node",
+    "update_state_refuses_finished_run",
 ];
 
 #[test]
@@ -1179,4 +1185,225 @@ async fn graph_fork_is_listed_in_forks() {
     let result = handle.run_result("go".into()).await.unwrap();
     let links = handle.forks(result.run_id).await.unwrap();
     assert!(links.is_empty());
+}
+
+#[tokio::test]
+async fn delegates_coworker_answers() {
+    let (researcher, checker) = (says("Found it."), says("Facts hold."));
+    let lead = model(
+        vec![
+            call(
+                "delegate_work",
+                r#"{"coworker": "checker", "task": "check facts"}"#,
+            ),
+            answer("Checked."),
+        ],
+        "",
+    );
+    let handle = named("lead", lead)
+        .delegates(vec![
+            named("researcher", researcher.clone()),
+            named("checker", checker.clone()),
+        ])
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_outcome("Go".into()).await.unwrap();
+    assert_eq!(result.text, "Checked.");
+    assert_eq!(result.member_runs.len(), 1, "{:?}", result.member_runs);
+    assert!(texts_of(&checker).contains("check facts"));
+    assert!(researcher.seen.lock().unwrap().is_empty());
+}
+
+/// A step tool that reads `upper` and `count`, either of which may be
+/// null when an any-join dropped its branch, and joins them with `|`.
+struct Pick;
+
+impl HostTool for Pick {
+    fn name(&self) -> String {
+        "pick".into()
+    }
+
+    fn description(&self) -> String {
+        "Joins the branches that arrived.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        let either = serde_json::json!({"type": ["string", "null"]});
+        serde_json::json!({
+            "type": "object",
+            "properties": {"upper": either, "count": either},
+            "required": ["upper", "count"],
+        })
+        .to_string()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let text = |key: &str| args[key].as_str().unwrap_or("").to_string();
+        Ok(format!("{}|{}", text("upper"), text("count")))
+    }
+}
+
+/// A step tool that reads the list a reducing join `both` wrote and
+/// joins it with `+`.
+struct Glue;
+
+impl HostTool for Glue {
+    fn name(&self) -> String {
+        "glue".into()
+    }
+
+    fn description(&self) -> String {
+        "Joins the reduced list.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        r#"{"type":"object","properties":{"both":{"type":"array","items":{"type":"string"}}},"required":["both"]}"#.into()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let parts: Vec<&str> = args["both"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        Ok(parts.join("+"))
+    }
+}
+
+fn branches(to: [&'static str; 2]) -> Arc<GraphBuilder> {
+    GraphBuilder::new("fan".into())
+        .agent("writer".into(), named("writer", says("draft")))
+        .step(
+            "upper".into(),
+            Arc::new(Combine {
+                name: "upper",
+                feeds: &["writer"],
+                combine: |v| v[0].to_uppercase(),
+            }),
+        )
+        .step(
+            to[1].into(),
+            Arc::new(Combine {
+                name: to[1],
+                feeds: &["writer"],
+                combine: |v| v[0].to_lowercase(),
+            }),
+        )
+        .parallel("writer".into(), vec![to[0].into(), to[1].into()])
+}
+
+#[tokio::test]
+async fn join_any_takes_first_branch() {
+    let handle = branches(["upper", "count"])
+        .step("pick".into(), Arc::new(Pick))
+        .join_any("first".into(), vec!["upper".into(), "count".into()])
+        .edge("first".into(), "pick".into())
+        .build()
+        .await
+        .unwrap();
+    let output = handle.run("go".into()).await.unwrap();
+    assert!(output.contains("DRAFT|"), "{output}");
+}
+
+#[tokio::test]
+async fn reducer_appends_branch_outputs() {
+    let handle = branches(["upper", "lower"])
+        .step("glue".into(), Arc::new(Glue))
+        .join("both".into(), vec!["upper".into(), "lower".into()])
+        .reducer("both".into(), FfiReducer::Append)
+        .edge("both".into(), "glue".into())
+        .build()
+        .await
+        .unwrap();
+    let output = handle.run("go".into()).await.unwrap();
+    assert!(output.contains("DRAFT+draft"), "{output}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn continue_from_runs_from_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let scripted = model(
+        vec![(Vec::new(), "hello".into()), (Vec::new(), "second".into())],
+        "third",
+    );
+    let handle = agent(scripted.clone())
+        .sqlite(sqlite_path(&dir, "runs.db"))
+        .build()
+        .await
+        .unwrap();
+    let first = handle.run_outcome("hi".into()).await.unwrap();
+    let again = handle
+        .continue_from(first.run_id.clone(), 1, String::new())
+        .await
+        .unwrap();
+    assert_ne!(again.run_id, first.run_id);
+    assert_eq!(again.text, "second");
+    let asked = handle
+        .continue_from(first.run_id.clone(), 1, "and again".into())
+        .await
+        .unwrap();
+    assert_eq!(asked.text, "third");
+    assert!(texts_of(&scripted).contains("and again"));
+    let cut = handle
+        .continue_from(first.run_id, 2, "x".into())
+        .await
+        .unwrap_err();
+    assert!(
+        cut.message.contains("user or tool message"),
+        "{}",
+        cut.message
+    );
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn continue_from_runs_from_message() {
+    let handle = agent(says("hello")).build().await.unwrap();
+    let first = handle.run_outcome("hi".into()).await.unwrap();
+    let err = handle
+        .continue_from(first.run_id, 1, String::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Config);
+}
+
+#[tokio::test]
+async fn replay_from_reruns_node() {
+    let handle = parallel_graph().build().await.unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let child = handle
+        .replay_from(result.run_id.clone(), "report".into())
+        .await
+        .unwrap();
+    assert_ne!(child, result.run_id);
+    let replayed = handle.resume(child.clone()).await.unwrap();
+    assert!(replayed.contains("DRAFT:n5"), "{replayed}");
+    let first = handle
+        .replay_from(result.run_id, "writer".into())
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, ErrorCode::Config);
+}
+
+#[tokio::test]
+async fn update_state_refuses_finished_run() {
+    let handle = parallel_graph().build().await.unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let finished = handle
+        .update_state(result.run_id.clone(), "upper".into(), r#""EDITED""#.into())
+        .await
+        .unwrap_err();
+    assert_eq!(finished.code, ErrorCode::Graph);
+    let secret = "{not json sk-update-state-0001";
+    let bad = handle
+        .update_state(result.run_id, "upper".into(), secret.into())
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidArgument);
+    assert!(!bad.message.contains("sk-update-state-0001"));
 }
