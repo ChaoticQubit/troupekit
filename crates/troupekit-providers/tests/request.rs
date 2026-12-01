@@ -50,7 +50,14 @@ fn with_url_media(media_type: &str) -> CompletionRequest {
 
 #[test]
 fn a_url_media_part_must_be_an_image() {
-    for refused in ["video/mp4", "application/pdf", "audio/mpeg", "", "imagex/png", "image"] {
+    for refused in [
+        "video/mp4",
+        "application/pdf",
+        "audio/mpeg",
+        "",
+        "imagex/png",
+        "image",
+    ] {
         assert_eq!(
             with_url_media(refused).validate().unwrap_err().kind,
             ProviderErrorKind::BadRequest,
