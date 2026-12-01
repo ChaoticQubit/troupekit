@@ -61,11 +61,11 @@ fn read(path: &Path) -> Result<String, String> {
 /// `results`) or JSON lines of rows. Output: the run fields and the rows.
 fn parse_results(text: &str) -> Result<(Map<String, Value>, Vec<Value>), String> {
     if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(text) {
-        let rows = match obj.remove("results") {
-            Some(Value::Array(rows)) => rows,
-            _ => return Err("an object without a results array".into()),
-        };
-        return Ok((obj, rows));
+        match obj.remove("results") {
+            Some(Value::Array(rows)) => return Ok((obj, rows)),
+            Some(_) => return Err("a results field that is not an array".into()),
+            None => {}
+        }
     }
     let rows = text
         .lines()
@@ -336,6 +336,13 @@ mod tests {
                 .parse()
                 .unwrap();
         assert!(build(&claims, &[], &BTreeMap::new(), Value::Null).is_err());
+    }
+
+    #[test]
+    fn reads_a_one_row_json_lines_file() {
+        let (run, rows) = parse_results("{\"test\":\"a\",\"status\":\"pass\"}\n").unwrap();
+        assert!(run.is_empty());
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

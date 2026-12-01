@@ -92,7 +92,7 @@ impl Body for Tee {
     }
 }
 
-/// One recorded reply: its HTTP status and its body, filled as it streams.
+/// One reply the recorder saw: its HTTP status and the body bytes so far.
 type Reply = (u16, Arc<Mutex<Vec<u8>>>);
 
 /// The real reqwest transport with a recorder around it: every reply

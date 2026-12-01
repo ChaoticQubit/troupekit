@@ -71,6 +71,10 @@ fn file(out: &Path, stem: &str, ext: &str) -> PathBuf {
     out.join(format!("{stem}.{ext}"))
 }
 
+/// Builds the command that runs one listed test. Input: the test name.
+/// Output: the program and its arguments.
+type Runner<'a> = Box<dyn Fn(&str) -> Vec<String> + 'a>;
+
 /// Records `command` as `<out>/<slug(name)>.cast`, renders the GIF and,
 /// with ffmpeg, the MP4. When the recorder itself fails the command runs
 /// once more without it, so a broken recorder never hides a test result;
@@ -177,9 +181,6 @@ pub fn exit_code(args: &[String]) -> Result<u8, String> {
     std::fs::write(file, code.to_string()).map_err(|e| format!("exit-code: {file}: {e}"))?;
     Ok(code)
 }
-
-/// Builds the command line that runs one test by name.
-type Runner<'a> = Box<dyn Fn(&str) -> Vec<String> + 'a>;
 
 /// Runs `record-each`. Input: out dir, kind, `--`, the kind's args.
 /// Output: 0 when every test passed, else 1.
