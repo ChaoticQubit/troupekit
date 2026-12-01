@@ -15,5 +15,8 @@ mod route_flow;
 mod kill_model_call;
 #[cfg(feature = "knowledge")]
 mod offline;
+#[cfg(feature = "sqlite")]
+mod parallel_kill;
 #[cfg(feature = "knowledge")]
 mod support;
+mod teams;

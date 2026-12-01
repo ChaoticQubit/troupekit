@@ -4,9 +4,12 @@
 )]
 
 mod agent;
+mod agent_history;
 mod built;
 mod error;
+mod flow;
 mod graph;
+mod history;
 #[cfg(feature = "knowledge")]
 pub mod knowledge;
 mod laws;
@@ -15,7 +18,9 @@ mod memory;
 mod model;
 mod output;
 mod route;
+mod patterns;
 mod storage;
+mod team_agent;
 mod tool;
 mod trace;
 
@@ -27,6 +32,7 @@ pub use built::{
     BuiltAgent, Input, Progress, RunOutcome, RunStream, StreamSettings, MAX_STEPS_PER_WINDOW,
 };
 pub use error::KitError;
+pub use flow::Trigger;
 pub use graph::{BuiltGraph, Graph, GraphReport};
 #[cfg(feature = "knowledge")]
 pub use knowledge::Knowledge;
@@ -36,6 +42,7 @@ pub use memory::AgentMemory;
 pub use output::{IntoToolOutput, Json};
 pub use storage::Storage;
 pub use tool::{tool, AsTool};
+pub use troupekit_graph::Reducer;
 pub use troupekit_macros::{agent, tool};
 pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
 

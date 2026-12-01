@@ -214,7 +214,7 @@ impl Workflow {
         validate(&wrapped, &serde_json::json!({key: value}))
     }
 
-    fn check_graph(&self) -> Result<(), (String, String)> {
+    pub(crate) fn check_graph(&self) -> Result<(), (String, String)> {
         let nf = |id: &str, m: String| (format!("nodes.{id}"), m);
         if self.node(&self.start).is_none() {
             return Err(("start".into(), format!("unknown node `{}`", self.start)));

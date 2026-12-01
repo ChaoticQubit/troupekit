@@ -173,7 +173,7 @@ async fn state_above_the_setting_is_rejected() {
     };
     let err = s.save(big).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_state_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_state_bytes")),
         "{err:?}"
     );
     assert!(s.latest(run).await.unwrap().is_none());
@@ -194,7 +194,7 @@ async fn history_above_the_setting_is_rejected() {
     save_steps(&s, run, 0..=2).await;
     let err = s.history(run).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_history_steps")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_history_steps")),
         "{err:?}"
     );
     s.prune(run, 2).await.unwrap();
@@ -215,6 +215,20 @@ async fn history_above_the_byte_setting_is_rejected() {
     );
     s.prune(run, 2).await.unwrap();
     assert_eq!(s.history(run).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn at_reads_one_step_past_the_history_cap() {
+    let t = temp();
+    let s = t.with(|b| b.max_history_steps(2)).await;
+    let run = RunId::new();
+    save_steps(&s, run, 0..=3).await;
+    assert!(s.history(run).await.is_err(), "the history is above the cap");
+    let one = s.at(run, 1).await.unwrap().expect("step 1 is kept");
+    assert_eq!(one.step, 1);
+    assert_eq!(one.run_id, run);
+    assert!(s.at(run, 9).await.unwrap().is_none());
+    assert!(s.at(RunId::new(), 0).await.unwrap().is_none());
 }
 
 use std::sync::Arc;
@@ -429,7 +443,7 @@ async fn blob_above_the_setting_is_rejected() {
     b.put("old", vec![1]).await.unwrap();
     let err = b.put("old", vec![0; 9]).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_blob_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_blob_bytes")),
         "{err:?}"
     );
     assert_eq!(b.get("old").await.unwrap(), vec![1]);
@@ -553,7 +567,7 @@ async fn hostile_names_are_stored_as_plain_data() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 17);
+    assert_eq!(tables, 19);
 }
 
 fn nested(depth: usize) -> serde_json::Value {
@@ -582,7 +596,7 @@ async fn state_too_deep_to_read_back_is_rejected() {
         };
         let err = s.save(deep).await.unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(s.latest(run).await.unwrap(), Some(cp(run, 0)));
@@ -619,7 +633,7 @@ async fn message_too_deep_to_read_back_is_rejected() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(m.read("log").await.unwrap(), vec![first.clone()]);

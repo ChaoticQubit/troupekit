@@ -1,4 +1,4 @@
-use super::{input_state, BuiltGraph, Graph, GraphReport};
+use super::{input_state, start, BuiltGraph, Graph, GraphReport};
 use crate::built::{detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
 use crate::error::KitError;
 use async_trait::async_trait;
@@ -9,7 +9,8 @@ use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::CheckpointStore;
-use troupekit_graph::{Conditions, GraphIo};
+use troupekit_graph::{Conditions, Flow, GraphError, GraphIo};
+use troupekit_trace::TraceSpec;
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
 
 impl Graph {
@@ -40,8 +41,9 @@ impl BuiltGraph {
         let inner = &self.inner;
         let store = self.durable("start")?;
         let state = input_state(&input.into());
-        let run = GraphRun::new(
-            inner.workflow.clone(),
+        let run = start(
+            &inner.workflow,
+            inner.flow.as_ref(),
             state,
             inner.limits.clone(),
             &inner.io,
@@ -61,7 +63,7 @@ impl BuiltGraph {
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
         let deadline_ms = self.inner.io.agent.clock().now_ms().saturating_add(budget_ms);
-        let run = self.load(run_id).await?;
+        let run = self.load("resume_for", run_id).await?;
         let store = self.durable("resume_for")?;
         let graph = self.clone();
         detached(run_id, move |stop| async move {
@@ -121,9 +123,13 @@ impl BuiltGraph {
                     return Err(KitError::failed(run_id, reason, run.host_failed()))
                 }
                 GraphOutcome::Done(state) => {
-                    let output = state
-                        .get(&inner.last)
-                        .expect("a finished chain run wrote its last node");
+                    let Some(output) = inner.lasts.iter().find_map(|l| state.get(l)) else {
+                        assert!(inner.flow.is_some(), "a finished chain run wrote its last node");
+                        return Err(KitError::Failed {
+                            run_id,
+                            reason: "the run ended before its last node: an approval was declined".into(),
+                        });
+                    };
                     return Ok(Progress::Done(text_of(output)));
                 }
             }
@@ -161,8 +167,7 @@ impl BuiltGraph {
             },
         };
         let state = input_state(&input.into());
-        let mut run =
-            GraphRun::new(inner.workflow.clone(), state, inner.limits.clone(), &io).await?;
+        let mut run = start(&inner.workflow, inner.flow.as_ref(), state, inner.limits.clone(), &io).await?;
         let run_id = run.run_id();
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
@@ -177,9 +182,13 @@ impl BuiltGraph {
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
 
-    async fn load(&self, run_id: RunId) -> Result<GraphRun, KitError> {
+    /// Loads run `run_id` for `what` from the kept checkpoints, checks
+    /// this graph's workflow started it and tightens its limits to the
+    /// stricter of the run's and this graph's. Returns the run, or a
+    /// config error naming `what` when there are no kept checkpoints.
+    pub(super) async fn load(&self, what: &str, run_id: RunId) -> Result<GraphRun, KitError> {
         let inner = &self.inner;
-        let store = self.durable("resume_for")?;
+        let store = self.durable(what)?;
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 &inner.owner,
@@ -200,7 +209,7 @@ impl BuiltGraph {
         Ok(run)
     }
 
-    fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
+    pub(super) fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
         match &self.inner.store {
             Some(store) => Ok(store.clone()),
             None => Err(KitError::config(
@@ -235,5 +244,25 @@ impl GraphIo for StreamGraphIo {
 
     fn conditions(&self) -> &Conditions {
         self.graph.inner.io.conditions()
+    }
+
+    async fn persona_trace(&self, name: &str) -> Option<TraceSpec> {
+        self.graph.inner.io.persona_trace(name).await
+    }
+
+    fn agent_arc(&self) -> Option<Arc<dyn AgentIo>> {
+        self.graph.inner.io.agent_arc()
+    }
+
+    fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
+        self.graph.inner.io.checkpoints()
+    }
+
+    fn allow_model(&self, node: &str, persona: &Persona, selector: &str) -> Result<(), String> {
+        self.graph.inner.io.allow_model(node, persona, selector)
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        self.graph.inner.io.flow(name).await
     }
 }

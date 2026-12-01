@@ -1,4 +1,5 @@
 use crate::budget::{self, Limits};
+use crate::delegate::MemberSpend;
 use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
@@ -129,6 +130,8 @@ pub struct AgentRun {
     trace: Option<SavedTrace>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<(RunId, u64)>,
 }
 
 /// Tells serde to leave a zero retry count out of the checkpoint, so a
@@ -194,7 +197,84 @@ impl AgentRun {
             retry_at_ms: None,
             trace: None,
             host_failed: false,
+            parent: None,
         })
+    }
+
+    /// Replaces the id of a run that has not stepped yet, such as a member
+    /// run whose id is derived from the call that started it.
+    /// Returns the run.
+    pub(crate) fn with_run_id(mut self, run_id: RunId) -> AgentRun {
+        assert_eq!(self.steps, 0, "only a fresh run takes a new id");
+        assert_eq!(self.seq, 0, "only a run without events takes a new id");
+        self.run_id = run_id;
+        self
+    }
+
+    /// Copies this run under a new run id: steps and the event sequence
+    /// restart at 0; messages, state, counters and usage are kept; the
+    /// parent is this run at its current step. Tool calls of the copy get
+    /// new idempotency keys, which contain the run id. Returns the copy.
+    pub fn fork(&self) -> AgentRun {
+        let mut child = self.clone();
+        child.run_id = RunId::new();
+        child.steps = 0;
+        child.seq = 0;
+        child.parent = Some((self.run_id, self.steps));
+        assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
+        assert_eq!(child.messages, self.messages, "a fork keeps the conversation");
+        child
+    }
+
+    /// Forks the run saved in `cp`, keeps its first `index` messages, adds
+    /// `input` and leaves the fork ready for a model call. The cut follows
+    /// a user or tool message and keeps every kept tool call's result, so
+    /// it never splits a tool exchange; `input` must be a user message.
+    /// Returns the fork, or `Setup` for a bad cut, `Checkpoint` for a bad cp.
+    pub fn fork_at_message(
+        cp: &Checkpoint,
+        index: usize,
+        input: Option<Message>,
+    ) -> Result<AgentRun, AgentError> {
+        let source = AgentRun::from_checkpoint(cp)?;
+        let bad = |m: &str| Err(AgentError::Setup(format!("fork at message {index}: {m}")));
+        if index == 0 || index > source.messages.len() {
+            let range = format!("index must be 1 to {}", source.messages.len());
+            return bad(&range);
+        }
+        if !matches!(source.messages[index - 1].role, Role::User | Role::Tool) {
+            return bad("the cut must follow a user or tool message");
+        }
+        if input.as_ref().is_some_and(|m| m.role != Role::User) {
+            return bad("input must be a user message");
+        }
+        let kept = &source.messages[..index];
+        let answered: Vec<&str> = kept
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                ContentPart::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some((id, _, _)) = kept.iter().flat_map(|m| m.tool_calls()).find(|(id, _, _)| !answered.contains(id)) {
+            return bad(&format!("tool call `{id}` would lose its result"));
+        }
+        let mut child = source.fork();
+        child.messages.truncate(index);
+        child.messages.extend(input);
+        child.state = RunState::CallModel;
+        child.repaired = false;
+        assert!(child.messages.len() >= index, "the fork keeps the cut");
+        assert!(child.messages.len() <= index + 1, "the fork adds at most one message");
+        Ok(child)
+    }
+
+    /// Returns the run and step this run was forked from, if any.
+    /// A run started with `new` has no parent.
+    /// The parent's checkpoints are never changed by a fork.
+    pub fn parent(&self) -> Option<(RunId, u64)> {
+        self.parent
     }
 
     /// Restores a run from `cp`. Returns `Checkpoint` when the state does
@@ -286,6 +366,12 @@ impl AgentRun {
     /// Compare it with the run budget.
     pub fn usage(&self) -> Usage {
         self.usage
+    }
+
+    /// Returns the limits the run spends under now: the ones it started
+    /// with, tightened by the persona budget, or the ones a resume set.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// Returns how many agent model calls ran.
@@ -684,6 +770,12 @@ impl AgentRun {
             );
         }
         let (run_id, step) = (self.run_id, self.steps);
+        let n = u64::try_from(calls.len()).expect("a step has few tool calls");
+        let share = self
+            .limits
+            .run
+            .map(|cap| cap.saturating_sub(self.usage.cost_usd_micros) / n);
+        let members = MemberSpend::open(run_id, share);
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i);
@@ -709,6 +801,8 @@ impl AgentRun {
             }
         }))
         .await;
+        let member_spend = members.close();
+        self.usage.cost_usd_micros = self.usage.cost_usd_micros.saturating_add(member_spend);
         assert_eq!(outputs.len(), calls.len());
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {

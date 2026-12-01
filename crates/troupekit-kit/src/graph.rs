@@ -1,13 +1,14 @@
 use crate::agent::Agent;
 use crate::built::{detached, Cancel, Discard};
 use crate::error::KitError;
+use crate::flow::{ItemsTool, Part};
 use crate::laws::Laws;
 use crate::storage::Storage;
 use crate::tool::AsTool;
 use crate::trace::root_span;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -23,34 +24,35 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
 use troupekit_core::store::CheckpointStore;
-use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
+use troupekit_graph::{Flow, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use troupekit_trace::Trace;
 
 mod run_api;
 
-const MAX_NODES: usize = 64;
+pub(crate) const MAX_NODES: usize = 64;
 const MAX_GRAPH_RETRIES: u32 = 50;
 const DEFAULT_GRAPH_RETRIES: u32 = 3;
 const RETRY_WAIT_CHUNK_MS: i64 = 300_000;
-const INPUT: &str = "input";
-const END: &str = "end";
+pub(crate) const INPUT: &str = "input";
+pub(crate) const END: &str = "end";
 
 #[derive(Clone)]
-enum Node {
+pub(crate) enum Node {
     Agent(Box<Agent>),
     Step(Arc<dyn Tool>),
 }
 
-/// Builds a pipeline of agents and tool fns that run one after another.
-/// Each node reads the output of the node before it, the first reads the
-/// input; the last node's output is the answer. Fan-out, routers and
-/// human nodes stay in workflow TOML.
+/// Builds a pipeline of agents and tool fns that run one after another,
+/// or a flow once `parallel` and `join` add branches. Each node reads the
+/// output of the nodes that feed it, the first reads the input; the last
+/// node's output is the answer. Routers stay in workflow TOML.
 #[derive(Clone)]
 pub struct Graph {
-    name: String,
-    nodes: Vec<(String, Node)>,
-    edges: Vec<(String, String)>,
+    pub(crate) name: String,
+    pub(crate) nodes: Vec<(String, Node)>,
+    pub(crate) edges: Vec<(String, String)>,
+    pub(crate) parts: Vec<Part>,
     storage: Storage,
     limits: Limits,
     ledger: Option<Arc<dyn UsageLedger>>,
@@ -73,6 +75,7 @@ impl Graph {
             name: name.into(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            parts: Vec::new(),
             storage: Storage::memory(),
             limits: Limits::default(),
             ledger: None,
@@ -230,10 +233,39 @@ impl Graph {
                 self.retries
             )));
         }
-        let order = self.chain().map_err(fail)?;
+        let (order, reads, lasts, topo) = if self.parts.is_empty() {
+            let order = self.chain().map_err(fail)?;
+            let reads: BTreeMap<String, Vec<String>> = (0..order.len())
+                .map(|i| (order[i].clone(), vec![feeder(&order, i).to_string()]))
+                .collect();
+            let last = order.last().expect("chain has a node").clone();
+            (order, reads, vec![last], None)
+        } else {
+            let topo = self.topology().map_err(fail)?;
+            let order = topo.steps.clone();
+            (order, topo.reads.clone(), topo.lasts.clone(), Some(topo))
+        };
+        let lists: Vec<String> = topo
+            .iter()
+            .flat_map(|t| t.reducers.iter())
+            .filter(|(_, r)| **r == troupekit_graph::Reducer::Append)
+            .map(|(j, _)| j.clone())
+            .chain(topo.iter().flat_map(|t| t.maps.keys().cloned()))
+            .collect();
+        let body_of: HashMap<&str, &str> = topo
+            .iter()
+            .flat_map(|t| t.maps.iter().map(|(m, b)| (b.body.as_str(), m.as_str())))
+            .collect();
         let laws = Laws::check(&owner, &self.law_paths, &self.inline_laws, self.auto_laws)?;
         let (names, outputs) = self.persona_names(&order)?;
-        let workflow = self.workflow(&order, &names, &outputs)?;
+        let flow = match &topo {
+            Some(topo) => Some(self.flow(topo, &names, &outputs)?),
+            None => None,
+        };
+        let workflow = match &flow {
+            Some(flow) => flow.workflow().clone(),
+            None => self.workflow(&order, &names, &outputs)?,
+        };
         let mut registry = ToolRegistry::new();
         let mut agent_io = SimpleIo::new(ToolRegistry::new());
         let mut files: HashMap<String, String> = HashMap::new();
@@ -249,8 +281,18 @@ impl Graph {
             .clone()
             .or(durable)
             .unwrap_or_else(|| ledger.clone());
-        for (i, id) in order.iter().enumerate() {
-            let feeder = feeder(&order, i);
+        if let Some(topo) = &topo {
+            for (map, m) in &topo.maps {
+                registry.register(Arc::new(ItemsTool::new(map, &m.feeder)))?;
+            }
+        }
+        for id in &order {
+            let feeds = &reads[id];
+            let lists: &[String] = if body_of.contains_key(id.as_str()) {
+                &[]
+            } else {
+                &lists
+            };
             match self.node(id) {
                 Node::Agent(agent) => {
                     if let Some(what) = agent.graph_conflict() {
@@ -308,25 +350,56 @@ impl Graph {
                     }
                 }
                 Node::Step(tool) => {
-                    if outputs.contains_key(feeder) {
+                    if let Some(feeder) = feeds.iter().find(|f| outputs.contains_key(f.as_str())) {
                         return Err(fail(format!(
                             "step `{id}` is fed by agent node `{feeder}`, which has typed \
                              output; steps take text, so feed it from an agent without [output]"
                         )));
                     }
                     let args = arg_names(tool.spec());
-                    if args != [feeder] {
+                    let (mut got, mut want) = (args.clone(), feeds.clone());
+                    got.sort();
+                    want.sort();
+                    if got != want {
                         return Err(fail(format!(
-                            "step `{id}` takes ({}) but is fed by ({feeder}); name its arguments after the nodes that feed it",
-                            args.join(", ")
+                            "step `{id}` takes ({}) but is fed by ({}); name its arguments after the nodes that feed it",
+                            args.join(", "),
+                            feeds.join(", ")
                         )));
                     }
-                    if !takes_text(&tool.spec().schema["properties"][feeder]) {
+                    let schema = |f: &str| &tool.spec().schema["properties"][f];
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| lists.contains(f) && !takes_list(schema(f)))
+                    {
+                        return Err(fail(format!(
+                            "step `{id}` argument `{feeder}` must accept a list; an append join passes a list"
+                        )));
+                    }
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| !lists.contains(f) && !takes_text(schema(f)))
+                    {
                         return Err(fail(format!(
                             "step `{id}` argument `{feeder}` must accept a string; every graph node is fed text"
                         )));
                     }
-                    registry.register(Arc::new(StepTool::new(id, tool.clone())))?;
+                    let dropped = |f: &String| topo.as_ref().is_some_and(|t| t.nullable.contains(f));
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| dropped(f) && !takes_type(schema(f), "null"))
+                    {
+                        return Err(fail(format!(
+                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it"
+                        )));
+                    }
+                    let step = match body_of.get(id.as_str()) {
+                        Some(map) => {
+                            StepTool::renamed(id, tool.clone(), map, &format!("{map}__item"))
+                        }
+                        None => StepTool::new(id, tool.clone()),
+                    };
+                    registry.register(Arc::new(step))?;
                 }
             }
         }
@@ -336,22 +409,23 @@ impl Graph {
         let agent_io: Arc<dyn AgentIo> = Arc::new(agent_io);
         let loader = PersonaLoader::new(vec![Arc::new(MemorySource::new("graph", files))]);
         let io = SimpleGraphIo::new(agent_io, loader);
-        GraphRun::new(
-            workflow.clone(),
+        start(
+            &workflow,
+            flow.as_ref(),
             input_state("build check"),
             self.limits.clone(),
             &io,
         )
         .await?;
-        let last = order.last().expect("chain has a node").clone();
         Ok(BuiltGraph {
             inner: Arc::new(Inner {
                 owner,
                 workflow,
+                flow,
                 io,
                 limits: self.limits,
                 store,
-                last,
+                lasts,
                 laws,
                 trace: traced,
             }),
@@ -372,12 +446,12 @@ impl Graph {
         self.build().await?.run_with(input).await
     }
 
-    fn node(&self, id: &str) -> &Node {
+    pub(crate) fn node(&self, id: &str) -> &Node {
         let found = self.nodes.iter().find(|(n, _)| n == id);
         &found.expect("chain ids come from the nodes").1
     }
 
-    fn chain(&self) -> Result<Vec<String>, String> {
+    pub(crate) fn ids(&self) -> Result<Vec<&str>, String> {
         if self.nodes.is_empty() {
             return Err("needs at least one node".into());
         }
@@ -397,6 +471,11 @@ impl Graph {
             }
             ids.push(id);
         }
+        Ok(ids)
+    }
+
+    fn chain(&self) -> Result<Vec<String>, String> {
+        let ids = self.ids()?;
         if self.edges.is_empty() {
             return Ok(ids.iter().map(|s| s.to_string()).collect());
         }
@@ -500,16 +579,7 @@ impl Graph {
             edge.insert("to".into(), Toml::String(to.to_string()));
             edges.push(Toml::Table(edge));
         }
-        let mut table = toml::Table::new();
-        table.insert("name".into(), Toml::String(self.name.clone()));
-        table.insert("start".into(), Toml::String(order[0].clone()));
-        if let Some(steps) = self.max_steps {
-            table.insert("max_steps".into(), Toml::Integer(i64::from(steps)));
-        }
-        table.insert("max_retries".into(), Toml::Integer(i64::from(self.retries)));
-        table.insert("state".into(), Toml::Table(state));
-        table.insert("nodes".into(), Toml::Array(nodes));
-        table.insert("edges".into(), Toml::Array(edges));
+        let table = self.file_table(&order[0], state, nodes, edges);
         let text = toml::to_string(&table).map_err(|e| {
             KitError::config(
                 &format!("graph:{}", self.name),
@@ -517,6 +587,47 @@ impl Graph {
             )
         })?;
         Ok(Workflow::parse(&format!("graph:{}", self.name), &text)?)
+    }
+}
+
+impl Graph {
+    /// Builds the top-level TOML table of the graph file: name, `start`,
+    /// step and retry caps, and the given state, nodes and edges.
+    /// Shared by the chain workflow and the flow. Returns the table.
+    pub(crate) fn file_table(
+        &self,
+        start: &str,
+        state: toml::Table,
+        nodes: Vec<Toml>,
+        edges: Vec<Toml>,
+    ) -> toml::Table {
+        let mut table = toml::Table::new();
+        table.insert("name".into(), Toml::String(self.name.clone()));
+        table.insert("start".into(), Toml::String(start.to_string()));
+        if let Some(steps) = self.max_steps {
+            table.insert("max_steps".into(), Toml::Integer(i64::from(steps)));
+        }
+        table.insert("max_retries".into(), Toml::Integer(i64::from(self.retries)));
+        table.insert("state".into(), Toml::Table(state));
+        table.insert("nodes".into(), Toml::Array(nodes));
+        table.insert("edges".into(), Toml::Array(edges));
+        table
+    }
+}
+
+/// Starts a run of `flow` when the graph has parts, else of `workflow`
+/// exactly as 0.2 did, so a chain run keeps its checkpoint format.
+/// Returns the new run or the setup error.
+async fn start(
+    workflow: &Workflow,
+    flow: Option<&Flow>,
+    input: Map<String, Value>,
+    limits: Limits,
+    io: &dyn GraphIo,
+) -> Result<GraphRun, troupekit_graph::GraphError> {
+    match flow {
+        Some(flow) => GraphRun::start(flow.clone(), input, limits, io).await,
+        None => GraphRun::new(workflow.clone(), input, limits, io).await,
     }
 }
 
@@ -604,10 +715,11 @@ pub struct BuiltGraph {
 struct Inner {
     owner: String,
     workflow: Workflow,
+    flow: Option<Flow>,
     io: SimpleGraphIo,
     limits: Limits,
     store: Option<Arc<dyn CheckpointStore>>,
-    last: String,
+    lasts: Vec<String>,
     laws: Laws,
     trace: Option<crate::trace::Traced>,
 }
@@ -658,8 +770,9 @@ impl BuiltGraph {
 
     async fn run_untraced(&self, input: String) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
-        let run = GraphRun::new(
-            inner.workflow.clone(),
+        let run = start(
+            &inner.workflow,
+            inner.flow.as_ref(),
             input_state(&input),
             inner.limits.clone(),
             &inner.io,
@@ -687,31 +800,9 @@ impl BuiltGraph {
     }
 
     async fn resume_untraced(&self, run_id: RunId) -> Result<Value, KitError> {
-        let inner = &self.inner;
-        let Some(store) = &inner.store else {
-            return Err(KitError::config(
-                &inner.owner,
-                "resume needs Storage::sqlite(..) or Storage::custom(..) checkpoints",
-            ));
-        };
-        let Some(checkpoint) = store.latest(run_id).await? else {
-            return Err(KitError::config(
-                &inner.owner,
-                format!("no checkpoint for run {run_id}"),
-            ));
-        };
-        let mut run = GraphRun::from_checkpoint(&checkpoint)?;
-        if run.workflow() != &inner.workflow {
-            return Err(KitError::config(
-                &inner.owner,
-                format!(
-                    "run {run_id} was started by a different workflow; resume it with the graph that started it"
-                ),
-            ));
-        }
-        run.tighten(&inner.limits);
+        let store = self.durable("resume")?;
+        let run = self.load("resume", run_id).await?;
         let graph = self.clone();
-        let store = store.clone();
         let report = detached(run_id, move |stop| async move {
             let mut run = run;
             graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
@@ -720,8 +811,34 @@ impl BuiltGraph {
         Ok(report.output)
     }
 
-    /// Returns the validated workflow this graph runs.
-    /// Built from the builder by `Workflow::parse`.
+    /// Answers human node `node` of paused run `run_id` with `value` (a
+    /// bool for an approval, a route label for a question), keeps it and
+    /// continues the run. Returns the output like `resume`; an answer that
+    /// does not fit returns the graph error. Needs kept checkpoints.
+    pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
+        self.traced(Some(run_id), self.answer_untraced(run_id, node, value), |_| run_id)
+            .await
+    }
+
+    async fn answer_untraced(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
+        let store = self.durable("answer")?;
+        let mut run = self.load("answer", run_id).await?;
+        run.resume(node, value)?;
+        store
+            .save(run.checkpoint())
+            .await
+            .map_err(|e| KitError::in_run(run_id, e.into()))?;
+        let graph = self.clone();
+        let report = detached(run_id, move |stop| async move {
+            let mut run = run;
+            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+        })
+        .await?;
+        Ok(report.output)
+    }
+
+    /// Returns the validated workflow this graph runs: for a chain, built
+    /// by `Workflow::parse`; with parts, the outline of its flow.
     /// Read only.
     pub fn workflow(&self) -> &Workflow {
         &self.inner.workflow
@@ -778,10 +895,18 @@ impl BuiltGraph {
                     return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
                 }
                 GraphOutcome::Done(state) => {
-                    let output = state
-                        .get(&inner.last)
-                        .cloned()
-                        .expect("a finished chain run wrote its last node");
+                    let found = inner.lasts.iter().find_map(|l| state.get(l));
+                    let Some(output) = found.cloned() else {
+                        assert!(
+                            inner.flow.is_some(),
+                            "a finished chain run wrote its last node"
+                        );
+                        return Err(KitError::Failed {
+                            run_id: run.run_id(),
+                            reason: "the run ended before its last node: an approval was declined"
+                                .into(),
+                        });
+                    };
                     return Ok(GraphReport {
                         output,
                         state,
@@ -815,6 +940,7 @@ impl fmt::Debug for BuiltGraph {
 struct StepTool {
     spec: ToolSpec,
     inner: Arc<dyn Tool>,
+    rename: Option<(String, String)>,
 }
 
 impl StepTool {
@@ -823,7 +949,31 @@ impl StepTool {
             name: step_name(id),
             ..inner.spec().clone()
         };
-        StepTool { spec, inner }
+        StepTool {
+            spec,
+            inner,
+            rename: None,
+        }
+    }
+
+    /// Wraps step `id` as a map body: the engine passes the item as
+    /// argument `outer`, the step names it `inner` (the map id), so the
+    /// schema shows `outer` and each call renames it back. Returns the tool.
+    fn renamed(id: &str, inner: Arc<dyn Tool>, arg: &str, outer: &str) -> Self {
+        let mut step = StepTool::new(id, inner);
+        let schema = &mut step.spec.schema;
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            if let Some(p) = props.remove(arg) {
+                props.insert(outer.to_string(), p);
+            }
+        }
+        if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+            for r in required.iter_mut().filter(|r| r.as_str() == Some(arg)) {
+                *r = Value::String(outer.to_string());
+            }
+        }
+        step.rename = Some((outer.to_string(), arg.to_string()));
+        step
     }
 }
 
@@ -833,7 +983,12 @@ impl Tool for StepTool {
         &self.spec
     }
 
-    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn call(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if let (Some((outer, inner)), Some(map)) = (&self.rename, args.as_object_mut()) {
+            if let Some(v) = map.remove(outer) {
+                map.insert(inner.clone(), v);
+            }
+        }
         let out = self.inner.call(args, ctx).await?;
         if out.is_error {
             return Ok(out);
@@ -859,7 +1014,7 @@ async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cance
     false
 }
 
-fn step_name(id: &str) -> String {
+pub(crate) fn step_name(id: &str) -> String {
     format!("step__{id}")
 }
 
@@ -877,8 +1032,8 @@ fn input_state(text: &str) -> Map<String, Value> {
     state
 }
 
-type Names = HashMap<String, String>;
-type Outputs = HashMap<String, String>;
+pub(crate) type Names = HashMap<String, String>;
+pub(crate) type Outputs = HashMap<String, String>;
 
 /// Writes a persona `[output]` table as one workflow state type, the
 /// object form `{field: type, ..}`. Returns `None` when a field type is
@@ -892,12 +1047,20 @@ fn object_type(output: &toml::Table) -> Option<String> {
     Some(format!("{{{}}}", fields.join(", ")))
 }
 
+fn takes_list(schema: &Value) -> bool {
+    takes_type(schema, "array")
+}
+
 fn takes_text(schema: &Value) -> bool {
+    takes_type(schema, "string")
+}
+
+fn takes_type(schema: &Value, want: &str) -> bool {
     match schema {
         Value::Bool(any) => *any,
         Value::Object(map) => match map.get("type") {
-            Some(Value::String(t)) => t == "string",
-            Some(Value::Array(types)) => types.iter().any(|t| t == "string"),
+            Some(Value::String(t)) => t == want,
+            Some(Value::Array(types)) => types.iter().any(|t| t == want),
             Some(_) => false,
             None => !["$ref", "anyOf", "oneOf", "allOf", "enum", "const", "not"]
                 .iter()

@@ -1,0 +1,1183 @@
+use async_trait::async_trait;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo, VecSink};
+use troupekit_core::error::CoreError;
+use troupekit_core::ids::RunId;
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
+use troupekit_graph::testing::{text_reply, FnModel, GatedTool};
+use troupekit_graph::{GraphError, GraphOutcome, GraphRun, SimpleGraphIo, Stop, Workflow};
+use troupekit_providers::Price;
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const PRICE: Price = Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+};
+
+#[derive(Default)]
+pub(crate) struct Store {
+    cps: Mutex<Vec<Checkpoint>>,
+    pub(crate) writes: Mutex<BTreeMap<(RunId, u64, u32), BranchWrite>>,
+    whole_steps_only: bool,
+    fail_writes: AtomicBool,
+}
+
+impl Store {
+    fn whole_steps_only() -> Store {
+        Store {
+            whole_steps_only: true,
+            ..Store::default()
+        }
+    }
+
+    pub(crate) fn has(&self, run: RunId, step: u64, branch: u32) -> bool {
+        self.writes
+            .lock()
+            .unwrap()
+            .contains_key(&(run, step, branch))
+    }
+
+    fn put(&self, run: RunId, step: u64, write: BranchWrite) {
+        self.writes
+            .lock()
+            .unwrap()
+            .insert((run, step, write.branch()), write);
+    }
+
+    fn take(&self, run: RunId, step: u64, branch: u32) -> BranchWrite {
+        self.writes
+            .lock()
+            .unwrap()
+            .remove(&(run, step, branch))
+            .unwrap()
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for Store {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        let mut cps = self.cps.lock().unwrap();
+        let last = cps
+            .iter()
+            .filter(|c| c.run_id == cp.run_id)
+            .map(|c| c.step)
+            .max();
+        let expected = last.map_or(0, |s| s + 1);
+        if cp.step != expected {
+            return Err(CoreError::Conflict {
+                expected,
+                actual: cp.step,
+            });
+        }
+        cps.push(cp);
+        Ok(())
+    }
+
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        let cps = self.cps.lock().unwrap();
+        Ok(cps
+            .iter()
+            .filter(|c| c.run_id == run_id)
+            .max_by_key(|c| c.step)
+            .cloned())
+    }
+
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        if self.whole_steps_only {
+            return Ok(false);
+        }
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("disk full".into()));
+        }
+        let mut writes = self.writes.lock().unwrap();
+        match writes.get(&(run_id, step, write.branch())) {
+            Some(kept) if kept == &write => Ok(true),
+            Some(_) => Err(CoreError::Conflict {
+                expected: step,
+                actual: step,
+            }),
+            None => {
+                writes.insert((run_id, step, write.branch()), write);
+                Ok(true)
+            }
+        }
+    }
+
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        let writes = self.writes.lock().unwrap();
+        Ok(writes
+            .iter()
+            .filter(|((r, s, _), _)| *r == run_id && *s == step)
+            .map(|(_, w)| w.clone())
+            .collect())
+    }
+
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        let mut writes = self.writes.lock().unwrap();
+        let before = writes.len();
+        writes.retain(|(r, s, _), _| *r != run_id || *s >= below);
+        Ok((before - writes.len()) as u64)
+    }
+}
+
+const FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+const AGENT_FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nreads = ['seed']\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// Awaits `f` for at most 10 seconds. On timeout panics with `what` and
+/// the state `report` describes, so a lost wake-up fails the test with a
+/// reason instead of hanging it. Returns the output of `f`.
+pub(crate) async fn bounded<F: Future>(
+    what: &str,
+    report: impl FnOnce() -> String,
+    f: F,
+) -> F::Output {
+    match tokio::time::timeout(Duration::from_secs(10), f).await {
+        Ok(out) => out,
+        Err(_) => panic!("{what} did not finish in 10s: {}", report()),
+    }
+}
+
+fn io(gates: &GatedTool, model: Arc<FnModel>) -> SimpleGraphIo {
+    io_events(gates, model).0
+}
+
+fn io_events(gates: &GatedTool, model: Arc<FnModel>) -> (SimpleGraphIo, Arc<VecSink>) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    tools
+        .register(gates.tool("a", move |_| {
+            let n = a_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            ToolOutput::text(format!("a{n}"))
+        }))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let sink = Arc::new(VecSink::default());
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.events = sink.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "writer.toml".to_string(),
+            "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n".to_string(),
+        )],
+    ))]);
+    (SimpleGraphIo::new(Arc::new(agent), personas), sink)
+}
+
+fn model() -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", |_| text_reply("written", 10)))
+}
+
+async fn started(text: &str, io: &SimpleGraphIo, store: &Store, gates: &GatedTool) -> GraphRun {
+    let workflow = Workflow::parse("test/fan.toml", text).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), Limits::default(), io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(io, store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(run.steps(), 1);
+    run
+}
+
+async fn crash_after_branch_a(
+    text: &str,
+    io: &SimpleGraphIo,
+    store: &Store,
+    gates: &GatedTool,
+) -> RunId {
+    let mut run = started(text, io, store, gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    let a_kept = async {
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let report = || {
+        let marks: Vec<_> = store.writes.lock().unwrap().keys().copied().collect();
+        format!("a finished: {:?}, marks: {marks:?}", gates.finished())
+    };
+    bounded("the first durable mark", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(io, store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = a_kept => {}
+        }
+    })
+    .await;
+    assert!(!store.has(id, 2, 1), "b never finished");
+    id
+}
+
+async fn drive(run: &mut GraphRun, io: &SimpleGraphIo, store: &Store) -> GraphOutcome {
+    for _ in 0..30 {
+        let out = run.step_durable(io, store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            return out;
+        }
+    }
+    panic!("run did not settle in 30 steps");
+}
+
+fn done(out: GraphOutcome) -> Map<String, Value> {
+    let GraphOutcome::Done(state) = out else {
+        panic!("run finishes: {out:?}");
+    };
+    state
+}
+
+#[tokio::test]
+async fn finished_branch_is_written_before_siblings_finish() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    let opener = async {
+        gates.open("a");
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            gates.in_flight("b"),
+            1,
+            "b still runs when a's write is kept"
+        );
+        assert!(!store.has(id, 2, 1));
+        gates.open("b");
+    };
+    let report = || format!("finished: {:?}", gates.finished());
+    let (out, ()) = bounded("the early-save run", report, async {
+        tokio::join!(drive(&mut run, &io, &store), opener)
+    })
+    .await;
+    let state = done(out);
+    assert_eq!((&state["x"], &state["y"]), (&json!("a1"), &json!("b")));
+    assert!(store.has(id, 2, 1));
+}
+
+#[tokio::test]
+async fn restore_applies_writes_and_reruns_only_unfinished_branches() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    assert_eq!(run.steps(), 1);
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 1, "a ran once");
+    assert_eq!(gates.calls("b").len(), 2, "b ran again");
+    assert_eq!((&state["x"], &state["y"]), (&json!("a1"), &json!("b")));
+}
+
+#[tokio::test]
+async fn rerun_keeps_idempotency_keys_of_unfinished_branches() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    done(drive(&mut run, &io, &store).await);
+    let keys = gates.calls("b");
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], Some(format!("{id}:2:1")));
+    assert_eq!(keys[0], keys[1]);
+}
+
+#[tokio::test]
+async fn agent_branch_model_call_is_not_billed_twice() {
+    let straight_model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io_straight = io(&gates, straight_model.clone());
+    for name in ["a", "b"] {
+        gates.open(name);
+    }
+    let mut run = started(AGENT_FAN, &io_straight, &store, &gates).await;
+    let straight = done(drive(&mut run, &io_straight, &store).await);
+
+    let crashed_model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, crashed_model.clone());
+    let id = crash_after_branch_a(AGENT_FAN, &io, &store, &gates).await;
+    let calls_at_crash = crashed_model.calls();
+    assert!(
+        calls_at_crash >= 1,
+        "the agent called its model before the crash"
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        crashed_model.calls(),
+        straight_model.calls(),
+        "no model call repeats"
+    );
+    assert_eq!(state["x"], straight["x"]);
+    assert_eq!(run.usage().input_tokens, 10 * straight_model.calls() as u64);
+}
+
+#[tokio::test]
+async fn write_for_another_node_is_refused() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    store.put(
+        id,
+        2,
+        BranchWrite::new(1, "zz", json!({"kind": "tool", "output": "forged"})),
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let err = run.step_durable(&io, &store).await.unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Checkpoint(m) if m.contains("node `zz`")),
+        "{err}"
+    );
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "no tool runs for a refused write"
+    );
+    assert_eq!(
+        gates.calls("b").len(),
+        1,
+        "no tool runs for a refused write"
+    );
+}
+
+#[tokio::test]
+async fn writes_of_an_older_step_are_ignored() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let kept = store.take(id, 2, 0);
+    store.put(id, 1, kept);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        2,
+        "a write of step 1 never applies to step 2"
+    );
+    assert_eq!(state["x"], json!("a2"));
+}
+
+#[tokio::test]
+async fn store_without_branch_writes_falls_back_to_whole_steps() {
+    let (store, gates) = (Store::whole_steps_only(), GatedTool::new());
+    for name in ["s", "a", "b"] {
+        gates.open(name);
+    }
+    let (plain_io, durable_io) = (io(&gates, model()), io(&gates, model()));
+    let workflow = Workflow::parse("test/fan.toml", FAN).unwrap();
+    let mut plain = GraphRun::new(workflow, Map::new(), Limits::default(), &plain_io)
+        .await
+        .unwrap();
+    let mut durable = plain.clone();
+    for _ in 0..30 {
+        let a = plain.step(&plain_io).await;
+        let b = durable.step_durable(&durable_io, &store).await.unwrap();
+        assert_eq!(a, b);
+        assert_eq!(plain.checkpoint(), durable.checkpoint());
+        if a != GraphOutcome::Continue {
+            break;
+        }
+    }
+    assert!(store.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn save_branch_error_finishes_the_step_and_returns_store_error() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(FAN, &io, &store, &gates).await;
+    store.fail_writes.store(true, Ordering::SeqCst);
+    gates.open("a");
+    gates.open("b");
+    let err = run.step_durable(&io, &store).await.unwrap_err();
+    assert!(
+        matches!(err, GraphError::Store(CoreError::Store(_))),
+        "{err}"
+    );
+    let mut finished = gates.finished();
+    finished.sort();
+    assert_eq!(
+        finished,
+        vec!["a", "b", "s"],
+        "every branch of the step finished"
+    );
+}
+
+#[tokio::test]
+async fn second_write_for_the_same_branch_conflicts() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let latest = store.latest(id).await.unwrap().unwrap();
+    let mut wrong = GraphRun::from_checkpoint(&latest).unwrap();
+    gates.open("b");
+    let err = wrong.step_durable(&io, &store).await.unwrap_err();
+    assert!(
+        matches!(err, GraphError::Store(CoreError::Conflict { .. })),
+        "{err}"
+    );
+    assert_eq!(
+        gates.calls("a").len(),
+        2,
+        "reloading from the checkpoint re-ran a"
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 2, "restore applies a's kept write");
+    assert_eq!(state["x"], json!("a1"), "the first durable result wins");
+}
+
+#[tokio::test]
+async fn plain_step_drops_kept_writes() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    loop {
+        let out = run.step(&io).await;
+        if out != GraphOutcome::Continue {
+            done(out);
+            break;
+        }
+    }
+    assert_eq!(
+        gates.calls("a").len(),
+        2,
+        "plain step keeps the 0.1 behaviour"
+    );
+}
+
+#[tokio::test]
+async fn restored_step_never_reuses_an_emitted_seq() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let (io, sink) = io_events(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let seen = sink.events();
+    let seen_max = seen
+        .iter()
+        .map(|e| e.seq)
+        .max()
+        .expect("the crashed step emitted events");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    done(drive(&mut run, &io, &store).await);
+    let after: Vec<u64> = sink.events()[seen.len()..].iter().map(|e| e.seq).collect();
+    assert!(!after.is_empty());
+    assert!(
+        after.iter().all(|seq| *seq > seen_max),
+        "events after restore {after:?} reuse a seq up to {seen_max}"
+    );
+}
+
+#[tokio::test]
+async fn second_restore_never_reuses_a_seq_of_the_first_restored_attempt() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let (io, sink) = io_events(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let b_restarted = async {
+        while gates.calls("b").len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let report = || format!("b calls: {}", gates.calls("b").len());
+    bounded("the restored attempt", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("b is still closed: {out:?}"),
+            () = b_restarted => {}
+        }
+    })
+    .await;
+    drop(run);
+    let seen = sink.events();
+    let seen_max = seen.iter().map(|e| e.seq).max().unwrap();
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    done(drive(&mut run, &io, &store).await);
+    let after: Vec<u64> = sink.events()[seen.len()..].iter().map(|e| e.seq).collect();
+    assert!(!after.is_empty());
+    assert!(
+        after.iter().all(|seq| *seq > seen_max),
+        "events after the second restore {after:?} reuse a seq up to {seen_max}"
+    );
+    assert_eq!(gates.calls("a").len(), 1, "a's kept write still applies");
+}
+
+#[tokio::test]
+async fn seq_reservation_that_cannot_be_kept_runs_nothing() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    store.fail_writes.store(true, Ordering::SeqCst);
+    gates.open("b");
+    let err = run.step_durable(&io, &store).await.unwrap_err();
+    assert!(
+        matches!(err, GraphError::Store(CoreError::Store(_))),
+        "{err}"
+    );
+    assert_eq!(
+        gates.calls("b").len(),
+        1,
+        "no branch runs before the seq range is kept"
+    );
+}
+
+#[tokio::test]
+async fn whole_steps_store_keeps_the_0_1_seq_after_restore() {
+    let (store, gates) = (Store::whole_steps_only(), GatedTool::new());
+    for name in ["s", "a", "b"] {
+        gates.open(name);
+    }
+    let (io, sink) = io_events(&gates, model());
+    let mut run = started(FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    drop(run);
+    let before = sink.events().len();
+    let next = sink.events().iter().map(|e| e.seq).max().unwrap() + 1;
+    run = GraphRun::restore(&store, id).await.unwrap();
+    let out = run.step_durable(&io, &store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    let after: Vec<u64> = sink.events()[before..].iter().map(|e| e.seq).collect();
+    assert_eq!(
+        after.first(),
+        Some(&next),
+        "an unkept reservation is not used: {after:?}"
+    );
+    assert_eq!(after, (next..next + after.len() as u64).collect::<Vec<_>>());
+}
+
+fn swap_run_ids(v: &mut serde_json::Value, to: &str) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if k == "run_id" && x.is_string() {
+                    *x = json!(to);
+                } else {
+                    swap_run_ids(x, to);
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| swap_run_ids(x, to)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn kept_agent_run_of_another_run_is_refused() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(AGENT_FAN, &io, &store, &gates).await;
+    let kept = store.take(id, 2, 0);
+    assert_eq!(kept.node(), "a", "branch 0 is the agent branch");
+    let mut value = kept.write().clone();
+    swap_run_ids(&mut value, &RunId::new().to_string());
+    store.put(id, 2, BranchWrite::new(0, "a", value));
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let err = run.step_durable(&io, &store).await.unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Checkpoint(m) if m.contains("not this branch's agent run")),
+        "{err}"
+    );
+}
+
+struct WithFlows {
+    inner: SimpleGraphIo,
+    kid: &'static str,
+}
+
+#[async_trait]
+impl troupekit_graph::GraphIo for WithFlows {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.inner.agent()
+    }
+
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.inner.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.inner.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, GraphError> {
+        assert_eq!(name, "kid");
+        troupekit_graph::Flow::parse("test/kid.toml", self.kid)
+            .map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+const SUB_FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+const KID: &str = "name = 'kid'\nstart = 'k'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'a'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'e'\n";
+
+#[tokio::test]
+async fn child_progress_in_a_durable_step_is_kept_across_a_crash() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID,
+    };
+    let flow = troupekit_graph::Flow::parse("test/fan.toml", SUB_FAN).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("a");
+    let kept = async {
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let report = || format!("a finished: {:?}", gates.finished());
+    bounded("the child's durable mark", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "the child's tool ran before the crash"
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let GraphOutcome::Done(state) = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "the child's tool does not re-run"
+    );
+    assert_eq!(state["x"], json!("a1"));
+}
+
+const SUB_LINE: &str = "name = 'line'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'e'\n";
+
+const KID_FAN: &str = "name = 'kid'\nstart = 'p'\n[state]\nseed = 'string?'\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'ka'\nkind = 'tool'\ntool = 'a'\nwrites = 'out'\n[[nodes]]\nid = 'kb'\nkind = 'tool'\ntool = 'b'\nwrites = 'other'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'p'\nto = 'ka'\n[[edges]]\nfrom = 'p'\nto = 'kb'\n[[edges]]\nfrom = 'ka'\nto = 'j'\n[[edges]]\nfrom = 'kb'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+#[tokio::test]
+async fn finished_branch_of_a_multi_branch_child_step_is_kept_across_a_crash() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_FAN,
+    };
+    let flow = troupekit_graph::Flow::parse("test/line.toml", SUB_LINE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    for _ in 0..4 {
+        let out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(out, GraphOutcome::Continue);
+        if gates.calls("s").len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(gates.calls("s").len(), 2, "the parent and the child seed ran");
+    gates.open("a");
+    let child_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((run, _, _), w)| *run != id && w.node() == "ka")
+    };
+    let report = || format!("a finished: {:?}", gates.finished());
+    bounded("the child branch's durable mark", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while kb waits: {out:?}"),
+            () = async {
+                while !child_kept() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(gates.calls("a").len(), 1, "the child's ka ran before the crash");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let GraphOutcome::Done(state) = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(gates.calls("a").len(), 1, "the child's finished branch does not re-run");
+    assert_eq!(gates.calls("b").len(), 2, "the child's cut branch runs again");
+    assert_eq!(state["x"], json!("a1"));
+}
+
+async fn restart(store: &Store, run: &GraphRun) -> GraphRun {
+    store.save(run.checkpoint()).await.unwrap();
+    GraphRun::restore(store, run.run_id()).await.unwrap()
+}
+
+async fn kept_once(change: impl FnOnce(&mut GraphRun)) {
+    kept_once_loaded(true, change).await;
+}
+
+async fn kept_once_loaded(restored: bool, change: impl FnOnce(&mut GraphRun)) {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    let mut run = if restored {
+        GraphRun::restore(&store, id).await.unwrap()
+    } else {
+        GraphRun::from_checkpoint(&store.latest(id).await.unwrap().unwrap()).unwrap()
+    };
+    change(&mut run);
+    let mut run = restart(&store, &run).await;
+    if run.stopped().is_some() {
+        assert!(matches!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Failed(_)
+        ));
+        run.retry(None).unwrap();
+        run = restart(&store, &run).await;
+    }
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not re-run"
+    );
+    assert_eq!(state["x"], json!("a1"));
+}
+
+#[tokio::test]
+async fn kept_write_survives_edit_save_and_restart() {
+    kept_once(|run| run.update_state("seed", json!("edited"), None).unwrap()).await;
+}
+
+#[tokio::test]
+async fn kept_write_survives_an_edit_on_a_run_loaded_without_restore() {
+    kept_once_loaded(false, |run| run.update_state("seed", json!("edited"), None).unwrap()).await;
+}
+
+#[tokio::test]
+async fn kept_write_survives_a_budget_raise_on_a_run_loaded_without_restore() {
+    kept_once_loaded(false, |run| run.raise_budget(Limits::default()).unwrap()).await;
+}
+
+#[tokio::test]
+async fn kept_write_survives_budget_raise_save_and_restart() {
+    kept_once(|run| run.raise_budget(Limits::default()).unwrap()).await;
+}
+
+#[tokio::test]
+async fn kept_write_survives_stop_save_restart_and_retry() {
+    kept_once(|run| run.stop(Stop::Cancelled).unwrap()).await;
+}
+
+const HUMAN_FAN: &str = "name = 'ask'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'question'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'h'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'h'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+#[tokio::test]
+async fn kept_write_survives_human_answer_save_and_restart() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(
+        store.has(id, 2, 0),
+        "a's result is kept; the step's checkpoint is never saved"
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.resume("h", json!("yes")).unwrap();
+    let mut run = restart(&store, &run).await;
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not re-run"
+    );
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["y"], json!("yes"));
+}
+
+#[tokio::test]
+async fn edit_of_a_key_a_kept_result_writes_is_refused() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 2, 0), "a's result is kept");
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let steps = run.steps();
+    let err = run.update_state("x", json!("edited"), None).unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Resume(m) if m.contains("node `a`") && m.contains("kept result")),
+        "{err}"
+    );
+    assert_eq!(run.steps(), steps, "a refused edit changes nothing");
+    run.update_state("seed", json!("edited"), None).unwrap();
+}
+
+#[tokio::test]
+async fn kept_write_refused_on_every_restore_has_an_escape() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    run.step_durable(&io, &store).await.unwrap();
+    let kept = store.take(id, 2, 0);
+    assert_eq!(kept.node(), "a");
+    store.put(id, 2, BranchWrite::new(0, "h", kept.write().clone()));
+    for attempt in 0..2 {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        let err = run.step_durable(&io, &store).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Checkpoint(m) if m.contains("`h`")),
+            "attempt {attempt}: {err}"
+        );
+    }
+    let (mut run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["h".to_string()]);
+    assert_eq!(run.steps(), 2, "the step moves past the dropped writes");
+    assert!(run.kept_writes_from() > 2);
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!("yes")).unwrap();
+    let mut run = restart(&store, &run).await;
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 2, "a dropped result runs again");
+    assert_eq!(state["y"], json!("yes"));
+    let (_, none) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert!(none.is_empty(), "a finished run drops nothing");
+}
+
+const HUMAN_FIRST: &str = "name = 'first'\nstart = 's'\n[state]\nseed = 'string'\nok = 'bool'\nx = 'string'\ny = 'string'\nc = 'string?'\nd = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 's'\nwrites = 'c'\n[[nodes]]\nid = 'd'\nkind = 'tool'\ntool = 's'\nwrites = 'd'\n[[nodes]]\nid = 'jh'\nkind = 'join'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'h'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'h'\nto = 'c'\n[[edges]]\nfrom = 'h'\nto = 'd'\n[[edges]]\nfrom = 'c'\nto = 'jh'\n[[edges]]\nfrom = 'd'\nto = 'jh'\n[[edges]]\nfrom = 'jh'\nto = 'j'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+#[tokio::test]
+async fn kept_write_survives_a_human_fan_out_before_it() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let flow = troupekit_graph::Flow::parse("test/first.toml", HUMAN_FIRST).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("a");
+    let kept = async {
+        while !store.has(id, 2, 1) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let report = || format!("a finished: {:?}", gates.finished());
+    bounded("a's durable mark", report, async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.resume("h", json!(true)).unwrap();
+    let mut run = restart(&store, &run).await;
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not re-run"
+    );
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["c"], json!("seeded"));
+}
+
+const HUMAN_SUB: &str = "name = 'gate'\nstart = 'h'\n[state]\nok = 'bool'\nx = 'string?'\nnote = 'string?'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'ok'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'e'\n";
+
+/// Runs a human answer into a subflow, whose child `io` makes at the
+/// start of the next step, and crashes after that step kept its writes but
+/// before its checkpoint was saved. With `keep_parent` false the parent's
+/// own write is lost too, with `keep_child` false the child's. Returns the
+/// run id and the child run id.
+async fn crash_after_an_answer(
+    io: &WithFlows,
+    store: &Store,
+    gates: &GatedTool,
+    keep_parent: bool,
+    keep_child: bool,
+) -> (RunId, RunId) {
+    let flow = troupekit_graph::Flow::parse("test/gate.toml", HUMAN_SUB).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(io, store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Waiting(_)), "{out:?}");
+    store.save(run.checkpoint()).await.unwrap();
+    run.resume("h", json!(true)).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("a");
+    let out = run.step_durable(io, store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Continue | GraphOutcome::Done(_)), "{out:?}");
+    let step = run.steps();
+    drop(run);
+    let child = store
+        .writes
+        .lock()
+        .unwrap()
+        .keys()
+        .find(|(r, s, _)| *r != id && *s == 1)
+        .map(|(r, _, _)| *r)
+        .expect("the child kept its first step's write");
+    let mut writes = store.writes.lock().unwrap();
+    if !keep_parent {
+        writes.retain(|(r, s, _), w| *r != id || *s != step || w.node() == "#child");
+    }
+    if !keep_child {
+        writes.retain(|(r, _, _), _| *r != child);
+    }
+    drop(writes);
+    assert_eq!(gates.calls("a").len(), 1, "the child's tool ran before the crash");
+    (id, child)
+}
+
+/// Steps restored run `run` with `io` until it stops, saving each step.
+/// Returns the final outcome.
+async fn finish(run: &mut GraphRun, io: &WithFlows, store: &Store) -> GraphOutcome {
+    for _ in 0..30 {
+        let out = run.step_durable(io, store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            return out;
+        }
+    }
+    panic!("run did not settle in 30 steps");
+}
+
+/// Crashes as `crash_after_an_answer` does, then restores the run, with a
+/// state edit first when `edit`, and finishes it. Returns the final state
+/// and how often the child's tool ran.
+async fn child_after_an_answer(keep_parent: bool, edit: bool) -> (Map<String, Value>, usize) {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID,
+    };
+    let (id, _) = crash_after_an_answer(&io, &store, &gates, keep_parent, true).await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    if edit {
+        run.update_state("note", json!("edited"), None).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+    }
+    let out = finish(&mut run, &io, &store).await;
+    (done(out), gates.calls("a").len())
+}
+
+#[tokio::test]
+async fn child_made_in_a_re_run_step_keeps_its_finished_branch() {
+    let (state, calls) = child_after_an_answer(false, false).await;
+    assert_eq!(calls, 1, "the new child applies its kept write");
+    assert_eq!(state["x"], json!("a1"));
+}
+
+#[tokio::test]
+async fn step_bump_before_the_re_run_keeps_the_kept_child_result() {
+    let (state, calls) = child_after_an_answer(true, true).await;
+    assert_eq!(calls, 1, "the kept child result matches the re-made child");
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["note"], json!("edited"));
+}
+
+#[tokio::test]
+async fn step_bump_before_the_re_run_keeps_the_child_s_own_write() {
+    let (state, calls) = child_after_an_answer(false, true).await;
+    assert_eq!(calls, 1, "the re-made child keeps its id and reads its write");
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["note"], json!("edited"));
+}
+
+#[tokio::test]
+async fn saved_parent_settles_every_child_write() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_FAN,
+    };
+    let flow = troupekit_graph::Flow::parse("test/line.toml", SUB_LINE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    for tool in ["s", "a", "b"] {
+        gates.open(tool);
+    }
+    let mut child_writes = 0;
+    let mut live_child_steps = 0;
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        child_writes += store.writes.lock().unwrap().keys().filter(|(r, _, _)| *r != id).count();
+        let children = run.child_writes();
+        live_child_steps += children.iter().filter(|(_, below)| *below != i64::MAX.unsigned_abs()).count();
+        store.drop_branch_writes(id, run.kept_writes_from()).await.unwrap();
+        for (child, below) in children {
+            assert!(below <= i64::MAX.unsigned_abs(), "every store takes the bound");
+            store.drop_branch_writes(child, below).await.unwrap();
+        }
+        let left: Vec<_> = store.writes.lock().unwrap().keys().copied().collect();
+        assert!(left.is_empty(), "the saved parent settles every write: {left:?}");
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let state = done(out);
+    assert_eq!(state["x"], json!("a1"));
+    assert!(child_writes >= 3, "the child kept a write per branch: {child_writes}");
+    assert!(live_child_steps >= 2, "the child lived across parent steps: {live_child_steps}");
+}
+
+const KID_CHANGED: &str = "name = 'kid'\nstart = 'k'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'b'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'e'\n";
+
+/// Crashes a human answer into a subflow, changes the child's flow, and
+/// checks that two retries each fail naming the child run, the node and
+/// the changed flow while no tool runs; then that the run finishes with
+/// the flow reverted (`revert`) or after its kept writes are dropped.
+/// Returns the final state and the tool calls of the old and new flow.
+async fn changed_child_flow(keep_parent: bool, keep_child: bool, revert: bool) -> (Map<String, Value>, usize, usize) {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let old = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID,
+    };
+    let new = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_CHANGED,
+    };
+    gates.open("b");
+    let (id, child) = crash_after_an_answer(&old, &store, &gates, keep_parent, keep_child).await;
+    for attempt in 0..2 {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        let err = run.step_durable(&new, &store).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Checkpoint(m) if m.contains(&child.to_string()) && m.contains("`f`") && m.contains("flow changed")),
+            "attempt {attempt}: {err}"
+        );
+        assert_eq!(gates.calls("a").len(), 1, "attempt {attempt}: the old tool never runs again");
+        assert!(gates.calls("b").is_empty(), "attempt {attempt}: the new flow never runs");
+    }
+    let out = if revert {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        finish(&mut run, &old, &store).await
+    } else {
+        let (mut run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+        let expected: Vec<String> = if keep_parent { vec!["f".into()] } else { Vec::new() };
+        assert_eq!(dropped, expected);
+        store.save(run.checkpoint()).await.unwrap();
+        for (c, below) in run.child_writes() {
+            store.drop_branch_writes(c, below).await.unwrap();
+        }
+        let orphans: Vec<_> = store.writes.lock().unwrap().keys().filter(|(r, _, _)| *r == child).copied().collect();
+        assert!(orphans.is_empty(), "the dropped attempt's child leaves no writes: {orphans:?}");
+        finish(&mut run, &new, &store).await
+    };
+    (done(out), gates.calls("a").len(), gates.calls("b").len())
+}
+
+#[tokio::test]
+async fn changed_child_flow_fails_the_retry_until_reverted() {
+    for (keep_parent, keep_child) in [(false, true), (true, true), (true, false)] {
+        let (state, old, new) = changed_child_flow(keep_parent, keep_child, true).await;
+        let case = format!("parent kept {keep_parent}, child kept {keep_child}");
+        assert_eq!((old, new), (1, 0), "{case}: nothing runs twice");
+        assert_eq!(state["x"], json!("a1"), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn changed_child_flow_runs_again_once_its_kept_writes_are_dropped() {
+    for (keep_parent, keep_child) in [(false, true), (true, true), (true, false)] {
+        let (state, old, new) = changed_child_flow(keep_parent, keep_child, false).await;
+        let case = format!("parent kept {keep_parent}, child kept {keep_child}");
+        assert_eq!((old, new), (1, 1), "{case}: the operator's drop runs the new flow once");
+        assert_eq!(state["x"], json!("b"), "{case}");
+    }
+}

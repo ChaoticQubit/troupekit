@@ -3,7 +3,9 @@ extern crate troupekit_kit as troupekit;
 mod agent;
 mod common;
 mod from_toml;
+mod flow;
 mod graph;
+mod history;
 #[cfg(feature = "knowledge")]
 mod knowledge;
 mod laws;
@@ -17,8 +19,10 @@ mod model;
 mod output;
 mod route;
 mod start;
+mod patterns;
 mod storage;
 mod stream;
+mod team_agent;
 #[path = "fixtures/tools_mod.rs"]
 mod tools_mod;
 mod trace;
