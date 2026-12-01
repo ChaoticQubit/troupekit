@@ -650,3 +650,14 @@ claims = ["B6"]
 name = "dev.troupekit.demo.e2e.KillResumeTest#android_worker_resume_for_pending"
 claims = ["B6"]
 
+[[test]]
+name = "lease::killed_worker_lease_expires_and_another_worker_finishes"
+claims = ["D7"]
+
+[[test]]
+name = "panic::assertion_panic_mid_step_leaves_a_resumable_checkpoint"
+claims = ["D12"]
+
+[[test]]
+name = "durability::normal_durability_keeps_every_commit_through_a_kill"
+claims = ["D6"]
