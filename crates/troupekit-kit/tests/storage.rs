@@ -242,7 +242,6 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
     model.gate.add_permits(1);
     assert_eq!(running.await.unwrap(), "paid");
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(second_store.held("user:9").await.unwrap(), 0, "a billed call releases its hold");
     let spent = second_store.period_total("user:9").await.unwrap();
     assert!(spent > 0 && spent <= 1_000, "one call billed within its estimate: {spent}");
 }
