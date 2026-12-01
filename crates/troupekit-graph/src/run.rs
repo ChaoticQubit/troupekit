@@ -496,8 +496,8 @@ impl GraphRun {
     }
 
     /// Returns true while an agent node holds a call cost the ledger has
-    /// not taken: the next `step` records it first, even on a failed run,
-    /// so a host keeps the job queued until it does.
+    /// not taken: the next `step` records it first, even on a failed or
+    /// waiting run, so a host keeps the job queued until it does.
     pub fn owes(&self) -> bool {
         self.branches
             .iter()
@@ -853,7 +853,7 @@ impl GraphRun {
 
     fn can_work(&self, b: &Branch) -> bool {
         match &b.at {
-            At::Agent { .. } => b.budget_paused().is_none(),
+            At::Agent { run, .. } => run.owes() || b.budget_paused().is_none(),
             At::Enter => matches!(self.node(&b.node).kind, NodeKind::Tool { .. }),
             At::Human { .. } | At::Joined | At::Left => false,
         }
