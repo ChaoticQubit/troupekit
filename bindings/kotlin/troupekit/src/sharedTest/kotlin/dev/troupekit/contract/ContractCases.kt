@@ -763,7 +763,7 @@ abstract class ContractCases {
         val manager = ScriptedModel(
             listOf(
                 toolReply("delegate_work", mapOf("coworker" to "tech", "task" to "check the cable")),
-                "Fixed: the cable was loose.",
+                answerReply("Fixed: the cable was loose."),
             ),
         )
         val crew = named("manager", manager).manages(listOf(named("tech", tech)))
@@ -788,7 +788,7 @@ abstract class ContractCases {
         val lead = ScriptedModel(
             listOf(
                 toolReply("researcher", mapOf("task" to "find when Rust 1.0 shipped")),
-                "It shipped in 2015.",
+                answerReply("It shipped in 2015."),
             ),
         )
         val agent = named("lead", lead).agentTool(named("researcher", researcher))

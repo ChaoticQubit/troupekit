@@ -710,7 +710,7 @@ final class ContractTests: XCTestCase {
         let tech = ScriptedModel(["The cable is loose."])
         let manager = ScriptedModel([
             toolReply("delegate_work", ["coworker": "tech", "task": "check the cable"]),
-            "Fixed: the cable was loose.",
+            answerReply("Fixed: the cable was loose."),
         ])
         let crew = named("manager", manager).manages(members: [named("tech", tech)])
         let answer = try await crew.build().run(input: "Fix my network")
@@ -732,7 +732,7 @@ final class ContractTests: XCTestCase {
         let researcher = ScriptedModel(["Rust 1.0 shipped in 2015."])
         let lead = ScriptedModel([
             toolReply("researcher", ["task": "find when Rust 1.0 shipped"]),
-            "It shipped in 2015.",
+            answerReply("It shipped in 2015."),
         ])
         let agent = named("lead", lead).agentTool(member: named("researcher", researcher))
         let result = try await agent.build().runOutcome(input: "When did Rust 1.0 ship?")

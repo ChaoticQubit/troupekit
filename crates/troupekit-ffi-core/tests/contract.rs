@@ -964,7 +964,7 @@ async fn crew_manager_delegates_to_member() {
             "delegate_work",
             r#"{"coworker": "tech", "task": "check the cable"}"#,
         )],
-        "Fixed: the cable was loose.",
+        r#"{"answer": "Fixed: the cable was loose."}"#,
     );
     let handle = named("manager", manager)
         .manages(vec![named("tech", tech.clone())])
@@ -1009,7 +1009,7 @@ async fn agent_tool_member_answers() {
             "researcher",
             r#"{"task": "find when Rust 1.0 shipped"}"#,
         )],
-        "It shipped in 2015.",
+        r#"{"answer": "It shipped in 2015."}"#,
     );
     let handle = named("lead", lead)
         .agent_tool(named("researcher", researcher.clone()))

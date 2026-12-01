@@ -880,7 +880,7 @@ def test_crew_manager_delegates_to_member():
     manager = ScriptedModel(
         [
             tool_reply("delegate_work", {"coworker": "tech", "task": "check the cable"}),
-            "Fixed: the cable was loose.",
+            answer_reply("Fixed: the cable was loose."),
         ]
     )
     crew = named("manager", manager).manages([named("tech", tech)])
@@ -915,7 +915,10 @@ def test_agent_tool_member_answers():
     """
     researcher = ScriptedModel(["Rust 1.0 shipped in 2015."])
     lead = ScriptedModel(
-        [tool_reply("researcher", {"task": "find when Rust 1.0 shipped"}), "It shipped in 2015."]
+        [
+            tool_reply("researcher", {"task": "find when Rust 1.0 shipped"}),
+            answer_reply("It shipped in 2015."),
+        ]
     )
     agent = named("lead", lead).agent_tool(named("researcher", researcher))
     result = with_deadline(lambda: agent.build().run_outcome("When did Rust 1.0 ship?"))
