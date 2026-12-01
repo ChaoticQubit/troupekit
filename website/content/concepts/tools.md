@@ -9,6 +9,25 @@ Tools are how an agent acts on the world: it can add numbers, fetch a page, sear
 
 In code, a tool is anything that implements the `Tool` trait. An agent or graph accepts a `#[tool]` fn, a `tool(..)` value or an `Arc<dyn Tool>`. Before a tool runs, the registry checks the call's arguments against the tool's JSON Schema, so your fn only ever sees arguments of the right shape.
 
+### Schema keywords
+
+Tool arguments are model output, so troupekit checks them with its own small validator, and it refuses a tool whose schema it could not check in full. Registering a tool fails when its schema uses a keyword outside this list:
+
+- Types and values: `type`, `enum`, `const`.
+- Objects: `properties`, `required`, `additionalProperties`, `propertyNames`, `minProperties`, `maxProperties`.
+- Arrays: `items`, `prefixItems`, `minItems`, `maxItems`, `uniqueItems`.
+- Strings and numbers: `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`.
+- Combining schemas: `anyOf`, `oneOf`, `allOf`, `not`, and `$ref` to `#` or to an entry of the root `$defs` or `definitions`.
+
+`$schema`, `$comment`, `title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly` and `format` are read as notes and not checked. `unevaluatedProperties` and `unevaluatedItems` are accepted only as `true`.
+
+Some schemas are refused:
+- a regex `pattern`;
+- `unevaluatedProperties: false` or `unevaluatedItems: false`;
+- a `$ref` to another file or URL.
+
+A check fails, rather than running on, when it descends more than 128 levels, counting each nested value, `$ref` and `anyOf`, `oneOf`, `allOf` or `not` branch, or needs more than ten million steps.
+
 ## `#[tool]` fns
 
 The quickest way to write a tool is a plain fn with `#[tool]`. The macro turns the fn into a unit struct that implements `Tool`: the doc comment becomes the description the model reads, and the arguments become the schema.

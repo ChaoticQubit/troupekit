@@ -1,3 +1,4 @@
+use crate::schema_check::Schema;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -5,7 +6,6 @@ use std::sync::Arc;
 use troupekit_core::tool::ToolSpec;
 
 const MAX_NAME_LEN: usize = 64;
-const MAX_REPORTED_ERRORS: usize = 5;
 
 /// A named group of tools built from one configuration, such as a search
 /// setup or a file of declarative HTTP tools. Register it with
@@ -46,7 +46,7 @@ impl Toolkit {
 
 struct Entry {
     tool: Arc<dyn Tool>,
-    validator: jsonschema::Validator,
+    validator: Schema,
 }
 
 /// Tools by name, each with its argument schema compiled once.
@@ -151,29 +151,19 @@ fn check_name(name: &str) -> Result<(), ToolError> {
 /// Lists why `value` breaks the schema of `validator`, at most five
 /// messages, each prefixed with the JSON pointer of the bad value.
 /// Returns an empty list when the value is valid.
-pub fn schema_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
-    validator
-        .iter_errors(value)
-        .take(MAX_REPORTED_ERRORS)
-        .map(|e| {
-            let path = e.instance_path().to_string();
-            if path.is_empty() {
-                e.to_string()
-            } else {
-                format!("{path}: {e}")
-            }
-        })
-        .collect()
+pub fn schema_errors(validator: &Schema, value: &Value) -> Vec<String> {
+    validator.errors(value)
 }
 
-/// Compiles an object `schema` into a validator, with no remote or file
-/// `$ref` resolution. Returns an error message when the top level is not
+/// Compiles an object `schema` with `Schema::compile`, which resolves
+/// only local `$ref`s and refuses any keyword it does not support.
+/// Returns an error message when the top level is not
 /// `"type": "object"` or the schema does not compile.
-pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, String> {
+pub fn compile_schema(schema: &Value) -> Result<Schema, String> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err("schema must be an object schema with \"type\": \"object\"".into());
     }
-    jsonschema::validator_for(schema).map_err(|e| e.to_string())
+    Schema::compile(schema)
 }
 
 #[cfg(test)]
@@ -286,6 +276,8 @@ pub(crate) mod tests {
             json!({"type":"string"}),
             json!([1, 2]),
             json!({"type":"object","properties":{"x":{"type":"nope"}}}),
+            json!({"type":"object","properties":{"x":{"type":"string","pattern":"^a"}}}),
+            json!({"type":"object","x-unknown":true}),
         ] {
             assert!(
                 matches!(

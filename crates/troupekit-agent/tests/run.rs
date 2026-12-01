@@ -1282,6 +1282,21 @@ async fn unknown_tool_or_eval_fails_at_new() {
             "{extra}: {err}"
         );
     }
+    let unchecked = Persona {
+        output: Some(serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "string", "pattern": "^a"}}
+        })),
+        ..persona("")
+    };
+    let err = AgentRun::new(&unchecked, ask(), Limits::default(), &s.io)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, AgentError::Setup(ref m) if m.contains("output schema") && m.contains("pattern")),
+        "{err}"
+    );
     let unloaded = Persona {
         instructions: String::new(),
         ..persona("")
