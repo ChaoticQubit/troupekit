@@ -419,6 +419,20 @@ async fn retries_bill_every_failed_try() {
 }
 
 #[tokio::test]
+async fn plain_calls_return_the_replys_own_usage() {
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+}
+
+#[tokio::test]
 async fn fallback_bills_every_failed_model() {
     let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
     let mut want = reply().usage;
