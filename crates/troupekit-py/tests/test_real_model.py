@@ -211,15 +211,23 @@ CANCEL_WAIT_S = 120
 AFTER_CANCEL_S = 20
 
 
-async def cancel_resume_after_first_call(tool):
+async def cancel_resume_after_first_call(database, tool):
     """Resumes a started run in a task and cancels the task once the run
     has called the tool, then waits for any run still going on its own.
 
-    Input: the hint tool. Output: the tool's call count at the cancel.
+    Input: the SQLite file that holds the run, since `start` and `resume`
+    need storage, and the hint tool. Output: the tool's call count at the
+    cancel.
     """
     from troupekit import aio
 
-    agent = await aio.AgentBuilder.from_toml(ROAMER).api_key_env(KEY_ENV).tool(tool).build()
+    agent = await (
+        aio.AgentBuilder.from_toml(ROAMER)
+        .api_key_env(KEY_ENV)
+        .sqlite(str(database))
+        .tool(tool)
+        .build()
+    )
     run_id = await agent.start("Start the hunt.")
     task = asyncio.create_task(agent.resume(run_id))
     deadline = time.monotonic() + CANCEL_WAIT_S
@@ -235,7 +243,7 @@ async def cancel_resume_after_first_call(tool):
     return at_cancel
 
 
-def test_python_cancelled_async_resume_stops_the_run():
+def test_python_cancelled_async_resume_stops_the_run(tmp_path):
     """Cancelling the task awaiting an async resume stops the run (#157).
 
     Input: a tool loop with room for 8 turns, resumed through
@@ -249,7 +257,7 @@ def test_python_cancelled_async_resume_stops_the_run():
     need_key("bindings.python.cancel", test, line, started)
     try:
         tool = HintTool()
-        at_cancel = asyncio.run(cancel_resume_after_first_call(tool))
+        at_cancel = asyncio.run(cancel_resume_after_first_call(tmp_path / "runs.db", tool))
         assert tool.calls <= at_cancel + 1, (
             f"the run went on after its task was cancelled: {at_cancel} tool calls at the "
             f"cancel, {tool.calls} after {AFTER_CANCEL_S} s (#157)"
