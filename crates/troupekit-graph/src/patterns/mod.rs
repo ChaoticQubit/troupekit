@@ -87,13 +87,18 @@ pub(crate) fn node_id(name: &str) -> String {
 /// `section` names the state table in the message. Returns the message
 /// for a missing or non-bool key.
 pub(crate) fn when_bool(state: &Table, key: &str, section: &str) -> Result<(), String> {
-    match state.get(key) {
-        None => Err(format!("`{key}` is not declared in [{section}]")),
-        Some(ty) if ty.as_str().map(str::trim) == Some("bool") => Ok(()),
-        Some(ty) => Err(format!(
-            "`{key}` is {ty} in [{section}]; `when` needs a `bool` key"
-        )),
+    let Some(ty) = state.get(key) else {
+        return Err(format!("`{key}` is not declared in [{section}]"));
+    };
+    let one = Table::from_iter([(key.to_string(), ty.clone())]);
+    let parsed = troupekit_agent::compile_output(&one).ok();
+    let schema = parsed.as_ref().map(|s| &s["properties"][key]);
+    if schema == Some(&serde_json::json!({"type": "boolean"})) {
+        return Ok(());
     }
+    Err(format!(
+        "`{key}` is {ty} in [{section}]; `when` needs a `bool` key"
+    ))
 }
 
 /// Checks persona name `name` at pattern field `field`.
