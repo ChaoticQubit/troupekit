@@ -186,7 +186,8 @@ pub trait UsageLedger: Send + Sync {
     /// How long one capped admission may wait on this ledger: its turn
     /// behind other admissions on it plus its `period_total` reads. Past
     /// it the admission fails as a ledger error and no model call is made.
-    /// Defaults to 30 seconds; a slow remote ledger may return more.
+    /// Defaults to 30 seconds; a slow remote ledger may return more. A read
+    /// that awaits needs a Tokio runtime with timers (`enable_time`).
     fn admission_timeout(&self) -> Duration {
         Duration::from_secs(30)
     }
