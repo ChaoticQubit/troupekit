@@ -493,7 +493,7 @@ impl Sharded {
 
     /// Records that run `run_id` belongs to `tenant`, once, on the default
     /// shard, before the run's first write. Assigning the same tenant again
-    /// is a no-op. Output: `Ok`, or `CoreError::Store` under `Router::Hash`,
+    /// is a no-op until the run holds data on the default shard. Output: `Ok`, or `CoreError::Store` under `Router::Hash`,
     /// for an unknown tenant, for a run already given another tenant
     /// (the error names only `tenant`), or for a run that already has a
     /// checkpoint, fork link or first-step branch write, for every tenant.

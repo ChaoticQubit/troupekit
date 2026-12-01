@@ -12,8 +12,8 @@ use troupekit_core::store::{
 /// through it is assigned to the tenant at its first write, so runs the
 /// engines start, fork or derive while using this view (delegate member
 /// runs, forks, kit and runner starts) land on the tenant's shard without
-/// naming a tenant. A run of another tenant is refused, even on the same
-/// shard. Log names and blob paths are kept under `tenant:<id>:`. Use it
+/// naming a tenant. A run of another tenant reads as empty and refuses
+/// writes, even on the same shard. Log names and blob paths are kept under `tenant:<id>:`. Use it
 /// for every slot where a tenant's runs start, fork or run inline. Its
 /// job queue enqueues and settles this tenant's jobs but refuses
 /// `claim_due`: workers serve every tenant, so they work the queue on the
