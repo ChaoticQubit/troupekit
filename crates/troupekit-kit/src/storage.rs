@@ -151,4 +151,50 @@ mod tests {
         assert!(!format!("{storage:?}").contains(secret));
         assert!(!storage.is_memory());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_storage_opens_one_store_for_every_clone() {
+        use std::io::Write;
+        let Ok(url) = std::env::var("TROUPEKIT_PG_URL") else {
+            assert!(
+                std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
+                "TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
+            );
+            writeln!(std::io::stderr(), "skipped: TROUPEKIT_PG_URL is not set").unwrap();
+            return;
+        };
+        let schema = format!(
+            "k_{}_{}",
+            std::process::id(),
+            troupekit_core::ids::RunId::new()
+                .to_string()
+                .replace('-', "")
+        );
+        let storage = Storage::postgres(
+            PgStore::builder()
+                .url(Secret::new(url).unwrap())
+                .schema(&schema),
+        );
+        let (first, first_ledger) = storage.open().await.unwrap();
+        let (second, second_ledger) = storage.clone().open().await.unwrap();
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "clones share one store"
+        );
+        assert!(
+            first_ledger.is_some() && second_ledger.is_some(),
+            "the store is the ledger"
+        );
+        let run = troupekit_core::ids::RunId::new();
+        first
+            .save(troupekit_core::store::Checkpoint {
+                run_id: run,
+                step: 0,
+                state: serde_json::json!(0),
+            })
+            .await
+            .unwrap();
+        assert!(second.latest(run).await.unwrap().is_some());
+    }
 }
