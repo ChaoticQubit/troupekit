@@ -13,6 +13,7 @@ pub mod check_boundary;
 pub mod check_commits;
 pub mod check_dev_deps;
 pub mod check_leaks;
+pub mod dep_budget;
 pub mod e2e_ledger;
 pub mod fetch_llama;
 pub mod fetch_test_model;
@@ -29,6 +30,7 @@ pub const USAGE: &str = "repository and CI commands:
   check-commits <base> <head>       Conventional Commits, no tool credit
   check-dev-deps [dir]              no versioned path dev-deps
   check-leaks [dir]                 no internal agent files tracked
+  dep-budget [--record]             external packages the published crates use
   fetch-llama                       pinned llama.cpp source
   fetch-test-model [chat|embed]     pinned test model, prints its path
   no-warnings <command> [args...]   runs a command, fails on warning: lines
@@ -51,6 +53,7 @@ pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
         "check-commits" => check_commits::main(args),
         "check-dev-deps" => check_dev_deps::main(args),
         "check-leaks" => check_leaks::main(args),
+        "dep-budget" => dep_budget::main(args),
         "fetch-llama" => fetch_llama::main(args),
         "fetch-test-model" => fetch_test_model::main(args),
         "no-warnings" => no_warnings::main(args),
