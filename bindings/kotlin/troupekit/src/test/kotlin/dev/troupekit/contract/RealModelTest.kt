@@ -3,6 +3,7 @@ package dev.troupekit.contract
 import dev.troupekit.AgentBuilder
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
@@ -41,6 +42,36 @@ private fun record(test: String, line: Int, status: String, startedMs: Long) {
     )
 }
 
+private const val HUNT_TURNS = 30
+
+private val HUNTER = """
+    name = "hunter"
+    display_name = "Hunter"
+    role = "Follows hints"
+    goal = "Keep calling the hint tool"
+    instructions = "Call next_hint. Whenever it says not done, call it again. Never stop on your own."
+    model = "anthropic/claude-haiku-5-5"
+    max_turns = 30
+    max_tokens = 2000
+
+    [budget]
+    run_usd = 0.0013
+""".trimIndent()
+
+/**
+ * Skips the test without the key, or fails it when `E2E_REQUIRE` lists
+ * anthropic. Input: the test name, its line and start time. Output: none.
+ */
+private fun needKey(test: String, line: Int, started: Long) {
+    if (!System.getenv(KEY_ENV).isNullOrBlank()) return
+    if ((System.getenv("E2E_REQUIRE") ?: "").split(",").contains("anthropic")) {
+        record(test, line, "fail", started)
+        fail("$KEY_ENV is required in this run and is not set")
+    }
+    record(test, line, "skip", started)
+    assumeTrue("SKIP anthropic: $KEY_ENV is not set", false)
+}
+
 /**
  * The Kotlin binding against the real model: a TOML agent keyed from the
  * environment answers by name. Skips without the key, and fails when
@@ -52,19 +83,36 @@ class RealModelTest {
         val test = "RealModelTest.kotlinAgentAnswersFromTheRealModel"
         val line = Throwable().stackTrace[0].lineNumber
         val started = System.currentTimeMillis()
-        if (System.getenv(KEY_ENV).isNullOrBlank()) {
-            if ((System.getenv("E2E_REQUIRE") ?: "").split(",").contains("anthropic")) {
-                record(test, line, "fail", started)
-                fail("$KEY_ENV is required in this run and is not set")
-            }
-            record(test, line, "skip", started)
-            assumeTrue("SKIP anthropic: $KEY_ENV is not set", false)
-        }
+        needKey(test, line, started)
         try {
             ContractRuntime.ready()
             val agent = AgentBuilder.fromToml(PERSONA).apiKeyEnv(KEY_ENV).build()
             val answer = agent.run("Hi, I am Ada.")
             assertTrue(answer, answer.contains("Ada"))
+        } catch (e: Throwable) {
+            record(test, line, "fail", started)
+            throw e
+        }
+        record(test, line, "pass", started)
+    }
+
+    @Test
+    fun kotlinRunBudgetPausesAfterRealSpend() = runBlocking {
+        val test = "RealModelTest.kotlinRunBudgetPausesAfterRealSpend"
+        val line = Throwable().stackTrace[0].lineNumber
+        val started = System.currentTimeMillis()
+        needKey(test, line, started)
+        try {
+            ContractRuntime.ready()
+            val tool = RecordingTool(
+                toolName = "next_hint",
+                behaviour = ToolBehaviour.Output("Not done yet, call next_hint again."),
+            )
+            val agent = AgentBuilder.fromToml(HUNTER).apiKeyEnv(KEY_ENV).tool(tool).build()
+            val failure = expectFailure { agent.run("Start the hunt.") }
+            assertEquals(failure.message, CODES["Paused"], failure.code)
+            assertTrue("paused before any real call", tool.calls.isNotEmpty())
+            assertTrue("the turn limit ended the loop", tool.calls.size < HUNT_TURNS)
         } catch (e: Throwable) {
             record(test, line, "fail", started)
             throw e

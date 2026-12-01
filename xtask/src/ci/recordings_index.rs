@@ -1,0 +1,347 @@
+//! `cargo xtask recordings-index <claims.toml> <videos dir> <out.json>
+//! <results...>`: joins the claim map, the result rows of a release-PR
+//! run and the recorded videos into one machine-readable index, written
+//! next to the videos. Results are the e2e-results.json object or JSON
+//! lines files. A video belongs to a test when its file stem is
+//! `slug(test name)`.
+//!
+//! A `[[test]]` may list some of its claims under `partial`: the test
+//! touches the claim but does not prove all of it. A claim is `covered`
+//! only when a test linked to it in full passed in this run; a partial
+//! link never covers a claim.
+
+use super::record::slug;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const VIDEO: [&str; 5] = ["mp4", "mov", "webm", "gif", "cast"];
+
+/// Runs the command. Input: claims file, videos dir, output file and at
+/// least one results file. Output: 0, after writing the index.
+pub fn main(args: &[String]) -> Result<u8, String> {
+    let usage = "usage: recordings-index <claims.toml> <videos dir> <out.json> <results...>";
+    let [claims, videos, out, results @ ..] = args else {
+        return Err(usage.to_string());
+    };
+    if results.is_empty() {
+        return Err(usage.to_string());
+    }
+    let claims = read(Path::new(claims))?
+        .parse::<toml::Table>()
+        .map_err(|e| format!("recordings-index: {claims}: {e}"))?;
+    let mut rows = Vec::new();
+    let mut run = Map::new();
+    let mut missing = Vec::new();
+    for file in results {
+        if !Path::new(file).is_file() {
+            eprintln!("recordings-index: {file} is missing, its job left no results");
+            missing.push(file.clone());
+            continue;
+        }
+        let (meta, found) = parse_results(&read(Path::new(file))?)
+            .map_err(|e| format!("recordings-index: {file}: {e}"))?;
+        run.extend(meta);
+        rows.extend(found);
+    }
+    let videos = list_videos(Path::new(videos))?;
+    run.insert("missing_results".into(), json!(missing));
+    let index = build(&claims, &rows, &videos, Value::Object(run))?;
+    let text = serde_json::to_string_pretty(&index).expect("index serializes");
+    std::fs::write(out, text).map_err(|e| format!("recordings-index: {out}: {e}"))?;
+    Ok(0)
+}
+
+/// Reads a text file. Output: its text, or an error naming it.
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("recordings-index: {}: {e}", path.display()))
+}
+
+/// Parses one results file: the e2e-results.json object (run fields plus
+/// `results`) or JSON lines of rows. Output: the run fields and the rows.
+fn parse_results(text: &str) -> Result<(Map<String, Value>, Vec<Value>), String> {
+    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(text) {
+        let rows = match obj.remove("results") {
+            Some(Value::Array(rows)) => rows,
+            _ => return Err("an object without a results array".into()),
+        };
+        return Ok((obj, rows));
+    }
+    let rows = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|e| format!("bad line {l:?}: {e}")))
+        .collect::<Result<Vec<Value>, String>>()?;
+    Ok((Map::new(), rows))
+}
+
+/// Lists every video file under `dir` by stem. Output: stem to the paths
+/// relative to `dir`, sorted.
+fn list_videos(dir: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry.map_err(|e| format!("recordings-index: {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !VIDEO.contains(&ext) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let rel = path.strip_prefix(dir).expect("walked under dir");
+        out.entry(stem)
+            .or_default()
+            .push(rel.to_string_lossy().into_owned());
+    }
+    for files in out.values_mut() {
+        files.sort();
+    }
+    Ok(out)
+}
+
+/// Joins claims, rows and videos. Input: the claims table, the result
+/// rows, the videos by stem and the run fields. Output: the index.
+fn build(
+    claims: &toml::Table,
+    rows: &[Value],
+    videos: &BTreeMap<String, Vec<String>>,
+    run: Value,
+) -> Result<Value, String> {
+    let list = |key: &str| -> Vec<toml::Value> {
+        claims
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let text_of =
+        |v: &toml::Value, k: &str| v.get(k).and_then(toml::Value::as_str).map(str::to_string);
+    let claim_list: Vec<(String, String)> = list("claim")
+        .iter()
+        .map(|c| {
+            Ok((
+                text_of(c, "id").ok_or("a claim without id")?,
+                text_of(c, "text").ok_or("a claim without text")?,
+            ))
+        })
+        .collect::<Result<_, &str>>()?;
+    let ids: BTreeSet<&str> = claim_list.iter().map(|(id, _)| id.as_str()).collect();
+    let strings = |t: &toml::Value, k: &str| -> Vec<String> {
+        t.get(k)
+            .and_then(toml::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut map: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for t in list("test") {
+        let name = text_of(&t, "name").ok_or("a test without name")?;
+        let ids_of = strings(&t, "claims");
+        if ids_of.is_empty() {
+            return Err(format!("test {name} has no claims"));
+        }
+        if let Some(bad) = ids_of.iter().find(|c| !ids.contains(c.as_str())) {
+            return Err(format!("test {name} names unknown claim {bad}"));
+        }
+        let partial = strings(&t, "partial");
+        if let Some(bad) = partial.iter().find(|c| !ids_of.contains(c)) {
+            return Err(format!(
+                "test {name} marks {bad} partial but does not claim it"
+            ));
+        }
+        let full = ids_of
+            .into_iter()
+            .filter(|c| !partial.contains(c))
+            .collect();
+        map.insert(name, (full, partial));
+    }
+    let mut tests = Vec::new();
+    let mut by_claim: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut partial_by_claim: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut covered: BTreeSet<&str> = BTreeSet::new();
+    let mut unmapped = Vec::new();
+    for row in rows {
+        let name = row.get("test").and_then(Value::as_str).unwrap_or_default();
+        let (claims_of, partial_of) = map.get(name).cloned().unwrap_or_default();
+        if claims_of.is_empty() && partial_of.is_empty() {
+            unmapped.push(name.to_string());
+        }
+        let passed = row.get("status").and_then(Value::as_str) == Some("pass");
+        for id in &claims_of {
+            if let Some(key) = ids.get(id.as_str()) {
+                by_claim.entry(key).or_default().push(name.to_string());
+                if passed {
+                    covered.insert(key);
+                }
+            }
+        }
+        for id in &partial_of {
+            if let Some(key) = ids.get(id.as_str()) {
+                partial_by_claim
+                    .entry(key)
+                    .or_default()
+                    .push(name.to_string());
+            }
+        }
+        tests.push(json!({
+            "test": name,
+            "feature": row.get("feature"),
+            "source": row.get("source"),
+            "status": row.get("status"),
+            "cost_usd_micros": row.get("cost_usd_micros"),
+            "claims": claims_of,
+            "partial_claims": partial_of,
+            "videos": videos.get(&slug(name)).cloned().unwrap_or_default(),
+        }));
+    }
+    let claims_out: Vec<Value> = claim_list
+        .iter()
+        .map(|(id, text)| {
+            json!({
+                "id": id,
+                "text": text,
+                "covered": covered.contains(id.as_str()),
+                "tests": by_claim.get(id.as_str()).cloned().unwrap_or_default(),
+                "partial_tests": partial_by_claim.get(id.as_str()).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let without: Vec<&str> = claim_list
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !by_claim.contains_key(id))
+        .collect();
+    let not_covered: Vec<&str> = claim_list
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !covered.contains(id))
+        .collect();
+    Ok(json!({
+        "run": run,
+        "claims": claims_out,
+        "tests": tests,
+        "tests_without_claims": unmapped,
+        "claims_without_tests": without,
+        "claims_not_covered": not_covered,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_claims_rows_and_videos() {
+        let claims: toml::Table = r#"
+            [[claim]]
+            id = "M1"
+            text = "caps stop runs"
+            [[claim]]
+            id = "D6"
+            text = "power loss"
+            [[test]]
+            name = "spend::run_limit_stops_before_the_call"
+            claims = ["M1"]
+        "#
+        .parse()
+        .unwrap();
+        let (run, rows) = parse_results(
+            r#"{"commit":"abc","results":[{"test":"spend::run_limit_stops_before_the_call","status":"pass"},{"test":"other","status":"skip"}]}"#,
+        )
+        .unwrap();
+        let mut videos = BTreeMap::new();
+        videos.insert(
+            "spend--run_limit_stops_before_the_call".to_string(),
+            vec!["e2e/spend--run_limit_stops_before_the_call.mp4".to_string()],
+        );
+        let index = build(&claims, &rows, &videos, Value::Object(run)).unwrap();
+        assert_eq!(index["run"]["commit"], "abc");
+        assert_eq!(
+            index["tests"][0]["videos"][0],
+            "e2e/spend--run_limit_stops_before_the_call.mp4"
+        );
+        assert_eq!(
+            index["claims"][0]["tests"][0],
+            "spend::run_limit_stops_before_the_call"
+        );
+        assert_eq!(index["claims_without_tests"], json!(["D6"]));
+        assert_eq!(index["tests_without_claims"], json!(["other"]));
+    }
+
+    #[test]
+    fn partial_link_never_covers_a_claim() {
+        let claims: toml::Table = r#"
+            [[claim]]
+            id = "M1"
+            text = "caps stop runs"
+            [[claim]]
+            id = "M5"
+            text = "caps hold across restarts"
+            [[test]]
+            name = "a"
+            claims = ["M1", "M5"]
+            partial = ["M5"]
+            [[test]]
+            name = "b"
+            claims = ["M1"]
+        "#
+        .parse()
+        .unwrap();
+        let (_, rows) = parse_results(
+            "{\"test\":\"a\",\"status\":\"pass\"}\n{\"test\":\"b\",\"status\":\"skip\"}\n",
+        )
+        .unwrap();
+        let index = build(&claims, &rows, &BTreeMap::new(), Value::Null).unwrap();
+        assert_eq!(index["claims"][0]["covered"], json!(true));
+        assert_eq!(index["claims"][0]["tests"], json!(["a", "b"]));
+        assert_eq!(index["claims"][1]["covered"], json!(false));
+        assert_eq!(index["claims"][1]["tests"], json!([]));
+        assert_eq!(index["claims"][1]["partial_tests"], json!(["a"]));
+        assert_eq!(index["tests"][0]["partial_claims"], json!(["M5"]));
+        assert_eq!(index["claims_without_tests"], json!(["M5"]));
+        assert_eq!(index["claims_not_covered"], json!(["M5"]));
+    }
+
+    #[test]
+    fn skipped_test_never_covers_a_claim() {
+        let claims: toml::Table =
+            "[[claim]]\nid = \"P2\"\ntext = \"t\"\n[[test]]\nname = \"x\"\nclaims = [\"P2\"]\n"
+                .parse()
+                .unwrap();
+        let (_, rows) = parse_results("{\"test\":\"x\",\"status\":\"skip\"}\n").unwrap();
+        let index = build(&claims, &rows, &BTreeMap::new(), Value::Null).unwrap();
+        assert_eq!(index["claims"][0]["covered"], json!(false));
+    }
+
+    #[test]
+    fn refuses_a_partial_claim_the_test_does_not_name() {
+        let claims: toml::Table = "[[claim]]\nid = \"M1\"\ntext = \"t\"\n[[test]]\nname = \"x\"\nclaims = [\"M1\"]\npartial = [\"M5\"]\n"
+            .parse()
+            .unwrap();
+        assert!(build(&claims, &[], &BTreeMap::new(), Value::Null).is_err());
+    }
+
+    #[test]
+    fn refuses_a_test_naming_an_unknown_claim() {
+        let claims: toml::Table =
+            "[[claim]]\nid = \"M1\"\ntext = \"t\"\n[[test]]\nname = \"x\"\nclaims = [\"Z9\"]\n"
+                .parse()
+                .unwrap();
+        assert!(build(&claims, &[], &BTreeMap::new(), Value::Null).is_err());
+    }
+
+    #[test]
+    fn reads_json_lines() {
+        let (run, rows) = parse_results("{\"test\":\"a\"}\n{\"test\":\"b\"}\n").unwrap();
+        assert!(run.is_empty());
+        assert_eq!(rows.len(), 2);
+    }
+}

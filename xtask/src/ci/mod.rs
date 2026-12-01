@@ -18,6 +18,9 @@ pub mod e2e_ledger;
 pub mod fetch_llama;
 pub mod fetch_test_model;
 pub mod kiri;
+pub mod record;
+pub mod record_device;
+pub mod recordings_index;
 pub mod no_warnings;
 pub mod release_push;
 pub mod release_update;
@@ -39,6 +42,10 @@ pub const USAGE: &str = "repository and CI commands:
   run-examples [--check]            runs every example in the table
   e2e-ledger                        e2e spend ledger total (feature ledger)
   kiri <command> [args...]          runs a command in the test container
+  record <out> <name> -- <cmd...>   one test in a terminal recording
+  record-each <out> cargo|pytest -- <args...>   each test in its own recording
+  record-device <out> ios <udid>|android <adb> <test...>   each device test on screen video
+  recordings-index <claims> <videos> <out.json> <results...>   video to test to claim index
   build-aar [--check] [--emulator]  Android AAR
   build-xcframework [--check]       Swift XCFramework
   build-wheel [out dir]             Python abi3 wheel
@@ -62,6 +69,11 @@ pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
         "run-examples" => run_examples::main(args),
         "e2e-ledger" => e2e_ledger::main(args),
         "kiri" => kiri::main(args),
+        "record" => record::main(args),
+        "record-each" => record::each(args),
+        "record-device" => record_device::main(args),
+        "exit-code" => record::exit_code(args),
+        "recordings-index" => recordings_index::main(args),
         "build-aar" => build_aar::main(args),
         "build-xcframework" => build_xcframework::main(args),
         "build-wheel" => build_wheel::main(args),
