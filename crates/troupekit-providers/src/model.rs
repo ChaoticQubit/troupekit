@@ -365,7 +365,8 @@ impl HttpModel {
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
             if declared(&error) {
-                FailedCall::from(error)
+                let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
+                FailedCall { error, usage }
             } else {
                 cut(error)
             }

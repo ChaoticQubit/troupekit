@@ -346,6 +346,42 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
 }
 
 #[tokio::test]
+async fn a_unary_error_the_provider_declares_bills_the_usage_it_reported() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::Anthropic,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"usage":{"input_tokens":7,"output_tokens":2}}"#,
+            ProviderErrorKind::Server,
+        ),
+        (
+            Protocol::OpenAi,
+            r#"{"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+        (
+            Protocol::Gemini,
+            r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"},"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+    ];
+    for (protocol, body, kind) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body)]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(failed.error.kind, kind, "{protocol:?}");
+        assert_eq!(
+            failed.usage,
+            Usage {
+                input_tokens: 7,
+                output_tokens: 2,
+                cost_usd_micros: 0
+            },
+            "{protocol:?}: a declared error dropped the usage it reported"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejects_invalid_or_mismatched_requests_before_sending() {
     let (model, transport) = scripted_model(Protocol::OpenAi, vec![]);
     let mut req = CompletionRequest::user("hi", 0);
