@@ -138,7 +138,7 @@ async fn transport_caps_body() {
     let err = body_of(&*transport, &format!("{BASE}/chat"))
         .await
         .unwrap_err();
-    assert_eq!(err, HttpErrorKind::Rejected);
+    assert_eq!(err, HttpErrorKind::Decode);
 }
 
 #[tokio::test]
@@ -241,7 +241,7 @@ async fn sink_tells_the_host_to_stop_once_over_the_cap() {
     let err = body_of(&*transport, &format!("{BASE}/chat"))
         .await
         .unwrap_err();
-    assert_eq!(err, HttpErrorKind::Rejected);
+    assert_eq!(err, HttpErrorKind::Decode);
     assert_eq!(*seen.lock().unwrap(), vec![true, true, false, false]);
 }
 
@@ -330,4 +330,44 @@ async fn transport_accepts_final_url_with_the_default_port() {
         .err()
         .unwrap();
     assert_eq!(err.kind, HttpErrorKind::Rejected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_past_the_host_reply_cap_bills_at_least_max_tokens() {
+    use troupekit_providers::model::{Endpoint, HttpModel, Model};
+    use troupekit_providers::request::{CompletionRequest, Delta};
+    use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
+    let started = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";
+    let host = host(Box::new(move |request, sink| {
+        sink.head(200, request.url, Vec::new());
+        sink.chunk(started.as_bytes().to_vec());
+        sink.chunk(vec![b' '; 4096]);
+        Ok(())
+    }));
+    let transport = wrap_transport(host, BASE, false, 1024);
+    let endpoint = Endpoint {
+        protocol: Protocol::Anthropic,
+        base_url: BASE.into(),
+        auth: AuthStyle::NoKey,
+        quirks: Quirks::default(),
+    };
+    let model = HttpModel::new("vendor/m-1", "m-1", endpoint, None, transport).unwrap();
+    let req = CompletionRequest::user("hi", 10);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Decode,
+        "the stream failed before the reply cap: {:?}",
+        failed.error
+    );
+    assert!(
+        failed.usage.output_tokens >= u64::from(req.max_tokens),
+        "an accepted stream cut at the host reply cap billed {} output tokens, under max_tokens {}",
+        failed.usage.output_tokens,
+        req.max_tokens
+    );
+    assert!(failed.usage.input_tokens >= req.max_input_tokens());
 }

@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
+use troupekit_core::message::{ContentPart, MediaSource};
 use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
 use troupekit_providers::request::{CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
@@ -345,6 +346,95 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     assert_eq!(unary.usage, Usage::default());
 }
 
+/// A transport whose accepted stream sends `first` and then fails its
+/// next chunk with `kind`, as the bindings' host sink does at its reply
+/// cap.
+struct FailsMidStream {
+    first: &'static str,
+    kind: HttpErrorKind,
+}
+
+/// The body of `FailsMidStream`: one chunk, then the error.
+struct FailingBody {
+    first: Option<Vec<u8>>,
+    kind: HttpErrorKind,
+}
+
+#[async_trait::async_trait]
+impl troupekit_providers::transport::Body for FailingBody {
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        match self.first.take() {
+            Some(bytes) => Ok(Some(bytes)),
+            None => Err(HttpError::new(self.kind, "reply is over the reply cap")),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl troupekit_providers::transport::Transport for FailsMidStream {
+    async fn send(
+        &self,
+        request: troupekit_providers::transport::HttpRequest,
+    ) -> Result<troupekit_providers::transport::HttpResponse, HttpError> {
+        Ok(troupekit_providers::transport::HttpResponse {
+            status: 200,
+            url: request.url,
+            headers: Vec::new(),
+            body: Box::new(FailingBody {
+                first: Some(self.first.as_bytes().to_vec()),
+                kind: self.kind,
+            }),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
+    let started = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: 10,
+        cost_usd_micros: 0,
+    };
+    for kind in [
+        HttpErrorKind::Rejected,
+        HttpErrorKind::Invalid,
+        HttpErrorKind::Blocked,
+        HttpErrorKind::Network,
+        HttpErrorKind::Timeout,
+    ] {
+        let endpoint = Endpoint {
+            protocol: Protocol::Anthropic,
+            base_url: "https://h.test".into(),
+            auth: AuthStyle::Bearer,
+            quirks: Quirks::default(),
+        };
+        let model = HttpModel::new(
+            "vendor/m-1",
+            "m-1",
+            endpoint,
+            test_key(),
+            Arc::new(FailsMidStream {
+                first: started,
+                kind,
+            }),
+        )
+        .unwrap();
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failed.usage, bound,
+            "{kind:?} on an accepted stream was billed as an error the provider declared"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_unary_error_the_provider_declares_bills_the_usage_it_reported() {
     let req = CompletionRequest::user("hi", 10);
@@ -402,6 +492,25 @@ async fn rejects_invalid_or_mismatched_requests_before_sending() {
         ProviderErrorKind::Network
     );
     assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_gemini_request_with_a_video_url_is_refused_before_sending() {
+    let (model, transport) = scripted_model(Protocol::Gemini, vec![]);
+    let mut req = CompletionRequest::user("describe it", 10);
+    req.messages[0].parts.push(ContentPart::Image {
+        media_type: "video/mp4".into(),
+        source: MediaSource::Url {
+            url: "gs://bucket/clip.mp4".into(),
+        },
+    });
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::BadRequest);
+    assert_eq!(failed.usage, Usage::default());
+    assert!(
+        transport.sent().is_empty(),
+        "a video billed past its 4096-token allowance was sent"
+    );
 }
 
 #[tokio::test]
