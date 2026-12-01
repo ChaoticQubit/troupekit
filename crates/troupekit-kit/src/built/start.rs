@@ -29,7 +29,7 @@ impl BuiltAgent {
         let store = self.durable("start")?;
         let messages = self.messages(input.into()).await?;
         let inner = &self.inner;
-        let run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
+        let run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), inner.io.as_ref()).await?;
         store.save(run.checkpoint()).await?;
         Ok(run.run_id())
     }
@@ -62,7 +62,7 @@ impl BuiltAgent {
         let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
         run.tighten(&current);
         match run.state().clone() {
-            RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output).text)),
+            RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output, &self.inner.member_tools).text)),
             RunState::Failed { error } => {
                 return Err(KitError::failed(run_id, error, run.host_failed()))
             }
@@ -93,7 +93,7 @@ impl BuiltAgent {
             Some(deadline) => Instant::now() + extra >= deadline,
             None => false,
         };
-        let io: &dyn AgentIo = &self.inner.io;
+        let io: &dyn AgentIo = self.inner.io.as_ref();
         let saved_wait = retry_left(&run, io.clock().now_ms());
         if !saved_wait.is_zero() {
             if spent(saved_wait) {
@@ -120,7 +120,7 @@ impl BuiltAgent {
             }
             match step {
                 StepOutcome::Continue => {}
-                StepOutcome::Done(output) => return Ok(Progress::Done(outcome(&run, output).text)),
+                StepOutcome::Done(output) => return Ok(Progress::Done(outcome(&run, output, &self.inner.member_tools).text)),
                 StepOutcome::Retry { error, .. } => {
                     assert!(run.retries() > 0);
                     let attempts = run.retries() - 1;
@@ -150,7 +150,14 @@ impl BuiltAgent {
         Ok(Progress::Pending { run_id })
     }
 
-    fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
+    /// Returns the durable store for `what`. Refuses a team agent, whose
+    /// runs are graph runs, and an agent without `Storage::sqlite(..)` or
+    /// `Storage::custom(..)` checkpoints. Read only.
+    pub(crate) fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
+        if self.is_team() {
+            let m = format!("{what} is not built yet for a team agent");
+            return Err(KitError::config(&self.inner.persona.name, m));
+        }
         match &self.inner.store {
             Some(store) => Ok(store.clone()),
             None => Err(KitError::config(

@@ -99,6 +99,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn usage_sums_saturate() {
+        let top = Usage { input_tokens: u64::MAX, output_tokens: 1, cost_usd_micros: u64::MAX };
+        let one = Usage { input_tokens: 1, output_tokens: 1, cost_usd_micros: 1 };
+        let sum = Usage { input_tokens: u64::MAX, output_tokens: 2, cost_usd_micros: u64::MAX };
+        assert_eq!(top + one, sum);
+    }
+
+    #[test]
     fn usage_adds() {
         let mut u = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 30 };
         u += Usage { input_tokens: 1, output_tokens: 2, cost_usd_micros: 3 };

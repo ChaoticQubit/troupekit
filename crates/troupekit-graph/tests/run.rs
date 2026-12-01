@@ -1501,3 +1501,127 @@ async fn only_a_host_kind_marks_the_graph_host_failed() {
         assert_eq!(back.host_failed(), host, "{kind:?}");
     }
 }
+
+fn spending_tool(reply: ToolOutput, caps: Arc<Mutex<Vec<Option<u64>>>>) -> (Fixture, Workflow) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            caps.lock().unwrap().push(ctx.max_usd_micros);
+            let reply = reply.clone();
+            async move { Ok(reply) }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    (fixture(planner_model(), tools, Conditions::new()), wf(text))
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_capped_and_charged_to_the_run() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+    };
+    let limits = Limits {
+        run: Some(1_000),
+        ..Limits::default()
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(*caps.lock().unwrap(), [Some(1_000)]);
+    assert_eq!(run.usage().cost_usd_micros, 700);
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::error("member paused").with_usage(spend), caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(run.step(&f.io).await, GraphOutcome::Failed(_)));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "a failed call still charges its spend"
+    );
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_recorded_once_per_ledger_key() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+    };
+    let limits = Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let total = |f: &Fixture| {
+        let agent = f.io.agent.clone();
+        async move { agent.ledger().period_total("goal:1").await.unwrap() }
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(drive(&mut run, &f.io).await, GraphOutcome::Done(_)));
+    assert_eq!(total(&f).await, 700);
+    let recorded = ToolOutput::text("ok")
+        .with_usage(spend)
+        .with_recorded_keys(vec!["goal:1".into()]);
+    let (f, w) = spending_tool(recorded, caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(drive(&mut run, &f.io).await, GraphOutcome::Done(_)));
+    assert_eq!(total(&f).await, 0, "the tool already recorded it in this ledger");
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}
+
+#[tokio::test]
+async fn a_failed_fan_out_still_charges_every_tool_branch() {
+    let spend = |cost_usd_micros| troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros,
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("seed", |_, _| async {
+            Ok(ToolOutput::text("{}"))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("left", move |_, _| async move {
+            Ok(ToolOutput::error("left broke").with_usage(spend(300)))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("right", move |_, _| async move {
+            Ok(ToolOutput::error("right broke").with_usage(spend(400)))
+        }))
+        .unwrap();
+    let text = FAN_OUT
+        .replacen("tool = \"meet\"", "tool = \"left\"", 1)
+        .replacen("tool = \"meet\"", "tool = \"right\"", 1);
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let mut run = GraphRun::new(wf(&text), Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "every branch that ran charges its spend"
+    );
+}

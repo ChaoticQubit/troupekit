@@ -7,10 +7,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{fence_capped, valid_tool_name, Tool, ToolContext, ToolError, ToolOutput};
 
@@ -34,75 +35,11 @@ const STEPS_SLACK: u64 = 8;
 
 static ACTIVE: Mutex<BTreeMap<RunId, u32>> = Mutex::new(BTreeMap::new());
 
-static SPEND: Mutex<BTreeMap<RunId, Spent>> = Mutex::new(BTreeMap::new());
-
-/// What one caller run's tool step lets each member run spend, and what
-/// its member runs spent so far.
-struct Spent {
-    share: Option<u64>,
-    micros: u64,
-}
-
-/// A caller run's tool step, open while its tool calls run. `ToolContext`
-/// carries only the caller's run id, so this process-wide table is how a
-/// member run learns the caller's remaining run budget: each member is
-/// capped at `share` and charges its spend here, and the caller adds the
-/// total to its own usage when the step ends. While one step of a run id
-/// is open, a second open of the same id shares it and closes to zero.
-pub(crate) struct MemberSpend {
-    run: RunId,
-    owner: bool,
-}
-
-impl MemberSpend {
-    /// Opens the tool step of run `run`, whose member runs may each spend
-    /// at most `share` micros (`None`: no run cap). Returns the guard.
-    pub(crate) fn open(run: RunId, share: Option<u64>) -> MemberSpend {
-        let mut table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
-        let owner = !table.contains_key(&run);
-        if owner {
-            table.insert(run, Spent { share, micros: 0 });
-        }
-        MemberSpend { run, owner }
-    }
-
-    /// Closes the step. Returns what its member runs spent, in micros.
-    pub(crate) fn close(self) -> u64 {
-        if !self.owner {
-            return 0;
-        }
-        let table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
-        table.get(&self.run).map_or(0, |s| s.micros)
-    }
-
-    fn share_of(caller: Option<RunId>) -> Option<u64> {
-        let table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
-        caller.and_then(|c| table.get(&c)).and_then(|s| s.share)
-    }
-
-    fn charge(caller: Option<RunId>, micros: u64) {
-        let mut table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(s) = caller.and_then(|c| table.get_mut(&c)) {
-            s.micros = s.micros.saturating_add(micros);
-        }
-    }
-}
-
-impl Drop for MemberSpend {
-    fn drop(&mut self) {
-        if self.owner {
-            let mut table = SPEND.lock().unwrap_or_else(|p| p.into_inner());
-            let removed = table.remove(&self.run);
-            assert!(removed.is_some(), "an open step is in the table until dropped");
-        }
-    }
-}
-
-/// Bounds and options for agents called as tools: the delegation depth,
-/// base limits and a spend cap for each member run, an optional store for
-/// member checkpoints and whether `ask_question` is offered. `Default` holds
-/// the safe values: depth 3, no base limits, the member persona budget, no
-/// store, `ask_question` on.
+/// Bounds and options for agents called as tools: delegation depth, base
+/// limits and a spend cap per member run, a member checkpoint store and
+/// `ask_question`. Members also stay within the caller's remaining budget.
+/// `Default` is safe: depth 3, no base limits, the member persona budget,
+/// no store, `ask_question` on.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct DelegateSettings {
@@ -174,7 +111,8 @@ impl DelegateSettings {
         self
     }
 
-    /// Turns the `ask_question` delegation tool on or off.
+    /// Turns the `ask_question` delegation tool on or off; `delegate_work`
+    /// is always offered.
     /// Returns the settings.
     pub fn with_ask_question(mut self, on: bool) -> Self {
         self.ask_question = on;
@@ -216,15 +154,23 @@ impl DelegateSettings {
         self.ask_question
     }
 
-    fn member_limits(&self) -> Limits {
-        let mut limits = self.limits.clone();
-        limits.run = match (limits.run, self.max_run_usd_micros) {
+    /// The limits of a member run: the base limits with the run cap
+    /// tightened to `max_run_usd_micros` and to `caller`, what the calling
+    /// run may still spend on this call. Returns the limits.
+    fn member_limits(&self, caller: Option<u64>) -> Limits {
+        let stricter = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let mut limits = self.limits.clone();
+        limits.run = stricter(stricter(limits.run, self.max_run_usd_micros), caller);
         assert!(
             limits.run <= self.limits.run.or(limits.run),
             "the cap only tightens"
+        );
+        assert!(
+            caller.is_none() || limits.run <= caller,
+            "a member stays within its caller"
         );
         limits
     }
@@ -352,7 +298,7 @@ impl AgentTool {
         member: RunId,
         task: &str,
         context: Option<&str>,
-        share: Option<u64>,
+        caller: Option<u64>,
     ) -> Result<AgentRun, String> {
         let mut text = task.to_string();
         if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
@@ -360,15 +306,7 @@ impl AgentTool {
             text.push_str(c);
         }
         let input = vec![Message::text(Role::User, text)];
-        let mut limits = self.settings.member_limits();
-        limits.run = match (limits.run, share) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        assert!(
-            share.is_none_or(|b| limits.run.is_some_and(|r| r <= b)),
-            "a member never gets more than the caller's share"
-        );
+        let limits = self.settings.member_limits(caller);
         let run = AgentRun::new(&self.persona, input, limits, self.io.as_ref())
             .await
             .map_err(|e| e.to_string())?;
@@ -412,7 +350,7 @@ impl AgentTool {
         Err(format!("member run took more than {steps_max} steps"))
     }
 
-    fn reply(&self, member: RunId, outcome: StepOutcome) -> ToolOutput {
+    fn reply(&self, member: RunId, outcome: StepOutcome, usage: Usage) -> ToolOutput {
         let source = format!("agent {}", self.spec.name);
         let fence = |text: &str| fence_capped(&source, text, ANSWER_CHARS_MAX, false);
         let (key, text, is_error) = match outcome {
@@ -435,29 +373,41 @@ impl AgentTool {
             body.contains(&member.to_string()),
             "the reply names the member run"
         );
-        if is_error {
+        let out = if is_error {
             ToolOutput::error(body)
         } else {
             ToolOutput::text(body)
-        }
+        };
+        out.with_usage(usage)
     }
 
+    /// Runs or resumes member run `member` on `task` and `context` within
+    /// `ctx.max_usd_micros`. Returns the fenced reply with the member run's
+    /// whole usage, not yet counted by the caller, and the caller keys the
+    /// member already recorded it under when both write one ledger.
     async fn run_member(
         &self,
         member: RunId,
         task: &str,
         context: Option<&str>,
-        share: Option<u64>,
-    ) -> (ToolOutput, u64) {
+        ctx: &ToolContext,
+    ) -> ToolOutput {
+        let caller = ctx.max_usd_micros;
+        let none = Usage::default();
         let restored = match self.restore(member).await {
             Ok(r) => r,
-            Err(e) => return (self.reply(member, StepOutcome::Failed(e)), 0),
+            Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
         };
         let mut run = match restored {
-            Some(run) => run,
-            None => match self.start(member, task, context, share).await {
+            Some(mut run) => {
+                if let Some(max) = caller {
+                    run.cap_run(max);
+                }
+                run
+            }
+            None => match self.start(member, task, context, caller).await {
                 Ok(run) => run,
-                Err(e) => return (self.reply(member, StepOutcome::Failed(e)), 0),
+                Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
             },
         };
         let outcome = match run.state() {
@@ -469,7 +419,21 @@ impl AgentTool {
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
-        (self.reply(member, outcome), run.usage().cost_usd_micros)
+        let same_ledger = ctx.ledger == Some(LedgerId::of(self.io.ledger()));
+        let recorded: Vec<String> = if same_ledger {
+            run.period_keys()
+                .into_iter()
+                .filter(|k| ctx.ledger_keys.contains(k))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert!(
+            recorded.iter().all(|k| ctx.ledger_keys.contains(k)),
+            "only caller keys are reported as recorded"
+        );
+        self.reply(member, outcome, run.usage())
+            .with_recorded_keys(recorded)
     }
 }
 
@@ -499,9 +463,7 @@ impl Tool for AgentTool {
             depth <= self.settings.max_depth,
             "depth is checked on entry"
         );
-        let share = MemberSpend::share_of(ctx.run_id);
-        let (out, spent) = self.run_member(member, task, context, share).await;
-        MemberSpend::charge(ctx.run_id, spent);
+        let out = self.run_member(member, task, context, ctx).await;
         drop(active);
         Ok(out)
     }

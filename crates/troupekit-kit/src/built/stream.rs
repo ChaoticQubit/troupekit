@@ -396,7 +396,7 @@ pub(crate) trait BaseIo: Send + Sync + 'static {
 
 impl BaseIo for BuiltAgent {
     fn io(&self) -> &dyn AgentIo {
-        &self.inner.io
+        self.inner.io.as_ref()
     }
 }
 

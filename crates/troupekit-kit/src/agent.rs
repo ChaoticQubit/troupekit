@@ -69,8 +69,9 @@ pub struct Agent {
     model_client: Option<Arc<dyn Model>>,
     price: Option<Price>,
     events: Option<Arc<dyn EventSink>>,
-    ledger: Option<Arc<dyn UsageLedger>>,
-    retries: u32,
+    pub(crate) ledger: Option<Arc<dyn UsageLedger>>,
+    pub(crate) retries: u32,
+    pub(crate) retries_set: bool,
     law_paths: Vec<PathBuf>,
     inline_laws: Vec<String>,
     auto_laws: bool,
@@ -83,6 +84,7 @@ pub struct Agent {
     pub(crate) download: bool,
     #[cfg(feature = "local")]
     pub(crate) local_settings: troupekit_local::LocalChatSettings,
+    pub(crate) members: crate::team_agent::Members,
 }
 
 impl Agent {
@@ -117,6 +119,7 @@ impl Agent {
             events: None,
             ledger: None,
             retries: DEFAULT_RETRIES,
+            retries_set: false,
             law_paths: Vec::new(),
             inline_laws: Vec::new(),
             auto_laws: true,
@@ -129,6 +132,7 @@ impl Agent {
             download: false,
             #[cfg(feature = "local")]
             local_settings: troupekit_local::LocalChatSettings::default(),
+            members: crate::team_agent::Members::default(),
         }
     }
 
@@ -343,10 +347,11 @@ impl Agent {
     }
 
     /// Sets how often a transient provider failure is retried per run.
-    /// At most 32, checked at `build`; defaults to 3.
-    /// Returns the builder.
+    /// At most 32, checked at `build`; defaults to 3, and a team leader
+    /// left unset keeps the team flow's 5. Returns the builder.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
+        self.retries_set = true;
         self
     }
 
@@ -407,6 +412,13 @@ impl Agent {
                 ),
             ));
         }
+        if self.members.has_tools() {
+            let flat = self.attach_members().await?;
+            return Box::pin(flat.build()).await;
+        }
+        if self.members.is_team() {
+            return self.build_team().await;
+        }
         #[cfg(feature = "local")]
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
@@ -437,6 +449,7 @@ impl Agent {
         io.ledger = ledger;
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
+        let member_tools = this.members.tool_names().to_vec();
         let built = BuiltAgent::new(
             prepared.persona,
             io,
@@ -445,14 +458,17 @@ impl Agent {
             this.retries,
             prepared.laws,
         )
-        .with_trace(traced);
+        .with_trace(traced)
+        .with_member_tools(member_tools);
         #[cfg(feature = "knowledge")]
         let built = built.with_preamble(preamble);
         Ok(built)
     }
 
     pub(crate) fn graph_conflict(&self) -> Option<&'static str> {
-        if self.limits != Limits::default() {
+        if !self.members.is_empty() {
+            Some("agent tools, delegates, members or handoffs; graphs do not take them yet")
+        } else if self.limits != Limits::default() {
             Some("limits; set them on the graph")
         } else if !self.law_paths.is_empty() || !self.inline_laws.is_empty() {
             Some("laws; set them on the graph")

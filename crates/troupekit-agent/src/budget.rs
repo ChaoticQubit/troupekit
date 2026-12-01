@@ -402,16 +402,39 @@ pub async fn record(
     ledger: &dyn UsageLedger,
     usage: Usage,
 ) -> Result<(), CoreError> {
-    let mut keys: Vec<&str> = [&limits.scope, &limits.user]
-        .into_iter()
-        .flatten()
-        .map(|l| l.key.as_str())
-        .collect();
-    keys.dedup();
-    for key in keys {
-        ledger.record(key, usage).await?;
+    record_except(limits, ledger, usage, &[]).await
+}
+
+/// Adds `usage` to the ledger under the scope and user keys of `limits`,
+/// except the keys in `skip`, which already hold it in this ledger.
+/// Returns the first ledger failure.
+pub async fn record_except(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+    usage: Usage,
+    skip: &[String],
+) -> Result<(), CoreError> {
+    for key in period_keys(limits) {
+        if !skip.contains(&key) {
+            ledger.record(&key, usage).await?;
+        }
     }
     Ok(())
+}
+
+/// Returns the scope and user keys of `limits`, in that order, once per
+/// distinct key, so scope and user caps on one key charge it once.
+/// Empty when neither period limit is set. The keys a run records its
+/// spend under.
+pub fn period_keys(limits: &Limits) -> Vec<String> {
+    let mut keys: Vec<String> = [&limits.scope, &limits.user]
+        .into_iter()
+        .flatten()
+        .map(|l| l.key.clone())
+        .collect();
+    keys.dedup();
+    assert!(keys.len() <= 2, "at most a scope and a user key");
+    keys
 }
 
 #[cfg(test)]
