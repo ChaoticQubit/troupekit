@@ -1,13 +1,20 @@
-use crate::run::{ask, persona, run_to_end, setup, text, usage, PRICE, Q};
+use crate::run::{ask, persona, run_to_end, setup, step_to_end, text, usage, PRICE, Q};
+use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use troupekit_agent::run::{AgentRun, StepOutcome};
-use troupekit_agent::{AgentError, Limits, Persona};
+use troupekit_agent::{AgentError, Limits, Persona, SimpleIo};
+use troupekit_core::clock::FixedClock;
+use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
+use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemInteractions;
-use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::{InteractionStore, ReplySource};
-use troupekit_providers::{CompletionResponse, StopReason};
-use troupekit_tools::{typed_tool, ToolContext, ToolOutput};
+use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
+use troupekit_core::store::{InteractionRow, InteractionStore, ReplySource, ToolRow};
+use troupekit_providers::{
+    CompletionRequest, CompletionResponse, Delta, FailedCall, Model, StopReason,
+};
+use troupekit_tools::{typed_tool, ToolContext, ToolOutput, ToolRegistry};
 
 fn call(name: &str, arguments: Value) -> crate::run::Reply {
     Ok(CompletionResponse {
@@ -137,4 +144,210 @@ fn a_bad_redact_pattern_names_the_setting() {
     )
     .unwrap();
     assert_eq!(off.record, None);
+}
+
+struct FlakyStore {
+    inner: InMemInteractions,
+    fail_left: AtomicUsize,
+    cap: usize,
+}
+
+impl FlakyStore {
+    fn new(fail: usize, cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: InMemInteractions::default(),
+            fail_left: AtomicUsize::new(fail),
+            cap,
+        })
+    }
+
+    fn refuse<T: serde::Serialize>(&self, row: &T) -> Result<(), CoreError> {
+        let len = serde_json::to_string(row).unwrap().len();
+        if len > self.cap {
+            return Err(CoreError::TooLarge(format!("row is {len} bytes")));
+        }
+        let left = self.fail_left.load(Ordering::SeqCst);
+        if left > 0 {
+            self.fail_left.store(left - 1, Ordering::SeqCst);
+            return Err(CoreError::Store("disk full".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl InteractionStore for FlakyStore {
+    async fn record_call(&self, row: InteractionRow) -> Result<bool, CoreError> {
+        self.refuse(&row)?;
+        self.inner.record_call(row).await
+    }
+    async fn record_tool(&self, row: ToolRow) -> Result<bool, CoreError> {
+        self.refuse(&row)?;
+        self.inner.record_tool(row).await
+    }
+    async fn interactions(&self, run_id: RunId) -> Result<Vec<InteractionRow>, CoreError> {
+        self.inner.interactions(run_id).await
+    }
+    async fn tool_calls(&self, run_id: RunId) -> Result<Vec<ToolRow>, CoreError> {
+        self.inner.tool_calls(run_id).await
+    }
+    async fn delete_run(&self, run_id: RunId) -> Result<u64, CoreError> {
+        self.inner.delete_run(run_id).await
+    }
+}
+
+const RECORD_ON: &str = "[record]\nenabled = true";
+
+#[tokio::test]
+async fn a_failed_record_write_never_pays_for_the_model_call_again() {
+    let mut s = setup(vec![text("done"), text("unused")], PRICE);
+    let store = FlakyStore::new(2, usize::MAX);
+    s.io.interactions = Some(store.clone());
+    let mut run = AgentRun::new(&persona(RECORD_ON), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let out = step_to_end(&mut run, &s.io).await;
+        assert!(
+            matches!(&out, StepOutcome::Retry { error, .. } if error.contains("disk full")),
+            "{out:?}"
+        );
+        run = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    }
+    assert!(matches!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(_)
+    ));
+    assert_eq!(
+        s.model.seen().len(),
+        1,
+        "the billed reply is never asked for again"
+    );
+    assert_eq!(run.usage().input_tokens, 10, "billed once");
+    assert_eq!(store.interactions(run.run_id()).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_oversized_row_drops_its_images_with_a_marker() {
+    let mut s = setup(vec![text("done")], PRICE);
+    let store = FlakyStore::new(0, 3_000);
+    s.io.interactions = Some(store.clone());
+    let image = ContentPart::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Base64 {
+            data: "A".repeat(4_000),
+        },
+    };
+    let input = vec![Message::new(
+        Role::User,
+        vec![
+            ContentPart::Text {
+                text: "what is this".into(),
+            },
+            image,
+        ],
+    )
+    .unwrap()];
+    let mut run = AgentRun::new(&persona(RECORD_ON), input, Limits::default(), &s.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(_)
+    ));
+    let stored = serde_json::to_string(&store.interactions(run.run_id()).await.unwrap()).unwrap();
+    assert!(!stored.contains("AAAAAAAA"), "{stored}");
+    assert!(stored.contains("image dropped from the record"), "{stored}");
+    assert!(stored.contains("what is this"), "text is kept");
+}
+
+#[tokio::test]
+async fn a_row_still_too_large_without_images_omits_its_bodies() {
+    let mut s = setup(vec![text("done")], PRICE);
+    let store = FlakyStore::new(0, 3_000);
+    s.io.interactions = Some(store.clone());
+    let input = vec![Message::text(Role::User, &"x".repeat(4_000))];
+    let mut run = AgentRun::new(&persona(RECORD_ON), input, Limits::default(), &s.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(_)
+    ));
+    let rows = store.interactions(run.run_id()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].request["omitted"].is_string());
+    assert_eq!(
+        rows[0].usage.input_tokens, 10,
+        "usage is kept for the audit"
+    );
+}
+
+struct ReachedVendor;
+
+#[async_trait]
+impl Model for ReachedVendor {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+    async fn complete(&self, _req: &CompletionRequest) -> crate::run::Reply {
+        unreachable!("billed path only")
+    }
+    async fn stream(
+        &self,
+        _req: &CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> crate::run::Reply {
+        unreachable!("billed path only")
+    }
+    async fn complete_billed(
+        &self,
+        _req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(self.failed())
+    }
+    async fn stream_billed(
+        &self,
+        _req: &CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(self.failed())
+    }
+}
+
+impl ReachedVendor {
+    fn failed(&self) -> FailedCall {
+        FailedCall {
+            error: ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                "context too long for ada@example.com",
+            ),
+            usage: usage(10, 0),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_call_that_reached_the_vendor_is_recorded_with_its_error() {
+    let mut io =
+        SimpleIo::new(ToolRegistry::new()).with_model("fake/m", Arc::new(ReachedVendor), PRICE);
+    io.clock = Arc::new(FixedClock::new(1_000));
+    let store = Arc::new(InMemInteractions::default());
+    io.interactions = Some(store.clone());
+    let extra = "[record]\nenabled = true\n[record.redact]\nkinds = ['email']";
+    let mut run = AgentRun::new(&persona(extra), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &io).await,
+        StepOutcome::Failed(_)
+    ));
+    let rows = store.interactions(run.run_id()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let error = rows[0].response["error"].as_str().unwrap();
+    assert!(
+        error.contains("context too long") && error.contains("[email]"),
+        "{error}"
+    );
+    assert_eq!(rows[0].usage.input_tokens, 10);
 }

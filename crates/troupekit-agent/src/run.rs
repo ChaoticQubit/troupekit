@@ -3,14 +3,14 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::record;
+use crate::record::{self, Shrink};
 use crate::persona::{open_trace, Persona, SavedTrace};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
-use troupekit_core::error::ProviderErrorKind;
+use troupekit_core::error::{CoreError, ProviderErrorKind};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
@@ -137,6 +137,20 @@ pub struct AgentRun {
     parent: Option<(RunId, u64)>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     replies: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unrecorded: Vec<Unrecorded>,
+    #[serde(skip)]
+    record_error: Option<String>,
+}
+
+/// A record row the store refused, kept in the checkpoint so the next
+/// step writes it before anything else and the billed call that produced
+/// it is never made again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Unrecorded {
+    Call(InteractionRow),
+    Tool(ToolRow),
 }
 
 /// Leaves a zero reply count out of the checkpoint, so a run without the
@@ -217,6 +231,8 @@ impl AgentRun {
             host_failed: false,
             parent: None,
             replies: 0,
+            unrecorded: Vec::new(),
+            record_error: None,
         })
     }
 
@@ -493,6 +509,14 @@ impl AgentRun {
     }
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
+        if !self.unrecorded.is_empty() {
+            for row in std::mem::take(&mut self.unrecorded) {
+                self.write_row(io, row).await;
+            }
+            if let Some(outcome) = self.record_retry() {
+                return outcome;
+            }
+        }
         match &self.state {
             RunState::Done { output } => return StepOutcome::Done(output.clone()),
             RunState::Failed { error } => return StepOutcome::Failed(error.clone()),
@@ -569,7 +593,62 @@ impl AgentRun {
             StepOutcome::Retry { .. } => self.retries = self.retries.saturating_add(1),
             StepOutcome::Continue => {}
         }
+        if !matches!(outcome, StepOutcome::Retry { .. }) {
+            if let Some(retry) = self.record_retry() {
+                return retry;
+            }
+        }
         outcome
+    }
+
+    /// Turns record rows the store refused into a `Retry`, so the host
+    /// steps again and the rows are written before any more work.
+    /// Output: the retry, or `None` when every row was written.
+    fn record_retry(&mut self) -> Option<StepOutcome> {
+        if self.unrecorded.is_empty() {
+            self.record_error = None;
+            return None;
+        }
+        self.retries = self.retries.saturating_add(1);
+        let error = self.record_error.take().unwrap_or_else(|| "store refused a row".into());
+        Some(StepOutcome::Retry {
+            error: format!("interaction record: {error}"),
+            retry_after_ms: None,
+        })
+    }
+
+    /// Writes one record row. A row above the store's size cap is written
+    /// again with images dropped, then with its bodies omitted, each with a
+    /// marker saying so; any other refusal keeps the row for the next step.
+    async fn write_row(&mut self, io: &dyn AgentIo, row: Unrecorded) {
+        let Some(store) = io.interactions() else {
+            self.record_error = Some("the host gives no interaction store".into());
+            self.unrecorded.push(row);
+            return;
+        };
+        let mut last = row.clone();
+        for shrink in [Shrink::Keep, Shrink::Images, Shrink::Bodies] {
+            let Some(next) = (match &row {
+                Unrecorded::Call(r) => record::shrink_call(r, shrink).map(Unrecorded::Call),
+                Unrecorded::Tool(r) => record::shrink_tool(r, shrink).map(Unrecorded::Tool),
+            }) else {
+                continue;
+            };
+            let result = match &next {
+                Unrecorded::Call(r) => store.record_call(r.clone()).await,
+                Unrecorded::Tool(r) => store.record_tool(r.clone()).await,
+            };
+            last = next;
+            match result {
+                Ok(_) => return,
+                Err(CoreError::TooLarge(e)) => self.record_error = Some(e),
+                Err(e) => {
+                    self.record_error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        self.unrecorded.push(last);
     }
 
     fn emit(&mut self, io: &dyn AgentIo, body: EventBody) {
@@ -760,7 +839,11 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, priced(handle, usage), used).await?;
+                    let billed = priced(handle, usage);
+                    self.bill(io, billed, used).await?;
+                    let error = e.to_string();
+                    self.record_call(io, handle, req, Err(&error), billed, started_ms)
+                        .await?;
                 }
                 if e.is_retryable() {
                     return Err(StepOutcome::Retry {
@@ -782,7 +865,8 @@ impl AgentRun {
         }
         drop(span);
         self.bill(io, reply.usage, used).await?;
-        self.record_reply(io, handle, req, &reply, started_ms).await?;
+        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms)
+            .await?;
         Ok(reply)
     }
 
@@ -798,16 +882,19 @@ impl AgentRun {
         }
     }
 
-    /// Writes one billed reply to the interaction record, redacted, when
-    /// the record is on. Every reply of the run gets the next sequence
-    /// number, so a resumed step writes the same keys and changes nothing.
-    /// Output: the failed outcome when the store refuses the row.
-    async fn record_reply(
+    /// Writes one billed call to the interaction record, redacted, when
+    /// the record is on: the reply, or the error of a failed call that
+    /// reached the vendor. Every billed call of the run gets the next
+    /// sequence number, so a resumed step writes the same keys and changes
+    /// nothing. A refused row waits in `unrecorded`; only a redaction
+    /// config that does not compile fails the step.
+    async fn record_call(
         &mut self,
         io: &dyn AgentIo,
         handle: &ModelHandle,
         req: &CompletionRequest,
-        reply: &CompletionResponse,
+        reply: Result<&CompletionResponse, &str>,
+        usage: Usage,
         started_ms: i64,
     ) -> Result<(), StepOutcome> {
         let Some(redactor) = self.redactor()? else {
@@ -815,8 +902,9 @@ impl AgentRun {
         };
         let seq = self.replies;
         self.replies += 1;
-        let Some(store) = io.interactions() else {
-            return Err(self.fail("record is on but the host gives no interaction store".into()));
+        let response = match reply {
+            Ok(reply) => record::response(&redactor, reply).0,
+            Err(error) => serde_json::json!({"error": redactor.text(error)}),
         };
         let row = InteractionRow {
             run_id: self.run_id,
@@ -826,14 +914,12 @@ impl AgentRun {
             model: handle.model.id().to_string(),
             source: ReplySource::Model,
             request: record::request(&redactor, req).0,
-            response: record::response(&redactor, reply).0,
-            usage: reply.usage,
+            response,
+            usage,
             started_ms,
             finished_ms: io.clock().now_ms(),
         };
-        if let Err(e) = store.record_call(row).await {
-            return Err(self.fail(format!("interaction record: {e}")));
-        }
+        self.write_row(io, Unrecorded::Call(row)).await;
         Ok(())
     }
 
@@ -944,8 +1030,8 @@ impl AgentRun {
     }
 
     /// Writes the step's tool calls to the interaction record, redacted,
-    /// when the record is on. Output: the failed outcome when the store
-    /// refuses a row.
+    /// when the record is on; a refused row waits in `unrecorded`.
+    /// Output: the failed outcome when the redaction config is bad.
     async fn record_tools(
         &mut self,
         io: &dyn AgentIo,
@@ -959,9 +1045,6 @@ impl AgentRun {
         let Some(redactor) = self.redactor()? else {
             return Ok(());
         };
-        let Some(store) = io.interactions() else {
-            return Err(self.fail("record is on but the host gives no interaction store".into()));
-        };
         for ((c, out), &finished_ms) in calls.iter().zip(outputs).zip(finished) {
             let row = ToolRow {
                 run_id: self.run_id,
@@ -974,9 +1057,7 @@ impl AgentRun {
                 started_ms,
                 finished_ms,
             };
-            if let Err(e) = store.record_tool(row).await {
-                return Err(self.fail(format!("interaction record: {e}")));
-            }
+            self.write_row(io, Unrecorded::Tool(row)).await;
         }
         Ok(())
     }
