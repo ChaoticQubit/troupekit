@@ -77,5 +77,7 @@ async fn memory_backend_passes_the_suite() {
     report.assert_clean(&[
         "blob_above_the_cap_is_too_large",
         "keyword_search_ranks_by_bm25",
+        "processes_record_spend_without_loss",
+        "processes_lease_each_job_once",
     ]);
 }

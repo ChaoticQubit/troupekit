@@ -17,8 +17,11 @@ mod blobs;
 mod checkpoints;
 mod ledger;
 mod memory;
+mod processes;
 mod queue;
 mod vectors;
+
+pub use processes::{serve_peer, ROLE_CLAIM, ROLE_RECORD};
 
 /// The time every store opened for a case starts at, in Unix milliseconds.
 /// Cases compute due times and expiries from it and `Opened::advance`.
@@ -46,6 +49,7 @@ pub enum Cap {
     Ledger,
     Vectors,
     Keyword,
+    Processes,
 }
 
 /// The stores one handle reaches. A slot is `None` when the backend does
@@ -77,6 +81,18 @@ pub trait Opened: Send + Sync {
     /// Returns the store's current time in Unix milliseconds, `START_MS`
     /// plus every `advance` so far.
     fn now_ms(&self) -> i64;
+
+    /// Starts `count` processes that each open their own handle onto this
+    /// store at `now_ms`, call `serve_peer(role, ..)` and print its lines;
+    /// waits for all of them. A backend declaring `Cap::Processes`
+    /// overrides it. Output: each peer's lines, or the error of a peer that
+    /// failed. Default: `CoreError::Store`, the store lives in one process.
+    async fn run_peers(&self, role: &str, count: usize) -> Result<Vec<Vec<String>>, CoreError> {
+        let _ = (role, count);
+        Err(CoreError::Store(
+            "this backend has no peer processes".into(),
+        ))
+    }
 }
 
 /// Opens stores of one backend for the suite.
@@ -167,6 +183,7 @@ fn cases() -> Vec<Case> {
     all.extend(queue::cases());
     all.extend(ledger::cases());
     all.extend(vectors::cases());
+    all.extend(processes::cases());
     assert!(all.iter().map(|c| c.name).collect::<BTreeSet<_>>().len() == all.len());
     all
 }
