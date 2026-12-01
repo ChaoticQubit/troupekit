@@ -456,6 +456,7 @@ impl Agent {
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
         let member_tools = this.members.tool_names().to_vec();
+        let private = this.route.private;
         let built = BuiltAgent::new(
             prepared.persona,
             io,
@@ -466,7 +467,8 @@ impl Agent {
             prepared.laws,
         )
         .with_trace(traced)
-        .with_member_tools(member_tools);
+        .with_member_tools(member_tools)
+        .with_private(private);
         #[cfg(feature = "knowledge")]
         let built = built.with_preamble(preamble);
         Ok(built)

@@ -255,6 +255,10 @@ impl Tool for BuiltAgent {
         }
         self.agent_tool().call(args, ctx).await
     }
+
+    fn uses_network(&self) -> bool {
+        !self.is_private()
+    }
 }
 
 const TEAM_MEMBERS_MAX: usize = 32;

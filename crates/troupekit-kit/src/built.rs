@@ -165,6 +165,7 @@ struct Inner {
     store: Option<Arc<dyn CheckpointStore>>,
     route_ledger: Arc<dyn UsageLedger>,
     retries: u32,
+    private: bool,
     laws: Laws,
     trace: Option<Traced>,
     #[cfg(feature = "knowledge")]
@@ -203,12 +204,19 @@ impl BuiltAgent {
                 store,
                 route_ledger,
                 retries,
+                private: false,
                 laws,
                 trace: None,
                 #[cfg(feature = "knowledge")]
                 preamble: None,
             }),
         }
+    }
+
+    pub(crate) fn with_private(mut self, private: bool) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltAgent is not shared");
+        inner.private = private;
+        self
     }
 
     pub(crate) fn with_trace(mut self, trace: Option<Traced>) -> Self {
@@ -410,6 +418,13 @@ impl BuiltAgent {
         );
         inner.team = Some(team);
         self
+    }
+
+    /// Returns true when the agent was built private, so it never calls a
+    /// cloud model. A built agent used as a tool reports the network
+    /// otherwise. Read only.
+    pub(crate) fn is_private(&self) -> bool {
+        self.inner.private
     }
 
     pub(crate) fn is_team(&self) -> bool {

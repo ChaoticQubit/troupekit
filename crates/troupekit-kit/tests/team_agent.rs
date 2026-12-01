@@ -698,3 +698,20 @@ async fn private_leader_refuses_a_member_that_is_not_private() {
         );
     }
 }
+
+#[tokio::test]
+async fn private_leader_refuses_a_built_agent_tool_that_is_not_private() {
+    let built = greeter().build().await.unwrap();
+    assert!(built.uses_network(), "a cloud agent used as a tool reports the network");
+    let err = lead(echo_model())
+        .tool(built)
+        .private(true)
+        .build()
+        .await
+        .unwrap_err();
+    let message = config_message(err);
+    assert!(
+        message.contains("cannot use network tool `greeter`"),
+        "{message}"
+    );
+}
