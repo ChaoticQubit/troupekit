@@ -462,6 +462,8 @@ pub struct GraphRun {
     gone: Vec<RunId>,
     #[serde(skip)]
     made: Vec<RunId>,
+    #[serde(skip)]
+    caps_read: bool,
     #[serde(default, skip_serializing_if = "no_tries")]
     owed_tries: u32,
     #[serde(default, skip_serializing_if = "no_tries")]
@@ -552,6 +554,7 @@ impl GraphRun {
             owed_tries: 0,
             gotos: 0,
             owed: Vec::new(),
+            caps_read: false,
             seq: 0,
             steps: 0,
             time_limit_ms: None,
@@ -1905,6 +1908,9 @@ impl GraphRun {
         if let Err(e) = self.prepare_registries(io).await {
             return Ok(GraphOutcome::Failed(e));
         }
+        if let Err(e) = self.read_persona_caps(io).await {
+            return Ok(GraphOutcome::Failed(e));
+        }
         let done = match marks {
             Some(m) => self.check_marks(m.done)?,
             None => BTreeMap::new(),
@@ -2472,6 +2478,63 @@ impl GraphRun {
             },
         );
         Ok(true)
+    }
+
+    /// Lowers the persona caps of every agent branch in flight to its
+    /// persona's current budget, once per loaded run, and tightens the
+    /// branch with them, so a budget lowered while the run was saved binds
+    /// a branch that started before. Output: the persona load failure.
+    async fn read_persona_caps(&mut self, io: &dyn GraphIo) -> Result<(), String> {
+        if self.caps_read {
+            return Ok(());
+        }
+        let agents: Vec<(usize, String)> = self
+            .branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b.at, At::Agent { .. }))
+            .map(|(i, b)| match &self.node(&b.node).kind {
+                NodeKind::Agent { persona, .. } => (i, persona.clone()),
+                _ => unreachable!("agent branches sit at agent nodes"),
+            })
+            .collect();
+        let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        for (i, name) in agents {
+            let node = self.branches[i].node.clone();
+            let p = io
+                .persona(&name)
+                .await
+                .map_err(|e| format!("node `{node}`: {e}"))?;
+            let spent = self.usage().cost_usd_micros;
+            let base = self.limits.clone();
+            let At::Agent {
+                run,
+                call_cap,
+                run_cap,
+                ..
+            } = &mut self.branches[i].at
+            else {
+                unreachable!("collected as an agent branch");
+            };
+            *call_cap = lower(*call_cap, p.budget.call_usd_micros);
+            *run_cap = lower(*run_cap, p.budget.run_usd_micros);
+            let own = run.usage().cost_usd_micros;
+            run.tighten(&node_limits(
+                &base,
+                spent.saturating_sub(own),
+                *call_cap,
+                *run_cap,
+            ));
+            assert!(
+                run_cap.is_none_or(|cap| run.limits().run.is_some_and(|r| r <= cap)),
+                "a branch never runs past its persona's run cap"
+            );
+        }
+        self.caps_read = true;
+        Ok(())
     }
 
     async fn prepare_registries(&mut self, io: &dyn GraphIo) -> Result<(), String> {
