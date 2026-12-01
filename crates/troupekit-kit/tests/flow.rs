@@ -843,6 +843,89 @@ async fn subgraph_nests_and_repeats() {
     assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("<HI:2:4>"));
 }
 
+/// Keeps every step and branch write in memory and records the run id of
+/// each branch write, so a test can see which runs still hold rows.
+#[derive(Default)]
+struct Rows {
+    inner: troupekit_core::inmem::InMemCheckpoints,
+    runs: std::sync::Mutex<std::collections::BTreeSet<troupekit_core::ids::RunId>>,
+}
+
+#[async_trait::async_trait]
+impl troupekit_core::store::CheckpointStore for Rows {
+    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.save(cp).await
+    }
+
+    async fn latest(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.inner.latest(run_id).await
+    }
+
+    async fn history(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+    ) -> Result<Vec<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.inner.history(run_id).await
+    }
+
+    async fn save_branch(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+        step: u64,
+        write: troupekit_core::store::BranchWrite,
+    ) -> Result<bool, troupekit_core::error::CoreError> {
+        self.runs.lock().unwrap().insert(run_id);
+        self.inner.save_branch(run_id, step, write).await
+    }
+
+    async fn branch_writes(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+        step: u64,
+    ) -> Result<Vec<troupekit_core::store::BranchWrite>, troupekit_core::error::CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+
+    async fn drop_branch_writes(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+        below: u64,
+    ) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.drop_branch_writes(run_id, below).await
+    }
+}
+
+#[tokio::test]
+async fn finished_subgraph_leaves_no_branch_rows() {
+    use troupekit_core::store::CheckpointStore;
+    let store = std::sync::Arc::new(Rows {
+        inner: troupekit_core::inmem::InMemCheckpoints::with_history(),
+        runs: Default::default(),
+    });
+    let built = Graph::new("outer")
+        .subgraph("a", fan())
+        .checkpoints(troupekit::Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let report = built.run_with("  hi  ").await.unwrap();
+    assert_eq!(report.output(), &serde_json::json!("HI:2"));
+    let runs = store.runs.lock().unwrap().clone();
+    assert!(
+        runs.iter().any(|r| *r != report.run_id()),
+        "the child's fan-out kept its branch writes under the child run"
+    );
+    for run in runs {
+        for step in 0..=64 {
+            let left = store.branch_writes(run, step).await.unwrap();
+            assert!(left.is_empty(), "run {run} step {step} keeps {} rows", left.len());
+        }
+    }
+}
+
 #[tokio::test]
 async fn subgraph_refuses_what_it_would_drop() {
     let gated = Graph::new("gated")

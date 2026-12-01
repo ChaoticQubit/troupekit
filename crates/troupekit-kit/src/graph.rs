@@ -1044,11 +1044,15 @@ impl BuiltGraph {
 
     /// Saves `run`'s checkpoint, then drops the branch writes below the
     /// lowest step the saved run still reads, so a step bump never loses
-    /// a kept branch result. Returns the store error.
+    /// a kept branch result, and the writes of its child runs the saved
+    /// state settles. Returns the store error.
     pub(crate) async fn keep(&self, run: &GraphRun) -> Result<(), KitError> {
         let store = &self.inner.store;
         store.save(run.checkpoint()).await?;
         let _dropped = store.drop_branch_writes(run.run_id(), run.kept_writes_from()).await?;
+        for (child, below) in run.child_writes() {
+            let _dropped = store.drop_branch_writes(child, below).await?;
+        }
         Ok(())
     }
 
