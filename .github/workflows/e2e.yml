@@ -51,6 +51,8 @@ jobs:
           echo "1b405bbda565b33c3c4718de67fedc3535580603c0694b1ff3fb04f363430a20  $bin/asciinema" | sha256sum -c -
           echo "f111e315cd71056b116302342553dd765b7297579ed511f111d0cedb442aeda6  $bin/agg" | sha256sum -c -
           chmod +x "$bin/asciinema" "$bin/agg"
+          command -v ffmpeg || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg; }
+          ffmpeg -version > /dev/null
           echo "$bin" >> "$GITHUB_PATH"
           echo "E2E_RECORD_DIR=$RUNNER_TEMP/recordings" >> "$GITHUB_ENV"
       - name: cpu features
@@ -244,6 +246,8 @@ jobs:
           echo "1f0c76da7855601df93e5dccdf69b7c683b81beff1411e38b3802de1f5fc7a1c  $bin/asciinema" | shasum -a 256 -c -
           echo "742b2b6230529b72f310acb835e9479496000f2eabc97b0993cabe1d7fe70171  $bin/agg" | shasum -a 256 -c -
           chmod +x "$bin/asciinema" "$bin/agg"
+          command -v ffmpeg || brew install ffmpeg
+          ffmpeg -version > /dev/null
           echo "$bin" >> "$GITHUB_PATH"
           cargo build --locked -p xtask
       - name: build the XCFramework and the Swift bindings
@@ -295,6 +299,9 @@ jobs:
       startsWith(github.head_ref, 'release/') &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -307,13 +314,19 @@ jobs:
           path: results
           merge-multiple: true
       - name: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | "\(.id) \(.name)"' > "$RUNNER_TEMP/artifacts.txt"
           cargo build --locked -p xtask
-          target/debug/xtask recordings-index crates/troupekit-e2e/claims.toml recordings recordings/index.json \
+          target/debug/xtask recordings-index --run-url "$RUN_URL" --artifacts "$RUNNER_TEMP/artifacts.txt" \
+            crates/troupekit-e2e/claims.toml recordings recordings/index.json \
             results/e2e-results.json results/e2e-results-swift.jsonl recordings/recordings-*/*/results.jsonl recordings/recordings-*/results.jsonl
-          jq '{claims: (.claims | length), tests: (.tests | length), without_tests: (.claims_without_tests | length), tests_without_claims: (.tests_without_claims | length)}' recordings/index.json >> "$GITHUB_STEP_SUMMARY"
+          cat recordings/index.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: recordings

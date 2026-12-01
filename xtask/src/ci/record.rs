@@ -144,10 +144,12 @@ fn render(out: &Path, stem: &str) -> Result<(), String> {
     if !agg.success() {
         return Err(format!("record: agg failed on {}", cast.display()));
     }
-    let Ok(probe) = Command::new("ffmpeg").arg("-version").output() else {
-        return Ok(());
-    };
-    if !probe.status.success() {
+    let found = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|probe| probe.status.success());
+    if !found {
+        eprintln!("record: ffmpeg is not on PATH, {stem} gets a GIF and no MP4");
         return Ok(());
     }
     let made = Command::new("ffmpeg")

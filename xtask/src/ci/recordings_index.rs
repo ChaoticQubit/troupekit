@@ -1,9 +1,17 @@
-//! `cargo xtask recordings-index <claims.toml> <videos dir> <out.json>
-//! <results...>`: joins the claim map, the result rows of a release-PR
-//! run and the recorded videos into one machine-readable index, written
-//! next to the videos. Results are the e2e-results.json object or JSON
-//! lines files. A video belongs to a test when its file stem is
-//! `slug(test name)`.
+//! `cargo xtask recordings-index [--run-url <url> --artifacts <file>]
+//! <claims.toml> <videos dir> <out.json> <results...>`: joins the claim
+//! map, the result rows of a release-PR run and the recorded videos into
+//! one machine-readable index, written next to the videos, plus a
+//! Markdown table of every test with its claims and video links in the
+//! same place with the `.md` extension. Results are the e2e-results.json
+//! object or JSON lines files. A video belongs to a test when its file
+//! stem is `slug(test name)`.
+//!
+//! The videos dir holds one folder per downloaded artifact. `--artifacts`
+//! names a file of `<artifact id> <artifact name>` lines for this run, so
+//! each video gets the download link of the artifact that holds it:
+//! `<run url>/artifacts/<id>`. A test that ran (pass or fail) with no
+//! video is listed under `tests_without_video`.
 //!
 //! A `[[test]]` may list some of its claims under `partial`: the test
 //! touches the claim but does not prove all of it. A claim is `covered`
@@ -22,7 +30,25 @@ const VIDEO: [&str; 5] = ["mp4", "mov", "webm", "gif", "cast"];
 /// Runs the command. Input: claims file, videos dir, output file and at
 /// least one results file. Output: 0, after writing the index.
 pub fn main(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: recordings-index <claims.toml> <videos dir> <out.json> <results...>";
+    let usage = "usage: recordings-index [--run-url <url> --artifacts <file>] <claims.toml> <videos dir> <out.json> <results...>";
+    let mut args = args;
+    let mut run_url = None;
+    let mut artifacts_file = None;
+    while let [flag, value, rest @ ..] = args {
+        match flag.as_str() {
+            "--run-url" => run_url = Some(value.trim_end_matches('/').to_string()),
+            "--artifacts" => artifacts_file = Some(value.clone()),
+            _ => break,
+        }
+        args = rest;
+    }
+    if run_url.is_some() != artifacts_file.is_some() {
+        return Err(format!("{usage}: --run-url and --artifacts go together"));
+    }
+    let artifacts = match (&run_url, &artifacts_file) {
+        (Some(url), Some(file)) => artifact_urls(url, &read(Path::new(file))?)?,
+        _ => BTreeMap::new(),
+    };
     let [claims, videos, out, results @ ..] = args else {
         return Err(usage.to_string());
     };
@@ -48,10 +74,120 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     }
     let videos = list_videos(Path::new(videos))?;
     run.insert("missing_results".into(), json!(missing));
-    let index = build(&claims, &rows, &videos, Value::Object(run))?;
+    let mut index = build(&claims, &rows, &videos, Value::Object(run))?;
+    link(&mut index, &artifacts);
     let text = serde_json::to_string_pretty(&index).expect("index serializes");
     std::fs::write(out, text).map_err(|e| format!("recordings-index: {out}: {e}"))?;
+    let md = Path::new(out).with_extension("md");
+    std::fs::write(&md, summary(&index))
+        .map_err(|e| format!("recordings-index: {}: {e}", md.display()))?;
     Ok(0)
+}
+
+/// Parses `<id> <name>` lines into artifact name to download link.
+/// Input: the run URL and the file text. Output: the links, or an error
+/// naming a bad line.
+fn artifact_urls(run_url: &str, text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (id, name) = line
+            .trim()
+            .split_once(' ')
+            .filter(|(id, name)| id.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty())
+            .ok_or_else(|| format!("recordings-index: bad artifacts line {line:?}"))?;
+        out.insert(name.trim().to_string(), format!("{run_url}/artifacts/{id}"));
+    }
+    Ok(out)
+}
+
+/// Adds `video_links` to every test (each video path with the download
+/// link of the artifact folder it sits in, or null when that artifact is
+/// unknown) and `tests_without_video` (tests that ran but have no video).
+/// Input: the index from `build` and the artifact links.
+fn link(index: &mut Value, artifacts: &BTreeMap<String, String>) {
+    let mut without = Vec::new();
+    let tests = index["tests"]
+        .as_array_mut()
+        .expect("build writes a tests array");
+    for test in tests.iter_mut() {
+        let videos: Vec<String> = test["videos"]
+            .as_array()
+            .expect("build writes a videos array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        let ran = matches!(test["status"].as_str(), Some("pass" | "fail"));
+        if ran && videos.is_empty() {
+            without.push(test["test"].clone());
+        }
+        let links: Vec<Value> = videos
+            .iter()
+            .map(|v| {
+                let folder = v.split(['/', '\\']).next().unwrap_or_default();
+                json!({"file": v, "artifact": folder, "url": artifacts.get(folder)})
+            })
+            .collect();
+        test["video_links"] = Value::Array(links);
+    }
+    index["tests_without_video"] = Value::Array(without);
+}
+
+/// Renders the index as Markdown: counts, the claims not covered, then one
+/// row per test with its status, claims (partial ones marked) and video
+/// links. Input: the linked index. Output: the text.
+fn summary(index: &Value) -> String {
+    let count = |key: &str| index[key].as_array().map_or(0, Vec::len);
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let cell = |text: &str| text.replace('|', "\\|");
+    let mut out = format!(
+        "## Recordings\n\n{} tests, {} without a video, {} without a claim; {} claims not covered: {}\n\n| Test | Status | Claims | Video |\n|---|---|---|---|\n",
+        count("tests"),
+        count("tests_without_video"),
+        count("tests_without_claims"),
+        count("claims_not_covered"),
+        ids(&index["claims_not_covered"]).join(", "),
+    );
+    for test in index["tests"].as_array().into_iter().flatten() {
+        let mut claims = ids(&test["claims"]);
+        claims.extend(
+            ids(&test["partial_claims"])
+                .into_iter()
+                .map(|c| format!("{c} (partial)")),
+        );
+        let videos: Vec<String> = test["video_links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| {
+                let file = l["file"].as_str().unwrap_or_default();
+                let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                match l["url"].as_str() {
+                    Some(url) => format!("[{}]({url})", cell(name)),
+                    None => cell(file),
+                }
+            })
+            .collect();
+        out.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            cell(test["test"].as_str().unwrap_or_default()),
+            test["status"].as_str().unwrap_or("none"),
+            cell(&claims.join(", ")),
+            if videos.is_empty() {
+                "none".to_string()
+            } else {
+                videos.join(" ")
+            },
+        ));
+    }
+    out
 }
 
 /// Reads a text file. Output: its text, or an error naming it.
@@ -279,6 +415,50 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_each_video_to_its_artifact_and_lists_tests_without_one() {
+        let claims: toml::Table = r#"
+            [[claim]]
+            id = "M1"
+            text = "caps stop runs"
+            [[test]]
+            name = "a|b"
+            claims = ["M1"]
+            partial = ["M1"]
+        "#
+        .parse()
+        .unwrap();
+        let rows = parse_results(
+            "{\"test\":\"a|b\",\"status\":\"pass\"}\n{\"test\":\"c\",\"status\":\"fail\"}\n{\"test\":\"d\",\"status\":\"skip\"}\n",
+        )
+        .unwrap()
+        .1;
+        let videos = BTreeMap::from([(
+            slug("a|b"),
+            vec![format!("recordings-e2e/e2e/{}.mp4", slug("a|b"))],
+        )]);
+        let artifacts = artifact_urls(
+            "https://github.com/o/r/actions/runs/9",
+            "17 recordings-e2e\n\n18 recordings-ios\n",
+        )
+        .unwrap();
+        let mut index = build(&claims, &rows, &videos, Value::Null).unwrap();
+        link(&mut index, &artifacts);
+        assert_eq!(
+            index["tests"][0]["video_links"][0]["url"],
+            json!("https://github.com/o/r/actions/runs/9/artifacts/17")
+        );
+        assert_eq!(index["tests_without_video"], json!(["c"]));
+        let md = summary(&index);
+        assert!(md.contains("| a\\|b | pass | M1 (partial) | ["), "{md}");
+        assert!(
+            md.contains("](https://github.com/o/r/actions/runs/9/artifacts/17) |"),
+            "{md}"
+        );
+        assert!(md.contains("| c | fail |  | none |"), "{md}");
+        assert!(artifact_urls("u", "x recordings-e2e").is_err());
+    }
 
     #[test]
     fn joins_claims_rows_and_videos() {
