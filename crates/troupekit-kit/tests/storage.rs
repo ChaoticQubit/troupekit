@@ -305,6 +305,7 @@ async fn two_store_handles_cannot_both_start_the_last_cloud_call() {
 #[tokio::test]
 async fn a_cancelled_cloud_call_gives_its_cap_room_back() {
     use std::sync::Arc;
+    use troupekit_providers::Model;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cancel.db");
     let model = Arc::new(GatedModel {
@@ -321,30 +322,30 @@ async fn a_cancelled_cloud_call_gives_its_cap_room_back() {
         input_usd_micros_per_mtok: 100_000_000,
         ..troupekit_providers::Price::FREE
     };
-    let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap());
-    let agent = troupekit::Agent::new("router")
-        .instructions("Answer.")
-        .model("fake/m")
-        .model_client(model.clone())
-        .price(paid)
-        .retries(0)
-        .route(capped)
+    let store = Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap(),
+    );
+    let routed = troupekit_providers::route::RoutedModel::builder(capped)
+        .remote("cloud", model.clone(), paid)
         .ledger(store)
         .build()
-        .await
         .unwrap();
-    let mut cancelled = Box::pin(agent.run("hi"));
-    tokio::select! {
-        done = &mut cancelled => panic!("the run ended with the gate shut: {done:?}"),
-        () = model.entered.notified() => {}
+    let request = troupekit_providers::CompletionRequest::user("hi", 16);
+    {
+        let mut cancelled = Box::pin(routed.complete(&request));
+        tokio::select! {
+            done = &mut cancelled => panic!("the call ended with the gate shut: {done:?}"),
+            () = model.entered.notified() => {}
+        }
     }
-    drop(cancelled);
     model.gate.add_permits(16);
     let mut answer = None;
     for _ in 0..100 {
-        match agent.run("hi").await {
-            Ok(text) => {
-                answer = Some(text);
+        match routed.complete(&request).await {
+            Ok(reply) => {
+                answer = Some(reply.message.text_content());
                 break;
             }
             Err(e) => {
@@ -358,4 +359,5 @@ async fn a_cancelled_cloud_call_gives_its_cap_room_back() {
         Some("paid"),
         "the cancelled call still holds the day's cloud room"
     );
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
