@@ -316,10 +316,15 @@ impl AgentRun {
     }
 
     /// Records the cost this run still owes and nothing else: no model or
-    /// tool call, no state change. For a caller holding a run it will not
-    /// step again, such as a failed graph's agent node. Output: the first
-    /// ledger failure, with the rest still owed.
+    /// tool call. For a caller holding a run it will not step again, such
+    /// as a failed graph's agent node or a run past its retry cap. A run
+    /// that owed takes the next step, so a caller saves it as such.
+    /// Output: the first ledger failure, with the rest still owed.
     pub async fn settle_owed(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+        if !self.owes() {
+            return Ok(());
+        }
+        self.steps += 1;
         self.settle(io).await
     }
 

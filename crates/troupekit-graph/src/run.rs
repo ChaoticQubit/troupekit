@@ -205,6 +205,12 @@ pub struct GraphRun {
     failure: Option<Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<SavedTrace>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    owed_tries: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl GraphRun {
@@ -269,6 +275,7 @@ impl GraphRun {
             status: GraphStatus::Queued,
             usage: Usage::default(),
             retries: 0,
+            owed_tries: 0,
             seq: 0,
             steps: 0,
             time_limit_ms: None,
@@ -479,6 +486,13 @@ impl GraphRun {
             At::Agent { run, .. } => acc + run.usage(),
             _ => acc,
         })
+    }
+
+    /// Returns how many tries in a row to record an owed cost have failed
+    /// since the run finished; 0 once nothing is owed. A host backs off
+    /// on it. Saved in the checkpoint.
+    pub fn owed_tries(&self) -> u32 {
+        self.owed_tries
     }
 
     /// Returns true while an agent node holds a call cost the ledger has
@@ -706,6 +720,11 @@ impl GraphRun {
                 }
             }
         }
+        self.owed_tries = if self.owes() {
+            self.owed_tries.saturating_add(1)
+        } else {
+            0
+        };
         tried
     }
 

@@ -315,12 +315,11 @@ impl BuiltAgent {
 
     /// Refuses a restored run whose saved retry count is past this agent's
     /// cap, before any step: an earlier call already ended it with
-    /// `Retries`. A count equal to the cap may still take its last retry,
-    /// and a run that still owes a cost is never refused, so a resume can
-    /// record it once the ledger is back.
+    /// `Retries`. A count equal to the cap may still take its last retry.
+    /// `settle_exhausted` runs first, so what such a run owes is recorded.
     fn refuse_exhausted(&self, run: &AgentRun) -> Result<(), KitError> {
         let retries = run.retries();
-        if retries <= self.inner.retries || run.owes() {
+        if retries <= self.inner.retries {
             return Ok(());
         }
         assert!(retries > 0);
@@ -331,6 +330,25 @@ impl BuiltAgent {
         })
     }
 
+    /// Records what a run past this agent's retry cap still owes, without
+    /// a step, and saves it: a resume of an exhausted run never makes a new
+    /// model or tool call. Input: the restored run and its store. Output:
+    /// the store's error; a ledger that still fails keeps the cost owed.
+    pub(crate) async fn settle_exhausted(
+        &self,
+        run: &mut AgentRun,
+        store: &dyn CheckpointStore,
+    ) -> Result<(), KitError> {
+        if run.retries() <= self.inner.retries || !run.owes() {
+            return Ok(());
+        }
+        let _still_owed = run.settle_owed(&self.inner.io).await;
+        store
+            .save(run.checkpoint())
+            .await
+            .map_err(|e| KitError::in_run(run.run_id(), e.into()))
+    }
+
     async fn finish(
         &self,
         io: &dyn AgentIo,
@@ -338,6 +356,7 @@ impl BuiltAgent {
         store: &dyn CheckpointStore,
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
+        self.settle_exhausted(run, store).await?;
         let settled = if run.owes() { None } else { Some(run.state().clone()) };
         match settled {
             Some(RunState::Done { output }) => return Ok(self.outcome(run, output)),
