@@ -689,6 +689,56 @@ async fn holds_never_pass_the_cap_across_hosts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_trait_holds_in_the_database_for_every_host() {
+    let Some(url) = url("the_ledger_trait_holds_in_the_database_for_every_host") else {
+        return;
+    };
+    let stores = hosts(&url, WRITERS, None).await;
+    let ledgers: Vec<Arc<dyn UsageLedger>> = stores
+        .iter()
+        .map(|s| Arc::new(s.clone()) as Arc<dyn UsageLedger>)
+        .collect();
+    ledgers[0].record("scope", cost(10)).await.unwrap();
+    let tasks: Vec<_> = ledgers
+        .iter()
+        .cloned()
+        .map(|ledger| {
+            tokio::spawn(async move { ledger.hold(&[("scope", 100), ("user", 1_000)], 30).await })
+        })
+        .collect();
+    let mut held = Vec::new();
+    for task in tasks {
+        match task.await.unwrap().unwrap() {
+            Hold::Held(id) => held.push(id),
+            Hold::Crossed(at) => assert_eq!(at, 0, "only the scope cap binds"),
+            Hold::Unsupported => panic!("a Postgres ledger keeps its holds in the database"),
+        }
+    }
+    assert_eq!(
+        held.len(),
+        3,
+        "10 spent + 3 x 30 held fits 100, a fourth does not"
+    );
+    assert_eq!(ledgers[1].held("scope").await.unwrap(), 90);
+    assert_eq!(ledgers[1].held("user").await.unwrap(), 90);
+    assert_eq!(stores[2].held_total("scope").await.unwrap(), 90);
+    ledgers[3].release(held[0]).await.unwrap();
+    ledgers[3].release(held[0]).await.unwrap();
+    ledgers[3].release(u64::MAX).await.unwrap();
+    assert_eq!(ledgers[4].held("scope").await.unwrap(), 60);
+    assert_eq!(
+        ledgers[4].hold(&[("scope", 100)], 31).await.unwrap(),
+        Hold::Crossed(0)
+    );
+    assert!(matches!(
+        ledgers[4].hold(&[("scope", 100)], 30).await.unwrap(),
+        Hold::Held(_)
+    ));
+    assert!(ledgers[4].hold(&[("scope", 100)], 0).await.is_err());
+    assert_eq!(ledgers[5].period_total("scope").await.unwrap(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_expires_by_the_store_clock_and_settle_still_records() {
     let Some(url) = url("a_hold_expires_by_the_store_clock_and_settle_still_records") else {
         return;
