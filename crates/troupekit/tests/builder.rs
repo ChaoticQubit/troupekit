@@ -313,3 +313,93 @@ async fn postgres_slots_survive_a_rebuild_on_the_same_schema() {
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0].run_id, run);
 }
+
+/// A checkpoint store that refuses every save, for the default shard of
+/// the tenant case: a run write that misses its tenant fails there.
+#[cfg(feature = "sqlite")]
+struct RefuseSaves;
+
+#[cfg(feature = "sqlite")]
+#[async_trait::async_trait]
+impl troupekit::core::store::CheckpointStore for RefuseSaves {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        Err(CoreError::Store(format!(
+            "run {} reached the default shard",
+            cp.run_id
+        )))
+    }
+
+    async fn latest(&self, _run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenant_runs_start_fork_and_finish_on_the_tenant_shard() {
+    use troupekit::core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
+    use troupekit::core::store::CheckpointStore;
+    use troupekit::host::{InMemQueue, TickOptions};
+    use troupekit_store_shard::{Directory, Router, Shard, Sharded};
+    let clock = system();
+    let acme = Arc::new(InMemCheckpoints::with_history());
+    let shard = |name: &str, cps: Arc<dyn CheckpointStore>| {
+        Shard::from_parts(
+            name,
+            cps,
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        )
+    };
+    let dir = Directory::new("main").tenant("acme", "acme-db").strict();
+    let sharded = Sharded::open(
+        vec![
+            shard("main", Arc::new(RefuseSaves)),
+            shard("acme-db", acme.clone()),
+        ],
+        Router::Directory(dir),
+    )
+    .await
+    .unwrap();
+    let view = Arc::new(sharded.tenant("acme").unwrap());
+    let tenant = Troupe::builder()
+        .checkpoints(view.clone())
+        .memory(view.clone())
+        .blobs(view.clone())
+        .queue(view)
+        .build()
+        .await
+        .unwrap();
+    let sharded = Arc::new(sharded);
+    let worker = Troupe::builder()
+        .checkpoints(sharded.clone())
+        .memory(sharded.clone())
+        .blobs(sharded.clone())
+        .queue(sharded)
+        .build()
+        .await
+        .unwrap();
+    let io = graph_io(&tenant, tools(None), clock.clone());
+    let id = start(&tenant, io.clone(), "goal").await;
+    assert!(acme.latest(id).await.unwrap().is_some());
+    assert!(tenant
+        .runner(io.clone())
+        .tick(TickOptions::default())
+        .await
+        .is_err());
+    let done = finish(&worker, io.clone(), id).await;
+    assert_eq!(
+        done.state()["c"],
+        serde_json::json!("goal>first>second>third")
+    );
+    assert_eq!(acme.latest(id).await.unwrap().unwrap().step, done.steps());
+    let child = tenant.runner(io.clone()).fork(id, 1).await.unwrap();
+    assert!(acme.latest(child).await.unwrap().is_some());
+    let forked = finish(&worker, io, child).await;
+    assert_eq!(
+        forked.state()["c"],
+        serde_json::json!("goal>first>second>third")
+    );
+    assert_eq!(tenant.checkpoints().forks(id).await.unwrap().len(), 1);
+}
