@@ -207,31 +207,21 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      HAS_TOKEN: ${{ secrets.CRATES_IO_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
-      - name: first publish with a token
-        if: ${{ env.HAS_TOKEN == 'true' }}
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
-        with:
-          command: release
-          version: 0.4.3
-          token: ${{ secrets.CRATES_IO_TOKEN }}
+      - name: build xtask
+        run: cargo build --locked --release -p xtask
+      - name: install release-plz
+        run: cargo install release-plz --version 0.4.3 --locked
+      - name: publish within the crates.io new-crate limit
         env:
+          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
-      - name: publish with trusted publishing
-        if: ${{ env.HAS_TOKEN != 'true' }}
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
-        with:
-          command: release
-          version: 0.4.3
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        run: target/release/xtask publish-crates "${TAG#v}"
       - name: every crate is on crates.io
         shell: bash
         run: |
