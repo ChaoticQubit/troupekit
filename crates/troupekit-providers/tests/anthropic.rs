@@ -173,6 +173,45 @@ fn never_sends_a_blank_text_block() {
     assert_eq!(err.kind, ProviderErrorKind::BadRequest);
 }
 
+#[test]
+fn request_marks_tools_system_and_history_only_when_the_vendor_cache_is_on() {
+    use troupekit_providers::CacheMode;
+    let marker = json!({"type": "ephemeral"});
+    for (mode, marked) in [
+        (None, true),
+        (Some(CacheMode::Provider), true),
+        (Some(CacheMode::Both), true),
+        (Some(CacheMode::Off), false),
+        (Some(CacheMode::Local), false),
+    ] {
+        let mut req = rich_request();
+        req.cache = mode;
+        let body = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req, false).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        if marked {
+            assert_eq!(body["cache_control"], marker, "{mode:?}");
+            assert_eq!(tools.last().unwrap()["cache_control"], marker, "{mode:?}");
+            assert_eq!(
+                body["system"],
+                json!([{"type": "text", "text": "You plan workouts.", "cache_control": marker}]),
+                "{mode:?}"
+            );
+        } else {
+            assert!(body.get("cache_control").is_none(), "{mode:?}");
+            assert!(tools.iter().all(|t| t.get("cache_control").is_none()), "{mode:?}");
+            assert_eq!(body["system"], json!("You plan workouts."), "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn the_same_request_encodes_to_the_same_bytes() {
+    let req = rich_request();
+    let one = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req, false).unwrap();
+    let two = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req.clone(), false).unwrap();
+    assert_eq!(serde_json::to_vec(&one).unwrap(), serde_json::to_vec(&two).unwrap());
+}
+
 fn hosted_request() -> CompletionRequest {
     use troupekit_core::tool::{HostedTool, ToolSpec};
     let mut req = CompletionRequest::user("research", 100);
@@ -207,7 +246,8 @@ fn hosted_tools_encode_as_server_tools_without_output_format() {
         body["tools"],
         json!([
             {"type": "web_search_20250305", "name": "web_search", "max_uses": 5},
-            {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3, "max_content_tokens": 8000}
+            {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3, "max_content_tokens": 8000,
+                "cache_control": {"type": "ephemeral"}}
         ])
     );
     assert!(body.get("output_config").is_none());

@@ -21,7 +21,16 @@ pub const WEB_SEARCH_TYPE: &str = "web_search_20250305";
 /// Its page size is capped by the tool's `max_content_tokens`.
 pub const WEB_FETCH_TYPE: &str = "web_fetch_20250910";
 
-/// Encodes `req` as an Anthropic Messages body for `model`.
+/// The prompt-cache marker with the default 5-minute TTL.
+/// Output: `{"type": "ephemeral"}`.
+fn ephemeral() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+/// Encodes `req` as an Anthropic Messages body for `model`. When the
+/// request's cache mode uses the vendor cache (the default), it marks the
+/// last tool and the system block, and adds the top-level marker that
+/// moves along the growing history: three of the four breakpoints.
 /// Tool results ride in user turns and same-role turns are merged.
 /// Hosted tools become server tools and drop `output_config`, since
 /// cited search results cannot be combined with a JSON output format.
@@ -46,11 +55,23 @@ pub fn encode(
         );
     }
     let mut body = json!({"model": model, "max_tokens": req.max_tokens, "messages": messages});
+    let cached = req.cache.unwrap_or_default().uses_provider();
     if let Some(system) = req.system_text() {
-        body["system"] = json!(system);
+        body["system"] = if cached {
+            json!([{"type": "text", "text": system, "cache_control": ephemeral()}])
+        } else {
+            json!(system)
+        };
     }
     if !req.tools.is_empty() {
-        body["tools"] = req.tools.iter().map(tool).collect();
+        let mut tools: Vec<Value> = req.tools.iter().map(tool).collect();
+        if let (true, Some(last)) = (cached, tools.last_mut()) {
+            last["cache_control"] = ephemeral();
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    if cached {
+        body["cache_control"] = ephemeral();
     }
     if let (true, Some(t)) = (quirks.temperature, req.temperature) {
         body["temperature"] = json!(t);

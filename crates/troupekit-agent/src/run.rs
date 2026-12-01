@@ -696,6 +696,7 @@ impl AgentRun {
             max_tokens: self.spec.max_tokens,
             temperature: None,
             output_schema: self.spec.output.clone(),
+            cache: None,
         }
     }
 

@@ -70,6 +70,7 @@ pub fn rich_request() -> CompletionRequest {
         max_tokens: 1024,
         temperature: Some(0.5),
         output_schema: Some(json!({"type":"object","properties":{"plan":{"type":"string"}}})),
+        cache: None,
     }
 }
 

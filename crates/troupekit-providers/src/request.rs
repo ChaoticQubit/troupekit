@@ -12,6 +12,33 @@ use troupekit_core::tool::ToolSpec;
 /// Used by `CompletionRequest::sendable`.
 pub const NO_OUTPUT: &str = "(no output)";
 
+/// Which caches a call may use: none, the local response cache, the
+/// vendor's prompt cache, or both. `CompletionRequest::cache` of `None`
+/// means `Provider`. Serializes in snake case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMode {
+    Off,
+    Local,
+    #[default]
+    Provider,
+    Both,
+}
+
+impl CacheMode {
+    /// Whether the vendor's prompt cache is asked for. Output: true for
+    /// `Provider` and `Both`.
+    pub fn uses_provider(self) -> bool {
+        matches!(self, CacheMode::Provider | CacheMode::Both)
+    }
+
+    /// Whether the local response cache is used. Output: true for
+    /// `Local` and `Both`.
+    pub fn uses_local(self) -> bool {
+        matches!(self, CacheMode::Local | CacheMode::Both)
+    }
+}
+
 /// One call to a chat model: the conversation, the tools it may call and
 /// the output limits. `model` is the wire model id the caller expects,
 /// or `None` for the model the handle was connected to.
@@ -24,6 +51,8 @@ pub struct CompletionRequest {
     pub max_tokens: u32,
     pub temperature: Option<f64>,
     pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheMode>,
 }
 
 impl CompletionRequest {
@@ -39,6 +68,7 @@ impl CompletionRequest {
             max_tokens,
             temperature: None,
             output_schema: None,
+            cache: None,
         }
     }
 

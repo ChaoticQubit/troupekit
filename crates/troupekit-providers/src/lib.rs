@@ -27,7 +27,7 @@ pub use catalog::{Catalog, CatalogError, EmbeddingSpec, Price, BUILTIN_CATALOG};
 pub use embed::HttpEmbedder;
 pub use middleware::{FallbackModel, MeteredModel, RetryModel, RetryPolicy};
 pub use model::{Endpoint, FailedCall, HttpModel, Model, RESEND_NOTE_BYTES};
-pub use request::{CompletionRequest, CompletionResponse, Delta, StopReason};
+pub use request::{CacheMode, CompletionRequest, CompletionResponse, Delta, StopReason};
 pub use transport::Transport;
 
 use troupekit_trace as _;
