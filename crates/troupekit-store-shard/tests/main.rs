@@ -94,8 +94,23 @@ impl StoreFactory for Factory {
     }
 }
 
-/// Asserts that only `CROSS_RUN_ORDER` may fail and nothing else, with
-/// ledger, vector, keyword, blob-cap and process cases skipped.
+/// The cases a sharded store skips: it declares no ledger, vector,
+/// keyword, blob-cap or multi-process capability.
+const SKIPPED: [&str; 10] = [
+    "blob_above_the_cap_is_too_large",
+    "ledger_sums_spend_per_key",
+    "ledger_refuses_a_total_above_i64_max",
+    "eight_recorders_lose_no_spend",
+    "vectors_refuse_other_dims",
+    "vector_search_matches_a_brute_force_scan",
+    "vector_filter_and_k_bound_the_hits",
+    "keyword_search_ranks_by_bm25",
+    "processes_record_spend_without_loss",
+    "processes_lease_each_job_once",
+];
+
+/// Asserts that only `CROSS_RUN_ORDER` may fail and that exactly the
+/// `SKIPPED` cases were skipped, so every other case of the suite ran.
 fn assert_sharded(report: &troupekit_store_conformance::Report) {
     let unexpected: Vec<_> = report
         .failed
@@ -103,11 +118,12 @@ fn assert_sharded(report: &troupekit_store_conformance::Report) {
         .filter(|(name, _)| *name != CROSS_RUN_ORDER)
         .collect();
     assert!(unexpected.is_empty(), "failed cases: {unexpected:?}");
-    assert!(report.passed.len() >= 20, "too few cases ran: {report:?}");
-    assert!(report
-        .skipped
-        .iter()
-        .all(|name| !name.starts_with("checkpoints")));
+    let mut skipped = report.skipped.clone();
+    skipped.sort_unstable();
+    let mut expected = SKIPPED.to_vec();
+    expected.sort_unstable();
+    assert_eq!(skipped, expected, "skipped cases changed: {report:?}");
+    assert!(!report.passed.is_empty(), "no case ran: {report:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
