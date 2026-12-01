@@ -15,7 +15,11 @@ use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
-use troupekit_core::store::{CacheEntry, Checkpoint, CheckpointStore, InteractionRow, LedgerId, ReplySource, ToolRow};
+use std::collections::BTreeMap;
+use troupekit_context::embed::embed_checked;
+use troupekit_core::store::{
+    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ToolRow, VectorRecord,
+};
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
@@ -122,7 +126,22 @@ struct LocalKey {
     scope: String,
     hash: u64,
     key: Vec<u8>,
+    similar: Option<SimilarKey>,
 }
+
+/// What a lookup by meaning needs: the threshold, the request's text to
+/// embed, the exact-match filter on everything else, and the vector once
+/// the text is embedded.
+struct SimilarKey {
+    threshold: f32,
+    text: String,
+    filter: Filter,
+    vector: Option<Vec<f32>>,
+}
+
+/// How many nearest entries a lookup by meaning checks, so an expired
+/// best match does not hide a live one just below it.
+const SIMILAR_CANDIDATES: usize = 8;
 
 /// One agent run as plain serializable data: the persona snapshot, the
 /// conversation, the state, counters, usage and the event sequence. The
@@ -214,8 +233,23 @@ impl AgentRun {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
         let cache = persona.cache;
-        if let CacheMatch::Similar(_) = cache.matching {
-            return Err(setup("cache.match similar needs an embedder; none is configured".into()));
+        if let CacheMatch::Similar(threshold) = cache.matching {
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(setup(format!("cache.match similar = {threshold} is outside 0.0 to 1.0")));
+            }
+            let Some(embedder) = io.cache_embedder() else {
+                return Err(setup("cache.match similar needs an embedder; none is configured".into()));
+            };
+            let Some(vectors) = io.cache_vectors() else {
+                return Err(setup("cache.match similar needs a vector store; none is configured".into()));
+            };
+            if embedder.dims() != vectors.dims() {
+                return Err(setup(format!(
+                    "cache.match similar: the embedder gives {} dimensions but the vector store holds {}",
+                    embedder.dims(),
+                    vectors.dims()
+                )));
+            }
         }
         if cache.mode.uses_local() {
             let missing = match (persona.record.is_some(), cache.ttl_ms.is_some()) {
@@ -829,8 +863,8 @@ impl AgentRun {
             Ok(Ok(reservation)) => reservation,
         };
         let started_ms = io.clock().now_ms();
-        let local = self.local_key(handle, req)?;
-        if let Some(k) = &local {
+        let mut local = self.local_key(handle, req)?;
+        if let Some(k) = &mut local {
             if let Some(hit) = self.cached_reply(io, k).await {
                 return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
             }
@@ -920,11 +954,14 @@ impl AgentRun {
     /// The local cache key of `req`, when the local cache is active: mode
     /// `local` or `both`, the record on and a TTL set. A request that
     /// redaction would change has no key, so it is never looked up or
-    /// stored and no stored key holds what redaction removes.
+    /// stored and no stored key holds what redaction removes. Matching by
+    /// meaning keys the entry by scope and request hash, embeds the text
+    /// parts, and filters on the exact bytes of everything else; a request
+    /// with no text has no key.
     /// Output: the key, `None`, or the failed outcome for a bad redactor.
     fn local_key(&mut self, handle: &ModelHandle, req: &CompletionRequest) -> Result<Option<LocalKey>, StepOutcome> {
         let cache = self.spec.cache;
-        if !cache.mode.uses_local() || cache.ttl_ms.is_none() || cache.matching != CacheMatch::Exact {
+        if !cache.mode.uses_local() || cache.ttl_ms.is_none() {
             return Ok(None);
         }
         let Some(redactor) = self.redactor()? else {
@@ -936,19 +973,73 @@ impl AgentRun {
         let key = serde_json::to_vec(&serde_json::json!({"model": handle.model.id(), "request": req}))
             .expect("a request serializes");
         let spec = serde_json::to_vec(&self.spec).expect("a run spec serializes");
+        let scope = format!("{}:{:016x}", self.spec.persona, sip(&spec));
+        let CacheMatch::Similar(threshold) = cache.matching else {
+            return Ok(Some(LocalKey {
+                scope,
+                hash: sip(&key),
+                key,
+                similar: None,
+            }));
+        };
+        let text = request_text(req);
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let reference = format!("similar:{scope}:{:016x}", sip(&key)).into_bytes();
+        let shape = format!("{:016x}", sip(&request_shape(handle.model.id(), req)));
+        let filter = Filter(BTreeMap::from([
+            ("cache_scope".to_string(), scope.clone()),
+            ("cache_shape".to_string(), shape),
+        ]));
         Ok(Some(LocalKey {
-            scope: format!("{}:{:016x}", self.spec.persona, sip(&spec)),
-            hash: sip(&key),
-            key,
+            scope,
+            hash: sip(&reference),
+            key: reference,
+            similar: Some(SimilarKey {
+                threshold,
+                text,
+                filter,
+                vector: None,
+            }),
         }))
     }
 
-    /// Looks `k` up in the host's response cache. A store error or a
-    /// stored reply that no longer decodes is a miss. Output: the reply.
-    async fn cached_reply(&self, io: &dyn AgentIo, k: &LocalKey) -> Option<CompletionResponse> {
+    /// Looks `k` up in the host's response cache. Matching by meaning
+    /// embeds the text, keeps the vector in `k` for storing, and takes the
+    /// first live entry among the nearest with a score at or above the
+    /// threshold. A failed embed, a store error or a stored reply that no
+    /// longer decodes is a miss. Output: the reply.
+    async fn cached_reply(&self, io: &dyn AgentIo, k: &mut LocalKey) -> Option<CompletionResponse> {
         let store = io.response_cache()?;
-        let value = store.cached(&k.scope, k.hash, &k.key, io.clock().now_ms()).await.ok()??;
-        serde_json::from_value(value).ok()
+        let now = io.clock().now_ms();
+        let Some(similar) = &mut k.similar else {
+            let value = store.cached(&k.scope, k.hash, &k.key, now).await.ok()??;
+            return serde_json::from_value(value).ok();
+        };
+        let (embedder, vectors) = (io.cache_embedder()?, io.cache_vectors()?);
+        similar
+            .filter
+            .0
+            .insert("cache_embedder".to_string(), embedder.id().unwrap_or_default());
+        let vector = match embed_checked(embedder, std::slice::from_ref(&similar.text)).await {
+            Ok(mut v) => v.pop().expect("one vector per text"),
+            Err(e) => {
+                trace!(Trace::Agents, "cache.embed_failed", error = e.to_string());
+                return None;
+            }
+        };
+        let hits = vectors.search(&vector, SIMILAR_CANDIDATES, &similar.filter).await;
+        similar.vector = Some(vector);
+        for hit in hits.ok()?.into_iter().filter(|h| h.score >= similar.threshold) {
+            let reference = hit.id.as_bytes();
+            if let Ok(Some(value)) = store.cached(&k.scope, sip(reference), reference, now).await {
+                if let Ok(reply) = serde_json::from_value(value) {
+                    return Some(reply);
+                }
+            }
+        }
+        None
     }
 
     /// Answers from the local cache without a model call: replays the
@@ -986,11 +1077,21 @@ impl AgentRun {
 
     /// Stores a fresh reply under `k` until the TTL passes, unless it is
     /// a stop other than an end of turn or a tool call, holds hosted tool
-    /// blocks, or redaction would change it. A store error only loses the
-    /// entry; expired entries are pruned on the way.
+    /// blocks, or redaction would change it. Matching by meaning stores
+    /// only end-of-turn replies whose text was embedded, so a near match
+    /// never replays another prompt's tool calls, and adds the vector
+    /// beside the entry. A store error only loses the entry; expired
+    /// entries are pruned on the way.
     async fn cache_reply(&mut self, io: &dyn AgentIo, k: LocalKey, reply: &CompletionResponse) {
         let Some(store) = io.response_cache() else { return };
         let Ok(Some(redactor)) = self.redactor() else { return };
+        let vector = match &k.similar {
+            None => None,
+            Some(similar) => match (&similar.vector, io.cache_vectors()) {
+                (Some(v), Some(vectors)) if reply.stop == StopReason::EndTurn => Some((v.clone(), vectors)),
+                _ => return,
+            },
+        };
         let stop_ok = matches!(reply.stop, StopReason::EndTurn | StopReason::ToolUse);
         let hosted = reply.message.parts.iter().any(|p| matches!(p, ContentPart::Hosted { .. }));
         if !stop_ok || hosted || record::response(&redactor, reply).1 {
@@ -998,6 +1099,15 @@ impl AgentRun {
         }
         let ttl = self.spec.cache.ttl_ms.expect("a local key needs a TTL");
         let now = io.clock().now_ms();
+        let similar = vector.zip(k.similar).map(|((vector, vectors), similar)| {
+            let record = VectorRecord {
+                id: String::from_utf8(k.key.clone()).expect("a similar reference is text"),
+                vector,
+                text: String::new(),
+                meta: similar.filter.0,
+            };
+            (record, vectors)
+        });
         let entry = CacheEntry {
             scope: k.scope,
             hash: k.hash,
@@ -1006,7 +1116,12 @@ impl AgentRun {
             expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
         };
         let _ = store.prune_cache(now).await;
-        let _ = store.cache(entry).await;
+        if store.cache(entry).await.is_err() {
+            return;
+        }
+        if let Some((record, vectors)) = similar {
+            let _ = vectors.upsert(vec![record]).await;
+        }
     }
 
     /// Compiles the redactor of a run with the record on. Output: `None`
@@ -1388,6 +1503,36 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
 /// Index hash of the local cache: std SipHash with fixed zero keys. A
 /// toolchain that changes it only makes old entries miss, since a hit
 /// also compares the stored bytes. Input: the bytes. Output: the hash.
+/// The text a lookup by meaning embeds: the system prompt and every text
+/// part of every message, in order, one blank line apart.
+/// Output: the text, empty when the request has none.
+fn request_text(req: &CompletionRequest) -> String {
+    let parts = req.messages.iter().flat_map(|m| &m.parts).filter_map(|p| match p {
+        ContentPart::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    req.system.as_deref().into_iter().chain(parts).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The canonical bytes of everything a lookup by meaning matches
+/// exactly: the model id and the request with its system prompt and text
+/// parts blanked, so roles, tool calls, tool results, images, tools,
+/// schema and parameters must all be equal. Output: the bytes.
+fn request_shape(model: &str, req: &CompletionRequest) -> Vec<u8> {
+    let mut value = serde_json::to_value(req).expect("a request serializes");
+    if let Some(system) = value.get_mut("system").filter(|s| s.is_string()) {
+        *system = Value::from("");
+    }
+    if let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) {
+        for part in messages.iter_mut().filter_map(|m| m.get_mut("parts")?.as_array_mut()).flatten() {
+            if part["type"] == "text" {
+                part["text"] = Value::from("");
+            }
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({"model": model, "request": value})).expect("a request serializes")
+}
+
 fn sip(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut h = std::hash::DefaultHasher::new();

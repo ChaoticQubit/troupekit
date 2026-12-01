@@ -4,9 +4,10 @@ use crate::eval::EvalRegistry;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use troupekit_context::embed::Embedder;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::event::Event;
-use troupekit_core::store::{InteractionStore, ResponseCache};
+use troupekit_core::store::{InteractionStore, ResponseCache, VectorStore};
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;
 
@@ -71,6 +72,19 @@ pub trait AgentIo: Send + Sync {
     fn response_cache(&self) -> Option<&dyn ResponseCache> {
         None
     }
+
+    /// The embedder of personas whose cache matches by meaning
+    /// (`similar`). Default: none, and such a persona fails to start.
+    fn cache_embedder(&self) -> Option<&dyn Embedder> {
+        None
+    }
+
+    /// The vector store of personas whose cache matches by meaning. It
+    /// should hold nothing else, so other searches never see its entries.
+    /// Default: none, and such a persona fails to start.
+    fn cache_vectors(&self) -> Option<&dyn VectorStore> {
+        None
+    }
 }
 
 /// An `AgentIo` built from plain fields: models by exact selector, a tool
@@ -85,6 +99,8 @@ pub struct SimpleIo {
     pub clock: Arc<dyn Clock>,
     pub interactions: Option<Arc<dyn InteractionStore>>,
     pub response_cache: Option<Arc<dyn ResponseCache>>,
+    pub cache_embedder: Option<Arc<dyn Embedder>>,
+    pub cache_vectors: Option<Arc<dyn VectorStore>>,
 }
 
 impl SimpleIo {
@@ -101,6 +117,8 @@ impl SimpleIo {
             clock: Arc::new(SystemClock),
             interactions: None,
             response_cache: None,
+            cache_embedder: None,
+            cache_vectors: None,
         }
     }
 
@@ -156,5 +174,13 @@ impl AgentIo for SimpleIo {
 
     fn response_cache(&self) -> Option<&dyn ResponseCache> {
         self.response_cache.as_deref()
+    }
+
+    fn cache_embedder(&self) -> Option<&dyn Embedder> {
+        self.cache_embedder.as_deref()
+    }
+
+    fn cache_vectors(&self) -> Option<&dyn VectorStore> {
+        self.cache_vectors.as_deref()
     }
 }

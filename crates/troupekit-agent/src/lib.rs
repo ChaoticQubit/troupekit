@@ -21,6 +21,7 @@ pub mod run;
 pub mod schema;
 
 pub use io::{AgentIo, EventSink, ModelHandle, SimpleIo, VecSink};
+pub use troupekit_context::embed::Embedder;
 pub use run::{drive, AgentRun, PendingCall, RunState, StepOutcome, RUN_FORMAT};
 
 pub use delegate::{AgentTool, DelegateSettings, DelegationTools};

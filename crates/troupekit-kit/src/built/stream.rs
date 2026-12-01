@@ -8,13 +8,13 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use troupekit_agent::{
-    AgentError, AgentIo, AgentRun, EvalRegistry, EventSink, ModelHandle, UsageLedger,
+    AgentError, AgentIo, AgentRun, Embedder, EvalRegistry, EventSink, ModelHandle, UsageLedger,
 };
 use troupekit_core::clock::Clock;
 use troupekit_core::event::{Event, EventBody};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache};
+use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache, VectorStore};
 use troupekit_tools::ToolRegistry;
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
@@ -453,5 +453,13 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
 
     fn response_cache(&self) -> Option<&dyn ResponseCache> {
         self.base.io().response_cache()
+    }
+
+    fn cache_embedder(&self) -> Option<&dyn Embedder> {
+        self.base.io().cache_embedder()
+    }
+
+    fn cache_vectors(&self) -> Option<&dyn VectorStore> {
+        self.base.io().cache_vectors()
     }
 }

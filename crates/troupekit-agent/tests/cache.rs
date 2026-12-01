@@ -1,9 +1,12 @@
-use crate::run::{persona, run_to_end, setup, text, usage, Reply, Setup, PRICE};
+use crate::run::{calls, persona, run_to_end, setup, text, usage, Reply, Setup, PRICE};
 use std::sync::Arc;
 use troupekit_agent::persona::duration_ms;
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{AgentError, Limits};
-use troupekit_core::inmem::{InMemInteractions, InMemResponseCache};
+use troupekit_context::embed::{Embedder, HashingEmbedder};
+use troupekit_context::ContextError;
+use troupekit_core::clock::FixedClock;
+use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{InteractionStore, ReplySource};
 use troupekit_providers::{CompletionResponse, StopReason};
@@ -185,6 +188,110 @@ async fn similar_without_an_embedder_fails_setup_naming_cache_match() {
     .err()
     .unwrap();
     assert!(err.to_string().contains("cache.match"), "{err}");
+}
+
+const SIMILAR: &str =
+    "[record]\nenabled = true\n[cache]\nmode = \"local\"\nttl = \"1s\"\nmatch = { similar = 0.8 }";
+
+fn similar(replies: Vec<Reply>, embedder: Arc<dyn Embedder>) -> Cached {
+    let mut c = cached(replies);
+    c.s.io.cache_vectors = Some(Arc::new(InMemVectors::new(embedder.dims())));
+    c.s.io.cache_embedder = Some(embedder);
+    c
+}
+
+fn hashing() -> Arc<dyn Embedder> {
+    Arc::new(HashingEmbedder::new(256))
+}
+
+struct Down;
+
+#[async_trait::async_trait]
+impl Embedder for Down {
+    fn dims(&self) -> usize {
+        256
+    }
+
+    async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        Err(ContextError::Embed("embedder down".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_reworded_request_is_served_by_meaning() {
+    let c = similar(vec![text("done"), text("dinner")], hashing());
+    ask(&c, SIMILAR, "Plan my week").await;
+    let near = ask(&c, SIMILAR, "Plan my week please").await;
+    assert_eq!(c.s.model.seen().len(), 1);
+    assert_eq!(near.messages().last().unwrap().text_content(), "done");
+    assert_eq!(near.usage().local_cache_hits, 1);
+    assert_eq!(near.usage().cost_usd_micros, 0);
+    let far = ask(&c, SIMILAR, "Cook dinner tonight").await;
+    assert_eq!(c.s.model.seen().len(), 2, "an unrelated request misses");
+    assert_eq!(far.messages().last().unwrap().text_content(), "dinner");
+}
+
+#[tokio::test]
+async fn similar_text_with_another_tool_result_misses() {
+    let c = similar(
+        vec![
+            calls(&[("a", "echo")]),
+            text("first"),
+            calls(&[("b", "echo")]),
+            text("second"),
+        ],
+        hashing(),
+    );
+    let extra = format!("tools = ['echo']\n{SIMILAR}");
+    ask(&c, &extra, "Plan my week").await;
+    let again = ask(&c, &extra, "Plan my week").await;
+    assert_eq!(
+        c.s.model.seen().len(),
+        4,
+        "tool calls are never replayed and tool results match exactly"
+    );
+    assert_eq!(again.messages().last().unwrap().text_content(), "second");
+}
+
+#[tokio::test]
+async fn an_expired_best_match_does_not_hide_a_live_one() {
+    let mut c = similar(
+        vec![text("first"), text("second"), text("third")],
+        hashing(),
+    );
+    ask(&c, SIMILAR, "Plan my week").await;
+    c.s.io.clock = Arc::new(FixedClock::new(2_100));
+    ask(&c, SIMILAR, "Plan my week please").await;
+    let run = ask(&c, SIMILAR, "Plan my week").await;
+    assert_eq!(c.s.model.seen().len(), 2);
+    assert_eq!(run.messages().last().unwrap().text_content(), "second");
+}
+
+#[tokio::test]
+async fn a_failed_embed_is_a_miss_not_a_failure() {
+    let c = similar(vec![text("done"), text("again")], Arc::new(Down));
+    ask(&c, SIMILAR, "Plan my week").await;
+    let run = ask(&c, SIMILAR, "Plan my week").await;
+    assert_eq!(c.s.model.seen().len(), 2);
+    assert_eq!(run.usage().local_cache_hits, 0);
+}
+
+#[tokio::test]
+async fn similar_setup_needs_a_vector_store_of_the_embedder_size() {
+    let mut c = similar(vec![text("done")], hashing());
+    c.s.io.cache_vectors = None;
+    let p = persona(SIMILAR);
+    let err = AgentRun::new(&p, crate::run::ask(), Limits::default(), &c.s.io)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("vector store"), "{err}");
+    c.s.io.cache_vectors = Some(Arc::new(InMemVectors::new(8)));
+    let err = AgentRun::new(&p, crate::run::ask(), Limits::default(), &c.s.io)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("dimensions"), "{err}");
 }
 
 #[test]

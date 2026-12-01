@@ -2297,6 +2297,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "troupekit-context",
  "troupekit-core",
  "troupekit-providers",
  "troupekit-tools",
