@@ -6,7 +6,7 @@ use crate::tokens::{Delim, Error, Piece, SpanId, Tok};
 use crate::tool::crate_path;
 
 const WHAT: &str = "#[agent]";
-const KEYS: [&str; 34] = [
+const KEYS: [&str; 35] = [
     "model",
     "tools",
     "evals",
@@ -41,6 +41,7 @@ const KEYS: [&str; 34] = [
     "route",
     "private",
     "tier",
+    "record",
 ];
 const TRACE_MESSAGE: &str = "trace = takes all or a list like [Tools, Laws]";
 const DEFAULT_CRATE: &str = "::troupekit";
@@ -244,6 +245,23 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                 }
                 calls.push(Call {
                     method: method(&arg.key),
+                    value: spans(),
+                    shape: Shape::Plain,
+                });
+            }
+            "record" => {
+                let method = if is_string(&arg.value) {
+                    "record_file"
+                } else if is_bool(&arg.value) {
+                    "record_enabled"
+                } else {
+                    return Err(Error::new(
+                        arg.value_span(),
+                        "record = takes true, false or a redaction file path",
+                    ));
+                };
+                calls.push(Call {
+                    method,
                     value: spans(),
                     shape: Shape::Plain,
                 });
@@ -885,7 +903,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_key() {
-        rejects("x = 1", &format!("{DOC}fn calc() {{}}"), "unknown #[agent] key `x`; known keys: model, tools, evals, limits, checkpoints, max_turns, max_tokens, retries, role, goal, display_name, instructions, laws, auto_laws, memory, knowledge, model_client, transport, events, agents, delegates, handoffs, manages, members, team, name, crate, trace, trace_content, local, download, route, private, tier");
+        rejects("x = 1", &format!("{DOC}fn calc() {{}}"), "unknown #[agent] key `x`; known keys: model, tools, evals, limits, checkpoints, max_turns, max_tokens, retries, role, goal, display_name, instructions, laws, auto_laws, memory, knowledge, model_client, transport, events, agents, delegates, handoffs, manages, members, team, name, crate, trace, trace_content, local, download, route, private, tier, record");
     }
 
     #[test]
@@ -967,6 +985,20 @@ mod tests {
         }
         let flags = parse("private = false, download = false", &item).unwrap();
         assert_eq!(methods(&flags), ["private", "download"]);
+    }
+
+    #[test]
+    fn record_takes_a_flag_or_a_redaction_file() {
+        let item = format!("{DOC}fn calc() {{}}");
+        let a = parse("record = true", &item).unwrap();
+        assert_eq!(methods(&a), ["record_enabled"]);
+        let b = parse("record = \"redact.toml\"", &item).unwrap();
+        assert_eq!(methods(&b), ["record_file"]);
+        rejects(
+            "record = rules()",
+            &item,
+            "record = takes true, false or a redaction file path",
+        );
     }
 
     #[test]

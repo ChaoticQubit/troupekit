@@ -12,7 +12,10 @@ use troupekit_agent::{
     AgentRun, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona, SimpleIo,
     UsageLedger,
 };
+use troupekit_core::inmem::InMemInteractions;
 use troupekit_core::message::{Message, Role};
+use troupekit_core::redact::RedactConfig;
+use troupekit_core::store::InteractionStore;
 use troupekit_core::secret::Secret;
 use troupekit_providers::catalog::VendorSpec;
 use troupekit_providers::{Catalog, Model, Price, Transport};
@@ -85,6 +88,9 @@ pub struct Agent {
     #[cfg(feature = "local")]
     pub(crate) local_settings: troupekit_local::LocalChatSettings,
     pub(crate) members: crate::team_agent::Members,
+    record: Option<RedactConfig>,
+    record_file: Option<PathBuf>,
+    interactions: Option<Arc<dyn InteractionStore>>,
 }
 
 impl Agent {
@@ -133,6 +139,9 @@ impl Agent {
             #[cfg(feature = "local")]
             local_settings: troupekit_local::LocalChatSettings::default(),
             members: crate::team_agent::Members::default(),
+            record: None,
+            record_file: None,
+            interactions: None,
         }
     }
 
@@ -271,6 +280,43 @@ impl Agent {
     /// Returns the builder.
     pub fn max_tokens(mut self, tokens: u32) -> Self {
         self.max_tokens = Some(tokens);
+        self
+    }
+
+    /// Turns on the interaction record: every model and tool call of a run
+    /// is stored after `redact` removes personal data. Off by default.
+    /// `RedactConfig::default()` records with no redaction rules.
+    pub fn record(mut self, redact: RedactConfig) -> Self {
+        self.record = Some(redact);
+        self.record_file = None;
+        self
+    }
+
+    /// Turns the interaction record on with no redaction rules, or off.
+    /// `#[agent(record = true)]` calls it. Default off.
+    pub fn record_enabled(mut self, on: bool) -> Self {
+        self.record_file = None;
+        self.record = match (on, self.record.take()) {
+            (true, kept) => Some(kept.unwrap_or_default()),
+            (false, _) => None,
+        };
+        self
+    }
+
+    /// Turns the interaction record on with the redaction rules in the
+    /// TOML file at `path` (the keys of `[record.redact]`), read at
+    /// `build`. `#[agent(record = "redact.toml")]` calls it.
+    pub fn record_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.record = None;
+        self.record_file = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Writes the interaction record to `store`. Default: the `sqlite`
+    /// storage file, or memory for `memory` storage; `custom` storage
+    /// needs this when the record is on, or `build` fails.
+    pub fn interactions(mut self, store: Arc<dyn InteractionStore>) -> Self {
+        self.interactions = Some(store);
         self
     }
 
@@ -429,7 +475,7 @@ impl Agent {
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
         let this = self;
-        let (store, durable) = this.storage.open().await?;
+        let (store, durable, opened_record) = this.storage.open().await?;
         let ledger = this
             .ledger
             .clone()
@@ -453,6 +499,10 @@ impl Agent {
         }
         io.events = this.events.clone().unwrap_or_else(|| Arc::new(Discard));
         io.ledger = ledger;
+        io.interactions = this.interactions.clone().or(opened_record).or_else(|| {
+            let in_memory = this.storage.is_memory() && prepared.persona.record.is_some();
+            in_memory.then(|| Arc::new(InMemInteractions::default()) as Arc<dyn InteractionStore>)
+        });
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
         let member_tools = this.members.tool_names().to_vec();
@@ -764,6 +814,27 @@ impl Agent {
         }
         if let Some(tokens) = self.max_tokens {
             table.insert("max_tokens".into(), Toml::Integer(i64::from(tokens)));
+        }
+        let from_file = match &self.record_file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    KitError::config(&self.name, format!("record file {}: {e}", path.display()))
+                })?;
+                let rules: RedactConfig = toml::from_str(&text).map_err(|e| {
+                    KitError::config(&self.name, format!("record file {}: {e}", path.display()))
+                })?;
+                Some(rules)
+            }
+            None => None,
+        };
+        if let Some(redact) = from_file.as_ref().or(self.record.as_ref()) {
+            let redact = Toml::try_from(redact).map_err(|e| {
+                KitError::config(&self.name, format!("record.redact does not serialize: {e}"))
+            })?;
+            let mut record = toml::Table::new();
+            record.insert("enabled".into(), Toml::Boolean(true));
+            record.insert("redact".into(), redact);
+            table.insert("record".into(), Toml::Table(record));
         }
         let text = toml::to_string(&table).map_err(|e| {
             KitError::config(&self.name, format!("persona does not serialize: {e}"))

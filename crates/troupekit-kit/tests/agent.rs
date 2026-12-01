@@ -254,3 +254,89 @@ async fn debug_shows_no_dyn_internals() {
     let text = format!("{:?} {:?}", greeter(), built);
     assert!(text.contains("greeter"), "{text}");
 }
+
+#[tokio::test]
+async fn record_builder_writes_every_call_redacted() {
+    use troupekit_core::inmem::InMemInteractions;
+    use troupekit_core::redact::{Kind, RedactConfig};
+    use troupekit_core::store::InteractionStore;
+    let store = Arc::new(InMemInteractions::default());
+    let outcome = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig {
+            kinds: vec![Kind::Email],
+            ..RedactConfig::default()
+        })
+        .interactions(store.clone())
+        .run_with("What is 2 + 40? Mail ada@example.com")
+        .await
+        .unwrap();
+    let calls = store.interactions(outcome.run_id()).await.unwrap();
+    let tools = store.tool_calls(outcome.run_id()).await.unwrap();
+    assert_eq!((calls.len(), tools.len()), (2, 1));
+    let stored = serde_json::to_string(&(calls, tools)).unwrap();
+    assert!(
+        !stored.contains("ada@example.com") && stored.contains("[email]"),
+        "{stored}"
+    );
+}
+
+#[tokio::test]
+async fn record_without_a_store_for_custom_storage_fails_build() {
+    use troupekit_core::inmem::InMemCheckpoints;
+    use troupekit_core::redact::RedactConfig;
+    let err = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .checkpoints(troupekit::Storage::custom(Arc::new(
+            InMemCheckpoints::default(),
+        )))
+        .record(RedactConfig::default())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("interaction store"), "{err}");
+}
+
+#[tokio::test]
+async fn record_is_off_by_default() {
+    let built = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.persona().record, None);
+}
+
+#[tokio::test]
+async fn record_file_reads_the_redaction_rules_at_build() {
+    use troupekit_core::redact::Kind;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("redact.toml");
+    std::fs::write(&path, "kinds = [\"email\"]\n").unwrap();
+    let agent = || {
+        Agent::new("calc")
+            .instructions("Use the add tool.")
+            .model("fake/m")
+            .model_client(calc_model())
+            .tool(add_tool())
+    };
+    let built = agent().record_file(&path).build().await.unwrap();
+    assert_eq!(
+        built.persona().record.as_ref().unwrap().kinds,
+        [Kind::Email]
+    );
+    std::fs::write(&path, "kindz = [\"email\"]\n").unwrap();
+    let err = agent().record_file(&path).build().await.unwrap_err();
+    assert!(err.to_string().contains("record file"), "{err}");
+    let on = agent().record_enabled(true).build().await.unwrap();
+    assert!(on.persona().record.as_ref().unwrap().kinds.is_empty());
+}
