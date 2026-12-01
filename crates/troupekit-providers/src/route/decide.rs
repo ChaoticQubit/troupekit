@@ -53,6 +53,7 @@ impl BoundTarget {
 pub struct RoutePlan {
     targets: Vec<BoundTarget>,
     reason: String,
+    over_budget: bool,
 }
 
 impl RoutePlan {
@@ -64,10 +65,18 @@ impl RoutePlan {
     }
 
     /// Whether no target is eligible.
-    /// A routed model then fails with a `Network` error.
+    /// A routed model then fails: with a `BadRequest` error, never
+    /// retried, when `over_budget`, else with a `Network` error.
     /// Its message carries `reason`.
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
+    }
+
+    /// Whether the daily cloud budget removed a remote target, because
+    /// today's remote spend has reached `cloud_usd_per_day`. False when
+    /// no target was left for the budget rule to remove.
+    pub fn over_budget(&self) -> bool {
+        self.over_budget
     }
 
     /// The rules that removed targets, comma separated, in rule order.
@@ -100,6 +109,7 @@ impl RoutePlan {
         Self {
             targets,
             reason: String::new(),
+            over_budget: false,
         }
     }
 }
@@ -184,9 +194,11 @@ pub fn decide(
             pass.kept.insert(0, target);
         }
     }
+    let over_budget = pass.reasons.contains(&"budget");
     let plan = RoutePlan {
         targets: pass.kept.into_iter().cloned().collect(),
         reason: pass.reasons.join(", "),
+        over_budget,
     };
     assert!(
         plan.targets.len() <= policy.targets().len(),

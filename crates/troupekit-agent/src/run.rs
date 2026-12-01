@@ -555,7 +555,7 @@ impl AgentRun {
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
-        let _reservation = match budget::admit(
+        let reservation = match budget::admit(
             &self.limits,
             &handle.price,
             self.usage.cost_usd_micros,
@@ -582,6 +582,29 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
+        let result = self.call_admitted(io, handle, req, stream, used).await;
+        if let Err(e) = reservation.release(io.ledger()).await {
+            trace!(
+                Trace::Budget,
+                "budget.release",
+                ok = false,
+                error = content(e.to_string()),
+            );
+        }
+        result
+    }
+
+    /// Makes one admitted model call and bills it, on success and on a
+    /// failed call that reported usage, before the caller releases the
+    /// call's reservation. Output: the reply, or the step outcome.
+    async fn call_admitted(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        stream: bool,
+        used: &mut Usage,
+    ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
             "model.call",
@@ -630,7 +653,8 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, priced(handle, usage), used).await?;
+                    self.bill(io, priced_failure(handle, req, usage), used)
+                        .await?;
                 }
                 if e.is_retryable() {
                     return Err(StepOutcome::Retry {
@@ -879,6 +903,22 @@ fn repriced(handle: &ModelHandle) -> bool {
         .meter_price()
         .is_some_and(|p| p != handle.price);
     !handle.model.prices_replies() || metered_elsewhere
+}
+
+/// A failed call's usage to bill: as `priced`, and when the run sets the
+/// cost, plus the fee of every hosted web search `req` allows, since a
+/// call that reached the provider may have run them and no reply says how
+/// many. Input: the handle, the request and the reported usage.
+/// Output: the usage to bill.
+fn priced_failure(handle: &ModelHandle, req: &CompletionRequest, usage: Usage) -> Usage {
+    let mut billed = priced(handle, usage);
+    if repriced(handle) {
+        let fees = req
+            .max_web_searches()
+            .saturating_mul(handle.price.search_usd_micros);
+        billed.cost_usd_micros = billed.cost_usd_micros.saturating_add(fees);
+    }
+    billed
 }
 
 /// A reply's usage to bill: as `priced`, and when the run sets the cost,

@@ -19,8 +19,44 @@ env:
   RUSTDOCFLAGS: "-D warnings"
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-xtask-${{ hashFiles('Cargo.lock') }}
+      - name: scope
+        id: scope
+        shell: bash
+        env:
+          FULL: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/') }}
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          code=true
+          if [ "$FULL" != "true" ] && out="$(cargo xtask code-changed "$BASE")" && [ "$out" = "false" ]; then
+            code=false
+          fi
+          echo "code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   build:
     name: build ${{ matrix.target }}
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -42,9 +78,16 @@ jobs:
             runner: windows-latest
             cross: false
             phone: false
+    env:
+      CODE: ${{ needs.changes.outputs.code }}
     steps:
+      - name: nothing to build
+        if: env.CODE == 'false'
+        run: echo "only docs changed since the base; every step below is skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.CODE != 'false'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.CODE != 'false'
         with:
           path: |
             ~/.cargo/registry
@@ -52,10 +95,10 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - name: add target
-        if: matrix.cross
+        if: env.CODE != 'false' && (matrix.cross)
         run: rustup target add ${{ matrix.target }}
       - name: android toolchain
-        if: matrix.target == 'aarch64-linux-android'
+        if: env.CODE != 'false' && (matrix.target == 'aarch64-linux-android')
         shell: bash
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -65,25 +108,26 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build workspace
-        if: '!matrix.cross'
+        if: env.CODE != 'false' && (!matrix.cross)
         shell: bash
         run: cargo xtask no-warnings cargo build --workspace --locked
       - name: build workspace for target
-        if: matrix.cross
+        if: env.CODE != 'false' && (matrix.cross)
         shell: bash
         run: cargo xtask no-warnings cargo build --workspace --exclude troupekit-py --locked --target ${{ matrix.target }}
       - name: build without the TLS stack
-        if: matrix.phone
+        if: env.CODE != 'false' && (matrix.phone)
         shell: bash
         run: cargo xtask no-warnings cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
       - name: store test on Windows
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: env.CODE != 'false' && (matrix.target == 'x86_64-pc-windows-msvc')
         shell: bash
         run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
-    if: ${{ !startsWith(github.head_ref, 'release/') }}
+    needs: changes
+    if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -125,6 +169,8 @@ jobs:
 
   llama:
     name: llama embed
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -189,14 +235,23 @@ jobs:
 
   cipher:
     name: cipher ${{ matrix.feature }}
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         feature: [sqlcipher, sqlcipher-system]
+    env:
+      CODE: ${{ needs.changes.outputs.code }}
     steps:
+      - name: nothing to build
+        if: env.CODE == 'false'
+        run: echo "only docs changed since the base; every step below is skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.CODE != 'false'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.CODE != 'false'
         with:
           path: |
             ~/.cargo/registry
@@ -204,14 +259,17 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.feature }}-${{ hashFiles('Cargo.lock') }}
       - name: system OpenSSL
-        if: matrix.feature == 'sqlcipher-system'
+        if: env.CODE != 'false' && (matrix.feature == 'sqlcipher-system')
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: test
+        if: env.CODE != 'false'
         shell: bash
         run: cargo xtask no-warnings cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
 
   cipher-build:
     name: cipher-build ${{ matrix.target }}
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -219,9 +277,16 @@ jobs:
         include:
           - target: aarch64-linux-android
             runner: ubuntu-latest
+    env:
+      CODE: ${{ needs.changes.outputs.code }}
     steps:
+      - name: nothing to build
+        if: env.CODE == 'false'
+        run: echo "only docs changed since the base; every step below is skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.CODE != 'false'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.CODE != 'false'
         with:
           path: |
             ~/.cargo/registry
@@ -229,9 +294,10 @@ jobs:
             target
           key: ${{ runner.os }}-cipher-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - name: add target
+        if: env.CODE != 'false'
         run: rustup target add ${{ matrix.target }}
       - name: android toolchain
-        if: matrix.target == 'aarch64-linux-android'
+        if: env.CODE != 'false' && (matrix.target == 'aarch64-linux-android')
         shell: bash
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -241,11 +307,14 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build
+        if: env.CODE != 'false'
         shell: bash
         run: cargo xtask no-warnings cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
 
   macos:
     name: macos
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
@@ -314,6 +383,8 @@ jobs:
         run: cargo xtask no-warnings cargo test --workspace --locked
 
   clippy:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -331,6 +402,8 @@ jobs:
         run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
   deny:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -357,6 +430,8 @@ jobs:
           done
 
   bindings-msrv:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -371,6 +446,8 @@ jobs:
           cargo +1.89 check --locked --all-targets -p troupekit-ffi -p troupekit-ffi-core -p troupekit-py
 
   bindings-drift:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -417,6 +494,8 @@ jobs:
           if-no-files-found: error
 
   kotlin-jvm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -458,6 +537,8 @@ jobs:
           if-no-files-found: warn
 
   android-contract:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -492,6 +573,8 @@ jobs:
           if-no-files-found: warn
 
   swift:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -600,6 +683,8 @@ jobs:
 
   wheels:
     name: wheel ${{ matrix.name }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     strategy:
@@ -656,6 +741,8 @@ jobs:
           if-no-files-found: error
 
   proofs:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
