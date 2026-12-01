@@ -729,10 +729,10 @@ fn scratch_note(clean: String) -> String {
     format!("note:{clean}")
 }
 
-/// Uppercases the scratch note.
+/// Uppercases the scratch note, empty when a resume lost it.
 #[tool]
-fn upper_scratch(scratch: String) -> String {
-    scratch.to_uppercase()
+fn upper_scratch(scratch: Option<String>) -> String {
+    scratch.unwrap_or_default().to_uppercase()
 }
 
 #[tokio::test]

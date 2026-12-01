@@ -680,7 +680,7 @@ impl Graph {
                         .find(|f| dropped(f) && !takes_type(schema(f), "null"))
                     {
                         return Err(fail(format!(
-                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it"
+                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it, and an untracked node is null after resume"
                         )));
                     }
                     let name = format!("{}{}", self.tool_prefix(), step_name(id));
