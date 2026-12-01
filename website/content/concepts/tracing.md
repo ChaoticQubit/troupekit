@@ -56,7 +56,7 @@ usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]
 
 ## Spend limits
 
-A run checks the spend limits you set before every model call, on an estimate of that call's cost: the full `max_tokens` of output, input counted as a quarter of the request's JSON bytes, and the fee of every hosted web search the call allows. It pauses or fails instead of making a call the estimate says would cross a limit. The input count is approximate, so a token-dense input can cost more than estimated. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
+A run checks the spend limits you set before every model call, on an estimate of that call's cost: the full `max_tokens` of output, input counted as one token per byte of the request's JSON plus a fixed allowance, and the fee of every hosted web search the call allows. It pauses or fails instead of making a call the estimate says would cross a limit. A token covers at least one byte, so the input count is not below the real one, except for the search results a hosted search adds. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
 
 | Field | Limits |
 |---|---|

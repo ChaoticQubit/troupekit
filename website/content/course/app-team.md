@@ -23,7 +23,7 @@ fn member(name: &str, instructions: &str) -> Agent {
 
 Each member is a small agent with one job. None of them has its own limits. That is not an oversight: a graph refuses an agent that brings its own limits or ledger, so the team's cap is never quietly replaced by a member's.
 
-`max_tokens(500)` matters more here than it looks. Every model call is checked against an estimate of its cost, and the estimate counts the full `max_tokens` of output. With the default of 4 096, one call's estimate is 2 048 millionths of a dollar, so this team would stop at its cap before its first call.
+`max_tokens(500)` matters more here than it looks. Every model call is checked against an estimate of its cost, and the estimate counts the full `max_tokens` of output. With the default of 4 096, the output part of one call's estimate alone is 2 048 millionths of a dollar, so this team would stop at its cap before its first call.
 
 ## The team
 
@@ -63,7 +63,7 @@ Four changes, one run each. Before every run the example prints the team's total
 cargo run -p troupekit --example course_app_team
 ```
 
-The first changes come back as short release notes, each with its step count and cost. Then the team's total gets close to the cap, and a run stops. Look at where: the cap is checked before every model call, so a run can stop between members, with the planner done and the writer never called. A call the estimate says would cross the cap is not made, not even halfway through a team's work. The estimate counts the full `max_tokens` of output but only approximates input tokens, so a call can still cost more than estimated.
+The first changes come back as short release notes, each with its step count and cost. Then the team's total gets close to the cap, and a run stops. Look at where: the cap is checked before every model call, so a run can stop between members, with the planner done and the writer never called. A call the estimate says would cross the cap is not made, not even halfway through a team's work. The estimate counts the full `max_tokens` of output and one input token per byte, so it is usually above what a call costs.
 
 ## Taking it further
 
