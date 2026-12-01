@@ -1,7 +1,7 @@
 use crate::agent::AgentBuilder;
 use crate::block::wait;
 use crate::host::{PyTool, PyTraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, Reducer};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -31,6 +31,22 @@ impl GraphBuilder {
 
     fn edge(&self, from: String, to: String) -> Self {
         GraphBuilder(self.0.edge(from, to))
+    }
+
+    fn parallel(&self, from: String, to: Vec<String>) -> Self {
+        GraphBuilder(self.0.parallel(from, to))
+    }
+
+    fn join(&self, id: String, from: Vec<String>) -> Self {
+        GraphBuilder(self.0.join(id, from))
+    }
+
+    fn join_any(&self, id: String, from: Vec<String>) -> Self {
+        GraphBuilder(self.0.join_any(id, from))
+    }
+
+    fn reducer(&self, join: String, reducer: Reducer) -> Self {
+        GraphBuilder(self.0.reducer(join, reducer.into()))
     }
 
     fn sqlite(&self, path: String) -> Self {
@@ -108,6 +124,32 @@ impl GraphHandle {
 
     fn resume_for(&self, py: Python<'_>, run_id: String, budget_ms: u64) -> PyResult<Progress> {
         wait(py, self.0.resume_for(run_id, budget_ms)).map(Into::into)
+    }
+
+    fn history(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<Checkpoint>> {
+        wait(py, self.0.history(run_id)).map(|h| h.into_iter().map(Into::into).collect())
+    }
+
+    fn fork(&self, py: Python<'_>, run_id: String, step: u64) -> PyResult<String> {
+        wait(py, self.0.fork(run_id, step))
+    }
+
+    fn forks(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<ForkLink>> {
+        wait(py, self.0.forks(run_id)).map(|l| l.into_iter().map(Into::into).collect())
+    }
+
+    fn replay_from(&self, py: Python<'_>, run_id: String, node: String) -> PyResult<String> {
+        wait(py, self.0.replay_from(run_id, node))
+    }
+
+    fn update_state(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> PyResult<()> {
+        wait(py, self.0.update_state(run_id, node, value_json))
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

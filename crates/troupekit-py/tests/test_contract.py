@@ -844,6 +844,198 @@ def test_host_request_debug_hides_key():
     assert headers[2].sensitive is False
 
 
+def named(name, model):
+    """Builds an agent called `name` on a host model.
+
+    Input: the agent name and a `ScriptedModel`. Output: the unbuilt
+    `AgentBuilder`.
+    """
+    return troupekit.AgentBuilder(name).instructions("Do the work.").host_model(model)
+
+
+def test_team_route_picks_one_member():
+    """A route team answers from the one member its leader picks.
+
+    Input: leader `desk` routing to `tech`, members `billing` and `tech`.
+    Output: passes when the answer is tech's and billing was never called.
+    """
+    billing = ScriptedModel(["Billing here."])
+    tech = ScriptedModel(["Replace the screen."])
+    router = ScriptedModel([json.dumps({"next": "tech", "reason": "broken device"})])
+    team = named("desk", router).members(
+        [named("billing", billing), named("tech", tech)], troupekit.TeamMode.Route
+    )
+    assert with_deadline(lambda: team.build().run("My laptop broke")) == "Replace the screen."
+    assert billing.requests == []
+    assert "My laptop broke" in "\n".join(tech.requests)
+
+
+def test_crew_manager_delegates_to_member():
+    """A crew manager hands work to its member and answers with the result.
+
+    Input: manager calling `delegate_work` for `tech`, then answering.
+    Output: passes when tech saw the task and the manager's answer returns.
+    """
+    tech = ScriptedModel(["The cable is loose."])
+    manager = ScriptedModel(
+        [
+            tool_reply("delegate_work", {"coworker": "tech", "task": "check the cable"}),
+            "Fixed: the cable was loose.",
+        ]
+    )
+    crew = named("manager", manager).manages([named("tech", tech)])
+    text = with_deadline(lambda: crew.build().run("Fix my network"))
+    assert text == "Fixed: the cable was loose."
+    assert "check the cable" in "\n".join(tech.requests)
+
+
+def test_handoff_answers_from_target():
+    """A handoff answers from the agent the request was handed to.
+
+    Input: `desk` handing to `tech`; `billing` and `tech` both answer.
+    Output: passes when tech's answer returns and billing was never called.
+    """
+    def done(text):
+        """Renders a handoff target's final answer. Input: the text. Output: JSON text."""
+        return json.dumps({"next": "end", "reason": "done", "answer": text})
+
+    billing = ScriptedModel([done("Refunded.")])
+    tech = ScriptedModel([done("Replace the screen.")])
+    desk = ScriptedModel([json.dumps({"next": "tech", "reason": "hardware", "answer": ""})])
+    agent = named("desk", desk).handoffs([named("billing", billing), named("tech", tech)])
+    assert with_deadline(lambda: agent.build().run("My laptop broke")) == "Replace the screen."
+    assert billing.requests == []
+
+
+def test_agent_tool_member_answers():
+    """A member added with `agent_tool` answers the leader's call.
+
+    Input: leader calling tool `researcher`, then answering. Output: passes
+    when the answer returns and `member_runs` holds one run id.
+    """
+    researcher = ScriptedModel(["Rust 1.0 shipped in 2015."])
+    lead = ScriptedModel(
+        [tool_reply("researcher", {"task": "find when Rust 1.0 shipped"}), "It shipped in 2015."]
+    )
+    agent = named("lead", lead).agent_tool(named("researcher", researcher))
+    result = with_deadline(lambda: agent.build().run_outcome("When did Rust 1.0 ship?"))
+    assert result.text == "It shipped in 2015."
+    assert len(result.member_runs) == 1
+    assert len(result.member_runs[0]) == 36
+    assert "find when Rust 1.0 shipped" in "\n".join(researcher.requests)
+
+
+def test_member_cannot_be_its_leader():
+    """An agent passed as its own member is refused at build.
+
+    Input: `lead.members([lead], Route)`. Output: passes when build raises
+    `InvalidArgument` naming the rule.
+    """
+    lead = named("lead", ScriptedModel(["hi"]))
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        lead.members([lead], troupekit.TeamMode.Route).build()
+    assert code_of(excinfo) == CODES["InvalidArgument"]
+    assert "own member" in excinfo.value.message
+
+
+class CombineTool(troupekit.HostTool):
+    """A step tool named after its node that combines the nodes it reads.
+
+    Input: the node name, the feed node names and a function of their
+    outputs. Output: the function's text.
+    """
+
+    def __init__(self, name, feeds, combine):
+        super().__init__()
+        self.tool_name = name
+        self.feeds = feeds
+        self.combine = combine
+
+    def name(self):
+        """Returns the node name. Input: none. Output: the name."""
+        return self.tool_name
+
+    def description(self):
+        """Returns the description. Input: none. Output: one sentence."""
+        return "Combines the outputs it is fed."
+
+    def schema_json(self):
+        """Returns one string argument per feed. Input: none. Output: JSON text."""
+        properties = {feed: {"type": "string"} for feed in self.feeds}
+        return json.dumps({"type": "object", "properties": properties, "required": self.feeds})
+
+    def call(self, args_json):
+        """Combines the fed outputs. Input: JSON text. Output: the text."""
+        args = json.loads(args_json)
+        return self.combine(*[args[feed] for feed in self.feeds])
+
+
+def parallel_graph():
+    """Builds writer, then `upper` and `count` in parallel, joined into `report`.
+
+    Input: none. Output: the unbuilt `GraphBuilder`.
+    """
+    writer = named("writer", ScriptedModel(["draft"]))
+    return (
+        troupekit.GraphBuilder("fan")
+        .agent("writer", writer)
+        .step("upper", CombineTool("upper", ["writer"], lambda w: w.upper()))
+        .step("count", CombineTool("count", ["writer"], lambda w: f"n{len(w)}"))
+        .step("report", CombineTool("report", ["upper", "count"], lambda u, c: f"{u}:{c}"))
+        .parallel("writer", ["upper", "count"])
+        .join("both", ["upper", "count"])
+        .edge("both", "report")
+    )
+
+
+def test_parallel_join_runs_both_branches():
+    """Both parallel branches run and the join feeds both to the next node.
+
+    Input: the parallel graph. Output: passes when the output holds both.
+    """
+    output = with_deadline(lambda: parallel_graph().build().run("go"))
+    assert "DRAFT:n5" in output
+
+
+def test_agent_fork_resumes_from_step(tmp_path):
+    """A forked agent run is a new run that resumes from the kept step.
+
+    Input: one SQLite run, forked at its first step. Output: passes when
+    the history is ordered, the fork resumes to the same answer and a step
+    past the end is `Config`.
+    """
+    agent = named("helper", ScriptedModel(["hello"])).sqlite(str(tmp_path / "runs.db")).build()
+    result = with_deadline(lambda: agent.run_outcome("hi"))
+    history = agent.history(result.run_id)
+    assert len(history) >= 2
+    assert all(cp.run_id == result.run_id for cp in history)
+    assert [cp.step for cp in history] == sorted(cp.step for cp in history)
+    child = agent.fork(result.run_id, history[0].step)
+    assert child != result.run_id
+    assert with_deadline(lambda: agent.resume(child)) == "hello"
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        agent.fork(result.run_id, 10_000)
+    assert code_of(excinfo) == CODES["Config"]
+
+
+def test_graph_fork_is_listed_in_forks(tmp_path):
+    """A graph fork shows in `forks` with its parent and step.
+
+    Input: one SQLite parallel graph run, forked at its first step.
+    Output: passes when one link names the child, the parent and the step,
+    and the fork resumes to the same output.
+    """
+    graph = parallel_graph().sqlite(str(tmp_path / "graph.db")).build()
+    result = with_deadline(lambda: graph.run_result("go"))
+    history = graph.history(result.run_id)
+    assert len(history) >= 2
+    step = history[0].step
+    child = graph.fork(result.run_id, step)
+    links = graph.forks(result.run_id)
+    assert [(l.child, l.parent, l.parent_step) for l in links] == [(child, result.run_id, step)]
+    assert "DRAFT:n5" in with_deadline(lambda: graph.resume(child))
+
+
 def test_every_case_is_implemented():
     """Every contract case name has a test in this runner.
 

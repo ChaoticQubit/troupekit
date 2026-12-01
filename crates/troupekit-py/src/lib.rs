@@ -50,6 +50,10 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<records::RuntimeSettings>()?;
     module.add_class::<records::Usage>()?;
     module.add_class::<records::RunResult>()?;
+    module.add_class::<records::TeamMode>()?;
+    module.add_class::<records::Reducer>()?;
+    module.add_class::<records::Checkpoint>()?;
+    module.add_class::<records::ForkLink>()?;
     module.add_class::<records::GraphResult>()?;
     module.add_class::<records::Progress>()?;
     module.add_class::<records::Pause>()?;

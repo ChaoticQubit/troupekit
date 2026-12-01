@@ -11,6 +11,10 @@ RENAMES = {
     "FfiEventKind": "EventKind",
     "FfiUsage": "Usage",
     "FfiPause": "Pause",
+    "FfiTeamMode": "TeamMode",
+    "FfiReducer": "Reducer",
+    "FfiCheckpoint": "Checkpoint",
+    "FfiForkLink": "ForkLink",
 }
 FREEZE_NAMES_MIN = 50
 

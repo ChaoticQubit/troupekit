@@ -9,6 +9,14 @@ import asyncio
 from troupekit import _troupekit
 
 
+def _native(builder):
+    """Unwraps an async builder to its native one.
+
+    Input: an agent builder of either module. Output: the native builder.
+    """
+    return builder._inner if isinstance(builder, AgentBuilder) else builder
+
+
 class AgentBuilder:
     """Async-building form of `troupekit.AgentBuilder`.
 
@@ -54,6 +62,36 @@ class AgentBuilder:
 
         return call
 
+    def agent_tool(self, member):
+        """Adds one member as a tool. Input: an agent builder of either
+        module. Output: a wrapped builder.
+        """
+        return AgentBuilder(_inner=self._inner.agent_tool(_native(member)))
+
+    def delegates(self, coworkers):
+        """Adds coworkers behind `delegate_work`. Input: agent builders of
+        either module. Output: a wrapped builder.
+        """
+        return AgentBuilder(_inner=self._inner.delegates([_native(c) for c in coworkers]))
+
+    def members(self, members, mode):
+        """Makes this agent a team leader. Input: agent builders of either
+        module and a `TeamMode`. Output: a wrapped builder.
+        """
+        return AgentBuilder(_inner=self._inner.members([_native(m) for m in members], mode))
+
+    def manages(self, members):
+        """Makes this agent a crew manager. Input: agent builders of either
+        module. Output: a wrapped builder.
+        """
+        return AgentBuilder(_inner=self._inner.manages([_native(m) for m in members]))
+
+    def handoffs(self, agents):
+        """Lets this agent hand a request on. Input: agent builders of
+        either module. Output: a wrapped builder.
+        """
+        return AgentBuilder(_inner=self._inner.handoffs([_native(a) for a in agents]))
+
     async def build(self):
         """Builds the agent off the event loop.
 
@@ -66,7 +104,8 @@ class AgentHandle:
     """Async form of `troupekit.AgentHandle`.
 
     Input: the native handle. Output: async `run`, `run_outcome`, `start`,
-    `resume`, `resume_for`, and `stream` returning an async `RunStream`.
+    `resume`, `resume_for`, `history`, `fork`, `continue_from`, and `stream`
+    returning an async `RunStream`.
     """
 
     def __init__(self, inner):
@@ -110,6 +149,27 @@ class AgentHandle:
         """
         return await asyncio.to_thread(self._inner.resume_for, run_id, budget_ms)
 
+    async def history(self, run_id):
+        """Lists a run's kept checkpoints.
+
+        Input: the run id. Output: a list of `Checkpoint`.
+        """
+        return await asyncio.to_thread(self._inner.history, run_id)
+
+    async def fork(self, run_id, step):
+        """Forks a run at a kept step.
+
+        Input: run id, step. Output: the new run id.
+        """
+        return await asyncio.to_thread(self._inner.fork, run_id, step)
+
+    async def continue_from(self, run_id, message_index, input):
+        """Continues a run from one of its messages as a new run.
+
+        Input: run id, message index, text. Output: a `RunResult`.
+        """
+        return await asyncio.to_thread(self._inner.continue_from, run_id, message_index, input)
+
     async def stream(self, input):
         """Starts a streamed run once its run id is known.
 
@@ -135,8 +195,7 @@ class GraphBuilder:
         """Adds an agent node. Input: the node id and an agent builder of
         either module. Output: a wrapped builder.
         """
-        native = agent._inner if isinstance(agent, AgentBuilder) else agent
-        return GraphBuilder(_inner=self._inner.agent(id, native))
+        return GraphBuilder(_inner=self._inner.agent(id, _native(agent)))
 
     def __getattr__(self, name):
         """Forwards a setter and wraps the builder it returns.
@@ -167,7 +226,8 @@ class GraphHandle:
     """Async form of `troupekit.GraphHandle`.
 
     Input: the native handle. Output: async `run`, `run_result`, `start`,
-    `resume`, `resume_for`, and `stream` returning an async `RunStream`.
+    `resume`, `resume_for`, `history`, `fork`, `forks`, `replay_from`,
+    `update_state`, and `stream` returning an async `RunStream`.
     """
 
     def __init__(self, inner):
@@ -207,6 +267,41 @@ class GraphHandle:
         Input: run id, budget. Output: a `Progress`.
         """
         return await asyncio.to_thread(self._inner.resume_for, run_id, budget_ms)
+
+    async def history(self, run_id):
+        """Lists a graph run's kept checkpoints.
+
+        Input: the run id. Output: a list of `Checkpoint`.
+        """
+        return await asyncio.to_thread(self._inner.history, run_id)
+
+    async def fork(self, run_id, step):
+        """Forks a graph run at a kept step.
+
+        Input: run id, step. Output: the new run id.
+        """
+        return await asyncio.to_thread(self._inner.fork, run_id, step)
+
+    async def forks(self, run_id):
+        """Lists the runs forked from a graph run.
+
+        Input: the run id. Output: a list of `ForkLink`.
+        """
+        return await asyncio.to_thread(self._inner.forks, run_id)
+
+    async def replay_from(self, run_id, node):
+        """Forks a graph run just before a node first ran.
+
+        Input: run id, node id. Output: the new run id.
+        """
+        return await asyncio.to_thread(self._inner.replay_from, run_id, node)
+
+    async def update_state(self, run_id, node, value_json):
+        """Sets a node's output in a graph run.
+
+        Input: run id, node id, JSON text. Output: None.
+        """
+        return await asyncio.to_thread(self._inner.update_state, run_id, node, value_json)
 
     async def stream(self, input):
         """Starts a streamed graph run once its run id is known.
