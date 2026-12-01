@@ -1270,12 +1270,30 @@ impl GraphRun {
 
     /// Replaces the graph limits with `limits` and resumes every branch
     /// paused on its budget with the new remaining run budget, then queues
-    /// the run. Returns `Resume` when the run is finished.
+    /// the run. A running agent or subflow branch takes the new period
+    /// keys, so its later spend is not split across the old and new keys.
+    /// Returns `Resume` when the run is finished.
     pub fn raise_budget(&mut self, limits: Limits) -> Result<(), GraphError> {
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
             return Err(GraphError::Resume("the run is finished".into()));
         }
         self.limits = limits;
+        let periods = Limits {
+            scope: self.limits.scope.clone(),
+            user: self.limits.user.clone(),
+            ..Limits::default()
+        };
+        for b in self
+            .branches
+            .iter_mut()
+            .filter(|b| b.budget_paused().is_none())
+        {
+            match &mut b.at {
+                At::Agent { run, .. } => run.tighten(&periods),
+                At::Flow { run } => run.tighten(&periods),
+                _ => {}
+            }
+        }
         if self.even() {
             self.top_up(true).map_err(GraphError::Resume)?;
             self.queue();
