@@ -67,8 +67,14 @@ fn pipeline() -> Arc<GraphBuilder> {
 async fn agents_sharing_one_host_tool_build_a_graph() {
     let shout: Arc<dyn HostTool> = Arc::new(Shout);
     let handle = GraphBuilder::new("shared".into())
-        .agent("writer".into(), says("writer", "draft").tool(shout.clone()))
-        .agent("editor".into(), says("editor", "done").tool(shout))
+        .agent(
+            "writer".into(),
+            says("writer", r#"{"answer": "draft"}"#).tool(shout.clone()),
+        )
+        .agent(
+            "editor".into(),
+            says("editor", r#"{"answer": "done"}"#).tool(shout),
+        )
         .edge("writer".into(), "editor".into())
         .build()
         .await
