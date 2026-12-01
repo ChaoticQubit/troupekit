@@ -419,9 +419,30 @@ impl Catalog {
             transport,
             spec.dims,
             spec.max_batch,
-            spec.input_usd_micros_per_mtok,
+            self.embedding_price(spec),
             spec.price_verified,
         ))
+    }
+
+    /// Returns the price an embedder of `spec` bills per million input
+    /// tokens: its own when confirmed, else the larger of its own and the
+    /// highest confirmed embedding price in the catalog, so an unconfirmed
+    /// price never bills less than any known one. The row stays
+    /// unconfirmed, so a spend cap still refuses it.
+    fn embedding_price(&self, spec: &EmbeddingSpec) -> u64 {
+        if spec.price_verified {
+            return spec.input_usd_micros_per_mtok;
+        }
+        let highest = self
+            .embeddings
+            .iter()
+            .filter(|e| e.price_verified)
+            .map(|e| e.input_usd_micros_per_mtok)
+            .max()
+            .unwrap_or(0);
+        let price = spec.input_usd_micros_per_mtok.max(highest);
+        assert!(price >= spec.input_usd_micros_per_mtok && price >= highest);
+        price
     }
 
     /// Builds an embedder like `embedder_with`, over a new default

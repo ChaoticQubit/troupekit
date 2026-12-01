@@ -271,6 +271,51 @@ async fn reply_usage_is_charged_at_the_catalog_price_per_batch() {
 }
 
 #[tokio::test]
+async fn an_unconfirmed_embed_price_bills_the_highest_confirmed_one() {
+    let gemini = Catalog::load(CATALOG)
+        .unwrap()
+        .embedder_with(
+            "google/gemini-embedding-001",
+            key("test-key"),
+            Arc::new(ScriptedTransport::new(vec![])),
+        )
+        .unwrap();
+    assert_eq!(
+        gemini.price_usd_micros_per_mtok(),
+        130_000,
+        "text-embedding-3-large is the highest confirmed price"
+    );
+    assert!(!gemini.price_verified(), "a cap still refuses it");
+    let both = format!(
+        "{SMALL}\n[[embedding]]\nvendor = \"v\"\nid = \"known\"\ndims = 2\ninput_usd_micros_per_mtok = 50000\nprice_verified = true\n"
+    );
+    let transport = Arc::new(ScriptedTransport::new(vec![Scripted::body(
+        200,
+        json!({ "object": "list", "data": [{ "object": "embedding", "index": 0, "embedding": [0.0, 0.0] }], "usage": { "prompt_tokens": 1_000_000, "total_tokens": 1_000_000 } })
+            .to_string(),
+    )]));
+    let e = Catalog::load(&both)
+        .unwrap()
+        .embedder_with("v/e", key("test-key"), transport)
+        .unwrap();
+    let out = e.embed_metered(&texts(1)).await.unwrap();
+    assert_eq!(out.usage.cost_usd_micros, 50_000, "never billed as free");
+    let known = Catalog::load(&both)
+        .unwrap()
+        .embedder_with(
+            "v/known",
+            key("test-key"),
+            Arc::new(ScriptedTransport::new(vec![])),
+        )
+        .unwrap();
+    assert_eq!(
+        known.price_usd_micros_per_mtok(),
+        50_000,
+        "a confirmed price is its own"
+    );
+}
+
+#[tokio::test]
 async fn a_reply_without_usage_is_charged_one_token_per_byte() {
     let priced = SMALL.replace(
         "input_usd_micros_per_mtok = 0",
