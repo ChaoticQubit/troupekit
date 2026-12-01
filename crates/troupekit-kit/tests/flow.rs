@@ -168,7 +168,10 @@ async fn join_any_feed_that_cannot_take_null_fails_build() {
         .await
         .unwrap_err();
     let text = err.to_string();
-    assert!(text.contains("step `pick`") && text.contains("must take an Option"), "{text}");
+    assert!(
+        text.contains("step `pick`") && text.contains("must take an Option"),
+        "{text}"
+    );
 }
 
 /// Shows which branch reached an any-join; a dropped branch reads null.
@@ -336,11 +339,23 @@ async fn answer_works_with_memory_storage() {
         .unwrap();
     let run = paused(built.run_with("hi").await.unwrap_err());
     assert_eq!(
-        built.answer(run, "ok", serde_json::json!(true)).await.unwrap(),
+        built
+            .answer(run, "ok", serde_json::json!(true))
+            .await
+            .unwrap(),
         serde_json::json!("HI")
     );
-    let other = built.answer(troupekit_core::ids::RunId::new(), "ok", serde_json::json!(true)).await;
-    assert!(matches!(other, Err(troupekit::KitError::Config { .. })), "{other:?}");
+    let other = built
+        .answer(
+            troupekit_core::ids::RunId::new(),
+            "ok",
+            serde_json::json!(true),
+        )
+        .await;
+    assert!(
+        matches!(other, Err(troupekit::KitError::Config { .. })),
+        "{other:?}"
+    );
 }
 
 /// Lowercases the cleaned text.
@@ -595,7 +610,12 @@ async fn question_without_routes_and_reserved_ids_fail_build() {
 /// Labels the cleaned text `long` above five characters, else `short`.
 #[tool]
 fn size_label(clean: String) -> String {
-    if clean.chars().count() > 5 { "long" } else { "short" }.to_string()
+    if clean.chars().count() > 5 {
+        "long"
+    } else {
+        "short"
+    }
+    .to_string()
 }
 
 /// Answers the long route with the label it was given.
@@ -623,8 +643,14 @@ async fn switch_on_node_output() {
         .build()
         .await
         .unwrap();
-    assert_eq!(built.run("  hello world ").await.unwrap(), serde_json::json!("long route for long"));
-    assert_eq!(built.run("hi").await.unwrap(), serde_json::json!("short route for short"));
+    assert_eq!(
+        built.run("  hello world ").await.unwrap(),
+        serde_json::json!("long route for long")
+    );
+    assert_eq!(
+        built.run("hi").await.unwrap(),
+        serde_json::json!("short route for short")
+    );
     let err = Graph::new("bad")
         .step("clean", trim_input)
         .step("size", size_label)
@@ -685,8 +711,16 @@ async fn deferred_node_runs_last() {
         .unwrap();
     assert_eq!(built.run("x").await.unwrap(), serde_json::json!("x+x"));
     assert_eq!(*ORDER.lock().unwrap(), ["first", "second", "late"]);
-    let err = Graph::new("bad").step("clean", trim_input).defer("nope").build().await.unwrap_err();
-    assert!(err.to_string().contains("not an agent or step node"), "{err}");
+    let err = Graph::new("bad")
+        .step("clean", trim_input)
+        .defer("nope")
+        .build()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not an agent or step node"),
+        "{err}"
+    );
 }
 
 /// Builds scratch text from the cleaned input.
@@ -720,8 +754,16 @@ async fn untracked_key_not_in_checkpoint() {
     for cp in &history {
         let run = troupekit_graph::GraphRun::from_checkpoint(cp).unwrap();
         let kept = run.state().get("scratch").filter(|v| !v.is_null());
-        assert!(kept.is_none(), "step {} kept the untracked key: {kept:?}", cp.step);
-        assert!(!cp.state.to_string().contains("note:hi"), "step {} holds the text", cp.step);
+        assert!(
+            kept.is_none(),
+            "step {} kept the untracked key: {kept:?}",
+            cp.step
+        );
+        assert!(
+            !cp.state.to_string().contains("note:hi"),
+            "step {} holds the text",
+            cp.step
+        );
     }
 }
 
@@ -741,9 +783,20 @@ fn short_path(clean: String) -> String {
 /// else `short_path`, as the goto reply object.
 fn router() -> Agent {
     let model = troupekit_graph::testing::FnModel::new("fake/m", |req| {
-        let asked = req.messages.last().map(|m| m.text_content()).unwrap_or_default();
-        let next = if asked.contains("hello world") { "long_path" } else { "short_path" };
-        troupekit_graph::testing::text_reply(&format!(r#"{{"next": "{next}", "reason": "fits"}}"#), 5)
+        let asked = req
+            .messages
+            .last()
+            .map(|m| m.text_content())
+            .unwrap_or_default();
+        let next = if asked.contains("hello world") {
+            "long_path"
+        } else {
+            "short_path"
+        };
+        troupekit_graph::testing::text_reply(
+            &format!(r#"{{"next": "{next}", "reason": "fits"}}"#),
+            5,
+        )
     });
     Agent::new("router")
         .instructions("Pick the path.")
@@ -762,8 +815,14 @@ async fn goto_agent_picks_next_node() {
         .build()
         .await
         .unwrap();
-    assert_eq!(built.run(" hello world ").await.unwrap(), serde_json::json!("long:hello world"));
-    assert_eq!(built.run("hi").await.unwrap(), serde_json::json!("short:hi"));
+    assert_eq!(
+        built.run(" hello world ").await.unwrap(),
+        serde_json::json!("long:hello world")
+    );
+    assert_eq!(
+        built.run("hi").await.unwrap(),
+        serde_json::json!("short:hi")
+    );
     let err = Graph::new("bad")
         .step("clean", trim_input)
         .goto("route", router(), ["long_path", "short_path"])
@@ -816,7 +875,9 @@ fn fan() -> Graph {
 
 #[tokio::test]
 async fn subgraph_runs_as_one_node() {
-    let inner = Graph::new("inner").step("clean", shout_input).step("tail", bang_clean);
+    let inner = Graph::new("inner")
+        .step("clean", shout_input)
+        .step("tail", bang_clean);
     let built = Graph::new("outer")
         .step("clean", trim_input)
         .subgraph("loud", inner)
@@ -824,10 +885,22 @@ async fn subgraph_runs_as_one_node() {
         .build()
         .await
         .unwrap();
-    assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("[HI!]"));
-    let ids: Vec<&str> = built.workflow().nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        built.run("  hi  ").await.unwrap(),
+        serde_json::json!("[HI!]")
+    );
+    let ids: Vec<&str> = built
+        .workflow()
+        .nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .collect();
     assert_eq!(ids.iter().filter(|id| **id == "loud").count(), 1);
-    assert_eq!(ids.iter().filter(|id| **id == "clean").count(), 1, "the child's `clean` stays inside it");
+    assert_eq!(
+        ids.iter().filter(|id| **id == "clean").count(),
+        1,
+        "the child's `clean` stays inside it"
+    );
     assert!(!ids.contains(&"tail"), "{ids:?}");
 }
 
@@ -840,7 +913,10 @@ async fn subgraph_nests_and_repeats() {
         .build()
         .await
         .unwrap();
-    assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("<HI:2:4>"));
+    assert_eq!(
+        built.run("  hi  ").await.unwrap(),
+        serde_json::json!("<HI:2:4>")
+    );
 }
 
 /// Keeps every step and branch write in memory and records the run id of
@@ -853,7 +929,10 @@ struct Rows {
 
 #[async_trait::async_trait]
 impl troupekit_core::store::CheckpointStore for Rows {
-    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), troupekit_core::error::CoreError> {
+    async fn save(
+        &self,
+        cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
         self.inner.save(cp).await
     }
 
@@ -921,7 +1000,11 @@ async fn finished_subgraph_leaves_no_branch_rows() {
     for run in runs {
         for step in 0..=64 {
             let left = store.branch_writes(run, step).await.unwrap();
-            assert!(left.is_empty(), "run {run} step {step} keeps {} rows", left.len());
+            assert!(
+                left.is_empty(),
+                "run {run} step {step} keeps {} rows",
+                left.len()
+            );
         }
     }
 }
@@ -934,7 +1017,11 @@ async fn subgraph_refuses_what_it_would_drop() {
         .step("upper", upper_clean)
         .edge("clean", "ok")
         .edge("ok", "upper");
-    let err = Graph::new("outer").subgraph("gate", gated).build().await.unwrap_err();
+    let err = Graph::new("outer")
+        .subgraph("gate", gated)
+        .build()
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("subgraph `gate`"), "{err}");
     let capped = Graph::new("capped")
         .step("clean", trim_input)
@@ -942,6 +1029,10 @@ async fn subgraph_refuses_what_it_would_drop() {
             run: Some(5),
             ..Default::default()
         });
-    let err = Graph::new("outer").subgraph("cap", capped).build().await.unwrap_err();
+    let err = Graph::new("outer")
+        .subgraph("cap", capped)
+        .build()
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("subgraph `cap`"), "{err}");
 }

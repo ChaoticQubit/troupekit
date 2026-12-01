@@ -126,7 +126,9 @@ impl BuiltAgent {
         let agent = self.clone();
         detached(child.run_id(), move |stop| async move {
             let mut run = child;
-            agent.finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop).await
+            agent
+                .finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop)
+                .await
         })
         .await
     }

@@ -692,17 +692,17 @@ async fn private_leader_refuses_a_member_that_is_not_private() {
     for leader in leaders {
         let err = leader.private(true).build().await.unwrap_err();
         let message = team_config(err);
-        assert!(
-            message.contains("member `a` is not private"),
-            "{message}"
-        );
+        assert!(message.contains("member `a` is not private"), "{message}");
     }
 }
 
 #[tokio::test]
 async fn private_leader_refuses_a_built_agent_tool_that_is_not_private() {
     let built = greeter().build().await.unwrap();
-    assert!(built.uses_network(), "a cloud agent used as a tool reports the network");
+    assert!(
+        built.uses_network(),
+        "a cloud agent used as a tool reports the network"
+    );
     let err = lead(echo_model())
         .tool(built)
         .private(true)

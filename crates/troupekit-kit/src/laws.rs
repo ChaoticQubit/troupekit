@@ -198,13 +198,18 @@ pub(crate) fn read_checked(
         return Err(format!("must be a .{extension} file"));
     }
     let absolute = std::path::absolute(path).map_err(|e| format!("cannot be resolved: {e}"))?;
-    assert!(absolute.is_absolute(), "std::path::absolute returns an absolute path");
+    assert!(
+        absolute.is_absolute(),
+        "std::path::absolute returns an absolute path"
+    );
     let file = match open_nonblocking(&absolute) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("does not exist".into()),
         Err(e) => return Err(format!("cannot be read: {e}")),
     };
-    let meta = file.metadata().map_err(|e| format!("cannot be read: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot be read: {e}"))?;
     if !meta.is_file() {
         return Err("is not a regular file".into());
     }
@@ -237,9 +242,17 @@ mod tests {
 
     #[test]
     fn read_stops_one_byte_past_the_cap() {
-        assert_eq!(read_bounded(std::io::repeat(b'a'), MAX_LAW_FILE_BYTES).unwrap_err(), None);
+        assert_eq!(
+            read_bounded(std::io::repeat(b'a'), MAX_LAW_FILE_BYTES).unwrap_err(),
+            None
+        );
         let exact = vec![b'a'; MAX_LAW_FILE_BYTES as usize];
-        assert_eq!(read_bounded(exact.as_slice(), MAX_LAW_FILE_BYTES).unwrap().len(), exact.len());
+        assert_eq!(
+            read_bounded(exact.as_slice(), MAX_LAW_FILE_BYTES)
+                .unwrap()
+                .len(),
+            exact.len()
+        );
     }
 
     #[cfg(any(
@@ -268,10 +281,16 @@ mod tests {
     fn a_named_pipe_law_file_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("rules.bend");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
         assert!(made.success());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(read_checked(&fifo, "bend", MAX_LAW_FILE_BYTES).map(|(p, _)| p)).unwrap());
+        std::thread::spawn(move || {
+            tx.send(read_checked(&fifo, "bend", MAX_LAW_FILE_BYTES).map(|(p, _)| p))
+                .unwrap()
+        });
         let result = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("read_checked blocked on a named pipe");
@@ -284,10 +303,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::env::set_current_dir(dir.path()).unwrap();
         std::fs::write(dir.path().join("rules.bend"), "law").unwrap();
-        let drive = dir.path().components().next().unwrap().as_os_str().to_owned();
+        let drive = dir
+            .path()
+            .components()
+            .next()
+            .unwrap()
+            .as_os_str()
+            .to_owned();
         let mut relative = std::ffi::OsString::from(drive);
         relative.push("rules.bend");
-        let (resolved, _) = read_checked(&PathBuf::from(relative), "bend", MAX_LAW_FILE_BYTES).unwrap();
+        let (resolved, _) =
+            read_checked(&PathBuf::from(relative), "bend", MAX_LAW_FILE_BYTES).unwrap();
         assert!(resolved.is_absolute(), "{}", resolved.display());
         assert!(resolved.ends_with("rules.bend"), "{}", resolved.display());
     }

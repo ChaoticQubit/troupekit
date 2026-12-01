@@ -6,8 +6,8 @@
 //! This is the entry crate. `use troupekit::prelude::*;` gives the `#[agent]`
 //! and `#[tool]` macros and the `Agent` and `Graph` builders (feature `kit`,
 //! on by default). `Troupe::builder()` wires the five stores, in memory by
-//! default or in one SQLite file with `sqlite(path)`, and hands out a
-//! `Runner` over them. The engines are re-exported as modules.
+//! default or in one SQLite file with `sqlite(path)`, or each in the
+//! backend its own setter names, and hands out a `Runner` over them. The engines are re-exported as modules.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
@@ -18,32 +18,39 @@ pub use troupekit_agent as agent;
 pub use troupekit_core as core;
 pub use troupekit_graph as graph;
 pub use troupekit_host as host;
+#[cfg(feature = "kit")]
+#[doc(hidden)]
+pub use troupekit_kit::__private;
+#[cfg(feature = "local")]
+pub use troupekit_kit::LocalChoice;
+#[cfg(feature = "kit")]
+pub use troupekit_kit::{
+    agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Crew, Graph, GraphReport, Handoff,
+    Input, IntoToolOutput, Json, KitError, Laws, Progress, RunOutcome, RunStream, Storage,
+    StreamSettings, Task, Team, Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES,
+    MAX_STEPS_PER_WINDOW,
+};
+#[cfg(feature = "knowledge")]
+pub use troupekit_kit::{knowledge, AgentMemory, Knowledge};
+#[cfg(feature = "local")]
+pub use troupekit_local as local;
 pub use troupekit_providers as providers;
 pub use troupekit_tools as tools;
 pub use troupekit_tools::JsonSchema;
 pub use troupekit_trace as trace;
-#[cfg(feature = "local")]
-pub use troupekit_local as local;
-#[cfg(feature = "kit")]
-#[doc(hidden)]
-pub use troupekit_kit::__private;
-#[cfg(feature = "kit")]
-pub use troupekit_kit::{
-    agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Crew, Graph, GraphReport, Handoff, Input,
-    IntoToolOutput, Json, KitError, Laws, Progress, RunOutcome, RunStream, Storage, StreamSettings,
-    Task, Team, Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES, MAX_STEPS_PER_WINDOW,
-};
-#[cfg(feature = "local")]
-pub use troupekit_kit::LocalChoice;
-#[cfg(feature = "knowledge")]
-pub use troupekit_kit::{knowledge, AgentMemory, Knowledge};
 
+#[cfg(feature = "knowledge")]
+pub use troupekit_context as context;
+#[cfg(feature = "postgres")]
+pub use troupekit_store_postgres::{
+    PgStore, PgStoreBuilder, PgVectorSettings, PgVectors, Tls, VectorMode,
+};
 #[cfg(feature = "sqlite")]
 pub use troupekit_store_sqlite::{Durability, SqliteStore, SqliteStoreBuilder};
 #[cfg(feature = "knowledge")]
-pub use troupekit_context as context;
-#[cfg(feature = "knowledge")]
-pub use troupekit_store_sqlite::{HnswParams, IndexKind, OpenReport, Quantization, SqliteVectors, VectorSettings};
+pub use troupekit_store_sqlite::{
+    HnswParams, IndexKind, OpenReport, Quantization, SqliteVectors, VectorSettings,
+};
 
 use std::sync::Arc;
 use troupekit_agent::InMemoryLedger;
@@ -62,10 +69,24 @@ enum Store {
 
 /// Settings for a `Troupe`. With no store chosen the five stores live in
 /// memory and nothing survives a restart. `sqlite` and `sqlite_with` put
-/// all five in one file. `clock` sets the job queue's time source.
+/// all five in one file. `checkpoints`, `memory`, `blobs`, `queue` and
+/// `ledger` each place one store in any backend, such as a `PgStore`,
+/// over whatever the shortcut chose. `clock` sets the job queue's time
+/// source.
 pub struct TroupeBuilder {
     store: Store,
     clock: Option<Arc<dyn Clock>>,
+    slots: Slots,
+}
+
+/// The stores set one by one, each replacing the shortcut's store.
+#[derive(Default)]
+struct Slots {
+    checkpoints: Option<Arc<dyn CheckpointStore>>,
+    memory: Option<Arc<dyn MemoryLog>>,
+    blobs: Option<Arc<dyn BlobStore>>,
+    queue: Option<Arc<dyn JobQueue>>,
+    ledger: Option<Arc<dyn UsageLedger>>,
 }
 
 impl TroupeBuilder {
@@ -85,9 +106,47 @@ impl TroupeBuilder {
         self
     }
 
+    /// Keeps run checkpoints in `store`, whatever the shortcut chose.
+    /// Input: the store. Output: the builder.
+    pub fn checkpoints(mut self, store: Arc<dyn CheckpointStore>) -> Self {
+        self.slots.checkpoints = Some(store);
+        self
+    }
+
+    /// Keeps message logs in `store`, whatever the shortcut chose.
+    /// Input: the store. Output: the builder.
+    pub fn memory(mut self, store: Arc<dyn MemoryLog>) -> Self {
+        self.slots.memory = Some(store);
+        self
+    }
+
+    /// Keeps blobs in `store`, whatever the shortcut chose.
+    /// Input: the store. Output: the builder.
+    pub fn blobs(mut self, store: Arc<dyn BlobStore>) -> Self {
+        self.slots.blobs = Some(store);
+        self
+    }
+
+    /// Claims jobs from `queue`, whatever the shortcut chose. `clock` does
+    /// not reach it: give the queue its clock before passing it.
+    /// Input: the queue. Output: the builder.
+    pub fn queue(mut self, queue: Arc<dyn JobQueue>) -> Self {
+        self.slots.queue = Some(queue);
+        self
+    }
+
+    /// Keeps usage totals in `ledger`, whatever the shortcut chose. Hosts
+    /// that share one spend cap must share one ledger.
+    /// Input: the ledger. Output: the builder.
+    pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
+        self.slots.ledger = Some(ledger);
+        self
+    }
+
     /// Sets the job queue's clock, in memory or SQLite. It replaces the
-    /// clock of a builder given to `sqlite_with`. Use the clock of the
-    /// runner's io. Input: the clock. Output: the builder.
+    /// clock of a builder given to `sqlite_with`, and does not reach a
+    /// queue given to `queue`. Use the clock of the runner's io.
+    /// Input: the clock. Output: the builder.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
         self
@@ -97,16 +156,17 @@ impl TroupeBuilder {
     /// Output: the troupe, or `CoreError::Store` when the file cannot be
     /// created, is foreign or newer, or a setting is out of range.
     pub async fn build(self) -> Result<Troupe, CoreError> {
-        match self.store {
+        let slots = self.slots;
+        let base = match self.store {
             Store::Memory => {
                 let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock));
-                Ok(Troupe {
+                Troupe {
                     checkpoints: Arc::new(InMemCheckpoints::default()),
                     memory: Arc::new(InMemMemory::default()),
                     blobs: Arc::new(InMemBlobs::default()),
                     queue: Arc::new(InMemQueue::new(clock)),
                     ledger: Arc::new(InMemoryLedger::default()),
-                })
+                }
             }
             #[cfg(feature = "sqlite")]
             Store::Sqlite(builder) => {
@@ -115,15 +175,22 @@ impl TroupeBuilder {
                     None => *builder,
                 };
                 let store = Arc::new(builder.open().await?);
-                Ok(Troupe {
+                Troupe {
                     checkpoints: store.clone(),
                     memory: store.clone(),
                     blobs: store.clone(),
                     queue: store.clone(),
                     ledger: store,
-                })
+                }
             }
-        }
+        };
+        Ok(Troupe {
+            checkpoints: slots.checkpoints.unwrap_or(base.checkpoints),
+            memory: slots.memory.unwrap_or(base.memory),
+            blobs: slots.blobs.unwrap_or(base.blobs),
+            queue: slots.queue.unwrap_or(base.queue),
+            ledger: slots.ledger.unwrap_or(base.ledger),
+        })
     }
 }
 
@@ -145,6 +212,7 @@ impl Troupe {
         TroupeBuilder {
             store: Store::Memory,
             clock: None,
+            slots: Slots::default(),
         }
     }
 
@@ -168,7 +236,7 @@ impl Troupe {
         self.queue.clone()
     }
 
-    /// Returns the usage ledger. The builder does not plug it in: set
+    /// Returns the usage ledger. The runner does not plug it in: set
     /// `io.ledger = troupe.ledger()` on the `SimpleIo` given to the runner,
     /// or spend totals stay in memory and reset on restart.
     pub fn ledger(&self) -> Arc<dyn UsageLedger> {
@@ -182,4 +250,3 @@ impl Troupe {
         Runner::new(self.queue.clone(), self.checkpoints.clone(), io)
     }
 }
-

@@ -633,7 +633,10 @@ struct DiesAfter {
 
 #[async_trait::async_trait]
 impl troupekit_core::store::CheckpointStore for DiesAfter {
-    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), troupekit_core::error::CoreError> {
+    async fn save(
+        &self,
+        cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
         *self.run.lock().unwrap() = Some(cp.run_id);
         let left = self.ok.load(std::sync::atomic::Ordering::SeqCst);
         if left == 0 {
@@ -643,7 +646,10 @@ impl troupekit_core::store::CheckpointStore for DiesAfter {
         self.inner.save(cp).await
     }
 
-    async fn latest(&self, run_id: troupekit_core::ids::RunId) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+    async fn latest(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
         self.inner.latest(run_id).await
     }
 }
@@ -662,13 +668,26 @@ async fn graph_resume_applies_the_stricter_current_limits() {
         .run("hi")
         .await;
     assert!(crashed.is_err());
-    let run_id = store.run.lock().unwrap().expect("the run saved a checkpoint");
-    store.ok.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    let run_id = store
+        .run
+        .lock()
+        .unwrap()
+        .expect("the run saved a checkpoint");
+    store
+        .ok
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
     let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000 };
+    let spent = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 1_000,
+    };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
-        user: Some(troupekit_agent::PeriodLimit { key: "user-1".into(), max_usd_micros: 10 }),
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 10,
+        }),
         ..Default::default()
     };
     let strict = Graph::new("g")
@@ -680,5 +699,8 @@ async fn graph_resume_applies_the_stricter_current_limits() {
         .await
         .unwrap();
     let resumed = strict.resume(run_id).await;
-    assert!(matches!(resumed, Err(KitError::Paused { .. })), "{resumed:?}");
+    assert!(
+        matches!(resumed, Err(KitError::Paused { .. })),
+        "{resumed:?}"
+    );
 }

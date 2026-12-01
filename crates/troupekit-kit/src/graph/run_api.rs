@@ -1,5 +1,7 @@
 use super::{input_state, start, BuiltGraph, Graph, GraphReport};
-use crate::built::{detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
+use crate::built::{
+    detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW,
+};
 use crate::error::KitError;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -9,8 +11,8 @@ use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
 use troupekit_core::ids::RunId;
 use troupekit_core::store::CheckpointStore;
 use troupekit_graph::{Conditions, Flow, GraphError, GraphIo};
-use troupekit_trace::TraceSpec;
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
+use troupekit_trace::TraceSpec;
 
 impl Graph {
     /// Sends every event of the graph and of its agent nodes to `sink`.
@@ -61,7 +63,14 @@ impl BuiltGraph {
     /// is `Pending`.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
-        let deadline_ms = self.inner.io.base.agent.clock().now_ms().saturating_add(budget_ms);
+        let deadline_ms = self
+            .inner
+            .io
+            .base
+            .agent
+            .clock()
+            .now_ms()
+            .saturating_add(budget_ms);
         let store = self.durable("resume_for")?;
         let run = self.load(run_id).await?;
         let graph = self.clone();
@@ -101,7 +110,9 @@ impl BuiltGraph {
                 .map_err(|e| KitError::in_run(run_id, e.into()))?;
             if run.steps() != before {
                 assert_eq!(run.steps(), before + 1);
-                self.keep(&run).await.map_err(|e| KitError::in_run(run_id, e))?;
+                self.keep(&run)
+                    .await
+                    .map_err(|e| KitError::in_run(run_id, e))?;
             }
             steps += 1;
             if cancel.is_set() {
@@ -123,10 +134,14 @@ impl BuiltGraph {
                 }
                 GraphOutcome::Done(state) => {
                     let Some(output) = inner.lasts.iter().find_map(|l| state.get(l)) else {
-                        assert!(inner.flow.is_some(), "a finished chain run wrote its last node");
+                        assert!(
+                            inner.flow.is_some(),
+                            "a finished chain run wrote its last node"
+                        );
                         return Err(KitError::Failed {
                             run_id,
-                            reason: "the run ended before its last node: an approval was declined".into(),
+                            reason: "the run ended before its last node: an approval was declined"
+                                .into(),
                         });
                     };
                     return Ok(Progress::Done(text_of(output)));
@@ -166,7 +181,14 @@ impl BuiltGraph {
             },
         };
         let state = input_state(&input.into());
-        let mut run = start(&inner.workflow, inner.flow.as_ref(), state, inner.limits.clone(), &io).await?;
+        let mut run = start(
+            &inner.workflow,
+            inner.flow.as_ref(),
+            state,
+            inner.limits.clone(),
+            &io,
+        )
+        .await?;
         let run_id = run.run_id();
         self.keep(&run).await?;
         let graph = self.clone();

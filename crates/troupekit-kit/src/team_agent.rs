@@ -311,7 +311,10 @@ impl Agent {
             }
         }
         #[cfg(feature = "local")]
-        if let Some(agent) = std::iter::once(&self).chain(&members).find(|a| a.wants_local()) {
+        if let Some(agent) = std::iter::once(&self)
+            .chain(&members)
+            .find(|a| a.wants_local())
+        {
             let m = format!(
                 "team agent `{}` runs an on-device model, which a team does not load yet: give it a cloud model",
                 agent.name()

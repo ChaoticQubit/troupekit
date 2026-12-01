@@ -220,3 +220,94 @@ fn trace_is_reexported() {
     let sink = troupekit::trace::MemorySink::default();
     assert!(sink.lines().is_empty());
 }
+
+#[tokio::test]
+async fn slot_setters_replace_the_shortcut_store() {
+    let checkpoints = Arc::new(troupekit::core::inmem::InMemCheckpoints::default());
+    let ledger = Arc::new(troupekit::agent::InMemoryLedger::default());
+    let troupe = Troupe::builder()
+        .checkpoints(checkpoints.clone())
+        .ledger(ledger.clone())
+        .build()
+        .await
+        .unwrap();
+    let run = RunId::new();
+    let cp = Checkpoint {
+        run_id: run,
+        step: 0,
+        state: serde_json::json!("slot"),
+    };
+    troupe.checkpoints().save(cp.clone()).await.unwrap();
+    use troupekit::core::store::{CheckpointStore, UsageLedger};
+    assert_eq!(checkpoints.latest(run).await.unwrap(), Some(cp));
+    let usage = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 7,
+    };
+    troupe.ledger().record("k", usage).await.unwrap();
+    assert_eq!(ledger.period_total("k").await.unwrap(), 7);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_slots_survive_a_rebuild_on_the_same_schema() {
+    use std::io::Write;
+    use troupekit::core::secret::Secret;
+    use troupekit::PgStore;
+    let Ok(url) = std::env::var("TROUPEKIT_PG_URL") else {
+        assert!(
+            std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
+            "TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
+        );
+        writeln!(std::io::stderr(), "skipped: TROUPEKIT_PG_URL is not set").unwrap();
+        return;
+    };
+    let schema = format!(
+        "f_{}_{}",
+        std::process::id(),
+        RunId::new().to_string().replace('-', "")
+    );
+    let open = || async {
+        let pg = PgStore::builder()
+            .url(Secret::new(url.clone()).unwrap())
+            .schema(&schema)
+            .open()
+            .await
+            .unwrap();
+        Troupe::builder()
+            .checkpoints(Arc::new(pg.clone()))
+            .memory(Arc::new(pg.clone()))
+            .blobs(Arc::new(pg.clone()))
+            .queue(Arc::new(pg.clone()))
+            .ledger(Arc::new(pg))
+            .build()
+            .await
+            .unwrap()
+    };
+    let run = RunId::new();
+    let cp = Checkpoint {
+        run_id: run,
+        step: 0,
+        state: serde_json::json!("pg"),
+    };
+    let usage = Usage {
+        input_tokens: 1,
+        output_tokens: 1,
+        cost_usd_micros: 9,
+    };
+    {
+        let troupe = open().await;
+        troupe.checkpoints().save(cp.clone()).await.unwrap();
+        troupe.blobs().put("b", vec![1, 2]).await.unwrap();
+        troupe.queue().enqueue(run, 0).await.unwrap();
+        troupe.ledger().record("k", usage).await.unwrap();
+    }
+    let troupe = open().await;
+    assert_eq!(troupe.checkpoints().latest(run).await.unwrap(), Some(cp));
+    assert_eq!(troupe.blobs().get("b").await.unwrap(), vec![1, 2]);
+    assert_eq!(troupe.ledger().period_total("k").await.unwrap(), 9);
+    let leases = troupe.queue().claim_due(1, 60_000).await.unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].run_id, run);
+}
