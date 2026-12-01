@@ -433,7 +433,8 @@ impl AgentRun {
 
     /// Removes and returns what this run owes under `keys`, per key, for
     /// a caller that takes the debt over, such as the caller of a member
-    /// run on its ledger. Entries under other keys stay owed here.
+    /// run on its ledger. Entries under other keys stay owed here. Taking
+    /// any moves the run to its next step, so the caller saves it as such.
     /// Output: the entries taken, in the order they were owed.
     pub(crate) fn hand_over_owed(&mut self, keys: &[String]) -> Vec<(String, Usage)> {
         let before = self.unrecorded.len();
@@ -442,6 +443,9 @@ impl AgentRun {
             .partition(|(k, _)| keys.contains(k));
         self.unrecorded = kept;
         assert_eq!(taken.len() + self.unrecorded.len(), before);
+        if !taken.is_empty() {
+            self.steps += 1;
+        }
         taken
     }
 
