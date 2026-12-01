@@ -429,10 +429,12 @@ impl AgentRun {
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
         if !self.unrecorded.is_empty() {
             if let Err(e) = self.settle(io).await {
+                self.steps += 1;
                 self.retries = self.retries.saturating_add(1);
                 return unrecorded_retry(&e);
             }
             if let Some(outcome) = self.finished_outcome() {
+                self.steps += 1;
                 self.emit_finish(io, &outcome);
                 return outcome;
             }
