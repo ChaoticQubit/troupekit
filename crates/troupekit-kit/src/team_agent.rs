@@ -518,8 +518,8 @@ impl TeamFlow {
     }
 
     /// Continues team run `run_id` from its latest checkpoint in `store`
-    /// under the stricter of its saved limits and the agent's current ones
-    /// with its persona budget, and returns the answer. Fails when the
+    /// under the stricter of its saved limits and the agent's current ones,
+    /// the limits a new team run starts with, and returns the answer. Fails when the
     /// checkpoint is not a run of this team's flow.
     pub(crate) async fn resume(
         &self,
@@ -533,7 +533,7 @@ impl TeamFlow {
                 format!("run {run_id} was not started by this team; resume it with its own agent");
             return Err(KitError::config(&agent.persona().name, m));
         }
-        run.tighten(&agent.limits().clone().with_budget(&agent.persona().budget));
+        run.tighten(agent.limits());
         let input = run
             .state()
             .get("input")

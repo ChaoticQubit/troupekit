@@ -728,7 +728,7 @@ impl CheckpointStore for SavesThenFails {
         &self,
         cp: troupekit_core::store::Checkpoint,
     ) -> Result<(), troupekit_core::error::CoreError> {
-        *self.run.lock().unwrap() = Some(cp.run_id);
+        self.run.lock().unwrap().get_or_insert(cp.run_id);
         {
             let mut left = self.left.lock().unwrap();
             if *left == 0 {
