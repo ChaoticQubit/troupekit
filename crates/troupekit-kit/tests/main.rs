@@ -5,6 +5,7 @@ mod common;
 mod from_toml;
 mod flow;
 mod graph;
+#[cfg(feature = "sqlite")]
 mod history;
 #[cfg(feature = "knowledge")]
 mod knowledge;

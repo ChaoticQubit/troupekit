@@ -620,7 +620,7 @@ impl Agent {
         Some(spec)
     }
 
-    #[cfg(any(feature = "knowledge", feature = "local"))]
+    /// Returns the agent name given to `Agent::new`. Read only.
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
