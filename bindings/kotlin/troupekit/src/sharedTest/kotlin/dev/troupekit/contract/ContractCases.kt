@@ -8,6 +8,7 @@ import dev.troupekit.EventKind
 import dev.troupekit.EventListener
 import dev.troupekit.ForkLink
 import dev.troupekit.GraphBuilder
+import dev.troupekit.GraphHandle
 import dev.troupekit.HostEmbedder
 import dev.troupekit.HostException
 import dev.troupekit.HostHeader
@@ -22,6 +23,7 @@ import dev.troupekit.HttpSink
 import dev.troupekit.KnowledgeConfig
 import dev.troupekit.MemoryConfig
 import dev.troupekit.Progress
+import dev.troupekit.QuestionRoute
 import dev.troupekit.Reducer
 import dev.troupekit.RunStream
 import dev.troupekit.RuntimeSettings
@@ -470,6 +472,30 @@ fun branches(second: String): GraphBuilder =
         .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
         .step(second, CombineTool(second, listOf("writer")) { it[0].lowercase() })
         .parallel("writer", listOf("upper", second))
+
+/**
+ * Builds writer, approval `ok`, then an upper-casing step.
+ * Input: none. Output: the unbuilt `GraphBuilder`.
+ * Same graph as the other runners' `approval_graph`.
+ */
+fun approvalGraph(): GraphBuilder =
+    GraphBuilder("gate")
+        .agent("writer", named("writer", ScriptedModel(listOf("draft"))))
+        .approval("ok", "Ship it?")
+        .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+        .edge("writer", "ok")
+        .edge("ok", "upper")
+
+/**
+ * Runs a graph until it pauses.
+ * Input: a built graph. Output: the paused run id; fails the test unless
+ * the run threw `Paused` with its run id.
+ */
+suspend fun pausedRun(graph: GraphHandle): String {
+    val paused = expectFailure { graph.run("go") }
+    assertEquals(CODES["Paused"], paused.code)
+    return paused.runId ?: throw AssertionError("a paused run names its run id")
+}
 
 /**
  * Runs `body` and returns its `TroupekitException.Failure`.
@@ -968,6 +994,41 @@ abstract class ContractCases {
         }
         assertEquals(CODES["InvalidArgument"], bad.code)
         assertFalse(bad.detail, bad.detail.contains("sk-update-state-0001"))
+    }
+
+    @Test
+    fun test_approval_pauses_then_answer_continues() = runBlocking<Unit> {
+        val graph = approvalGraph().build()
+        val runId = pausedRun(graph)
+        val output = graph.answer(runId, "ok", "true")
+        assertTrue(output, output.contains("DRAFT"))
+        val declined = pausedRun(graph)
+        expectFailure { graph.answer(declined, "ok", "false") }
+    }
+
+    @Test
+    fun test_question_routes_on_answer() = runBlocking<Unit> {
+        val routes = listOf(QuestionRoute("loud", "upper"), QuestionRoute("quiet", "lower"))
+        val graph = GraphBuilder("ask")
+            .agent("writer", named("writer", ScriptedModel(listOf("Draft"))))
+            .question("pick", "Loud or quiet?", routes)
+            .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+            .step("lower", CombineTool("lower", listOf("writer")) { it[0].lowercase() })
+            .edge("writer", "pick")
+            .build()
+        val runId = pausedRun(graph)
+        val output = graph.answer(runId, "pick", "\"quiet\"")
+        assertTrue(output, output.contains("draft"))
+        assertFalse(output, output.contains("DRAFT"))
+    }
+
+    @Test
+    fun test_update_state_edits_paused_run() = runBlocking<Unit> {
+        val graph = approvalGraph().build()
+        val runId = pausedRun(graph)
+        graph.updateState(runId, "writer", "\"edited\"")
+        val output = graph.answer(runId, "ok", "true")
+        assertTrue(output, output.contains("EDITED"))
     }
 
     @Test

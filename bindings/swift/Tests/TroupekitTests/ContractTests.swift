@@ -865,6 +865,43 @@ final class ContractTests: XCTestCase {
         XCTAssertFalse(message.contains("sk-update-state-0001"), message)
     }
 
+    func test_approval_pauses_then_answer_continues() async throws {
+        let graph = try await approvalGraph().build()
+        let runId = try await pausedRun(graph)
+        let output = try await graph.answer(runId: runId, node: "ok", valueJson: "true")
+        XCTAssertTrue(output.contains("DRAFT"), output)
+        let declined = try await pausedRun(graph)
+        _ = await expectFailure {
+            _ = try await graph.answer(runId: declined, node: "ok", valueJson: "false")
+        }
+    }
+
+    func test_question_routes_on_answer() async throws {
+        let routes = [
+            QuestionRoute(label: "loud", target: "upper"),
+            QuestionRoute(label: "quiet", target: "lower"),
+        ]
+        let graph = try await GraphBuilder(name: "ask")
+            .agent(id: "writer", agent: named("writer", ScriptedModel(["Draft"])))
+            .question(id: "pick", prompt: "Loud or quiet?", routes: routes)
+            .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
+            .step(id: "lower", tool: CombineTool("lower", ["writer"]) { $0[0].lowercased() })
+            .edge(from: "writer", to: "pick")
+            .build()
+        let runId = try await pausedRun(graph)
+        let output = try await graph.answer(runId: runId, node: "pick", valueJson: #""quiet""#)
+        XCTAssertTrue(output.contains("draft"), output)
+        XCTAssertFalse(output.contains("DRAFT"), output)
+    }
+
+    func test_update_state_edits_paused_run() async throws {
+        let graph = try await approvalGraph().build()
+        let runId = try await pausedRun(graph)
+        try await graph.updateState(runId: runId, node: "writer", valueJson: #""edited""#)
+        let output = try await graph.answer(runId: runId, node: "ok", valueJson: "true")
+        XCTAssertTrue(output.contains("EDITED"), output)
+    }
+
     func testEveryCaseIsImplemented() throws {
         let text = try String(contentsOf: casesFile(), encoding: .utf8)
         let names = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -988,6 +1025,32 @@ func branches(_ second: String) -> GraphBuilder {
         .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
         .step(id: second, tool: CombineTool(second, ["writer"]) { $0[0].lowercased() })
         .parallel(from: "writer", to: ["upper", second])
+}
+
+/// Builds writer, approval `ok`, then an upper-casing step.
+/// Input: none. Output: the unbuilt `GraphBuilder`.
+/// Same graph as the other runners' `approval_graph`.
+func approvalGraph() -> GraphBuilder {
+    GraphBuilder(name: "gate")
+        .agent(id: "writer", agent: named("writer", ScriptedModel(["draft"])))
+        .approval(id: "ok", prompt: "Ship it?")
+        .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
+        .edge(from: "writer", to: "ok")
+        .edge(from: "ok", to: "upper")
+}
+
+/// Runs a graph until it pauses.
+/// Input: a built graph. Output: the paused run id; fails the test unless
+/// the run threw `Paused` with its run id.
+func pausedRun(_ graph: GraphHandle) async throws -> String {
+    do {
+        _ = try await graph.run(input: "go")
+    } catch let TroupekitError.Failure(code, message, runId) {
+        XCTAssertEqual(code, codes["Paused"], message)
+        return try XCTUnwrap(runId)
+    }
+    XCTFail("expected the run to pause")
+    return ""
 }
 
 /// The repository root, found from this file's path.

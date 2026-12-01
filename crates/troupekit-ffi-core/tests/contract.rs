@@ -3,12 +3,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_ffi_core::{
-    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, FfiReducer, FfiTeamMode,
-    GraphBuilder, HostError, HostHeader, HostHttpRequest, HostModel, HostModelCaps, HostReply,
-    HostRequest, HostTool, HostTransport, HttpSink, TokenSink,
+    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, FfiQuestionRoute, FfiReducer,
+    FfiTeamMode, GraphBuilder, HostError, HostHeader, HostHttpRequest, HostModel, HostModelCaps,
+    HostReply, HostRequest, HostTool, HostTransport, HttpSink, TokenSink,
 };
 
-const CASES: [&str; 40] = [
+const CASES: [&str; 43] = [
     "version_matches_core",
     "missing_model_is_config_error",
     "missing_key_names_env_not_value",
@@ -49,6 +49,9 @@ const CASES: [&str; 40] = [
     "continue_from_runs_from_message",
     "replay_from_reruns_node",
     "update_state_refuses_finished_run",
+    "approval_pauses_then_answer_continues",
+    "question_routes_on_answer",
+    "update_state_edits_paused_run",
 ];
 
 #[test]
@@ -1406,4 +1409,85 @@ async fn update_state_refuses_finished_run() {
         .unwrap_err();
     assert_eq!(bad.code, ErrorCode::InvalidArgument);
     assert!(!bad.message.contains("sk-update-state-0001"));
+}
+
+fn case_step(name: &'static str, combine: fn(&[String]) -> String) -> Arc<Combine> {
+    Arc::new(Combine {
+        name,
+        feeds: &["writer"],
+        combine,
+    })
+}
+
+fn approval_graph() -> Arc<GraphBuilder> {
+    GraphBuilder::new("gate".into())
+        .agent("writer".into(), named("writer", says("draft")))
+        .approval("ok".into(), "Ship it?".into())
+        .step("upper".into(), case_step("upper", |v| v[0].to_uppercase()))
+        .edge("writer".into(), "ok".into())
+        .edge("ok".into(), "upper".into())
+}
+
+async fn paused_run(handle: &troupekit_ffi_core::GraphHandle) -> String {
+    let paused = handle.run("go".into()).await.unwrap_err();
+    assert_eq!(paused.code, ErrorCode::Paused, "{}", paused.message);
+    paused.run_id.expect("a paused run names its run id")
+}
+
+#[tokio::test]
+async fn approval_pauses_then_answer_continues() {
+    let handle = approval_graph().build().await.unwrap();
+    let run_id = paused_run(&handle).await;
+    let output = handle
+        .answer(run_id, "ok".into(), "true".into())
+        .await
+        .unwrap();
+    assert!(output.contains("DRAFT"), "{output}");
+    let declined = paused_run(&handle).await;
+    assert!(handle
+        .answer(declined, "ok".into(), "false".into())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn question_routes_on_answer() {
+    let handle = GraphBuilder::new("ask".into())
+        .agent("writer".into(), named("writer", says("Draft")))
+        .question(
+            "pick".into(),
+            "Loud or quiet?".into(),
+            vec![
+                FfiQuestionRoute::new("loud".into(), "upper".into()),
+                FfiQuestionRoute::new("quiet".into(), "lower".into()),
+            ],
+        )
+        .step("upper".into(), case_step("upper", |v| v[0].to_uppercase()))
+        .step("lower".into(), case_step("lower", |v| v[0].to_lowercase()))
+        .edge("writer".into(), "pick".into())
+        .build()
+        .await
+        .unwrap();
+    let run_id = paused_run(&handle).await;
+    let output = handle
+        .answer(run_id, "pick".into(), r#""quiet""#.into())
+        .await
+        .unwrap();
+    assert!(output.contains("draft"), "{output}");
+    assert!(!output.contains("DRAFT"), "{output}");
+}
+
+#[tokio::test]
+async fn update_state_edits_paused_run() {
+    let handle = approval_graph().build().await.unwrap();
+    let run_id = paused_run(&handle).await;
+    handle
+        .update_state(run_id.clone(), "writer".into(), r#""edited""#.into())
+        .await
+        .unwrap();
+    let output = handle
+        .answer(run_id, "ok".into(), "true".into())
+        .await
+        .unwrap();
+    assert!(output.contains("EDITED"), "{output}");
 }

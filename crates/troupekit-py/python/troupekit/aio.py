@@ -227,7 +227,7 @@ class GraphHandle:
 
     Input: the native handle. Output: async `run`, `run_result`, `start`,
     `resume`, `resume_for`, `history`, `fork`, `forks`, `replay_from`,
-    `update_state`, and `stream` returning an async `RunStream`.
+    `answer`, `update_state`, and `stream` returning an async `RunStream`.
     """
 
     def __init__(self, inner):
@@ -295,6 +295,13 @@ class GraphHandle:
         Input: run id, node id. Output: the new run id.
         """
         return await asyncio.to_thread(self._inner.replay_from, run_id, node)
+
+    async def answer(self, run_id, node, value_json):
+        """Answers a paused human node and continues the run.
+
+        Input: run id, node id, JSON text. Output: the output text.
+        """
+        return await asyncio.to_thread(self._inner.answer, run_id, node, value_json)
 
     async def update_state(self, run_id, node, value_json):
         """Sets a node's output in a graph run.

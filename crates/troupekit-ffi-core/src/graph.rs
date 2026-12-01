@@ -1,7 +1,7 @@
 use crate::agent::{parse_run_id, refuse_law, AgentBuilder};
 use crate::error::{ErrorCode, FfiError};
 use crate::host::{guarded, host_tool, trace_categories, trace_sink, HostTool, TraceListener};
-use crate::records::{FfiReducer, GraphResult, Progress};
+use crate::records::{FfiQuestionRoute, FfiReducer, GraphResult, Progress};
 use crate::runtime::{check_input, spawn};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -115,6 +115,39 @@ impl GraphBuilder {
             check_input("node id", &id)?;
             check_ids(&from)?;
             Ok(graph.join_any(id, from))
+        })
+    }
+
+    /// Adds approval node `id`: the run pauses with `prompt` and fails
+    /// with `Paused` and its run id; `GraphHandle.answer` with `true`
+    /// continues on its one edge, `false` ends the run as declined. The
+    /// node after it reads what fed the approval. Output: the same builder.
+    pub fn approval(self: &Arc<Self>, id: String, prompt: String) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_input("prompt", &prompt)?;
+            Ok(graph.approval(id, prompt))
+        })
+    }
+
+    /// Adds question node `id`: the run pauses with `prompt`, and
+    /// `GraphHandle.answer` with a route's label continues at its target.
+    /// A question has no edge; each target reads what fed the question.
+    /// Output: the same builder, for chaining.
+    pub fn question(
+        self: &Arc<Self>,
+        id: String,
+        prompt: String,
+        routes: Vec<FfiQuestionRoute>,
+    ) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_input("prompt", &prompt)?;
+            for route in &routes {
+                check_input("route label", &route.label)?;
+                check_input("node id", &route.target)?;
+            }
+            Ok(graph.question(id, prompt, routes.into_iter().map(|r| (r.label, r.target))))
         })
     }
 

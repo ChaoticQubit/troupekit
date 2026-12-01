@@ -54,6 +54,7 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<records::Reducer>()?;
     module.add_class::<records::Checkpoint>()?;
     module.add_class::<records::ForkLink>()?;
+    module.add_class::<records::QuestionRoute>()?;
     module.add_class::<records::GraphResult>()?;
     module.add_class::<records::Progress>()?;
     module.add_class::<records::Pause>()?;

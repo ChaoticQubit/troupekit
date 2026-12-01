@@ -12,6 +12,7 @@ const RENAMES: &[(&str, &str)] = &[
     ("FfiReducer", "Reducer"),
     ("FfiCheckpoint", "Checkpoint"),
     ("FfiForkLink", "ForkLink"),
+    ("FfiQuestionRoute", "QuestionRoute"),
 ];
 const FREEZE_NAMES_MIN: usize = 50;
 

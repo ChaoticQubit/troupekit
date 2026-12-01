@@ -15,6 +15,7 @@ RENAMES = {
     "FfiReducer": "Reducer",
     "FfiCheckpoint": "Checkpoint",
     "FfiForkLink": "ForkLink",
+    "FfiQuestionRoute": "QuestionRoute",
 }
 FREEZE_NAMES_MIN = 50
 

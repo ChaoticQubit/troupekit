@@ -1213,6 +1213,82 @@ def test_update_state_refuses_finished_run():
     assert "sk-update-state-0001" not in excinfo.value.message
 
 
+def approval_graph():
+    """Builds writer, approval `ok`, then an upper-casing step.
+
+    Input: none. Output: the unbuilt `GraphBuilder`.
+    """
+    return (
+        troupekit.GraphBuilder("gate")
+        .agent("writer", named("writer", ScriptedModel(["draft"])))
+        .approval("ok", "Ship it?")
+        .step("upper", CombineTool("upper", ["writer"], lambda w: w.upper()))
+        .edge("writer", "ok")
+        .edge("ok", "upper")
+    )
+
+
+def paused_run(graph):
+    """Runs a graph until it pauses.
+
+    Input: a built graph. Output: the paused run id; fails the test unless
+    the run raised `Paused` with its run id.
+    """
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        with_deadline(lambda: graph.run("go"))
+    assert code_of(excinfo) == CODES["Paused"]
+    assert excinfo.value.run_id
+    return excinfo.value.run_id
+
+
+def test_approval_pauses_then_answer_continues():
+    """An approval pauses the run; `true` continues it and `false` ends it.
+
+    Input: the approval graph, run twice. Output: passes when the approved
+    run gives the upper-cased draft and the declined run raises.
+    """
+    graph = approval_graph().build()
+    run_id = paused_run(graph)
+    assert "DRAFT" in with_deadline(lambda: graph.answer(run_id, "ok", "true"))
+    declined = paused_run(graph)
+    with pytest.raises(troupekit.TroupekitError):
+        graph.answer(declined, "ok", "false")
+
+
+def test_question_routes_on_answer():
+    """A question pauses the run and continues at the answered route.
+
+    Input: writer, question `pick` with routes loud and quiet. Output:
+    passes when answering quiet runs only the lower-casing step.
+    """
+    routes = [troupekit.QuestionRoute("loud", "upper"), troupekit.QuestionRoute("quiet", "lower")]
+    graph = (
+        troupekit.GraphBuilder("ask")
+        .agent("writer", named("writer", ScriptedModel(["Draft"])))
+        .question("pick", "Loud or quiet?", routes)
+        .step("upper", CombineTool("upper", ["writer"], lambda w: w.upper()))
+        .step("lower", CombineTool("lower", ["writer"], lambda w: w.lower()))
+        .edge("writer", "pick")
+        .build()
+    )
+    run_id = paused_run(graph)
+    output = with_deadline(lambda: graph.answer(run_id, "pick", '"quiet"'))
+    assert "draft" in output
+    assert "DRAFT" not in output
+
+
+def test_update_state_edits_paused_run():
+    """`update_state` changes a paused run's node output before it goes on.
+
+    Input: the approval graph, paused, with writer set to "edited". Output:
+    passes when the approved run gives the upper-cased edit.
+    """
+    graph = approval_graph().build()
+    run_id = paused_run(graph)
+    graph.update_state(run_id, "writer", '"edited"')
+    assert "EDITED" in with_deadline(lambda: graph.answer(run_id, "ok", "true"))
+
+
 def test_every_case_is_implemented():
     """Every contract case name has a test in this runner.
 

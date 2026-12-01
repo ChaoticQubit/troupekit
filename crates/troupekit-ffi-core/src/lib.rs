@@ -27,9 +27,9 @@ pub use host::{
     EventListener, HostModel, HostTool, HostTransport, HttpSink, TokenSink, TraceListener,
 };
 pub use records::{
-    FfiCheckpoint, FfiEvent, FfiEventKind, FfiForkLink, FfiPause, FfiReducer, FfiTeamMode,
-    FfiUsage, GraphResult, HostError, HostHeader, HostHttpRequest, HostMessage, HostModelCaps,
-    HostReply, HostRequest, Progress, RunResult,
+    FfiCheckpoint, FfiEvent, FfiEventKind, FfiForkLink, FfiPause, FfiQuestionRoute, FfiReducer,
+    FfiTeamMode, FfiUsage, GraphResult, HostError, HostHeader, HostHttpRequest, HostMessage,
+    HostModelCaps, HostReply, HostRequest, Progress, RunResult,
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};

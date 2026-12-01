@@ -121,3 +121,7 @@ FfiTeamMode
 FfiReducer
 FfiCheckpoint
 FfiForkLink
+GraphBuilder::approval
+GraphBuilder::question
+GraphHandle::answer
+FfiQuestionRoute

@@ -1,7 +1,7 @@
 use crate::agent::AgentBuilder;
 use crate::error::TroupekitError;
 use crate::host::{HostTool, ToolBridge, TraceBridge, TraceListener};
-use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, Reducer};
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -47,6 +47,17 @@ impl GraphBuilder {
 
     pub fn join_any(&self, id: String, from: Vec<String>) -> Arc<Self> {
         Self::wrap(self.0.join_any(id, from))
+    }
+
+    pub fn approval(&self, id: String, prompt: String) -> Arc<Self> {
+        Self::wrap(self.0.approval(id, prompt))
+    }
+
+    pub fn question(&self, id: String, prompt: String, routes: Vec<QuestionRoute>) -> Arc<Self> {
+        Self::wrap(
+            self.0
+                .question(id, prompt, routes.into_iter().map(Into::into).collect()),
+        )
     }
 
     pub fn reducer(&self, join: String, reducer: Reducer) -> Arc<Self> {
@@ -168,6 +179,15 @@ impl GraphHandle {
         node: String,
     ) -> Result<String, TroupekitError> {
         Ok(self.0.replay_from(run_id, node).await?)
+    }
+
+    pub async fn answer(
+        &self,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> Result<String, TroupekitError> {
+        Ok(self.0.answer(run_id, node, value_json).await?)
     }
 
     pub async fn update_state(

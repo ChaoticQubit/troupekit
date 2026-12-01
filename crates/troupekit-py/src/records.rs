@@ -143,6 +143,29 @@ impl From<Reducer> for neutral::FfiReducer {
     }
 }
 
+/// One route of a question node, mirrored from `FfiQuestionRoute`:
+/// answering `label` continues at node `target`. Input only.
+#[pyclass(frozen, get_all, from_py_object, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct QuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+#[pymethods]
+impl QuestionRoute {
+    #[new]
+    fn new(label: String, target: String) -> Self {
+        QuestionRoute { label, target }
+    }
+}
+
+impl From<QuestionRoute> for neutral::FfiQuestionRoute {
+    fn from(value: QuestionRoute) -> Self {
+        neutral::FfiQuestionRoute::new(value.label, value.target)
+    }
+}
+
 /// One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
 /// The state is JSON text. Output only.
 #[pyclass(frozen, get_all, module = "troupekit")]

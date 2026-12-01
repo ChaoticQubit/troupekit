@@ -102,6 +102,23 @@ impl From<FfiReducer> for troupekit_kit::Reducer {
     }
 }
 
+/// One route of a question node: answering `label` continues the run at
+/// node `target`.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfiQuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+impl FfiQuestionRoute {
+    /// Builds a route from its answer label and target node id.
+    /// Output: the route.
+    pub fn new(label: String, target: String) -> FfiQuestionRoute {
+        FfiQuestionRoute { label, target }
+    }
+}
+
 /// One kept checkpoint of a run: its run id text, its step (0 is the run
 /// as started) and the saved state as JSON text.
 #[non_exhaustive]

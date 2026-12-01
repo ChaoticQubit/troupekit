@@ -120,6 +120,20 @@ impl From<Reducer> for neutral::FfiReducer {
     }
 }
 
+/// One route of a question node, mirrored from `FfiQuestionRoute`:
+/// answering `label` continues at node `target`. Input only.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct QuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+impl From<QuestionRoute> for neutral::FfiQuestionRoute {
+    fn from(value: QuestionRoute) -> Self {
+        neutral::FfiQuestionRoute::new(value.label, value.target)
+    }
+}
+
 /// One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
 /// The state is JSON text. Output only.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

@@ -113,6 +113,30 @@ impl GraphHandle {
         Ok(child.to_string())
     }
 
+    /// Answers human node `node` of paused graph run `run_id` with the JSON
+    /// `value_json` (`true` or `false` for an approval, a route label as a
+    /// JSON string for a question) and continues the run.
+    /// Output: the last node's output as JSON text, as `resume` gives.
+    pub async fn answer(
+        &self,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> Result<String, FfiError> {
+        let run_id = parse_run_id(&run_id)?;
+        check_input("node id", &node)?;
+        let value = parse_json(&value_json)?;
+        let graph = self.graph.clone();
+        let output = spawn(async move {
+            graph
+                .answer(run_id, &node, value)
+                .await
+                .map_err(FfiError::from)
+        })
+        .await?;
+        Ok(output.to_string())
+    }
+
     /// Sets the output of node `node` of graph run `run_id` to the JSON
     /// `value_json` and keeps it as one step; `resume` continues from it.
     /// Output: nothing, or `InvalidArgument` for text that is not JSON.
@@ -124,9 +148,7 @@ impl GraphHandle {
     ) -> Result<(), FfiError> {
         let run_id = parse_run_id(&run_id)?;
         check_input("node id", &node)?;
-        check_input("value_json", &value_json)?;
-        let value: serde_json::Value = serde_json::from_str(&value_json)
-            .map_err(|_| FfiError::new(ErrorCode::InvalidArgument, "value_json is not JSON"))?;
+        let value = parse_json(&value_json)?;
         let graph = self.graph.clone();
         spawn(async move {
             graph
@@ -136,4 +158,12 @@ impl GraphHandle {
         })
         .await
     }
+}
+
+/// Parses caller text `value_json` as JSON after the input checks.
+/// Output: the value, or `InvalidArgument` that does not echo the text.
+fn parse_json(value_json: &str) -> Result<serde_json::Value, FfiError> {
+    check_input("value_json", value_json)?;
+    serde_json::from_str(value_json)
+        .map_err(|_| FfiError::new(ErrorCode::InvalidArgument, "value_json is not JSON"))
 }

@@ -1,7 +1,7 @@
 use crate::agent::AgentBuilder;
 use crate::block::wait;
 use crate::host::{PyTool, PyTraceListener};
-use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, Reducer};
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -43,6 +43,17 @@ impl GraphBuilder {
 
     fn join_any(&self, id: String, from: Vec<String>) -> Self {
         GraphBuilder(self.0.join_any(id, from))
+    }
+
+    fn approval(&self, id: String, prompt: String) -> Self {
+        GraphBuilder(self.0.approval(id, prompt))
+    }
+
+    fn question(&self, id: String, prompt: String, routes: Vec<QuestionRoute>) -> Self {
+        GraphBuilder(
+            self.0
+                .question(id, prompt, routes.into_iter().map(Into::into).collect()),
+        )
     }
 
     fn reducer(&self, join: String, reducer: Reducer) -> Self {
@@ -140,6 +151,16 @@ impl GraphHandle {
 
     fn replay_from(&self, py: Python<'_>, run_id: String, node: String) -> PyResult<String> {
         wait(py, self.0.replay_from(run_id, node))
+    }
+
+    fn answer(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> PyResult<String> {
+        wait(py, self.0.answer(run_id, node, value_json))
     }
 
     fn update_state(
