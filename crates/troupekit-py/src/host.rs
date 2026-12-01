@@ -2,7 +2,8 @@ use crate::error::host_error;
 use crate::records::{Event, HostHeader, HostHttpRequest, HostModelCaps, HostReply, HostRequest};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use troupekit_ffi_core as neutral;
 
 /// Base class for a Python event listener: subclass it, or pass any object
@@ -143,7 +144,39 @@ pub(crate) struct PyTool {
     schema_json: String,
 }
 
+/// The live bridge of each Python tool object, keyed by the object's
+/// address. A bridge holds its object, so an address is not reused while
+/// its entry still upgrades.
+static BRIDGES: LazyLock<Mutex<HashMap<usize, Weak<PyTool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 impl PyTool {
+    /// The bridge of a Python tool object, made once while it lives, so
+    /// one object given to several agents is one shared tool.
+    /// Input: the GIL token and the object. Output: the bridge, or the
+    /// error `new` raises.
+    pub(crate) fn shared(py: Python<'_>, object: Py<PyAny>) -> PyResult<Arc<PyTool>> {
+        let key = object.as_ptr() as usize;
+        let live = || {
+            let bridges = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
+            bridges.get(&key).and_then(Weak::upgrade)
+        };
+        if let Some(live) = live() {
+            assert!(live.object.is(&object));
+            return Ok(live);
+        }
+        let made = Arc::new(PyTool::new(py, object)?);
+        let mut bridges = BRIDGES.lock().unwrap_or_else(PoisonError::into_inner);
+        match bridges.get(&key).and_then(Weak::upgrade) {
+            Some(raced) => Ok(raced),
+            None => {
+                bridges.retain(|_, weak| weak.strong_count() > 0);
+                bridges.insert(key, Arc::downgrade(&made));
+                Ok(made)
+            }
+        }
+    }
+
     /// Reads the fixed fields of a Python tool object.
     /// Input: the GIL token and the object. Output: the bridge, or the
     /// Python error a method raised or a non-`str` result produced.

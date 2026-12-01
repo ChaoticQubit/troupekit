@@ -64,6 +64,19 @@ fn pipeline() -> Arc<GraphBuilder> {
 }
 
 #[tokio::test]
+async fn agents_sharing_one_host_tool_build_a_graph() {
+    let shout: Arc<dyn HostTool> = Arc::new(Shout);
+    let handle = GraphBuilder::new("shared".into())
+        .agent("writer".into(), says("writer", "draft").tool(shout.clone()))
+        .agent("editor".into(), says("editor", "done").tool(shout))
+        .edge("writer".into(), "editor".into())
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(handle.run("go".into()).await.unwrap(), "\"done\"");
+}
+
+#[tokio::test]
 async fn graph_of_host_model_agents_runs() {
     let handle = pipeline().build().await.unwrap();
     assert_eq!(handle.run("go".into()).await.unwrap(), "\"done\"");
