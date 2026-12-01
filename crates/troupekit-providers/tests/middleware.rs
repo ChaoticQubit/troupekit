@@ -470,3 +470,35 @@ fn a_meter_price_is_known_only_when_every_try_meters_at_one_price() {
     let mixed = FallbackModel::new(Box::new(metered(other)), vec![fake("b", vec![]).0]);
     assert_eq!(mixed.meter_price(), None);
 }
+
+/// A request that allows `max_uses` hosted web searches.
+/// Output: the request.
+fn search_req(max_uses: u32) -> CompletionRequest {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses };
+    let mut req = req();
+    req.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    req
+}
+
+#[tokio::test]
+async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vendor() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 10_000,
+    };
+    let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
+    let model = MeteredModel::new(billed(script), price);
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "tokens plus 2 searches");
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
+}

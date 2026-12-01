@@ -298,6 +298,24 @@ async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
 }
 
 #[tokio::test]
+async fn an_accepted_unary_reply_with_usage_but_no_stop_bills_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let no_stop = r#"{"candidates":[{"content":{"parts":[{"text":"par"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#;
+    let (model, _) = scripted_model(Protocol::Gemini, vec![Scripted::body(200, no_stop)]);
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
+            cost_usd_micros: 0
+        },
+        "a reply with no stop was billed only its partial counts"
+    );
+}
+
+#[tokio::test]
 async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     let overloaded = concat!(
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
@@ -325,6 +343,42 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     let unary = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(unary.error.kind, ProviderErrorKind::Server);
     assert_eq!(unary.usage, Usage::default());
+}
+
+#[tokio::test]
+async fn a_unary_error_the_provider_declares_bills_the_usage_it_reported() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::Anthropic,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"usage":{"input_tokens":7,"output_tokens":2}}"#,
+            ProviderErrorKind::Server,
+        ),
+        (
+            Protocol::OpenAi,
+            r#"{"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+        (
+            Protocol::Gemini,
+            r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"},"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+    ];
+    for (protocol, body, kind) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body)]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(failed.error.kind, kind, "{protocol:?}");
+        assert_eq!(
+            failed.usage,
+            Usage {
+                input_tokens: 7,
+                output_tokens: 2,
+                cost_usd_micros: 0
+            },
+            "{protocol:?}: a declared error dropped the usage it reported"
+        );
+    }
 }
 
 #[tokio::test]

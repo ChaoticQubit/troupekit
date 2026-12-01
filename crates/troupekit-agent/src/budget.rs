@@ -497,16 +497,23 @@ pub async fn record(
     ledger: &dyn UsageLedger,
     usage: Usage,
 ) -> Result<(), CoreError> {
-    let mut keys: Vec<&str> = [&limits.scope, &limits.user]
-        .into_iter()
-        .flatten()
-        .map(|l| l.key.as_str())
-        .collect();
-    keys.dedup();
-    for key in keys {
-        ledger.record(key, usage).await?;
+    for key in ledger_keys(limits) {
+        ledger.record(&key, usage).await?;
     }
     Ok(())
+}
+
+/// The distinct ledger keys of `limits`, scope first, then user: the keys
+/// one call's cost is recorded under. Output: zero to two keys.
+pub(crate) fn ledger_keys(limits: &Limits) -> Vec<String> {
+    let mut keys: Vec<String> = [&limits.scope, &limits.user]
+        .into_iter()
+        .flatten()
+        .map(|l| l.key.clone())
+        .collect();
+    keys.dedup();
+    assert!(keys.len() <= 2, "scope and user give at most two keys");
+    keys
 }
 
 #[cfg(test)]
