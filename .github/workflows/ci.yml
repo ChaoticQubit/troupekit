@@ -193,8 +193,6 @@ jobs:
     name: postgres store
     runs-on: ubuntu-latest
     env:
-      TROUPEKIT_PG_URL: postgres://postgres:troupekit-ci@127.0.0.1:5432/postgres
-      TROUPEKIT_PG_TLS_URL: postgres://postgres:troupekit-ci@localhost:5432/postgres?sslmode=require
       TROUPEKIT_PG_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -236,6 +234,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          POSTGRES_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          test "${#POSTGRES_PASSWORD}" -eq 48
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          export POSTGRES_PASSWORD
           dir="$RUNNER_TEMP/pg"
           mkdir -p "$dir"
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=troupekit-ci-ca" -keyout "$dir/ca.key" -out "$dir/ca.crt"
@@ -244,7 +246,7 @@ jobs:
           openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 -extfile "$dir/server.ext" -out "$dir/server.crt"
           sudo chown 999:999 "$dir/server.key" "$dir/server.crt"
           sudo chmod 600 "$dir/server.key"
-          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=troupekit-ci -v "$dir:/certs:ro" \
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD -v "$dir:/certs:ro" \
             pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f \
             -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
           for _ in $(seq 1 60); do
@@ -252,7 +254,11 @@ jobs:
             sleep 1
           done
           docker exec pg pg_isready -U postgres -h 127.0.0.1
-          echo "TROUPEKIT_PG_ROOT_PEM=$dir/ca.crt" >> "$GITHUB_ENV"
+          {
+            echo "TROUPEKIT_PG_ROOT_PEM=$dir/ca.crt"
+            echo "TROUPEKIT_PG_URL=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"
+            echo "TROUPEKIT_PG_TLS_URL=postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postgres?sslmode=require"
+          } >> "$GITHUB_ENV"
       - name: store tests against postgres
         if: steps.gate.outputs.run == 'true'
         shell: bash
