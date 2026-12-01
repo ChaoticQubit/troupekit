@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
-use troupekit_core::store::UsageLedger;
+use troupekit_core::store::{Hold, UsageLedger};
 use troupekit_trace::{trace, trace_span, Span, Trace};
 
 const DAY_MS: i64 = 86_400_000;
@@ -50,6 +50,7 @@ struct Shared {
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
     unrecorded: Mutex<HashMap<String, Usage>>,
+    parked_holds: Mutex<HashMap<String, Vec<u64>>>,
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
     ledger_io: Arc<tokio::sync::Mutex<()>>,
@@ -59,10 +60,40 @@ struct Shared {
 
 /// Worst-case spend of one in-flight remote call, held against the daily
 /// cap from dispatch until its reply is charged, so concurrent requests
-/// see it. Dropping it releases the amount.
+/// see it. When the ledger keeps holds, `stored` names the hold in the
+/// store, which other processes on the store see: `charge` hands it to
+/// the parked spend, which releases it once written, and `release` ends
+/// it for a call that spent nothing. A stored hold dropped any other way
+/// lasts until the store expires it. Otherwise `amount` is held in this
+/// process, and dropping releases it.
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
+    stored: Option<u64>,
+}
+
+impl Reservation<'_> {
+    /// Ends the hold of a call that spent nothing: the store's hold now,
+    /// the in-process amount on drop. A failed release leaves the store's
+    /// hold to expire. Output: none.
+    async fn release(mut self) {
+        if let Some(id) = self.stored.take() {
+            release_hold(self.shared, id).await;
+        }
+    }
+}
+
+/// Ends the store hold `id`, tracing a failure; the hold then expires in
+/// the store, which refuses more than it must until then. Output: none.
+async fn release_hold(shared: &Shared, id: u64) {
+    if shared.ledger.release(id).await.is_err() {
+        trace!(
+            Trace::Laws,
+            "law.check",
+            law = "route_hold_released",
+            held = false,
+        );
+    }
 }
 
 impl Drop for Reservation<'_> {
@@ -196,6 +227,7 @@ impl RoutedModelBuilder {
                 .ledger
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
             unrecorded: Mutex::new(HashMap::new()),
+            parked_holds: Mutex::new(HashMap::new()),
             reserved: Mutex::new(0),
             admit: tokio::sync::Mutex::new(()),
             ledger_io: Arc::new(tokio::sync::Mutex::new(())),
@@ -406,15 +438,25 @@ impl RoutedModel {
     /// so a cancelled call never drops it, then writes the parked totals and
     /// releases `held` under the admission lock, so an admission sees the
     /// charge or the reservation. Reads count parked spend until written.
-    async fn charge(&self, usage: Usage, held: Reservation<'_>) {
+    async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
         let key = self.day_key();
-        *self
-            .shared
-            .unrecorded
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(key)
-            .or_default() += usage;
+        {
+            let mut owed = self
+                .shared
+                .unrecorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *owed.entry(key.clone()).or_default() += usage;
+            if let Some(id) = held.stored.take() {
+                self.shared
+                    .parked_holds
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(key)
+                    .or_default()
+                    .push(id);
+            }
+        }
         let _admit = self.shared.admit.lock().await;
         self.flush().await;
         drop(held);
@@ -464,15 +506,20 @@ impl RoutedModel {
 /// Writes every parked total in `shared` to its ledger. An amount leaves
 /// the parked map only after its write succeeds; a failed write stays
 /// parked, is retried on the next read or charge, and traces
-/// `law.check route_spend_recorded held=false`. Output: none.
+/// `law.check route_spend_recorded held=false`. The store holds parked
+/// with a written amount are released after the write, so another
+/// process counts that spend twice for a moment and never zero times.
+/// Output: none.
 async fn write_parked(shared: &Shared) {
-    let parked: Vec<(String, Usage)> = shared
-        .unrecorded
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .map(|(k, u)| (k.clone(), *u))
-        .collect();
+    let (parked, holds): (Vec<(String, Usage)>, HashMap<String, Vec<u64>>) = {
+        let owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+        let holds = shared
+            .parked_holds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        (owed.iter().map(|(k, u)| (k.clone(), *u)).collect(), holds)
+    };
     for (key, usage) in parked {
         if shared.ledger.record(&key, usage).await.is_err() {
             trace!(
@@ -484,21 +531,42 @@ async fn write_parked(shared: &Shared) {
             );
             continue;
         }
-        let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-        let left = owed.get(&key).copied().unwrap_or_default();
-        assert!(
-            left.cost_usd_micros >= usage.cost_usd_micros,
-            "only the flush removes parked spend"
-        );
-        let rest = Usage {
-            input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
-            output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
-            cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
-        };
-        if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
-            owed.remove(&key);
-        } else {
-            owed.insert(key, rest);
+        {
+            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let left = owed.get(&key).copied().unwrap_or_default();
+            assert!(
+                left.cost_usd_micros >= usage.cost_usd_micros,
+                "only the flush removes parked spend"
+            );
+            let rest = Usage {
+                input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
+                output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
+                cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+            };
+            if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
+                owed.remove(&key);
+            } else {
+                owed.insert(key.clone(), rest);
+            }
+        }
+        let written = holds.get(&key).cloned().unwrap_or_default();
+        if written.is_empty() {
+            continue;
+        }
+        {
+            let mut parked = shared
+                .parked_holds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(ids) = parked.get_mut(&key) {
+                ids.retain(|id| !written.contains(id));
+                if ids.is_empty() {
+                    parked.remove(&key);
+                }
+            }
+        }
+        for id in written {
+            release_hold(shared, id).await;
         }
     }
 }
@@ -506,7 +574,11 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost. The spend is read under the admission
+    /// reserves its worst-case cost. A ledger that keeps holds checks and
+    /// holds that cost in one store step, with the limit set so the call
+    /// starts while written, parked and held spend stay under the cap, so
+    /// a request in another process on the store sees it; any other ledger
+    /// reserves it in this process. The spend is read under the admission
     /// lock `charge` holds and the ledger lock, and parked spend is read
     /// after the reservations are locked: a charge parks before it releases
     /// its reservation, so a cancelled charge is seen as one or the other.
@@ -539,24 +611,53 @@ impl RoutedModel {
                 output_tokens: u64::from(req.max_tokens),
                 cost_usd_micros: 0,
             };
-            let Some(spent) = spent else {
+            let Some(written) = spent else {
                 return Err(unread_cap());
             };
-            let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
-            let spent = spent.saturating_add(self.unrecorded(&key).cost_usd_micros);
+            let parked = self.unrecorded(&key).cost_usd_micros;
+            let spent = written.saturating_add(parked);
             if spent >= cap {
                 return Err(over_cap());
             }
-            if spent.saturating_add(*reserved) >= cap {
+            let worst = b.price.cost_usd_micros(&worst).min(cap);
+            if worst > 0 {
+                assert!(parked < cap, "spent under the cap bounds parked spend");
+                let room = cap - 1 - parked;
+                let limit = room.saturating_add(worst);
+                match shared.ledger.hold(&[(key.as_str(), limit)], worst).await {
+                    Ok(Hold::Held(id)) => {
+                        if let Some((from, err)) = failed {
+                            trace_fallback(from, err);
+                        }
+                        return Ok(Reservation {
+                            shared,
+                            amount: 0,
+                            stored: Some(id),
+                        });
+                    }
+                    Ok(Hold::Crossed(_)) => return Err(held_cap()),
+                    Ok(Hold::Unsupported) => {}
+                    Err(_) => return Err(unread_cap()),
+                }
+            }
+            let Ok(stored) = shared.ledger.held(&key).await else {
+                return Err(unread_cap());
+            };
+            let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            if spent.saturating_add(stored).saturating_add(*reserved) >= cap {
                 return Err(held_cap());
             }
-            amount = b.price.cost_usd_micros(&worst).min(cap);
+            amount = worst;
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {
             trace_fallback(from, err);
         }
-        Ok(Reservation { shared, amount })
+        Ok(Reservation {
+            shared,
+            amount,
+            stored: None,
+        })
     }
 
     fn online(&self) -> Option<bool> {
@@ -779,6 +880,8 @@ impl RoutedModel {
                 }
                 if remote && failed.usage != Usage::default() {
                     self.charge(failed.usage, held).await;
+                } else {
+                    held.release().await;
                 }
                 return Err(failed);
             }
