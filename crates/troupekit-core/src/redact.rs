@@ -97,6 +97,8 @@ pub enum RedactError {
     EmptyName,
     #[error("`names` is set but the `names` kind is not enabled")]
     NamesWithoutKind,
+    #[error("the `names` kind is enabled but the `names` list is empty")]
+    KindWithoutNames,
 }
 
 /// One compiled text finder: its regex, the word for the replacement and
@@ -190,6 +192,40 @@ fn ipv6(found: &str) -> bool {
     found.split(':').filter(|g| !g.is_empty()).count() >= 3 && found.parse::<Ipv6Addr>().is_ok()
 }
 
+/// Redacts the longest run of whole tokens in `span` that passes
+/// `check`, then the rest after it. A greedy match can take a neighbour
+/// such as an expiry date or a reference number, which makes the whole
+/// span fail its check; trying shorter runs cut at spaces and dashes
+/// still finds the card or IBAN inside. Output: borrowed when kept.
+fn redact_span<'a>(span: &'a str, check: fn(&str) -> bool, marker: &str) -> Cow<'a, str> {
+    if check(span) {
+        return Cow::Owned(marker.to_string());
+    }
+    let tokens: Vec<(usize, usize)> = span
+        .split([' ', '-'])
+        .scan(0, |at, t| {
+            let start = *at;
+            *at += t.len() + 1;
+            Some((start, start + t.len()))
+        })
+        .filter(|(s, e)| s < e)
+        .collect();
+    assert!(
+        tokens.len() <= span.len(),
+        "tokens are disjoint and non-empty"
+    );
+    for len in (1..tokens.len()).rev() {
+        for i in 0..=tokens.len() - len {
+            let (start, end) = (tokens[i].0, tokens[i + len - 1].1);
+            if check(&span[start..end]) {
+                let rest = redact_span(&span[end..], check, marker);
+                return Cow::Owned(format!("{}{marker}{rest}", &span[..start]));
+            }
+        }
+    }
+    Cow::Borrowed(span)
+}
+
 impl Redactor {
     /// Compiles `config`. Returns `RedactError` for an invalid or unnamed
     /// pattern, an empty field or name, or names without the names kind.
@@ -235,6 +271,9 @@ impl Redactor {
                 Kind::Phone.label(),
                 always,
             );
+        }
+        if has(Kind::Names) && config.names.is_empty() {
+            return Err(RedactError::KindWithoutNames);
         }
         if !config.names.is_empty() {
             if !has(Kind::Names) {
@@ -304,18 +343,21 @@ impl Redactor {
         let mut out = Cow::Borrowed(text);
         for f in &self.finders {
             let marker = self.marker(&f.label);
+            let mut next = String::new();
+            let mut last = 0;
             let mut changed = false;
-            let replaced = f.regex.replace_all(&out, |caps: &regex::Captures<'_>| {
-                let found = &caps[0];
-                if (f.check)(found) {
+            for m in f.regex.find_iter(&out) {
+                let redacted = redact_span(m.as_str(), f.check, &marker);
+                if let Cow::Owned(r) = redacted {
+                    next.push_str(&out[last..m.start()]);
+                    next.push_str(&r);
+                    last = m.end();
                     changed = true;
-                    marker.clone()
-                } else {
-                    found.to_string()
                 }
-            });
+            }
             if changed {
-                out = Cow::Owned(replaced.into_owned());
+                next.push_str(&out[last..]);
+                out = Cow::Owned(next);
             }
         }
         out
@@ -427,6 +469,24 @@ mod tests {
     }
 
     #[test]
+    fn a_card_or_iban_next_to_other_tokens_is_still_replaced() {
+        let r = all();
+        let cases = [
+            ("4111-1111-1111-1111 12/27", "[card] 12/27"),
+            ("4111111111111111 123", "[card] 123"),
+            ("ref 12 4111 1111 1111 1111", "ref 12 [card]"),
+            ("GB82WEST12345698765432 BIC NWBKGB2L", "[iban] BIC NWBKGB2L"),
+            (
+                "GB82 WEST 1234 5698 7654 32 2024-01-01",
+                "[iban] 2024-01-01",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(r.text(input), want, "{input}");
+        }
+    }
+
+    #[test]
     fn names_match_whole_words_only() {
         let r = all();
         assert_eq!(r.text("Ada Lovelaces"), "Ada Lovelaces");
@@ -468,6 +528,13 @@ mod tests {
                 ..RedactConfig::default()
             }),
             RedactError::BadField("/a//b".into())
+        );
+        assert_eq!(
+            bad(RedactConfig {
+                kinds: vec![Kind::Names],
+                ..RedactConfig::default()
+            }),
+            RedactError::KindWithoutNames
         );
         assert_eq!(
             bad(RedactConfig {
