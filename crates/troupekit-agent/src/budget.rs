@@ -101,6 +101,16 @@ impl InMemoryLedger {
     }
 }
 
+/// Adds `more` to the total `total` of counter `name`, refusing a sum above
+/// `i64::MAX`, the largest total a SQL store keeps. Output: the sum, or
+/// `CoreError::Store` naming the counter; a total is never clamped.
+fn add_total(name: &str, total: u64, more: u64) -> Result<u64, CoreError> {
+    total
+        .checked_add(more)
+        .filter(|sum| i64::try_from(*sum).is_ok())
+        .ok_or_else(|| CoreError::Store(format!("{name} total would overflow")))
+}
+
 #[async_trait]
 impl UsageLedger for InMemoryLedger {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
@@ -108,12 +118,19 @@ impl UsageLedger for InMemoryLedger {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(key.to_string())
-            .or_default() += usage;
+        let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let total = totals.get(key).copied().unwrap_or_default();
+        let sum = Usage {
+            input_tokens: add_total("input_tokens", total.input_tokens, usage.input_tokens)?,
+            output_tokens: add_total("output_tokens", total.output_tokens, usage.output_tokens)?,
+            cost_usd_micros: add_total(
+                "cost_usd_micros",
+                total.cost_usd_micros,
+                usage.cost_usd_micros,
+            )?,
+        };
+        assert!(sum.cost_usd_micros >= total.cost_usd_micros);
+        totals.insert(key.to_string(), sum);
         Ok(())
     }
 }
