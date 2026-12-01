@@ -457,9 +457,19 @@ impl troupekit_core::store::CheckpointStore for FailingSaves {
     }
 }
 
-/// A failed graph that still owes a cost keeps its job however often its
-/// save fails: a step that only tries to record the cost runs no branch
-/// work, so it is no paid try, and a failed job would never record it.
+fn owing_limits() -> troupekit_agent::Limits {
+    troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A run whose checkpoint owes a cost the ledger keeps refusing keeps its
+/// job past `PAID_STORE_FAILURES_MAX` failed saves, each worker starting
+/// fresh: a failed job would never record the cost.
 #[tokio::test]
 async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
     let ledger = Arc::new(Downable::default());
@@ -468,34 +478,30 @@ async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
     let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
     let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
     let input = [("goal".to_string(), json!("g"))].into_iter().collect();
-    let limits = troupekit_agent::Limits {
-        user: Some(troupekit_agent::PeriodLimit {
-            key: "user-1".into(),
-            max_usd_micros: 1_000_000,
-        }),
-        ..Default::default()
-    };
-    let run = troupekit_graph::GraphRun::new(wf, input, limits, s.io.as_ref())
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
         .await
         .unwrap();
     let id = run.run_id();
     let runner = s.runner();
     runner.enqueue(&run).await.unwrap();
-    for _ in 0..40 {
-        if matches!(s.saved(id).await.status(), GraphStatus::Failed { .. }) {
+    for _ in 0..10 {
+        if s.saved(id).await.owes() {
             break;
         }
         runner.tick(TickOptions::default()).await.unwrap();
         s.clock.advance(600_000);
     }
-    assert!(s.saved(id).await.owes(), "the refused cost is owed");
-    let failing = troupekit_host::Runner::new(
-        s.queue.clone(),
-        Arc::new(FailingSaves(s.checkpoints.clone())),
-        s.io.clone(),
+    let owing = s.saved(id).await;
+    assert!(owing.owes(), "the refused cost is owed");
+    assert!(
+        !matches!(owing.status(), GraphStatus::Failed { .. } | GraphStatus::Done),
+        "the run is still in progress: {:?}",
+        owing.status()
     );
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
     for _ in 0..12 {
-        failing.tick(TickOptions::default()).await.unwrap();
+        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
+        fresh.tick(TickOptions::default()).await.unwrap();
         s.clock.advance(600_000);
     }
     assert!(
@@ -504,6 +510,33 @@ async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
         s.queue.job(id)
     );
     assert!(s.saved(id).await.owes());
+}
+
+/// A plain run that owes nothing and whose saves keep failing fails its
+/// job after `PAID_STORE_FAILURES_MAX` paid tries, each on a fresh worker:
+/// a single-node step counts as paid work and the count is durable.
+#[tokio::test]
+async fn a_linear_graph_whose_saves_fail_fails_after_five_paid_tries() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, Default::default(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    for _ in 0..20 {
+        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
+        fresh.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(1_000);
+    }
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { error }) if error.contains("5 paid tries")),
+        "{:?}",
+        s.queue.job(id)
+    );
 }
 
 /// A failed graph that owes a cost the ledger keeps refusing is picked up

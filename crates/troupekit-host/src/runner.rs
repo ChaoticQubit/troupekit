@@ -234,7 +234,7 @@ impl Runner {
             Ok(outcome) => outcome,
             Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
             Err(GraphError::Store(e)) => {
-                return Err(self.paid_store_failed(lease, e, run.ran_work(), owed).await)
+                return Err(self.paid_store_failed(lease, e, run.ran_work(), owed && run.owes()).await)
             }
             Err(e) => return Err(self.step_failed(lease, e).await),
         };
@@ -243,7 +243,7 @@ impl Runner {
             match self.save_run(&run).await {
                 Ok(()) => {}
                 Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
-                Err(e) => return Err(self.paid_store_failed(lease, e, run.ran_work(), owed).await),
+                Err(e) => return Err(self.paid_store_failed(lease, e, run.ran_work(), owed && run.owes()).await),
             }
         }
         let queued = match &outcome {
@@ -278,8 +278,9 @@ impl Runner {
     /// retried keeping its attempt count, so `lease.attempts` counts paid
     /// tries in a row across workers and restarts; at
     /// `PAID_STORE_FAILURES_MAX` the job fails, unless the run's checkpoint
-    /// still owes a cost (`owed`): that job keeps retrying on the owed
-    /// backoff, since a failed job never records it. Returns the error.
+    /// owed a cost the ledger refused again in this try (`owed`): that job
+    /// keeps retrying on the owed backoff, since a failed job never records
+    /// it. Returns the error.
     async fn paid_store_failed(&self, lease: &Lease, e: CoreError, worked: bool, owed: bool) -> HostError {
         if !worked || !matches!(e, CoreError::Store(_)) {
             return self.store_failed(lease, e).await;
