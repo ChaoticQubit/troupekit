@@ -1,6 +1,8 @@
 //! `cargo xtask workflow-test [root]`: checks that .github/workflows/docs.yml
-//! deploys the site only after a successful release and runs the site steps in
-//! order. Prints one line per failed rule and exits 1, or "docs workflow ok".
+//! deploys the site after a successful release, and on a push to main only
+//! once the version on that commit is tagged, so a release merge never shows
+//! docs before the publish; and that it runs the site steps in order. Prints
+//! one line per failed rule and exits 1, or "docs workflow ok".
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -51,6 +53,14 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
         .collect();
     let count = |k: &str| keys.iter().filter(|x| **x == k).count();
     let run = block(&on, "workflow_run", 2);
+    let push = block(&on, "push", 2);
+    let pull = block(&on, "pull_request", 2);
+    let paths = |b: &str| -> Vec<String> {
+        splitlines(b)
+            .iter()
+            .filter_map(|l| strip(l).strip_prefix("- ").map(String::from))
+            .collect()
+    };
     let jobs = block(text, "jobs", 0);
     let deploy = block(&jobs, "deploy", 2);
     let cond = DEPLOY_IF
@@ -73,7 +83,10 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
     .collect();
     let conc = block(text, "concurrency", 0);
     vec![
-        (!keys.contains(&"push"), "no push trigger: a push to main runs before the tag and the publish"),
+        (count("push") == 1 && push.contains("    branches: [main]"), "push trigger on main redeploys merged docs"),
+        (paths(&push) == paths(&pull) && paths(&push).contains(&"'website/**'".to_string()), "push watches the pull_request paths, website/** among them"),
+        (cond.contains("github.event_name == 'push' && needs.build.outputs.tagged == 'true'"), "a push deploys only once its version is tagged, never before the publish"),
+        (build.contains("tagged: ${{ steps.tagged.outputs.tagged }}") && build.contains("git ls-remote --exit-code --tags origin \"refs/tags/v$version\""), "build reports whether the version on its commit is tagged"),
         (count("pull_request") == 1, "pull_request trigger kept for build and checks"),
         (count("workflow_dispatch") == 1, "workflow_dispatch trigger kept"),
         (RUN_WORKFLOWS.is_match(&run), "workflow_run on the release workflow"),
@@ -137,11 +150,17 @@ mod tests {
 
     #[test]
     fn each_broken_rule_is_reported() {
-        let push = DOCS_YML.replacen("on:\n", "on:\n  push:\n", 1);
-        assert_eq!(
-            failures(&push),
-            vec!["no push trigger: a push to main runs before the tag and the publish"]
+        let untagged = DOCS_YML.replacen(
+            "(github.event_name == 'push' && needs.build.outputs.tagged == 'true')",
+            "github.event_name == 'push'",
+            1,
         );
+        assert_eq!(
+            failures(&untagged),
+            vec!["a push deploys only once its version is tagged, never before the publish"]
+        );
+        let no_push = DOCS_YML.replacen("  push:\n    branches: [main]\n", "  later:\n", 1);
+        assert!(failures(&no_push).contains(&"push trigger on main redeploys merged docs"));
         let python = DOCS_YML.replacen("cargo xtask samples", "python3 check_samples.py", 1);
         assert_eq!(failures(&python), vec!["the docs workflow runs no Python"]);
         let unordered = DOCS_YML.replacen("cargo xtask pdf-front .", "true", 1);
