@@ -477,8 +477,8 @@ impl MeteredModel {
         reply
     }
 
-    fn priced_failure(&self, mut failed: FailedCall) -> FailedCall {
-        failed.usage.cost_usd_micros = self.price.cost_usd_micros(&failed.usage);
+    fn priced_failure(&self, req: &CompletionRequest, mut failed: FailedCall) -> FailedCall {
+        failed.usage.cost_usd_micros = self.price.failure_cost_usd_micros(req, &failed.usage);
         failed
     }
 }
@@ -523,7 +523,7 @@ impl Model for MeteredModel {
             .complete_billed(req)
             .await
             .map(|reply| self.priced(reply))
-            .map_err(|failed| self.priced_failure(failed))
+            .map_err(|failed| self.priced_failure(req, failed))
     }
 
     async fn stream_billed(
@@ -535,6 +535,6 @@ impl Model for MeteredModel {
             .stream_billed(req, on_delta)
             .await
             .map(|reply| self.priced(reply))
-            .map_err(|failed| self.priced_failure(failed))
+            .map_err(|failed| self.priced_failure(req, failed))
     }
 }

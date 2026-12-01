@@ -112,4 +112,4 @@ Multi-agent shapes ready to use: a DAG of agents with conditional edges and cycl
 
 ## Where troupekit is different
 
-With `Storage::sqlite` checkpoints runs are durable, and with limits set each model call is checked against a USD cap before it is sent, using an estimate a token-dense request can exceed. Tracing and evals are built in, and the model can run on the device.
+With `Storage::sqlite` checkpoints runs are durable, and with limits set each model call is checked against a USD cap before it is sent, using an upper estimate of the call's cost. Tracing and evals are built in, and the model can run on the device.

@@ -105,6 +105,13 @@ impl Fold {
         }
     }
 
+    /// Reports whether a stop reason has arrived, which a reply sends at
+    /// its end, so a stream read to its end without one was cut off.
+    /// Output: true once a stop delta was pushed.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.is_some()
+    }
+
     /// Ends the reply and builds the response. Tool arguments are parsed
     /// as JSON (empty means `{}`), and an end-turn stop with tool calls
     /// becomes `ToolUse`. Returns `Network` when no stop reason arrived.

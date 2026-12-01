@@ -39,6 +39,7 @@ const BLOB_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const HISTORY_STEPS_MAX_DEFAULT: u64 = 100_000;
 const HISTORY_BYTES_MAX_DEFAULT: u64 = 1024 * 1024 * 1024;
 const BUSY_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+const HOLD_MS_DEFAULT: u64 = 3_600_000;
 const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(20);
 
 /// How hard a commit is pushed to disk, per connection. `Full` survives
@@ -74,8 +75,8 @@ impl Limits {
 /// Settings for `SqliteStore`, each with a safe default: full durability,
 /// the system clock, 64 MiB caps on one state and one blob, a branch write
 /// cap equal to the state cap, 100 000 history steps and 1 GiB of history
-/// state, a 5 000 ms busy timeout and secure delete on. `open` validates
-/// them and opens the file.
+/// state, a 5 000 ms busy timeout, secure delete on and spend holds that
+/// last one hour. `open` validates them and opens the file.
 #[derive(Clone)]
 pub struct SqliteStoreBuilder {
     path: PathBuf,
@@ -84,6 +85,7 @@ pub struct SqliteStoreBuilder {
     limits: Limits,
     busy_timeout_ms: u32,
     secure_delete: bool,
+    hold_ms: u64,
     #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
     key: Option<Secret>,
 }
@@ -96,6 +98,7 @@ impl std::fmt::Debug for SqliteStoreBuilder {
             .field("limits", &self.limits)
             .field("busy_timeout_ms", &self.busy_timeout_ms)
             .field("secure_delete", &self.secure_delete)
+            .field("hold_ms", &self.hold_ms)
             .finish_non_exhaustive()
     }
 }
@@ -175,6 +178,17 @@ impl SqliteStoreBuilder {
         self
     }
 
+    /// Sets how long a spend hold lasts, in ms. A hold counts against its
+    /// caps from `hold` until `release` or until it expires, so a process
+    /// that dies mid-call frees the room after this long. A call that runs
+    /// longer than this loses its hold and other processes can admit into
+    /// its room. Input: 1 to `i64::MAX`. Output: the builder. Default one
+    /// hour.
+    pub fn hold_ms(mut self, ms: u64) -> Self {
+        self.hold_ms = ms;
+        self
+    }
+
     /// Opens the file encrypted with SQLCipher under `key`. The key is sent
     /// first on the connection and never appears in `Debug` or an error.
     /// Input: the key. Output: the builder. Default: no key, plain file.
@@ -188,7 +202,7 @@ impl SqliteStoreBuilder {
     /// foreign or newer file and migrates an older one. Needs a tokio
     /// runtime. Output: the store, or `CoreError::Store`.
     pub async fn open(self) -> Result<SqliteStore, CoreError> {
-        validate(&self.limits, self.busy_timeout_ms)?;
+        validate(&self.limits, self.busy_timeout_ms, self.hold_ms)?;
         let settings = self.clone();
         let conn = tokio::task::spawn_blocking(move || open_retrying(&settings))
             .await
@@ -200,13 +214,20 @@ impl SqliteStoreBuilder {
                 limits: self.limits,
                 path: self.path,
                 secure_delete: self.secure_delete,
+                hold_ms: i64::try_from(self.hold_ms).expect("validate bounds hold_ms"),
                 vectors: Mutex::new(HashMap::new()),
             }),
         })
     }
 }
 
-fn validate(limits: &Limits, busy_timeout_ms: u32) -> Result<(), CoreError> {
+fn validate(limits: &Limits, busy_timeout_ms: u32, hold_ms: u64) -> Result<(), CoreError> {
+    if hold_ms == 0 || i64::try_from(hold_ms).is_err() {
+        return Err(CoreError::Store(format!(
+            "hold_ms must be 1 to {}, got {hold_ms}",
+            i64::MAX
+        )));
+    }
     if i32::try_from(busy_timeout_ms).is_err() {
         return Err(CoreError::Store(format!(
             "busy_timeout_ms must be 0 to {}, got {busy_timeout_ms}",
@@ -359,6 +380,7 @@ struct Inner {
     limits: Limits,
     path: PathBuf,
     secure_delete: bool,
+    hold_ms: i64,
     vectors: Mutex<HashMap<String, Arc<vectors::IndexState>>>,
 }
 
@@ -398,6 +420,7 @@ impl SqliteStore {
             },
             busy_timeout_ms: BUSY_TIMEOUT_MS_DEFAULT,
             secure_delete: true,
+            hold_ms: HOLD_MS_DEFAULT,
             #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
             key: None,
         }

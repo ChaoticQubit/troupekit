@@ -1967,3 +1967,107 @@ async fn a_charge_cancelled_during_an_admission_still_holds_the_cap() {
     );
     assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
 }
+
+/// A spend ledger whose reads always fail, like a store that is down.
+struct DownLedger;
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for DownLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Err(troupekit_core::error::CoreError::Store("store is down".into()))
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        Ok(())
+    }
+}
+
+fn cloud_only(cloud: Arc<dyn Model>, ledger: Arc<dyn troupekit_core::store::UsageLedger>) -> RoutedModel {
+    let policy = RoutePolicy::parse(
+        "r.toml",
+        "name = \"r\"\n[[target]]\nid = \"cloud\"\n[budget]\ncloud_usd_per_day = 1.0\n",
+    )
+    .unwrap();
+    RoutedModel::builder(policy)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_spent_daily_cap_at_planning_is_not_retried() {
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let model = cloud_only(cloud, ScriptedLedger::new(vec![1_000_000], None));
+    let err = model.complete(&req()).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::BadRequest, "{err}");
+    assert!(!err.is_retryable(), "a spent daily cap holds until the next day");
+    assert!(err.message.starts_with("no route: "), "{err}");
+    assert!(err.message.contains("budget"), "{err}");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_daily_cap_spent_after_planning_is_not_retried() {
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let model = cloud_only(cloud, ScriptedLedger::new(vec![0, 1_000_000], None));
+    let err = model
+        .stream(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::BadRequest, "{err}");
+    assert!(!err.is_retryable());
+    assert!(err.message.contains("cloud_usd_per_day"), "{err}");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_unread_daily_spend_stays_retryable() {
+    let (cloud, cloud_calls) = scripted("cloud", vec![]);
+    let model = cloud_only(cloud, Arc::new(DownLedger));
+    let err = model.complete(&req()).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Network, "{err}");
+    assert!(err.is_retryable(), "the ledger may answer on the next try");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_failed_remote_call_bills_the_search_allowance() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses: 2 };
+    let mut search = req();
+    search.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    for stream in [false, true] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let (local, _) = scripted("local", vec![]);
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let model = RoutedModel::builder(pair_policy("[fallback]\non_error = false\n"))
+            .on_device("local", local, Price::FREE)
+            .remote(
+                "cloud",
+                cloud,
+                Price {
+                    search_usd_micros: 10_000,
+                    ..price(1_000_000, 2_000_000)
+                },
+            )
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap();
+        let failed = if stream {
+            model.stream_billed(&search, &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&search).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "stream {stream}");
+        assert_eq!(ledger.costs(), [30 + 20_000], "stream {stream}");
+    }
+}

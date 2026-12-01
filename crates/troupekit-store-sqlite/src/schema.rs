@@ -118,6 +118,24 @@ CREATE TABLE ingest_source (
 ";
 
 const STEP_3: &str = "
+CREATE TABLE usage_hold (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  expires_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX usage_hold_expiry ON usage_hold (expires_at_ms);
+
+CREATE TABLE usage_hold_key (
+  hold INTEGER NOT NULL,
+  ledger_key TEXT NOT NULL,
+  PRIMARY KEY (ledger_key, hold)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
+";
+
+const STEP_4: &str = "
 CREATE TABLE branch_write (
   run_id TEXT NOT NULL,
   step INTEGER NOT NULL CHECK (step >= 0),
@@ -137,14 +155,14 @@ CREATE TABLE run_fork (
 CREATE INDEX run_fork_parent ON run_fork (parent, child);
 ";
 
-const STEP_4: &str = "
+const STEP_5: &str = "
 ALTER TABLE vector_index ADD COLUMN embedder TEXT CHECK (embedder IS NULL OR length(embedder) BETWEEN 1 AND 256);
 ";
 
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
 /// appended at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5];
 
 /// What the header of a store file says before any migration.
 /// Read by `read_header` on any connection, keyed or not.
@@ -273,6 +291,8 @@ mod tests {
                 "memory_entry",
                 "run_fork",
                 "sqlite_sequence",
+                "usage_hold",
+                "usage_hold_key",
                 "usage_total",
                 "vector_index"
             ]

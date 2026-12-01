@@ -44,8 +44,8 @@ pub fn io(troupe: &Troupe, model: Arc<dyn Model>, price: Price) -> Arc<SimpleGra
 }
 
 /// Compiles pattern `text` from `file`, starts a run on the request
-/// `input`, saves it and enqueues it on the troupe's queue.
-/// Input: troupe, io, file name, pattern TOML and request.
+/// `input` under `limits`, saves it and enqueues it on the troupe's queue.
+/// Input: troupe, io, file name, pattern TOML, request and limits.
 /// Output: the run id, or the first pattern, flow or store error.
 pub async fn start(
     troupe: &Troupe,
@@ -53,11 +53,12 @@ pub async fn start(
     file: &str,
     text: &str,
     input: &str,
+    limits: Limits,
 ) -> Outcome<RunId> {
     let flow = patterns::load(file, text)?;
     let mut state = Map::new();
     state.insert("input".into(), Value::String(input.to_string()));
-    let run = GraphRun::start(flow, state, Limits::default(), io.as_ref()).await?;
+    let run = GraphRun::start(flow, state, limits, io.as_ref()).await?;
     let id = run.run_id();
     troupe.runner(io).enqueue(&run).await?;
     assert_eq!(run.run_id(), id);

@@ -3,7 +3,7 @@
 //! root with `TROUPEKIT_MODEL=vendor/model TROUPEKIT_API_KEY=... cargo run
 //! -p troupekit --example team_triage -- "Please refund my last order"`.
 //! The store file is `TROUPEKIT_DB`, by default `troupekit-triage.db` in
-//! the temp folder.
+//! the temp folder. The whole team spends at most 0.05 USD per run.
 
 #[path = "teams/flows.rs"]
 mod flows;
@@ -12,6 +12,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use troupekit::agent::Limits;
 use troupekit::core::secret::Secret;
 use troupekit::graph::GraphStatus;
 use troupekit::Troupe;
@@ -53,7 +54,18 @@ async fn run() -> flows::Outcome<()> {
     );
     let troupe = Troupe::builder().sqlite(&db).build().await?;
     let io = flows::io(&troupe, model, price);
-    let id = flows::start(&troupe, io.clone(), "triage.toml", flows::TRIAGE, &request).await?;
+    let id = flows::start(
+        &troupe,
+        io.clone(),
+        "triage.toml",
+        flows::TRIAGE,
+        &request,
+        Limits {
+            run: Some(50_000),
+            ..Limits::default()
+        },
+    )
+    .await?;
     let mut run = flows::work(&troupe, io.clone(), id).await?;
     if matches!(run.status(), GraphStatus::WaitingHuman { .. }) {
         let yes = ask_approval()?;

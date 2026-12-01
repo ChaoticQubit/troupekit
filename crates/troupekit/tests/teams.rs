@@ -87,6 +87,7 @@ async fn crew_writes_a_report() {
         "report.toml",
         flows::REPORT,
         "the bicycle",
+        troupekit::agent::Limits::default(),
     )
     .await
     .unwrap();
@@ -115,6 +116,7 @@ async fn team_triage_routes_and_answers() {
         "triage.toml",
         flows::TRIAGE,
         "My laptop does not start",
+        troupekit::agent::Limits::default(),
     )
     .await
     .unwrap();
@@ -135,6 +137,7 @@ async fn team_triage_waits_for_refund_approval() {
         "triage.toml",
         flows::TRIAGE,
         "Refund my last order",
+        troupekit::agent::Limits::default(),
     )
     .await
     .unwrap();
@@ -158,6 +161,7 @@ async fn team_triage_waits_for_refund_approval() {
         "triage.toml",
         flows::TRIAGE,
         "Refund my order twice",
+        troupekit::agent::Limits::default(),
     )
     .await
     .unwrap();

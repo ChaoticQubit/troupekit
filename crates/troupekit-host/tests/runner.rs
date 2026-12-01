@@ -323,3 +323,148 @@ async fn trace_sink_keeps_content_only_when_the_host_allows_it() {
         assert!(headers.iter().all(|h| h.contains(&expected)), "{headers:?}");
     }
 }
+
+/// A ledger that refuses every record while `down` is set, as a SQLite
+/// ledger does when another process holds the lock past its timeout.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A hosted graph whose agent's cost the ledger refuses past
+/// `max_retries` fails, but its job stays queued while the cost is owed;
+/// once the ledger is back, the next pickup records the cost and only then
+/// fails the job.
+#[tokio::test]
+async fn a_failed_graph_that_owes_is_charged_before_its_job_fails() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let run = troupekit_graph::GraphRun::new(wf, input, limits, s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..40 {
+        if matches!(s.saved(id).await.status(), GraphStatus::Failed { .. }) {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let failed = s.saved(id).await;
+    assert!(
+        matches!(failed.status(), GraphStatus::Failed { .. }),
+        "{:?}",
+        failed.status()
+    );
+    assert!(failed.owes(), "the refused cost is still owed");
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "a graph that owes keeps its job: {:?}",
+        s.queue.job(id)
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    s.clock.advance(600_000);
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        20,
+        "10 in at 1 and 5 out at 2"
+    );
+    assert!(!s.saved(id).await.owes());
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
+/// A failed graph that owes a cost the ledger keeps refusing is picked up
+/// again after a wait that doubles per failed try, from one second, so a
+/// ledger that stays down costs one lease per backoff, not per second.
+#[tokio::test]
+async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let run = troupekit_graph::GraphRun::new(wf, input, limits, s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..40 {
+        if matches!(s.saved(id).await.status(), GraphStatus::Failed { .. }) {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    assert!(matches!(s.saved(id).await.status(), GraphStatus::Failed { .. }));
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        use troupekit_core::clock::Clock;
+        let Some(JobState::Pending { due_ms }) = s.queue.job(id) else {
+            panic!("a graph that owes keeps its job: {:?}", s.queue.job(id));
+        };
+        let now = s.clock.now_ms();
+        if due_ms > now {
+            s.clock.advance(due_ms - now);
+        }
+        let picked_at = s.clock.now_ms();
+        assert_eq!(runner.tick(TickOptions::default()).await.unwrap().processed, 1);
+        let Some(JobState::Pending { due_ms }) = s.queue.job(id) else {
+            panic!("the job stays queued while the ledger is down");
+        };
+        waits.push(due_ms - picked_at);
+    }
+    assert_eq!(waits, [2_000, 4_000, 8_000, 16_000], "each failed try doubles the wait");
+    assert!(s.saved(id).await.owes());
+}

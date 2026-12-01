@@ -3,7 +3,8 @@
 //! Run from the repo root with `TROUPEKIT_MODEL=vendor/model
 //! TROUPEKIT_API_KEY=... cargo run -p troupekit --example crew_report --
 //! "the history of the bicycle"`. The store file is `TROUPEKIT_DB`, by
-//! default `troupekit-crew.db` in the temp folder.
+//! default `troupekit-crew.db` in the temp folder. The whole crew spends
+//! at most 0.05 USD per run.
 
 #[path = "teams/flows.rs"]
 mod flows;
@@ -11,6 +12,7 @@ mod flows;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use troupekit::agent::Limits;
 use troupekit::core::secret::Secret;
 use troupekit::Troupe;
 use troupekit_providers::catalog::Catalog;
@@ -40,7 +42,18 @@ async fn run() -> flows::Outcome<()> {
     );
     let troupe = Troupe::builder().sqlite(&db).build().await?;
     let io = flows::io(&troupe, model, price);
-    let id = flows::start(&troupe, io.clone(), "report.toml", flows::REPORT, &topic).await?;
+    let id = flows::start(
+        &troupe,
+        io.clone(),
+        "report.toml",
+        flows::REPORT,
+        &topic,
+        Limits {
+            run: Some(50_000),
+            ..Limits::default()
+        },
+    )
+    .await?;
     eprintln!("run {id} in {}", db.display());
     let run = flows::work(&troupe, io, id).await?;
     println!("{}", flows::answer(&run)?);
