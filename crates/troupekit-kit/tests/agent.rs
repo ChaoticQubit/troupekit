@@ -408,6 +408,46 @@ async fn a_streamed_run_records_and_answers_from_the_local_cache() {
     assert_eq!(second.text(), "The sum is 42");
 }
 
+fn similar_calc() -> Agent {
+    use std::time::Duration;
+    use troupekit_core::redact::RedactConfig;
+    use troupekit_providers::CacheMode;
+    Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig::default())
+        .cache_mode(CacheMode::Local)
+        .cache_ttl(Duration::from_secs(600))
+        .cache_similar(0.8)
+}
+
+#[tokio::test]
+async fn similar_cache_from_the_builder_answers_a_reworded_run() {
+    use troupekit_context::embed::HashingEmbedder;
+    let built = similar_calc()
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let first = built.run_with("What is 2 + 40?").await.unwrap();
+    let second = built.run_with("What is 2 + 40 please?").await.unwrap();
+    assert_eq!(first.usage().local_cache_hits, 0);
+    assert_eq!(
+        second.usage().local_cache_hits,
+        1,
+        "the tool call goes to the model, the answer comes from the cache"
+    );
+    assert_eq!(second.text(), "The sum is 42");
+}
+
+#[tokio::test]
+async fn similar_cache_without_an_embedder_fails_build() {
+    let err = similar_calc().build().await.unwrap_err();
+    assert!(err.to_string().contains("cache.match"), "{err}");
+}
+
 #[tokio::test]
 async fn a_sub_second_cache_ttl_fails_build() {
     use std::time::Duration;

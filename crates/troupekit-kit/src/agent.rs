@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use toml::Value as Toml;
 use troupekit_agent::{
-    AgentRun, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona, SimpleIo,
-    UsageLedger,
+    AgentRun, Embedder, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona,
+    SimpleIo, UsageLedger,
 };
-use troupekit_core::inmem::{InMemInteractions, InMemResponseCache};
+use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::redact::RedactConfig;
-use troupekit_core::store::{InteractionStore, ResponseCache};
+use troupekit_core::store::{InteractionStore, ResponseCache, VectorStore};
 use troupekit_core::secret::Secret;
 use troupekit_providers::catalog::VendorSpec;
 use troupekit_providers::{CacheMode, Catalog, Model, Price, Transport};
@@ -96,6 +96,8 @@ pub struct Agent {
     cache_ttl: Option<Duration>,
     cache_similar: Option<f32>,
     response_cache: Option<Arc<dyn ResponseCache>>,
+    cache_embedder: Option<(Arc<dyn Embedder>, bool)>,
+    cache_vectors: Option<Arc<dyn VectorStore>>,
 }
 
 impl Agent {
@@ -151,6 +153,8 @@ impl Agent {
             cache_ttl: None,
             cache_similar: None,
             response_cache: None,
+            cache_embedder: None,
+            cache_vectors: None,
         }
     }
 
@@ -351,6 +355,29 @@ impl Agent {
         self
     }
 
+    /// Embeds request text for `cache_similar` with `embedder`, a cloud
+    /// one, so a private agent refuses it at `build`. Embed calls are not
+    /// metered. Returns the builder.
+    pub fn cache_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.cache_embedder = Some((embedder, false));
+        self
+    }
+
+    /// Embeds request text for `cache_similar` with `embedder`, which runs
+    /// on this device, so a private agent may use it. Returns the builder.
+    pub fn on_device_cache_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.cache_embedder = Some((embedder, true));
+        self
+    }
+
+    /// Keeps the vectors of `cache_similar` in `store`, which should hold
+    /// nothing else. Default: memory, sized to the cache embedder, so
+    /// matches by meaning last as long as the process. Returns the builder.
+    pub fn cache_vectors(mut self, store: Arc<dyn VectorStore>) -> Self {
+        self.cache_vectors = Some(store);
+        self
+    }
+
     /// Keeps the local response cache in `store`. Default: the `sqlite`
     /// storage file, or memory for `memory` storage; `custom` storage
     /// needs this when the local cache is on, or `build` fails.
@@ -545,6 +572,11 @@ impl Agent {
         io.response_cache = this.response_cache.clone().or(opened_cache).or_else(|| {
             let in_memory = this.storage.is_memory() && prepared.persona.cache.mode.uses_local();
             in_memory.then(|| Arc::new(InMemResponseCache::default()) as Arc<dyn ResponseCache>)
+        });
+        io.cache_embedder = this.cache_embedder.as_ref().map(|(e, _)| e.clone());
+        io.cache_vectors = this.cache_vectors.clone().or_else(|| {
+            let dims = io.cache_embedder.as_ref()?.dims();
+            (dims > 0).then(|| Arc::new(InMemVectors::new(dims)) as Arc<dyn VectorStore>)
         });
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
@@ -764,6 +796,13 @@ impl Agent {
         }
         self.check_private_knowledge()?;
         self.check_private_tools()?;
+        if let (true, Some((_, false))) = (self.route.private, &self.cache_embedder) {
+            return Err(KitError::config(
+                name,
+                "a private agent cannot send prompts to a cloud cache embedder: \
+                 use .on_device_cache_embedder(..)",
+            ));
+        }
         let mut registry = ToolRegistry::new();
         for tool in &self.tools {
             registry.register(tool.clone())?;
