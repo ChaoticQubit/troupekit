@@ -5,7 +5,7 @@ use troupekit_core::error::CoreError;
 /// The migration steps, in order. Step `i` moves a schema from version `i`
 /// to `i + 1`. `{s}` stands for the quoted schema name. A released step is
 /// never edited: a change is a new step at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
 
 const STEP_1: &str = "
 CREATE TABLE {s}.checkpoint (
@@ -46,6 +46,38 @@ CREATE TABLE {s}.blob_entry (
     path text PRIMARY KEY,
     bytes bytea NOT NULL
 );
+";
+
+const STEP_2: &str = "
+CREATE TABLE {s}.job (
+    run_id text PRIMARY KEY,
+    state text NOT NULL CHECK (state IN ('pending', 'leased', 'done', 'failed')),
+    claim_at_ms bigint,
+    token bigint CHECK (token > 0),
+    next_due_ms bigint,
+    error text,
+    attempts bigint NOT NULL CHECK (attempts >= 0)
+);
+CREATE INDEX job_claim ON {s}.job (claim_at_ms, run_id COLLATE \"C\") WHERE claim_at_ms IS NOT NULL;
+CREATE SEQUENCE {s}.lease_token AS bigint MINVALUE 1;
+CREATE TABLE {s}.usage_total (
+    ledger_key text PRIMARY KEY,
+    input_tokens bigint NOT NULL CHECK (input_tokens >= 0),
+    output_tokens bigint NOT NULL CHECK (output_tokens >= 0),
+    cost_usd_micros bigint NOT NULL CHECK (cost_usd_micros >= 0)
+);
+CREATE TABLE {s}.usage_hold (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    amount bigint NOT NULL CHECK (amount > 0),
+    expires_at_ms bigint NOT NULL
+);
+CREATE INDEX usage_hold_expiry ON {s}.usage_hold (expires_at_ms);
+CREATE TABLE {s}.usage_hold_key (
+    hold bigint NOT NULL REFERENCES {s}.usage_hold (id) ON DELETE CASCADE,
+    ledger_key text NOT NULL,
+    PRIMARY KEY (hold, ledger_key)
+);
+CREATE INDEX usage_hold_key_key ON {s}.usage_hold_key (ledger_key);
 ";
 
 const APPLICATION: &str = "troupekit";

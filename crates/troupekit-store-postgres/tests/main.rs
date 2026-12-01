@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_postgres::NoTls;
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::CoreError;
+use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::secret::Secret;
@@ -314,4 +315,185 @@ async fn tls_checks_the_server_certificate() {
     let store = builder(&tls_url, &schema).tls(Tls::Require).tls_root_pem(root).open().await.unwrap();
     store.put("k", vec![1]).await.unwrap();
     assert!(builder(&tls_url, &schema).tls(Tls::Require).open().await.is_err());
+}
+
+const HOSTS: usize = 4;
+
+/// Opens `n` stores over one fresh schema, each with its own pool, as
+/// `n` hosts sharing one database would.
+async fn hosts(url: &str, n: usize, clock: Option<Arc<FixedClock>>) -> Vec<PgStore> {
+    let schema = fresh_schema();
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut b = builder(url, &schema);
+        if let Some(clock) = &clock {
+            b = b.clock(clock.clone());
+        }
+        out.push(b.open().await.unwrap());
+    }
+    out
+}
+
+fn cost(micros: u64) -> Usage {
+    Usage { input_tokens: 1, output_tokens: 2, cost_usd_micros: micros }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_runs_its_lease_life() {
+    let Some(url) = url("a_job_runs_its_lease_life") else { return };
+    let clock = Arc::new(FixedClock::new(1_000));
+    let store = hosts(&url, 1, Some(clock.clone())).await.remove(0);
+    let run = RunId::new();
+    store.enqueue(run, 2_000).await.unwrap();
+    store.enqueue(run, 1_500).await.unwrap();
+    assert_eq!(store.job(run).await.unwrap(), Some(JobState::Pending { due_ms: 1_500 }));
+    assert!(store.claim_due(10, 100).await.unwrap().is_empty());
+    clock.advance(500);
+    let lease = store.claim_due(10, 100).await.unwrap().remove(0);
+    assert_eq!((lease.run_id, lease.attempts), (run, 1));
+    store.enqueue(run, 1_700).await.unwrap();
+    store.complete(&lease).await.unwrap();
+    assert_eq!(store.job(run).await.unwrap(), Some(JobState::Pending { due_ms: 1_700 }));
+    assert!(matches!(store.complete(&lease).await, Err(CoreError::Conflict { .. })));
+    clock.advance(200);
+    let lease = store.claim_due(10, 100).await.unwrap().remove(0);
+    store.reschedule(&lease, 5_000).await.unwrap();
+    assert_eq!(store.job(run).await.unwrap(), Some(JobState::Pending { due_ms: 5_000 }));
+    clock.advance(4_000);
+    let lease = store.claim_due(10, 100).await.unwrap().remove(0);
+    store.fail(&lease, "boom").await.unwrap();
+    assert_eq!(store.job(run).await.unwrap(), Some(JobState::Failed { error: "boom".into() }));
+    assert!(matches!(store.complete(&Lease { run_id: RunId::new(), token: 1, attempts: 1 }).await, Err(CoreError::NotFound(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_lease_is_claimed_again_and_its_old_token_is_stale() {
+    let Some(url) = url("an_expired_lease_is_claimed_again_and_its_old_token_is_stale") else { return };
+    let clock = Arc::new(FixedClock::new(0));
+    let store = hosts(&url, 1, Some(clock.clone())).await.remove(0);
+    let run = RunId::new();
+    store.enqueue(run, 0).await.unwrap();
+    let first = store.claim_due(1, 100).await.unwrap().remove(0);
+    clock.advance(99);
+    assert!(store.claim_due(1, 100).await.unwrap().is_empty());
+    clock.advance(1);
+    let second = store.claim_due(1, 100).await.unwrap().remove(0);
+    assert!(second.token > first.token);
+    assert_eq!(second.attempts, 2);
+    assert_eq!(
+        store.complete(&first).await,
+        Err(CoreError::Conflict { expected: second.token, actual: first.token })
+    );
+    store.complete(&second).await.unwrap();
+    assert_eq!(store.job(run).await.unwrap(), Some(JobState::Done));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_job_is_leased_by_one_host_at_a_time() {
+    let Some(url) = url("each_job_is_leased_by_one_host_at_a_time") else { return };
+    let stores = hosts(&url, HOSTS, None).await;
+    let runs: Vec<RunId> = (0..40).map(|_| RunId::new()).collect();
+    for run in &runs {
+        stores[0].enqueue(*run, 0).await.unwrap();
+    }
+    let tasks: Vec<_> = stores
+        .iter()
+        .cloned()
+        .map(|store| {
+            tokio::spawn(async move {
+                let mut mine = Vec::new();
+                for _ in 0..10 {
+                    mine.extend(store.claim_due(3, 60_000).await.unwrap());
+                }
+                mine
+            })
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    for task in tasks {
+        claimed.extend(task.await.unwrap());
+    }
+    let mut ids: Vec<RunId> = claimed.iter().map(|l| l.run_id).collect();
+    ids.sort();
+    let mut want = runs.clone();
+    want.sort();
+    assert_eq!(ids, want, "every job leased exactly once");
+    let mut tokens: Vec<u64> = claimed.iter().map(|l| l.token).collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    assert_eq!(tokens.len(), runs.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn totals_add_up_per_key() {
+    let Some(url) = url("totals_add_up_per_key") else { return };
+    let store = fresh(&url).await;
+    assert_eq!(store.period_total("k").await.unwrap(), 0);
+    store.record("k", cost(5)).await.unwrap();
+    store.record("k", cost(7)).await.unwrap();
+    assert_eq!(store.period_total("k").await.unwrap(), 12);
+    assert_eq!(store.period_total("other").await.unwrap(), 0);
+    assert!(store.record("k", cost(u64::MAX)).await.is_err());
+    store.record("k", cost(i64::MAX as u64)).await.unwrap_err();
+    assert_eq!(store.period_total("k").await.unwrap(), 12, "a failed record adds nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holds_never_pass_the_cap_across_hosts() {
+    let Some(url) = url("holds_never_pass_the_cap_across_hosts") else { return };
+    let stores = hosts(&url, WRITERS, None).await;
+    stores[0].record("scope", cost(10)).await.unwrap();
+    let tasks: Vec<_> = stores
+        .iter()
+        .cloned()
+        .map(|store| tokio::spawn(async move { store.try_hold(&[("scope", 100), ("user", 1_000)], 30).await }))
+        .collect();
+    let mut held = Vec::new();
+    for task in tasks {
+        match task.await.unwrap().unwrap() {
+            Ok(id) => held.push(id),
+            Err(at) => assert_eq!(at, 0, "only the scope cap binds"),
+        }
+    }
+    assert_eq!(held.len(), 3, "10 spent + 3 x 30 held fits 100, a fourth does not");
+    assert_eq!(stores[1].held_total("scope").await.unwrap(), 90);
+    assert_eq!(stores[1].held_total("user").await.unwrap(), 90);
+    stores[2].settle_hold(held[0], &["scope", "user", "scope"], cost(25)).await.unwrap();
+    assert_eq!(stores[3].period_total("scope").await.unwrap(), 35);
+    assert_eq!(stores[3].period_total("user").await.unwrap(), 25);
+    assert_eq!(stores[3].held_total("scope").await.unwrap(), 60);
+    stores[4].release_hold(held[1]).await.unwrap();
+    stores[4].release_hold(held[1]).await.unwrap();
+    assert_eq!(stores[5].held_total("scope").await.unwrap(), 30);
+    assert_eq!(stores[5].try_hold(&[("scope", 100)], 36).await.unwrap(), Err(0));
+    assert!(stores[5].try_hold(&[("scope", 100)], 35).await.unwrap().is_ok());
+    assert!(stores[5].try_hold(&[("scope", 100)], 0).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_expires_by_the_store_clock_and_settle_still_records() {
+    let Some(url) = url("a_hold_expires_by_the_store_clock_and_settle_still_records") else { return };
+    let clock = Arc::new(FixedClock::new(0));
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).clock(clock.clone()).hold_ms(1_000).open().await.unwrap();
+    let id = store.try_hold(&[("k", 50)], 50).await.unwrap().unwrap();
+    assert_eq!(store.try_hold(&[("k", 50)], 1).await.unwrap(), Err(0));
+    clock.advance(999);
+    assert_eq!(store.held_total("k").await.unwrap(), 50);
+    clock.advance(1);
+    assert_eq!(store.held_total("k").await.unwrap(), 0);
+    assert!(store.try_hold(&[("k", 50)], 50).await.unwrap().is_ok());
+    store.settle_hold(id, &["k"], cost(4)).await.unwrap();
+    assert_eq!(store.period_total("k").await.unwrap(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_settle_records_nothing_and_keeps_the_hold() {
+    let Some(url) = url("a_failed_settle_records_nothing_and_keeps_the_hold") else { return };
+    let store = fresh(&url).await;
+    store.record("full", cost(i64::MAX as u64 - 1)).await.unwrap();
+    let id = store.try_hold(&[("a", 100)], 10).await.unwrap().unwrap();
+    assert!(store.settle_hold(id, &["a", "full"], cost(5)).await.is_err());
+    assert_eq!(store.period_total("a").await.unwrap(), 0);
+    assert_eq!(store.held_total("a").await.unwrap(), 10);
 }

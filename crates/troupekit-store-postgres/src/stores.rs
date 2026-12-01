@@ -13,20 +13,20 @@ const STATE_DEPTH_MAX: usize = 127;
 /// Converts a caller's `u64` to a Postgres `bigint`.
 /// Input: the value and its name for the message.
 /// Output: the `i64`, or `CoreError::Store` when it does not fit.
-fn to_sql_int(name: &str, value: u64) -> Result<i64, CoreError> {
+pub(crate) fn to_sql_int(name: &str, value: u64) -> Result<i64, CoreError> {
     i64::try_from(value).map_err(|_| CoreError::Store(format!("{name} {value} is above i64::MAX")))
 }
 
 /// Converts a stored `bigint` back to `u64`.
 /// Input: the value and its name. Output: the `u64`, or
 /// `CoreError::Store("corrupt store: ...")` for a negative value.
-fn from_sql_int(name: &str, value: i64) -> Result<u64, CoreError> {
+pub(crate) fn from_sql_int(name: &str, value: i64) -> Result<u64, CoreError> {
     u64::try_from(value).map_err(|_| corrupt(format!("negative {name} {value}")))
 }
 
 /// Builds the error for a stored value that cannot be right.
 /// Input: what was wrong. Output: `CoreError::Store("corrupt store: ...")`.
-fn corrupt(what: String) -> CoreError {
+pub(crate) fn corrupt(what: String) -> CoreError {
     CoreError::Store(format!("corrupt store: {what}"))
 }
 
@@ -59,7 +59,7 @@ fn decode_state(bytes: &[u8]) -> Result<Value, CoreError> {
 /// Parses a run id stored as text by this store.
 /// Input: the text and the column it came from.
 /// Output: the id, or `CoreError::Store("corrupt store: ...")`.
-fn parse_run_id(text: String, column: &str) -> Result<RunId, CoreError> {
+pub(crate) fn parse_run_id(text: String, column: &str) -> Result<RunId, CoreError> {
     serde_json::from_value(Value::String(text)).map_err(|_| corrupt(format!("{column} is not a run id")))
 }
 

@@ -1,0 +1,253 @@
+use crate::stores::{from_sql_int, to_sql_int};
+use crate::{pg, PgStore, INT8, TEXT};
+use async_trait::async_trait;
+use tokio_postgres::{IsolationLevel, Transaction};
+use troupekit_core::error::CoreError;
+use troupekit_core::event::Usage;
+use troupekit_core::store::UsageLedger;
+
+/// How many expired holds one `try_hold` deletes at most. It deletes them
+/// after taking its key locks and skips rows another transaction holds, so
+/// the sweep never waits and never joins a lock cycle with `settle_hold`.
+const EXPIRED_SWEEP_MAX: i64 = 1_000;
+
+/// Returns `keys` sorted by byte and without repeats: the one order every
+/// transaction locks ledger rows in, so two writers never wait on each
+/// other in a cycle.
+fn lock_order<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut keys: Vec<&str> = keys.into_iter().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    keys
+}
+
+/// Locks the total row of each of `keys`, in the given order, creating a
+/// zero row first when one is missing. Every `record`, `hold` and `settle`
+/// on a key holds this lock until commit, so the spent total and the live
+/// holds a cap check reads cannot change before the hold is written.
+async fn lock_keys(tx: &Transaction<'_>, s: &str, keys: &[&str]) -> Result<(), CoreError> {
+    assert!(keys.windows(2).all(|w| w[0] < w[1]), "keys come in lock order");
+    for key in keys {
+        tx.execute_typed(
+            &format!(
+                "INSERT INTO {s}.usage_total (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
+                 VALUES ($1, 0, 0, 0) ON CONFLICT (ledger_key) DO NOTHING"
+            ),
+            &[(key, TEXT)],
+        )
+        .await
+        .map_err(pg)?;
+        let locked = tx
+            .query_typed(
+                &format!("SELECT 1 FROM {s}.usage_total WHERE ledger_key = $1 FOR UPDATE"),
+                &[(key, TEXT)],
+            )
+            .await
+            .map_err(pg)?;
+        assert_eq!(locked.len(), 1, "the row was just ensured");
+    }
+    Ok(())
+}
+
+/// The cost spent under `key`, in millionths of a US dollar.
+async fn spent(tx: &Transaction<'_>, s: &str, key: &str) -> Result<u64, CoreError> {
+    let rows = tx
+        .query_typed(
+            &format!("SELECT cost_usd_micros FROM {s}.usage_total WHERE ledger_key = $1"),
+            &[(&key, TEXT)],
+        )
+        .await
+        .map_err(pg)?;
+    assert!(rows.len() <= 1);
+    match rows.first() {
+        Some(row) => from_sql_int("cost_usd_micros", row.try_get(0).map_err(pg)?),
+        None => Ok(0),
+    }
+}
+
+/// The sum of the holds on `key` that expire after `now_ms`.
+async fn held_in(tx: &Transaction<'_>, s: &str, key: &str, now_ms: i64) -> Result<u64, CoreError> {
+    let sum: i64 = tx
+        .query_typed_one(
+            &format!(
+                "SELECT coalesce(sum(h.amount), 0)::bigint FROM {s}.usage_hold_key k \
+                 JOIN {s}.usage_hold h ON h.id = k.hold \
+                 WHERE k.ledger_key = $1 AND h.expires_at_ms > $2"
+            ),
+            &[(&key, TEXT), (&now_ms, INT8)],
+        )
+        .await
+        .map_err(pg)?
+        .try_get(0)
+        .map_err(pg)?;
+    from_sql_int("held", sum)
+}
+
+/// Adds `usage` to the total of the locked `key`. Postgres refuses a total
+/// past `i64::MAX` with SQLSTATE 22003, which rolls the whole step back.
+async fn add_usage(tx: &Transaction<'_>, s: &str, key: &str, usage: Usage) -> Result<(), CoreError> {
+    let input = to_sql_int("input_tokens", usage.input_tokens)?;
+    let output = to_sql_int("output_tokens", usage.output_tokens)?;
+    let cost = to_sql_int("cost_usd_micros", usage.cost_usd_micros)?;
+    let updated = tx
+        .execute_typed(
+            &format!(
+                "INSERT INTO {s}.usage_total AS t (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (ledger_key) DO UPDATE SET \
+                 input_tokens = t.input_tokens + excluded.input_tokens, \
+                 output_tokens = t.output_tokens + excluded.output_tokens, \
+                 cost_usd_micros = t.cost_usd_micros + excluded.cost_usd_micros"
+            ),
+            &[(&key, TEXT), (&input, INT8), (&output, INT8), (&cost, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+    assert_eq!(updated, 1);
+    Ok(())
+}
+
+impl PgStore {
+    /// Holds `amount`, above zero, against each `(key, max)` cap when the
+    /// period total plus the live holds on the key plus `amount` stays at
+    /// or under `max` for every cap; the hold then counts once under each
+    /// distinct key until `release_hold`, `settle_hold` or `hold_ms`
+    /// passes. Every host sees it at once, so no two hosts pass a cap.
+    /// Output: `Ok(Ok(id))` when held, `Ok(Err(i))` with the index of the
+    /// first cap it would cross, which map onto `Hold::Held` and
+    /// `Hold::Crossed` of the 0.4 ledger trait.
+    pub async fn try_hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Result<u64, usize>, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a hold amount must be above zero".into()));
+        }
+        let amount_sql = to_sql_int("hold amount", amount)?;
+        let s = self.schema();
+        let keys = lock_order(caps.iter().map(|(k, _)| *k));
+        let mut client = self.client().await?;
+        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        let now = self.now_in(&tx).await?;
+        let expires_at_ms = now.saturating_add(self.hold_ms());
+        assert!(expires_at_ms > now, "a hold outlives its admission");
+        lock_keys(&tx, s, &keys).await?;
+        tx.execute_typed(
+            &format!(
+                "DELETE FROM {s}.usage_hold WHERE id IN (SELECT id FROM {s}.usage_hold \
+                 WHERE expires_at_ms <= $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)"
+            ),
+            &[(&now, INT8), (&EXPIRED_SWEEP_MAX, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+        for (at, (key, max)) in caps.iter().enumerate() {
+            let total = spent(&tx, s, key)
+                .await?
+                .checked_add(held_in(&tx, s, key, now).await?)
+                .and_then(|t| t.checked_add(amount));
+            if total.is_none_or(|t| t > *max) {
+                tx.rollback().await.map_err(pg)?;
+                return Ok(Err(at));
+            }
+        }
+        let id: i64 = tx
+            .query_typed_one(
+                &format!("INSERT INTO {s}.usage_hold (amount, expires_at_ms) VALUES ($1, $2) RETURNING id"),
+                &[(&amount_sql, INT8), (&expires_at_ms, INT8)],
+            )
+            .await
+            .map_err(pg)?
+            .try_get(0)
+            .map_err(pg)?;
+        for key in &keys {
+            tx.execute_typed(
+                &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),
+                &[(&id, INT8), (key, TEXT)],
+            )
+            .await
+            .map_err(pg)?;
+        }
+        for key in &keys {
+            assert!(held_in(&tx, s, key, now).await? >= amount, "the hold counts");
+        }
+        tx.commit().await.map_err(pg)?;
+        Ok(Ok(from_sql_int("hold id", id)?))
+    }
+
+    /// The sum of the live holds on `key`, in millionths of a US dollar,
+    /// by the database clock. Read only.
+    pub async fn held_total(&self, key: &str) -> Result<u64, CoreError> {
+        let mut client = self.client().await?;
+        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, true).await?;
+        let now = self.now_in(&tx).await?;
+        let held = held_in(&tx, self.schema(), key, now).await?;
+        tx.commit().await.map_err(pg)?;
+        Ok(held)
+    }
+
+    /// Ends the hold `id` that `try_hold` returned. An unknown or expired
+    /// id is a no-op. Output: `Ok` or a store error.
+    pub async fn release_hold(&self, id: u64) -> Result<(), CoreError> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(());
+        };
+        self.one(&format!("DELETE FROM {}.usage_hold WHERE id = $1", self.schema()), &[(&id, INT8)], false)
+            .await?;
+        Ok(())
+    }
+
+    /// Adds `usage` under each of the distinct `keys` and ends the hold
+    /// `id` in one transaction, so no reader sees the cost both recorded
+    /// and held. An unknown or expired id still records. An error records
+    /// nothing and keeps the hold until it expires.
+    pub async fn settle_hold(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
+        let s = self.schema();
+        let keys = lock_order(keys.iter().copied());
+        let mut client = self.client().await?;
+        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        lock_keys(&tx, s, &keys).await?;
+        for key in &keys {
+            add_usage(&tx, s, key, usage).await?;
+        }
+        if let Ok(id) = i64::try_from(id) {
+            tx.execute_typed(&format!("DELETE FROM {s}.usage_hold WHERE id = $1"), &[(&id, INT8)])
+                .await
+                .map_err(pg)?;
+        }
+        tx.commit().await.map_err(pg)
+    }
+}
+
+#[async_trait]
+impl UsageLedger for PgStore {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        let rows = self
+            .one(
+                &format!("SELECT cost_usd_micros FROM {}.usage_total WHERE ledger_key = $1", self.schema()),
+                &[(&key, TEXT)],
+                true,
+            )
+            .await?;
+        assert!(rows.len() <= 1);
+        match rows.first() {
+            Some(row) => from_sql_int("cost_usd_micros", row.try_get(0).map_err(pg)?),
+            None => Ok(0),
+        }
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        let mut client = self.client().await?;
+        let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
+        add_usage(&tx, self.schema(), key, usage).await?;
+        tx.commit().await.map_err(pg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_order;
+
+    #[test]
+    fn keys_lock_in_one_byte_order_without_repeats() {
+        assert_eq!(lock_order(["user:b", "scope:a", "user:b", "Z"]), ["Z", "scope:a", "user:b"]);
+        assert!(lock_order([]).is_empty());
+    }
+}

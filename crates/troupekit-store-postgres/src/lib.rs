@@ -1,13 +1,16 @@
 //! Postgres storage for Troupekit. One `PgStore` over one Postgres database
 //! (Postgres, Supabase, Neon, RDS or self-hosted) implements
-//! `CheckpointStore`, `MemoryLog` and `BlobStore`, so runs on several hosts
-//! share one durable state. Tables live in their own schema, `troupekit` by
+//! `CheckpointStore`, `MemoryLog`, `BlobStore`, `JobQueue` and
+//! `UsageLedger`, with spend holds, so runs on several hosts share one
+//! durable state and one set of spend caps. Tables live in their own schema, `troupekit` by
 //! default. Credentials are `Secret`s and never reach errors or traces.
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
     html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
 )]
 
+mod ledger;
+mod queue;
 mod schema;
 mod stores;
 mod tls;
@@ -35,6 +38,7 @@ const STATE_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const BLOB_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 const HISTORY_STEPS_MAX_DEFAULT: u64 = 100_000;
 const HISTORY_BYTES_MAX_DEFAULT: u64 = 1024 * 1024 * 1024;
+const HOLD_MS_DEFAULT: u64 = 3_600_000;
 const POOL_SIZE_DEFAULT: usize = 8;
 const POOL_SIZE_MAX: usize = 1024;
 const STATEMENT_TIMEOUT_MS_DEFAULT: u32 = 30_000;
@@ -82,6 +86,7 @@ pub struct PgStoreBuilder {
     connect_timeout_ms: u32,
     clock: Option<Arc<dyn Clock>>,
     limits: Limits,
+    hold_ms: u64,
 }
 
 impl std::fmt::Debug for PgStoreBuilder {
@@ -196,6 +201,16 @@ impl PgStoreBuilder {
         self
     }
 
+    /// Sets how long a spend hold lasts, in ms. A hold counts against its
+    /// caps from `hold` until `release` or `settle`, or until it expires
+    /// by the database clock, so a host that dies mid-call frees the room
+    /// after this long. Defaults to one hour; `open` refuses 0 and
+    /// anything above `i64::MAX`. Returns the builder.
+    pub fn hold_ms(mut self, ms: u64) -> Self {
+        self.hold_ms = ms;
+        self
+    }
+
     /// Sets the largest checkpoint state, in bytes. Defaults to 64 MiB;
     /// `open` refuses 0 and anything above 1 GB. Returns the builder.
     pub fn max_state_bytes(mut self, bytes: u64) -> Self {
@@ -264,6 +279,7 @@ impl PgStoreBuilder {
                 statement_timeout_ms: self.statement_timeout_ms,
                 clock: self.clock,
                 limits: self.limits,
+                hold_ms: i64::try_from(self.hold_ms).expect("validate bounds hold_ms"),
             }),
         };
         let version = schema::migrate(&store).await?;
@@ -338,6 +354,13 @@ fn validate(b: &PgStoreBuilder) -> Result<(), CoreError> {
             b.statement_timeout_ms
         )));
     }
+    if b.hold_ms == 0 || i64::try_from(b.hold_ms).is_err() {
+        return Err(CoreError::Store(format!(
+            "hold_ms must be 1 to {}, got {}",
+            i64::MAX,
+            b.hold_ms
+        )));
+    }
     if b.connect_timeout_ms == 0 {
         return Err(CoreError::Store("connect_timeout_ms must be at least 1".into()));
     }
@@ -383,6 +406,7 @@ struct Inner {
     statement_timeout_ms: u32,
     clock: Option<Arc<dyn Clock>>,
     limits: Limits,
+    hold_ms: i64,
 }
 
 /// A troupekit store in one Postgres database. Cheap to clone: clones share
@@ -428,6 +452,7 @@ impl PgStore {
                 history_bytes_max: HISTORY_BYTES_MAX_DEFAULT,
                 branch_write_bytes_max: None,
             },
+            hold_ms: HOLD_MS_DEFAULT,
         }
     }
 
@@ -455,6 +480,23 @@ impl PgStore {
 
     pub(crate) fn limits(&self) -> Limits {
         self.inner.limits
+    }
+
+    pub(crate) fn hold_ms(&self) -> i64 {
+        self.inner.hold_ms
+    }
+
+    /// Reads the time leases and holds use inside `tx`, by the same rule as
+    /// `now_ms`. Input: the open transaction. Output: ms since the epoch.
+    pub(crate) async fn now_in(&self, tx: &Transaction<'_>) -> Result<i64, CoreError> {
+        if let Some(clock) = &self.inner.clock {
+            return Ok(clock.now_ms());
+        }
+        tx.query_typed_one("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint", &[])
+            .await
+            .map_err(pg)?
+            .try_get::<_, i64>(0)
+            .map_err(pg)
     }
 
     /// Returns the quoted schema name, ready to prefix a table name.
@@ -523,6 +565,8 @@ pub(crate) fn pg(e: tokio_postgres::Error) -> CoreError {
         Some(code) => match code.code() {
             "28P01" | "28000" => CoreError::Store(format!("postgres: login refused (SQLSTATE {})", code.code())),
             "57014" => CoreError::Store("postgres: statement timeout (SQLSTATE 57014)".into()),
+            "22003" => CoreError::Store("postgres: a total would overflow (SQLSTATE 22003)".into()),
+            "40P01" => CoreError::Store("postgres: deadlock, nothing was written (SQLSTATE 40P01)".into()),
             other => CoreError::Store(format!("postgres: SQLSTATE {other}")),
         },
         None => CoreError::Store(format!("postgres: {e}")),
@@ -618,6 +662,8 @@ mod tests {
             (base().max_state_bytes(0), "max_state_bytes"),
             (base().max_blob_bytes(BYTES_LIMIT_POSTGRES + 1), "max_blob_bytes"),
             (base().max_history_steps(0), "max_history_steps"),
+            (base().hold_ms(0), "hold_ms"),
+            (base().hold_ms(u64::MAX), "hold_ms"),
         ] {
             let msg = err(b.open().await);
             assert!(msg.contains(needle), "{needle}: {msg}");
