@@ -219,6 +219,37 @@ async fn fork_works_across_graphs_on_one_sqlite_file() {
 }
 
 #[tokio::test]
+async fn history_and_forks_refuse_another_workflows_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.db");
+    let first = chain(Storage::sqlite(&path), Arc::default())
+        .build()
+        .await
+        .unwrap();
+    let id = first.run_with("  hi  ").await.unwrap().run_id();
+    let step = first_with(&first.history(id).await.unwrap(), "clean");
+    first.fork(id, step).await.unwrap();
+    drop(first);
+    let other = Graph::new("other")
+        .step("clean", trim_text)
+        .checkpoints(Storage::sqlite(&path))
+        .build()
+        .await
+        .unwrap();
+    let history = other.history(id).await;
+    assert!(
+        matches!(history, Err(troupekit::KitError::Config { .. })),
+        "another workflow read this run's checkpoints: {history:?}"
+    );
+    let forks = other.forks(id).await;
+    assert!(
+        matches!(forks, Err(troupekit::KitError::Config { .. })),
+        "another workflow listed this run's forks: {forks:?}"
+    );
+    assert!(other.forks(RunId::new()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn forks_lists_children() {
     let built = chain(Storage::memory(), Arc::default())
         .build()
