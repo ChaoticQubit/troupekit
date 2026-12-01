@@ -506,7 +506,8 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost. The spend is read under the admission
+    /// reserves its worst-case cost: the token bound plus the fee of every
+    /// hosted web search the request allows. The spend is read under the admission
     /// lock `charge` holds and the ledger lock, and parked spend is read
     /// after the reservations are locked: a charge parks before it releases
     /// its reservation, so a cancelled charge is seen as one or the other.
@@ -550,7 +551,14 @@ impl RoutedModel {
             if spent.saturating_add(*reserved) >= cap {
                 return Err(held_cap());
             }
-            amount = b.price.cost_usd_micros(&worst).min(cap);
+            let fees = req
+                .max_web_searches()
+                .saturating_mul(b.price.search_usd_micros);
+            amount = b
+                .price
+                .cost_usd_micros(&worst)
+                .saturating_add(fees)
+                .min(cap);
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {
