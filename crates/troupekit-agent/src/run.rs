@@ -582,8 +582,14 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
-        let result = self.call_admitted(io, handle, req, stream, used).await;
-        if let Err(e) = reservation.release(io.ledger()).await {
+        let mut held = Some(reservation);
+        let result = self
+            .call_admitted(io, handle, req, stream, used, &mut held)
+            .await;
+        let Some(unbilled) = held else {
+            return result;
+        };
+        if let Err(e) = unbilled.release(io.ledger()).await {
             trace!(
                 Trace::Budget,
                 "budget.release",
@@ -595,8 +601,9 @@ impl AgentRun {
     }
 
     /// Makes one admitted model call and bills it, on success and on a
-    /// failed call that reported usage, before the caller releases the
-    /// call's reservation. Output: the reply, or the step outcome.
+    /// failed call that reported usage, settling `held` with the bill.
+    /// `held` is left for the caller to release when nothing was billed.
+    /// Output: the reply, or the step outcome.
     async fn call_admitted(
         &mut self,
         io: &dyn AgentIo,
@@ -604,6 +611,7 @@ impl AgentRun {
         req: &CompletionRequest,
         stream: bool,
         used: &mut Usage,
+        held: &mut Option<budget::Reservation>,
     ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
@@ -653,7 +661,7 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, priced_failure(handle, req, usage), used)
+                    self.bill(io, priced_failure(handle, req, usage), used, held)
                         .await?;
                 }
                 if e.is_retryable() {
@@ -675,22 +683,27 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, reply.usage, used).await?;
+        self.bill(io, reply.usage, used, held).await?;
         Ok(reply)
     }
 
     /// Adds `usage`, a reply's or a failed call's, already priced by
     /// `priced_reply` or `priced`, to the run, to `used` and to the
-    /// ledger. Output: the failed outcome when the ledger fails.
+    /// ledger, and ends the call's hold `held` in the same ledger step.
+    /// Output: the failed outcome when the ledger fails.
     async fn bill(
         &mut self,
         io: &dyn AgentIo,
         usage: Usage,
         used: &mut Usage,
+        held: &mut Option<budget::Reservation>,
     ) -> Result<(), StepOutcome> {
+        let held = held
+            .take()
+            .expect("a call is billed once, while its hold is live");
         self.usage += usage;
         *used += usage;
-        if let Err(e) = budget::record(&self.limits, io.ledger(), usage).await {
+        if let Err(e) = budget::settle(&self.limits, io.ledger(), held, usage).await {
             return Err(self.fail(format!("usage ledger: {e}")));
         }
         Ok(())

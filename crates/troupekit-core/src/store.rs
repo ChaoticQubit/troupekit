@@ -217,4 +217,16 @@ pub trait UsageLedger: Send + Sync {
         let _ = id;
         Ok(())
     }
+
+    /// Adds `usage` under each of the distinct `keys` and ends the hold
+    /// `id` in one step, so no reader sees the cost both recorded and
+    /// held. An unknown or expired id still records. A ledger that keeps
+    /// holds overrides it so that an error records nothing and keeps the
+    /// hold. Default: `record` per key, then `release`, two steps.
+    async fn settle(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
+        for key in keys {
+            self.record(key, usage).await?;
+        }
+        self.release(id).await
+    }
 }

@@ -212,10 +212,10 @@ static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::ne
 /// recorded, so concurrent runs see it. The hold is the estimate, so a
 /// call that costs more than its estimate can still pass the cap.
 /// A ledger that keeps holds (`UsageLedger::hold`) holds it in the store,
-/// where other ledger values and other processes see it; `release` ends
-/// that hold, and one dropped without `release` lasts until the store
-/// expires it. Any other ledger is held in this process, by ledger value,
-/// and dropping releases it.
+/// where other ledger values and other processes see it; `settle` or
+/// `release` ends that hold, and one dropped without either lasts until
+/// the store expires it. Any other ledger is held in this process, by
+/// ledger value, and dropping releases it.
 #[must_use = "dropping the reservation releases it before the call is recorded"]
 #[derive(Debug)]
 pub(crate) struct Reservation {
@@ -225,10 +225,10 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// Ends the hold: the store's hold when the ledger keeps it, else the
-    /// in-process one, on drop. Call it after the call's cost is recorded,
-    /// so the cost is counted twice for a moment and never zero times.
-    /// Input: the ledger it was admitted on. Output: the store's error.
+    /// Ends the hold without billing: the store's hold when the ledger
+    /// keeps it, else the in-process one, on drop. For a call with a cost
+    /// to record, use `settle` instead. Input: the ledger it was admitted
+    /// on. Output: the store's error.
     pub(crate) async fn release(mut self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
         match self.stored.take() {
             Some(id) => ledger.release(id).await,
@@ -320,8 +320,8 @@ where
 /// is checked and held in this process, one admission per ledger at a
 /// time, so runs that share the ledger value cannot either, and
 /// admissions on other ledgers do not wait. Keep the reservation until
-/// the call's cost is recorded, then `release` it. Output: the
-/// reservation, or the first crossed layer.
+/// the call's cost is known, then `settle` it, or `release` it when there
+/// is nothing to bill. Output: the reservation, or the first crossed layer.
 pub(crate) async fn admit(
     limits: &Limits,
     price: &Price,
@@ -489,6 +489,19 @@ async fn period_crossed(
     Ok(None)
 }
 
+/// The distinct period keys of `limits`, scope first, so scope and user
+/// caps on one key charge it once. Output: zero to two keys.
+fn period_keys(limits: &Limits) -> Vec<&str> {
+    let mut keys: Vec<&str> = [&limits.scope, &limits.user]
+        .into_iter()
+        .flatten()
+        .map(|l| l.key.as_str())
+        .collect();
+    keys.dedup();
+    assert!(keys.len() <= 2);
+    keys
+}
+
 /// Adds one call's `usage` to the ledger under the scope and user keys of
 /// `limits`, when they are set, once per distinct key, so scope and user
 /// caps on one key charge it once. Returns the first ledger failure.
@@ -497,16 +510,48 @@ pub async fn record(
     ledger: &dyn UsageLedger,
     usage: Usage,
 ) -> Result<(), CoreError> {
-    let mut keys: Vec<&str> = [&limits.scope, &limits.user]
-        .into_iter()
-        .flatten()
-        .map(|l| l.key.as_str())
-        .collect();
-    keys.dedup();
-    for key in keys {
+    for key in period_keys(limits) {
         ledger.record(key, usage).await?;
     }
     Ok(())
+}
+
+/// Records one admitted call's `usage` like `record` and ends its hold
+/// `held` as one step, so no admission sees the cost both recorded and
+/// held. A store hold settles in one store operation; on an error the
+/// store records nothing and the hold lasts until it expires. An
+/// in-process hold records and releases inside the ledger's admission
+/// turn. Input: the limits the call was admitted under, the ledger it was
+/// admitted on, the reservation and the usage. Output: the ledger error.
+pub(crate) async fn settle(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+    mut held: Reservation,
+    usage: Usage,
+) -> Result<(), CoreError> {
+    let keys = period_keys(limits);
+    if let Some(id) = held.stored.take() {
+        assert!(
+            !keys.is_empty(),
+            "a store hold is taken only under a period cap"
+        );
+        return ledger.settle(id, &keys, usage).await;
+    }
+    let turn = match held.slots.first() {
+        Some((id, _)) => {
+            assert_eq!(
+                *id,
+                ledger_id(ledger),
+                "settled on the ledger it was admitted on"
+            );
+            Some(Turn::take(*id).await)
+        }
+        None => None,
+    };
+    let recorded = record(limits, ledger, usage).await;
+    drop(held);
+    drop(turn);
+    recorded
 }
 
 #[cfg(test)]
@@ -637,6 +682,7 @@ mod tests {
         totals: HashMap<String, u64>,
         holds: BTreeMap<u64, (Vec<String>, u64)>,
         next: u64,
+        writes: Vec<&'static str>,
     }
 
     /// One handle on a `HoldStore`. Two handles are two ledger values, so
@@ -661,7 +707,19 @@ mod tests {
         }
 
         async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-            *self.0.lock().unwrap().totals.entry(key.into()).or_default() += usage.cost_usd_micros;
+            let mut store = self.0.lock().unwrap();
+            store.writes.push("record");
+            *store.totals.entry(key.into()).or_default() += usage.cost_usd_micros;
+            Ok(())
+        }
+
+        async fn settle(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
+            let mut store = self.0.lock().unwrap();
+            store.writes.push("settle");
+            for key in keys {
+                *store.totals.entry((*key).into()).or_default() += usage.cost_usd_micros;
+            }
+            store.holds.remove(&id);
             Ok(())
         }
 
@@ -687,9 +745,108 @@ mod tests {
         }
 
         async fn release(&self, id: u64) -> Result<(), CoreError> {
-            self.0.lock().unwrap().holds.remove(&id);
+            let mut store = self.0.lock().unwrap();
+            store.writes.push("release");
+            store.holds.remove(&id);
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn a_store_hold_is_billed_and_ended_in_one_store_step() {
+        let store = StoreHandle::default();
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "user:9".into(),
+                max_usd_micros: 150,
+            }),
+            user: Some(PeriodLimit {
+                key: "user:9".into(),
+                max_usd_micros: 150,
+            }),
+            ..Limits::default()
+        };
+        let held = admit(&limits, &PRICE, 0, 100, &store)
+            .await
+            .unwrap()
+            .unwrap();
+        let cost = Usage {
+            cost_usd_micros: 40,
+            ..Usage::default()
+        };
+        settle(&limits, &store, held, cost).await.unwrap();
+        let inner = store.0.lock().unwrap();
+        assert_eq!(
+            inner.writes,
+            ["settle"],
+            "the cost and the hold were written in separate store steps"
+        );
+        assert_eq!(
+            inner.totals["user:9"], 40,
+            "one key for both caps is charged once"
+        );
+        assert_eq!(inner.held("user:9"), 0);
+    }
+
+    /// A ledger whose first `record` writes, signals `recorded` and then
+    /// waits for `resume` before returning, like a store whose write
+    /// commits before its await ends.
+    #[derive(Default)]
+    struct ParkingLedger {
+        inner: InMemoryLedger,
+        parked: std::sync::atomic::AtomicBool,
+        recorded: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl UsageLedger for ParkingLedger {
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            self.inner.period_total(key).await
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            self.inner.record(key, usage).await?;
+            if !self.parked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.recorded.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn no_admission_sees_a_settling_cost_both_recorded_and_held() {
+        use futures_util::FutureExt;
+        let ledger = ParkingLedger::default();
+        let limits = capped("goal:settle", 150);
+        let first = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let cost = Usage {
+            cost_usd_micros: 40,
+            ..Usage::default()
+        };
+        let probe = async {
+            ledger.recorded.notified().await;
+            let mut next = std::pin::pin!(admit(&limits, &PRICE, 0, 100, &ledger));
+            let early = next.as_mut().now_or_never();
+            ledger.resume.notify_one();
+            match early {
+                Some(ran) => Err(ran.unwrap().err()),
+                None => Ok(next.await),
+            }
+        };
+        let (settled, next) = tokio::join!(settle(&limits, &ledger, first, cost), probe);
+        settled.unwrap();
+        let next = next
+            .expect("an admission ran between the record and the release of a settle")
+            .unwrap();
+        assert!(next.is_ok(), "the settled call left room: {next:?}");
+        drop(next);
+        assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 40);
+        assert_eq!(reserved(ledger_id(&ledger), "goal:settle"), 0);
     }
 
     #[tokio::test]

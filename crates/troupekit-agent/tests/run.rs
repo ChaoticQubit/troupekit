@@ -711,6 +711,93 @@ async fn max_turns_counts_model_calls() {
     assert_eq!((s.model.seen().len(), run.model_calls()), (8, 8));
 }
 
+/// A ledger whose first `record` writes, signals `recorded` and then
+/// waits for `resume` before returning, like a store whose write commits
+/// before its await ends.
+#[derive(Default)]
+struct ParkingLedger {
+    inner: InMemoryLedger,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl UsageLedger for ParkingLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_run_pauses_while_another_run_records_its_cost() {
+    use futures_util::FutureExt;
+    let probe = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    let one = troupekit_agent::budget::estimate(&probe.seen.lock().unwrap()[0], &PRICE);
+    let cost = PRICE.cost_usd_micros(&usage(10, 5));
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:settle".into(),
+            max_usd_micros: cost + one + one / 2,
+        }),
+        ..Limits::default()
+    };
+
+    let ledger = Arc::new(ParkingLedger::default());
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe, PRICE);
+    io.ledger = ledger.clone();
+    let mut first = AgentRun::new(&persona(""), ask(), limits.clone(), &io)
+        .await
+        .unwrap();
+    let mut second = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    let (done, next) = tokio::join!(step_to_end(&mut first, &io), async {
+        ledger.recorded.notified().await;
+        let mut next = std::pin::pin!(step_to_end(&mut second, &io));
+        let early = next.as_mut().now_or_never();
+        ledger.resume.notify_one();
+        match early {
+            Some(out) => Err(out),
+            None => Ok(next.await),
+        }
+    });
+    assert_eq!(done, StepOutcome::Done(json!("hi")));
+    let next = next.unwrap_or_else(|out| {
+        panic!("a run admitted between another run's record and release: {out:?}")
+    });
+    assert_eq!(
+        next,
+        StepOutcome::Done(json!("hi")),
+        "a run paused on room the settled call left"
+    );
+    assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 2 * cost);
+}
+
 #[tokio::test]
 async fn budget_pauses_and_resumes() {
     let s = setup(vec![text("hi")], PRICE);

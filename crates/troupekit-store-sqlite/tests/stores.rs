@@ -792,6 +792,65 @@ async fn an_expired_hold_stops_counting() {
 }
 
 #[tokio::test]
+async fn a_settle_records_each_key_once_and_ends_the_hold_in_one_step() {
+    let t = temp();
+    let first = t.open().await;
+    let second = t.open().await;
+    let caps = [("user:5", 1_000), ("team:5", 1_000)];
+    let Hold::Held(id) = first.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    first
+        .settle(id, &["user:5", "team:5"], paid(40))
+        .await
+        .unwrap();
+    for key in ["user:5", "team:5"] {
+        assert_eq!(second.period_total(key).await.unwrap(), 40);
+        assert_eq!(
+            second.held(key).await.unwrap(),
+            0,
+            "the hold outlived its settle"
+        );
+    }
+    first.settle(id, &["user:5"], paid(5)).await.unwrap();
+    assert_eq!(
+        second.period_total("user:5").await.unwrap(),
+        45,
+        "a settle of an ended hold skipped the cost"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_settle_records_nothing_and_keeps_the_hold() {
+    let t = temp();
+    let store = t.open().await;
+    store
+        .record("team:6", paid(u64::try_from(i64::MAX).unwrap()))
+        .await
+        .unwrap();
+    let Hold::Held(id) = store.hold(&[("user:6", 1_000)], 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    assert!(store
+        .settle(id, &["user:6", "team:6"], paid(1))
+        .await
+        .is_err());
+    assert_eq!(
+        store.period_total("user:6").await.unwrap(),
+        0,
+        "a settle that failed on its second key kept the first key's cost"
+    );
+    assert_eq!(
+        store.held("user:6").await.unwrap(),
+        100,
+        "a failed settle freed the hold"
+    );
+    store.settle(id, &["user:6"], paid(1)).await.unwrap();
+    assert_eq!(store.period_total("user:6").await.unwrap(), 1);
+    assert_eq!(store.held("user:6").await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn hold_ms_of_zero_is_refused() {
     let t = temp();
     let err = SqliteStore::builder(&t.path).hold_ms(0).open().await.unwrap_err();
