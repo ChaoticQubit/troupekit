@@ -11,7 +11,7 @@ pub struct FfiUsage {
 
 /// Result of one finished agent run: the answer `text`, the typed
 /// output as JSON text (`output_json`), `usage`, the number of model
-/// calls and the run id text.
+/// calls, the run id text and the run ids of the members it called.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunResult {
@@ -20,6 +20,7 @@ pub struct RunResult {
     pub usage: FfiUsage,
     pub model_calls: u32,
     pub run_id: String,
+    pub member_runs: Vec<String>,
 }
 
 impl RunResult {
@@ -33,6 +34,114 @@ impl RunResult {
             usage: crate::stream::usage_of(outcome.usage()),
             model_calls: outcome.model_calls(),
             run_id: outcome.run_id().to_string(),
+            member_runs: outcome
+                .member_runs()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        }
+    }
+}
+
+/// How a team leader works with its members, as the kit's `TeamMode`:
+/// `Route` picks one member, `Coordinate` delegates, `Collaborate` briefs
+/// all and combines, `Broadcast` briefs all and keeps every answer,
+/// `Tasks` delegates in passes until the leader is done.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FfiTeamMode {
+    Route,
+    #[default]
+    Coordinate,
+    Collaborate,
+    Broadcast,
+    Tasks,
+}
+
+impl From<FfiTeamMode> for troupekit_kit::TeamMode {
+    /// Maps each mode to the kit mode of the same name. Output: the mode.
+    fn from(value: FfiTeamMode) -> Self {
+        match value {
+            FfiTeamMode::Route => troupekit_kit::TeamMode::Route,
+            FfiTeamMode::Coordinate => troupekit_kit::TeamMode::Coordinate,
+            FfiTeamMode::Collaborate => troupekit_kit::TeamMode::Collaborate,
+            FfiTeamMode::Broadcast => troupekit_kit::TeamMode::Broadcast,
+            FfiTeamMode::Tasks => troupekit_kit::TeamMode::Tasks,
+        }
+    }
+}
+
+/// How a join combines what its parallel branches wrote to one key, as
+/// the kit's `Reducer`: a list (`Append`, `Extend`), an object (`Merge`),
+/// a number (`Sum`, `Min`, `Max`) or the last write (`Last`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiReducer {
+    Append,
+    Extend,
+    Merge,
+    Sum,
+    Min,
+    Max,
+    Last,
+}
+
+impl From<FfiReducer> for troupekit_kit::Reducer {
+    /// Maps each reducer to the kit reducer of the same name.
+    /// Output: the reducer.
+    fn from(value: FfiReducer) -> Self {
+        match value {
+            FfiReducer::Append => troupekit_kit::Reducer::Append,
+            FfiReducer::Extend => troupekit_kit::Reducer::Extend,
+            FfiReducer::Merge => troupekit_kit::Reducer::Merge,
+            FfiReducer::Sum => troupekit_kit::Reducer::Sum,
+            FfiReducer::Min => troupekit_kit::Reducer::Min,
+            FfiReducer::Max => troupekit_kit::Reducer::Max,
+            FfiReducer::Last => troupekit_kit::Reducer::Last,
+        }
+    }
+}
+
+/// One kept checkpoint of a run: its run id text, its step (0 is the run
+/// as started) and the saved state as JSON text.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfiCheckpoint {
+    pub run_id: String,
+    pub step: u64,
+    pub state_json: String,
+}
+
+impl FfiCheckpoint {
+    /// Copies a stored checkpoint into a plain record.
+    /// Output: the record.
+    pub(crate) fn from_core(cp: &troupekit_core::store::Checkpoint) -> FfiCheckpoint {
+        FfiCheckpoint {
+            run_id: cp.run_id.to_string(),
+            step: cp.step,
+            state_json: cp.state.to_string(),
+        }
+    }
+}
+
+/// A fork link: run `child` was forked from step `parent_step` of run
+/// `parent`. Run ids are text.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfiForkLink {
+    pub child: String,
+    pub parent: String,
+    pub parent_step: u64,
+}
+
+impl FfiForkLink {
+    /// Copies a stored fork link into a plain record.
+    /// Output: the record.
+    pub(crate) fn from_core(link: &troupekit_core::store::ForkLink) -> FfiForkLink {
+        FfiForkLink {
+            child: link.child().to_string(),
+            parent: link.parent().to_string(),
+            parent_step: link.parent_step(),
         }
     }
 }

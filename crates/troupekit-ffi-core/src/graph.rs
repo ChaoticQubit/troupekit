@@ -1,7 +1,7 @@
 use crate::agent::{parse_run_id, refuse_law, AgentBuilder};
 use crate::error::{ErrorCode, FfiError};
 use crate::host::{guarded, host_tool, trace_categories, trace_sink, HostTool, TraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::records::{FfiReducer, GraphResult, Progress};
 use crate::runtime::{check_input, spawn};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -83,6 +83,47 @@ impl GraphBuilder {
         self.update(|graph| {
             check_input("node id", &id)?;
             Ok(graph.step(id, wrapped?))
+        })
+    }
+
+    /// Fans node `from` out into the parallel branches `to`, which run in
+    /// the same step; each branch is a chain of nodes that ends at one
+    /// `join`. Output: the same builder, for chaining.
+    pub fn parallel(self: &Arc<Self>, from: String, to: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &from)?;
+            check_ids(&to)?;
+            Ok(graph.parallel(from, to))
+        })
+    }
+
+    /// Adds join `id`, which waits for every branch in `from` and then
+    /// continues on its one edge; the next node reads each branch's
+    /// output by node id. Output: the same builder, for chaining.
+    pub fn join(self: &Arc<Self>, id: String, from: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_ids(&from)?;
+            Ok(graph.join(id, from))
+        })
+    }
+
+    /// Adds any-join `id`: the first branch in `from` to arrive goes on
+    /// and the others are dropped. Output: the same builder, for chaining.
+    pub fn join_any(self: &Arc<Self>, id: String, from: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_ids(&from)?;
+            Ok(graph.join_any(id, from))
+        })
+    }
+
+    /// Sets how join `join` combines what its branches wrote.
+    /// Output: the same builder, for chaining.
+    pub fn reducer(self: &Arc<Self>, join: String, reducer: FfiReducer) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &join)?;
+            Ok(graph.reducer(join, reducer.into()))
         })
     }
 
@@ -204,6 +245,12 @@ impl GraphBuilder {
     }
 }
 
+/// Checks every node id in `ids` like any caller string.
+/// Output: the first failed check, or `Ok`.
+fn check_ids(ids: &[String]) -> Result<(), FfiError> {
+    ids.iter().try_for_each(|id| check_input("node id", id))
+}
+
 #[cfg(feature = "sqlite")]
 fn sqlite_storage(graph: Graph, path: String) -> Result<Graph, FfiError> {
     Ok(graph.checkpoints(troupekit_kit::Storage::sqlite(path)))
@@ -222,7 +269,7 @@ fn sqlite_storage(_graph: Graph, _path: String) -> Result<Graph, FfiError> {
 /// Agent nodes report events under their own run ids.
 #[derive(Debug)]
 pub struct GraphHandle {
-    graph: BuiltGraph,
+    pub(crate) graph: BuiltGraph,
 }
 
 impl GraphHandle {

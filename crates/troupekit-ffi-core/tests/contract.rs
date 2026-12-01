@@ -3,12 +3,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_ffi_core::{
-    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, GraphBuilder, HostError,
-    HostHeader, HostHttpRequest, HostModel, HostModelCaps, HostReply, HostRequest, HostTool,
-    HostTransport, HttpSink, TokenSink,
+    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, FfiTeamMode, GraphBuilder,
+    HostError, HostHeader, HostHttpRequest, HostModel, HostModelCaps, HostReply, HostRequest,
+    HostTool, HostTransport, HttpSink, TokenSink,
 };
 
-const CASES: [&str; 26] = [
+const CASES: [&str; 34] = [
     "version_matches_core",
     "missing_model_is_config_error",
     "missing_key_names_env_not_value",
@@ -35,6 +35,14 @@ const CASES: [&str; 26] = [
     "callback_from_worker_thread_no_deadlock",
     "concurrent_runs_on_one_handle",
     "host_request_debug_hides_key",
+    "team_route_picks_one_member",
+    "crew_manager_delegates_to_member",
+    "handoff_answers_from_target",
+    "agent_tool_member_answers",
+    "member_cannot_be_its_leader",
+    "parallel_join_runs_both_branches",
+    "agent_fork_resumes_from_step",
+    "graph_fork_is_listed_in_forks",
 ];
 
 #[test]
@@ -563,7 +571,11 @@ async fn cancel_keeps_checkpoint_and_resumes() {
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(err.run_id.as_deref(), Some(run_id.as_str()));
     assert_eq!(handle.resume(run_id).await.unwrap(), "late");
-    assert_eq!(*gated.calls.lock().unwrap(), 1, "the call in flight is never sent again");
+    assert_eq!(
+        *gated.calls.lock().unwrap(),
+        1,
+        "the call in flight is never sent again"
+    );
 }
 
 const PERSONA: &str = r#"
@@ -911,4 +923,260 @@ fn host_request_debug_hides_key() {
     let text = format!("{request:?}");
     assert!(!text.contains("sk-contract-secret"), "{text}");
     assert!(text.contains("application/json"), "{text}");
+}
+
+fn named(name: &str, model: Arc<Scripted>) -> Arc<AgentBuilder> {
+    AgentBuilder::new(name.into())
+        .instructions("Do the work.".into())
+        .host_model(model)
+}
+
+#[tokio::test]
+async fn team_route_picks_one_member() {
+    let (billing, tech) = (says("Billing here."), says("Replace the screen."));
+    let handle = named("desk", says(r#"{"next":"tech","reason":"broken device"}"#))
+        .members(
+            vec![
+                named("billing", billing.clone()),
+                named("tech", tech.clone()),
+            ],
+            FfiTeamMode::Route,
+        )
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.run("My laptop broke".into()).await.unwrap(),
+        "Replace the screen."
+    );
+    assert!(
+        billing.seen.lock().unwrap().is_empty(),
+        "route runs one member"
+    );
+    assert!(texts_of(&tech).contains("My laptop broke"));
+}
+
+#[tokio::test]
+async fn crew_manager_delegates_to_member() {
+    let tech = says("The cable is loose.");
+    let manager = model(
+        vec![call(
+            "delegate_work",
+            r#"{"coworker": "tech", "task": "check the cable"}"#,
+        )],
+        "Fixed: the cable was loose.",
+    );
+    let handle = named("manager", manager)
+        .manages(vec![named("tech", tech.clone())])
+        .build()
+        .await
+        .unwrap();
+    let text = handle.run("Fix my network".into()).await.unwrap();
+    assert_eq!(text, "Fixed: the cable was loose.");
+    assert!(texts_of(&tech).contains("check the cable"));
+}
+
+#[tokio::test]
+async fn handoff_answers_from_target() {
+    let billing = says(r#"{"next":"end","reason":"done","answer":"Refunded."}"#);
+    let tech = says(r#"{"next":"end","reason":"done","answer":"Replace the screen."}"#);
+    let handle = named(
+        "desk",
+        says(r#"{"next":"tech","reason":"hardware","answer":""}"#),
+    )
+    .handoffs(vec![
+        named("billing", billing.clone()),
+        named("tech", tech.clone()),
+    ])
+    .build()
+    .await
+    .unwrap();
+    assert_eq!(
+        handle.run("My laptop broke".into()).await.unwrap(),
+        "Replace the screen."
+    );
+    assert!(
+        billing.seen.lock().unwrap().is_empty(),
+        "only the target answers"
+    );
+}
+
+#[tokio::test]
+async fn agent_tool_member_answers() {
+    let researcher = says("Rust 1.0 shipped in 2015.");
+    let lead = model(
+        vec![call(
+            "researcher",
+            r#"{"task": "find when Rust 1.0 shipped"}"#,
+        )],
+        "It shipped in 2015.",
+    );
+    let handle = named("lead", lead)
+        .agent_tool(named("researcher", researcher.clone()))
+        .build()
+        .await
+        .unwrap();
+    let result = handle
+        .run_outcome("When did Rust 1.0 ship?".into())
+        .await
+        .unwrap();
+    assert_eq!(result.text, "It shipped in 2015.");
+    assert_eq!(result.member_runs.len(), 1, "{:?}", result.member_runs);
+    assert_eq!(result.member_runs[0].len(), 36);
+    assert!(texts_of(&researcher).contains("find when Rust 1.0 shipped"));
+}
+
+#[tokio::test]
+async fn member_cannot_be_its_leader() {
+    let lead = named("lead", says("hi"));
+    let err = lead
+        .members(vec![lead.clone()], FfiTeamMode::Route)
+        .build()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(err.message.contains("own member"), "{}", err.message);
+}
+
+/// A step tool named after its node: it reads the outputs of the nodes
+/// in `feeds` and combines them with `combine`.
+struct Combine {
+    name: &'static str,
+    feeds: &'static [&'static str],
+    combine: fn(&[String]) -> String,
+}
+
+impl HostTool for Combine {
+    fn name(&self) -> String {
+        self.name.into()
+    }
+
+    fn description(&self) -> String {
+        "Combines the outputs it is fed.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        let properties: serde_json::Map<String, serde_json::Value> = self
+            .feeds
+            .iter()
+            .map(|f| ((*f).to_string(), serde_json::json!({"type": "string"})))
+            .collect();
+        serde_json::json!({"type": "object", "properties": properties, "required": self.feeds})
+            .to_string()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let fed: Vec<String> = self
+            .feeds
+            .iter()
+            .map(|f| args[*f].as_str().unwrap().to_string())
+            .collect();
+        Ok((self.combine)(&fed))
+    }
+}
+
+fn parallel_graph() -> Arc<GraphBuilder> {
+    let writer = named("writer", says("draft"));
+    GraphBuilder::new("fan".into())
+        .agent("writer".into(), writer)
+        .step(
+            "upper".into(),
+            Arc::new(Combine {
+                name: "upper",
+                feeds: &["writer"],
+                combine: |v| v[0].to_uppercase(),
+            }),
+        )
+        .step(
+            "count".into(),
+            Arc::new(Combine {
+                name: "count",
+                feeds: &["writer"],
+                combine: |v| format!("n{}", v[0].chars().count()),
+            }),
+        )
+        .step(
+            "report".into(),
+            Arc::new(Combine {
+                name: "report",
+                feeds: &["upper", "count"],
+                combine: |v| format!("{}:{}", v[0], v[1]),
+            }),
+        )
+        .parallel("writer".into(), vec!["upper".into(), "count".into()])
+        .join("both".into(), vec!["upper".into(), "count".into()])
+        .edge("both".into(), "report".into())
+}
+
+#[tokio::test]
+async fn parallel_join_runs_both_branches() {
+    let handle = parallel_graph().build().await.unwrap();
+    let output = handle.run("go".into()).await.unwrap();
+    assert!(output.contains("DRAFT:n5"), "{output}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn agent_fork_resumes_from_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = agent(says("hello"))
+        .sqlite(sqlite_path(&dir, "runs.db"))
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_outcome("hi".into()).await.unwrap();
+    let history = handle.history(result.run_id.clone()).await.unwrap();
+    assert!(history.len() >= 2, "{}", history.len());
+    assert!(history.iter().all(|cp| cp.run_id == result.run_id));
+    assert!(history.windows(2).all(|w| w[0].step < w[1].step));
+    let child = handle
+        .fork(result.run_id.clone(), history[0].step)
+        .await
+        .unwrap();
+    assert_ne!(child, result.run_id);
+    assert_eq!(handle.resume(child).await.unwrap(), "hello");
+    let missing = handle.fork(result.run_id, 10_000).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::Config);
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn agent_fork_resumes_from_step() {
+    let handle = agent(says("hello")).build().await.unwrap();
+    let result = handle.run_outcome("hi".into()).await.unwrap();
+    let err = handle.fork(result.run_id, 0).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Config);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn graph_fork_is_listed_in_forks() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = parallel_graph()
+        .sqlite(sqlite_path(&dir, "graph.db"))
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let history = handle.history(result.run_id.clone()).await.unwrap();
+    assert!(history.len() >= 2, "{}", history.len());
+    let step = history[0].step;
+    let child = handle.fork(result.run_id.clone(), step).await.unwrap();
+    let links = handle.forks(result.run_id.clone()).await.unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].child, child);
+    assert_eq!(links[0].parent, result.run_id);
+    assert_eq!(links[0].parent_step, step);
+    let replayed = handle.resume(child).await.unwrap();
+    assert!(replayed.contains("DRAFT:n5"), "{replayed}");
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn graph_fork_is_listed_in_forks() {
+    let handle = parallel_graph().build().await.unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let links = handle.forks(result.run_id).await.unwrap();
+    assert!(links.is_empty());
 }

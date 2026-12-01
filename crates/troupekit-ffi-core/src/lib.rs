@@ -1,6 +1,7 @@
 mod agent;
 mod error;
 mod graph;
+mod history;
 mod host;
 mod host_model;
 #[cfg(test)]
@@ -15,6 +16,7 @@ mod runtime;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod team;
 
 pub use agent::{AgentBuilder, AgentHandle};
 pub use error::{ErrorCode, FfiError};
@@ -25,8 +27,9 @@ pub use host::{
     EventListener, HostModel, HostTool, HostTransport, HttpSink, TokenSink, TraceListener,
 };
 pub use records::{
-    FfiEvent, FfiEventKind, FfiPause, FfiUsage, GraphResult, HostError, HostHeader,
-    HostHttpRequest, HostMessage, HostModelCaps, HostReply, HostRequest, Progress, RunResult,
+    FfiCheckpoint, FfiEvent, FfiEventKind, FfiForkLink, FfiPause, FfiReducer, FfiTeamMode,
+    FfiUsage, GraphResult, HostError, HostHeader, HostHttpRequest, HostMessage, HostModelCaps,
+    HostReply, HostRequest, Progress, RunResult,
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
