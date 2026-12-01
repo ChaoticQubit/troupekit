@@ -290,6 +290,55 @@ async fn continue_from_message() {
     assert!(config_message(err).contains("at most one message"));
 }
 
+#[tokio::test]
+async fn continue_from_and_fork_refuse_another_agents_run() {
+    let store = Arc::new(InMemCheckpoints::with_history());
+    let built = durable_calc(store.clone()).build().await.unwrap();
+    let out = built.run_with("Add 2 and 40").await.unwrap();
+    let other = Agent::new("other")
+        .instructions("Add.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(crate::common::add_tool())
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let err = other
+        .continue_from(out.run_id(), 3, "And again?")
+        .await
+        .unwrap_err();
+    assert!(config_message(err).contains("started by agent `calc`"));
+    let first = built.history(out.run_id()).await.unwrap()[0].step;
+    let err = other.fork(out.run_id(), first).await.unwrap_err();
+    assert!(config_message(err).contains("started by agent `calc`"));
+    assert!(store.forks(out.run_id()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn continue_from_keeps_the_persona_budget() {
+    let store = Arc::new(InMemCheckpoints::with_history());
+    let built = durable_calc(store.clone()).build().await.unwrap();
+    let out = built.run_with("Add 2 and 40").await.unwrap();
+    let capped = Agent::from_toml(
+        "name = \"calc\"\ndisplay_name = \"Calc\"\nrole = \"Adds.\"\ngoal = \"A sum.\"\ninstructions = \"Add.\"\nmodel = \"fake/m\"\ntools = [\"add\"]\nbudget = { call_usd = 0.05, run_usd = 0.5 }\n",
+    )
+    .model_client(calc_model())
+    .tool(crate::common::add_tool())
+    .checkpoints(Storage::custom(store.clone()))
+    .build()
+    .await
+    .unwrap();
+    let next = capped
+        .continue_from(out.run_id(), 3, "And again?")
+        .await
+        .unwrap();
+    let cp = store.latest(next.run_id()).await.unwrap().unwrap();
+    let run = troupekit_agent::AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(run.limits().run, Some(500_000));
+    assert_eq!(run.limits().call, Some(50_000));
+}
+
 fn counted_echo(count: Arc<AtomicUsize>) -> Arc<dyn Model> {
     Arc::new(FnModel::new("fake/m", move |req| {
         count.fetch_add(1, Ordering::SeqCst);

@@ -4,7 +4,8 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{
-    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, JobState, Lease,
+    MemoryLog,
 };
 
 /// One tenant's side of a `Router::Directory` store. Every run saved
@@ -248,5 +249,14 @@ impl JobQueue for TenantView {
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
         self.own(lease.run_id).await?;
         self.store.reschedule(lease, due_ms).await
+    }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        self.own(run_id).await?;
+        self.store.claim(run_id, lease_ms).await
     }
 }
