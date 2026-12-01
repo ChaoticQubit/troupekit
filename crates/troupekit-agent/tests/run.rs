@@ -2282,9 +2282,9 @@ async fn a_settle_cancelled_after_the_ledger_wrote_records_the_cost_once() {
 
 /// A ledger that refuses every record while `down` is set.
 #[derive(Default)]
-struct DownLedger {
-    inner: troupekit_agent::InMemoryLedger,
-    down: std::sync::atomic::AtomicBool,
+pub(crate) struct DownLedger {
+    pub(crate) inner: troupekit_agent::InMemoryLedger,
+    pub(crate) down: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]

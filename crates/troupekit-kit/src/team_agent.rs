@@ -1,14 +1,17 @@
 use crate::agent::Agent;
 use crate::built::{describe, member_settings, BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
+use crate::graph::{keep_run, KitIo};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use toml::Value as Toml;
 use troupekit_agent::delegate::{AgentTool, DelegateSettings, DelegationTools};
-use troupekit_agent::{AgentIo, EvalFn, MemorySource, PersonaLoader, SimpleIo, UsageLedger};
+use troupekit_agent::{
+    AgentIo, EvalFn, InMemoryLedger, MemorySource, PersonaLoader, SimpleIo, UsageLedger,
+};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
@@ -111,8 +114,11 @@ impl Members {
 impl Agent {
     /// Adds `member` as a tool named after it. The model sends `{task,
     /// context?}`; the member runs to its end inside the call, with its own
-    /// model, tools, limits and ledger, and its answer comes back fenced as
-    /// untrusted text. Transient member failures come back as a tool error.
+    /// model, tools and limits plus the leader's scope and user period
+    /// limits, and its answer comes back fenced as untrusted text. A member
+    /// with no ledger writes the leader's; one with another ledger is
+    /// refused while the leader has period limits. Transient member
+    /// failures come back as a tool error.
     pub fn agent_tool(mut self, member: Agent) -> Self {
         self.members.agent_tools.push(member);
         self
@@ -162,6 +168,12 @@ impl Agent {
     pub(crate) async fn attach_members(mut self) -> Result<Agent, KitError> {
         let members = std::mem::take(&mut self.members);
         let leader = self.name().to_string();
+        let shared = self
+            .ledger
+            .clone()
+            .or_else(|| self.leader_ledger.clone())
+            .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
+        self.leader_ledger = Some(shared.clone());
         assert!(
             members.has_tools(),
             "attach runs only for an agent with tool members"
@@ -176,14 +188,14 @@ impl Agent {
         }
         let mut names = Vec::new();
         for member in members.agent_tools {
-            let built = build_member(member, members.nest, &leader).await?;
+            let built = build_member(member, members.nest, &leader, &shared).await?;
             names.push(built.persona().name.clone());
             self = self.tool_arc(built.agent_tool().clone());
         }
         if members.delegating {
             let mut coworkers = Vec::with_capacity(members.delegates.len());
             for member in members.delegates {
-                let built = build_member(member, members.nest, &leader).await?;
+                let built = build_member(member, members.nest, &leader, &shared).await?;
                 let persona = built.persona();
                 let settings = member_settings(built.limits(), built.store());
                 let tool = AgentTool::new(
@@ -214,8 +226,20 @@ impl Agent {
     }
 }
 
-async fn build_member(mut member: Agent, nest: u32, leader: &str) -> Result<BuiltAgent, KitError> {
+/// Builds tool member `member` of leader `leader` at depth `nest + 1`.
+/// A member that sets no ledger writes `shared`, the leader's, so the
+/// leader's period limits hold for it. Fails like `Agent::build`, or for a
+/// member that leads a team or has memory or knowledge.
+async fn build_member(
+    mut member: Agent,
+    nest: u32,
+    leader: &str,
+    shared: &Arc<dyn UsageLedger>,
+) -> Result<BuiltAgent, KitError> {
     member.members.nest = nest + 1;
+    if member.ledger.is_none() {
+        member.leader_ledger = Some(shared.clone());
+    }
     let built = Box::pin(member.build()).await?;
     if built.is_team() {
         let m = format!(
@@ -273,7 +297,7 @@ const RETRY_WAIT_MAX_MS: i64 = 30_000;
 /// `build`, shared by every run.
 pub(crate) struct TeamFlow {
     flow: Flow,
-    io: SimpleGraphIo,
+    io: KitIo,
     pub(crate) route_ledger: Arc<dyn UsageLedger>,
     answer: &'static str,
     tasks: bool,
@@ -329,7 +353,8 @@ impl Agent {
         let mut all: Vec<&Agent> = vec![&self];
         all.extend(members.iter());
         let route_ledger = leader.route_ledger().clone();
-        let io = team_io(&name, &all, &leader, &route_ledger)?;
+        let base = team_io(&name, &all, &leader, &route_ledger)?;
+        let io = KitIo::new(base, BTreeMap::new(), leader.store().cloned());
         let retries = self.retries_set.then_some(self.retries);
         let flow = team_flow(&format!("agent:{name}"), &text, retries)?;
         let probe = input_state("build check");
@@ -518,8 +543,9 @@ impl TeamFlow {
     }
 
     /// Continues team run `run_id` from its latest checkpoint in `store`
-    /// and returns the answer. Fails when the checkpoint is not a run of
-    /// this team's flow.
+    /// under the stricter of its saved limits and the agent's current ones,
+    /// the limits a new team run starts with, and returns the answer. Fails when the
+    /// checkpoint is not a run of this team's flow.
     pub(crate) async fn resume(
         &self,
         agent: &BuiltAgent,
@@ -532,6 +558,7 @@ impl TeamFlow {
                 format!("run {run_id} was not started by this team; resume it with its own agent");
             return Err(KitError::config(&agent.persona().name, m));
         }
+        run.tighten(agent.limits());
         let input = run
             .state()
             .get("input")
@@ -558,14 +585,14 @@ impl TeamFlow {
         let cap = 2 * u64::from(workflow.max_steps) + u64::from(workflow.max_retries) + 8;
         for _ in 0..cap {
             let before = run.steps();
-            let outcome = run.step(&self.io).await;
+            let outcome = run.step_durable(&self.io, store).await?;
             if run.steps() != before {
-                store.save(run.checkpoint()).await?;
+                keep_run(store, run).await?;
             }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    let wait = at_ms.saturating_sub(self.io.agent.clock().now_ms());
+                    let wait = at_ms.saturating_sub(self.io.base.agent.clock().now_ms());
                     let wait = u64::try_from(wait.clamp(0, RETRY_WAIT_MAX_MS)).expect("clamped");
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                 }

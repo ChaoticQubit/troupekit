@@ -145,6 +145,16 @@ impl FlowTable {
         self.head.insert("max_steps".into(), Value::Integer(steps));
     }
 
+    /// Sets the flow's `max_gotos`, the most goto moves a run takes.
+    /// `moves` must be 1 to 10 000, the range `Flow::parse` accepts.
+    pub(crate) fn max_gotos(&mut self, moves: i64) {
+        assert!(
+            (1..=10_000).contains(&moves),
+            "max_gotos fits the flow range"
+        );
+        self.head.insert("max_gotos".into(), Value::Integer(moves));
+    }
+
     /// Declares state key `key` of type `ty` for pattern field `field`.
     /// Returns an error naming the field for a key already declared,
     /// including the reserved `input` and `output`.

@@ -255,7 +255,7 @@ impl AgentRun {
     /// Replaces the id of a run that has not stepped yet, such as a member
     /// run whose id is derived from the call that started it.
     /// Returns the run.
-    pub(crate) fn with_run_id(mut self, run_id: RunId) -> AgentRun {
+    pub fn with_run_id(mut self, run_id: RunId) -> AgentRun {
         assert_eq!(self.steps, 0, "only a fresh run takes a new id");
         assert_eq!(self.seq, 0, "only a run without events takes a new id");
         self.run_id = run_id;
@@ -339,14 +339,6 @@ impl AgentRun {
     /// A member tool reports these when it shares its caller's ledger.
     pub(crate) fn period_keys(&self) -> Vec<String> {
         budget::period_keys(&self.limits)
-    }
-
-    /// Tightens the run cap to at most `max`, such as a restored member
-    /// run under a caller with less budget left. Never loosens the cap.
-    /// Returns nothing; the next model call checks the new cap.
-    pub(crate) fn cap_run(&mut self, max: u64) {
-        self.limits.run = Some(self.limits.run.map_or(max, |r| r.min(max)));
-        assert!(self.limits.run <= Some(max), "the cap only tightens");
     }
 
     /// Returns the run and step this run was forked from, if any.
@@ -437,6 +429,17 @@ impl AgentRun {
         }
         self.steps += 1;
         self.settle(io).await
+    }
+
+    /// Returns the period keys this run still owes a recorded cost under,
+    /// without repeats. A member run reports only its other keys as
+    /// recorded, so its caller records these itself.
+    pub(crate) fn owed_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.unrecorded.iter().map(|(k, _, _)| k.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.is_empty(), !self.owes());
+        keys
     }
 
     /// Returns the run's id.
@@ -986,6 +989,8 @@ impl AgentRun {
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
+        let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());
+        let (scope, user) = (&scope, &user);
         for c in calls {
             self.emit(
                 io,
@@ -1000,7 +1005,8 @@ impl AgentRun {
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
-                .with_ledger(ledger, keys.clone());
+                .with_ledger(ledger, keys.clone())
+                .with_periods(scope.clone(), user.clone());
             async move {
                 let mut span = trace_span!(
                     Trace::Tools,

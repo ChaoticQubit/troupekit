@@ -27,6 +27,7 @@ const MAX_ITEMS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
 const DEFAULT_CONCURRENCY: u32 = 8;
 const CONCURRENCY_RANGE: std::ops::RangeInclusive<i64> = 1..=256;
 const MAX_LIST: usize = 256;
+const MAX_GOTOS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,7 @@ pub(crate) struct FlowFile {
     start: String,
     max_steps: Option<i64>,
     max_retries: Option<i64>,
+    max_gotos: Option<i64>,
     #[serde(default)]
     state: toml::Table,
     untracked: Option<Vec<String>>,
@@ -112,6 +114,7 @@ impl FlowFile {
     /// Any flow key, node kind or node field makes it false.
     pub(crate) fn is_workflow_file(&self) -> bool {
         self.untracked.is_none()
+            && self.max_gotos.is_none()
             && self.reducers.is_none()
             && self.budget.is_none()
             && !self.nodes.iter().any(NodeFile::uses_flow_fields)
@@ -172,6 +175,10 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         let id = n.id.clone();
         specs.push(spec(n, state).map_err(|(f, m)| err((format!("nodes.{id}.{f}"), m)))?);
     }
+    let max_gotos = match raw.max_gotos {
+        None => None,
+        Some(n) => Some(ranged(Some(n), MAX_GOTOS_RANGE, 0, "max_gotos").map_err(err)?),
+    };
     let reducers = reducers(raw.reducers.unwrap_or_default(), state).map_err(err)?;
     let untracked = untracked(raw.untracked.unwrap_or_default(), state).map_err(err)?;
     let budget_split = budget(raw.budget).map_err(err)?;
@@ -197,7 +204,8 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         untracked,
         budget_split,
         nested,
-    ))
+    )
+    .with_max_gotos(max_gotos))
 }
 
 /// Checks the parts of a stored flow again, as a checkpoint or a parent

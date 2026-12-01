@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit::{Agent, AsTool, KitError, Storage, TeamMode, Tool, ToolContext};
-use troupekit_agent::Limits;
-use troupekit_core::error::{ProviderError, ProviderErrorKind};
+use troupekit_agent::{Limits, PeriodLimit};
+use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_graph::testing::{text_reply, FnModel};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 
@@ -479,6 +479,115 @@ async fn handoffs_in_one_line() {
     );
 }
 
+/// A store that keeps everything in `inner` and records which runs it
+/// saved and how many branch writes it kept.
+struct Recording {
+    inner: InMemCheckpoints,
+    runs: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
+    branch_saves: AtomicUsize,
+}
+
+impl Recording {
+    fn new() -> Arc<Recording> {
+        Arc::new(Recording {
+            inner: InMemCheckpoints::with_history(),
+            runs: std::sync::Mutex::default(),
+            branch_saves: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CheckpointStore for Recording {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.runs.lock().unwrap().insert(cp.run_id);
+        self.inner.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.latest(run_id).await
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.inner.history(run_id).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.branch_saves.fetch_add(1, Ordering::SeqCst);
+        self.inner.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.inner.drop_branch_writes(run_id, below).await
+    }
+}
+
+#[tokio::test]
+async fn a_broadcast_team_keeps_each_finished_member_before_the_step_ends() {
+    let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let store = Recording::new();
+    let built = team_agent("lead", echo_model())
+        .checkpoints(Storage::custom(store.clone()))
+        .members(
+            [
+                team_agent("billing", counted_echo(a.clone())),
+                team_agent("tech", counted_echo(b.clone())),
+            ],
+            TeamMode::Broadcast,
+        )
+        .build()
+        .await
+        .unwrap();
+    built.run_with("Refund my order").await.unwrap();
+    assert_eq!((a.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (1, 1));
+    assert!(
+        store.branch_saves.load(Ordering::SeqCst) >= 2,
+        "each parallel member's result is kept, so a crash never pays for it again"
+    );
+}
+
+#[tokio::test]
+async fn a_coordinate_team_checkpoints_its_delegated_member_in_the_team_store() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let store = Recording::new();
+    let built = team_agent("manager", delegate_then_answer())
+        .checkpoints(Storage::custom(store.clone()))
+        .members(
+            [team_agent("tech", counted_echo(tech.clone()))],
+            TeamMode::Coordinate,
+        )
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("Fix my network").await.unwrap();
+    assert_eq!(tech.load(Ordering::SeqCst), 1);
+    let runs = store.runs.lock().unwrap().clone();
+    assert!(runs.contains(&out.run_id()), "{runs:?}");
+    assert!(
+        runs.iter().any(|r| *r != out.run_id()),
+        "the member's run checkpoints to the team store, so it resumes after a restart: {runs:?}"
+    );
+}
+
+#[tokio::test]
+async fn stream_refuses_a_team_agent_instead_of_running_its_leader_alone() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let lead = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", counted_echo(lead.clone()))
+        .manages([team_agent("tech", counted_echo(tech.clone()))])
+        .build()
+        .await
+        .unwrap();
+    let err = built.stream("Fix my network").await.unwrap_err();
+    assert!(team_config(err).contains("team agent"));
+    assert_eq!(lead.load(Ordering::SeqCst), 0, "the leader never ran alone");
+    assert_eq!(tech.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn manages_runs_hierarchical_crew() {
     let tech = Arc::new(AtomicUsize::new(0));
@@ -729,6 +838,65 @@ async fn team_usage_includes_member_spend() {
     );
 }
 
+fn user_cap(max_usd_micros: u64) -> Limits {
+    Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros,
+        }),
+        ..Limits::default()
+    }
+}
+
+fn costly_member(count: Arc<AtomicUsize>) -> Agent {
+    team_agent("tech", counted_echo(count))
+        .role("A technician.")
+        .goal("Fix it.")
+        .price(PAID)
+        .max_tokens(8192)
+}
+
+#[tokio::test]
+async fn a_tool_member_without_limits_stays_within_the_leader_user_cap() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("lead", call_then_answer("tech", json!({"task": "fix it"})))
+        .price(PAID)
+        .limits(user_cap(12_000))
+        .agent_tool(costly_member(tech.clone()))
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(
+        tech.load(Ordering::SeqCst),
+        0,
+        "the member estimate is above what the user has left"
+    );
+    assert!(out.text().contains("paused"), "{}", out.text());
+    assert!(out.text().contains("user"), "{}", out.text());
+    assert!(out.usage().cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn a_managed_member_stays_within_the_manager_user_cap() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(user_cap(12_000))
+        .manages([costly_member(tech.clone())])
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("The cable is loose").await.unwrap();
+    assert_eq!(
+        tech.load(Ordering::SeqCst),
+        0,
+        "the member estimate is above what the user has left"
+    );
+    assert!(out.text().contains("paused"), "{}", out.text());
+    assert!(out.usage().cost_usd_micros <= 12_000);
+}
+
 #[tokio::test]
 async fn private_leader_refuses_a_member_that_is_not_private() {
     let echo0 = || counted_echo(Arc::new(AtomicUsize::new(0)));
@@ -762,5 +930,78 @@ async fn private_leader_refuses_a_built_agent_tool_that_is_not_private() {
     assert!(
         message.contains("cannot use network tool `greeter`"),
         "{message}"
+    );
+}
+
+struct SavesThenFails {
+    inner: InMemCheckpoints,
+    left: std::sync::Mutex<usize>,
+    run: std::sync::Mutex<Option<RunId>>,
+}
+
+#[async_trait::async_trait]
+impl CheckpointStore for SavesThenFails {
+    async fn save(
+        &self,
+        cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.run.lock().unwrap().get_or_insert(cp.run_id);
+        {
+            let mut left = self.left.lock().unwrap();
+            if *left == 0 {
+                return Err(troupekit_core::error::CoreError::InvalidMessage(
+                    "disk full".into(),
+                ));
+            }
+            *left -= 1;
+        }
+        self.inner.save(cp).await
+    }
+
+    async fn latest(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.inner.latest(run_id).await
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_crew_takes_the_agent_s_current_limits() {
+    let store = Arc::new(SavesThenFails {
+        inner: InMemCheckpoints::default(),
+        left: std::sync::Mutex::new(1),
+        run: std::sync::Mutex::new(None),
+    });
+    let tech = Arc::new(AtomicUsize::new(0));
+    let crew = |limits: Limits| {
+        team_agent("manager", delegate_then_answer())
+            .checkpoints(Storage::custom(store.clone()))
+            .limits(limits)
+            .manages([team_agent("tech", counted_echo(tech.clone()))])
+    };
+    let first = crew(Limits::default()).build().await.unwrap();
+    first
+        .run_with("Fix my network")
+        .await
+        .expect_err("the second checkpoint save fails");
+    let run_id = store
+        .run
+        .lock()
+        .unwrap()
+        .expect("the run saved a checkpoint");
+    *store.left.lock().unwrap() = usize::MAX;
+    let lowered = Limits {
+        run: Some(1),
+        ..Limits::default()
+    };
+    let second = crew(lowered).build().await.unwrap();
+    let err = second
+        .resume(run_id)
+        .await
+        .expect_err("a run cap of one micro stops the resumed crew");
+    assert!(
+        matches!(err, KitError::Paused { .. }),
+        "the lowered cap pauses the run: {err:?}"
     );
 }

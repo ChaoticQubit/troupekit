@@ -176,7 +176,7 @@ fn priced(
         .transport(transport)
         .limits(limits)
         .max_tokens(max_tokens)
-        .max_turns(1)
+        .max_turns(2)
 }
 
 /// Runs `prompts` in order on one built agent and checks that what the

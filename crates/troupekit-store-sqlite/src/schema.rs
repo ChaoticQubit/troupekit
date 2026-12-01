@@ -161,7 +161,8 @@ ALTER TABLE vector_index ADD COLUMN embedder TEXT CHECK (embedder IS NULL OR len
 
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
-/// appended at the end.
+/// appended at the end. Step 3 is the step v0.4.1 released; 0.5's steps
+/// follow it, so a file opened by 0.4.1 gets every 0.5 table.
 pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5];
 
 /// What the header of a store file says before any migration.
@@ -262,6 +263,62 @@ mod tests {
             .unwrap();
         let rows = stmt.query_map([], |row| row.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
+    }
+
+    /// Step 3 exactly as v0.4.1 released it. A file 0.4.1 opened is at
+    /// version 3 with these tables.
+    const RELEASED_0_4_1_STEP_3: &str = "
+CREATE TABLE usage_hold (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  expires_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX usage_hold_expiry ON usage_hold (expires_at_ms);
+
+CREATE TABLE usage_hold_key (
+  hold INTEGER NOT NULL,
+  ledger_key TEXT NOT NULL,
+  PRIMARY KEY (ledger_key, hold)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
+";
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY name")
+            .unwrap();
+        let rows = stmt.query_map([table], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn step_3_is_the_step_0_4_1_released() {
+        assert_eq!(STEPS[2], RELEASED_0_4_1_STEP_3);
+    }
+
+    #[test]
+    fn a_file_0_4_1_opened_gets_every_later_table() {
+        let mut conn = memory();
+        assert_eq!(
+            migrate(&mut conn, &[STEP_1, STEP_2, RELEASED_0_4_1_STEP_3]).unwrap(),
+            3
+        );
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let names = tables(&conn);
+        for table in ["usage_hold", "usage_hold_key", "branch_write", "run_fork"] {
+            assert!(
+                names.iter().any(|n| n == table),
+                "{table} missing: {names:?}"
+            );
+        }
+        assert!(
+            columns(&conn, "vector_index")
+                .iter()
+                .any(|c| c == "embedder"),
+            "vector_index.embedder missing"
+        );
     }
 
     #[test]
@@ -369,16 +426,17 @@ mod tests {
     fn newer_file_is_refused_with_both_versions() {
         let mut conn = memory();
         migrate(&mut conn, STEPS).unwrap();
-        conn.pragma_update(None, "user_version", 5).unwrap();
+        let newer = crate::SCHEMA_VERSION + 1;
+        conn.pragma_update(None, "user_version", newer).unwrap();
         let err = migrate(&mut conn, STEPS).unwrap_err();
         assert_eq!(
             err,
             CoreError::Store(format!(
-                "store is version 5, this troupekit reads up to {}",
+                "store is version {newer}, this troupekit reads up to {}",
                 crate::SCHEMA_VERSION
             ))
         );
-        assert_eq!(read_header(&conn).unwrap().user_version, 5);
+        assert_eq!(read_header(&conn).unwrap().user_version, newer);
     }
 
     #[test]

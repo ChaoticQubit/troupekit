@@ -6,18 +6,9 @@ use std::sync::{Arc, Mutex};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
+pub use troupekit_core::store::PeriodLimit;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
 use troupekit_trace::{content, trace_span, Trace};
-
-/// A spend limit for one period, such as a goal's or a user's month.
-/// `key` names the ledger total (for example `goal:42`); the ledger decides
-/// what the period is. Amounts are millionths of a US dollar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeriodLimit {
-    pub key: String,
-    pub max_usd_micros: u64,
-}
 
 /// The layered limits a run checks before every model call: one call,
 /// the whole run, the scope's period and the user's period. `None` is no

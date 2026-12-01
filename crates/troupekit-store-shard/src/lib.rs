@@ -473,7 +473,7 @@ impl Sharded {
     /// shard, before the run's first write. Assigning the same tenant again
     /// is a no-op. Output: `Ok`, or `CoreError::Store` under `Router::Hash`,
     /// for an unknown tenant, for a run already given another tenant, or
-    /// for a run that already has a checkpoint on another shard.
+    /// for a run that already has a checkpoint, on any tenant's shard.
     pub async fn assign(&self, run_id: RunId, tenant: &str) -> Result<(), CoreError> {
         let Route::Directory {
             default, tenants, ..
@@ -482,11 +482,13 @@ impl Sharded {
             return Err(CoreError::Store("the hash router has no tenants".into()));
         };
         check_name("tenant id", tenant)?;
-        let index = *tenants.get(tenant).ok_or_else(|| {
-            CoreError::Store(format!("tenant `{tenant}` is not in the directory"))
-        })?;
+        if !tenants.contains_key(tenant) {
+            return Err(CoreError::Store(format!(
+                "tenant `{tenant}` is not in the directory"
+            )));
+        }
         let home = self.shard(*default).await?;
-        if index != *default && home.checkpoints.latest(run_id).await?.is_some() {
+        if home.checkpoints.latest(run_id).await?.is_some() {
             return Err(CoreError::Store(format!(
                 "run {run_id} already has a checkpoint on the default shard; assign a tenant before the first save"
             )));

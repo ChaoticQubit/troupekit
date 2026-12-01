@@ -305,10 +305,7 @@ impl Graph {
         agent_io.ledger = ledger;
         let agent_io: Arc<dyn AgentIo> = Arc::new(agent_io);
         let loader = PersonaLoader::new(vec![Arc::new(MemorySource::new("graph", files))]);
-        let io = KitIo {
-            base: SimpleGraphIo::new(agent_io, loader),
-            flows,
-        };
+        let io = KitIo::new(SimpleGraphIo::new(agent_io, loader), flows, opened.clone());
         start(
             &workflow,
             flow.as_ref(),
@@ -806,12 +803,42 @@ impl Graph {
     }
 }
 
-/// The graph io of a built graph: the simple io its nodes run on, and the
+/// The graph io of a built graph: the simple io its nodes run on, the
 /// flows of its subgraphs by name, which the engine loads for subflow
-/// nodes. Every other call goes to the simple io unchanged.
+/// nodes, and the durable store delegated members checkpoint to, so a
+/// member resumes after a restart instead of paying again. Every other
+/// call goes to the simple io unchanged.
 pub(crate) struct KitIo {
     pub(crate) base: SimpleGraphIo,
     flows: BTreeMap<String, Flow>,
+    store: Option<Arc<dyn CheckpointStore>>,
+}
+
+impl KitIo {
+    /// Builds the io over `base`, the subflows `flows` and the durable
+    /// `store`, `None` when the graph or team keeps no durable runs.
+    /// Output: the io.
+    pub(crate) fn new(
+        base: SimpleGraphIo,
+        flows: BTreeMap<String, Flow>,
+        store: Option<Arc<dyn CheckpointStore>>,
+    ) -> KitIo {
+        KitIo { base, flows, store }
+    }
+}
+
+/// Saves `run`'s checkpoint to `store`, then drops the branch writes
+/// below the lowest step the saved run still reads, and the writes of the
+/// child runs it settles. Input: a run between steps. Output: the error.
+pub(crate) async fn keep_run(store: &dyn CheckpointStore, run: &GraphRun) -> Result<(), KitError> {
+    store.save(run.checkpoint()).await?;
+    let _dropped = store
+        .drop_branch_writes(run.run_id(), run.kept_writes_from())
+        .await?;
+    for (child, below) in run.child_writes() {
+        let _dropped = store.drop_branch_writes(child, below).await?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -833,7 +860,7 @@ impl GraphIo for KitIo {
     }
 
     fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
-        self.base.checkpoints()
+        self.store.clone().or_else(|| self.base.checkpoints())
     }
 
     fn allow_model(&self, node: &str, persona: &Persona, selector: &str) -> Result<(), String> {
@@ -1099,15 +1126,7 @@ impl BuiltGraph {
     /// a kept branch result, and the writes of its child runs the saved
     /// state settles. Returns the store error.
     pub(crate) async fn keep(&self, run: &GraphRun) -> Result<(), KitError> {
-        let store = &self.inner.store;
-        store.save(run.checkpoint()).await?;
-        let _dropped = store
-            .drop_branch_writes(run.run_id(), run.kept_writes_from())
-            .await?;
-        for (child, below) in run.child_writes() {
-            let _dropped = store.drop_branch_writes(child, below).await?;
-        }
-        Ok(())
+        keep_run(self.inner.store.as_ref(), run).await
     }
 
     /// Returns the validated workflow this graph runs: for a chain, built

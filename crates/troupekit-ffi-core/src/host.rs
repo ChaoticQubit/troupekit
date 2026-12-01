@@ -314,7 +314,7 @@ impl HttpSink {
         };
         if over {
             let _ = sender.blocking_send(Err(HttpError::new(
-                HttpErrorKind::Decode,
+                HttpErrorKind::Rejected,
                 "host transport reply is over the reply cap",
             )));
             return false;

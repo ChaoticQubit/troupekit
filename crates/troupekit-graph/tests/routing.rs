@@ -320,6 +320,84 @@ async fn delegate_node_calls_member_and_gets_fenced_answer() {
 }
 
 #[tokio::test]
+async fn a_delegated_member_is_admitted_against_the_graph_user_cap() {
+    let pricey = Price {
+        output_usd_micros_per_mtok: 2_000_000_000,
+        ..PRICE
+    };
+    let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
+    let agent = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", leader_model(), PRICE)
+        .with_model("fake/h", helper.clone(), pricey);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [
+            ("writer.toml".to_string(), WRITER.to_string()),
+            ("helper.toml".to_string(), HELPER.to_string()),
+        ],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = Flow::parse("test/r.toml", &delegate_flow()).unwrap();
+    let mut graph = GraphRun::start(flow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    drive(&mut graph, &io).await;
+    assert_eq!(
+        helper.calls(),
+        0,
+        "the member's worst case passes the user cap, so it is never called"
+    );
+}
+
+#[tokio::test]
+async fn an_admitted_member_s_spend_is_recorded_once_under_the_user_key() {
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
+    let mut agent = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", leader_model(), PRICE)
+        .with_model("fake/h", helper.clone(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [
+            ("writer.toml".to_string(), WRITER.to_string()),
+            ("helper.toml".to_string(), HELPER.to_string()),
+        ],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 100_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = Flow::parse("test/r.toml", &delegate_flow()).unwrap();
+    let mut graph = GraphRun::start(flow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut graph, &io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(helper.calls(), 1);
+    let total = graph.usage().cost_usd_micros;
+    assert!(total > 0);
+    assert_eq!(
+        ledger.usage("user:u").cost_usd_micros,
+        total,
+        "the member records its spend and the leader skips that key"
+    );
+}
+
+#[tokio::test]
 async fn member_events_stream_through_graph_sink() {
     let d = delegating_io();
     let flow = Flow::parse("test/r.toml", &delegate_flow()).unwrap();
@@ -643,6 +721,78 @@ mod fields {
             )
             .is_ok(),
             "goto fields can be set"
+        );
+    }
+
+    /// Two goto agents that can hand to each other or end, capped at
+    /// `max_gotos = 3` moves.
+    const BOUNCE: &str = "name = 'bounce'\nstart = 'a'\nmax_gotos = 3\n[state]\noutput = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Pick.'\ngoto = ['b', 'e']\nfields = { answer = 'string' }\nsets = { answer = 'output' }\n[[nodes]]\nid = 'b'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Pick.'\ngoto = ['a', 'e']\nfields = { answer = 'string' }\nsets = { answer = 'output' }\n[[nodes]]\nid = 'e'\nkind = 'end'\n";
+
+    /// A model that hands to the other agent until its `stop_at`th call,
+    /// which ends. Returns the model and its call count.
+    fn bouncing(stop_at: usize) -> (Arc<FnModel>, Arc<Mutex<usize>>) {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let model = Arc::new(FnModel::new("fake/m", move |req| {
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            let schema = req
+                .output_schema
+                .clone()
+                .expect("a goto agent has typed output");
+            let other = schema["properties"]["next"]["enum"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let next = if *n >= stop_at {
+                "e".to_string()
+            } else {
+                other
+            };
+            text_reply(
+                &json!({"next": next, "answer": format!("call {n}")}).to_string(),
+                10,
+            )
+        }));
+        (model, calls)
+    }
+
+    #[tokio::test]
+    async fn goto_moves_past_max_gotos_fail_the_run() {
+        let (model, calls) = bouncing(usize::MAX);
+        let io = io(&[("fake/m", model)]);
+        let GraphOutcome::Failed(e) = run(BOUNCE, Map::new(), &io).await else {
+            panic!("an endless bounce fails");
+        };
+        assert!(e.contains("max_gotos 3 reached"), "{e}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            4,
+            "three moves, then the fourth is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn exactly_max_gotos_moves_still_finish() {
+        let (model, calls) = bouncing(4);
+        let io = io(&[("fake/m", model)]);
+        let GraphOutcome::Done(state) = run(BOUNCE, Map::new(), &io).await else {
+            panic!("three moves and an end finish");
+        };
+        assert_eq!(state["output"], json!("call 4"));
+        assert_eq!(*calls.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn max_gotos_is_checked_at_parse() {
+        for bad in ["0", "10001"] {
+            let text = BOUNCE.replace("max_gotos = 3", &format!("max_gotos = {bad}"));
+            let err = Flow::parse("test/b.toml", &text).unwrap_err().to_string();
+            assert!(err.contains("max_gotos"), "{err}");
+        }
+        assert_eq!(
+            Flow::parse("test/b.toml", BOUNCE).unwrap().max_gotos(),
+            Some(3)
         );
     }
 
