@@ -55,7 +55,7 @@ impl AgentBuilder {
     }
 
     fn tool(&self, py: Python<'_>, tool: Py<PyAny>) -> PyResult<Self> {
-        let tool = Arc::new(PyTool::new(py, tool)?);
+        let tool = PyTool::shared(py, tool)?;
         Ok(AgentBuilder(self.0.tool(tool)))
     }
 

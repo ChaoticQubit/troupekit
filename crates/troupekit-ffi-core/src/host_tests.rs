@@ -35,6 +35,16 @@ fn echo(reply: Result<String, String>) -> Arc<Echo> {
     })
 }
 
+#[test]
+fn one_host_tool_wraps_to_one_kit_tool() {
+    let host = echo(Ok("done".into()));
+    let first = wrap_tool(host.clone()).unwrap();
+    let again = wrap_tool(host).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    let other = wrap_tool(echo(Ok("done".into()))).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other));
+}
+
 #[tokio::test]
 async fn host_tool_called_with_json_args() {
     let host = echo(Ok("done".into()));
