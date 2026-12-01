@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Saved state of a run after one step.
 /// Steps start at 0 and rise by one per saved checkpoint.
@@ -181,4 +182,13 @@ pub trait JobQueue: Send + Sync {
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
+
+    /// How long one capped admission may wait on this ledger: its turn
+    /// behind other admissions on it plus its `period_total` reads. Past
+    /// it the admission fails as a ledger error and no model call is made.
+    /// Defaults to 30 seconds; a slow remote ledger may return more. A read
+    /// that awaits needs a Tokio runtime with timers (`enable_time`).
+    fn admission_timeout(&self) -> Duration {
+        Duration::from_secs(30)
+    }
 }

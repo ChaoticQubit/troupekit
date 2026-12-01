@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Discard};
+use crate::built::{detached, Cancel, Claim, Discard};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::storage::Storage;
@@ -669,8 +669,9 @@ impl BuiltGraph {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
+        let claim = Claim::wait(run.run_id()).await;
         let graph = self.clone();
-        detached(run.run_id(), move |stop| async move {
+        detached(claim, move |stop| async move {
             let mut run = run;
             graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
         })
@@ -680,7 +681,8 @@ impl BuiltGraph {
     /// Continues graph run `run_id` from its latest checkpoint and returns
     /// the last node's output; a finished run returns it again. Needs
     /// durable storage and a run this same workflow started. Limits become
-    /// the stricter of the run's and this graph's.
+    /// the stricter of the run's and this graph's. Waits while another
+    /// call in this process steps the run.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -694,6 +696,7 @@ impl BuiltGraph {
                 "resume needs Storage::sqlite(..) or Storage::custom(..) checkpoints",
             ));
         };
+        let claim = Claim::wait(run_id).await;
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 &inner.owner,
@@ -712,7 +715,7 @@ impl BuiltGraph {
         run.tighten(&inner.limits);
         let graph = self.clone();
         let store = store.clone();
-        let report = detached(run_id, move |stop| async move {
+        let report = detached(claim, move |stop| async move {
             let mut run = run;
             graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
         })
