@@ -370,7 +370,12 @@ impl HttpModel {
                 cut(error)
             }
         })?;
-        let usage = whole(req, reported(&deltas));
+        let stopped = deltas.iter().any(|d| matches!(d, Delta::Stop { .. }));
+        let usage = if stopped {
+            whole(req, reported(&deltas))
+        } else {
+            cut_off(req, reported(&deltas))
+        };
         let mut fold = Fold::new();
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
         folded
