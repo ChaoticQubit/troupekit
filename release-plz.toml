@@ -24,6 +24,7 @@ changelog_include = [
   "troupekit-macros",
   "troupekit-providers",
   "troupekit-store-postgres",
+  "troupekit-store-shard",
   "troupekit-store-sqlite",
   "troupekit-tools",
   "troupekit-trace",
