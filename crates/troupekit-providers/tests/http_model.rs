@@ -391,9 +391,7 @@ impl troupekit_providers::transport::Transport for FailsMidStream {
 
 #[tokio::test]
 async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
-    let started = concat!(
-        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
-    );
+    let started = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";
     let req = CompletionRequest::user("hi", 10);
     let bound = Usage {
         input_tokens: req.max_input_tokens(),
