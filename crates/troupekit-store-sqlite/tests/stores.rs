@@ -730,3 +730,70 @@ async fn blocking_store_call_keeps_parent_span() {
     );
     assert_eq!(search["cat"], "knowledge");
 }
+
+fn paid(cost_usd_micros: u64) -> troupekit_core::event::Usage {
+    troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros,
+    }
+}
+
+#[tokio::test]
+async fn two_handles_cannot_both_hold_the_last_room() {
+    let t = temp();
+    let first = t.open().await;
+    let second = t.open().await;
+    first.record("user:1", paid(50)).await.unwrap();
+    let caps = [("user:1", 200)];
+    let Hold::Held(id) = first.hold(&caps, 100).await.unwrap() else {
+        panic!("the first hold fits");
+    };
+    assert_eq!(second.hold(&caps, 100).await.unwrap(), Hold::Crossed(0));
+    assert_eq!(second.held("user:1").await.unwrap(), 100);
+    assert_eq!(second.period_total("user:1").await.unwrap(), 50, "a hold is not spend");
+    first.release(id).await.unwrap();
+    assert_eq!(second.held("user:1").await.unwrap(), 0);
+    assert!(matches!(second.hold(&caps, 100).await.unwrap(), Hold::Held(_)));
+}
+
+#[tokio::test]
+async fn a_hold_checks_every_cap_and_holds_each_key_once() {
+    let t = temp();
+    let store = t.open().await;
+    store.record("user:2", paid(90)).await.unwrap();
+    let caps = [("team:2", 1_000), ("user:2", 100)];
+    assert_eq!(store.hold(&caps, 20).await.unwrap(), Hold::Crossed(1));
+    assert_eq!(store.held("team:2").await.unwrap(), 0, "a refusal holds nothing");
+    let same = [("team:2", 1_000), ("team:2", 1_000)];
+    assert!(matches!(store.hold(&same, 30).await.unwrap(), Hold::Held(_)));
+    assert_eq!(store.held("team:2").await.unwrap(), 30);
+    assert!(store.hold(&caps, 0).await.is_err());
+}
+
+#[tokio::test]
+async fn an_expired_hold_stops_counting() {
+    let t = temp();
+    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let store = t
+        .with(|b| b.clock(clock.clone()).hold_ms(60_000))
+        .await;
+    let caps = [("user:3", 100)];
+    let Hold::Held(id) = store.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    clock.advance(59_999);
+    assert_eq!(store.hold(&caps, 1).await.unwrap(), Hold::Crossed(0));
+    clock.advance(1);
+    assert_eq!(store.held("user:3").await.unwrap(), 0);
+    assert!(matches!(store.hold(&caps, 100).await.unwrap(), Hold::Held(_)));
+    store.release(id).await.unwrap();
+    assert_eq!(store.held("user:3").await.unwrap(), 100, "a stale release frees no newer hold");
+}
+
+#[tokio::test]
+async fn hold_ms_of_zero_is_refused() {
+    let t = temp();
+    let err = SqliteStore::builder(&t.path).hold_ms(0).open().await.unwrap_err();
+    assert!(err.to_string().contains("hold_ms"), "{err}");
+}

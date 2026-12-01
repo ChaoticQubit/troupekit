@@ -6,7 +6,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
-use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, MemoryLog, UsageLedger};
+use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, Hold, MemoryLog, UsageLedger};
 use troupekit_trace::{trace_span, Trace};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
@@ -422,6 +422,36 @@ fn add_counter(name: &str, total: u64, more: u64) -> Result<i64, CoreError> {
     to_sql_int(name, sum)
 }
 
+/// The sum of the holds on `key` that expire after `now_ms`.
+/// Input: the connection, the key and the time. Output: the sum, or
+/// `CoreError::Store` when it does not fit in `u64`.
+fn read_held(conn: &Connection, key: &str, now_ms: i64) -> Result<u64, CoreError> {
+    let sum: i64 = conn
+        .query_row(
+            "SELECT coalesce(sum(h.amount), 0) FROM usage_hold_key k \
+             JOIN usage_hold h ON h.id = k.hold \
+             WHERE k.ledger_key = ?1 AND h.expires_at_ms > ?2",
+            params![key, now_ms],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    from_sql_int("held", sum)
+}
+
+/// Deletes every hold that expired at or before `now_ms`, with its keys.
+/// Input: the open transaction and the time. Output: `Ok` or the error.
+fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
+    tx.execute(
+        "DELETE FROM usage_hold_key WHERE hold IN \
+         (SELECT id FROM usage_hold WHERE expires_at_ms <= ?1)",
+        [now_ms],
+    )
+    .map_err(db)?;
+    tx.execute("DELETE FROM usage_hold WHERE expires_at_ms <= ?1", [now_ms])
+        .map_err(db)?;
+    Ok(())
+}
+
 #[async_trait]
 impl UsageLedger for SqliteStore {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
@@ -455,6 +485,73 @@ impl UsageLedger for SqliteStore {
                 .map_err(db)?;
             assert_eq!(written, 1);
             assert_eq!(read_usage(&tx, &key)?, total + usage);
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a hold amount must be above zero".into()));
+        }
+        let held_amount = to_sql_int("hold amount", amount)?;
+        let caps: Vec<(String, u64)> = caps.iter().map(|(k, max)| ((*k).to_owned(), *max)).collect();
+        let now_ms = self.inner.clock.now_ms();
+        let expires_at_ms = now_ms.saturating_add(self.inner.hold_ms);
+        assert!(expires_at_ms > now_ms, "a hold outlives its admission");
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            drop_expired(&tx, now_ms)?;
+            for (at, (key, max)) in caps.iter().enumerate() {
+                let spent = read_usage(&tx, key)?.cost_usd_micros;
+                let total = spent
+                    .checked_add(read_held(&tx, key, now_ms)?)
+                    .and_then(|t| t.checked_add(amount));
+                if total.is_none_or(|t| t > *max) {
+                    return Ok(Hold::Crossed(at));
+                }
+            }
+            tx.execute(
+                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
+                params![held_amount, expires_at_ms],
+            )
+            .map_err(db)?;
+            let id = tx.last_insert_rowid();
+            let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in &keys {
+                tx.execute(
+                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            }
+            for key in &keys {
+                assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
+            }
+            tx.commit().map_err(db)?;
+            Ok(Hold::Held(from_sql_int("hold id", id)?))
+        })
+        .await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        let key = key.to_string();
+        let now_ms = self.inner.clock.now_ms();
+        self.call(move |conn| read_held(conn, &key, now_ms)).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(());
+        };
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            tx.execute("DELETE FROM usage_hold_key WHERE hold = ?1", [id])
+                .map_err(db)?;
+            tx.execute("DELETE FROM usage_hold WHERE id = ?1", [id])
+                .map_err(db)?;
             tx.commit().map_err(db)
         })
         .await
