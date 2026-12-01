@@ -275,6 +275,45 @@ impl UsageLedger for PgStore {
         tx.commit().await.map_err(pg)
     }
 
+    /// Ends hold `hold` on `key` and adds `usage` to `key` in one
+    /// transaction. A hold that is still live but no longer holds `key`
+    /// was recorded before, so nothing is added; an unknown or swept hold
+    /// records as `record` does. Output: `Ok` or a store error.
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let Ok(id) = i64::try_from(hold) else {
+            return self.record(key, usage).await;
+        };
+        let s = self.schema();
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        lock_keys(&tx, s, &[key]).await?;
+        let ended = tx
+            .execute_typed(
+                &format!("DELETE FROM {s}.usage_hold_key WHERE hold = $1 AND ledger_key = $2"),
+                &[(&id, INT8), (&key, TEXT)],
+            )
+            .await
+            .map_err(pg)?;
+        assert!(ended <= 1, "a hold holds a key once");
+        if ended == 0 {
+            let live = tx
+                .query_typed(
+                    &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1"),
+                    &[(&id, INT8)],
+                )
+                .await
+                .map_err(pg)?;
+            assert!(live.len() <= 1);
+            if !live.is_empty() {
+                return tx.commit().await.map_err(pg);
+            }
+        }
+        add_usage(&tx, s, key, usage).await?;
+        tx.commit().await.map_err(pg)
+    }
+
     /// Holds `amount` in the database through `try_hold`, so every host
     /// that shares the schema sees the hold before its own cap check.
     async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
