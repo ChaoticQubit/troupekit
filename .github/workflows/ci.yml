@@ -56,7 +56,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: changes
-    if: ${{ !cancelled() && !startsWith(github.base_ref, 'release/') }}
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -79,7 +79,7 @@ jobs:
             cross: false
             phone: false
     env:
-      CODE: ${{ needs.changes.outputs.code }}
+      CODE: ${{ startsWith(github.base_ref, 'release/') && 'false' || needs.changes.outputs.code }}
     steps:
       - name: nothing to build
         if: env.CODE == 'false'
@@ -322,14 +322,14 @@ jobs:
   cipher:
     name: cipher ${{ matrix.feature }}
     needs: changes
-    if: ${{ !cancelled() && !startsWith(github.base_ref, 'release/') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         feature: [sqlcipher, sqlcipher-system]
     env:
-      CODE: ${{ needs.changes.outputs.code }}
+      CODE: ${{ startsWith(github.base_ref, 'release/') && 'false' || needs.changes.outputs.code }}
     steps:
       - name: nothing to build
         if: env.CODE == 'false'
@@ -355,7 +355,7 @@ jobs:
   cipher-build:
     name: cipher-build ${{ matrix.target }}
     needs: changes
-    if: ${{ !cancelled() && !startsWith(github.base_ref, 'release/') }}
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -364,7 +364,7 @@ jobs:
           - target: aarch64-linux-android
             runner: ubuntu-latest
     env:
-      CODE: ${{ needs.changes.outputs.code }}
+      CODE: ${{ startsWith(github.base_ref, 'release/') && 'false' || needs.changes.outputs.code }}
     steps:
       - name: nothing to build
         if: env.CODE == 'false'
