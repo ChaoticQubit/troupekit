@@ -3,6 +3,21 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.4.1](https://github.com/ChaoticQubit/troupekit/compare/v0.4.0...v0.4.1) - 2026-12-01
+
+### Fixed
+
+- Start a hold's expiry when its write runs
+- Keep reported usage for an error the provider declares
+- Bill the search allowance on failed metered and routed calls
+- Bill an accepted unary reply with no stop at the bound
+- Bill a declared unary error the usage its body reported
+- Stop retrying a route refused by the daily cloud cap
+- Bound the spend estimate's input at one token per byte
+- Bill an accepted reply that is cut off at its bound
+- Hold a call's worst case in the store so other processes see it
+- Hold a route's daily cloud cap at the input bound
+- Keep a call's hold and cost until the ledger records it
 ## [0.4.0](https://github.com/ChaoticQubit/troupekit/compare/v0.3.2...v0.4.0) - 2026-11-30
 
 ### Added
