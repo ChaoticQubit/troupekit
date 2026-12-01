@@ -18,7 +18,8 @@ use troupekit_core::redact::{RedactConfig, Redactor};
 use std::collections::BTreeMap;
 use troupekit_context::embed::{embed_checked, Meter};
 use troupekit_core::store::{
-    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ToolRow, VectorRecord,
+    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ResponseCache, ToolRow,
+    VectorRecord, VectorStore,
 };
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
@@ -139,9 +140,19 @@ struct SimilarKey {
     vector: Option<Vec<f32>>,
 }
 
-/// How many nearest entries a lookup by meaning checks, so an expired
-/// best match does not hide a live one just below it.
+/// How many nearest entries one search of a lookup by meaning checks.
 const SIMILAR_CANDIDATES: usize = 8;
+
+/// Most searches one lookup by meaning runs. Each search after the first
+/// follows the deletion of expired near matches, so expired entries do
+/// not hide a live one below them.
+const SIMILAR_ROUNDS: usize = 4;
+
+/// Most expired cache vectors one stored reply deletes before pruning.
+const EXPIRED_VECTORS_BATCH: usize = 64;
+
+/// The key prefix of every entry stored for matching by meaning.
+const SIMILAR_PREFIX: &str = "similar:";
 
 /// One agent run as plain serializable data: the persona snapshot, the
 /// conversation, the state, counters, usage and the event sequence. The
@@ -990,7 +1001,7 @@ impl AgentRun {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        let reference = format!("similar:{scope}:{:016x}", sip(&key)).into_bytes();
+        let reference = format!("{SIMILAR_PREFIX}{scope}:{:016x}", sip(&key)).into_bytes();
         let shape = format!("{:016x}", sip(&request_shape(handle.model.id(), req)));
         let filter = Filter(BTreeMap::from([
             ("cache_scope".to_string(), scope.clone()),
@@ -1049,17 +1060,9 @@ impl AgentRun {
                 return (None, spent);
             }
         };
-        let hits = vectors.search(&vector, SIMILAR_CANDIDATES, &similar.filter).await;
+        let found = similar_hit(store, vectors, &k.scope, &vector, similar, now).await;
         similar.vector = Some(vector);
-        for hit in hits.into_iter().flatten().filter(|h| h.score >= similar.threshold) {
-            let reference = hit.id.as_bytes();
-            if let Ok(Some(value)) = store.cached(&k.scope, sip(reference), reference, now).await {
-                if let Ok(reply) = serde_json::from_value(value) {
-                    return (Some(reply), spent);
-                }
-            }
-        }
-        (None, spent)
+        (found, spent)
     }
 
     /// Answers from the local cache without a model call: replays the
@@ -1135,6 +1138,9 @@ impl AgentRun {
             reply: serde_json::to_value(reply).expect("a reply serializes"),
             expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
         };
+        if let Some(vectors) = io.cache_vectors() {
+            delete_expired_vectors(store, vectors, now).await;
+        }
         let _ = store.prune_cache(now).await;
         if store.cache(entry).await.is_err() {
             return;
@@ -1527,6 +1533,66 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
 /// compares. Output: the index, or `None` without a user message.
 fn last_user(req: &CompletionRequest) -> Option<usize> {
     req.messages.iter().rposition(|m| m.role == Role::User)
+}
+
+/// Searches `vectors` for the first live entry of `scope` near `vector`
+/// at or above the threshold, in at most `SIMILAR_ROUNDS` searches with
+/// one embedded vector. Near matches whose entry the cache no longer
+/// holds are deleted, also on a hit, and the search runs again while a
+/// full page of candidates held some and the delete removed any. A store
+/// error never deletes a vector. Output: the stored reply, or `None`.
+async fn similar_hit(
+    store: &dyn ResponseCache,
+    vectors: &dyn VectorStore,
+    scope: &str,
+    vector: &[f32],
+    similar: &SimilarKey,
+    now: i64,
+) -> Option<CompletionResponse> {
+    for _ in 0..SIMILAR_ROUNDS {
+        let hits = vectors.search(vector, SIMILAR_CANDIDATES, &similar.filter).await.ok()?;
+        assert!(hits.len() <= SIMILAR_CANDIDATES);
+        let full = hits.len() == SIMILAR_CANDIDATES;
+        let mut dead = Vec::new();
+        let mut found = None;
+        for hit in hits.into_iter().filter(|h| h.score >= similar.threshold) {
+            let reference = hit.id.as_bytes();
+            match store.cached(scope, sip(reference), reference, now).await {
+                Ok(Some(value)) => {
+                    if let Ok(reply) = serde_json::from_value(value) {
+                        found = Some(reply);
+                        break;
+                    }
+                }
+                Ok(None) => dead.push(hit.id),
+                Err(_) => {}
+            }
+        }
+        if dead.is_empty() {
+            return found;
+        }
+        let removed = vectors.delete(&dead).await.unwrap_or(0);
+        if found.is_some() || !full || removed == 0 {
+            return found;
+        }
+    }
+    None
+}
+
+/// Deletes the vectors of at most `EXPIRED_VECTORS_BATCH` expired
+/// entries stored for matching by meaning, before the cache prunes the
+/// entries, so a crash leaves entries the next prune removes and never
+/// vectors nothing can find. An error only leaves the vectors for the
+/// lookup to delete. Input: the cache, the vectors and the time.
+async fn delete_expired_vectors(store: &dyn ResponseCache, vectors: &dyn VectorStore, now: i64) {
+    let Ok(keys) = store.expired_keys(now, SIMILAR_PREFIX.as_bytes(), EXPIRED_VECTORS_BATCH).await else {
+        return;
+    };
+    assert!(keys.len() <= EXPIRED_VECTORS_BATCH);
+    let ids: Vec<String> = keys.into_iter().filter_map(|k| String::from_utf8(k).ok()).collect();
+    if !ids.is_empty() {
+        let _ = vectors.delete(&ids).await;
+    }
 }
 
 /// The text a lookup by meaning embeds: the text parts of the latest user

@@ -6,9 +6,12 @@ use troupekit_agent::{AgentError, Limits};
 use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_context::ContextError;
 use troupekit_core::clock::FixedClock;
+use troupekit_core::error::CoreError;
 use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::{InteractionStore, ReplySource};
+use troupekit_core::store::{
+    CacheEntry, Filter, InteractionStore, ReplySource, ResponseCache, VectorRecord, VectorStore,
+};
 use troupekit_providers::{CompletionResponse, StopReason};
 
 const LOCAL: &str = "[record]\nenabled = true\n[cache]\nmode = \"local\"\nttl = \"10m\"";
@@ -452,4 +455,110 @@ fn cache_settings_parse_and_name_bad_values() {
     let p = parse("[cache]\nmode = \"both\"\nttl = \"5m\"\nmatch = { similar = 0.95 }").unwrap();
     assert_eq!(p.cache.ttl_ms, Some(300_000));
     assert_eq!(p.cache.matching, troupekit_agent::CacheMatch::Similar(0.95));
+}
+
+struct Counted(HashingEmbedder, std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl Embedder for Counted {
+    fn dims(&self) -> usize {
+        self.0.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.embed(texts).await
+    }
+}
+
+struct NoListing(InMemResponseCache);
+
+#[async_trait::async_trait]
+impl ResponseCache for NoListing {
+    async fn cached(
+        &self,
+        scope: &str,
+        hash: u64,
+        key: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<serde_json::Value>, CoreError> {
+        self.0.cached(scope, hash, key, now_ms).await
+    }
+
+    async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError> {
+        self.0.cache(entry).await
+    }
+
+    async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError> {
+        self.0.prune_cache(now_ms).await
+    }
+}
+
+async fn all_vectors(vectors: &InMemVectors) -> Vec<String> {
+    let probe = vec![1.0; vectors.dims()];
+    let hits = vectors
+        .search(&probe, 1_000, &Filter::default())
+        .await
+        .unwrap();
+    hits.into_iter().map(|h| h.id).collect()
+}
+
+#[tokio::test]
+async fn an_expired_entry_s_vector_is_deleted_when_a_later_reply_is_stored() {
+    let mut c = cached(vec![text("done"), text("dinner")]);
+    let vectors = Arc::new(InMemVectors::new(256));
+    c.s.io.cache_vectors = Some(vectors.clone());
+    c.s.io.cache_embedder = Some(hashing());
+    ask(&c, SIMILAR, "Plan my week").await;
+    let old = all_vectors(&vectors).await;
+    assert_eq!(old.len(), 1);
+    c.s.io.clock = Arc::new(FixedClock::new(1_000 + 1_000));
+    ask(&c, SIMILAR, "Cook dinner tonight").await;
+    assert_eq!(c.s.model.seen().len(), 2);
+    let left = all_vectors(&vectors).await;
+    assert_eq!(left.len(), 1, "only the fresh reply's vector stays");
+    assert!(
+        !left.contains(&old[0]),
+        "the expired entry's vector is deleted"
+    );
+}
+
+#[tokio::test]
+async fn expired_near_matches_beyond_one_search_do_not_hide_a_live_entry() {
+    let mut c = cached(vec![text("done"), text("fresh")]);
+    c.s.io.response_cache = Some(Arc::new(NoListing(InMemResponseCache::default())));
+    let embedder = Arc::new(Counted(HashingEmbedder::new(256), Default::default()));
+    let vectors = Arc::new(InMemVectors::new(256));
+    c.s.io.cache_vectors = Some(vectors.clone());
+    c.s.io.cache_embedder = Some(embedder.clone());
+    ask(&c, SIMILAR, "Plan my week").await;
+    let live = vectors
+        .search(&[1.0; 256], 1, &Filter::default())
+        .await
+        .unwrap();
+    let meta = live[0].meta.clone();
+    let query = HashingEmbedder::new(256)
+        .embed(&["Plan my week please".to_string()])
+        .await
+        .unwrap()
+        .remove(0);
+    let dead: Vec<VectorRecord> = (0..9)
+        .map(|i| VectorRecord {
+            id: format!("similar:dead:{i}"),
+            vector: query.clone(),
+            text: String::new(),
+            meta: meta.clone(),
+        })
+        .collect();
+    vectors.upsert(dead).await.unwrap();
+    let calls_before = embedder.1.load(std::sync::atomic::Ordering::SeqCst);
+    let near = ask(&c, SIMILAR, "Plan my week please").await;
+    assert_eq!(c.s.model.seen().len(), 1, "the live entry answers");
+    assert_eq!(near.messages().last().unwrap().text_content(), "done");
+    assert_eq!(
+        embedder.1.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before + 1,
+        "one embed for every search"
+    );
+    assert_eq!(all_vectors(&vectors).await, vec![live[0].id.clone()]);
 }
