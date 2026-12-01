@@ -370,6 +370,45 @@ async fn local_cache_from_the_builder_answers_a_repeat_run() {
 }
 
 #[tokio::test]
+async fn a_streamed_run_records_and_answers_from_the_local_cache() {
+    use std::time::Duration;
+    use troupekit_core::redact::RedactConfig;
+    use troupekit_providers::CacheMode;
+    let built = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig::default())
+        .cache_mode(CacheMode::Local)
+        .cache_ttl(Duration::from_secs(600))
+        .build()
+        .await
+        .unwrap();
+    let first = built
+        .stream("What is 2 + 40?")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    let second = built
+        .stream("What is 2 + 40?")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(first.usage().local_cache_hits, 0);
+    assert_eq!(
+        second.usage().local_cache_hits,
+        2,
+        "both model calls answered locally"
+    );
+    assert_eq!(second.text(), "The sum is 42");
+}
+
+#[tokio::test]
 async fn a_sub_second_cache_ttl_fails_build() {
     use std::time::Duration;
     let err = Agent::new("calc")

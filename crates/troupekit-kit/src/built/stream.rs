@@ -14,7 +14,7 @@ use troupekit_core::clock::Clock;
 use troupekit_core::event::{Event, EventBody};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache};
 use troupekit_tools::ToolRegistry;
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
@@ -445,5 +445,13 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
 
     fn clock(&self) -> &dyn Clock {
         self.base.io().clock()
+    }
+
+    fn interactions(&self) -> Option<&dyn InteractionStore> {
+        self.base.io().interactions()
+    }
+
+    fn response_cache(&self) -> Option<&dyn ResponseCache> {
+        self.base.io().response_cache()
     }
 }
