@@ -44,7 +44,7 @@ fn url(case: &str) -> Option<String> {
 fn skip(case: &str, why: &str) {
     std::io::stderr()
         .write_all(format!("SKIP {case}: {why}\n").as_bytes())
-        .expect("stderr takes the skip line");
+        .unwrap();
 }
 
 /// Returns a schema name no other case or run uses.

@@ -260,7 +260,9 @@ async fn postgres_slots_survive_a_rebuild_on_the_same_schema() {
             std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
             "TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
         );
-        writeln!(std::io::stderr(), "skipped: TROUPEKIT_PG_URL is not set").unwrap();
+        std::io::stderr()
+            .write_all(b"skipped: TROUPEKIT_PG_URL is not set\n")
+            .unwrap();
         return;
     };
     let schema = format!(

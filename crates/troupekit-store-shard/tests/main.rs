@@ -1,0 +1,301 @@
+use async_trait::async_trait;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use troupekit_core::clock::{Clock, FixedClock};
+use troupekit_core::error::CoreError;
+use troupekit_core::ids::RunId;
+use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
+use troupekit_core::message::{Message, Role};
+use troupekit_core::store::{
+    BlobStore, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
+};
+use troupekit_host::InMemQueue;
+use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, START_MS};
+use troupekit_store_shard::{Directory, Router, Shard, Sharded};
+
+/// The one suite case that assumes a single queue: it expects due jobs
+/// earliest first across runs, while shards are visited in rotation.
+const CROSS_RUN_ORDER: &str = "claims_due_jobs_earliest_first";
+
+/// Builds `n` in-memory shards named `s0`, `s1`, ... on one clock.
+fn shards(n: usize, clock: &Arc<FixedClock>) -> Vec<Shard> {
+    (0..n)
+        .map(|i| {
+            Shard::from_parts(
+                format!("s{i}"),
+                Arc::new(InMemCheckpoints::with_history()),
+                Arc::new(InMemMemory::default()),
+                Arc::new(InMemBlobs::default()),
+                Arc::new(InMemQueue::new(clock.clone())),
+            )
+        })
+        .collect()
+}
+
+struct Factory {
+    name: &'static str,
+    count: usize,
+    router: fn() -> Router,
+}
+
+struct Open {
+    clock: Arc<FixedClock>,
+    shards: Vec<Shard>,
+    router: Router,
+}
+
+#[async_trait]
+impl Opened for Open {
+    async fn handle(&self) -> Result<Stores, CoreError> {
+        let store = Arc::new(Sharded::open(self.shards.clone(), self.router.clone()).await?);
+        Ok(Stores {
+            checkpoints: Some(store.clone()),
+            memory: Some(store.clone()),
+            blobs: Some(store.clone()),
+            queue: Some(store),
+            ..Stores::default()
+        })
+    }
+
+    fn advance(&self, ms: i64) {
+        self.clock.advance(ms);
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+}
+
+#[async_trait]
+impl StoreFactory for Factory {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn caps(&self) -> BTreeSet<Cap> {
+        BTreeSet::from([
+            Cap::Checkpoints,
+            Cap::History,
+            Cap::BranchWrites,
+            Cap::Forks,
+            Cap::Memory,
+            Cap::Blobs,
+            Cap::Queue,
+        ])
+    }
+
+    async fn open(&self) -> Result<Box<dyn Opened>, CoreError> {
+        let clock = Arc::new(FixedClock::new(START_MS));
+        Ok(Box::new(Open {
+            shards: shards(self.count, &clock),
+            clock,
+            router: (self.router)(),
+        }))
+    }
+}
+
+/// Asserts that only `CROSS_RUN_ORDER` may fail and nothing else, with
+/// ledger, vector, keyword, blob-cap and process cases skipped.
+fn assert_sharded(report: &troupekit_store_conformance::Report) {
+    let unexpected: Vec<_> = report
+        .failed
+        .iter()
+        .filter(|(name, _)| *name != CROSS_RUN_ORDER)
+        .collect();
+    assert!(unexpected.is_empty(), "failed cases: {unexpected:?}");
+    assert!(report.passed.len() >= 20, "too few cases ran: {report:?}");
+    assert!(report
+        .skipped
+        .iter()
+        .all(|name| !name.starts_with("checkpoints")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hash_sharded_store_passes_the_suite() {
+    let factory = Factory {
+        name: "sharded-hash",
+        count: 3,
+        router: || Router::Hash,
+    };
+    assert_sharded(&run(&factory, Cases::all()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_sharded_store_passes_the_suite() {
+    let factory = Factory {
+        name: "sharded-directory",
+        count: 2,
+        router: || Router::Directory(Directory::new("s1").tenant("acme", "s0")),
+    };
+    assert_sharded(&run(&factory, Cases::all()).await);
+}
+
+fn cp(run_id: RunId, step: u64) -> Checkpoint {
+    Checkpoint {
+        run_id,
+        step,
+        state: serde_json::json!(step),
+    }
+}
+
+#[tokio::test]
+async fn shard_count_and_router_are_fixed_once_written() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let three = shards(3, &clock);
+    Sharded::open(three.clone(), Router::Hash).await.unwrap();
+    Sharded::open(three.clone(), Router::Hash).await.unwrap();
+    let err = Sharded::open(three[..2].to_vec(), Router::Hash)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("count=3"), "{err}");
+    let mut swapped = three.clone();
+    swapped.swap(0, 1);
+    assert!(Sharded::open(swapped, Router::Hash).await.is_err());
+    let dir = Router::Directory(Directory::new("s0"));
+    assert!(Sharded::open(three, dir).await.is_err());
+    assert!(Sharded::open(Vec::new(), Router::Hash).await.is_err());
+    let bad = Router::Directory(Directory::new("s0").tenant("Acme", "s0"));
+    assert!(Sharded::open(shards(1, &clock), bad).await.is_err());
+    let missing = Router::Directory(Directory::new("nope"));
+    assert!(Sharded::open(shards(1, &clock), missing).await.is_err());
+}
+
+#[tokio::test]
+async fn hash_spreads_runs_and_rotation_fills_the_limit() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let checkpoints: Vec<Arc<InMemCheckpoints>> = (0..4)
+        .map(|_| Arc::new(InMemCheckpoints::with_history()))
+        .collect();
+    let parts = checkpoints
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            Shard::from_parts(
+                format!("s{i}"),
+                c.clone(),
+                Arc::new(InMemMemory::default()),
+                Arc::new(InMemBlobs::default()),
+                Arc::new(InMemQueue::new(clock.clone())),
+            )
+        })
+        .collect();
+    let store = Sharded::open(parts, Router::Hash).await.unwrap();
+    let mut used = BTreeSet::new();
+    for _ in 0..100 {
+        let run = RunId::new();
+        store.save(cp(run, 0)).await.unwrap();
+        store.enqueue(run, START_MS).await.unwrap();
+        let mut homes = 0;
+        for (i, c) in checkpoints.iter().enumerate() {
+            if c.latest(run).await.unwrap().is_some() {
+                used.insert(i);
+                homes += 1;
+            }
+        }
+        assert_eq!(homes, 1, "a run lives on exactly one shard");
+    }
+    assert_eq!(used.len(), 4, "100 runs reached only shards {used:?}");
+    let mut tokens = BTreeSet::new();
+    let mut claimed = 0;
+    for _ in 0..4 {
+        let leases = store.claim_due(7, 60_000).await.unwrap();
+        assert_eq!(leases.len(), 7, "the rotation leaves the limit unfilled");
+        for lease in &leases {
+            assert!(tokens.insert(lease.token), "two leases share a token");
+        }
+        claimed += leases.len();
+    }
+    let rest = store.claim_due(100, 60_000).await.unwrap();
+    assert_eq!(claimed + rest.len(), 100);
+    let lease = &rest[0];
+    let forged = Lease {
+        token: lease.token + 1,
+        ..lease.clone()
+    };
+    assert!(matches!(
+        store.complete(&forged).await,
+        Err(CoreError::Conflict { .. })
+    ));
+    store.complete(lease).await.unwrap();
+}
+
+#[tokio::test]
+async fn directory_routes_tenants_and_refuses_what_would_leak() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let acme = Arc::new(InMemCheckpoints::with_history());
+    let main = Arc::new(InMemCheckpoints::with_history());
+    let acme_memory = Arc::new(InMemMemory::default());
+    let parts = vec![
+        Shard::from_parts(
+            "main",
+            main.clone(),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        ),
+        Shard::from_parts(
+            "acme-db",
+            acme.clone(),
+            acme_memory.clone(),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        ),
+    ];
+    let router = Router::Directory(Directory::new("main").tenant("acme", "acme-db"));
+    let store = Sharded::open(parts.clone(), router.clone()).await.unwrap();
+    let other_host = Sharded::open(parts, router).await.unwrap();
+
+    let run = RunId::new();
+    store.assign(run, "acme").await.unwrap();
+    store.assign(run, "acme").await.unwrap();
+    store.save(cp(run, 0)).await.unwrap();
+    assert!(acme.latest(run).await.unwrap().is_some());
+    assert!(main.latest(run).await.unwrap().is_none());
+    assert!(
+        other_host.latest(run).await.unwrap().is_some(),
+        "a second host finds the tenant"
+    );
+    assert!(store.assign(run, "globex").await.is_err(), "unknown tenant");
+
+    let plain = RunId::new();
+    store.save(cp(plain, 0)).await.unwrap();
+    assert!(main.latest(plain).await.unwrap().is_some());
+    let late = store.assign(plain, "acme").await.unwrap_err();
+    assert!(late.to_string().contains("before the first save"), "{late}");
+
+    let child = RunId::new();
+    store.save(cp(child, 0)).await.unwrap();
+    let err = store
+        .link_fork(ForkLink::new(child, run, 0))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("parent's tenant"), "{err}");
+    let assigned = RunId::new();
+    store.assign(assigned, "acme").await.unwrap();
+    store.save(cp(assigned, 0)).await.unwrap();
+    assert!(store
+        .link_fork(ForkLink::new(assigned, run, 0))
+        .await
+        .unwrap());
+
+    let note = vec![Message::text(Role::User, "hi")];
+    store
+        .append("tenant:acme:notes", 0, note.clone())
+        .await
+        .unwrap();
+    assert_eq!(acme_memory.read("tenant:acme:notes").await.unwrap(), note);
+    assert!(store
+        .append("tenant:globex:notes", 0, note.clone())
+        .await
+        .is_err());
+    assert!(store.append("tenant:acme", 0, note.clone()).await.is_err());
+    assert!(store.append("troupekit:shard", 1, note).await.is_err());
+    store.put("tenant:acme:blob", vec![1]).await.unwrap();
+    assert_eq!(store.get("tenant:acme:blob").await.unwrap(), vec![1]);
+    assert!(store.put("tenant:globex:blob", vec![1]).await.is_err());
+
+    let hash = Sharded::open(shards(1, &clock), Router::Hash)
+        .await
+        .unwrap();
+    assert!(hash.assign(RunId::new(), "acme").await.is_err());
+}
