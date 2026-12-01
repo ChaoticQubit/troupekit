@@ -315,7 +315,9 @@ pub trait JobQueue: Send + Sync {
 
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
-/// of a US dollar spent so far; `record` adds one call's usage.
+/// of a US dollar spent so far; `record` adds one call's usage. A record
+/// that would take any total of a key above `i64::MAX` returns
+/// `CoreError::Store` and changes nothing: spend is never clamped.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;

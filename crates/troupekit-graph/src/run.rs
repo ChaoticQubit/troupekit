@@ -1830,6 +1830,10 @@ impl GraphRun {
         Ok(self.apply(io, results).await)
     }
 
+    /// Matches each kept write of the step to its live branch and checks it
+    /// fits that branch. A write with no live branch is traced as
+    /// `graph.kept_dropped` and refused, as its row would conflict with the
+    /// branch that reruns. Output: the kept results by branch index.
     fn check_marks(&self, done: BTreeMap<Slot, Finished>) -> Result<BTreeMap<usize, Finished>, GraphError> {
         let mut out = BTreeMap::new();
         let workers = self.workers();
@@ -1849,7 +1853,7 @@ impl GraphRun {
                     nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
                     mapped = slot.item.is_some(),
                 );
-                continue;
+                return Err(bad("it matches no branch of this step; restore_dropping_kept drops it".into()));
             };
             let b = &self.branches[i];
             if !workers[i] {
@@ -2470,7 +2474,8 @@ impl GraphRun {
                                 .with_max_usd_micros(tool_cap)
                                 .with_ledger(ledger, ledger_keys.clone());
                             let span = graph_step_span(&node.id, "tool", step);
-                            let call = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx);
+                            let target = ToolNode { node, tool, item: b.item.as_deref() };
+                            let call = call_tool(io, em, wf, target, state, ctx);
                             let (result, spent) = span.instrument(call).await;
                             let finished = result.as_ref().ok().filter(|_| keep).map(|output| Finished::Tool {
                                 output: output.clone(),
@@ -3331,7 +3336,16 @@ fn agent_input(prompt: Option<&str>, data: Map<String, Value>) -> Message {
     Message::text(Role::User, parts.join("\n\n"))
 }
 
-/// Calls tool node `node`'s `tool` on its reads with `ctx`, capped at the
+/// The tool node a branch calls: the node, the tool it names and the map
+/// item the branch runs for, if any. Built per call by `step`.
+#[derive(Clone, Copy)]
+struct ToolNode<'a> {
+    node: &'a Node,
+    tool: &'a str,
+    item: Option<&'a Item>,
+}
+
+/// Calls `target`'s tool on its node's reads with `ctx`, capped at the
 /// branch's part of the run budget, and records the spend it reports under
 /// each of `ctx.ledger_keys` it did not record. Returns the output or the
 /// failure, and the spend, which the run charges.
@@ -3339,12 +3353,11 @@ async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
     workflow: &Workflow,
-    node: &Node,
-    tool: &str,
+    target: ToolNode<'_>,
     state: &Map<String, Value>,
-    item: Option<&Item>,
     ctx: ToolContext,
 ) -> (Result<Value, ToolFailure>, Usage) {
+    let ToolNode { node, tool, item } = target;
     let args = match reads(workflow, state, &node.reads, item) {
         Ok(args) => args,
         Err(message) => {

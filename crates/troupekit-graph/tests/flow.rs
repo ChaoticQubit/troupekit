@@ -361,7 +361,7 @@ fn goto_targets_must_exist_and_have_no_plain_edges() {
 #[test]
 fn cycle_after_a_skipped_choice_target_is_still_found() {
     let text = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         head("a", ""),
         nodes(&[
             TOOL_A,
@@ -370,7 +370,8 @@ fn cycle_after_a_skipped_choice_target_is_still_found() {
             END
         ]),
         edges(&[("a", "s"), ("a", "b"), ("b", "a")]),
-        format!("{}{}", routed("s", "e", "true"), routed("s", "e", "false"))
+        routed("s", "e", "true"),
+        routed("s", "e", "false")
     );
     refused(&text, "nodes.a", "cycle without a router, switch or goto");
 }
@@ -391,11 +392,12 @@ fn cycle_without_switch_router_or_goto_is_refused() {
     );
     parse(&goto_flow("['l', 'e']", "")).unwrap();
     let through_switch = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         head("a", ""),
         nodes(&[TOOL_A, "id = 's'\nkind = 'switch'\non = 'ok'", END]),
         edges(&[("a", "s")]),
-        format!("{}{}", routed("s", "a", "false"), routed("s", "e", "true"))
+        routed("s", "a", "false"),
+        routed("s", "e", "true")
     );
     parse(&through_switch).unwrap();
 }
@@ -553,7 +555,7 @@ fn subflow_names_are_valid() {
 #[test]
 fn outline_is_a_valid_workflow_with_placeholder_kinds() {
     let text = format!(
-        "{}{}{}",
+        "{}{}{}{}{}",
         head("m", ""),
         nodes(&[
             MAP,
@@ -562,12 +564,9 @@ fn outline_is_a_valid_workflow_with_placeholder_kinds() {
             "id = 'sub'\nkind = 'flow'\nflow = 'polish'\nreturns = 'summary'\nwrites = 'x'",
             END
         ]),
-        format!(
-            "{}{}{}",
-            edges(&[("m", "s")]),
-            routed("s", "sub", "true"),
-            routed("s", "e", "false")
-        )
+        edges(&[("m", "s")]),
+        routed("s", "sub", "true"),
+        routed("s", "e", "false")
     ) + &edges(&[("sub", "e")]);
     let flow = parse(&text).unwrap();
     let outline = flow.workflow();

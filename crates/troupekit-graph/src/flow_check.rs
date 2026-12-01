@@ -44,6 +44,9 @@ pub(crate) struct FlowFile {
     nodes: Vec<NodeFile>,
     #[serde(default)]
     edges: Vec<Edge>,
+    trace: Option<toml::Value>,
+    trace_content: Option<bool>,
+    trace_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -255,7 +258,7 @@ pub(crate) fn recheck(
     Ok(())
 }
 
-/// Validates the header (name, caps and state types) through
+/// Validates the header (name, caps, trace keys and state types) through
 /// `Workflow::parse` of a one-node workflow, so messages match workflow
 /// files exactly. Returns that workflow, whose start is a placeholder.
 fn header(file: &str, raw: &FlowFile) -> Result<Workflow, WorkflowError> {
@@ -267,6 +270,15 @@ fn header(file: &str, raw: &FlowFile) -> Result<Workflow, WorkflowError> {
     }
     if let Some(n) = raw.max_retries {
         table.insert("max_retries".into(), n.into());
+    }
+    if let Some(t) = &raw.trace {
+        table.insert("trace".into(), t.clone());
+    }
+    if let Some(c) = raw.trace_content {
+        table.insert("trace_content".into(), c.into());
+    }
+    if let Some(p) = &raw.trace_file {
+        table.insert("trace_file".into(), p.clone().into());
     }
     table.insert("state".into(), raw.state.clone().into());
     let mut end = toml::Table::new();
@@ -321,6 +333,10 @@ fn ranged(
     }
 }
 
+/// An agent node's reply fields (name to type) and its `sets` (reply
+/// field to state key), as `reply_fields` checked them.
+type ReplyMaps = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 /// Checks an agent node's reply `fields` (name to type) and `sets`
 /// (reply field to state key) against its goto targets, its `writes` key
 /// and `state`. Returns both maps, or the field and what is wrong.
@@ -330,7 +346,7 @@ fn reply_fields(
     goto: &[String],
     writes: Option<&str>,
     state: &BTreeMap<String, Value>,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), Problem> {
+) -> Result<ReplyMaps, Problem> {
     let e = |f: &str, m: String| (f.to_string(), m);
     let given = fields.is_some();
     let (fields, sets) = (fields.unwrap_or_default(), sets.unwrap_or_default());

@@ -831,7 +831,7 @@ async fn kept_write_refused_inside_a_child_step_has_an_escape() {
 }
 
 #[tokio::test]
-async fn kept_write_whose_slot_is_gone_is_traced_when_dropped() {
+async fn kept_write_whose_slot_is_gone_is_traced_and_refused() {
     let (store, gates) = (Store::default(), GatedTool::new());
     let io = io(&gates, model());
     let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
@@ -849,11 +849,16 @@ async fn kept_write_whose_slot_is_gone_is_traced_when_dropped() {
         .sink(sink.clone())
         .build()
         .unwrap();
-    tracer
+    let err = tracer
         .in_scope(run.step_durable(&io, &store))
         .await
-        .unwrap();
+        .unwrap_err();
     drop(tracer);
+    assert!(
+        matches!(&err, GraphError::Checkpoint(m) if m.contains("`a`") && m.contains("no branch")),
+        "{err}"
+    );
+    assert_eq!(gates.calls("a").len(), 1, "a refused step calls no tool");
     let dropped: Vec<Value> = sink
         .lines()
         .iter()
@@ -864,7 +869,11 @@ async fn kept_write_whose_slot_is_gone_is_traced_when_dropped() {
     assert_eq!(dropped[0]["cat"], "graphs");
     assert_eq!(dropped[0]["fields"]["node"], "a");
     assert_eq!(dropped[0]["fields"]["nth"], 5);
-    assert_eq!(gates.calls("a").len(), 2, "a whose kept slot is gone runs again");
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["a".to_string()]);
+    let mut run = restart(&store, &run).await;
+    run.step_durable(&io, &store).await.unwrap();
+    assert_eq!(gates.calls("a").len(), 2, "a whose kept slot is gone runs again after the escape");
 }
 
 async fn restart(store: &Store, run: &GraphRun) -> GraphRun {

@@ -152,9 +152,8 @@ async fn goto_agent_output_is_forced_to_its_targets() {
     assert_eq!(state["r"], json!("r!"));
     assert_eq!(state.get("l"), None, "only the chosen target runs");
     assert_eq!(state["pick"], json!({"next": "r", "reason": "right fits"}));
-    let schemas = schemas.lock().unwrap();
-    let schema = schemas[0]
-        .as_ref()
+    let schema = schemas.lock().unwrap()[0]
+        .clone()
         .expect("the goto agent asks for typed output");
     assert_eq!(schema["properties"]["next"]["enum"], json!(["l", "r"]));
 
@@ -527,8 +526,11 @@ mod fields {
         )
     }
 
-    fn replying(text: &'static str) -> (Arc<FnModel>, Arc<Mutex<Vec<Option<Value>>>>) {
-        let schemas: Arc<Mutex<Vec<Option<Value>>>> = Arc::default();
+    /// The output schema of each model request, in order.
+    type Schemas = Arc<Mutex<Vec<Option<Value>>>>;
+
+    fn replying(text: &'static str) -> (Arc<FnModel>, Schemas) {
+        let schemas: Schemas = Arc::default();
         let seen = schemas.clone();
         let model = Arc::new(FnModel::new("fake/m", move |req| {
             seen.lock().unwrap().push(req.output_schema.clone());

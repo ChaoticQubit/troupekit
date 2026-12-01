@@ -22,6 +22,21 @@ const TABLE: &[Row] = &[
     ("troupekit", "hello", "kit", "openai", ""),
     ("troupekit", "tool_agent", "kit", "openai", ""),
     ("troupekit", "kill_resume", "sqlite", "none", ""),
+    ("troupekit", "parallel_kill", "sqlite", "none", ""),
+    (
+        "troupekit",
+        "crew_report",
+        "sqlite",
+        "anthropic",
+        "the history of the bicycle",
+    ),
+    (
+        "troupekit",
+        "team_triage",
+        "sqlite",
+        "anthropic",
+        "My invoice shows a charge twice.",
+    ),
     (
         "troupekit",
         "support_agent",
@@ -88,6 +103,7 @@ const TABLE: &[Row] = &[
     ),
     ("troupekit", "course_app_team", "sqlite", "anthropic", ""),
     ("troupekit", "course_app_offline", "llama", "gguf", ""),
+    ("troupekit-host", "map_fanout", "", "none", "1"),
     ("troupekit-ffi", "overhead", "", "none", ""),
     ("troupekit-index", "latency", "", "none", ""),
     ("troupekit-index", "recall", "", "none", "5000"),
@@ -115,6 +131,7 @@ const TABLE: &[Row] = &[
         "none",
         "normal",
     ),
+    ("troupekit-store-sqlite", "branch_writes", "", "none", "100"),
     ("troupekit-trace", "point_cost", "", "none", ""),
     ("troupekit-cli", "ingest", "", "none", ""),
     ("troupekit-cli", "trace", "", "none", ""),
@@ -362,13 +379,13 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
     let mut cmd = cargo_with("run", &["--example", name, "--"]);
     let words: Vec<&str> = rest.split_whitespace().collect();
     match name {
-        "support_agent" => {
+        "support_agent" | "crew_report" | "team_triage" => {
             cmd.env("TROUPEKIT_MODEL", "anthropic/claude-haiku-5-5")
                 .env(
                     "TROUPEKIT_API_KEY",
                     std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
                 )
-                .env("TROUPEKIT_DB", scratch().join("support.db"))
+                .env("TROUPEKIT_DB", scratch().join(format!("{name}.db")))
                 .arg(rest);
         }
         "course_shared_budget" => {
