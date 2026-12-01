@@ -278,10 +278,16 @@ fn cargo_one(args: &[String], test: &str) -> Vec<String> {
 }
 
 /// The command that runs one pytest node of `file` alone. `node` is the
-/// id `--collect-only` printed. Output: its argv.
+/// id `--collect-only` printed, relative to pytest's rootdir, so the rerun
+/// names `file` itself plus the id's `::` part and works from any folder.
+/// Output: its argv.
 fn pytest_one(python: &str, file: &str, node: &str) -> Vec<String> {
-    let _ = file;
-    vec![python.into(), "-m".into(), "pytest".into(), node.into()]
+    let (_, test) = node
+        .split_once("::")
+        .expect("a collected pytest node id holds ::");
+    let target = format!("{file}::{test}");
+    assert!(target.starts_with(file), "the rerun names the given file");
+    vec![python.into(), "-m".into(), "pytest".into(), target]
 }
 
 /// Lists the pytest node ids of one file. Output: the ids.
