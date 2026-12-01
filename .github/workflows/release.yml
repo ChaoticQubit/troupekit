@@ -200,8 +200,76 @@ jobs:
           path: ${{ steps.sbom.outputs.path }}
           if-no-files-found: error
 
+  wheels:
+    name: wheel ${{ matrix.name }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64
+          - name: macos-arm64
+            runner: macos-latest
+            target: aarch64
+          - name: windows-x64
+            runner: windows-latest
+            target: x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: '2_28'
+          args: --release --locked -m crates/troupekit-py/Cargo.toml --out dist
+      - name: one wheel
+        shell: bash
+        run: test "$(find dist -name '*.whl' | wc -l)" -eq 1
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: py-wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
+        with:
+          command: sdist
+          args: -m crates/troupekit-py/Cargo.toml --out dist
+      - name: one sdist
+        run: test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: py-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   crates:
-    needs: [verify, cli, sbom]
+    needs: [verify, cli, sbom, wheels, sdist]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -251,6 +319,34 @@ jobs:
             echo "not on crates.io at $want:$missing"
             exit 1
           fi
+
+  pypi:
+    needs: crates
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/troupekit/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: py-*
+          path: dist
+          merge-multiple: true
+      - name: four wheels and one sdist at the tag version
+        shell: bash
+        run: |
+          want="${TAG#v}"
+          test "$(find dist -name '*.whl' | wc -l)" -eq 4
+          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
+          for file in dist/*; do
+            case "$(basename "$file")" in
+              "troupekit-$want-"*.whl | "troupekit-$want.tar.gz") ;;
+              *) echo "unexpected file or version: $file"; exit 1 ;;
+            esac
+          done
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
 
   github-release:
     needs: crates
