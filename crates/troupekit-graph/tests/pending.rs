@@ -1280,3 +1280,27 @@ async fn changed_child_flow_runs_again_once_its_kept_writes_are_dropped() {
         assert_eq!(state["x"], json!("b"), "{case}");
     }
 }
+
+const AGENT_START: &str = "name = 'solo'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+#[tokio::test]
+async fn agent_made_in_the_crashed_step_restores_without_a_second_call() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let workflow = Workflow::parse("test/solo.toml", AGENT_START).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let id = run.run_id();
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 1, 0), "the agent's finished write is kept");
+    let calls = model.calls();
+    assert!(calls >= 1, "the agent called its model before the crash");
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert_eq!(model.calls(), calls, "the restore pays no model call again");
+}
