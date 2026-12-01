@@ -245,7 +245,7 @@ def test_blocked_transport_chunk_lets_other_python_threads_run():
             troupekit.AgentBuilder("flood").instructions("Answer.").model(SELECTOR)
             .catalog_toml(CATALOG).host_transport(Flood()).build()
         )
-        answer = flooded.run("hi")
+        answer = flooded.stream("hi").result().text
         done.set()
         tracer.join()
         print(len(answer))

@@ -562,7 +562,7 @@ async fn host_model_that_never_answers_is_stalled() {
 async fn host_model_streaming_inside_the_idle_limit_answers() {
     let host = std::sync::Arc::new(Slow {
         pause: crate::host::HOST_IDLE / 4,
-        deltas: 4,
+        deltas: 8,
     });
     let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
     let reply = model.complete_billed(&plain()).await.unwrap();
@@ -571,5 +571,21 @@ async fn host_model_streaming_inside_the_idle_limit_answers() {
         vec![ContentPart::Text {
             text: "done".into()
         }]
+    );
+}
+
+#[tokio::test]
+async fn host_model_with_emulated_tools_streaming_inside_the_idle_limit_answers() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_IDLE / 4,
+        deltas: 8,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let failed = model.complete_billed(&with_tool()).await.unwrap_err();
+    assert_ne!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Stalled,
+        "{}",
+        failed.error
     );
 }

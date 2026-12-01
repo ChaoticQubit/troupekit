@@ -113,7 +113,8 @@ pub trait HostTool: Send + Sync {
 
     /// Runs the tool on `args_json`, arguments that match the schema.
     /// Output: the result text, at most 1 MiB, or a `HostError` the
-    /// model sees as an error result. Runs on a blocking worker thread.
+    /// model sees as an error result. Runs on a blocking worker thread;
+    /// after 300 s the run goes on with a timeout error result.
     fn call(&self, args_json: String) -> Result<String, HostError>;
 }
 
@@ -133,7 +134,8 @@ pub trait HostModel: Send + Sync {
 
     /// Answers `request`, pushing text deltas to `sink` when streaming.
     /// Output: the whole reply with token counts, or a `HostError`.
-    /// Runs on a blocking worker thread.
+    /// Runs on a blocking worker thread; 300 s with no delta and no
+    /// reply fails the call as stalled.
     fn generate(&self, request: HostRequest, sink: Arc<TokenSink>) -> Result<HostReply, HostError>;
 }
 
@@ -149,7 +151,7 @@ pub trait HostEmbedder: Send + Sync {
 
     /// Embeds `texts`, one vector per text, in order.
     /// Output: the vectors, or a `HostError`.
-    /// Runs on a blocking worker thread.
+    /// Runs on a blocking worker thread; after 300 s the call fails.
     fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, HostError>;
 }
 
@@ -160,7 +162,8 @@ pub trait HostEmbedder: Send + Sync {
 pub trait HostTransport: Send + Sync {
     /// Sends `request` and reports the response to `sink` before it
     /// returns. Output: `Ok` once the body is done, or a `HostError`
-    /// for a network failure. Runs on a blocking worker thread.
+    /// for a network failure. Runs on a blocking worker thread; 300 s
+    /// without the head or between chunks fails the call as a timeout.
     fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError>;
 }
 
@@ -173,6 +176,7 @@ pub struct TokenSink {
     deltas: Option<tokio::sync::mpsc::Sender<String>>,
     state: Mutex<SinkText>,
     cap: usize,
+    active: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -187,6 +191,7 @@ impl TokenSink {
     /// Empty deltas and deltas past the reply cap are dropped; while the
     /// queue is full, deltas are joined and sent as one once it drains.
     pub fn delta(&self, text: String) {
+        self.active.notify_one();
         let Some(deltas) = &self.deltas else {
             return;
         };
@@ -227,8 +232,16 @@ impl TokenSink {
             deltas: forward.then_some(sender),
             state: Mutex::new(SinkText::default()),
             cap,
+            active: tokio::sync::Notify::new(),
         };
         (Arc::new(sink), receiver)
+    }
+
+    /// Waits for the host's next `delta` call, forwarded or not, so the
+    /// run can tell a host that streams from one that stalled. Output:
+    /// none, once a delta came since the last wait.
+    pub(crate) async fn active(&self) {
+        self.active.notified().await;
     }
 }
 

@@ -218,6 +218,7 @@ impl HostModelAdapter {
         let joined = loop {
             tokio::select! {
                 Some(text) = deltas.recv() => on_delta(&Delta::TextDelta { text }),
+                () = rest.active() => {}
                 joined = &mut job => break joined,
                 () = tokio::time::sleep(crate::host::HOST_IDLE) => {
                     return Err(stalled(format!(

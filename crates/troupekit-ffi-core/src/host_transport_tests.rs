@@ -374,7 +374,7 @@ async fn transport_with_a_stalled_body_is_a_timeout() {
 async fn transport_slower_than_the_idle_limit_overall_still_answers() {
     let steady = host(Box::new(|request, sink| {
         sink.head(200, request.url, vec![]);
-        for _ in 0..4 {
+        for _ in 0..8 {
             std::thread::sleep(crate::host::HOST_IDLE / 4);
             sink.chunk(b"a".to_vec());
         }
@@ -382,5 +382,5 @@ async fn transport_slower_than_the_idle_limit_overall_still_answers() {
     }));
     let transport = wrap_transport(steady, BASE, false, 1024);
     let body = body_of(transport.as_ref(), &format!("{BASE}/chat")).await;
-    assert_eq!(body, Ok(b"aaaa".to_vec()));
+    assert_eq!(body, Ok(b"aaaaaaaa".to_vec()));
 }
