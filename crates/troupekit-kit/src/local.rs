@@ -269,20 +269,63 @@ impl Agent {
         choice: &LocalChoice,
     ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
         let model = load(choice, &self.fetch(), &mut Loads::new(), true).await?;
-        embedder_of(self.name(), &model)
+        embedder_of(self.name(), &model, choice.embedder_id())
     }
 }
 
-/// Wraps `model` as an on-device embedder for agent `owner`.
+impl LocalChoice {
+    /// The id an on-device embedder from this choice reports: `local/<id>`
+    /// for a catalog model, `file:<path>` for a file, and `None` for a
+    /// model value, which has no stable name.
+    #[cfg(feature = "knowledge")]
+    pub(crate) fn embedder_id(&self) -> Option<String> {
+        match self {
+            LocalChoice::Catalog(id) => Some(format!("local/{id}")),
+            LocalChoice::File(path) => Some(format!("file:{}", path.display())),
+            LocalChoice::Model(_) => None,
+        }
+    }
+}
+
+/// An on-device embedder with the id of the model it was loaded from,
+/// so an ingest can tell one local model from another.
+#[cfg(feature = "knowledge")]
+struct NamedEmbedder {
+    inner: troupekit_local::LocalEmbedder,
+    id: Option<String>,
+}
+
+#[cfg(feature = "knowledge")]
+#[async_trait::async_trait]
+impl troupekit_context::embed::Embedder for NamedEmbedder {
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    async fn embed(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, troupekit_context::error::ContextError> {
+        self.inner.embed(texts).await
+    }
+
+    fn id(&self) -> Option<String> {
+        self.id.clone()
+    }
+}
+
+/// Wraps `model` as an on-device embedder for agent `owner` that reports
+/// `id`, the name of the model it was loaded from.
 /// Output: the embedder, or a `Config` error naming
 /// `Knowledge::local_embedder(..)` when the model cannot embed.
 #[cfg(feature = "knowledge")]
 pub(crate) fn embedder_of(
     owner: &str,
     model: &Arc<dyn LocalModel>,
+    id: Option<String>,
 ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
     match troupekit_local::LocalEmbedder::new(model.clone()) {
-        Ok(embedder) => Ok(Arc::new(embedder)),
+        Ok(inner) => Ok(Arc::new(NamedEmbedder { inner, id })),
         Err(troupekit_local::LocalError::Unsupported(_)) => Err(KitError::config(
             owner,
             "the local model cannot embed: call Knowledge::dir(..).local_embedder(..) \

@@ -204,8 +204,9 @@ pub async fn ingest_dir(
         chunks: 0,
     };
     let at_ms = SystemClock.now_ms();
+    let embedder_id = embedder.id();
     for file in walked.files {
-        let ingest_hash = ingest_hash(&file.content_hash, settings);
+        let ingest_hash = ingest_hash(&file.content_hash, settings, embedder_id.as_deref());
         let previous = vectors.source_hash(&settings.scope, &file.source).await?;
         if previous.as_deref() == Some(ingest_hash.as_str()) {
             report.skipped += 1;
@@ -260,16 +261,17 @@ pub async fn ingest_dir(
 }
 
 /// Hash stored per source: the file's content hash together with the
-/// origin and chunk config its chunks were made with, so a settings
-/// change no longer matches and the file is ingested again.
-/// Input: the content hash and the settings. Output: 16 hex chars.
-fn ingest_hash(content_hash: &str, settings: &IngestSettings) -> String {
+/// origin and chunk config its chunks were made with and the embedder's
+/// id, so a settings or embedder change no longer matches and the file is
+/// ingested again. An embedder with no id hashes as before ids existed.
+/// Input: the content hash, the settings and the embedder id. Output: 16
+/// hex chars.
+fn ingest_hash(content_hash: &str, settings: &IngestSettings, embedder: Option<&str>) -> String {
     let max = settings.chunk.max_tokens.to_string();
     let overlap = settings.chunk.overlap_tokens.to_string();
-    let hash = format!(
-        "{:016x}",
-        stable_hash(&[content_hash, settings.origin.as_str(), &max, &overlap])
-    );
+    let mut parts = vec![content_hash, settings.origin.as_str(), &max, &overlap];
+    parts.extend(embedder);
+    let hash = format!("{:016x}", stable_hash(&parts));
     assert_eq!(hash.len(), 16, "ingest hash is 16 hex chars");
     hash
 }
@@ -482,5 +484,27 @@ impl fmt::Debug for Knowledge {
             .field("allow_failed", &self.allow_failed)
             .field("allow_remove_all", &self.allow_remove_all)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_embedder_without_an_id_keeps_the_hash_it_had_before_ids() {
+        let settings = IngestSettings::default();
+        let max = settings.chunk.max_tokens.to_string();
+        let overlap = settings.chunk.overlap_tokens.to_string();
+        let before = format!(
+            "{:016x}",
+            stable_hash(&["abc", settings.origin.as_str(), &max, &overlap])
+        );
+        assert_eq!(ingest_hash("abc", &settings, None), before);
+        assert_ne!(ingest_hash("abc", &settings, Some("hashing:32")), before);
+        assert_ne!(
+            ingest_hash("abc", &settings, Some("hashing:32")),
+            ingest_hash("abc", &settings, Some("other/model"))
+        );
     }
 }

@@ -567,7 +567,7 @@ impl Agent {
     ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
         #[cfg(feature = "local")]
         if let (true, Some(model)) = (self.route.local_only, &self.route.local_model) {
-            return crate::local::embedder_of(&self.name, model);
+            return crate::local::embedder_of(&self.name, model, self.selector());
         }
         crate::model::default_embedder(ModelChoice {
             agent: &self.name,
