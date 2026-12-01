@@ -13,7 +13,9 @@ use troupekit_core::store::{
     BlobStore, CheckpointStore, JobQueue, KeywordStore, MemoryLog, UsageLedger, VectorStore,
 };
 
+mod blobs;
 mod checkpoints;
+mod memory;
 
 /// The time every store opened for a case starts at, in Unix milliseconds.
 /// Cases compute due times and expiries from it and `Opened::advance`.
@@ -157,6 +159,8 @@ pub(crate) struct Case {
 fn cases() -> Vec<Case> {
     let mut all = Vec::new();
     all.extend(checkpoints::cases());
+    all.extend(memory::cases());
+    all.extend(blobs::cases());
     assert!(all.iter().map(|c| c.name).collect::<BTreeSet<_>>().len() == all.len());
     all
 }
