@@ -307,3 +307,52 @@ async fn replay_from_node() {
         "{first:?}"
     );
 }
+
+/// An edit of a run this graph is stepping in the same process is
+/// refused, so it never saves a step over the step in flight and never
+/// drops that step's kept branch writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_state_of_a_run_in_flight_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    let calls = Arc::new(Calls::default());
+    let built = fan(Storage::sqlite(&path), calls.clone())
+        .build()
+        .await
+        .unwrap();
+    let running = built.clone();
+    let cut = tokio::spawn(async move { running.run_with("  hi  ").await });
+    let store = SqliteStore::open(&path).await.unwrap();
+    let begin = Instant::now();
+    let (id, next) = loop {
+        assert!(begin.elapsed() < WAIT, "fast's write never became durable");
+        let run = *calls.run.lock().unwrap();
+        if let Some(id) = run {
+            let next = store.latest(id).await.unwrap().map_or(0, |cp| cp.step + 1);
+            let writes = store.branch_writes(id, next).await.unwrap();
+            if writes.iter().any(|w| w.node() == "fast") && calls.slow.load(Ordering::SeqCst) == 1 {
+                break (id, next);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let edit = built
+        .update_state(id, "clean", serde_json::json!("edited"))
+        .await;
+    assert!(
+        matches!(&edit, Err(troupekit::KitError::Config { message, .. }) if message.contains("in flight")),
+        "{edit:?}"
+    );
+    let writes = store.branch_writes(id, next).await.unwrap();
+    assert!(
+        writes.iter().any(|w| w.node() == "fast"),
+        "the step in flight keeps its kept write"
+    );
+    assert_eq!(store.latest(id).await.unwrap().unwrap().step + 1, next, "no step was saved over it");
+    cut.abort();
+    assert!(cut.await.unwrap_err().is_cancelled());
+    built
+        .update_state(id, "clean", serde_json::json!("edited"))
+        .await
+        .unwrap();
+}

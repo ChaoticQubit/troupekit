@@ -93,6 +93,7 @@ impl BuiltGraph {
     ) -> Result<Progress, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
+        let _busy = self.busy(run_id).map_err(|e| KitError::in_run(run_id, e))?;
         let clock = inner.io.base.agent.clock();
         let settled = !matches!(
             run.status(),
