@@ -1930,6 +1930,54 @@ impl Model for Resends {
 }
 
 #[tokio::test]
+async fn a_call_limit_covers_every_resend_of_a_routed_call() {
+    let probe = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    let sent = probe.seen.lock().unwrap()[0].clone();
+    let limits = Limits {
+        call: Some(troupekit_agent::budget::estimate(&sent, &PRICE)),
+        ..Limits::default()
+    };
+
+    let resends = Arc::new(Resends {
+        extra: 1,
+        seen: Mutex::new(Vec::new()),
+    });
+    let policy = troupekit_providers::route::RoutePolicy::parse(
+        "solo.toml",
+        "name = \"solo\"\ndefault = \"cloud\"\norder = [\"cloud\"]\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let routed = troupekit_providers::route::RoutedModel::builder(policy)
+        .remote("cloud", resends.clone(), PRICE)
+        .build()
+        .unwrap();
+    assert_eq!(routed.extra_calls(&sent), 1);
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", Arc::new(routed), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.step(&io).await,
+        StepOutcome::Paused(PauseReason::Budget {
+            limit: "call".into()
+        }),
+        "a routed call that resends was budgeted as one call"
+    );
+    assert!(resends.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_call_limit_covers_every_resend_of_one_call() {
     let probe = Arc::new(Resends {
         extra: 0,
