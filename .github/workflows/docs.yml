@@ -108,6 +108,7 @@ jobs:
             --max-concurrency 16
             --max-retries 5
             --retry-wait-time 10
+            --exclude '^https://github\.com/[^/]+/[^/]+/blob/[0-9a-f]{40}/'
             --exclude '^https://docs\.rs/troupekit'
             --exclude '^https://github\.com/ChaoticQubit/troupekit/blob/main/CONTRIBUTING\.md$'
             --exclude-path 'website/build/html/404\.html'
