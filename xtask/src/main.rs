@@ -13,7 +13,7 @@ website commands:
   pdf-front [root]                  cover and contents page for the PDF
   pdf-check [root]                  built PDF has cover, contents, bookmarks
   seo <root> [--check]              sitemap.xml, robots.txt, canonical links
-  workflow-test [root]              docs.yml deploys only after a release
+  workflow-test [root]              docs.yml deploys only released docs
   versions [root]                   docs pin troupekit at major.minor";
 
 /// Dispatches one command. Input: the arguments after `cargo xtask`.

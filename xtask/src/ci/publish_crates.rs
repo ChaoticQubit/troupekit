@@ -22,7 +22,8 @@ use super::{cargo, code, fail, status_code};
 const WAIT: Duration = Duration::from_secs(630);
 
 /// Rounds at most: 24 waits take 4 h 12 min, inside the crates job's
-/// 330-minute timeout with room for the release-plz rounds themselves.
+/// 330-minute timeout with about 78 minutes left for the release-plz runs,
+/// one per publish phase each round, that skip crates already published.
 const ROUNDS_MAX: usize = 25;
 
 /// Tries per crates.io lookup, so one transient answer does not end a
