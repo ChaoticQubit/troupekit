@@ -283,6 +283,14 @@ tests = [
     "features::wrong_api_key_is_a_clear_error_without_the_key",
 ]
 
+[[set]]
+claim = "B4"
+tests = [
+    "test_python_killed_run_resumes_in_a_new_process",
+    "RealModelTest.kotlinKilledRunResumesInANewProcess",
+    "KillResumeRealTests.testSwiftKilledRunResumesInANewProcess",
+]
+
 [[test]]
 name = "retry::a_rate_limited_call_waits_the_server_delay_then_answers"
 claims = ["P6"]
@@ -784,5 +792,15 @@ partial = ["L3"]
 
 [[test]]
 name = "test_python_killed_run_resumes_in_a_new_process"
+claims = ["B4", "D1"]
+partial = ["B4"]
+
+[[test]]
+name = "RealModelTest.kotlinKilledRunResumesInANewProcess"
+claims = ["B4", "D1"]
+partial = ["B4"]
+
+[[test]]
+name = "KillResumeRealTests.testSwiftKilledRunResumesInANewProcess"
 claims = ["B4", "D1"]
 partial = ["B4"]

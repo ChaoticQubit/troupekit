@@ -119,4 +119,49 @@ class RealModelTest {
         }
         record(test, line, "pass", started)
     }
+
+    @Test
+    fun kotlinKilledRunResumesInANewProcess() = runBlocking {
+        val test = "RealModelTest.kotlinKilledRunResumesInANewProcess"
+        val line = Throwable().stackTrace[0].lineNumber
+        val started = System.currentTimeMillis()
+        needKey(test, line, started)
+        try {
+            ContractRuntime.ready()
+            val dir = java.nio.file.Files.createTempDirectory("troupekit-b4").toFile()
+            val database = File(dir, "runs.db")
+            val marker = File(dir, "marker")
+            val idFile = File(dir, "run-id")
+            val java = File(System.getProperty("java.home"), "bin/java").path
+            val worker = ProcessBuilder(
+                java,
+                "-cp",
+                System.getProperty("java.class.path"),
+                "-Djna.library.path=" + System.getProperty("jna.library.path"),
+                "-Dtroupekit.repo=" + System.getProperty("troupekit.repo"),
+                "dev.troupekit.contract.KillWorkerKt",
+                database.path,
+                marker.path,
+                idFile.path,
+            ).inheritIO().start()
+            val deadline = System.currentTimeMillis() + KILL_WAIT_MS
+            while (!marker.exists()) {
+                assertTrue("the worker ended before the tool call", worker.isAlive)
+                assertTrue("the worker never reached the tool", System.currentTimeMillis() < deadline)
+                Thread.sleep(100)
+            }
+            worker.destroyForcibly().waitFor()
+            val code = "K${ProcessHandle.current().pid()}${System.currentTimeMillis()}"
+            val tool = LockboxTool(code)
+            val answer = keeper(database.path, tool).resume(idFile.readText().trim())
+            assertTrue("the resumed run never ran the tool", tool.calls >= 1)
+            assertTrue("the resumed run did not answer from the tool: $answer", answer.contains(code))
+        } catch (e: Throwable) {
+            record(test, line, "fail", started)
+            throw e
+        }
+        record(test, line, "pass", started)
+    }
 }
+
+private const val KILL_WAIT_MS = 120_000L

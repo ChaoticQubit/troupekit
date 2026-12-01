@@ -132,7 +132,7 @@ jobs:
           cd bindings/kotlin
           if [ "$E2E_RECORD" = true ]; then
             status=0
-            for t in kotlinAgentAnswersFromTheRealModel kotlinRunBudgetPausesAfterRealSpend; do
+            for t in kotlinAgentAnswersFromTheRealModel kotlinRunBudgetPausesAfterRealSpend kotlinKilledRunResumesInANewProcess; do
               "$GITHUB_WORKSPACE/target/debug/xtask" record "$E2E_RECORD_DIR/kotlin" "RealModelTest.$t" -- \
                 ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests "dev.troupekit.contract.RealModelTest.$t" || status=1
             done
@@ -218,13 +218,13 @@ jobs:
           export E2E_RESULTS="$RUNNER_TEMP/e2e-results-swift.jsonl"
           if [ "$E2E_RECORD" = true ]; then
             status=0
-            for t in testSwiftAgentAnswersFromTheRealModel testSwiftRunBudgetPausesAfterRealSpend; do
-              target/debug/xtask record "$RUNNER_TEMP/recordings/swift" "RealModelTests.$t" -- \
-                swift test --filter "RealModelTests/$t" || status=1
+            for t in RealModelTests/testSwiftAgentAnswersFromTheRealModel RealModelTests/testSwiftRunBudgetPausesAfterRealSpend KillResumeRealTests/testSwiftKilledRunResumesInANewProcess; do
+              target/debug/xtask record "$RUNNER_TEMP/recordings/swift" "${t%%/*}.${t##*/}" -- \
+                swift test --filter "$t" || status=1
             done
             exit "$status"
           else
-            swift test --filter RealModelTests
+            swift test --filter 'RealModelTests|KillResumeRealTests'
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always() && env.E2E_RECORD == 'true'
