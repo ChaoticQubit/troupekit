@@ -395,6 +395,33 @@ impl BlobStore for SqliteStore {
     }
 }
 
+/// Adds `usage` to the total of `key` inside `tx`, refusing a counter
+/// that would pass `i64::MAX`. Input: the open write. Output: the error.
+fn add_usage(tx: &Transaction<'_>, key: &str, usage: Usage) -> Result<(), CoreError> {
+    let total = read_usage(tx, key)?;
+    let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
+    let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
+    let cost = add_counter(
+        "cost_usd_micros",
+        total.cost_usd_micros,
+        usage.cost_usd_micros,
+    )?;
+    let written = tx
+        .execute(
+            "INSERT INTO usage_total \
+             (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
+             input_tokens = excluded.input_tokens, \
+             output_tokens = excluded.output_tokens, \
+             cost_usd_micros = excluded.cost_usd_micros",
+            params![key, input, output, cost],
+        )
+        .map_err(db)?;
+    assert_eq!(written, 1);
+    assert_eq!(read_usage(tx, key)?, total + usage);
+    Ok(())
+}
+
 fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
     let row: Option<(i64, i64, i64)> = conn
         .query_row(
@@ -464,27 +491,37 @@ impl UsageLedger for SqliteStore {
         let key = key.to_string();
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let total = read_usage(&tx, &key)?;
-            let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
-            let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
-            let cost = add_counter(
-                "cost_usd_micros",
-                total.cost_usd_micros,
-                usage.cost_usd_micros,
-            )?;
-            let written = tx
-                .execute(
-                    "INSERT INTO usage_total \
-                     (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
-                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
-                     input_tokens = excluded.input_tokens, \
-                     output_tokens = excluded.output_tokens, \
-                     cost_usd_micros = excluded.cost_usd_micros",
-                    params![key, input, output, cost],
+            add_usage(&tx, &key, usage)?;
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let Ok(id) = i64::try_from(hold) else {
+            return self.record(key, usage).await;
+        };
+        let key = key.to_string();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let live: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM usage_hold WHERE id = ?1)",
+                    [id],
+                    |r| r.get(0),
                 )
                 .map_err(db)?;
-            assert_eq!(written, 1);
-            assert_eq!(read_usage(&tx, &key)?, total + usage);
+            let ended = tx
+                .execute(
+                    "DELETE FROM usage_hold_key WHERE hold = ?1 AND ledger_key = ?2",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            assert!(ended <= 1, "a hold holds a key once");
+            if live && ended == 0 {
+                return Ok(());
+            }
+            add_usage(&tx, &key, usage)?;
             tx.commit().map_err(db)
         })
         .await
