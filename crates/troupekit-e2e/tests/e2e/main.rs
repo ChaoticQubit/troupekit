@@ -7,6 +7,7 @@ mod features;
 mod harness;
 #[cfg(feature = "local")]
 mod offline;
+mod providers;
 mod retrieval;
 mod spend;
 mod tools;
