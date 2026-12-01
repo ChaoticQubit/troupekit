@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
+use troupekit_core::message::{ContentPart, MediaSource};
 use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
 use troupekit_providers::request::{CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
@@ -402,6 +403,25 @@ async fn rejects_invalid_or_mismatched_requests_before_sending() {
         ProviderErrorKind::Network
     );
     assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_gemini_request_with_a_video_url_is_refused_before_sending() {
+    let (model, transport) = scripted_model(Protocol::Gemini, vec![]);
+    let mut req = CompletionRequest::user("describe it", 10);
+    req.messages[0].parts.push(ContentPart::Image {
+        media_type: "video/mp4".into(),
+        source: MediaSource::Url {
+            url: "gs://bucket/clip.mp4".into(),
+        },
+    });
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::BadRequest);
+    assert_eq!(failed.usage, Usage::default());
+    assert!(
+        transport.sent().is_empty(),
+        "a video billed past its 4096-token allowance was sent"
+    );
 }
 
 #[tokio::test]

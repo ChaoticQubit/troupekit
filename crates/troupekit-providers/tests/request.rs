@@ -1,6 +1,6 @@
 use serde_json::json;
 use troupekit_core::error::ProviderErrorKind;
-use troupekit_core::message::{Message, Role};
+use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 
@@ -32,6 +32,33 @@ fn validates_requests() {
             ProviderErrorKind::BadRequest,
             "case {i}"
         );
+    }
+}
+
+/// A request whose user message also carries a media part by URL.
+/// Input: the media type. Output: the request.
+fn with_url_media(media_type: &str) -> CompletionRequest {
+    let mut r = CompletionRequest::user("hi", 10);
+    r.messages[0].parts.push(ContentPart::Image {
+        media_type: media_type.into(),
+        source: MediaSource::Url {
+            url: "https://example.com/file".into(),
+        },
+    });
+    r
+}
+
+#[test]
+fn a_url_media_part_must_be_an_image() {
+    for refused in ["video/mp4", "application/pdf", "audio/mpeg", "", "imagex/png", "image"] {
+        assert_eq!(
+            with_url_media(refused).validate().unwrap_err().kind,
+            ProviderErrorKind::BadRequest,
+            "{refused:?} by URL is not an image the 4096-token allowance covers"
+        );
+    }
+    for kept in ["image/png", "image/jpeg", "IMAGE/WEBP"] {
+        assert!(with_url_media(kept).validate().is_ok(), "{kept}");
     }
 }
 
