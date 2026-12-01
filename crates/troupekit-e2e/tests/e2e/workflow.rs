@@ -391,3 +391,236 @@ async fn budget_pause_then_raise_budget_finishes() {
         "the model wrote the draft after the raise"
     );
 }
+
+const LEASE_DB: &str = "E2E_LEASE_DB";
+const LEASE_LOG: &str = "E2E_LEASE_LOG";
+const LEASE_RUN: &str = "E2E_LEASE_RUN";
+const LEASE_GATE: &str = "E2E_LEASE_GATE";
+const LEASE_MS: i64 = 2_000;
+
+const LEASED: &str = r#"
+name = "leased"
+start = "mark"
+[state]
+goal = "string"
+marked = "string"
+held = "string"
+sealed = "string"
+[[nodes]]
+id = "mark"
+kind = "tool"
+tool = "mark"
+reads = ["goal"]
+writes = "marked"
+[[nodes]]
+id = "hold"
+kind = "tool"
+tool = "hold_lease"
+reads = ["marked"]
+writes = "held"
+[[nodes]]
+id = "seal"
+kind = "tool"
+tool = "seal_job"
+reads = ["held"]
+writes = "sealed"
+[[nodes]]
+id = "done"
+kind = "end"
+[[edges]]
+from = "mark"
+to = "hold"
+[[edges]]
+from = "hold"
+to = "seal"
+[[edges]]
+from = "seal"
+to = "done"
+"#;
+
+/// Appends `line` to the log file named by `E2E_LEASE_LOG`, so the test
+/// can count which steps ran across both workers. Input: the line.
+fn lease_log(line: &str) {
+    use std::io::Write;
+    let path = std::env::var(LEASE_LOG).expect("log path");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open the step log");
+    writeln!(file, "{line}").expect("log a step");
+}
+
+/// The first step: logs `mark` and passes the goal on.
+#[tool]
+fn mark(goal: String) -> Json<String> {
+    lease_log("mark");
+    Json(format!("{}!", goal.trim()))
+}
+
+/// The step the first worker dies in. With `E2E_LEASE_GATE` set it logs
+/// `held` and never returns, so the parent kills the worker while it
+/// holds the job's lease; otherwise it logs `hold` and passes on.
+#[tool]
+async fn hold_lease(marked: String) -> Json<String> {
+    if std::env::var(LEASE_GATE).is_ok() {
+        lease_log("held");
+        std::future::pending::<()>().await;
+    }
+    lease_log("hold");
+    Json(marked)
+}
+
+/// The last step: logs `seal` and wraps the input in brackets.
+#[tool]
+fn seal_job(held: String) -> Json<String> {
+    lease_log("seal");
+    Json(format!("[{held}]"))
+}
+
+/// The graph io of a tool-only host: the registry holds the three steps
+/// and time comes from the system clock. Output: the graph io.
+fn lease_io() -> Arc<SimpleGraphIo> {
+    let mut tools = ToolRegistry::new();
+    tools.register(mark.into_arc()).expect("register mark");
+    tools
+        .register(hold_lease.into_arc())
+        .expect("register hold_lease");
+    tools
+        .register(seal_job.into_arc())
+        .expect("register seal_job");
+    let mut agent = SimpleIo::new(tools);
+    agent.clock = Arc::new(SystemClock);
+    let personas = PersonaLoader::new(Vec::new());
+    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+/// Reads the step log. Input: the file. Output: one entry per line.
+fn lease_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_workers_lease_expires_and_another_worker_finishes_the_job() {
+    let _row = row!(
+        "host.lease_takeover",
+        "workflow::a_killed_workers_lease_expires_and_another_worker_finishes_the_job",
+        Mode::Offline
+    );
+    let spend = Spend::open().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = dir.path().join("lease.db");
+    let log = dir.path().join("steps");
+    let out = dir.path().join("run");
+    let mut first = child("workflow::lease_worker", "lease-first", &spend)
+        .env(LEASE_DB, &db)
+        .env(LEASE_LOG, &log)
+        .env(LEASE_RUN, &out)
+        .env(LEASE_GATE, "1")
+        .spawn()
+        .expect("spawn the first worker");
+    let start = Instant::now();
+    while !lease_lines(&log).iter().any(|l| l == "held") {
+        if start.elapsed() > DEADLINE {
+            let _ = first.kill();
+            panic!("the first worker never reached `hold`");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    first.kill().expect("kill the first worker");
+    let _ = first.wait();
+    let id: RunId = std::fs::read_to_string(&out)
+        .expect("the first worker saved its run id")
+        .trim()
+        .parse()
+        .expect("a run id");
+    let store = SqliteStore::open(&db).await.expect("open");
+    assert!(
+        matches!(
+            store.job(id).await.expect("job"),
+            Some(JobState::Leased { .. })
+        ),
+        "the killed worker left the job leased"
+    );
+    let status = child("workflow::lease_worker", "lease-second", &spend)
+        .env(LEASE_DB, &db)
+        .env(LEASE_LOG, &log)
+        .env(LEASE_RUN, &out)
+        .status()
+        .expect("run the second worker");
+    assert!(status.success(), "the second worker failed: {status}");
+    assert_eq!(
+        store.job(id).await.expect("job"),
+        Some(JobState::Done),
+        "the second worker finished the job"
+    );
+    let done = saved(&db, id).await;
+    assert_eq!(*done.status(), GraphStatus::Done, "the run is done");
+    assert_eq!(
+        done.state()["sealed"],
+        json!("[the sea!]"),
+        "the run went on from the checkpoint before the kill"
+    );
+    assert_eq!(
+        lease_lines(&log),
+        ["mark", "held", "hold", "seal"],
+        "the killed step ran twice, every finished step once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "worker process of the host.lease_takeover row"]
+async fn lease_worker() {
+    let first = is_role("lease-first");
+    if !first && !is_role("lease-second") {
+        return;
+    }
+    let db = PathBuf::from(std::env::var(LEASE_DB).expect("db path"));
+    let out = PathBuf::from(std::env::var(LEASE_RUN).expect("run id path"));
+    let troupe = Troupe::builder().sqlite(&db).build().await.expect("open");
+    let io = lease_io();
+    let runner = Arc::new(troupe.runner(io.clone()).with_lease_ms(LEASE_MS));
+    let opts = troupekit::host::WorkOptions {
+        idle_ms: 100,
+        ..Default::default()
+    };
+    if first {
+        let wf = Workflow::parse("leased.toml", LEASED).expect("valid workflow");
+        let input: Map<String, Value> = [("goal".to_string(), json!("the sea"))]
+            .into_iter()
+            .collect();
+        let run = GraphRun::new(wf, input, troupekit::agent::Limits::default(), io.as_ref())
+            .await
+            .expect("new run");
+        runner.enqueue(&run).await.expect("enqueue");
+        std::fs::write(&out, run.run_id().to_string()).expect("save the run id");
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        runner.work(opts, shutdown).await;
+        panic!("the gate should have held the first worker");
+    }
+    let id: RunId = std::fs::read_to_string(&out)
+        .expect("run id")
+        .trim()
+        .parse()
+        .expect("a run id");
+    let store = SqliteStore::open(&db).await.expect("open");
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = {
+        let runner = runner.clone();
+        tokio::spawn(async move { runner.work(opts, shutdown).await })
+    };
+    let start = Instant::now();
+    while store.job(id).await.expect("job") != Some(JobState::Done) {
+        assert!(
+            start.elapsed() < DEADLINE,
+            "the second worker did not finish the job"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.send(true).expect("stop the worker");
+    worker.await.expect("the worker stopped");
+}
