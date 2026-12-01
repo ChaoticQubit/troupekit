@@ -165,7 +165,7 @@ async fn store_settings_pass_through_sqlite_with() {
     let troupe = Troupe::builder().sqlite_with(store).build().await.unwrap();
     assert!(matches!(
         troupe.blobs().put("big", vec![0; 9]).await,
-        Err(CoreError::Store(_))
+        Err(CoreError::TooLarge(m)) if m.contains("max_blob_bytes")
     ));
     troupe.blobs().put("fits", vec![0; 8]).await.unwrap();
 }
