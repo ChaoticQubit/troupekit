@@ -357,6 +357,12 @@ async fn a_stream_past_the_host_reply_cap_bills_at_least_max_tokens() {
         .stream_billed(&req, &mut |_: &Delta| {})
         .await
         .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Decode,
+        "the stream failed before the reply cap: {:?}",
+        failed.error
+    );
     assert!(
         failed.usage.output_tokens >= u64::from(req.max_tokens),
         "an accepted stream cut at the host reply cap billed {} output tokens, under max_tokens {}",
