@@ -505,3 +505,71 @@ fn generated_ids_skip_explicit_ids_in_the_history() {
     let parts = parse(&req, &caps, &native).unwrap();
     assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
 }
+
+struct Slow {
+    pause: std::time::Duration,
+    deltas: usize,
+}
+
+impl crate::host::HostModel for Slow {
+    fn id(&self) -> String {
+        "host/slow".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        HostModelCaps {
+            streaming: true,
+            ..HostModelCaps::default()
+        }
+    }
+
+    fn generate(
+        &self,
+        _request: crate::records::HostRequest,
+        sink: std::sync::Arc<TokenSink>,
+    ) -> Result<HostReply, crate::records::HostError> {
+        for _ in 0..self.deltas {
+            std::thread::sleep(self.pause);
+            sink.delta("a".into());
+        }
+        std::thread::sleep(self.pause);
+        Ok(text_reply("done"))
+    }
+}
+
+fn plain() -> CompletionRequest {
+    CompletionRequest::user("hi", 100)
+}
+
+#[tokio::test]
+async fn host_model_that_never_answers_is_stalled() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_STALL,
+        deltas: 0,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let failed = tokio::time::timeout(crate::host::HOST_STALL / 2, model.complete_billed(&plain()))
+        .await
+        .expect("the run waited on the host model")
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Stalled
+    );
+}
+
+#[tokio::test]
+async fn host_model_streaming_inside_the_idle_limit_answers() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_IDLE / 4,
+        deltas: 4,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let reply = model.complete_billed(&plain()).await.unwrap();
+    assert_eq!(
+        reply.message.parts,
+        vec![ContentPart::Text {
+            text: "done".into()
+        }]
+    );
+}

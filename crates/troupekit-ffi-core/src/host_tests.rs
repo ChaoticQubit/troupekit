@@ -102,6 +102,41 @@ async fn host_tool_panic_reaches_model_as_error_output() {
     assert_eq!(out.content, "host tool `boom` panicked");
 }
 
+struct Stalled;
+
+impl HostTool for Stalled {
+    fn name(&self) -> String {
+        "stalled".into()
+    }
+
+    fn description(&self) -> String {
+        "Never answers in time.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        r#"{"type":"object"}"#.into()
+    }
+
+    fn call(&self, _args_json: String) -> Result<String, HostError> {
+        std::thread::sleep(crate::host::HOST_STALL);
+        Ok("late".into())
+    }
+}
+
+#[tokio::test]
+async fn host_tool_that_never_answers_is_an_error_output() {
+    let tool = wrap_tool(Arc::new(Stalled)).unwrap();
+    let out = tokio::time::timeout(
+        crate::host::HOST_STALL / 2,
+        tool.call(json!({}), &ToolContext::default()),
+    )
+    .await
+    .expect("the run waited on the host tool")
+    .unwrap();
+    assert!(out.is_error);
+    assert!(out.content.contains("did not answer"), "{}", out.content);
+}
+
 #[cfg(feature = "knowledge")]
 mod embedder {
     use crate::host::{wrap_embedder, HostEmbedder, MAX_EMBED_BATCH};
@@ -141,6 +176,29 @@ mod embedder {
 
     fn texts(count: usize) -> Vec<String> {
         (0..count).map(|i| format!("text {i}")).collect()
+    }
+
+    struct Stalled;
+
+    impl HostEmbedder for Stalled {
+        fn dims(&self) -> u32 {
+            2
+        }
+
+        fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, HostError> {
+            std::thread::sleep(crate::host::HOST_STALL);
+            Ok(good(texts.len(), 2))
+        }
+    }
+
+    #[tokio::test]
+    async fn embedder_that_never_answers_fails() {
+        let embedder = wrap_embedder(Arc::new(Stalled)).unwrap();
+        let got = tokio::time::timeout(crate::host::HOST_STALL / 2, embedder.embed(&texts(1)))
+            .await
+            .expect("the run waited on the host embedder");
+        let error = got.unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "{error}");
     }
 
     #[tokio::test]

@@ -331,3 +331,56 @@ async fn transport_accepts_final_url_with_the_default_port() {
         .unwrap();
     assert_eq!(err.kind, HttpErrorKind::Rejected);
 }
+
+#[tokio::test]
+async fn transport_without_a_head_in_time_is_a_timeout() {
+    let stalled = host(Box::new(|_, _| {
+        std::thread::sleep(crate::host::HOST_STALL);
+        Ok(())
+    }));
+    let transport = wrap_transport(stalled, BASE, false, 1024);
+    let got = tokio::time::timeout(
+        crate::host::HOST_STALL / 2,
+        body_of(transport.as_ref(), &format!("{BASE}/chat")),
+    )
+    .await;
+    assert_eq!(
+        got.expect("the run waited on the host"),
+        Err(HttpErrorKind::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn transport_with_a_stalled_body_is_a_timeout() {
+    let stalled = host(Box::new(|request, sink| {
+        sink.head(200, request.url, vec![]);
+        sink.chunk(b"hel".to_vec());
+        std::thread::sleep(crate::host::HOST_STALL);
+        Ok(())
+    }));
+    let transport = wrap_transport(stalled, BASE, false, 1024);
+    let got = tokio::time::timeout(
+        crate::host::HOST_STALL / 2,
+        body_of(transport.as_ref(), &format!("{BASE}/chat")),
+    )
+    .await;
+    assert_eq!(
+        got.expect("the run waited on the host"),
+        Err(HttpErrorKind::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn transport_slower_than_the_idle_limit_overall_still_answers() {
+    let steady = host(Box::new(|request, sink| {
+        sink.head(200, request.url, vec![]);
+        for _ in 0..4 {
+            std::thread::sleep(crate::host::HOST_IDLE / 4);
+            sink.chunk(b"a".to_vec());
+        }
+        Ok(())
+    }));
+    let transport = wrap_transport(steady, BASE, false, 1024);
+    let body = body_of(transport.as_ref(), &format!("{BASE}/chat")).await;
+    assert_eq!(body, Ok(b"aaaa".to_vec()));
+}
