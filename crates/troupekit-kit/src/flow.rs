@@ -82,6 +82,28 @@ pub(crate) struct Topology {
     pub(crate) lasts: Vec<String>,
 }
 
+impl Topology {
+    /// Returns the shape of a pattern graph: its agent nodes `ids`, each
+    /// reading nothing the graph wires, with no joins, maps or human nodes.
+    /// `register` reads it to register the agents in order.
+    pub(crate) fn agents_only(ids: Vec<String>) -> Topology {
+        assert!(!ids.is_empty(), "a pattern has at least one agent");
+        let reads = ids.iter().map(|id| (id.clone(), Vec::new())).collect();
+        Topology {
+            order: ids.clone(),
+            steps: ids,
+            maps: BTreeMap::new(),
+            reads,
+            writes: BTreeMap::new(),
+            reducers: BTreeMap::new(),
+            human_reads: BTreeMap::new(),
+            nullable: BTreeSet::new(),
+            edges: Vec::new(),
+            lasts: Vec::new(),
+        }
+    }
+}
+
 /// A map node's body (an agent or step node with no edges) and the one key
 /// its feeder writes, which the hidden items step parses as a JSON array.
 /// Held by `Topology::maps`, keyed by the map id.
@@ -359,6 +381,39 @@ impl Graph {
             let child = &mut sub.graph;
             if let Some(what) = child.dropped() {
                 return Err(fail(format!("sets its own {what}; set it on the outer graph")));
+            }
+            if let Some(pattern) = child.pattern.clone() {
+                if pattern.human {
+                    return Err(fail(
+                        "has a human node; answers do not reach into a subgraph yet".into(),
+                    ));
+                }
+                if pattern.tasks || pattern.answer != "output" {
+                    return Err(fail(
+                        "is a tasks or broadcast team, which cannot be a graph node yet".into(),
+                    ));
+                }
+                if let Some(m) = crate::patterns::mixed_privacy(child) {
+                    return Err(fail(m));
+                }
+                child.path = path.clone();
+                let mut table = pattern.flow_table(owner, &path, child.retry_budget())?;
+                if feed != INPUT {
+                    feed_input(&mut table, &child.tool_prefix(), &feed).map_err(fail)?;
+                }
+                let file = toml::to_string(&table)
+                    .map_err(|e| fail(format!("flow does not serialize: {e}")))?;
+                let flow = Flow::parse(owner, &file)?;
+                assert!(
+                    flows.insert(path.clone(), flow).is_none(),
+                    "subgraph paths are unique"
+                );
+                let ids: Vec<String> = child.nodes.iter().map(|(id, _)| id.clone()).collect();
+                sub.flow = path;
+                sub.returns = pattern.answer.to_string();
+                sub.feed = feed;
+                sub.topo = Some(Topology::agents_only(ids));
+                continue;
             }
             if child.parts.iter().any(|p| matches!(p, Part::Human { .. })) {
                 return Err(fail("has a human node; answers do not reach into a subgraph yet".into()));
