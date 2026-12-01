@@ -321,6 +321,10 @@ fn ranged(
     }
 }
 
+/// An agent node's reply fields (name to type) and its `sets` (reply
+/// field to state key), as `reply_fields` checked them.
+type ReplyMaps = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 /// Checks an agent node's reply `fields` (name to type) and `sets`
 /// (reply field to state key) against its goto targets, its `writes` key
 /// and `state`. Returns both maps, or the field and what is wrong.
@@ -330,7 +334,7 @@ fn reply_fields(
     goto: &[String],
     writes: Option<&str>,
     state: &BTreeMap<String, Value>,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), Problem> {
+) -> Result<ReplyMaps, Problem> {
     let e = |f: &str, m: String| (f.to_string(), m);
     let given = fields.is_some();
     let (fields, sets) = (fields.unwrap_or_default(), sets.unwrap_or_default());
