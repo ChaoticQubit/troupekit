@@ -1,8 +1,13 @@
 use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
 use crate::row;
+use async_trait::async_trait;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use troupekit::agent::{Limits, PeriodLimit};
 use troupekit::core::event::{PauseReason, Usage};
 use troupekit::prelude::*;
+use troupekit::providers::reqwest_transport::ReqwestTransport;
+use troupekit::providers::transport::{Body, HttpError, HttpRequest, HttpResponse, Transport};
 
 /// Answer in one short sentence.
 #[agent(model = "anthropic/claude-haiku-5-5")]
@@ -134,12 +139,12 @@ fn user_cap(spend: &Spend, key: &str, max: u64) -> Limits {
     }
 }
 
-static HUNT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HUNT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns the next clue of a hunt that never ends.
 #[tool]
 fn next_hint() -> String {
-    let n = HUNT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let n = HUNT_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
     format!("Hint {n}: not done yet, call next_hint again.")
 }
 
@@ -173,7 +178,7 @@ async fn run_limit_stops_a_tool_loop_after_real_spend() {
         .run_with("Start the hunt.")
         .await;
     assert_eq!(paused_on(&result), "run", "{result:?}");
-    let hints = HUNT_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+    let hints = HUNT_CALLS.load(Ordering::SeqCst);
     assert!(
         hints >= 1,
         "the run paused before any real call, so it proves nothing about real spend"
@@ -261,9 +266,11 @@ async fn concurrent_runs_never_share_the_last_room() {
     let spend = Spend::open().await;
     let user = nonce("room");
     let cap = 1_500;
+    let gauge = InFlight::new();
     let mut set = tokio::task::JoinSet::new();
     for i in 0..8 {
-        let agent = capped(&spend, user_cap(&spend, &user, cap), WIDE_OUTPUT);
+        let agent =
+            capped(&spend, user_cap(&spend, &user, cap), WIDE_OUTPUT).transport(gauge.clone());
         set.spawn(async move { agent.run_with(format!("Say the number {i}.")).await });
     }
     let results = set.join_all().await;
@@ -275,10 +282,74 @@ async fn concurrent_runs_never_share_the_last_room() {
     assert_eq!(answered + paused, 8, "a run ended another way: {results:?}");
     assert!(answered >= 1, "no run got the room: {results:?}");
     assert!(paused >= 1, "every run took the room: {results:?}");
+    let most = gauge.most.load(Ordering::SeqCst);
+    assert_eq!(
+        most, 1,
+        "{most} model requests were in flight at once under a cap with room for one (#184)"
+    );
     let spent = spend.ledger.period_total(&user).await.expect("read");
     assert!(
         spent <= cap,
         "8 concurrent runs spent {spent} micro-USD past the {cap} cap"
     );
     row.spent(spent);
+}
+
+/// The real reqwest transport with a gauge: `now` counts requests whose
+/// reply body is still open and `most` keeps the highest count seen.
+struct InFlight {
+    inner: ReqwestTransport,
+    now: Arc<AtomicUsize>,
+    most: AtomicUsize,
+}
+
+impl InFlight {
+    /// Builds the gauge transport. Output: the shared transport.
+    fn new() -> Arc<InFlight> {
+        Arc::new(InFlight {
+            inner: ReqwestTransport::new().expect("reqwest transport"),
+            now: Arc::new(AtomicUsize::new(0)),
+            most: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// A reply body that lowers the gauge once it is dropped.
+struct Counted {
+    inner: Box<dyn Body>,
+    now: Arc<AtomicUsize>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Body for Counted {
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        self.inner.chunk().await
+    }
+}
+
+#[async_trait]
+impl Transport for InFlight {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let open = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(open, Ordering::SeqCst);
+        match self.inner.send(req).await {
+            Ok(mut reply) => {
+                reply.body = Box::new(Counted {
+                    inner: reply.body,
+                    now: self.now.clone(),
+                });
+                Ok(reply)
+            }
+            Err(e) => {
+                self.now.fetch_sub(1, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
 }

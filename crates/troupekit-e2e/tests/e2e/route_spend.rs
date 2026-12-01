@@ -1,18 +1,25 @@
-use crate::harness::{child, greedy, is_role, nonce, ready, Mode, Spend, ANTHROPIC};
+use crate::harness::{
+    child, greedy, is_role, nonce, ready, Mode, Spend, ANTHROPIC, LOCAL_MAX_TOKENS,
+};
 use crate::row;
+use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use troupekit::core::event::Usage;
 use troupekit::prelude::*;
+use troupekit::providers::reqwest_transport::ReqwestTransport;
 use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};
+use troupekit::providers::transport::{HttpError, HttpRequest, HttpResponse, Transport};
 use troupekit::trace::MemorySink;
 
 const CHAT: &str = "TROUPEKIT_TEST_GGUF";
 const NAME: &str = "E2E_ROUTE_NAME";
 const DIR: &str = "E2E_ROUTE_DIR";
-const ROUTE_OUTPUT: u32 = 2_000;
-const GO_WAIT: Duration = Duration::from_secs(60);
+const HOLDING: &str = "a-holding";
+const RELEASE: &str = "a-release";
+const DAY_CAP_USD: &str = "0.0008";
+const WAIT: Duration = Duration::from_secs(300);
 const DAY_MS: u128 = 86_400_000;
 
 /// Returns the chat GGUF, or skips the row when it is not set.
@@ -72,7 +79,7 @@ fn routed(spend: &Spend, policy: RoutePolicy, local: Option<&Path>) -> (Agent, A
             Agent::new("router").instructions("Reply with one short greeting. /no_think"),
             spend,
         )
-        .max_tokens(ROUTE_OUTPUT)
+        .max_tokens(LOCAL_MAX_TOKENS)
         .route(policy)
         .network(network)
         .device(DeviceState::new())
@@ -100,29 +107,44 @@ async fn daily_cloud_cap_holds_across_two_processes() {
     let spend = Spend::open().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let name = nonce("route");
-    let workers: Vec<_> = ["route-a", "route-b"]
-        .iter()
-        .map(|role| {
-            child("route_spend::route_cap_worker", role, &spend)
-                .env(NAME, &name)
-                .env(DIR, dir.path())
-                .spawn()
-                .expect("start a worker")
-        })
-        .collect();
-    std::fs::write(dir.path().join("go"), b"go").expect("release the workers");
-    for mut worker in workers {
-        assert!(worker.wait().expect("wait").success(), "a worker failed");
+    let start = |role: &str| {
+        child("route_spend::route_cap_worker", role, &spend)
+            .env(NAME, &name)
+            .env(DIR, dir.path())
+            .spawn()
+            .expect("start a worker")
+    };
+    let mut first = start("route-a");
+    let started = Instant::now();
+    while !dir.path().join(HOLDING).exists() {
+        assert!(
+            first.try_wait().expect("poll").is_none(),
+            "worker a ended before its cloud call was in flight"
+        );
+        assert!(
+            started.elapsed() < WAIT,
+            "worker a never sent its cloud call"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let mut cloud = 0;
-    for role in ["route-a", "route-b"] {
-        let picked = std::fs::read_to_string(dir.path().join(role)).expect("worker result");
-        assert!(!picked.trim().is_empty(), "{role} routed no call");
-        cloud += picked.lines().filter(|l| *l == "cloud").count();
-    }
+    let second = start("route-b").wait().expect("wait for worker b");
+    std::fs::write(dir.path().join(RELEASE), b"go").expect("release worker a");
     assert!(
-        cloud <= 1,
-        "two processes both took the day's last cloud call ({cloud} cloud calls, #183)"
+        first.wait().expect("wait for worker a").success(),
+        "worker a failed"
+    );
+    assert!(second.success(), "worker b failed");
+    let picked =
+        |role: &str| std::fs::read_to_string(dir.path().join(role)).expect("worker result");
+    assert_eq!(
+        picked("route-a").trim(),
+        "cloud",
+        "worker a did not take the cloud call"
+    );
+    assert_eq!(
+        picked("route-b").trim(),
+        "local",
+        "worker b took a cloud call while worker a held the day's last room (#183)"
     );
 }
 
@@ -138,26 +160,48 @@ async fn route_cap_worker() {
     };
     let dir = PathBuf::from(std::env::var(DIR).expect("route dir"));
     let name = std::env::var(NAME).expect("route name");
-    let started = Instant::now();
-    while !dir.join("go").exists() {
-        assert!(
-            started.elapsed() < GO_WAIT,
-            "the parent never released the workers"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     let spend = Spend::open().await;
     let path = gguf().expect("the parent checked the model");
-    let (agent, sink) = routed(
+    let (mut agent, sink) = routed(
         &spend,
-        policy(&name, "cloud", Some("0.0015"), true),
+        policy(&name, "cloud", Some(DAY_CAP_USD), true),
         Some(&path),
     );
+    if role == "route-a" {
+        agent = agent.transport(Arc::new(Holding {
+            inner: ReqwestTransport::new().expect("reqwest transport"),
+            dir: dir.clone(),
+        }));
+    }
     agent
         .run_with("Hello!")
         .await
         .expect("the routed run answers");
     std::fs::write(dir.join(role), chosen(&sink).join("\n")).expect("write the result");
+}
+
+/// The real reqwest transport that, before it sends, marks the call as
+/// in flight and waits until the parent releases it, so the cloud call
+/// stays in flight while the other worker routes.
+struct Holding {
+    inner: ReqwestTransport,
+    dir: PathBuf,
+}
+
+#[async_trait]
+impl Transport for Holding {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        std::fs::write(self.dir.join(HOLDING), b"held").expect("mark the call in flight");
+        let started = Instant::now();
+        while !self.dir.join(RELEASE).exists() {
+            assert!(
+                started.elapsed() < WAIT,
+                "the parent never released the call"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.inner.send(req).await
+    }
 }
 
 #[tokio::test]
@@ -194,11 +238,11 @@ async fn refusal_at_the_daily_cap_is_a_budget_error() {
         .run_with("Hello!")
         .await
         .expect_err("a spent daily cap with no local target refuses the call");
-    let text = format!("{err:?}");
     assert!(
-        !text.contains("Network"),
-        "a budget refusal reads as a retryable network error (#83): {text}"
+        !matches!(err, KitError::Retries { .. }),
+        "a budget refusal was retried as a network error (#83): {err:?}"
     );
+    let text = err.to_string();
     assert!(
         text.contains("budget"),
         "the refusal does not name the budget: {text}"
@@ -238,7 +282,7 @@ async fn device_served_call_costs_nothing_with_cloud_eligible() {
     assert_eq!(
         outcome.usage().cost_usd_micros,
         0,
-        "a call served on the device was billed (#84): {outcome:?}"
+        "a call served on the device was billed (backlog 0.3 E2E2: a routed run reports the highest reachable price): {outcome:?}"
     );
 }
 

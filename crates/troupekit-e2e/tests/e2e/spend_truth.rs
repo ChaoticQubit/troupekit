@@ -295,7 +295,7 @@ async fn cache_writes_and_reads_are_billed_at_their_own_price() {
         &user,
         &[
             "How long do I have to return a lamp?",
-            "Do I need a receipt?",
+            "How long do I have to return a lamp?",
         ],
     )
     .await;
