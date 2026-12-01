@@ -674,3 +674,20 @@ claims = ["B6"]
 name = "durability::normal_durability_keeps_every_commit_through_a_kill"
 claims = ["D6"]
 partial = ["D6"]
+
+[[test]]
+name = "spend::estimate_counts_the_full_max_tokens_before_the_call"
+claims = ["M1", "M2"]
+
+[[test]]
+name = "spend::estimate_counts_every_allowed_web_search"
+claims = ["M2"]
+
+[[test]]
+name = "spend::user_cap_on_the_sqlite_ledger_holds_after_a_restart"
+claims = ["M4", "M5"]
+
+[[test]]
+name = "spend::suite_cap_stops_a_new_process_on_its_run_key"
+claims = ["M13"]
+partial = ["M13"]

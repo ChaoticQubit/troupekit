@@ -8,6 +8,7 @@ use troupekit::core::event::{PauseReason, Usage};
 use troupekit::prelude::*;
 use troupekit::providers::reqwest_transport::ReqwestTransport;
 use troupekit::providers::transport::{Body, HttpError, HttpRequest, HttpResponse, Transport};
+use troupekit::AsTool;
 
 /// Answer in one short sentence.
 #[agent(model = "anthropic/claude-haiku-5-5")]
@@ -351,5 +352,198 @@ impl Transport for InFlight {
                 Err(e)
             }
         }
+    }
+}
+
+/// A stand-in named `web_search`; the hosted vendor runs its own search,
+/// so this body never runs on Anthropic.
+#[tool]
+fn web_search(query: String) -> String {
+    format!("no results for {query}")
+}
+
+const OUTPUT_ONLY: u64 = 1_000;
+const INPUT_ROOM: u64 = 500;
+
+#[tokio::test]
+async fn estimate_counts_the_full_max_tokens_before_the_call() {
+    let row = row!(
+        "spend.estimate_output",
+        "spend::estimate_counts_the_full_max_tokens_before_the_call",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let user = nonce("output");
+    let at = |call: u64| Limits {
+        call: Some(call),
+        ..user_cap(&spend, &user, 100_000)
+    };
+    let paused = capped(&spend, at(OUTPUT_ONLY), WIDE_OUTPUT)
+        .run_with("Say hi.")
+        .await;
+    assert_eq!(
+        paused_on(&paused),
+        "call",
+        "2000 output tokens at 0.50 USD/MTok fill a {OUTPUT_ONLY} micro-USD call cap on their own: {paused:?}"
+    );
+    assert_eq!(spend.ledger.period_total(&user).await.expect("read"), 0);
+    capped(&spend, at(OUTPUT_ONLY + INPUT_ROOM), WIDE_OUTPUT)
+        .run_with("Say hi.")
+        .await
+        .expect("the same call with room for its input answers");
+    let spent = spend.ledger.period_total(&user).await.expect("read");
+    assert!(
+        spent > 0 && spent <= OUTPUT_ONLY + INPUT_ROOM,
+        "the admitted call cost {spent} micro-USD, past its estimate"
+    );
+    row.spent(spent);
+}
+
+#[tokio::test]
+async fn estimate_counts_every_allowed_web_search() {
+    let row = row!(
+        "spend.estimate_search",
+        "spend::estimate_counts_every_allowed_web_search",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let user = nonce("search");
+    let cap = Limits {
+        call: Some(5_000),
+        ..user_cap(&spend, &user, 100_000)
+    };
+    let searching = troupekit::tools::tool::hosted(
+        web_search.into_arc(),
+        troupekit::core::tool::HostedTool::WebSearch { max_uses: 1 },
+    );
+    let result = capped(&spend, cap, 200)
+        .tool_arc(searching)
+        .run_with("Say hi.")
+        .await;
+    assert_eq!(
+        paused_on(&result),
+        "call",
+        "one allowed search at 0.01 USD must not fit a 5000 micro-USD call cap: {result:?}"
+    );
+    assert_eq!(
+        spend.ledger.period_total(&user).await.expect("read"),
+        0,
+        "a paused call was charged"
+    );
+}
+
+const USER: &str = "E2E_SPEND_USER";
+const CAP: &str = "E2E_SPEND_CAP";
+
+#[tokio::test]
+async fn user_cap_on_the_sqlite_ledger_holds_after_a_restart() {
+    let row = row!(
+        "spend.cap_after_restart",
+        "spend::user_cap_on_the_sqlite_ledger_holds_after_a_restart",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let user = nonce("restart");
+    let first = crate::harness::child("spend::spend_worker", "spend-first", &spend)
+        .env(USER, &user)
+        .status()
+        .expect("run the first process");
+    assert!(first.success(), "the first process did not answer: {first}");
+    let spent = spend.ledger.period_total(&user).await.expect("read");
+    assert!(spent > 0, "the first process recorded no spend");
+    let second = crate::harness::child("spend::spend_worker", "spend-capped", &spend)
+        .env(USER, &user)
+        .env(CAP, spent.to_string())
+        .status()
+        .expect("run the second process");
+    assert!(
+        second.success(),
+        "a new process with the user cap at the recorded total did not pause on it: {second}"
+    );
+    assert_eq!(
+        spend.ledger.period_total(&user).await.expect("read"),
+        spent,
+        "the process after the restart was charged past the cap"
+    );
+    row.spent(spent);
+}
+
+#[tokio::test]
+async fn suite_cap_stops_a_new_process_on_its_run_key() {
+    let row = row!(
+        "spend.suite_cap",
+        "spend::suite_cap_stops_a_new_process_on_its_run_key",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let run_key = nonce("suite");
+    spend
+        .ledger
+        .record(
+            &run_key,
+            Usage {
+                cost_usd_micros: crate::harness::RUN_CAP_USD_MICROS - 50,
+                ..Usage::default()
+            },
+        )
+        .await
+        .expect("fill the run key to just under the suite cap");
+    let status = crate::harness::child("spend::spend_worker", "spend-suite", &spend)
+        .env(crate::harness::RUN_KEY, &run_key)
+        .status()
+        .expect("run the worker");
+    assert!(
+        status.success(),
+        "a process on a run key 50 micro-USD under the 5 USD cap was not paused by the harness limits: {status}"
+    );
+    assert_eq!(
+        spend.ledger.period_total(&run_key).await.expect("read"),
+        crate::harness::RUN_CAP_USD_MICROS - 50,
+        "the capped process was charged"
+    );
+}
+
+#[tokio::test]
+#[ignore = "worker process of the restart and suite cap rows"]
+async fn spend_worker() {
+    let spend = Spend::open().await;
+    if crate::harness::is_role("spend-suite") {
+        assert_eq!(
+            spend.limits.run,
+            Some(crate::harness::AGENT_RUN_CAP_USD_MICROS)
+        );
+        let result = ANTHROPIC
+            .agent(Agent::new("suite").instructions("Say hi."), &spend)
+            .run_with("Say hi.")
+            .await;
+        assert_eq!(paused_on(&result), "scope", "{result:?}");
+        return;
+    }
+    let Ok(user) = std::env::var(USER) else {
+        return;
+    };
+    if crate::harness::is_role("spend-first") {
+        capped(&spend, user_cap(&spend, &user, 100_000), 200)
+            .run_with("Say hi.")
+            .await
+            .expect("the first run answers");
+    } else if crate::harness::is_role("spend-capped") {
+        let cap: u64 = std::env::var(CAP).expect("cap").parse().expect("a number");
+        let result = capped(&spend, user_cap(&spend, &user, cap), 200)
+            .run_with("Say hi again.")
+            .await;
+        assert_eq!(paused_on(&result), "user", "{result:?}");
     }
 }
