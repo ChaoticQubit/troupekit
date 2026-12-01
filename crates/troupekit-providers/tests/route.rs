@@ -1980,3 +1980,129 @@ async fn an_unread_daily_spend_stays_retryable() {
     assert!(err.is_retryable(), "the ledger may answer on the next try");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
 }
+
+/// One spend store that keeps holds, shared by several ledger handles as
+/// processes on one file would share it. It keeps one total and one set
+/// of holds whatever the key, since every handle routes under one policy.
+#[derive(Default)]
+struct HoldStore {
+    total: u64,
+    holds: std::collections::BTreeMap<u64, u64>,
+    next: u64,
+}
+
+#[derive(Clone, Default)]
+struct HoldHandle(Arc<Mutex<HoldStore>>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for HoldHandle {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.0.lock().unwrap().total)
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.lock().unwrap().total += usage.cost_usd_micros;
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        assert!(amount > 0);
+        let mut store = self.0.lock().unwrap();
+        let held: u64 = store.holds.values().sum();
+        for (at, (_, max)) in caps.iter().enumerate() {
+            if store.total + held + amount > *max {
+                return Ok(troupekit_core::store::Hold::Crossed(at));
+            }
+        }
+        store.next += 1;
+        let id = store.next;
+        store.holds.insert(id, amount);
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn held(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.0.lock().unwrap().holds.values().sum())
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.lock().unwrap().holds.remove(&id);
+        Ok(())
+    }
+}
+
+/// A cloud model that signals `entered` and then waits for `gate` before
+/// it answers, so a test can keep one call in flight.
+struct HeldCloud {
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Model for HeldCloud {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        let _open = self.gate.acquire().await.unwrap();
+        Ok(answer("cloud", 1))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_call_held_by_another_store_handle_takes_the_last_room() {
+    let store = HoldHandle::default();
+    store.0.lock().unwrap().total = 999_999;
+    let cloud = Arc::new(HeldCloud {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let first = cloud_only(cloud.clone(), Arc::new(store.clone()));
+    let second = cloud_only(cloud.clone(), Arc::new(store.clone()));
+    let request = req();
+    let running = first.complete(&request);
+    tokio::pin!(running);
+    tokio::select! {
+        done = &mut running => panic!("the first call ended with the gate shut: {done:?}"),
+        () = cloud.entered.notified() => {}
+    }
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), second.complete(&req()))
+        .await
+        .expect("the second handle reached the cloud: the first call's hold was not seen")
+        .unwrap_err();
+    assert_eq!(refused.kind, ProviderErrorKind::RateLimited, "{refused}");
+    assert!(refused.message.contains("in-flight"), "{refused}");
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
+    cloud.gate.add_permits(1);
+    assert_eq!(text(&running.await.unwrap()), "cloud");
+    let left = store.0.lock().unwrap();
+    assert!(left.holds.is_empty(), "a charged call releases its hold");
+    assert!(left.total > 999_999, "the call's spend was written before the release");
+}
+
+#[tokio::test]
+async fn a_cloud_call_that_spent_nothing_releases_its_store_hold() {
+    let store = HoldHandle::default();
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let model = cloud_only(cloud, Arc::new(store.clone()));
+    let err = model.complete(&req()).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert!(store.0.lock().unwrap().holds.is_empty(), "a failed call with no usage holds nothing");
+}
