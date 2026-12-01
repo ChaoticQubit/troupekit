@@ -446,7 +446,11 @@ async fn local_settings_reach_the_on_device_sampler() {
 
 #[tokio::test]
 async fn team_refuses_an_on_device_agent_until_teams_load_one() {
-    let local = |name: &str| Agent::new(name).instructions("Answer.").local(on_device("x", 0));
+    let local = |name: &str| {
+        Agent::new(name)
+            .instructions("Answer.")
+            .local(on_device("x", 0))
+    };
     let member = cloud_agent("lead").members([local("a")], TeamMode::Route);
     let text = config_error(member).await;
     assert!(

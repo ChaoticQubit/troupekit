@@ -140,7 +140,9 @@ async fn memory_without_knowledge_creates_no_vector_index() {
     let dir = tempfile::tempdir().unwrap();
     let memory = AgentMemory::new("u1", "s1").sqlite(db(&dir));
     rememberer(echo_user_text(), memory).build().await.unwrap();
-    let store = troupekit_store_sqlite::SqliteStore::open(db(&dir)).await.unwrap();
+    let store = troupekit_store_sqlite::SqliteStore::open(db(&dir))
+        .await
+        .unwrap();
     let settings = troupekit_store_sqlite::VectorSettings::new(16);
     assert!(store.vectors("troupekit_memory", settings).await.is_ok());
 }

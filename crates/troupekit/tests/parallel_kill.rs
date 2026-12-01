@@ -145,12 +145,22 @@ fn spec(name: &str) -> ToolSpec {
 /// their idempotency keys in the troupe's blob table.
 fn parallel_tools(troupe: &Troupe, gate: &Path) -> ToolRegistry {
     let logged = |name: &str, log, answer, gate: Option<PathBuf>| -> Arc<dyn Tool> {
-        Arc::new(Logged { spec: spec(name), log, answer, blobs: troupe.blobs(), gate })
+        Arc::new(Logged {
+            spec: spec(name),
+            log,
+            answer,
+            blobs: troupe.blobs(),
+            gate,
+        })
     };
     let mut tools = ToolRegistry::new();
-    tools.register(logged("seed", "e2e/calls/seed", "go", None)).unwrap();
+    tools
+        .register(logged("seed", "e2e/calls/seed", "go", None))
+        .unwrap();
     tools.register(logged("tool_a", LOG_A, "A", None)).unwrap();
-    tools.register(logged("tool_b", LOG_B, "B", Some(gate.to_path_buf()))).unwrap();
+    tools
+        .register(logged("tool_b", LOG_B, "B", Some(gate.to_path_buf())))
+        .unwrap();
     tools
 }
 
@@ -187,10 +197,18 @@ fn runner(troupe: &Troupe, kind: Kind, gate: &Path) -> Runner {
 
 async fn new_run(path: &Path, gate: &Path) -> RunId {
     let troupe = troupe_on(path).await;
-    let io = graph_io(&troupe, parallel_tools(&troupe, gate), Arc::new(SystemClock));
+    let io = graph_io(
+        &troupe,
+        parallel_tools(&troupe, gate),
+        Arc::new(SystemClock),
+    );
     let wf = Workflow::parse("parallel.toml", PARALLEL).unwrap();
-    let input: Map<String, Value> = [("goal".to_string(), json!("kill b"))].into_iter().collect();
-    let run = GraphRun::new(wf, input, Limits::default(), io.as_ref()).await.unwrap();
+    let input: Map<String, Value> = [("goal".to_string(), json!("kill b"))]
+        .into_iter()
+        .collect();
+    let run = GraphRun::new(wf, input, Limits::default(), io.as_ref())
+        .await
+        .unwrap();
     troupe.runner(io).enqueue(&run).await.unwrap();
     run.run_id()
 }
@@ -242,7 +260,10 @@ impl Worker {
                 assert!(status.success(), "worker failed: {status}");
                 return;
             }
-            assert!(start.elapsed() < DEADLINE, "worker did not finish within {DEADLINE:?}");
+            assert!(
+                start.elapsed() < DEADLINE,
+                "worker did not finish within {DEADLINE:?}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -250,7 +271,11 @@ impl Worker {
 
 async fn call_log(store: &SqliteStore, log: &str) -> Vec<String> {
     let bytes = store.get(log).await.unwrap_or_default();
-    String::from_utf8(bytes).unwrap().lines().map(str::to_string).collect()
+    String::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Waits until branch B's call is logged and, for a durable store, branch
@@ -271,7 +296,10 @@ async fn wait_for_kill_point(store: &SqliteStore, id: RunId, kind: Kind) {
         if a_done && b_called {
             return;
         }
-        assert!(start.elapsed() < DEADLINE, "branch A was never written while B ran");
+        assert!(
+            start.elapsed() < DEADLINE,
+            "branch A was never written while B ran"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -295,7 +323,11 @@ async fn ended(path: &Path, id: RunId, watcher: &SqliteStore) -> Ended {
     assert_eq!(run.status(), &GraphStatus::Done);
     assert_eq!(run.state()["a"], json!("A"));
     assert_eq!(run.state()["b"], json!("B"));
-    Ended { run, a: call_log(watcher, LOG_A).await, b: call_log(watcher, LOG_B).await }
+    Ended {
+        run,
+        a: call_log(watcher, LOG_A).await,
+        b: call_log(watcher, LOG_B).await,
+    }
 }
 
 /// Runs the parallel workflow once with no kill, in a worker process on a
@@ -307,7 +339,9 @@ async fn uninterrupted(dir: &Path) -> Ended {
     std::fs::write(&gate, b"open").unwrap();
     let id = new_run(&path, &gate).await;
     let watcher = SqliteStore::open(&path).await.unwrap();
-    Worker::spawn(&path, id, Kind::Durable, &gate).finish().await;
+    Worker::spawn(&path, id, Kind::Durable, &gate)
+        .finish()
+        .await;
     ended(&path, id, &watcher).await
 }
 
@@ -327,7 +361,10 @@ async fn kill_round(dir: &Path, round: usize, kind: Kind, bump: bool) -> Ended {
     if bump {
         let troupe = troupe_on(&path).await;
         let before = watcher.latest(id).await.unwrap().unwrap().step;
-        runner(&troupe, kind, &gate).raise_budget(id, Limits::default()).await.unwrap();
+        runner(&troupe, kind, &gate)
+            .raise_budget(id, Limits::default())
+            .await
+            .unwrap();
         assert_eq!(watcher.latest(id).await.unwrap().unwrap().step, before + 1);
     }
     std::fs::write(&gate, b"open").unwrap();
@@ -351,7 +388,11 @@ async fn kill_then_budget_raise_reruns_only_b() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..runs() {
         let Ended { a, b, .. } = kill_round(dir.path(), round, Kind::Durable, true).await;
-        assert_eq!(a.len(), 1, "round {round}: the step bump dropped A's kept write: {a:?}");
+        assert_eq!(
+            a.len(),
+            1,
+            "round {round}: the step bump dropped A's kept write: {a:?}"
+        );
         assert_eq!(b.len(), 2, "round {round}: {b:?}");
     }
 }
@@ -361,7 +402,11 @@ async fn kill_with_whole_step_store_reruns_both() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..runs() {
         let Ended { a, b, .. } = kill_round(dir.path(), round, Kind::WholeSteps, false).await;
-        assert_eq!(a.len(), 2, "round {round}: a whole-step store reruns A: {a:?}");
+        assert_eq!(
+            a.len(),
+            2,
+            "round {round}: a whole-step store reruns A: {a:?}"
+        );
         assert_eq!(a[0], a[1], "round {round}");
         assert_eq!(b.len(), 2, "round {round}: {b:?}");
         assert_eq!(b[0], b[1], "round {round}");
@@ -372,14 +417,40 @@ async fn kill_with_whole_step_store_reruns_both() {
 async fn killed_parallel_run_resumes_to_the_uninterrupted_result() {
     let dir = tempfile::tempdir().unwrap();
     let reference = uninterrupted(dir.path()).await;
-    assert_eq!((reference.a.len(), reference.b.len()), (1, 1), "an uninterrupted run calls each branch once");
+    assert_eq!(
+        (reference.a.len(), reference.b.len()),
+        (1, 1),
+        "an uninterrupted run calls each branch once"
+    );
     for round in 0..runs() {
         let killed = kill_round(dir.path(), round, Kind::Durable, false).await;
-        assert_eq!(killed.run.state(), reference.run.state(), "round {round}: final state differs");
-        assert_eq!(killed.run.steps(), reference.run.steps(), "round {round}: step count differs");
-        assert_eq!(killed.run.usage(), reference.run.usage(), "round {round}: usage differs");
-        assert_eq!(killed.a.len(), reference.a.len(), "round {round}: the finished branch ran again: {:?}", killed.a);
-        assert_eq!(killed.b.len(), reference.b.len() + 1, "round {round}: only the branch in flight reruns: {:?}", killed.b);
+        assert_eq!(
+            killed.run.state(),
+            reference.run.state(),
+            "round {round}: final state differs"
+        );
+        assert_eq!(
+            killed.run.steps(),
+            reference.run.steps(),
+            "round {round}: step count differs"
+        );
+        assert_eq!(
+            killed.run.usage(),
+            reference.run.usage(),
+            "round {round}: usage differs"
+        );
+        assert_eq!(
+            killed.a.len(),
+            reference.a.len(),
+            "round {round}: the finished branch ran again: {:?}",
+            killed.a
+        );
+        assert_eq!(
+            killed.b.len(),
+            reference.b.len() + 1,
+            "round {round}: only the branch in flight reruns: {:?}",
+            killed.b
+        );
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::error::KitError;
 use crate::laws::Laws;
-use serde_json::Value;
 use crate::trace::{path_of, root_span, Traced};
+use serde_json::Value;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -240,7 +240,16 @@ impl BuiltAgent {
     ) -> Result<T, KitError> {
         let owner = self.inner.persona.name.as_str();
         let traced = self.inner.trace.as_ref();
-        root_span(traced, Trace::Agents, "agent.run", owner, run_id, work, id_of).await
+        root_span(
+            traced,
+            Trace::Agents,
+            "agent.run",
+            owner,
+            run_id,
+            work,
+            id_of,
+        )
+        .await
     }
 
     #[cfg(feature = "knowledge")]
@@ -302,7 +311,9 @@ impl BuiltAgent {
         let agent = self.clone();
         detached(run.run_id(), move |stop| async move {
             let mut run = run;
-            agent.finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop).await
+            agent
+                .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
+                .await
         })
         .await
     }
@@ -344,13 +355,19 @@ impl BuiltAgent {
                 ),
             ));
         }
-        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        let current = self
+            .inner
+            .limits
+            .clone()
+            .with_budget(&self.inner.persona.budget);
         run.tighten(&current);
         let agent = self.clone();
         let store = store.clone();
         let outcome = detached(run_id, move |stop| async move {
             let mut run = run;
-            agent.finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop).await
+            agent
+                .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
+                .await
         })
         .await?;
         Ok(outcome.text)

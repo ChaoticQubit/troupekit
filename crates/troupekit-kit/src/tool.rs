@@ -1,10 +1,10 @@
 use crate::output::IntoToolOutput;
-use troupekit_tools::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
+use troupekit_tools::JsonSchema;
 use troupekit_tools::{typed_tool, Tool, ToolContext, ToolSpec};
 
 /// Anything an agent or graph accepts as a tool: every `Tool + 'static`.

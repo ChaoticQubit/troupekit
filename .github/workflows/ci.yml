@@ -218,7 +218,7 @@ jobs:
             exit "$code"
           fi
           case " $pkgs " in
-            *" troupekit-store-postgres "*|*" troupekit-store-conformance "*|*" troupekit-core "*) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *" troupekit-store-postgres "*|*" troupekit-store-conformance "*|*" troupekit-core "*|*" troupekit-kit "*|*" troupekit "*) echo "run=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "run=false" >> "$GITHUB_OUTPUT" ;;
           esac
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -255,6 +255,12 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         shell: bash
         run: cargo xtask no-warnings cargo test -p troupekit-store-postgres --locked
+      - name: facade and kit wiring against postgres
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          cargo xtask no-warnings cargo test -p troupekit-kit --features postgres --locked --lib storage
+          cargo xtask no-warnings cargo test -p troupekit --features postgres --locked --test main builder::
       - name: postgres log
         if: ${{ failure() && steps.gate.outputs.run == 'true' }}
         run: docker logs pg

@@ -22,7 +22,18 @@ enum Kind {
     Memory,
     #[cfg(feature = "sqlite")]
     Sqlite(PathBuf),
+    #[cfg(feature = "postgres")]
+    Postgres(Arc<PgSlot>),
     Custom(Arc<dyn CheckpointStore>),
+}
+
+/// The settings of a Postgres store and the store once opened, shared by
+/// every clone of one `Storage`, so agents and graphs built from clones
+/// share one connection pool. A failed open is retried at the next build.
+#[cfg(feature = "postgres")]
+struct PgSlot {
+    builder: troupekit_store_postgres::PgStoreBuilder,
+    store: tokio::sync::OnceCell<Arc<troupekit_store_postgres::PgStore>>,
 }
 
 impl Storage {
@@ -56,6 +67,20 @@ impl Storage {
         Storage(Kind::Sqlite(path.into()))
     }
 
+    /// Keeps checkpoints in the Postgres database `store` describes, opened
+    /// at the first `build` and shared by every clone of this storage.
+    /// Enables `resume(run_id)` from any host. A route's daily cloud spend
+    /// is kept there too, so every host counts the same total. Knowledge
+    /// and agent memory still default to a SQLite file. Needs the
+    /// `postgres` feature. Input: the store builder. Output: the storage.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(store: troupekit_store_postgres::PgStoreBuilder) -> Self {
+        Storage(Kind::Postgres(Arc::new(PgSlot {
+            builder: store,
+            store: tokio::sync::OnceCell::new(),
+        })))
+    }
+
     /// Keeps checkpoints in `store`, shared by every run.
     /// Enables `resume(run_id)`.
     /// Use it for a store the host already opened.
@@ -72,6 +97,15 @@ impl Storage {
             #[cfg(feature = "sqlite")]
             Kind::Sqlite(path) => {
                 let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(path).await?);
+                Ok((Some(store.clone()), Some(store)))
+            }
+            #[cfg(feature = "postgres")]
+            Kind::Postgres(slot) => {
+                let store = slot
+                    .store
+                    .get_or_try_init(|| async { slot.builder.clone().open().await.map(Arc::new) })
+                    .await?
+                    .clone();
                 Ok((Some(store.clone()), Some(store)))
             }
             Kind::Custom(store) => Ok((Some(store.clone()), None)),
@@ -91,7 +125,30 @@ impl fmt::Debug for Storage {
             Kind::Memory => f.write_str("Storage::memory()"),
             #[cfg(feature = "sqlite")]
             Kind::Sqlite(path) => write!(f, "Storage::sqlite({path:?})"),
+            #[cfg(feature = "postgres")]
+            Kind::Postgres(_) => f.write_str("Storage::postgres(..)"),
             Kind::Custom(_) => f.write_str("Storage::custom(..)"),
         }
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use super::Storage;
+    use troupekit_core::secret::Secret;
+    use troupekit_store_postgres::PgStore;
+
+    #[test]
+    fn postgres_storage_debug_never_shows_the_builder() {
+        let secret = "pw-never-shown";
+        let storage = Storage::postgres(
+            PgStore::builder()
+                .host("db.example.com")
+                .password(Secret::new(secret.into()).unwrap()),
+        );
+        let clone = storage.clone();
+        assert_eq!(format!("{clone:?}"), "Storage::postgres(..)");
+        assert!(!format!("{storage:?}").contains(secret));
+        assert!(!storage.is_memory());
     }
 }

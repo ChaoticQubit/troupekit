@@ -75,7 +75,10 @@ async fn resume_applies_pending_branch_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cut.db");
     let calls = Arc::new(Calls::default());
-    let first = fan(Storage::sqlite(&path), calls.clone()).build().await.unwrap();
+    let first = fan(Storage::sqlite(&path), calls.clone())
+        .build()
+        .await
+        .unwrap();
     let cut = tokio::spawn(async move { first.run_with("  hi  ").await });
     let store = SqliteStore::open(&path).await.unwrap();
     let begin = Instant::now();
@@ -93,9 +96,16 @@ async fn resume_applies_pending_branch_writes() {
     };
     cut.abort();
     assert!(cut.await.unwrap_err().is_cancelled());
-    let second = fan(Storage::sqlite(&path), calls.clone()).build().await.unwrap();
+    let second = fan(Storage::sqlite(&path), calls.clone())
+        .build()
+        .await
+        .unwrap();
     assert_eq!(second.resume(id).await.unwrap(), serde_json::json!("HI|2"));
-    assert_eq!(calls.fast.load(Ordering::SeqCst), 1, "the kept branch is applied, not re-run");
+    assert_eq!(
+        calls.fast.load(Ordering::SeqCst),
+        1,
+        "the kept branch is applied, not re-run"
+    );
     assert_eq!(calls.slow.load(Ordering::SeqCst), 2);
 }
 
@@ -126,50 +136,80 @@ fn chain(storage: Storage, calls: Arc<Calls>) -> Graph {
 fn first_with(history: &[troupekit_core::store::Checkpoint], key: &str) -> u64 {
     history
         .iter()
-        .find(|cp| troupekit_graph::GraphRun::from_checkpoint(cp).unwrap().state().contains_key(key))
+        .find(|cp| {
+            troupekit_graph::GraphRun::from_checkpoint(cp)
+                .unwrap()
+                .state()
+                .contains_key(key)
+        })
         .map(|cp| cp.step)
         .expect("some checkpoint holds the key")
 }
 
 #[tokio::test]
 async fn history_lists_steps() {
-    let built = chain(Storage::memory(), Arc::default()).build().await.unwrap();
+    let built = chain(Storage::memory(), Arc::default())
+        .build()
+        .await
+        .unwrap();
     let report = built.run_with("  hi  ").await.unwrap();
     let history = built.history(report.run_id()).await.unwrap();
     let steps: Vec<u64> = history.iter().map(|cp| cp.step).collect();
     assert_eq!(steps, (0..=report.steps()).collect::<Vec<_>>());
     assert!(history.iter().all(|cp| cp.run_id == report.run_id()));
     let unknown = built.history(RunId::new()).await;
-    assert!(matches!(unknown, Err(troupekit::KitError::Config { .. })), "{unknown:?}");
+    assert!(
+        matches!(unknown, Err(troupekit::KitError::Config { .. })),
+        "{unknown:?}"
+    );
 }
 
 #[tokio::test]
 async fn fork_from_step_diverges() {
     let calls = Arc::new(Calls::default());
-    let built = chain(Storage::memory(), calls.clone()).build().await.unwrap();
+    let built = chain(Storage::memory(), calls.clone())
+        .build()
+        .await
+        .unwrap();
     let report = built.run_with("  hi  ").await.unwrap();
     let id = report.run_id();
     let before = built.history(id).await.unwrap();
     let step = first_with(&before, "clean");
     let child = built.fork(id, step).await.unwrap();
     assert_ne!(child, id);
-    built.update_state(child, "clean", serde_json::json!("bye")).await.unwrap();
+    built
+        .update_state(child, "clean", serde_json::json!("bye"))
+        .await
+        .unwrap();
     assert_eq!(built.resume(child).await.unwrap(), serde_json::json!("BYE"));
     assert_eq!(built.resume(id).await.unwrap(), serde_json::json!("HI"));
-    assert_eq!(built.history(id).await.unwrap(), before, "the original never changes");
+    assert_eq!(
+        built.history(id).await.unwrap(),
+        before,
+        "the original never changes"
+    );
     assert_eq!(calls.fast.load(Ordering::SeqCst), 2);
     let missing = built.fork(id, 999).await;
-    assert!(matches!(missing, Err(troupekit::KitError::Config { .. })), "{missing:?}");
+    assert!(
+        matches!(missing, Err(troupekit::KitError::Config { .. })),
+        "{missing:?}"
+    );
 }
 
 #[tokio::test]
 async fn fork_works_across_graphs_on_one_sqlite_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fork.db");
-    let first = chain(Storage::sqlite(&path), Arc::default()).build().await.unwrap();
+    let first = chain(Storage::sqlite(&path), Arc::default())
+        .build()
+        .await
+        .unwrap();
     let report = first.run_with("  hi  ").await.unwrap();
     drop(first);
-    let second = chain(Storage::sqlite(&path), Arc::default()).build().await.unwrap();
+    let second = chain(Storage::sqlite(&path), Arc::default())
+        .build()
+        .await
+        .unwrap();
     let step = first_with(&second.history(report.run_id()).await.unwrap(), "clean");
     let child = second.fork(report.run_id(), step).await.unwrap();
     assert_eq!(second.resume(child).await.unwrap(), serde_json::json!("HI"));
@@ -180,17 +220,29 @@ async fn fork_works_across_graphs_on_one_sqlite_file() {
 
 #[tokio::test]
 async fn forks_lists_children() {
-    let built = chain(Storage::memory(), Arc::default()).build().await.unwrap();
+    let built = chain(Storage::memory(), Arc::default())
+        .build()
+        .await
+        .unwrap();
     let id = built.run_with("hi").await.unwrap().run_id();
     let step = first_with(&built.history(id).await.unwrap(), "clean");
     let a = built.fork(id, step).await.unwrap();
     let b = built.replay_from(id, "upper").await.unwrap();
-    let mut children: Vec<RunId> = built.forks(id).await.unwrap().iter().map(|l| l.child()).collect();
+    let mut children: Vec<RunId> = built
+        .forks(id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|l| l.child())
+        .collect();
     let mut want = vec![a, b];
     children.sort_by_key(|r| r.to_string());
     want.sort_by_key(|r| r.to_string());
     assert_eq!(children, want);
-    assert!(built.forks(a).await.unwrap().is_empty(), "a child has no children yet");
+    assert!(
+        built.forks(a).await.unwrap().is_empty(),
+        "a child has no children yet"
+    );
     assert!(built.forks(RunId::new()).await.unwrap().is_empty());
 }
 
@@ -209,22 +261,49 @@ async fn update_state_then_continue() {
         troupekit::KitError::Paused { run_id, .. } => run_id,
         other => panic!("expected a pause, got {other}"),
     };
-    built.update_state(id, "clean", serde_json::json!("edited")).await.unwrap();
+    built
+        .update_state(id, "clean", serde_json::json!("edited"))
+        .await
+        .unwrap();
     let again = built.resume(id).await.unwrap_err();
-    assert!(matches!(again, troupekit::KitError::Paused { .. }), "the approval still waits: {again}");
-    assert_eq!(built.answer(id, "ok", serde_json::json!(true)).await.unwrap(), serde_json::json!("EDITED"));
-    let done = built.update_state(id, "clean", serde_json::json!("late")).await;
-    assert!(matches!(done, Err(troupekit::KitError::Graph(_))), "a finished run is forked, not edited: {done:?}");
+    assert!(
+        matches!(again, troupekit::KitError::Paused { .. }),
+        "the approval still waits: {again}"
+    );
+    assert_eq!(
+        built
+            .answer(id, "ok", serde_json::json!(true))
+            .await
+            .unwrap(),
+        serde_json::json!("EDITED")
+    );
+    let done = built
+        .update_state(id, "clean", serde_json::json!("late"))
+        .await;
+    assert!(
+        matches!(done, Err(troupekit::KitError::Graph(_))),
+        "a finished run is forked, not edited: {done:?}"
+    );
 }
 
 #[tokio::test]
 async fn replay_from_node() {
     let calls = Arc::new(Calls::default());
-    let built = chain(Storage::memory(), calls.clone()).build().await.unwrap();
+    let built = chain(Storage::memory(), calls.clone())
+        .build()
+        .await
+        .unwrap();
     let id = built.run_with("  hi  ").await.unwrap().run_id();
     let child = built.replay_from(id, "upper").await.unwrap();
     assert_eq!(built.resume(child).await.unwrap(), serde_json::json!("HI"));
-    assert_eq!(calls.fast.load(Ordering::SeqCst), 2, "the replay runs `upper` again");
+    assert_eq!(
+        calls.fast.load(Ordering::SeqCst),
+        2,
+        "the replay runs `upper` again"
+    );
     let first = built.replay_from(id, "clean").await;
-    assert!(matches!(first, Err(troupekit::KitError::Config { .. })), "{first:?}");
+    assert!(
+        matches!(first, Err(troupekit::KitError::Config { .. })),
+        "{first:?}"
+    );
 }

@@ -17,8 +17,8 @@ mod laws;
 mod memory;
 mod model;
 mod output;
-mod route;
 mod patterns;
+mod route;
 mod storage;
 mod team_agent;
 mod tool;
@@ -46,10 +46,10 @@ pub use team_agent::TeamMode;
 pub use tool::{tool, AsTool};
 pub use troupekit_graph::Reducer;
 pub use troupekit_macros::{agent, tool};
-pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
-pub use troupekit_tools::JsonSchema;
 #[doc(hidden)]
 pub use troupekit_tools as tools;
+pub use troupekit_tools::JsonSchema;
+pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
 
 /// The names most programs need, for `use troupekit::prelude::*;`.
 /// Builder, built agent, outcome, storage, laws, errors, tools and the

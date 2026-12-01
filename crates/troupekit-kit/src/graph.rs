@@ -25,7 +25,9 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
 use troupekit_core::store::CheckpointStore;
-use troupekit_graph::{Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
+use troupekit_graph::{
+    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
+};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use troupekit_trace::{Trace, TraceSpec};
 
@@ -192,7 +194,11 @@ impl Graph {
     /// Fails with the first problem found.
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
-        let secrets: Vec<Secret> = self.agents().iter().filter_map(|agent| agent.trace_secret()).collect();
+        let secrets: Vec<Secret> = self
+            .agents()
+            .iter()
+            .filter_map(|agent| agent.trace_secret())
+            .collect();
         let traced = self.trace.open(&owner, &self.name, &secrets)?;
         match traced {
             Some(t) => {
@@ -566,7 +572,8 @@ impl Graph {
         if let Some(topo) = topo {
             for (map, m) in &topo.maps {
                 let name = format!("{}{}", self.tool_prefix(), crate::flow::items_tool(map));
-                reg.registry.register(Arc::new(ItemsTool::new(name, map, &m.feeder)))?;
+                reg.registry
+                    .register(Arc::new(ItemsTool::new(name, map, &m.feeder)))?;
             }
         }
         for id in order {
@@ -686,12 +693,17 @@ impl Graph {
                     reg.registry.register(Arc::new(step))?;
                 }
                 Node::Sub(sub) => {
-                    let topo = sub.topo.as_ref().expect("build embeds every subgraph first");
+                    let topo = sub
+                        .topo
+                        .as_ref()
+                        .expect("build embeds every subgraph first");
                     if sub.feed != INPUT {
                         let name = format!("{}{}", sub.graph.tool_prefix(), INPUT);
-                        reg.registry.register(Arc::new(InputTool::new(name, &sub.feed)))?;
+                        reg.registry
+                            .register(Arc::new(InputTool::new(name, &sub.feed)))?;
                     }
-                    sub.graph.register(reg, &topo.steps, &topo.reads, Some(topo))?;
+                    sub.graph
+                        .register(reg, &topo.steps, &topo.reads, Some(topo))?;
                 }
             }
         }
@@ -745,7 +757,10 @@ impl Graph {
     pub(crate) fn link_chain(&mut self) {
         if self.parts.is_empty() && self.edges.is_empty() {
             let ids: Vec<String> = self.nodes.iter().map(|(id, _)| id.clone()).collect();
-            self.edges = ids.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
+            self.edges = ids
+                .windows(2)
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect();
         }
     }
 
@@ -1020,11 +1035,20 @@ impl BuiltGraph {
     /// continues the run. Returns the output like `resume`; an answer that
     /// does not fit returns the graph error. Needs a run `resume` can load.
     pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
-        self.traced(Some(run_id), self.answer_untraced(run_id, node, value), |_| run_id)
-            .await
+        self.traced(
+            Some(run_id),
+            self.answer_untraced(run_id, node, value),
+            |_| run_id,
+        )
+        .await
     }
 
-    async fn answer_untraced(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
+    async fn answer_untraced(
+        &self,
+        run_id: RunId,
+        node: &str,
+        value: Value,
+    ) -> Result<Value, KitError> {
         let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
         self.keep(&run).await?;
@@ -1077,7 +1101,9 @@ impl BuiltGraph {
     pub(crate) async fn keep(&self, run: &GraphRun) -> Result<(), KitError> {
         let store = &self.inner.store;
         store.save(run.checkpoint()).await?;
-        let _dropped = store.drop_branch_writes(run.run_id(), run.kept_writes_from()).await?;
+        let _dropped = store
+            .drop_branch_writes(run.run_id(), run.kept_writes_from())
+            .await?;
         for (child, below) in run.child_writes() {
             let _dropped = store.drop_branch_writes(child, below).await?;
         }
@@ -1107,7 +1133,13 @@ impl BuiltGraph {
         let inner = &self.inner;
         let run_id = run.run_id();
         let in_run = |e: KitError| KitError::in_run(run_id, e);
-        if inner.store.latest(run_id).await.map_err(|e| in_run(e.into()))?.is_none() {
+        if inner
+            .store
+            .latest(run_id)
+            .await
+            .map_err(|e| in_run(e.into()))?
+            .is_none()
+        {
             self.keep(run).await.map_err(in_run)?;
         }
         let cap =

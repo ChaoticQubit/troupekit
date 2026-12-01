@@ -24,9 +24,17 @@ const INDEX: &str = "support";
 /// Opens the store at `db`, opens the `support` index at the embedder's
 /// dimension and ingests `docs` into it. Input: paths and embedder.
 /// Output: the store, the index and the ingest report.
-pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
+pub async fn open(
+    db: &Path,
+    docs: &Path,
+    embedder: &dyn Embedder,
+) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
     let store = SqliteStore::open(db).await?;
-    let vectors = Arc::new(store.vectors(INDEX, VectorSettings::new(embedder.dims())).await?);
+    let vectors = Arc::new(
+        store
+            .vectors(INDEX, VectorSettings::new(embedder.dims()))
+            .await?,
+    );
     let report = ingest_dir(&vectors, embedder, docs, &IngestSettings::default()).await?;
     Ok((store, vectors, report))
 }
@@ -34,7 +42,13 @@ pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(S
 /// Builds the knowledge kit for `user` and `session` over the store.
 /// Input: store, index, embedder and the two ids. Output: the kit, with
 /// every cap at its safe default.
-pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn Embedder>, user: &str, session: &str) -> Outcome<KnowledgeKit> {
+pub fn kit(
+    store: &SqliteStore,
+    vectors: &Arc<SqliteVectors>,
+    embedder: Arc<dyn Embedder>,
+    user: &str,
+    session: &str,
+) -> Outcome<KnowledgeKit> {
     Ok(KnowledgeKit::builder(user, session)
         .vectors(vectors.clone())
         .keywords(vectors.clone())
@@ -47,7 +61,14 @@ pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn 
 /// Runs the support persona once on `question`, with the kit's facts and
 /// summary prepended, until the model answers. Input: store, kit, model
 /// selector, model, price and question. Output: the final answer text.
-pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, model: Arc<dyn Model>, price: Price, question: &str) -> Outcome<String> {
+pub async fn answer(
+    store: &SqliteStore,
+    kit: &KnowledgeKit,
+    selector: &str,
+    model: Arc<dyn Model>,
+    price: Price,
+    question: &str,
+) -> Outcome<String> {
     let mut tools = ToolRegistry::new();
     tools.register_toolkit(kit.toolkit())?;
     let io = SimpleIo::new(tools).with_model(selector, model, price);
@@ -57,7 +78,9 @@ pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, mod
     let input = vec![Message::text(Role::User, format!("{preamble}{question}"))];
     let mut run = AgentRun::new(&persona, input, Limits::default(), &io).await?;
     match drive(&mut run, &io, store).await? {
-        StepOutcome::Done(value) => Ok(value.as_str().map_or_else(|| value.to_string(), str::to_string)),
+        StepOutcome::Done(value) => Ok(value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)),
         other => Err(format!("support run ended without an answer: {other:?}").into()),
     }
 }

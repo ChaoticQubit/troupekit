@@ -2,8 +2,8 @@ extern crate troupekit_kit as troupekit;
 
 mod agent;
 mod common;
-mod from_toml;
 mod flow;
+mod from_toml;
 mod graph;
 #[cfg(feature = "sqlite")]
 mod history;
@@ -18,10 +18,10 @@ mod macros_tool;
 mod memory;
 mod model;
 mod output;
+mod patterns;
 mod route;
 mod schema;
 mod start;
-mod patterns;
 mod storage;
 mod stream;
 mod team_agent;
