@@ -692,3 +692,23 @@ claims = ["M4", "M5"]
 name = "spend::suite_cap_stops_a_new_process_on_its_run_key"
 claims = ["M13"]
 partial = ["M13"]
+
+[[test]]
+name = "durable::a_step_that_panics_and_unwinds_resumes_from_its_checkpoint"
+claims = ["D12"]
+
+[[test]]
+name = "durable::a_step_that_panics_and_aborts_resumes_from_its_checkpoint"
+claims = ["D12"]
+
+[[test]]
+name = "workflow::a_killed_workers_lease_expires_and_another_worker_finishes_the_job"
+claims = ["D7"]
+
+[[test]]
+name = "providers::ollama_streams_a_tool_answer_at_no_cost"
+claims = ["P3"]
+
+[[test]]
+name = "cargo xtask check-asserts"
+claims = ["A19"]
