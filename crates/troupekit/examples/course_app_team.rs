@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::sync::Arc;
 use troupekit::agent::{Limits, PeriodLimit};
+use troupekit::core::event::PauseReason;
 use troupekit::core::store::UsageLedger;
 use troupekit::prelude::*;
 use troupekit::SqliteStore;
@@ -39,7 +40,9 @@ async fn team(ledger: Arc<SqliteStore>) -> Result<BuiltGraph, KitError> {
 
 /// Gives the team one change after another until the team's cap stops a
 /// run, printing the team's total before each. Input: ANTHROPIC_API_KEY.
-/// Output: each release note, or the step where the cap stopped the team.
+/// Output: each release note, or the step where the cap stopped the team;
+/// an error exit when the cap never stopped the team, it stopped on
+/// another limit, or the team spent past its cap.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
@@ -51,27 +54,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "Agents can search a folder of Markdown files.",
         "Traces record sizes by default and text only when asked.",
     ];
+    let scope_limit = PauseReason::Budget {
+        limit: "scope".to_string(),
+    };
     for change in changes {
         let spent = ledger.period_total(TEAM).await?;
         println!("team has spent {spent} of {TEAM_CAP}");
         match team.run_with(change).await {
-            Ok(report) => println!(
-                "{}\n({} steps, {} millionths of a dollar)\n",
-                report.output().as_str().unwrap_or_default(),
-                report.steps(),
-                report.usage().cost_usd_micros
-            ),
-            Err(KitError::Paused { run_id, reason }) => {
-                println!("run {run_id} paused before its next model call: {reason:?}");
-                return Ok(());
+            Ok(report) => {
+                println!(
+                    "{}\n({} steps, {} millionths of a dollar)\n",
+                    report.output().as_str().unwrap_or_default(),
+                    report.steps(),
+                    report.usage().cost_usd_micros
+                );
             }
-            Err(KitError::Failed { run_id, reason }) => {
-                println!("run {run_id} stopped before its next model call: {reason}");
-                return Ok(());
+            Err(KitError::Paused { run_id, reason }) if reason == scope_limit => {
+                println!("run {run_id} paused before its next model call: {reason:?}");
+                return within_cap(&ledger).await;
+            }
+            Err(KitError::Paused { run_id, reason }) => {
+                return Err(format!("run {run_id} paused on {reason:?}, expected the team cap").into());
             }
             Err(other) => return Err(other.into()),
         }
     }
-    println!("all changes written under the cap");
+    Err(format!("the team cap of {TEAM_CAP} never stopped the team").into())
+}
+
+/// Checks the team never spent past its cap. The cap may stop the first
+/// run between two members, so no note is required. Input: the ledger.
+/// Output: Ok, or the total over the cap.
+async fn within_cap(ledger: &SqliteStore) -> Result<(), Box<dyn Error>> {
+    let spent = ledger.period_total(TEAM).await?;
+    if spent > TEAM_CAP {
+        return Err(format!("the team spent {spent}, past its cap of {TEAM_CAP}").into());
+    }
     Ok(())
 }
