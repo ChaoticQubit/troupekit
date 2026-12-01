@@ -4,7 +4,6 @@ use crate::secrets::SecretSource;
 use crate::text::{fence_capped, response_text, MAX_TEXT_CHARS};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -13,11 +12,7 @@ use troupekit_core::secret::Secret;
 use troupekit_core::tool::ToolSpec;
 use url::Url;
 
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
 const SECRET_OPEN: &str = "${secret:";
 
 #[derive(Deserialize)]
@@ -269,7 +264,7 @@ impl HttpTool {
                             "`{v}` must not be empty, `.` or `..`"
                         )));
                     }
-                    url.extend(utf8_percent_encode(&value, SEGMENT));
+                    encode_segment(&mut url, &value);
                 }
             }
         }
@@ -341,6 +336,24 @@ impl Tool for HttpTool {
     }
 }
 
+/// Appends `value` to `url` as one path segment: every byte other than an
+/// ASCII letter, digit, `-`, `_`, `.` or `~` becomes `%XX` in upper-case
+/// hex, so a value cannot add a `/`, `?`, `#` or `%` of its own.
+/// Input: the URL so far and the UTF-8 value. Output: none.
+fn encode_segment(url: &mut String, value: &str) {
+    let start = url.len();
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            url.push('%');
+            url.push(char::from(HEX[usize::from(byte >> 4)]));
+            url.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    assert!(url.len() >= start + value.len(), "encoding never shortens a value");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +395,22 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
         r.register_toolkit(http_toolkit_from_toml("example", WEATHER, &secrets(), fake).unwrap())
             .unwrap();
         r
+    }
+
+    fn segment(value: &str) -> String {
+        let mut url = String::from("x/");
+        encode_segment(&mut url, value);
+        url
+    }
+
+    #[test]
+    fn a_segment_escapes_every_reserved_byte() {
+        assert_eq!(segment("a-b_c.d~e09AZ"), "x/a-b_c.d~e09AZ");
+        assert_eq!(segment("/ ? # %"), "x/%2F%20%3F%20%23%20%25");
+        assert_eq!(segment(".."), "x/..");
+        assert_eq!(segment("caf\u{e9} \u{1f600}"), "x/caf%C3%A9%20%F0%9F%98%80");
+        assert_eq!(segment("a+b&c=d"), "x/a%2Bb%26c%3Dd");
+        assert_eq!(segment(""), "x/");
     }
 
     #[test]

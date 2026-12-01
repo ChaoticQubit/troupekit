@@ -1,6 +1,6 @@
 use crate::error::HostError;
 use crate::queue::{JobQueue, Lease};
-use futures_util::future::join_all;
+use troupekit_core::join::join_all;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;

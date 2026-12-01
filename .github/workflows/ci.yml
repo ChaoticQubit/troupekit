@@ -102,6 +102,8 @@ jobs:
           key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
       - name: boundary
         run: cargo xtask check-boundary
+      - name: dependency budget
+        run: cargo xtask dep-budget
       - name: test changed crates
         shell: bash
         env:

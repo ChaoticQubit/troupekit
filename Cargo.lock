@@ -3078,7 +3078,6 @@ name = "troupekit-agent"
 version = "0.4.0"
 dependencies = [
  "async-trait",
- "futures-util",
  "schemars",
  "serde",
  "serde_json",
@@ -3177,7 +3176,6 @@ name = "troupekit-graph"
 version = "0.4.0"
 dependencies = [
  "async-trait",
- "futures-util",
  "schemars",
  "serde",
  "serde_json",
@@ -3196,7 +3194,6 @@ name = "troupekit-host"
 version = "0.4.0"
 dependencies = [
  "async-trait",
- "futures-util",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3305,7 +3302,6 @@ version = "0.4.0"
 dependencies = [
  "async-trait",
  "jsonschema",
- "percent-encoding",
  "reqwest 0.13.5",
  "schemars",
  "serde",
@@ -3907,7 +3903,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
- "walkdir",
 ]
 
 [[package]]

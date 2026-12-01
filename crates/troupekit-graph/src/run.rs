@@ -1,7 +1,7 @@
 use crate::error::GraphError;
 use crate::io::{Emitter, GraphIo, NodeIo};
 use crate::workflow::{Ask, Node, NodeKind, Workflow};
-use futures_util::future::join_all;
+use troupekit_core::join::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
