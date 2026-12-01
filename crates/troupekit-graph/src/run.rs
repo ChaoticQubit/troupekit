@@ -281,6 +281,14 @@ struct MadeChild {
 fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
     RunId::derived(parent, &format!("{node}:child:{nth}"))
 }
+
+/// Returns the run id of the agent run that run `parent` makes at agent
+/// node `node` in step `step` with agent count `nth`. A restore makes the
+/// same id again, so a kept write of that agent still matches it, and a
+/// step that `restore_dropping_kept` moves on makes a new one.
+fn agent_id(parent: RunId, node: &str, step: u64, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:agent:{step}:{nth}"))
+}
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
 
@@ -446,6 +454,8 @@ pub struct GraphRun {
     recovered: Vec<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     children: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    agents: u64,
     #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
@@ -557,6 +567,7 @@ impl GraphRun {
             parent: None,
             recovered: Vec::new(),
             children: 0,
+            agents: 0,
         })
     }
 
@@ -2811,7 +2822,17 @@ impl GraphRun {
                                 AgentRun::new(&p, input, limits, &tio).await
                             }
                         }
-                        .map_err(|e| fail(e.to_string()))?;
+                        .map_err(|e| fail(e.to_string()))?
+                        .with_run_id(agent_id(
+                            self.run_id,
+                            &node.id,
+                            self.steps,
+                            self.agents,
+                        ));
+                        self.agents = self
+                            .agents
+                            .checked_add(1)
+                            .ok_or_else(|| fail("the run made too many agent runs".into()))?;
                         if let Some(spec) = io.persona_trace(persona).await {
                             run.set_trace(spec);
                         }
