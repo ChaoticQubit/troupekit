@@ -464,10 +464,12 @@ pub struct GraphRun {
     made: Vec<RunId>,
     #[serde(default, skip_serializing_if = "no_tries")]
     owed_tries: u32,
+    #[serde(default, skip_serializing_if = "no_tries")]
+    gotos: u32,
 }
 
-/// Whether no settle try is owed, so a checkpoint without owed spend
-/// keeps the 0.4.0 shape. Input: the try count.
+/// Whether a count is zero, such as owed settle tries or goto moves, so
+/// a checkpoint without them keeps the 0.4.0 shape. Input: the count.
 fn no_tries(n: &u32) -> bool {
     *n == 0
 }
@@ -546,6 +548,7 @@ impl GraphRun {
             usage: Usage::default(),
             retries: 0,
             owed_tries: 0,
+            gotos: 0,
             seq: 0,
             steps: 0,
             time_limit_ms: None,
@@ -2031,6 +2034,9 @@ impl GraphRun {
                         return GraphOutcome::Failed(e);
                     }
                     if let Some(t) = target {
+                        if let Err(e) = self.count_goto(&t) {
+                            return self.fail_after(reduced, format!("node `{}`: {e}", node.id));
+                        }
                         graph_edge(&node.id, &t, None);
                         self.branches[i] = Branch::enter(&t);
                     }
@@ -2133,6 +2139,21 @@ impl GraphRun {
 
     fn flow_kind(&self, id: &str) -> Option<&FlowKind> {
         self.flow.as_ref()?.kind(id)
+    }
+
+    /// Counts a goto move to node `target`; a move to an end node is not
+    /// one. Fails once the moves pass the flow's `max_gotos`, such as a
+    /// handoff's `max_handoffs`. Output: nothing, or the cap reached.
+    fn count_goto(&mut self, target: &str) -> Result<(), String> {
+        let ends = matches!(self.workflow.node(target).map(|n| &n.kind), Some(NodeKind::End));
+        if ends {
+            return Ok(());
+        }
+        self.gotos = self.gotos.saturating_add(1);
+        match self.flow.as_ref().and_then(|f| f.max_gotos()) {
+            Some(max) if self.gotos > max => Err(format!("max_gotos {max} reached")),
+            _ => Ok(()),
+        }
     }
 
     fn goto(&self, id: &str) -> Option<&[String]> {

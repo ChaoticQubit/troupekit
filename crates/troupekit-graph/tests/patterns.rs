@@ -1014,6 +1014,11 @@ fn handoff_compiles_to_goto_agents_with_allowed_targets() {
     let table = compile(FILE, leaf).unwrap();
     assert_eq!(strs(&node(&table, "b")["goto"]), ["end"]);
     assert_eq!(table["max_steps"].as_integer(), Some(9 * 16));
+    assert_eq!(
+        table["max_gotos"].as_integer(),
+        Some(8),
+        "the cap counts handoffs, not steps"
+    );
 }
 
 #[test]
@@ -1078,6 +1083,7 @@ fn max_handoffs_bounds_the_cycle() {
     )
     .unwrap();
     assert_eq!(one["max_steps"].as_integer(), Some(2 * 16));
+    assert_eq!(one["max_gotos"].as_integer(), Some(1));
     refused(
         &SUPPORT.replace("max_handoffs = 8", "max_handoffs = 0"),
         "handoff.max_handoffs",
@@ -1099,6 +1105,7 @@ fn every_handoff_parses_as_a_flow() {
         if goto == &["frontdesk", "end"])
     );
     assert_eq!(flow.reducer("handoffs"), Some(Reducer::Append));
+    assert_eq!(flow.max_gotos(), Some(8));
     loaded(&SUPPORT.replace("receipts = true", "receipts = false"));
     let path = format!(
         "{}/tests/fixtures/patterns/handoff_support.toml",

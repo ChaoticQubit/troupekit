@@ -646,6 +646,78 @@ mod fields {
         );
     }
 
+    /// Two goto agents that can hand to each other or end, capped at
+    /// `max_gotos = 3` moves.
+    const BOUNCE: &str = "name = 'bounce'\nstart = 'a'\nmax_gotos = 3\n[state]\noutput = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Pick.'\ngoto = ['b', 'e']\nfields = { answer = 'string' }\nsets = { answer = 'output' }\n[[nodes]]\nid = 'b'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Pick.'\ngoto = ['a', 'e']\nfields = { answer = 'string' }\nsets = { answer = 'output' }\n[[nodes]]\nid = 'e'\nkind = 'end'\n";
+
+    /// A model that hands to the other agent until its `stop_at`th call,
+    /// which ends. Returns the model and its call count.
+    fn bouncing(stop_at: usize) -> (Arc<FnModel>, Arc<Mutex<usize>>) {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let model = Arc::new(FnModel::new("fake/m", move |req| {
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            let schema = req
+                .output_schema
+                .clone()
+                .expect("a goto agent has typed output");
+            let other = schema["properties"]["next"]["enum"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let next = if *n >= stop_at {
+                "e".to_string()
+            } else {
+                other
+            };
+            text_reply(
+                &json!({"next": next, "answer": format!("call {n}")}).to_string(),
+                10,
+            )
+        }));
+        (model, calls)
+    }
+
+    #[tokio::test]
+    async fn goto_moves_past_max_gotos_fail_the_run() {
+        let (model, calls) = bouncing(usize::MAX);
+        let io = io(&[("fake/m", model)]);
+        let GraphOutcome::Failed(e) = run(BOUNCE, Map::new(), &io).await else {
+            panic!("an endless bounce fails");
+        };
+        assert!(e.contains("max_gotos 3 reached"), "{e}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            4,
+            "three moves, then the fourth is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn exactly_max_gotos_moves_still_finish() {
+        let (model, calls) = bouncing(4);
+        let io = io(&[("fake/m", model)]);
+        let GraphOutcome::Done(state) = run(BOUNCE, Map::new(), &io).await else {
+            panic!("three moves and an end finish");
+        };
+        assert_eq!(state["output"], json!("call 4"));
+        assert_eq!(*calls.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn max_gotos_is_checked_at_parse() {
+        for bad in ["0", "10001"] {
+            let text = BOUNCE.replace("max_gotos = 3", &format!("max_gotos = {bad}"));
+            let err = Flow::parse("test/b.toml", &text).unwrap_err().to_string();
+            assert!(err.contains("max_gotos"), "{err}");
+        }
+        assert_eq!(
+            Flow::parse("test/b.toml", BOUNCE).unwrap().max_gotos(),
+            Some(3)
+        );
+    }
+
     #[test]
     fn parallel_sets_of_one_key_need_a_reducer() {
         let text = "name = 'p'\nstart = 's'\n[state]\nseed = 'string?'\nout = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'l'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'A.'\nfields = { answer = 'string' }\nsets = { answer = 'out' }\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'r'\nwrites = 'out'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
