@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 mod ci;
+mod walk;
 mod site;
 
 const USAGE: &str = "usage: cargo xtask <command> [args]

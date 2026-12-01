@@ -112,7 +112,9 @@ fn external(meta: &Value) -> BTreeSet<String> {
                 .unwrap_or(&empty)
                 .iter()
                 .any(|k| k["kind"].is_null() || k["kind"] == "build");
-            let Some(pkg) = dep["pkg"].as_str() else { continue };
+            let Some(pkg) = dep["pkg"].as_str() else {
+                continue;
+            };
             if shipped && seen.insert(pkg) {
                 queue.push(pkg);
                 if let Some(p) = packages.get(pkg).filter(|p| !p["source"].is_null()) {
@@ -173,7 +175,9 @@ fn parse(text: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
         let set = current
             .as_ref()
             .ok_or_else(|| format!("dep-budget.txt: {line} is outside a section"))?;
-        sets.entry(set.clone()).or_default().insert(line.to_string());
+        sets.entry(set.clone())
+            .or_default()
+            .insert(line.to_string());
     }
     Ok(sets)
 }
@@ -206,7 +210,11 @@ mod tests {
     }
 
     fn workspace(extra: bool) -> Value {
-        let mut app_deps = vec![edge("serde", Value::Null), edge("cc", json!("build")), edge("tempfile", json!("dev"))];
+        let mut app_deps = vec![
+            edge("serde", Value::Null),
+            edge("cc", json!("build")),
+            edge("tempfile", json!("dev")),
+        ];
         if extra {
             app_deps.push(edge("left-pad", Value::Null));
         }
@@ -236,7 +244,9 @@ mod tests {
     }
 
     fn both(names: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
-        SETS.iter().map(|(s, _)| (s.to_string(), names.clone())).collect()
+        SETS.iter()
+            .map(|(s, _)| (s.to_string(), names.clone()))
+            .collect()
     }
 
     #[test]
@@ -252,11 +262,17 @@ mod tests {
         let now = both(&external(&workspace(true)));
         assert_eq!(
             compare(&recorded, &now),
-            vec!["+ default left-pad".to_string(), "+ all-features left-pad".to_string()]
+            vec![
+                "+ default left-pad".to_string(),
+                "+ all-features left-pad".to_string()
+            ]
         );
         assert_eq!(
             compare(&now, &recorded),
-            vec!["- default left-pad".to_string(), "- all-features left-pad".to_string()]
+            vec![
+                "- default left-pad".to_string(),
+                "- all-features left-pad".to_string()
+            ]
         );
         assert!(compare(&recorded, &recorded).is_empty());
     }

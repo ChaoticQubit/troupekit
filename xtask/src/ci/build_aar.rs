@@ -7,7 +7,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use walkdir::WalkDir;
 
 use super::{cargo, code, fail, ndk_host, need_executable, need_file, repo_root, run};
 
@@ -128,19 +127,10 @@ fn build(root: &Path, ndk: &Path, abis: &[&str], check: bool) -> Result<(), u8> 
     run(Command::new("./gradlew")
         .current_dir(root.join("bindings/kotlin"))
         .args(["--no-daemon", ":troupekit:assembleRelease"]))?;
-    for entry in WalkDir::new(root.join(MODULE).join("build/outputs/aar"))
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "aar") {
-            println!(
-                "{}",
-                entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(entry.path())
-                    .display()
-            );
+    let aars = crate::walk::files(&root.join(MODULE).join("build/outputs/aar"), &|_| false).unwrap_or_default();
+    for path in aars {
+        if path.extension().is_some_and(|e| e == "aar") {
+            println!("{}", path.strip_prefix(root).unwrap_or(&path).display());
         }
     }
     Ok(())
