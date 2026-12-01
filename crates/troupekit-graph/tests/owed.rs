@@ -1,0 +1,232 @@
+use async_trait::async_trait;
+use serde_json::{json, Map};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use troupekit_agent::{InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo};
+use troupekit_core::error::CoreError;
+use troupekit_core::event::{PauseReason, Usage};
+use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::store::UsageLedger;
+use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::{GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
+use troupekit_providers::{CompletionResponse, Price, StopReason};
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const PRICE: Price = Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+};
+
+const TOOL_FLOW: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+const AGENT_FLOW: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+/// A ledger whose record number `fail_at`, counted from 1, fails once
+/// with a store error; every other record reaches the in-memory totals.
+struct FailsOnce {
+    inner: InMemoryLedger,
+    fail_at: usize,
+    seen: AtomicUsize,
+}
+
+impl FailsOnce {
+    fn new(fail_at: usize) -> Arc<FailsOnce> {
+        Arc::new(FailsOnce {
+            inner: InMemoryLedger::default(),
+            fail_at,
+            seen: AtomicUsize::new(0),
+        })
+    }
+
+    fn cost(&self, key: &str) -> u64 {
+        self.inner.usage(key).cost_usd_micros
+    }
+}
+
+#[async_trait]
+impl UsageLedger for FailsOnce {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A model that asks for tool `t` until a tool result is in the request,
+/// then answers, so an agent branch stays in flight between its calls.
+fn calls_then_answers() -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("done", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts: vec![ContentPart::ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    arguments: json!({}),
+                }],
+            },
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd_micros: 0,
+            },
+            stop: StopReason::ToolUse,
+        })
+    }))
+}
+
+fn io(
+    model: Arc<FnModel>,
+    tools: ToolRegistry,
+    ledger: Arc<dyn UsageLedger>,
+    writer: &str,
+) -> SimpleGraphIo {
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let text = format!(
+        "name = 'writer'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\n\
+         instructions = 'Do it.'\nmodel = 'fake/m'\n{writer}"
+    );
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), text)],
+    ))]);
+    SimpleGraphIo::new(Arc::new(agent), personas)
+}
+
+fn period(key: &str) -> Option<PeriodLimit> {
+    Some(PeriodLimit {
+        key: key.into(),
+        max_usd_micros: 1_000_000,
+    })
+}
+
+async fn drive(run: &mut GraphRun, io: &SimpleGraphIo) -> GraphOutcome {
+    for _ in 0..100 {
+        let out = run.step(io).await;
+        if out != GraphOutcome::Continue {
+            return out;
+        }
+    }
+    panic!("the run did not stop in 100 steps");
+}
+
+async fn first_call(run: &mut GraphRun, io: &SimpleGraphIo, model: &FnModel) {
+    for _ in 0..10 {
+        assert_eq!(run.step(io).await, GraphOutcome::Continue);
+        if model.calls() == 1 {
+            return;
+        }
+    }
+    panic!("the agent never made its first call");
+}
+
+#[tokio::test]
+async fn tool_node_spend_the_ledger_refuses_is_kept_owed_and_recorded_later() {
+    let ledger = FailsOnce::new(1);
+    let mut tools = ToolRegistry::new();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(
+        matches!(out, GraphOutcome::Done(_)),
+        "a ledger failure failed a tool that ran and paid: {out:?}"
+    );
+    assert!(run.owes(), "the refused spend is owed");
+    assert_eq!(ledger.cost("goal:1"), 0);
+    run.step(&io).await;
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.cost("goal:1"),
+        700,
+        "the owed spend is recorded once"
+    );
+}
+
+#[tokio::test]
+async fn raise_budget_with_a_new_key_moves_a_running_agent_branch_to_it() {
+    let ledger = Arc::new(InMemoryLedger::default());
+    let model = calls_then_answers();
+    let io = io(model.clone(), ToolRegistry::new(), ledger.clone(), "");
+    let day = |key: &str| Limits {
+        scope: period(key),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", AGENT_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), day("day:1"), &io)
+        .await
+        .unwrap();
+    first_call(&mut run, &io, &model).await;
+    let before = ledger.usage("day:1").cost_usd_micros;
+    assert!(before > 0);
+    run.raise_budget(day("day:2")).unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.usage("day:1").cost_usd_micros,
+        before,
+        "spend after the raise stayed on the old key"
+    );
+    assert_eq!(
+        ledger.usage("day:2").cost_usd_micros,
+        run.usage().cost_usd_micros - before
+    );
+}
+
+#[tokio::test]
+async fn a_restored_agent_branch_takes_the_personas_current_caps() {
+    let ledger: Arc<dyn UsageLedger> = Arc::new(InMemoryLedger::default());
+    let model = calls_then_answers();
+    let before = io(model.clone(), ToolRegistry::new(), ledger.clone(), "");
+    let flow = Workflow::parse("test/wf.toml", AGENT_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), Limits::default(), &before)
+        .await
+        .unwrap();
+    first_call(&mut run, &before, &model).await;
+    let cp = run.checkpoint();
+    let lowered = io(
+        model.clone(),
+        ToolRegistry::new(),
+        ledger,
+        "[budget]\nrun_usd = 0.00001",
+    );
+    let mut restored = GraphRun::from_checkpoint(&cp).unwrap();
+    let out = drive(&mut restored, &lowered).await;
+    assert_eq!(
+        out,
+        GraphOutcome::Waiting(PauseReason::Budget {
+            limit: "run".into()
+        }),
+        "the branch kept the persona caps saved before the budget was lowered"
+    );
+    assert_eq!(model.calls(), 1);
+}
