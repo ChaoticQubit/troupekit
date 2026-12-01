@@ -1,0 +1,78 @@
+use async_trait::async_trait;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use troupekit_agent::InMemoryLedger;
+use troupekit_core::clock::FixedClock;
+use troupekit_core::error::CoreError;
+use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory, InMemVectors};
+use troupekit_host::InMemQueue;
+use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, DIMS, START_MS};
+
+/// The in-memory backends of core, host and agent as one backend.
+struct Memory;
+
+/// One in-memory store: every handle shares the same objects, as every
+/// caller in one process does.
+struct MemoryStore {
+    clock: Arc<FixedClock>,
+    stores: Stores,
+}
+
+#[async_trait]
+impl Opened for MemoryStore {
+    async fn handle(&self) -> Result<Stores, CoreError> {
+        Ok(self.stores.clone())
+    }
+
+    fn advance(&self, ms: i64) {
+        self.clock.advance(ms);
+    }
+
+    fn now_ms(&self) -> i64 {
+        troupekit_core::clock::Clock::now_ms(self.clock.as_ref())
+    }
+}
+
+#[async_trait]
+impl StoreFactory for Memory {
+    fn name(&self) -> &str {
+        "memory"
+    }
+
+    fn caps(&self) -> BTreeSet<Cap> {
+        BTreeSet::from([
+            Cap::Checkpoints,
+            Cap::History,
+            Cap::BranchWrites,
+            Cap::Forks,
+            Cap::Memory,
+            Cap::Blobs,
+            Cap::Queue,
+            Cap::Ledger,
+            Cap::Vectors,
+        ])
+    }
+
+    async fn open(&self) -> Result<Box<dyn Opened>, CoreError> {
+        let clock = Arc::new(FixedClock::new(START_MS));
+        let stores = Stores {
+            checkpoints: Some(Arc::new(InMemCheckpoints::with_history())),
+            memory: Some(Arc::new(InMemMemory::default())),
+            blobs: Some(Arc::new(InMemBlobs::default())),
+            queue: Some(Arc::new(InMemQueue::new(clock.clone()))),
+            ledger: Some(Arc::new(InMemoryLedger::default())),
+            vectors: Some(Arc::new(InMemVectors::new(DIMS))),
+            keyword: None,
+        };
+        Ok(Box::new(MemoryStore { clock, stores }))
+    }
+}
+
+/// The in-memory backend passes every case it declares the capability for.
+/// Input: the suite. Output: passes when nothing fails and only the cases
+/// that need a missing capability are skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_backend_passes_the_suite() {
+    let report = run(&Memory, Cases::all()).await;
+    report.assert_clean(&[]);
+}
