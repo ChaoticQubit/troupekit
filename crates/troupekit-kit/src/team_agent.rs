@@ -87,6 +87,20 @@ impl Members {
         self.team.is_some() || !self.handoffs.is_empty()
     }
 
+    /// Returns the name of the first member that is not private: agent
+    /// tools, then delegates, team members and handoffs. `None` when every
+    /// member is private or there is none. Read only.
+    pub(crate) fn first_not_private(&self) -> Option<&str> {
+        let team = self.team.iter().flat_map(|(_, list)| list);
+        self.agent_tools
+            .iter()
+            .chain(&self.delegates)
+            .chain(team)
+            .chain(&self.handoffs)
+            .find(|a| !a.route.private)
+            .map(Agent::name)
+    }
+
     /// Returns the names of the tools the members became at build.
     /// Empty before the build and for an agent without members.
     pub(crate) fn tool_names(&self) -> &[String] {

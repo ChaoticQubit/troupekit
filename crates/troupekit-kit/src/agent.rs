@@ -412,6 +412,12 @@ impl Agent {
                 ),
             ));
         }
+        if let (true, Some(member)) = (self.route.private, self.members.first_not_private()) {
+            let m = format!(
+                "member `{member}` is not private: a private agent takes only private members"
+            );
+            return Err(KitError::config(&self.name, m));
+        }
         if self.members.has_tools() {
             let flat = self.attach_members().await?;
             return Box::pin(flat.build()).await;

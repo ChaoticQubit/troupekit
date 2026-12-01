@@ -679,3 +679,22 @@ async fn team_usage_includes_member_spend() {
         "two manager calls and one member call, 20 micros each"
     );
 }
+
+#[tokio::test]
+async fn private_leader_refuses_a_member_that_is_not_private() {
+    let echo0 = || counted_echo(Arc::new(AtomicUsize::new(0)));
+    let leaders = [
+        team_agent("lead", echo0()).agent_tool(team_agent("a", echo0())),
+        team_agent("lead", echo0()).delegates([team_agent("a", echo0())]),
+        team_agent("lead", echo0()).members([team_agent("a", echo0())], TeamMode::Route),
+        team_agent("lead", echo0()).handoffs([team_agent("a", echo0())]),
+    ];
+    for leader in leaders {
+        let err = leader.private(true).build().await.unwrap_err();
+        let message = team_config(err);
+        assert!(
+            message.contains("member `a` is not private"),
+            "{message}"
+        );
+    }
+}
