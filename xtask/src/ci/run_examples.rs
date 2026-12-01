@@ -400,13 +400,15 @@ fn suite_spend() -> Result<u64, u8> {
 
 /// Whether one more example fits under the e2e cap. Input: the suite's
 /// spend, the worst cases of the examples already started and this
-/// example's worst case, all in micro-dollars. Output: true when their
-/// sum stays at or under `SPEND_CAP_USD_MICROS`.
+/// example's worst case, all in micro-dollars. Output: true for an
+/// example that calls no paid model (bound 0), else true when the sum
+/// stays at or under `SPEND_CAP_USD_MICROS`.
 fn fits(spent: u64, committed: u64, bound: u64) -> bool {
-    spent
-        .checked_add(committed)
-        .and_then(|sum| sum.checked_add(bound))
-        .is_some_and(|total| total <= SPEND_CAP_USD_MICROS)
+    bound == 0
+        || spent
+            .checked_add(committed)
+            .and_then(|sum| sum.checked_add(bound))
+            .is_some_and(|total| total <= SPEND_CAP_USD_MICROS)
 }
 
 /// Every example on disk as "crate|name". Input: the repository root.
@@ -659,7 +661,15 @@ mod tests {
         assert!(!fits(0, 1, SPEND_CAP_USD_MICROS));
         assert!(fits(4_000_000, 500_000, 500_000));
         assert!(!fits(4_000_000, 500_000, 500_001));
-        assert!(!fits(u64::MAX, 1, 0));
+        assert!(!fits(u64::MAX, 1, 1));
+    }
+
+    #[test]
+    fn a_free_example_still_runs_after_the_suite_crossed_the_cap() {
+        assert!(fits(SPEND_CAP_USD_MICROS + 1, 0, 0));
+        assert!(fits(u64::MAX, u64::MAX, 0));
+        assert!(!fits(SPEND_CAP_USD_MICROS + 1, 0, 1));
+        assert!(!fits(SPEND_CAP_USD_MICROS, 0, 1));
     }
 
     #[test]
