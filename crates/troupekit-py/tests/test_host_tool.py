@@ -229,17 +229,17 @@ class GatedModel(troupekit.HostModel):
         return troupekit.HostReply("", 3, 1, tool_calls_json=TOOL_CALL_JSON)
 
 
-def gated_agent(model, sqlite=None, name="helper"):
-    """Builds an unbuilt agent on a gated host model with the echo tool.
+def gated_agent(model, tool, sqlite=None, name="helper"):
+    """Builds an unbuilt agent on a gated host model with an echo tool.
 
-    Input: the model, an optional SQLite path and the agent name. Output:
-    the builder.
+    Input: the model, the echo tool (one shared tool for every agent of a
+    graph), an optional SQLite path and the agent name. Output: the builder.
     """
     builder = (
         troupekit.AgentBuilder(name)
         .instructions("Use the echo tool, then answer.")
         .host_model(model)
-        .tool(EchoTool())
+        .tool(tool)
         .max_turns(4)
     )
     if sqlite is not None:
@@ -281,7 +281,7 @@ def test_aio_agent_resume_cancel_stops_run(tmp_path, name):
     is made, and a later resume finishes from the kept checkpoint.
     """
     model = GatedModel("done")
-    native = gated_agent(model, tmp_path / "runs.db").build()
+    native = gated_agent(model, EchoTool(), tmp_path / "runs.db").build()
     run_id = native.start("hi")
     handle = aio.AgentHandle(native)
     asyncio.run(cancel_mid_call(lambda: AGENT_CALLS[name](handle, run_id), model))
@@ -315,10 +315,11 @@ def test_aio_graph_cancel_stops_run(tmp_path, name):
     writer = GatedModel("draft")
     editor = GatedModel("final")
     editor.release.set()
+    echo = EchoTool()
     graph = (
         troupekit.GraphBuilder("flow")
-        .agent("writer", gated_agent(writer, name="writer"))
-        .agent("editor", gated_agent(editor, name="editor"))
+        .agent("writer", gated_agent(writer, echo, name="writer"))
+        .agent("editor", gated_agent(editor, echo, name="editor"))
         .edge("writer", "editor")
         .sqlite(str(tmp_path / "graph.db"))
         .build()
