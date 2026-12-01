@@ -1,6 +1,6 @@
+use pyo3::prelude::*;
 use std::future::Future;
 use std::pin::Pin;
-use pyo3::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -101,7 +101,11 @@ where
     T: Send,
     F: Future<Output = Result<T, troupekit_ffi_core::FfiError>> + Send,
 {
-    let cancelled = || cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst));
+    let cancelled = || {
+        cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
     let mut future = std::pin::pin!(future);
     loop {
         if cancelled() {

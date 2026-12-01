@@ -91,7 +91,12 @@ pub struct GraphHandle(Arc<neutral::GraphHandle>);
 #[pymethods]
 impl GraphHandle {
     #[pyo3(signature = (input, *, cancel=None))]
-    fn run(&self, py: Python<'_>, input: String, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<String> {
+    fn run(
+        &self,
+        py: Python<'_>,
+        input: String,
+        cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
         wait_or_cancel(py, self.0.run(input), flag(cancel))
     }
 
