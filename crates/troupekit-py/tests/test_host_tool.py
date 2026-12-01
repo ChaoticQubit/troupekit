@@ -1,3 +1,4 @@
+import asyncio
 import json
 import pathlib
 import sys
@@ -6,6 +7,7 @@ import threading
 import pytest
 
 import troupekit
+from troupekit import aio
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import stub_server
@@ -177,3 +179,150 @@ def test_host_reply_carries_tool_calls():
     reply = troupekit.HostReply("x", 3, 1, tool_calls_json=calls)
     assert reply.tool_calls_json == calls
     assert troupekit.HostReply("x").tool_calls_json is None
+
+
+SETTLE_SECONDS = 0.5
+TOOL_CALL_JSON = json.dumps([{"id": "c1", "name": TOOL_NAME, "arguments": TOOL_ARGS}])
+
+
+class GatedModel(troupekit.HostModel):
+    """A host model whose first call waits on a gate, then calls echo.
+
+    Input: the text every later call answers with. Output: `requests`
+    counts calls; `entered` is set once the first call waits on `release`.
+    """
+
+    def __init__(self, answer):
+        super().__init__()
+        self.answer = answer
+        self.requests = 0
+        self.lock = threading.Lock()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def id(self):
+        """Returns the model id.
+
+        Input: none. Output: a fixed id.
+        """
+        return "gated"
+
+    def capabilities(self):
+        """Declares native tool calls, so the first reply calls echo.
+
+        Input: none. Output: `HostModelCaps` with tools on.
+        """
+        return troupekit.HostModelCaps(tools=True, json_schema=False, streaming=True)
+
+    def generate(self, request, sink):
+        """Counts the call; the first waits on the gate and calls echo.
+
+        Input: the `HostRequest` and its `TokenSink`. Output: a `HostReply`.
+        """
+        with self.lock:
+            self.requests += 1
+            first = self.requests == 1
+        if not first:
+            return troupekit.HostReply(self.answer, input_tokens=3, output_tokens=1)
+        self.entered.set()
+        assert self.release.wait(RUN_SECONDS_MAX), "the gate was never released"
+        return troupekit.HostReply("", 3, 1, tool_calls_json=TOOL_CALL_JSON)
+
+
+def gated_agent(model, sqlite=None, name="helper"):
+    """Builds an unbuilt agent on a gated host model with the echo tool.
+
+    Input: the model, an optional SQLite path and the agent name. Output:
+    the builder.
+    """
+    builder = (
+        troupekit.AgentBuilder(name)
+        .instructions("Use the echo tool, then answer.")
+        .host_model(model)
+        .tool(EchoTool())
+        .max_turns(4)
+    )
+    if sqlite is not None:
+        builder = builder.sqlite(str(sqlite))
+    return builder
+
+
+async def cancel_mid_call(call, model):
+    """Awaits `call()` in a task and cancels it while the model call waits.
+
+    Input: a function returning the coroutine, the gated model. Output:
+    none; the task ended cancelled, then the gate opened and SETTLE_SECONDS
+    passed, longer than the native signal check, for any next call.
+    """
+    task = asyncio.ensure_future(call())
+    try:
+        assert await asyncio.to_thread(model.entered.wait, RUN_SECONDS_MAX)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(SETTLE_SECONDS)
+    finally:
+        model.release.set()
+    await asyncio.sleep(SETTLE_SECONDS)
+
+
+AGENT_CALLS = {
+    "resume": lambda handle, run_id: handle.resume(run_id),
+    "resume_for": lambda handle, run_id: handle.resume_for(run_id, 60_000),
+}
+
+
+@pytest.mark.parametrize("name", sorted(AGENT_CALLS))
+def test_aio_agent_resume_cancel_stops_run(tmp_path, name):
+    """Cancelling an awaited aio agent resume stops the run after its call.
+
+    Input: a started run resumed through `troupekit.aio`, cancelled while
+    the first model call waits. Output: passes when no second model call
+    is made, and a later resume finishes from the kept checkpoint.
+    """
+    model = GatedModel("done")
+    native = gated_agent(model, tmp_path / "runs.db").build()
+    run_id = native.start("hi")
+    handle = aio.AgentHandle(native)
+    asyncio.run(cancel_mid_call(lambda: AGENT_CALLS[name](handle, run_id), model))
+    assert model.requests == 1
+    assert native.resume(run_id) == "done"
+    assert model.requests == 2
+
+
+def graph_calls():
+    """Names each async graph call that runs a model step.
+
+    Input: none. Output: name to a function of (aio handle, native handle)
+    returning the coroutine; resumes start their run first.
+    """
+    return {
+        "run": lambda handle, native: handle.run("go"),
+        "run_result": lambda handle, native: handle.run_result("go"),
+        "resume": lambda handle, native: handle.resume(native.start("go")),
+        "resume_for": lambda handle, native: handle.resume_for(native.start("go"), 60_000),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(graph_calls()))
+def test_aio_graph_cancel_stops_run(tmp_path, name):
+    """Cancelling an awaited aio graph call stops the run before its next node.
+
+    Input: a graph `writer` then `editor`, the writer on a gated model,
+    cancelled while the writer's first model call waits. Output: passes when
+    the editor's model is never called.
+    """
+    writer = GatedModel("draft")
+    editor = GatedModel("final")
+    editor.release.set()
+    graph = (
+        troupekit.GraphBuilder("flow")
+        .agent("writer", gated_agent(writer, name="writer"))
+        .agent("editor", gated_agent(editor, name="editor"))
+        .edge("writer", "editor")
+        .sqlite(str(tmp_path / "graph.db"))
+        .build()
+    )
+    handle = aio.GraphHandle(graph)
+    asyncio.run(cancel_mid_call(lambda: graph_calls()[name](handle, graph), writer))
+    assert editor.requests == 0

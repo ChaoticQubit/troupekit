@@ -1,4 +1,4 @@
-use crate::block::wait;
+use crate::block::{flag, wait, wait_or_cancel, Cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
 use crate::records::{Progress, RunResult};
 use crate::stream::RunStream;
@@ -195,12 +195,25 @@ impl AgentHandle {
         wait(py, self.0.start(input))
     }
 
-    fn resume(&self, py: Python<'_>, run_id: String) -> PyResult<String> {
-        wait(py, self.0.resume(run_id))
+    #[pyo3(signature = (run_id, *, _cancel=None))]
+    fn resume(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.resume(run_id), flag(_cancel))
     }
 
-    fn resume_for(&self, py: Python<'_>, run_id: String, budget_ms: u64) -> PyResult<Progress> {
-        wait(py, self.0.resume_for(run_id, budget_ms)).map(Into::into)
+    #[pyo3(signature = (run_id, budget_ms, *, _cancel=None))]
+    fn resume_for(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        budget_ms: u64,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<Progress> {
+        wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(_cancel)).map(Into::into)
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

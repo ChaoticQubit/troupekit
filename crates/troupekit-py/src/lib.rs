@@ -40,6 +40,7 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<graph::GraphBuilder>()?;
     module.add_class::<graph::GraphHandle>()?;
     module.add_class::<stream::RunStream>()?;
+    module.add_class::<block::Cancel>()?;
     module.add_class::<host::EventListener>()?;
     module.add_class::<host::TraceListener>()?;
     module.add_class::<host::HostTool>()?;
