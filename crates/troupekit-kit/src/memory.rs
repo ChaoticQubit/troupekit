@@ -190,9 +190,11 @@ async fn open_knowledge(
     path: &Path,
 ) -> Result<Opened, KitError> {
     let store = SqliteStore::open(path).await?;
-    let vectors = store
-        .vectors(&k.index, VectorSettings::new(embedder.dims()))
-        .await?;
+    let mut settings = VectorSettings::new(embedder.dims());
+    if let Some(id) = embedder.id() {
+        settings = settings.with_embedder(id);
+    }
+    let vectors = store.vectors(&k.index, settings).await?;
     let settings = IngestSettings::default()
         .with_scope(k.index.clone())
         .with_chunk(k.chunk)

@@ -227,6 +227,11 @@ impl Embedder for HttpEmbedder {
         self.dims
     }
 
+    /// Names the embedder by its catalog selector, `vendor/model`.
+    fn id(&self) -> Option<String> {
+        Some(self.selector.clone())
+    }
+
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         if texts.iter().any(|t| t.trim().is_empty()) {
             return Err(ContextError::Invalid("cannot embed a blank text".into()));

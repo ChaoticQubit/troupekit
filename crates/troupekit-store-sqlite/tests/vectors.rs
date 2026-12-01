@@ -176,6 +176,42 @@ async fn text_and_meta_round_trip() {
 }
 
 #[tokio::test]
+async fn an_index_refuses_an_embedder_other_than_the_one_that_built_it() {
+    let t = temp();
+    let built_by = VectorSettings::new(DIMS).with_embedder("onnx/e5-small");
+    let other = VectorSettings::new(DIMS).with_embedder("local/all-minilm");
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    drop(store.vectors("docs", built_by.clone()).await.unwrap());
+    drop(store);
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let err = store.vectors("docs", other).await.unwrap_err();
+    let CoreError::Store(message) = err else {
+        panic!("expected a Store error, got {err:?}");
+    };
+    assert!(message.contains("onnx/e5-small"), "{message}");
+    assert!(message.contains("re-ingest"), "{message}");
+    assert!(store.vectors("docs", built_by).await.is_ok());
+    assert!(
+        store.vectors("docs", VectorSettings::new(DIMS)).await.is_ok(),
+        "an unnamed embedder is not checked"
+    );
+}
+
+#[tokio::test]
+async fn an_unnamed_index_records_the_first_named_embedder() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    drop(store.vectors("docs", VectorSettings::new(DIMS)).await.unwrap());
+    let first = VectorSettings::new(DIMS).with_embedder("openai/text-embedding-3-small");
+    drop(store.vectors("docs", first).await.unwrap());
+    let second = VectorSettings::new(DIMS).with_embedder("hashing:8");
+    assert!(matches!(
+        store.vectors("docs", second).await,
+        Err(CoreError::Store(_))
+    ));
+}
+
+#[tokio::test]
 async fn dims_mismatch_on_reopen_is_refused() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();
