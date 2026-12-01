@@ -7,7 +7,7 @@ use troupekit::Agent;
 use troupekit_core::ids::RunId;
 use troupekit_tools::{typed_tool, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry};
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct AddOracle {

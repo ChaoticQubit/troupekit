@@ -20,6 +20,7 @@ pub use troupekit_graph as graph;
 pub use troupekit_host as host;
 pub use troupekit_providers as providers;
 pub use troupekit_tools as tools;
+pub use troupekit_tools::JsonSchema;
 pub use troupekit_trace as trace;
 #[cfg(feature = "local")]
 pub use troupekit_local as local;

@@ -1,7 +1,6 @@
 use crate::output::IntoToolOutput;
-use schemars::JsonSchema;
+use troupekit_tools::JsonSchema;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
@@ -62,16 +61,12 @@ where
 }
 
 /// Returns the `ToolSpec` for argument type `A` named `name`.
-/// The schema is `schema_for!(A)` without `$schema` and `title`, exactly
-/// what `typed_tool` produces, so both paths give the model one schema.
+/// The schema is `A::json_schema()`, exactly what `typed_tool` produces,
+/// so both paths give the model one schema.
 /// Used by the `#[tool]` expansion.
 pub fn spec<A: JsonSchema>(name: &str, description: &str) -> ToolSpec {
-    let mut schema = schemars::schema_for!(A).to_value();
+    let schema = A::json_schema();
     assert!(schema.is_object(), "a derived schema is a JSON object");
-    if let Value::Object(map) = &mut schema {
-        map.remove("$schema");
-        map.remove("title");
-    }
     ToolSpec {
         name: name.into(),
         description: description.into(),

@@ -17,7 +17,7 @@ static CLOSURE_CALLS: AtomicUsize = AtomicUsize::new(0);
 fn host() {}
 
 /// The arguments of the closure tool row.
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct Station {
     city: String,
 }

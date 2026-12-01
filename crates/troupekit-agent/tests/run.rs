@@ -123,7 +123,8 @@ pub(crate) fn persona(extra: &str) -> Persona {
     Persona::parse("test/coach.toml", &text).unwrap()
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit_tools::JsonSchema)]
+#[schema(crate = "::troupekit_tools")]
 pub(crate) struct Q {
     q: String,
 }

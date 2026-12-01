@@ -30,7 +30,6 @@ reqwest = ["troupekit-tools/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
-schemars = "1"
 
 [[test]]
 name = "main"

@@ -19,7 +19,7 @@ pub const SSE_HI: &str = concat!(
     "data: [DONE]\n\n",
 );
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 pub struct AddArgs {
     pub a: i64,
     pub b: i64,

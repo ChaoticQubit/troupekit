@@ -16,7 +16,6 @@ cipher = ["troupekit/sqlcipher"]
 
 [dev-dependencies]
 troupekit = { path = "../troupekit", features = ["knowledge"] }
-schemars = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

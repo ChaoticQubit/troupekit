@@ -10,7 +10,7 @@ use troupekit_tools::Tool;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/support.toml");
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct OrderArgs {
     id: u32,
 }

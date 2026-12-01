@@ -8,7 +8,7 @@ use crate::text::{fence_capped, html_to_text, MAX_TEXT_CHARS};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
 use async_trait::async_trait;
-use schemars::JsonSchema;
+use crate::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "reqwest")]
@@ -434,13 +434,14 @@ impl std::fmt::Debug for SearchToolkit {
 
 /// Arguments of the `web_search` tool.
 #[derive(Deserialize, JsonSchema)]
+#[schema(crate = "crate")]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     /// What to search the web for.
-    #[schemars(length(min = 1))]
+    #[schema(length(min = 1))]
     query: String,
     /// Number of results, 1 to 20. Defaults to 5.
-    #[schemars(range(min = 1, max = 20))]
+    #[schema(range(min = 1, max = 20))]
     limit: Option<u8>,
 }
 
@@ -785,6 +786,27 @@ mod tests {
         let (a, _) = fake_provider("a", vec![]);
         let kit = SearchToolkit::new(vec![a]).unwrap().into_toolkit();
         assert!(kit.tools()[0].uses_network());
+    }
+
+    #[test]
+    fn web_search_schema_matches_schemars_1_2_3() {
+        let (a, _) = fake_provider("a", vec![]);
+        let kit = SearchToolkit::new(vec![a]).unwrap().into_toolkit();
+        assert_eq!(
+            kit.tools()[0].spec().schema,
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "query": {"type": "string", "description": "What to search the web for.", "minLength": 1},
+                    "limit": {
+                        "type": ["integer", "null"], "format": "uint8", "minimum": 1, "maximum": 20,
+                        "description": "Number of results, 1 to 20. Defaults to 5."
+                    }
+                },
+                "required": ["query"]
+            })
+        );
     }
 
     #[tokio::test]

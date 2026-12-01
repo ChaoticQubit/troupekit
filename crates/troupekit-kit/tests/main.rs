@@ -19,6 +19,7 @@ mod memory;
 mod model;
 mod output;
 mod route;
+mod schema;
 mod start;
 mod patterns;
 mod storage;

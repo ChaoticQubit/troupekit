@@ -12,6 +12,7 @@ pub mod declarative;
 pub mod fetch;
 pub mod http;
 pub mod registry;
+pub mod schema;
 pub mod search;
 pub mod secrets;
 pub mod text;
@@ -26,6 +27,8 @@ pub use http::{
 };
 #[cfg(feature = "reqwest")]
 pub use http::GuardedHttp;
+pub use schema::JsonSchema;
+pub use troupekit_macros::JsonSchema;
 pub use registry::{compile_schema, schema_errors, valid_tool_name, ToolRegistry, Toolkit};
 pub use search::{BraveSearch, SearchHit, SearchProvider, SearchToolkit, SearxngSearch};
 pub use secrets::{EnvSecrets, SecretSource};

@@ -239,7 +239,7 @@ async fn route_cap_survives_rebuild_in_sqlite_storage() {
     );
 }
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(serde::Deserialize, troupekit::JsonSchema)]
 struct Query {
     q: String,
 }

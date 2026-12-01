@@ -12,6 +12,7 @@ mod item;
 #[cfg(test)]
 mod lex;
 mod lit;
+mod schema;
 mod tokens;
 mod tool;
 
@@ -27,6 +28,20 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     let item = source.add(item);
     match tool::parse_tool(&attr, &item) {
         Ok(parsed) => tokens::emit(&tool::expand_tool(&parsed), &source),
+        Err(error) => tokens::emit_error(&error, &source),
+    }
+}
+
+/// Derives `JsonSchema` for a struct with named fields: the tool argument
+/// schema models read, with doc comments as descriptions and
+/// `#[schema(length(..), range(..))]` bounds. Reads serde's
+/// `deny_unknown_fields` and `default`; `#[schema(crate = "..")]` sets the path.
+#[proc_macro_derive(JsonSchema, attributes(schema))]
+pub fn json_schema(item: TokenStream) -> TokenStream {
+    let mut source = tokens::Source::new();
+    let item = source.add(item);
+    match schema::parse_schema(&item) {
+        Ok(parsed) => tokens::emit(&schema::expand_schema(&parsed), &source),
         Err(error) => tokens::emit_error(&error, &source),
     }
 }

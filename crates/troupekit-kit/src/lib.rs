@@ -46,6 +46,9 @@ pub use tool::{tool, AsTool};
 pub use troupekit_graph::Reducer;
 pub use troupekit_macros::{agent, tool};
 pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
+pub use troupekit_tools::JsonSchema;
+#[doc(hidden)]
+pub use troupekit_tools as tools;
 
 /// The names most programs need, for `use troupekit::prelude::*;`.
 /// Builder, built agent, outcome, storage, laws, errors and tools.

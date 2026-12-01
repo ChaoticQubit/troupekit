@@ -1,6 +1,6 @@
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
-use schemars::JsonSchema;
+use crate::schema::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::future::Future;
@@ -9,7 +9,7 @@ use troupekit_core::tool::ToolSpec;
 
 /// A tool whose arguments are the serde struct `A` and whose body is the
 /// async closure `F`. Build it with `typed_tool`; the argument schema comes
-/// from `A`'s `schemars::JsonSchema` derive, so it never drifts from the type.
+/// from `A`'s `JsonSchema` derive, so it never drifts from the type.
 pub struct TypedTool<A, F> {
     spec: ToolSpec,
     f: F,
@@ -25,12 +25,8 @@ where
     F: Fn(A, ToolContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
 {
-    let mut schema = serde_json::to_value(schemars::schema_for!(A))
-        .expect("a derived schema serializes to JSON");
-    if let Value::Object(map) = &mut schema {
-        map.remove("$schema");
-        map.remove("title");
-    }
+    let schema = A::json_schema();
+    assert!(schema.is_object(), "tool arguments are a struct, so an object schema");
     TypedTool {
         spec: ToolSpec {
             name: name.into(),
@@ -71,7 +67,8 @@ mod tests {
     use std::sync::Arc;
     use troupekit_core::ids::RunId;
 
-    #[derive(Deserialize, schemars::JsonSchema)]
+    #[derive(Deserialize, crate::JsonSchema)]
+    #[schema(crate = "crate")]
     struct Args {
         city: String,
         days: Option<u8>,

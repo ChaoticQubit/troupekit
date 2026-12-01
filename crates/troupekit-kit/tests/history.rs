@@ -22,7 +22,7 @@ fn both_halves(fast: String, slow: String) -> String {
     format!("{fast}|{slow}")
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct Clean {
     clean: String,
 }
