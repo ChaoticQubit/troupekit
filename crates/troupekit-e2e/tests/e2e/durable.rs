@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
+use troupekit::ToolContext;
 
 const DB: &str = "E2E_DURABLE_DB";
 const MARKER: &str = "E2E_DURABLE_MARKER";
@@ -11,6 +12,7 @@ const OUT: &str = "E2E_DURABLE_OUT";
 const GATE: &str = "E2E_DURABLE_GATE";
 const STAMP: &str = "E2E_DURABLE_STAMP";
 const LOCAL: &str = "E2E_DURABLE_LOCAL";
+const KEYS: &str = "E2E_DURABLE_KEYS";
 
 /// Puts the draft agent on the device model at `path`.
 /// Input: the agent and the GGUF. Output: the agent.
@@ -45,11 +47,32 @@ fn stamp(input: String) -> String {
     input
 }
 
+/// Appends `step key` to the keys file, so the test can compare the
+/// idempotency key a step saw before the kill with the one after it.
+/// Input: the step name and its tool context. Output: none.
+fn log_key(step: &str, ctx: &ToolContext) {
+    use std::io::Write;
+    let Ok(path) = std::env::var(KEYS) else {
+        return;
+    };
+    let key = ctx
+        .idempotency_key
+        .clone()
+        .expect("graph steps carry a key");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open the keys file");
+    writeln!(file, "{step} {key}").expect("write the key");
+}
+
 /// Passes the draft on. With the gate set it first writes the draft to
 /// the marker file and then never returns, so the test kills the worker
 /// inside it and knows which draft the model wrote before the kill.
 #[tool]
-async fn hold(draft: String) -> String {
+async fn hold(draft: String, ctx: ToolContext) -> String {
+    log_key("hold", &ctx);
     if let Ok(marker) = std::env::var(MARKER) {
         if std::env::var(GATE).is_ok() {
             std::fs::write(marker, draft.as_bytes()).expect("write the marker");
@@ -61,7 +84,8 @@ async fn hold(draft: String) -> String {
 
 /// Wraps the kept draft in brackets.
 #[tool]
-fn seal(keep: String) -> String {
+fn seal(keep: String, ctx: ToolContext) -> String {
+    log_key("seal", &ctx);
     format!("[{}]", keep.trim())
 }
 
@@ -148,6 +172,7 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
     let marker = dir.path().join("marker");
     let out = dir.path().join("out");
     let stamps = dir.path().join("stamps");
+    let keys = dir.path().join("keys");
     let mut first = child("durable::durable_worker", "durable-first", spend);
     let mut second = child("durable::durable_worker", "durable-second", spend);
     if let Some(path) = &local {
@@ -160,6 +185,7 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
         .env(OUT, &out)
         .env(GATE, "1")
         .env(STAMP, &stamps)
+        .env(KEYS, &keys)
         .spawn()
         .expect("spawn the first worker");
     let inside = appeared(&marker).await;
@@ -172,6 +198,7 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
         .env(DB, &db)
         .env(OUT, &out)
         .env(STAMP, &stamps)
+        .env(KEYS, &keys)
         .env("E2E_DURABLE_RUN", run_id.trim())
         .status()
         .expect("run the second worker");
@@ -187,6 +214,25 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
         format!("[{}]", draft.trim()),
         "resume kept the saved draft instead of asking the model again"
     );
+    let logged = std::fs::read_to_string(&keys).expect("keys");
+    let of = |step: &str| -> Vec<&str> {
+        logged
+            .lines()
+            .filter_map(|l| l.strip_prefix(step).map(str::trim))
+            .collect()
+    };
+    let (held, sealed) = (of("hold "), of("seal "));
+    assert_eq!(
+        held.len(),
+        2,
+        "hold ran before the kill and again on resume: {logged}"
+    );
+    assert_eq!(
+        held[0], held[1],
+        "the replayed step got a new idempotency key after the kill: {logged}"
+    );
+    assert_eq!(sealed.len(), 1, "seal ran once: {logged}");
+    assert_ne!(sealed[0], held[0], "the next step reused the key: {logged}");
     let ran = std::fs::read_to_string(&stamps).expect("stamps");
     assert_eq!(
         ran.lines().count(),
