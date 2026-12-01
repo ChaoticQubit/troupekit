@@ -523,6 +523,10 @@ impl RoutedModel {
     }
 }
 
+/// A copy of the parked spend, per day key, and the store holds parked
+/// with it, taken under the locks so `write_parked` writes without them.
+type ParkedSnapshot = (Vec<(String, Usage)>, HashMap<String, Vec<u64>>);
+
 /// Writes every parked total in `shared` to its ledger. An amount leaves
 /// the parked map only after its write succeeds; a failed write stays
 /// parked, is retried on the next read or charge, and traces
@@ -531,7 +535,7 @@ impl RoutedModel {
 /// process counts that spend twice for a moment and never zero times.
 /// Output: none.
 async fn write_parked(shared: &Shared) {
-    let (parked, holds): (Vec<(String, Usage)>, HashMap<String, Vec<u64>>) = {
+    let (parked, holds): ParkedSnapshot = {
         let owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
         let holds = shared
             .parked_holds
