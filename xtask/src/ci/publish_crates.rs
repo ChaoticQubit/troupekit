@@ -15,8 +15,13 @@ use super::{cargo, code, fail, status_code};
 /// seconds covers clock skew between the runner and crates.io.
 const WAIT: Duration = Duration::from_secs(630);
 
-/// Rounds at most, so the job ends inside the six-hour GitHub job limit.
-const ROUNDS_MAX: usize = 30;
+/// Rounds at most: 24 waits take 4 h 12 min, inside the crates job's
+/// 330-minute timeout with room for the release-plz rounds themselves.
+const ROUNDS_MAX: usize = 25;
+
+/// Tries per crates.io lookup, so one transient answer does not end a
+/// publish that has run for hours.
+const LOOKUP_TRIES: usize = 3;
 
 const USER_AGENT: &str = "troupekit-release (https://github.com/ChaoticQubit/troupekit)";
 
@@ -138,17 +143,21 @@ fn publishable_names(json: &[u8]) -> Result<Vec<String>, String> {
 
 /// Counts the crates not on crates.io at `version`, one request a second
 /// as the crates.io crawler policy asks. Input: the names and version.
-/// Output: the count, or the exit code on an answer other than 200 or 404.
+/// Output: the count, or the exit code when a lookup answers other than
+/// 200 or 404 LOOKUP_TRIES times.
 fn missing(names: &[String], version: &str) -> Result<usize, u8> {
     let mut count = 0;
     for name in names {
         let url = format!("https://crates.io/api/v1/crates/{name}/{version}");
-        let out = Command::new("curl")
-            .args(["--proto", "=https", "--tlsv1.2", "-s", "-o", "/dev/null"])
-            .args(["-w", "%{http_code}", "-A", USER_AGENT, &url])
-            .output()
-            .map_err(|e| fail(127, &format!("curl: {e}")))?;
-        match String::from_utf8_lossy(&out.stdout).trim() {
+        let mut answer = String::new();
+        for _ in 0..LOOKUP_TRIES {
+            std::thread::sleep(Duration::from_secs(1));
+            answer = lookup(&url)?;
+            if answer == "200" || answer == "404" {
+                break;
+            }
+        }
+        match answer.as_str() {
             "200" => {}
             "404" => count += 1,
             other => {
@@ -158,9 +167,19 @@ fn missing(names: &[String], version: &str) -> Result<usize, u8> {
                 ))
             }
         }
-        std::thread::sleep(Duration::from_secs(1));
     }
     Ok(count)
+}
+
+/// Asks crates.io for one URL. Input: the URL. Output: the HTTP status
+/// text curl prints, "000" when the request failed, or 127 without curl.
+fn lookup(url: &str) -> Result<String, u8> {
+    let out = Command::new("curl")
+        .args(["--proto", "=https", "--tlsv1.2", "-s", "-o", "/dev/null"])
+        .args(["-w", "%{http_code}", "-A", USER_AGENT, url])
+        .output()
+        .map_err(|e| fail(127, &format!("curl: {e}")))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[cfg(test)]
@@ -257,5 +276,16 @@ mod tests {
             "crates job publishes in one shot"
         );
         assert!(job.contains("CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}"));
+        let timeout: u64 = job
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("timeout-minutes: "))
+            .expect("crates job has no timeout")
+            .parse()
+            .unwrap();
+        let waits = WAIT.as_secs() * (ROUNDS_MAX as u64 - 1) / 60;
+        assert!(
+            waits < timeout && timeout <= 360,
+            "{waits} min of waits, {timeout} min timeout"
+        );
     }
 }
