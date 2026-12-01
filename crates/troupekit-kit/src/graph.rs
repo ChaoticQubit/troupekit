@@ -67,6 +67,7 @@ pub struct Graph {
     pub(crate) trace: crate::trace::TraceConfig,
     pub(crate) private: bool,
     pub(crate) path: String,
+    pub(crate) pattern: Option<Box<crate::patterns::Pattern>>,
 }
 
 impl Graph {
@@ -91,6 +92,7 @@ impl Graph {
             trace: crate::trace::TraceConfig::default(),
             private: false,
             path: String::new(),
+            pattern: None,
         }
     }
 
@@ -222,7 +224,18 @@ impl Graph {
                 self.retries
             )));
         }
-        let (order, reads, lasts, topo) = if self.parts.is_empty() && !self.has_sub() {
+        let pattern = self.pattern.take();
+        if let Some(m) = pattern
+            .as_ref()
+            .and_then(|_| crate::patterns::mixed_privacy(&self))
+        {
+            return Err(fail(m));
+        }
+        let (order, reads, lasts, topo) = if let Some(p) = &pattern {
+            let order: Vec<String> = self.nodes.iter().map(|(id, _)| id.clone()).collect();
+            let reads = order.iter().map(|id| (id.clone(), Vec::new())).collect();
+            (order, reads, vec![p.answer.to_string()], None)
+        } else if self.parts.is_empty() && !self.has_sub() {
             let order = self.chain().map_err(fail)?;
             let reads: BTreeMap<String, Vec<String>> = (0..order.len())
                 .map(|i| (order[i].clone(), vec![feeder(&order, i).to_string()]))
@@ -241,9 +254,15 @@ impl Graph {
         }
         let laws = Laws::check(&owner, &self.law_paths, &self.inline_laws, self.auto_laws)?;
         let (names, outputs) = self.persona_names(&order)?;
-        let flow = match &topo {
-            Some(topo) => Some(self.flow(topo)?),
-            None => None,
+        let flow = match (&pattern, &topo) {
+            (Some(p), _) => {
+                let table = p.flow_table(&owner, &self.name, self.retries)?;
+                let text = toml::to_string(&table)
+                    .map_err(|e| fail(format!("pattern flow does not serialize: {e}")))?;
+                Some(Flow::parse(&owner, &text)?)
+            }
+            (None, Some(topo)) => Some(self.flow(topo)?),
+            (None, None) => None,
         };
         let workflow = match &flow {
             Some(flow) => flow.workflow().clone(),
@@ -305,6 +324,7 @@ impl Graph {
                 durable,
                 lasts,
                 laws,
+                tasks: pattern.is_some_and(|p| p.tasks),
                 trace: traced,
             }),
         })
@@ -708,6 +728,13 @@ impl Graph {
         }
     }
 
+    /// Returns how often a transient failure is retried per run.
+    /// Set by `retries`; 3 by default.
+    /// Read only.
+    pub(crate) fn retry_budget(&self) -> u32 {
+        self.retries
+    }
+
     pub(crate) fn has_sub(&self) -> bool {
         self.nodes.iter().any(|(_, n)| matches!(n, Node::Sub(_)))
     }
@@ -901,6 +928,7 @@ struct Inner {
     durable: bool,
     lasts: Vec<String>,
     laws: Laws,
+    tasks: bool,
     trace: Option<crate::trace::Traced>,
 }
 
@@ -1112,6 +1140,12 @@ impl BuiltGraph {
                     return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
                 }
                 GraphOutcome::Done(state) => {
+                    if inner.tasks && state.get("done") != Some(&Value::Bool(true)) {
+                        return Err(KitError::Failed {
+                            run_id: run.run_id(),
+                            reason: "the tasks leader was not done after its last pass".into(),
+                        });
+                    }
                     let found = inner.lasts.iter().find_map(|l| state.get(l));
                     let Some(output) = found.cloned() else {
                         assert!(
