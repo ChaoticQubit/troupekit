@@ -3,6 +3,7 @@
 
 use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
 use std::sync::Arc;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::UsageLedger;
 
@@ -19,6 +20,11 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "ledger_sums_spend_per_key",
             needs: &[Cap::Ledger],
             body: sums_per_key,
+        },
+        Case {
+            name: "ledger_refuses_a_total_above_i64_max",
+            needs: &[Cap::Ledger],
+            body: refuses_overflow,
         },
         Case {
             name: "eight_recorders_lose_no_spend",
@@ -64,6 +70,41 @@ fn sums_per_key(opened: &dyn Opened) -> CaseFuture<'_> {
             ok(other.period_total("user:ada").await, "period_total")? == 345,
             "another handle reads another total"
         );
+        Ok(())
+    })
+}
+
+fn refuses_overflow(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        let most = u64::try_from(i64::MAX).map_err(|e| e.to_string())?;
+        ok(
+            l.record("user:big", spend(most)).await,
+            "record up to i64::MAX",
+        )?;
+        ensure!(
+            matches!(
+                l.record("user:big", spend(1)).await,
+                Err(CoreError::Store(_))
+            ),
+            "a spend past i64::MAX was accepted"
+        );
+        let total = ok(l.period_total("user:big").await, "period_total")?;
+        ensure!(
+            total == most,
+            "a refused spend changed the total to {total}"
+        );
+        let huge = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 0,
+            cost_usd_micros: 5,
+        };
+        ensure!(
+            matches!(l.record("user:other", huge).await, Err(CoreError::Store(_))),
+            "a token count past i64::MAX was accepted"
+        );
+        let other = ok(l.period_total("user:other").await, "period_total")?;
+        ensure!(other == 0, "a refused record kept spend {other}");
         Ok(())
     })
 }

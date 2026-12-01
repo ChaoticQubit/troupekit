@@ -17,6 +17,8 @@ use troupekit_trace::{trace, trace_span, Span, Trace};
 
 const DAY_MS: i64 = 86_400_000;
 
+/// The router's own spend per key for the current day, used when no
+/// ledger is given. A total above `i64::MAX` is refused, never clamped.
 #[derive(Default)]
 struct DayLedger(Mutex<HashMap<String, u64>>);
 
@@ -29,8 +31,12 @@ impl UsageLedger for DayLedger {
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
         let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let total = totals.entry(key.to_owned()).or_insert(0);
-        *total = total.saturating_add(usage.cost_usd_micros);
+        let total = totals.get(key).copied().unwrap_or(0);
+        let sum = total
+            .checked_add(usage.cost_usd_micros)
+            .filter(|sum| i64::try_from(*sum).is_ok())
+            .ok_or_else(|| CoreError::Store("cost_usd_micros total would overflow".into()))?;
+        totals.insert(key.to_owned(), sum);
         Ok(())
     }
 }
@@ -886,5 +892,21 @@ impl Model for RoutedModel {
             .await;
         stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn day_ledger_refuses_a_total_above_i64_max() {
+        let ledger = DayLedger::default();
+        let most = u64::try_from(i64::MAX).unwrap();
+        let spend = |cost_usd_micros| Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros };
+        ledger.record("day", spend(most)).await.unwrap();
+        let refused = ledger.record("day", spend(1)).await;
+        assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
+        assert_eq!(ledger.period_total("day").await.unwrap(), most);
     }
 }
