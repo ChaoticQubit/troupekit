@@ -14,9 +14,9 @@ use troupekit_core::clock::{Clock, FixedClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::secret::Secret;
 use troupekit_store_conformance::{
-    run, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, START_MS,
+    run, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, DIMS, START_MS,
 };
-use troupekit_store_postgres::PgStore;
+use troupekit_store_postgres::{PgStore, PgVectorSettings, VectorMode};
 
 /// Opens fresh schemas on the server at `url`.
 struct Postgres {
@@ -57,12 +57,22 @@ impl Opened for PgSchema {
                 .open()
                 .await?,
         );
+        let vectors = Arc::new(
+            store
+                .vectors(
+                    "conformance",
+                    PgVectorSettings::new(DIMS).with_mode(VectorMode::Portable),
+                )
+                .await?,
+        );
         Ok(Stores {
             checkpoints: Some(store.clone()),
             memory: Some(store.clone()),
             blobs: Some(store.clone()),
             queue: Some(store.clone()),
-            ledger: Some(store),
+            ledger: Some(store.clone()),
+            vectors: Some(vectors.clone()),
+            keyword: Some(vectors),
             ..Stores::default()
         })
     }
@@ -93,6 +103,8 @@ impl StoreFactory for Postgres {
             Cap::BlobCap,
             Cap::Queue,
             Cap::Ledger,
+            Cap::Vectors,
+            Cap::Keyword,
         ])
     }
 

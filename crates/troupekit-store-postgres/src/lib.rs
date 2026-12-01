@@ -14,6 +14,7 @@ mod queue;
 mod schema;
 mod stores;
 mod tls;
+mod vectors;
 
 use deadpool_postgres::{
     Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime,
@@ -28,6 +29,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::secret::Secret;
 
 pub use tls::Tls;
+pub use vectors::{PgVectorSettings, PgVectors, VectorMode};
 
 /// The schema version this troupekit writes and reads up to. It equals the
 /// number of migration steps. A database at a higher version is refused, a
@@ -617,6 +619,12 @@ pub(crate) const TEXT: Type = Type::TEXT;
 pub(crate) const INT8: Type = Type::INT8;
 /// The parameter type of an `integer` bind, for `query_typed`.
 pub(crate) const INT4: Type = Type::INT4;
+/// The parameter type of a `text[]` bind, for `query_typed`.
+pub(crate) const TEXT_ARRAY: Type = Type::TEXT_ARRAY;
+/// The parameter type of an `integer[]` bind, for `query_typed`.
+pub(crate) const INT4_ARRAY: Type = Type::INT4_ARRAY;
+/// The parameter type of a `bigint[]` bind, for `query_typed`.
+pub(crate) const INT8_ARRAY: Type = Type::INT8_ARRAY;
 /// The parameter type of a `bytea` bind, for `query_typed`.
 pub(crate) const BYTEA: Type = Type::BYTEA;
 
