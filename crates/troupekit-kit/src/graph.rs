@@ -275,6 +275,15 @@ impl Graph {
                             prepared.persona.name
                         )));
                     }
+                    let shown = format!("{}.toml", prepared.persona.name);
+                    if troupekit_agent::persona::trace_spec(&shown, &prepared.persona_text)
+                        .map_err(|e| fail(e.to_string()))?
+                        .is_some()
+                    {
+                        return Err(fail(format!(
+                            "agent node `{id}` turns on tracing in its persona; drop its trace keys and set tracing on the graph"
+                        )));
+                    }
                     for tool in &prepared.tools {
                         share(&mut registry, tool.clone()).map_err(fail)?;
                     }
