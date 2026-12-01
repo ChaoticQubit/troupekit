@@ -2,12 +2,13 @@ use crate::agent::Agent;
 use crate::error::KitError;
 use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use troupekit_context::embed::Embedder;
+use std::sync::{Arc, Mutex};
+use troupekit_context::embed::{Embedder, Meter};
 use troupekit_context::tools::{
     KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
 };
+use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
 
@@ -94,7 +95,15 @@ impl AgentMemory {
     }
 }
 
-pub(crate) async fn attach(mut agent: Agent) -> Result<(Agent, Option<KnowledgeKit>), KitError> {
+/// Opens the agent's memory and knowledge and adds their tools. The
+/// knowledge ingest's embed spend is added to `spent`, and an embed that
+/// could take it past `cap` USD micros is refused. Output: the agent and
+/// the preamble kit, or the error.
+pub(crate) async fn attach(
+    mut agent: Agent,
+    spent: &Mutex<Usage>,
+    cap: Option<u64>,
+) -> Result<(Agent, Option<KnowledgeKit>), KitError> {
     let memory = agent.memory.take();
     let knowledge = agent.knowledge.take();
     if memory.is_none() && knowledge.is_none() {
@@ -115,7 +124,7 @@ pub(crate) async fn attach(mut agent: Agent) -> Result<(Agent, Option<KnowledgeK
                 None => agent.knowledge_embedder(k).await?,
             };
             Some((
-                open_knowledge(&name, k, embedder, &store_path).await?,
+                open_knowledge(&name, k, embedder, &store_path, spent, cap).await?,
                 store_path,
             ))
         }
@@ -188,6 +197,8 @@ async fn open_knowledge(
     k: &Knowledge,
     embedder: Arc<dyn Embedder>,
     path: &Path,
+    spent: &Mutex<Usage>,
+    cap: Option<u64>,
 ) -> Result<Opened, KitError> {
     let store = SqliteStore::open(path).await?;
     let mut settings = VectorSettings::new(embedder.dims());
@@ -200,7 +211,8 @@ async fn open_knowledge(
         .with_chunk(k.chunk)
         .with_load(k.load.clone())
         .with_allow_remove_all(k.allow_remove_all);
-    let report = ingest_dir(&vectors, embedder.as_ref(), &k.dir, &settings).await?;
+    let meter = Meter::new(embedder.as_ref(), spent).with_cap(cap);
+    let report = ingest_dir(&vectors, &meter, &k.dir, &settings).await?;
     if !report.failed.is_empty() && !k.allow_failed {
         return Err(KitError::config(name, failed_message(&report.failed)));
     }

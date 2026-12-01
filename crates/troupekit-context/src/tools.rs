@@ -3,7 +3,7 @@
 //! the model can narrow a search but never choose whose memory it touches.
 
 use crate::block::{neutralise, render, FENCE_CLOSE, FENCE_OPEN};
-use crate::embed::Embedder;
+use crate::embed::{Embedder, Meter};
 use crate::error::ContextError;
 use crate::facts::{Fact, FactBook, FactCaps};
 use crate::hybrid::{hybrid_search, HybridConfig};
@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
+use troupekit_core::event::Usage;
 use troupekit_core::store::{BlobStore, Filter, KeywordStore, MemoryLog, VectorStore};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, Toolkit};
@@ -531,9 +532,10 @@ impl Tool for KitTool {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let k = &self.kit;
         let mut span = memory_span(self.spec.name.as_str(), k);
+        let spent = Mutex::new(Usage::default());
         let output = async {
             Ok(match self.spec.name.as_str() {
-                SEARCH_KNOWLEDGE => search(k, parse(args)?).await?,
+                SEARCH_KNOWLEDGE => search(k, parse(args)?, ctx, &spent).await?,
                 REMEMBER_FACT => {
                     let args: RememberArgs = parse(args)?;
                     if span.is_enabled() {
@@ -564,9 +566,14 @@ impl Tool for KitTool {
             }
         }
         drop(span);
-        let output = output?;
+        let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
+        let output = match output {
+            Ok(text) => text,
+            Err(e) if spent != Usage::default() => return Ok(ToolOutput::error(e.to_string()).with_usage(spent)),
+            Err(e) => return Err(e),
+        };
         assert!(estimate_tokens(&output) <= k.settings.result_budget_tokens, "tool output over its budget");
-        Ok(ToolOutput::text(output))
+        Ok(ToolOutput::text(output).with_usage(spent))
     }
 }
 
@@ -608,8 +615,10 @@ fn tool_err(e: ContextError) -> ToolError {
 
 /// Runs `search_knowledge`: model filters on allowed keys are added to
 /// the base filter, never replace it; hits render as a cited, fenced,
-/// bounded block. Input: the kit and arguments. Output: the block text.
-async fn search(k: &Inner, args: SearchArgs) -> Result<String, ToolError> {
+/// bounded block. The query embed is metered into `spent` and refused
+/// when it could pass the call's `max_usd_micros`. Input: the kit,
+/// arguments, call context and spend. Output: the block text.
+async fn search(k: &Inner, args: SearchArgs, ctx: &ToolContext, spent: &Mutex<Usage>) -> Result<String, ToolError> {
     let s = &k.settings;
     let mut base = k.base.clone();
     for (key, value) in args.filters {
@@ -627,7 +636,8 @@ async fn search(k: &Inner, args: SearchArgs) -> Result<String, ToolError> {
     let cfg = k.hybrid.clone().with_candidates(candidates).with_top_k(limit);
     let scopes: Vec<&str> = s.scopes.iter().map(String::as_str).collect();
     let stores = k.search.as_ref().expect("build requires the stores when search_knowledge is listed");
-    let hits = hybrid_search(stores.vectors.as_ref(), stores.keywords.as_ref(), stores.embedder.as_ref(), &args.query, &scopes, &base, &cfg)
+    let meter = Meter::new(stores.embedder.as_ref(), spent).with_cap(ctx.max_usd_micros);
+    let hits = hybrid_search(stores.vectors.as_ref(), stores.keywords.as_ref(), &meter, &args.query, &scopes, &base, &cfg)
         .await
         .map_err(tool_err)?;
     let hits: Vec<Hit> = hits.into_iter().map(|h| Hit { record: h.record, score: h.score, keyword: 0.0, recency: 0.0 }).collect();

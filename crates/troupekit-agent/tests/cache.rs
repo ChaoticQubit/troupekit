@@ -291,6 +291,63 @@ async fn an_expired_best_match_does_not_hide_a_live_one() {
     assert_eq!(run.messages().last().unwrap().text_content(), "second");
 }
 
+struct Priced;
+
+#[async_trait::async_trait]
+impl Embedder for Priced {
+    fn dims(&self) -> usize {
+        256
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        HashingEmbedder::new(256).embed(texts).await
+    }
+
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        let usage = troupekit_core::event::Usage {
+            input_tokens: 4,
+            cost_usd_micros: 3,
+            ..Default::default()
+        };
+        Ok(troupekit_context::embed::Embedded {
+            vectors: self.embed(texts).await?,
+            usage,
+        })
+    }
+}
+
+#[tokio::test]
+async fn every_lookup_by_meaning_bills_its_embed_to_the_run_and_ledger() {
+    use troupekit_agent::budget::PeriodLimit;
+    let c = similar(vec![text("done"), text("unused")], Arc::new(Priced));
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let p = persona(SIMILAR);
+    let mut costs = Vec::new();
+    for _ in 0..2 {
+        let mut run = AgentRun::new(&p, crate::run::ask(), limits.clone(), &c.s.io)
+            .await
+            .unwrap();
+        run_to_end(&mut run, &c.s.io).await;
+        costs.push(run.usage().cost_usd_micros);
+    }
+    assert_eq!(c.s.model.seen().len(), 1);
+    assert_eq!(costs[1], 3, "a hit costs only its embed");
+    assert!(costs[0] > 3, "a miss costs the embed plus the model call");
+    assert_eq!(
+        c.s.ledger.usage("team").cost_usd_micros,
+        costs[0] + costs[1]
+    );
+}
+
 #[tokio::test]
 async fn a_failed_embed_is_a_miss_not_a_failure() {
     let c = similar(vec![text("done"), text("again")], Arc::new(Down));

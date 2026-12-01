@@ -154,6 +154,44 @@ async fn search_knowledge_cites_sources_and_fences_external() {
     assert!(!none.contains("secret"));
 }
 
+struct Priced(HashingEmbedder);
+
+#[async_trait::async_trait]
+impl Embedder for Priced {
+    fn dims(&self) -> usize {
+        self.0.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.0.embed(texts).await
+    }
+
+    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        let usage = troupekit_core::event::Usage { input_tokens: 3, cost_usd_micros: 5, ..Default::default() };
+        Ok(troupekit_context::embed::Embedded { vectors: self.0.embed(texts).await?, usage })
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        1_000_000
+    }
+}
+
+#[tokio::test]
+async fn search_knowledge_reports_its_embed_spend_and_keeps_to_the_call_cap() {
+    let w = world().await;
+    let kit = w.builder("u1", "s1").base(tenant("a")).embedder(Arc::new(Priced(HashingEmbedder::new(DIMS)))).build().unwrap();
+    let r = registry(&kit);
+    let args = json!({ "query": "refunds card" });
+    let out = r.call(SEARCH_KNOWLEDGE, args.clone(), &ToolContext::default()).await.unwrap();
+    assert!(!out.is_error);
+    assert_eq!(out.usage.cost_usd_micros, 5);
+    assert_eq!(out.usage.input_tokens, 3);
+    let mut capped = ToolContext::default();
+    capped.max_usd_micros = Some(4);
+    let refused = r.call(SEARCH_KNOWLEDGE, args, &capped).await;
+    assert!(refused.is_err(), "a query of 12 bytes at one micro per byte would pass a cap of 4: {refused:?}");
+}
+
 #[tokio::test]
 async fn model_filter_cannot_widen_base_filter() {
     let w = world().await;

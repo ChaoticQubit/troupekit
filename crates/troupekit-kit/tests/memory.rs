@@ -423,3 +423,76 @@ async fn macro_memory_and_knowledge_keys() {
     expected.extend(MEMORY_TOOLS.map(String::from));
     assert_eq!(built.persona().tools, expected);
 }
+
+struct Priced(HashingEmbedder);
+
+#[async_trait::async_trait]
+impl Embedder for Priced {
+    fn dims(&self) -> usize {
+        self.0.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.0.embed(texts).await
+    }
+
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        let usage = Usage {
+            input_tokens: 10,
+            cost_usd_micros: 9,
+            ..Usage::default()
+        };
+        Ok(troupekit_context::embed::Embedded {
+            vectors: self.0.embed(texts).await?,
+            usage,
+        })
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        1_000_000
+    }
+}
+
+fn priced_reader(dir: &Path, ledger: Arc<troupekit_agent::InMemoryLedger>, cap: u64) -> Agent {
+    Agent::new("reader")
+        .instructions("Read.")
+        .model("fake/m")
+        .model_client(echo_user_text())
+        .checkpoints(Storage::sqlite(dir.join("kb.db")))
+        .ledger(ledger)
+        .limits(troupekit_agent::Limits {
+            scope: Some(troupekit_agent::PeriodLimit {
+                key: "team".into(),
+                max_usd_micros: cap,
+            }),
+            ..troupekit_agent::Limits::default()
+        })
+        .knowledge(Knowledge::dir(docs(dir)).embedder(Arc::new(Priced(HashingEmbedder::new(32)))))
+}
+
+#[tokio::test]
+async fn knowledge_ingest_bills_its_embeds_to_the_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    priced_reader(dir.path(), ledger.clone(), 1_000_000)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(ledger.usage("team").cost_usd_micros, 9);
+}
+
+#[tokio::test]
+async fn knowledge_ingest_stops_at_the_period_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let err = priced_reader(dir.path(), ledger.clone(), 5)
+        .build()
+        .await
+        .err()
+        .expect("a 23-byte file at one micro per byte passes a cap of 5");
+    assert!(err.to_string().contains("spend cap"), "{err}");
+    assert_eq!(ledger.usage("team").cost_usd_micros, 0, "the refused embed was never sent");
+}

@@ -16,7 +16,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
 use std::collections::BTreeMap;
-use troupekit_context::embed::embed_checked;
+use troupekit_context::embed::{embed_checked, Meter};
 use troupekit_core::store::{
     CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ToolRow, VectorRecord,
 };
@@ -865,7 +865,11 @@ impl AgentRun {
         let started_ms = io.clock().now_ms();
         let mut local = self.local_key(handle, req)?;
         if let Some(k) = &mut local {
-            if let Some(hit) = self.cached_reply(io, k).await {
+            let (hit, embedded) = self.cached_reply(io, k).await;
+            if embedded != Usage::default() {
+                self.bill(io, embedded, used).await?;
+            }
+            if let Some(hit) = hit {
                 return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
             }
         }
@@ -1009,37 +1013,45 @@ impl AgentRun {
     /// embeds the text, keeps the vector in `k` for storing, and takes the
     /// first live entry among the nearest with a score at or above the
     /// threshold. A failed embed, a store error or a stored reply that no
-    /// longer decodes is a miss. Output: the reply.
-    async fn cached_reply(&self, io: &dyn AgentIo, k: &mut LocalKey) -> Option<CompletionResponse> {
-        let store = io.response_cache()?;
+    /// longer decodes is a miss. Output: the reply, and what embedding
+    /// cost, which the caller bills hit or miss.
+    async fn cached_reply(&self, io: &dyn AgentIo, k: &mut LocalKey) -> (Option<CompletionResponse>, Usage) {
+        let Some(store) = io.response_cache() else {
+            return (None, Usage::default());
+        };
         let now = io.clock().now_ms();
         let Some(similar) = &mut k.similar else {
-            let value = store.cached(&k.scope, k.hash, &k.key, now).await.ok()??;
-            return serde_json::from_value(value).ok();
+            let found = store.cached(&k.scope, k.hash, &k.key, now).await.ok().flatten();
+            return (found.and_then(|v| serde_json::from_value(v).ok()), Usage::default());
         };
-        let (embedder, vectors) = (io.cache_embedder()?, io.cache_vectors()?);
+        let (Some(embedder), Some(vectors)) = (io.cache_embedder(), io.cache_vectors()) else {
+            return (None, Usage::default());
+        };
         similar
             .filter
             .0
             .insert("cache_embedder".to_string(), embedder.id().unwrap_or_default());
-        let vector = match embed_checked(embedder, std::slice::from_ref(&similar.text)).await {
+        let spent = std::sync::Mutex::new(Usage::default());
+        let embedded = embed_checked(&Meter::new(embedder, &spent), std::slice::from_ref(&similar.text)).await;
+        let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
+        let vector = match embedded {
             Ok(mut v) => v.pop().expect("one vector per text"),
             Err(e) => {
                 trace!(Trace::Agents, "cache.embed_failed", error = e.to_string());
-                return None;
+                return (None, spent);
             }
         };
         let hits = vectors.search(&vector, SIMILAR_CANDIDATES, &similar.filter).await;
         similar.vector = Some(vector);
-        for hit in hits.ok()?.into_iter().filter(|h| h.score >= similar.threshold) {
+        for hit in hits.into_iter().flatten().filter(|h| h.score >= similar.threshold) {
             let reference = hit.id.as_bytes();
             if let Ok(Some(value)) = store.cached(&k.scope, sip(reference), reference, now).await {
                 if let Ok(reply) = serde_json::from_value(value) {
-                    return Some(reply);
+                    return (Some(reply), spent);
                 }
             }
         }
-        None
+        (None, spent)
     }
 
     /// Answers from the local cache without a model call: replays the
