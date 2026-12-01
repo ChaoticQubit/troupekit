@@ -4,13 +4,22 @@ use serde_json::Value;
 use std::collections::HashSet;
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
-use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::tool::ToolSpec;
+use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
+use troupekit_core::tool::{ToolSpec, WEB_SEARCH};
 
 /// What a blank tool result is sent as, since vendors reject blank text.
 /// The model still sees that its call ran and returned nothing.
 /// Used by `CompletionRequest::sendable`.
 pub const NO_OUTPUT: &str = "(no output)";
+
+/// Input tokens `CompletionRequest::max_input_tokens` adds once per
+/// request for what a provider puts around it: its tool-use system
+/// prompt, role markers and message framing.
+pub const REQUEST_OVERHEAD_TOKENS: u64 = 1024;
+
+/// Input tokens `CompletionRequest::max_input_tokens` counts for each
+/// image sent by URL, whose few URL bytes say nothing of its size.
+pub const IMAGE_URL_TOKENS: u64 = 4096;
 
 /// One call to a chat model: the conversation, the tools it may call and
 /// the output limits. `model` is the wire model id the caller expects,
@@ -40,6 +49,51 @@ impl CompletionRequest {
             temperature: None,
             output_schema: None,
         }
+    }
+
+    /// The most input tokens this request can be billed for: one token per
+    /// byte of the system text and of the JSON of the messages, tool specs
+    /// and output schema, since a token covers at least one byte, plus
+    /// `IMAGE_URL_TOKENS` per image sent by URL and
+    /// `REQUEST_OVERHEAD_TOKENS`. Output: the token count.
+    pub fn max_input_tokens(&self) -> u64 {
+        let bytes = self.system.as_ref().map_or(0, String::len)
+            + json_len(&self.messages)
+            + json_len(&self.tools)
+            + self.output_schema.as_ref().map_or(0, json_len);
+        let images = self
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter(|p| {
+                matches!(
+                    p,
+                    ContentPart::Image {
+                        source: MediaSource::Url { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        let bytes = u64::try_from(bytes).expect("byte count fits in u64");
+        let images = u64::try_from(images).expect("image count fits in u64");
+        let total = bytes
+            .saturating_add(images.saturating_mul(IMAGE_URL_TOKENS))
+            .saturating_add(REQUEST_OVERHEAD_TOKENS);
+        assert!(total >= REQUEST_OVERHEAD_TOKENS);
+        total
+    }
+
+    /// The most hosted web searches one call with this request can run:
+    /// the `max_uses` of every hosted web search tool, summed.
+    /// Output: the search count.
+    pub fn max_web_searches(&self) -> u64 {
+        self.tools
+            .iter()
+            .filter_map(|t| t.hosted)
+            .filter(|h| h.name() == WEB_SEARCH)
+            .map(|h| u64::from(h.max_uses()))
+            .sum()
     }
 
     /// Checks the request before any protocol encodes it.
@@ -193,4 +247,12 @@ pub enum Delta {
     Stop {
         reason: StopReason,
     },
+}
+
+/// The length of `value` serialized as JSON. Input: any serializable
+/// value. Output: its byte count.
+fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_vec(value)
+        .expect("request parts serialize")
+        .len()
 }
