@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, strings, FlowTable, END};
+use super::{agent, check_persona, from_toml, strings, when_bool, FlowTable, END};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -118,8 +118,8 @@ fn check_task(
         }
     }
     if let Some(w) = &t.when {
-        if !state.contains_key(w) {
-            return err("when", format!("`{w}` is not declared in [crew.state]"));
+        if let Err(m) = when_bool(state, w, "crew.state") {
+            return err("when", m);
         }
     }
     if t.when.is_some() && t.human_input && i + 1 < tasks.len() {

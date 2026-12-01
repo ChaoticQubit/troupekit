@@ -628,6 +628,26 @@ fn when_on_a_step_compiles_to_switch() {
 }
 
 #[test]
+fn when_on_a_key_that_is_not_bool_is_refused_at_compile() {
+    let steps = "name = 'p'\n[state]\ngo = 'string'\n\
+                 [[steps]]\nid = 'a'\nagent = 'x'\n\
+                 [[steps]]\nid = 'b'\nagent = 'y'\nwhen = 'go'\n";
+    refused(steps, "steps[1].when", "needs a `bool` key");
+    refused(
+        &steps.replace("'string'", "'bool?'"),
+        "steps[1].when",
+        "needs a `bool` key",
+    );
+    let crew_text = crew(&[&task("a", ""), &task("b", "when = 'go'"), &task("c", "")]).replacen(
+        "[[crew.tasks]]",
+        "[crew.state]\ngo = 'string'\n[[crew.tasks]]",
+        1,
+    );
+    refused(&crew_text, "crew.tasks[1].when", "needs a `bool` key");
+    assert!(compile(FILE, &steps.replace("'string'", "'bool'")).is_ok());
+}
+
+#[test]
 fn feedback_step_routes_on_the_answer() {
     let table = compile(FILE, PIPELINE).unwrap();
     let ask = node(&table, "ok");

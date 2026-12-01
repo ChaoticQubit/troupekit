@@ -82,6 +82,20 @@ pub(crate) fn node_id(name: &str) -> String {
     id
 }
 
+/// Checks that `when` key `key` is declared in `state` as a plain `bool`,
+/// the only type whose generated `true`/`false` switch covers every value.
+/// `section` names the state table in the message. Returns the message
+/// for a missing or non-bool key.
+pub(crate) fn when_bool(state: &Table, key: &str, section: &str) -> Result<(), String> {
+    match state.get(key) {
+        None => Err(format!("`{key}` is not declared in [{section}]")),
+        Some(ty) if ty.as_str().map(str::trim) == Some("bool") => Ok(()),
+        Some(ty) => Err(format!(
+            "`{key}` is {ty} in [{section}]; `when` needs a `bool` key"
+        )),
+    }
+}
+
 /// Checks persona name `name` at pattern field `field`.
 /// Returns the error naming the field when it is not 1 to 64 of
 /// `[a-z0-9-]` or starts with `-`.
