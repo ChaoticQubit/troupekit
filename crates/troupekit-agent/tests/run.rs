@@ -1075,6 +1075,38 @@ async fn a_failed_call_that_reported_usage_is_billed() {
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
 }
 
+#[tokio::test]
+async fn a_failed_call_is_billed_every_search_it_allowed() {
+    let searching = Price {
+        search_usd_micros: 10_000,
+        ..PRICE
+    };
+    let s = setup(vec![], searching);
+    let io = s.io.with_model(
+        "fake/m",
+        Arc::new(FailsBilled(AtomicUsize::new(0))),
+        searching,
+    );
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:cut".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['web_search']"), ask(), limits, &io)
+        .await
+        .unwrap();
+    assert!(matches!(run.step(&io).await, StepOutcome::Retry { .. }));
+    let want = searching.cost_usd_micros(&usage(10, 5)) + 2 * searching.search_usd_micros;
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        want,
+        "a failed call that reached the provider dropped the search fees it may have run"
+    );
+    assert_eq!(s.ledger.usage("goal:cut").cost_usd_micros, want);
+}
+
 /// Fails its first try after reporting `tokens`, then answers with the
 /// same `tokens`, as a provider cut mid-reply and then retried does.
 struct FailsOnceThenAnswers {

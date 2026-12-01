@@ -630,7 +630,8 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, priced(handle, usage), used).await?;
+                    self.bill(io, priced_failure(handle, req, usage), used)
+                        .await?;
                 }
                 if e.is_retryable() {
                     return Err(StepOutcome::Retry {
@@ -879,6 +880,22 @@ fn repriced(handle: &ModelHandle) -> bool {
         .meter_price()
         .is_some_and(|p| p != handle.price);
     !handle.model.prices_replies() || metered_elsewhere
+}
+
+/// A failed call's usage to bill: as `priced`, and when the run sets the
+/// cost, plus the fee of every hosted web search `req` allows, since a
+/// call that reached the provider may have run them and no reply says how
+/// many. Input: the handle, the request and the reported usage.
+/// Output: the usage to bill.
+fn priced_failure(handle: &ModelHandle, req: &CompletionRequest, usage: Usage) -> Usage {
+    let mut billed = priced(handle, usage);
+    if repriced(handle) {
+        let fees = req
+            .max_web_searches()
+            .saturating_mul(handle.price.search_usd_micros);
+        billed.cost_usd_micros = billed.cost_usd_micros.saturating_add(fees);
+    }
+    billed
 }
 
 /// A reply's usage to bill: as `priced`, and when the run sets the cost,
