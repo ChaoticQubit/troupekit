@@ -151,7 +151,7 @@ class RealModelTest {
                 Thread.sleep(100)
             }
             worker.destroyForcibly().waitFor()
-            val code = "K${ProcessHandle.current().pid()}${System.currentTimeMillis()}"
+            val code = "K" + java.util.UUID.randomUUID().toString().take(8)
             val tool = LockboxTool(code)
             val answer = keeper(database.path, tool).resume(idFile.readText().trim())
             assertTrue("the resumed run never ran the tool", tool.calls >= 1)
