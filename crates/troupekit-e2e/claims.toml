@@ -1,0 +1,652 @@
+[[claim]]
+id = "D1"
+text = "Every step of a run is checkpointed into one SQLite file and a killed process resumes the run where it stopped"
+
+[[claim]]
+id = "D2"
+text = "A local model call killed halfway resumes from its checkpoint"
+
+[[claim]]
+id = "D3"
+text = "A resume reruns only the step that was in flight; a finished step is not rerun or paid again"
+
+[[claim]]
+id = "D4"
+text = "A resumed deterministic run equals an uninterrupted one on state, steps and usage"
+
+[[claim]]
+id = "D5"
+text = "A tool's idempotency_key is the same for a replayed call and new for every other call"
+
+[[claim]]
+id = "D6"
+text = "Durability::Full survives power loss; Normal never loses commits on a process kill"
+
+[[claim]]
+id = "D7"
+text = "A killed hosted worker's lease expires and another worker claims the job and steps on from the latest checkpoint"
+
+[[claim]]
+id = "D8"
+text = "With sqlcipher the store file is encrypted at rest"
+
+[[claim]]
+id = "D9"
+text = "An older store file is migrated on open; a newer one is refused"
+
+[[claim]]
+id = "D10"
+text = "A human approval pause survives, and a new process answers it and finishes the run"
+
+[[claim]]
+id = "D11"
+text = "Resuming with a changed graph is refused"
+
+[[claim]]
+id = "D12"
+text = "After an assertion panic the last checkpoint is intact and the run resumes"
+
+[[claim]]
+id = "D13"
+text = "A phone app killed by the OS resumes its run on relaunch"
+
+[[claim]]
+id = "M1"
+text = "Before every model call a run checks the limits on an estimate and pauses or fails instead of making a call that would cross one"
+
+[[claim]]
+id = "M2"
+text = "The estimate never under-counts output: it counts the full max_tokens, plus every allowed web search"
+
+[[claim]]
+id = "M3"
+text = "The cost recorded after a call is what the provider reported, priced by the catalog"
+
+[[claim]]
+id = "M4"
+text = "Four layers: call, run, scope and user"
+
+[[claim]]
+id = "M5"
+text = "A cap on the SQLite ledger holds across restarts"
+
+[[claim]]
+id = "M6"
+text = "Runs in one process that share a ledger cannot both take the last room under a cap"
+
+[[claim]]
+id = "M7"
+text = "A model with an unverified price pauses a run that has limits"
+
+[[claim]]
+id = "M8"
+text = "A persona budget only tightens limits set in code"
+
+[[claim]]
+id = "M9"
+text = "A route policy's cloud_usd_per_day skips remote targets at the cap"
+
+[[claim]]
+id = "M10"
+text = "A routed call served on the device is not billed the cloud price"
+
+[[claim]]
+id = "M11"
+text = "A graph refuses an agent that brings its own limits or ledger"
+
+[[claim]]
+id = "M12"
+text = "A hosted graph run paused on its budget finishes after raise_budget"
+
+[[claim]]
+id = "M13"
+text = "The e2e suite is capped at 5 USD per workflow run and 0.20 USD per agent run by troupekit's own limits"
+
+[[claim]]
+id = "M14"
+text = "Spend limits behave the same from Swift, Kotlin and Python"
+
+[[claim]]
+id = "P1"
+text = "Troupekit calls Anthropic"
+
+[[claim]]
+id = "P2"
+text = "Troupekit calls OpenAI and Gemini"
+
+[[claim]]
+id = "P3"
+text = "Any OpenAI-compatible server works, including Ollama and LM Studio with no key"
+
+[[claim]]
+id = "P4"
+text = "The README quick start runs: cargo run -p troupekit --example hello with OPENAI_API_KEY"
+
+[[claim]]
+id = "P5"
+text = "The API key never appears in an error, in Debug, or in a trace"
+
+[[claim]]
+id = "P6"
+text = "Retries honour the server's delay; a stream is retried and fallback switches only before the first delta"
+
+[[claim]]
+id = "L1"
+text = "llama.cpp runs a GGUF model inside the process, no server"
+
+[[claim]]
+id = "L2"
+text = "A route policy picks device or cloud for each call"
+
+[[claim]]
+id = "L3"
+text = "A private agent's model requests stay on the device, fallback included; build refuses a cloud embedder, a cloud judge, network tools"
+
+[[claim]]
+id = "L4"
+text = "A catalog model download is checked by size and SHA-256; a partial or tampered file is never loaded"
+
+[[claim]]
+id = "L5"
+text = "A local model calls tools (Qwen3 0.6B)"
+
+[[claim]]
+id = "L6"
+text = "Apple Foundation Models on iPhone and LiteRT-LM on Android run an agent"
+
+[[claim]]
+id = "B1"
+text = "Python can call troupekit"
+
+[[claim]]
+id = "B2"
+text = "Kotlin can call troupekit"
+
+[[claim]]
+id = "B3"
+text = "Swift can call troupekit"
+
+[[claim]]
+id = "B4"
+text = "Durable runs behave the same from every language"
+
+[[claim]]
+id = "B5"
+text = "CI builds for Linux x86_64 and aarch64, Windows, macOS, iOS and Android, plus a no-TLS build and SQLCipher for both phones"
+
+[[claim]]
+id = "B6"
+text = "The agent loop itself runs on iOS and Android"
+
+[[claim]]
+id = "B7"
+text = "The bindings refuse explicit laws with Unsupported"
+
+[[claim]]
+id = "A1"
+text = "#[agent] turns a fn into an agent; the doc comment is the instructions"
+
+[[claim]]
+id = "A2"
+text = "A persona TOML file is a whole agent, with typed [output]"
+
+[[claim]]
+id = "A3"
+text = "build checks settings, model and key before any model call"
+
+[[claim]]
+id = "A4"
+text = "Tool arguments are checked against the tool's schema before the fn runs"
+
+[[claim]]
+id = "A5"
+text = "A tool Err goes back to the model as output; the run goes on"
+
+[[claim]]
+id = "A6"
+text = "Several tool calls in one turn run concurrently"
+
+[[claim]]
+id = "A7"
+text = "Workflows of agent, tool, human, router, join and end nodes, with parallel branches, human pauses and retries"
+
+[[claim]]
+id = "A8"
+text = "Memory is per user; the model never picks the user, so users stay apart"
+
+[[claim]]
+id = "A9"
+text = "Documents are searchable by keyword, vector or both, HNSW and quantized, in the same SQLite file; unchanged files are skipped"
+
+[[claim]]
+id = "A10"
+text = "One setting traces every model call, tool call and graph step; content is off by default"
+
+[[claim]]
+id = "A11"
+text = "troupekit ingest and troupekit trace work"
+
+[[claim]]
+id = "A12"
+text = "web_fetch reads a page through a guard that refuses private addresses"
+
+[[claim]]
+id = "A13"
+text = "web_search over Brave and SearXNG; a missing key skips the instance"
+
+[[claim]]
+id = "A14"
+text = "Declarative HTTP tools from TOML"
+
+[[claim]]
+id = "A15"
+text = "Evals check output after the run; a failing eval fails it"
+
+[[claim]]
+id = "A16"
+text = "max_turns stops an endless tool loop"
+
+[[claim]]
+id = "A17"
+text = "Laws are stored and validated, not enforced, in 0.4"
+
+[[claim]]
+id = "A18"
+text = "CI checks two Bend proofs (turn limit, private and offline route plan)"
+
+[[claim]]
+id = "A19"
+text = "Assertions run in release builds; the library has no debug_assert!"
+
+[[claim]]
+id = "A20"
+text = "The e2e suite builds agents through the public API and runs them on a real model and a real GGUF, nothing mocked"
+
+[[test]]
+name = "agents::macro_agent_greets_by_name"
+claims = ["A1", "P1"]
+
+[[test]]
+name = "agents::tool_call_anthropic"
+claims = ["P1"]
+
+[[test]]
+name = "agents::tool_call_openai"
+claims = ["P2"]
+
+[[test]]
+name = "agents::tool_call_gemini"
+claims = ["P2"]
+
+[[test]]
+name = "agents::builder_agent_keeps_its_persona"
+claims = ["A2"]
+
+[[test]]
+name = "agents::toml_agent_returns_typed_output"
+claims = ["A2"]
+
+[[test]]
+name = "agents::evals_pass_and_fail_a_run"
+claims = ["A15"]
+
+[[test]]
+name = "agents::memory_recalls_across_runs"
+claims = ["A8"]
+
+[[test]]
+name = "agents::knowledge_answers_from_documents"
+claims = ["A9"]
+
+[[test]]
+name = "agents::stream_delivers_text_deltas"
+claims = ["P1"]
+
+[[test]]
+name = "agents::tracing_writes_a_trace_file"
+claims = ["A10"]
+
+[[test]]
+name = "agents::route_policy_sends_to_cloud_when_online"
+claims = ["L2"]
+
+[[test]]
+name = "agents::inline_law_is_kept_on_the_built_agent"
+claims = ["A17"]
+
+[[test]]
+name = "agents::start_then_resume_for_finishes"
+claims = ["D1"]
+
+[[test]]
+name = "agents::graph_pipeline_runs_step_then_agent"
+claims = ["A7"]
+
+[[test]]
+name = "durable::killed_graph_resumes_in_a_new_process"
+claims = ["D1", "D3", "D5"]
+
+[[test]]
+name = "durable::killed_local_graph_resumes_in_a_new_process"
+claims = ["D1", "D3", "L1"]
+
+[[test]]
+name = "spend::run_limit_stops_before_the_call"
+claims = ["M1"]
+
+[[test]]
+name = "spend::scope_limit_on_a_shared_ledger_stops_new_runs"
+claims = ["M1", "M4", "M5"]
+
+[[test]]
+name = "spend::run_limit_stops_a_tool_loop_after_real_spend"
+claims = ["M1", "M4"]
+
+[[test]]
+name = "spend::call_limit_pauses_a_call_whose_estimate_is_over_it"
+claims = ["M1", "M2", "M4"]
+
+[[test]]
+name = "spend::user_limit_stops_the_next_run_after_real_spend"
+claims = ["M4", "M5"]
+
+[[test]]
+name = "spend::concurrent_runs_never_share_the_last_room"
+claims = ["M6"]
+
+[[test]]
+name = "spend_truth::recorded_cost_matches_the_provider_usage"
+claims = ["M3"]
+
+[[test]]
+name = "spend_truth::cut_off_reply_is_billed_what_the_provider_reported"
+claims = ["M3"]
+
+[[test]]
+name = "spend_truth::cache_writes_and_reads_are_billed_at_their_own_price"
+claims = ["M3"]
+
+[[test]]
+name = "route_spend::daily_cloud_cap_holds_across_two_processes"
+claims = ["M9"]
+
+[[test]]
+name = "route_spend::refusal_at_the_daily_cap_is_a_budget_error"
+claims = ["M9"]
+
+[[test]]
+name = "route_spend::device_served_call_costs_nothing_with_cloud_eligible"
+claims = ["M10", "L2"]
+
+[[test]]
+name = "route_spend::cloud_served_call_is_billed_with_local_eligible"
+claims = ["M10", "L2"]
+
+[[test]]
+name = "workflow::approval_pauses_then_resumes_in_a_new_process"
+claims = ["D10", "A7"]
+
+[[test]]
+name = "workflow::local_approval_pauses_then_resumes_in_a_new_process"
+claims = ["D10", "L1"]
+
+[[test]]
+name = "workflow::budget_pause_then_raise_budget_finishes"
+claims = ["M12"]
+
+[[test]]
+name = "features::closure_tool_round_trip"
+claims = ["A5"]
+
+[[test]]
+name = "features::trace_sink_never_holds_the_api_key"
+claims = ["P5", "A10"]
+
+[[test]]
+name = "features::trace_file_renders_in_terminal_and_html"
+claims = ["A10"]
+
+[[test]]
+name = "features::event_sink_sees_the_run"
+claims = ["A10"]
+
+[[test]]
+name = "features::persona_file_with_instructions_file_answers"
+claims = ["A2"]
+
+[[test]]
+name = "features::graph_stream_sees_both_nodes"
+claims = ["A7"]
+
+[[test]]
+name = "features::custom_storage_and_catalog_run_the_agent"
+claims = ["A2"]
+
+[[test]]
+name = "features::max_turns_stops_an_endless_tool_loop"
+claims = ["A16"]
+
+[[test]]
+name = "features::wrong_api_key_is_a_clear_error_without_the_key"
+claims = ["P5"]
+
+[[test]]
+name = "engine::urgent_answer_escalates_after_both_branches"
+claims = ["A7"]
+
+[[test]]
+name = "engine::calm_answer_takes_the_other_route"
+claims = ["A7"]
+
+[[test]]
+name = "engine::setup_mistakes_come_back_as_named_errors"
+claims = ["A3"]
+
+[[test]]
+name = "offline::local_agent_answers_offline"
+claims = ["L1"]
+
+[[test]]
+name = "offline::private_agent_stays_on_device_without_a_key"
+claims = ["L3"]
+
+[[test]]
+name = "offline::local_tool_call_runs_the_tool"
+claims = ["L5"]
+
+[[test]]
+name = "offline::local_stream_delivers_deltas"
+claims = ["L1"]
+
+[[test]]
+name = "offline::route_falls_back_to_local_when_offline"
+claims = ["L2"]
+
+[[test]]
+name = "offline::offline_routed_run_reports_no_cost"
+claims = ["M10"]
+
+[[test]]
+name = "offline::local_graph_pipeline_finishes"
+claims = ["L1", "A7"]
+
+[[test]]
+name = "offline::local_knowledge_agent_answers"
+claims = ["L1", "A9"]
+
+[[test]]
+name = "offline::toml_agent_returns_typed_output_on_the_device"
+claims = ["L1", "A2", "L3"]
+
+[[test]]
+name = "offline::catalog_model_downloads_and_answers"
+claims = ["L4"]
+
+[[test]]
+name = "twins::failing_eval_fails_the_local_run"
+claims = ["A15"]
+
+[[test]]
+name = "twins::local_start_then_resume_for_finishes"
+claims = ["D1"]
+
+[[test]]
+name = "twins::local_agent_keeps_its_inline_law"
+claims = ["A17"]
+
+[[test]]
+name = "twins::persona_file_runs_on_the_device"
+claims = ["A2"]
+
+[[test]]
+name = "twins::event_sink_sees_the_local_run"
+claims = ["A10"]
+
+[[test]]
+name = "twins::closure_tool_runs_on_the_device"
+claims = ["L5"]
+
+[[test]]
+name = "twins::memory_is_kept_on_the_device"
+claims = ["A8"]
+
+[[test]]
+name = "twins::local_trace_file_and_sink_render"
+claims = ["A10"]
+
+[[test]]
+name = "twins::local_graph_stream_sees_both_nodes"
+claims = ["A7"]
+
+[[test]]
+name = "twins::local_run_on_custom_storage_finishes"
+claims = ["A2"]
+
+[[test]]
+name = "twins::max_turns_stops_a_local_tool_loop"
+claims = ["A16"]
+
+[[test]]
+name = "retrieval::hybrid_search_finds_the_ingested_doc"
+claims = ["A9"]
+
+[[test]]
+name = "tools::web_fetch_reads_a_public_page"
+claims = ["A12"]
+
+[[test]]
+name = "tools::declarative_http_tool_calls_the_endpoint"
+claims = ["A14"]
+
+[[test]]
+name = "cipher::encrypted_store_keeps_the_run_unreadable_at_rest"
+claims = ["D8"]
+
+[[test]]
+name = "test_python_agent_answers_from_the_real_model"
+claims = ["B1"]
+
+[[test]]
+name = "test_python_stream_from_the_real_model"
+claims = ["B1"]
+
+[[test]]
+name = "test_python_run_budget_pauses_after_real_spend"
+claims = ["M14", "B1"]
+
+[[test]]
+name = "RealModelTest.kotlinAgentAnswersFromTheRealModel"
+claims = ["B2"]
+
+[[test]]
+name = "RealModelTest.kotlinRunBudgetPausesAfterRealSpend"
+claims = ["M14", "B2"]
+
+[[test]]
+name = "RealModelTests.testSwiftAgentAnswersFromTheRealModel"
+claims = ["B3"]
+
+[[test]]
+name = "RealModelTests.testSwiftRunBudgetPausesAfterRealSpend"
+claims = ["M14", "B3"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/kill_resume"
+claims = ["D1", "D4"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/kill_model_call"
+claims = ["D2"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/course_resume"
+claims = ["D3"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/course_app_research"
+claims = ["D3", "D1"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/course_spend_cap"
+claims = ["M1", "M2"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/course_shared_budget"
+claims = ["M5", "M6"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/course_app_team"
+claims = ["M6"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/hello"
+claims = ["P4"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit/tool_agent"
+claims = ["P4"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit-index/recall"
+claims = ["A9"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit-cli/ingest"
+claims = ["A11"]
+
+[[test]]
+name = "cargo xtask run-examples troupekit-cli/trace"
+claims = ["A11"]
+
+[[test]]
+name = "TroupekitDemoUITests/KillResumeTests/test_ios_kill_mid_run_resumes"
+claims = ["D13", "B6"]
+
+[[test]]
+name = "TroupekitDemoUITests/KillResumeTests/test_ios_key_changed_mid_run_rebuilds_next_call"
+claims = ["B6"]
+
+[[test]]
+name = "TroupekitDemoUITests/KillResumeTests/test_ios_stream_shows_deltas"
+claims = ["B6"]
+
+[[test]]
+name = "TroupekitDemoUITests/KillResumeTests/test_ios_resume_for_returns_pending_on_zero_budget"
+claims = ["B6"]
+
+[[test]]
+name = "dev.troupekit.demo.e2e.KillResumeTest#android_force_stop_mid_run_resumes"
+claims = ["D13", "B6"]
+
+[[test]]
+name = "dev.troupekit.demo.e2e.KillResumeTest#android_key_changed_mid_run_rebuilds_next_call"
+claims = ["B6"]
+
+[[test]]
+name = "dev.troupekit.demo.e2e.KillResumeTest#android_stream_shows_deltas"
+claims = ["B6"]
+
+[[test]]
+name = "dev.troupekit.demo.e2e.KillResumeTest#android_worker_resume_for_pending"
+claims = ["B6"]
+
