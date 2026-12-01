@@ -4,7 +4,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{
-    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, MemoryLog,
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
 };
 
 /// One tenant's side of a `Router::Directory` store. Every run saved
@@ -12,10 +12,11 @@ use troupekit_core::store::{
 /// engines start, fork or derive while using this view (delegate member
 /// runs, forks, kit and runner starts) land on the tenant's shard without
 /// naming a tenant. A run of another tenant is refused, even on the same
-/// shard. Log names and blob paths are kept under `tenant:<id>:`. Give it
-/// as the checkpoint store, memory log and blob store of everything that
-/// serves this tenant; the job queue stays the `Sharded` store, which
-/// finds each run's shard from the row the first save wrote.
+/// shard. Log names and blob paths are kept under `tenant:<id>:`. Use it
+/// for every slot where a tenant's runs start, fork or run inline. Its
+/// job queue enqueues and settles this tenant's jobs but refuses
+/// `claim_due`: workers serve every tenant, so they work the queue on the
+/// `Sharded` store, which finds each run's shard from its tenant row.
 #[derive(Clone)]
 pub struct TenantView {
     store: Sharded,
@@ -76,6 +77,19 @@ impl TenantView {
         }
         assert_eq!(self.store.tenant_index(&self.tenant)?, self.index);
         Ok(())
+    }
+
+    /// Checks that run `run_id` is this tenant's. Output: `Ok`, or
+    /// `CoreError::Store` for a run of another tenant or with none.
+    async fn own(&self, run_id: RunId) -> Result<(), CoreError> {
+        if self.owned(run_id).await? {
+            Ok(())
+        } else {
+            Err(CoreError::Store(format!(
+                "run {run_id} is not a run of tenant `{}`",
+                self.tenant
+            )))
+        }
     }
 
     /// Puts `name` under this tenant's prefix. A name already under it is
@@ -204,5 +218,35 @@ impl BlobStore for TenantView {
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
         self.store.get(&self.name(path)?).await
+    }
+}
+
+#[async_trait]
+impl JobQueue for TenantView {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        self.own(run_id).await?;
+        self.store.enqueue(run_id, due_ms).await
+    }
+
+    async fn claim_due(&self, _limit: usize, _lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        Err(CoreError::Store(format!(
+            "tenant view `{}` does not claim jobs; run workers on the Sharded store",
+            self.tenant
+        )))
+    }
+
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        self.own(lease.run_id).await?;
+        self.store.complete(lease).await
+    }
+
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        self.own(lease.run_id).await?;
+        self.store.fail(lease, error).await
+    }
+
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.own(lease.run_id).await?;
+        self.store.reschedule(lease, due_ms).await
     }
 }

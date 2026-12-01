@@ -517,8 +517,15 @@ async fn a_tenant_view_places_every_run_it_writes_on_the_tenant_shard() {
             acme.latest(id).await.unwrap()
         );
     }
-    store.enqueue(run, START_MS).await.unwrap();
+    view.enqueue(run, START_MS).await.unwrap();
+    assert!(view.claim_due(10, 60_000).await.is_err());
     let leases = store.claim_due(10, 60_000).await.unwrap();
+    assert!(store
+        .tenant("globex")
+        .unwrap()
+        .complete(&leases[0])
+        .await
+        .is_err());
     assert_eq!(leases.len(), 1);
     store.complete(&leases[0]).await.unwrap();
 

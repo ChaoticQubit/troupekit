@@ -2317,6 +2317,7 @@ dependencies = [
  "troupekit-local",
  "troupekit-providers",
  "troupekit-store-postgres",
+ "troupekit-store-shard",
  "troupekit-store-sqlite",
  "troupekit-tools",
  "troupekit-trace",

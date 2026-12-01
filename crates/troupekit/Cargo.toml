@@ -145,6 +145,7 @@ tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
 troupekit-tools = { path = "../troupekit-tools", default-features = false }
 troupekit-providers = { path = "../troupekit-providers", features = ["embeddings"] }
+troupekit-store-shard = { path = "../troupekit-store-shard" }
 
 [package.metadata.docs.rs]
 features = ["knowledge", "local", "llama"]
