@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit::{Agent, AsTool, KitError, Storage, TeamMode, Tool, ToolContext};
 use troupekit_agent::{Limits, PeriodLimit};
-use troupekit_core::error::{ProviderError, ProviderErrorKind};
+use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_graph::testing::{text_reply, FnModel};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 
@@ -477,6 +477,115 @@ async fn handoffs_in_one_line() {
         message.contains("members or handoffs, not both"),
         "{message}"
     );
+}
+
+/// A store that keeps everything in `inner` and records which runs it
+/// saved and how many branch writes it kept.
+struct Recording {
+    inner: InMemCheckpoints,
+    runs: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
+    branch_saves: AtomicUsize,
+}
+
+impl Recording {
+    fn new() -> Arc<Recording> {
+        Arc::new(Recording {
+            inner: InMemCheckpoints::with_history(),
+            runs: std::sync::Mutex::default(),
+            branch_saves: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CheckpointStore for Recording {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.runs.lock().unwrap().insert(cp.run_id);
+        self.inner.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.latest(run_id).await
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.inner.history(run_id).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.branch_saves.fetch_add(1, Ordering::SeqCst);
+        self.inner.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.inner.drop_branch_writes(run_id, below).await
+    }
+}
+
+#[tokio::test]
+async fn a_broadcast_team_keeps_each_finished_member_before_the_step_ends() {
+    let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let store = Recording::new();
+    let built = team_agent("lead", echo_model())
+        .checkpoints(Storage::custom(store.clone()))
+        .members(
+            [
+                team_agent("billing", counted_echo(a.clone())),
+                team_agent("tech", counted_echo(b.clone())),
+            ],
+            TeamMode::Broadcast,
+        )
+        .build()
+        .await
+        .unwrap();
+    built.run_with("Refund my order").await.unwrap();
+    assert_eq!((a.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (1, 1));
+    assert!(
+        store.branch_saves.load(Ordering::SeqCst) >= 2,
+        "each parallel member's result is kept, so a crash never pays for it again"
+    );
+}
+
+#[tokio::test]
+async fn a_coordinate_team_checkpoints_its_delegated_member_in_the_team_store() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let store = Recording::new();
+    let built = team_agent("manager", delegate_then_answer())
+        .checkpoints(Storage::custom(store.clone()))
+        .members(
+            [team_agent("tech", counted_echo(tech.clone()))],
+            TeamMode::Coordinate,
+        )
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("Fix my network").await.unwrap();
+    assert_eq!(tech.load(Ordering::SeqCst), 1);
+    let runs = store.runs.lock().unwrap().clone();
+    assert!(runs.contains(&out.run_id()), "{runs:?}");
+    assert!(
+        runs.iter().any(|r| *r != out.run_id()),
+        "the member's run checkpoints to the team store, so it resumes after a restart: {runs:?}"
+    );
+}
+
+#[tokio::test]
+async fn stream_refuses_a_team_agent_instead_of_running_its_leader_alone() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let lead = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", counted_echo(lead.clone()))
+        .manages([team_agent("tech", counted_echo(tech.clone()))])
+        .build()
+        .await
+        .unwrap();
+    let err = built.stream("Fix my network").await.unwrap_err();
+    assert!(team_config(err).contains("team agent"));
+    assert_eq!(lead.load(Ordering::SeqCst), 0, "the leader never ran alone");
+    assert_eq!(tech.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
