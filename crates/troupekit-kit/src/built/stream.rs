@@ -156,10 +156,14 @@ impl<T> RunStream<T> {
         T: Send + 'static,
     {
         let closer = Closer(queue.clone());
-        let task = tokio::spawn(async move {
+        let task = async move {
             let _closer = closer;
             task.await
-        });
+        };
+        let task = match troupekit_trace::current() {
+            Some(scope) => tokio::spawn(scope.in_scope(task)),
+            None => tokio::spawn(task),
+        };
         RunStream {
             run_id,
             queue,
@@ -291,7 +295,10 @@ impl BuiltAgent {
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { agent.finish(&io, &mut run, store.as_ref(), &stop).await };
+        let task = async move {
+            let work = agent.finish(&io, &mut run, store.as_ref(), &stop);
+            agent.traced(None, work, RunOutcome::run_id).await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

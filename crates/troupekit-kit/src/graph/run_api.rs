@@ -172,7 +172,10 @@ impl BuiltGraph {
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { graph.finish(&io, &mut run, store.as_ref(), &stop).await };
+        let task = async move {
+            let work = graph.finish(&io, &mut run, store.as_ref(), &stop);
+            graph.traced(None, work, GraphReport::run_id).await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
