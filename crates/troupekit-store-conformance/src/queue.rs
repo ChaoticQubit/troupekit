@@ -1,0 +1,323 @@
+//! Job queue cases: one job per run, due order, lease expiry, stale
+//! tokens, enqueue during a lease and one lease per job across handles.
+
+use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use troupekit_core::error::CoreError;
+use troupekit_core::ids::RunId;
+use troupekit_core::store::{JobQueue, Lease};
+
+/// How long a lease lasts in these cases, in milliseconds.
+const LEASE_MS: i64 = 1_000;
+
+/// Claimers racing on one queue in `four_claimers_lease_each_job_once`.
+const CLAIMERS: usize = 4;
+
+/// Due jobs the racing claimers share.
+const RACE_JOBS: usize = 100;
+
+/// The job queue cases. Output: the cases in run order.
+pub(crate) fn cases() -> Vec<Case> {
+    vec![
+        Case {
+            name: "one_job_per_run",
+            needs: &[Cap::Queue],
+            body: one_job_per_run,
+        },
+        Case {
+            name: "claims_due_jobs_earliest_first",
+            needs: &[Cap::Queue],
+            body: due_order,
+        },
+        Case {
+            name: "expired_lease_is_reclaimed_with_a_new_token",
+            needs: &[Cap::Queue],
+            body: expired_lease,
+        },
+        Case {
+            name: "stale_or_unknown_lease_changes_nothing",
+            needs: &[Cap::Queue],
+            body: stale_lease,
+        },
+        Case {
+            name: "enqueue_during_a_lease_applies_on_complete",
+            needs: &[Cap::Queue],
+            body: enqueue_while_leased,
+        },
+        Case {
+            name: "reschedule_and_fail_end_the_lease",
+            needs: &[Cap::Queue],
+            body: reschedule_and_fail,
+        },
+        Case {
+            name: "four_claimers_lease_each_job_once",
+            needs: &[Cap::Queue],
+            body: four_claimers,
+        },
+    ]
+}
+
+async fn queue(opened: &dyn Opened) -> Result<Arc<dyn JobQueue>, String> {
+    let stores = ok(opened.handle().await, "handle")?;
+    slot(&stores.queue, "Queue")
+}
+
+fn is_conflict(result: &Result<(), CoreError>) -> bool {
+    matches!(result, Err(CoreError::Conflict { .. }))
+}
+
+async fn claim(q: &dyn JobQueue) -> Result<Vec<Lease>, String> {
+    ok(q.claim_due(10, LEASE_MS).await, "claim_due")
+}
+
+fn one_job_per_run(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let now = opened.now_ms();
+        ok(q.enqueue(run, now - 10).await, "enqueue")?;
+        ok(q.enqueue(run, now - 20).await, "enqueue again")?;
+        let leases = claim(q.as_ref()).await?;
+        ensure!(
+            leases.len() == 1 && leases[0].run_id == run,
+            "two enqueues gave leases {leases:?}"
+        );
+        ensure!(
+            leases[0].attempts == 1,
+            "a first claim counts {} attempts",
+            leases[0].attempts
+        );
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a leased job was claimed again"
+        );
+        Ok(())
+    })
+}
+
+fn due_order(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let (a, b, later) = (RunId::new(), RunId::new(), RunId::new());
+        let now = opened.now_ms();
+        ok(q.enqueue(a, now - 10).await, "enqueue")?;
+        ok(q.enqueue(b, now - 20).await, "enqueue")?;
+        ok(q.enqueue(later, now + 5_000).await, "enqueue")?;
+        let leases = claim(q.as_ref()).await?;
+        let runs: Vec<RunId> = leases.iter().map(|l| l.run_id).collect();
+        ensure!(
+            runs == [b, a],
+            "claimed {runs:?}, not the two due jobs earliest first"
+        );
+        ensure!(
+            leases[0].token < leases[1].token,
+            "tokens do not rise: {leases:?}"
+        );
+        let one = ok(q.claim_due(1, LEASE_MS).await, "claim_due")?;
+        ensure!(one.is_empty(), "a job not yet due was claimed");
+        opened.advance(5_000);
+        let leases = claim(q.as_ref()).await?;
+        ensure!(
+            leases.len() == 1 && leases[0].run_id == later,
+            "the later job was not claimed once due"
+        );
+        Ok(())
+    })
+}
+
+fn expired_lease(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
+        let first = claim(q.as_ref()).await?;
+        ensure!(first.len() == 1, "the due job was not claimed");
+        opened.advance(LEASE_MS - 1);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a live lease was claimed again"
+        );
+        opened.advance(1);
+        let second = claim(q.as_ref()).await?;
+        ensure!(
+            second.len() == 1 && second[0].run_id == run,
+            "the expired lease was not reclaimed"
+        );
+        ensure!(
+            second[0].token > first[0].token,
+            "the new token does not rise"
+        );
+        ensure!(
+            second[0].attempts == 2,
+            "the reclaim counts {} attempts",
+            second[0].attempts
+        );
+        ensure!(
+            is_conflict(&q.complete(&first[0]).await),
+            "the expired lease completed"
+        );
+        ok(q.complete(&second[0]).await, "complete")?;
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a completed job was claimed"
+        );
+        Ok(())
+    })
+}
+
+fn stale_lease(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
+        let lease = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the due job was not claimed")?;
+        let forged = Lease {
+            token: lease.token + 1000,
+            ..lease.clone()
+        };
+        ensure!(
+            is_conflict(&q.complete(&forged).await),
+            "a forged token completed the job"
+        );
+        ensure!(
+            is_conflict(&q.fail(&forged, "x").await),
+            "a forged token failed the job"
+        );
+        ensure!(
+            is_conflict(&q.reschedule(&forged, 0).await),
+            "a forged token rescheduled the job"
+        );
+        ok(q.complete(&lease).await, "complete")?;
+        ensure!(
+            is_conflict(&q.complete(&lease).await),
+            "a lease completed twice"
+        );
+        let unknown = Lease {
+            run_id: RunId::new(),
+            token: 1,
+            attempts: 1,
+        };
+        ensure!(
+            matches!(q.complete(&unknown).await, Err(CoreError::NotFound(_))),
+            "a lease of an unknown job is not NotFound"
+        );
+        Ok(())
+    })
+}
+
+fn enqueue_while_leased(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
+        let lease = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the due job was not claimed")?;
+        ok(
+            q.enqueue(run, opened.now_ms() + 50).await,
+            "enqueue while leased",
+        )?;
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a leased job was claimed for its new enqueue"
+        );
+        ok(q.complete(&lease).await, "complete")?;
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "the new enqueue was claimed before it was due"
+        );
+        opened.advance(50);
+        let next = claim(q.as_ref()).await?;
+        ensure!(
+            next.len() == 1 && next[0].run_id == run,
+            "the enqueue during the lease was lost"
+        );
+        ensure!(next[0].attempts == 1, "attempts were not reset on complete");
+        Ok(())
+    })
+}
+
+fn reschedule_and_fail(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
+        let lease = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the due job was not claimed")?;
+        ok(
+            q.reschedule(&lease, opened.now_ms() + 500).await,
+            "reschedule",
+        )?;
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a rescheduled job was claimed early"
+        );
+        opened.advance(500);
+        let lease = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the rescheduled job was not claimed")?;
+        ensure!(lease.attempts == 1, "attempts were not reset on reschedule");
+        ok(q.fail(&lease, "gave up").await, "fail")?;
+        opened.advance(10_000);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a failed job was claimed"
+        );
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue after fail")?;
+        ensure!(
+            claim(q.as_ref()).await?.len() == 1,
+            "a failed job did not take a new enqueue"
+        );
+        Ok(())
+    })
+}
+
+fn four_claimers(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let first = queue(opened).await?;
+        let now = opened.now_ms();
+        let mut runs = BTreeSet::new();
+        for _ in 0..RACE_JOBS {
+            let run = RunId::new();
+            ok(first.enqueue(run, now).await, "enqueue")?;
+            runs.insert(run.to_string());
+        }
+        let mut tasks = Vec::with_capacity(CLAIMERS);
+        for _ in 0..CLAIMERS {
+            let q = queue(opened).await?;
+            tasks.push(tokio::spawn(async move {
+                let mut mine = Vec::new();
+                loop {
+                    let got = q.claim_due(7, 60_000).await?;
+                    if got.is_empty() {
+                        return Ok::<_, CoreError>(mine);
+                    }
+                    mine.extend(got);
+                }
+            }));
+        }
+        let mut claimed = Vec::new();
+        for task in tasks {
+            let mine = task.await.map_err(|e| format!("claimer task: {e}"))?;
+            claimed.extend(ok(mine, "claim_due")?);
+        }
+        let ids: BTreeSet<String> = claimed.iter().map(|l| l.run_id.to_string()).collect();
+        ensure!(
+            claimed.len() == RACE_JOBS,
+            "{} leases for {RACE_JOBS} jobs",
+            claimed.len()
+        );
+        ensure!(ids == runs, "the claimed jobs are not the enqueued ones");
+        let tokens: BTreeSet<u64> = claimed.iter().map(|l| l.token).collect();
+        ensure!(tokens.len() == RACE_JOBS, "two leases share a token");
+        Ok(())
+    })
+}

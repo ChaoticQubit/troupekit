@@ -15,7 +15,9 @@ use troupekit_core::store::{
 
 mod blobs;
 mod checkpoints;
+mod ledger;
 mod memory;
+mod queue;
 
 /// The time every store opened for a case starts at, in Unix milliseconds.
 /// Cases compute due times and expiries from it and `Opened::advance`.
@@ -161,6 +163,8 @@ fn cases() -> Vec<Case> {
     all.extend(checkpoints::cases());
     all.extend(memory::cases());
     all.extend(blobs::cases());
+    all.extend(queue::cases());
+    all.extend(ledger::cases());
     assert!(all.iter().map(|c| c.name).collect::<BTreeSet<_>>().len() == all.len());
     all
 }
