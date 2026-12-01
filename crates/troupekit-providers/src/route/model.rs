@@ -651,7 +651,7 @@ impl RoutedModel {
                 }
             };
             let result = b.model.complete_billed(req).await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -702,7 +702,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -744,9 +744,10 @@ impl RoutedModel {
         b
     }
 
-    /// Prices a reply, or the usage a failed call reported, at the target
-    /// that served it, so the run bills that target and not the view's
-    /// highest price, then charges remote spend and tells the probes. A
+    /// Prices a reply, or a failed call to `req` (its usage plus the
+    /// search allowance of `req`), at the target that served it, so the
+    /// run bills that target and not the view's highest price, then
+    /// charges remote spend and tells the probes. A
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
     /// target is never billed below its declared price. `held` is released
@@ -754,6 +755,7 @@ impl RoutedModel {
     async fn settle(
         &self,
         b: &Bound,
+        req: &CompletionRequest,
         held: Reservation<'_>,
         result: Result<CompletionResponse, FailedCall>,
     ) -> Result<CompletionResponse, FailedCall> {
@@ -770,7 +772,7 @@ impl RoutedModel {
                     }
                 }
                 if !own {
-                    let cost = b.price.cost_usd_micros(&failed.usage);
+                    let cost = b.price.failure_cost_usd_micros(req, &failed.usage);
                     failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
                     assert!(
                         failed.usage.cost_usd_micros >= cost,
