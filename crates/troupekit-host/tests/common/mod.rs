@@ -163,11 +163,38 @@ pub fn stack(model: FnModel, tools: ToolRegistry) -> Stack {
 /// `InMemCheckpoints::with_history()` for branch writes and forks.
 /// Returns the stack.
 pub fn stack_on(model: FnModel, tools: ToolRegistry, checkpoints: InMemCheckpoints) -> Stack {
+    build(
+        model,
+        tools,
+        checkpoints,
+        Arc::new(troupekit_agent::InMemoryLedger::default()),
+    )
+}
+
+/// Builds a stack as `stack` does, recording usage in `ledger`.
+/// Returns the stack.
+pub fn stack_with_ledger(
+    model: FnModel,
+    tools: ToolRegistry,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> Stack {
+    build(model, tools, InMemCheckpoints::default(), ledger)
+}
+
+/// Builds a stack over `checkpoints` that records usage in `ledger`.
+/// Returns the stack.
+fn build(
+    model: FnModel,
+    tools: ToolRegistry,
+    checkpoints: InMemCheckpoints,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> Stack {
     let model = Arc::new(model);
     let clock = Arc::new(FixedClock::new(1_000_000));
     let events = Arc::new(EventLog::default());
     let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
     agent.events = events.clone();
+    agent.ledger = ledger;
     agent.clock = clock.clone();
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",

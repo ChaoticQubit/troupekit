@@ -462,6 +462,14 @@ pub struct GraphRun {
     gone: Vec<RunId>,
     #[serde(skip)]
     made: Vec<RunId>,
+    #[serde(default, skip_serializing_if = "no_tries")]
+    owed_tries: u32,
+}
+
+/// Whether no settle try is owed, so a checkpoint without owed spend
+/// keeps the 0.4.0 shape. Input: the try count.
+fn no_tries(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Per-node tool registries of agent nodes with delegates, by node id.
@@ -537,6 +545,7 @@ impl GraphRun {
             status: GraphStatus::Queued,
             usage: Usage::default(),
             retries: 0,
+            owed_tries: 0,
             seq: 0,
             steps: 0,
             time_limit_ms: None,
@@ -841,6 +850,22 @@ impl GraphRun {
         })
     }
 
+    /// Returns how many tries in a row to record an owed cost have failed
+    /// since the run finished; 0 once nothing is owed. A host backs off
+    /// on it. Saved in the checkpoint.
+    pub fn owed_tries(&self) -> u32 {
+        self.owed_tries
+    }
+
+    /// Returns true while an agent node holds a call cost the ledger has
+    /// not taken: the next `step` records it first, even on a failed run,
+    /// so a host keeps the job queued until it does.
+    pub fn owes(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
+    }
+
     /// Returns the step number: how many durable changes the run has had.
     /// It is the step of the next checkpoint.
     /// Starts at 0.
@@ -871,6 +896,7 @@ impl GraphRun {
         self.unread_kept = false;
         self.gone.clear();
         self.made.clear();
+        self.owed_tries = 0;
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -1630,6 +1656,10 @@ impl GraphRun {
         io: &dyn GraphIo,
         store: Option<&dyn CheckpointStore>,
     ) -> Result<GraphOutcome, GraphError> {
+        let finished = !matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
+        if finished && self.settle_owed(io).await {
+            self.steps += 1;
+        }
         match &self.status {
             GraphStatus::Done => return Ok(GraphOutcome::Done(self.state.clone())),
             GraphStatus::Failed { error } => return Ok(GraphOutcome::Failed(error.clone())),
@@ -1740,6 +1770,29 @@ impl GraphRun {
         if let Some(r) = self.reserve.as_mut().filter(|r| r.step == next) {
             r.step += 1;
         }
+    }
+
+    /// Records what the agent nodes of a finished run still owe, so a
+    /// resumed run that failed or waits charges every call it made.
+    /// Output: true when a node owed a cost, so the caller saves the run
+    /// even when only some keys took it; a ledger that still fails keeps
+    /// the rest owed for the next resume.
+    async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
+        let mut tried = false;
+        for branch in &mut self.branches {
+            if let At::Agent { run, .. } = &mut branch.at {
+                if run.owes() {
+                    let _still_owed = run.settle_owed(io.agent()).await;
+                    tried = true;
+                }
+            }
+        }
+        self.owed_tries = if self.owes() {
+            self.owed_tries.saturating_add(1)
+        } else {
+            0
+        };
+        tried
     }
 
     fn queue(&mut self) {

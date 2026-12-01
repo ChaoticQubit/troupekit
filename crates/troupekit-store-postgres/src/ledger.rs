@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio_postgres::{IsolationLevel, Transaction};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::store::UsageLedger;
+use troupekit_core::store::{Hold, UsageLedger};
 
 /// How many expired holds one `try_hold` deletes at most. It deletes them
 /// after taking its key locks and skips rows another transaction holds, so
@@ -122,8 +122,8 @@ impl PgStore {
     /// distinct key until `release_hold`, `settle_hold` or `hold_ms`
     /// passes. Every host sees it at once, so no two hosts pass a cap.
     /// Output: `Ok(Ok(id))` when held, `Ok(Err(i))` with the index of the
-    /// first cap it would cross, which map onto `Hold::Held` and
-    /// `Hold::Crossed` of the 0.4 ledger trait.
+    /// first cap it would cross; `UsageLedger::hold` returns them as
+    /// `Hold::Held` and `Hold::Crossed`.
     pub async fn try_hold(
         &self,
         caps: &[(&str, u64)],
@@ -273,6 +273,27 @@ impl UsageLedger for PgStore {
             .await?;
         add_usage(&tx, self.schema(), key, usage).await?;
         tx.commit().await.map_err(pg)
+    }
+
+    /// Holds `amount` in the database through `try_hold`, so every host
+    /// that shares the schema sees the hold before its own cap check.
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        let hold = match self.try_hold(caps, amount).await? {
+            Ok(id) => Hold::Held(id),
+            Err(at) => {
+                assert!(at < caps.len(), "the crossed cap is one of the caps");
+                Hold::Crossed(at)
+            }
+        };
+        Ok(hold)
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        self.held_total(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.release_hold(id).await
     }
 }
 

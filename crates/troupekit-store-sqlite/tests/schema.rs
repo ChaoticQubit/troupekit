@@ -134,7 +134,7 @@ fn v1_rows(path: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn v1_file_migrates_to_v2_and_keeps_rows() {
+async fn v1_file_migrates_to_v3_and_keeps_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.db");
     write_v1_file(&path);
@@ -273,6 +273,71 @@ async fn v2_store_file_migrates_and_keeps_checkpoints() {
     assert_eq!(chunks, 1);
 }
 
+/// The tables `release/0.4.1` adds as its step 3, verbatim, so a file
+/// that release migrated can be built here without its code.
+const V041_STEP_3: &str = "
+CREATE TABLE usage_hold (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  expires_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX usage_hold_expiry ON usage_hold (expires_at_ms);
+
+CREATE TABLE usage_hold_key (
+  hold INTEGER NOT NULL,
+  ledger_key TEXT NOT NULL,
+  PRIMARY KEY (ledger_key, hold)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
+";
+
+#[tokio::test]
+async fn v3_file_of_0_4_1_gets_every_0_5_table_and_keeps_its_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    let run = RunId::new();
+    write_v2_file(&path, run);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V041_STEP_3).unwrap();
+        conn.execute_batch(
+            "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (1, 500, 9000000000000);
+             INSERT INTO usage_hold_key (hold, ledger_key) VALUES (1, 'team');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let store = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
+    assert_eq!(store.history(run).await.unwrap().len(), 3);
+    assert!(store.branch_writes(run, 3).await.unwrap().is_empty());
+    assert!(store.forks(run).await.unwrap().is_empty());
+    drop(store);
+    let tables = table_names(&path);
+    for table in ["branch_write", "run_fork", "usage_hold", "usage_hold_key"] {
+        assert!(tables.iter().any(|t| t == table), "{table} missing: {tables:?}");
+    }
+    let conn = Connection::open(&path).unwrap();
+    let embedder: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('vector_index') WHERE name = 'embedder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(embedder, 1);
+    let held: (i64, String) = conn
+        .query_row(
+            "SELECT h.amount, k.ledger_key FROM usage_hold h JOIN usage_hold_key k ON k.hold = h.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(held, (500, "team".to_string()));
+}
+
 #[tokio::test]
 async fn failing_step_2_leaves_version_1() {
     let dir = tempfile::tempdir().unwrap();
@@ -336,7 +401,7 @@ async fn file_reopens_at_the_same_version() {
     let tables = table_names(&path);
     drop(SqliteStore::open(&path).await.unwrap());
     assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
     assert_eq!(table_names(&path), tables);
     assert_eq!(
         tables,
@@ -358,6 +423,8 @@ async fn file_reopens_at_the_same_version() {
             "memory_entry",
             "run_fork",
             "sqlite_sequence",
+            "usage_hold",
+            "usage_hold_key",
             "usage_total",
             "vector_index"
         ]

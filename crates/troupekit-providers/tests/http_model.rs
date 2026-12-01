@@ -5,7 +5,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
-use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model};
+use troupekit_core::message::{ContentPart, MediaSource};
+use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
 use troupekit_providers::request::{CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
 use troupekit_providers::wire::{anthropic, AuthStyle, Protocol, Quirks};
@@ -230,10 +231,11 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
     assert_eq!(
         failed.usage,
         Usage {
-            input_tokens: 7,
-            output_tokens: 0,
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
             cost_usd_micros: 0
-        }
+        },
+        "a stream cut before its stop is billed the most it can cost"
     );
     let failed = model
         .stream_billed(&req, &mut |_: &Delta| {})
@@ -258,6 +260,216 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
 }
 
 #[tokio::test]
+async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: 10,
+        cost_usd_micros: 0,
+    };
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![
+            Scripted::body(200, r#"{"choices":[{"message":{"content":"par"#),
+            Scripted::body(200, vec![b' '; MAX_REPLY_BYTES + 1]),
+            Scripted::body(500, "upstream down"),
+        ],
+    );
+    let truncated = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(truncated.error.kind, ProviderErrorKind::Decode);
+    assert_eq!(truncated.usage, bound, "a truncated body was billed nothing");
+    let oversized = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(oversized.error.kind, ProviderErrorKind::Decode);
+    assert_eq!(oversized.usage, bound, "a body over the size cap was billed nothing");
+    let refused = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(refused.error.kind, ProviderErrorKind::Server);
+    assert_eq!(refused.usage, Usage::default(), "a refused call is never billed");
+
+    let cut_mid_text = concat!(
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+    );
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(cut_mid_text, 16)]);
+    let cut = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(cut.error.kind, ProviderErrorKind::Network);
+    assert_eq!(cut.usage, bound, "a stream cut mid-reply was billed nothing");
+}
+
+#[tokio::test]
+async fn an_accepted_unary_reply_with_usage_but_no_stop_bills_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let no_stop = r#"{"candidates":[{"content":{"parts":[{"text":"par"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#;
+    let (model, _) = scripted_model(Protocol::Gemini, vec![Scripted::body(200, no_stop)]);
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
+            cost_usd_micros: 0
+        },
+        "a reply with no stop was billed only its partial counts"
+    );
+}
+
+#[tokio::test]
+async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
+    let overloaded = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+    );
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![
+        Scripted::chunked(overloaded, 16),
+        Scripted::body(200, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+    ]);
+    let req = CompletionRequest::user("hi", 10);
+    let streamed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(streamed.error.kind, ProviderErrorKind::Server);
+    assert_eq!(
+        streamed.usage,
+        Usage {
+            input_tokens: 7,
+            output_tokens: 0,
+            cost_usd_micros: 0
+        },
+        "a declared error was billed as a cut-off reply"
+    );
+    let unary = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(unary.error.kind, ProviderErrorKind::Server);
+    assert_eq!(unary.usage, Usage::default());
+}
+
+/// A transport whose accepted stream sends `first` and then fails its
+/// next chunk with `kind`, as the bindings' host sink does at its reply
+/// cap.
+struct FailsMidStream {
+    first: &'static str,
+    kind: HttpErrorKind,
+}
+
+/// The body of `FailsMidStream`: one chunk, then the error.
+struct FailingBody {
+    first: Option<Vec<u8>>,
+    kind: HttpErrorKind,
+}
+
+#[async_trait::async_trait]
+impl troupekit_providers::transport::Body for FailingBody {
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        match self.first.take() {
+            Some(bytes) => Ok(Some(bytes)),
+            None => Err(HttpError::new(self.kind, "reply is over the reply cap")),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl troupekit_providers::transport::Transport for FailsMidStream {
+    async fn send(
+        &self,
+        request: troupekit_providers::transport::HttpRequest,
+    ) -> Result<troupekit_providers::transport::HttpResponse, HttpError> {
+        Ok(troupekit_providers::transport::HttpResponse {
+            status: 200,
+            url: request.url,
+            headers: Vec::new(),
+            body: Box::new(FailingBody {
+                first: Some(self.first.as_bytes().to_vec()),
+                kind: self.kind,
+            }),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
+    let started = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: 10,
+        cost_usd_micros: 0,
+    };
+    for kind in [
+        HttpErrorKind::Rejected,
+        HttpErrorKind::Invalid,
+        HttpErrorKind::Blocked,
+        HttpErrorKind::Network,
+        HttpErrorKind::Timeout,
+    ] {
+        let endpoint = Endpoint {
+            protocol: Protocol::Anthropic,
+            base_url: "https://h.test".into(),
+            auth: AuthStyle::Bearer,
+            quirks: Quirks::default(),
+        };
+        let model = HttpModel::new(
+            "vendor/m-1",
+            "m-1",
+            endpoint,
+            test_key(),
+            Arc::new(FailsMidStream {
+                first: started,
+                kind,
+            }),
+        )
+        .unwrap();
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failed.usage, bound,
+            "{kind:?} on an accepted stream was billed as an error the provider declared"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_unary_error_the_provider_declares_bills_the_usage_it_reported() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::Anthropic,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"usage":{"input_tokens":7,"output_tokens":2}}"#,
+            ProviderErrorKind::Server,
+        ),
+        (
+            Protocol::OpenAi,
+            r#"{"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+        (
+            Protocol::Gemini,
+            r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"},"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
+            ProviderErrorKind::RateLimited,
+        ),
+    ];
+    for (protocol, body, kind) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body)]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(failed.error.kind, kind, "{protocol:?}");
+        assert_eq!(
+            failed.usage,
+            Usage {
+                input_tokens: 7,
+                output_tokens: 2,
+                cost_usd_micros: 0
+            },
+            "{protocol:?}: a declared error dropped the usage it reported"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejects_invalid_or_mismatched_requests_before_sending() {
     let (model, transport) = scripted_model(Protocol::OpenAi, vec![]);
     let mut req = CompletionRequest::user("hi", 0);
@@ -278,6 +490,25 @@ async fn rejects_invalid_or_mismatched_requests_before_sending() {
         ProviderErrorKind::Network
     );
     assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_gemini_request_with_a_video_url_is_refused_before_sending() {
+    let (model, transport) = scripted_model(Protocol::Gemini, vec![]);
+    let mut req = CompletionRequest::user("describe it", 10);
+    req.messages[0].parts.push(ContentPart::Image {
+        media_type: "video/mp4".into(),
+        source: MediaSource::Url {
+            url: "gs://bucket/clip.mp4".into(),
+        },
+    });
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::BadRequest);
+    assert_eq!(failed.usage, Usage::default());
+    assert!(
+        transport.sent().is_empty(),
+        "a video billed past its 4096-token allowance was sent"
+    );
 }
 
 #[tokio::test]

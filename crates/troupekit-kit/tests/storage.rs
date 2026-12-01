@@ -183,3 +183,94 @@ async fn resume_applies_the_stricter_current_limits() {
         "{resumed:?}"
     );
 }
+
+#[cfg(feature = "sqlite")]
+struct GatedModel {
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "sqlite")]
+#[async_trait::async_trait]
+impl troupekit_providers::Model for GatedModel {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(
+        &self,
+        _req: &troupekit_providers::CompletionRequest,
+    ) -> Result<troupekit_providers::CompletionResponse, troupekit_core::error::ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_one();
+        let _open = self.gate.acquire().await.unwrap();
+        troupekit_graph::testing::text_reply("paid", 1)
+    }
+
+    async fn stream(
+        &self,
+        req: &troupekit_providers::CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d troupekit_providers::Delta) + Send),
+    ) -> Result<troupekit_providers::CompletionResponse, troupekit_core::error::ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn two_store_handles_cannot_both_spend_the_last_room() {
+    use std::sync::Arc;
+    use troupekit_core::store::UsageLedger;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.db");
+    let model = Arc::new(GatedModel {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let price = troupekit_providers::Price {
+        output_usd_micros_per_mtok: 1_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:9".into(),
+            max_usd_micros: 1_500,
+        }),
+        ..Default::default()
+    };
+    let agent = |ledger: Arc<dyn UsageLedger>| {
+        troupekit::Agent::new("payer")
+            .instructions("Answer.")
+            .model("fake/m")
+            .model_client(model.clone())
+            .price(price)
+            .max_tokens(1_000)
+            .retries(0)
+            .limits(limits.clone())
+            .ledger(ledger)
+    };
+    let first_store = troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap();
+    let second_store = troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap();
+    let first = agent(Arc::new(first_store)).build().await.unwrap();
+    let second = agent(Arc::new(second_store.clone())).build().await.unwrap();
+    let running = first.run("hi");
+    tokio::pin!(running);
+    tokio::select! {
+        done = &mut running => panic!("the first run ended with the gate shut: {done:?}"),
+        () = model.entered.notified() => {}
+    }
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), second.run("hi"))
+        .await
+        .expect("the second run reached the model: the first run's hold was not seen");
+    assert!(
+        matches!(refused, Err(troupekit::KitError::Paused { .. })),
+        "{refused:?}"
+    );
+    model.gate.add_permits(1);
+    assert_eq!(running.await.unwrap(), "paid");
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let spent = second_store.period_total("user:9").await.unwrap();
+    assert!(spent > 0 && spent <= 1_000, "one call billed within its estimate: {spent}");
+}
