@@ -351,3 +351,24 @@ async fn a_failed_call_that_reached_the_vendor_is_recorded_with_its_error() {
     );
     assert_eq!(rows[0].usage.input_tokens, 10);
 }
+
+#[tokio::test]
+async fn the_record_asks_the_model_to_keep_reasoning() {
+    let s = setup(vec![text("done"), text("done")], PRICE);
+    let mut io = s.io;
+    io.interactions = Some(Arc::new(InMemInteractions::default()));
+    for extra in ["", RECORD_ON] {
+        let mut run = AgentRun::new(&persona(extra), ask(), Limits::default(), &io)
+            .await
+            .unwrap();
+        run_to_end(&mut run, &io).await;
+    }
+    let seen = s.model.seen();
+    assert_eq!(
+        seen.iter().map(|r| r.keep_reasoning).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert!(seen
+        .iter()
+        .all(|r| r.cache_scope.as_deref() == Some("coach")));
+}

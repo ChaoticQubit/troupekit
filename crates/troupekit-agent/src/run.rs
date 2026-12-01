@@ -698,6 +698,7 @@ impl AgentRun {
             output_schema: self.spec.output.clone(),
             cache: None,
             cache_scope: Some(self.spec.persona.clone()),
+            keep_reasoning: self.spec.record.is_some(),
         }
     }
 

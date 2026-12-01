@@ -55,6 +55,8 @@ pub struct CompletionRequest {
     pub cache: Option<CacheMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_reasoning: bool,
 }
 
 impl CompletionRequest {
@@ -72,6 +74,7 @@ impl CompletionRequest {
             output_schema: None,
             cache: None,
             cache_scope: None,
+            keep_reasoning: false,
         }
     }
 

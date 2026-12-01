@@ -72,6 +72,7 @@ pub fn rich_request() -> CompletionRequest {
         output_schema: Some(json!({"type":"object","properties":{"plan":{"type":"string"}}})),
         cache: None,
         cache_scope: None,
+        keep_reasoning: false,
     }
 }
 

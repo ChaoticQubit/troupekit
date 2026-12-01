@@ -70,6 +70,9 @@ pub fn encode(
         push_turn(&mut contents, role, "parts", parts);
     }
     let mut config = json!({"maxOutputTokens": req.max_tokens});
+    if req.keep_reasoning {
+        config["thinkingConfig"] = json!({"includeThoughts": true});
+    }
     if let (true, Some(t)) = (quirks.temperature, req.temperature) {
         config["temperature"] = json!(t);
     }

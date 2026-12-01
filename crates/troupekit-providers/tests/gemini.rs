@@ -168,3 +168,16 @@ fn thought_parts_become_one_reasoning_part_and_are_never_sent_back() {
     .unwrap();
     assert_eq!(body["contents"][1]["parts"], json!([{"text": "Run."}]));
 }
+
+#[test]
+fn thought_summaries_are_asked_for_only_when_reasoning_is_kept() {
+    let mut req = rich_request();
+    let off = encode(Protocol::Gemini, &Quirks::default(), "m", &req, false).unwrap();
+    assert!(off["generationConfig"].get("thinkingConfig").is_none());
+    req.keep_reasoning = true;
+    let on = encode(Protocol::Gemini, &Quirks::default(), "m", &req, false).unwrap();
+    assert_eq!(
+        on["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true})
+    );
+}
