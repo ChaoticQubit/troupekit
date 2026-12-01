@@ -479,3 +479,61 @@ async fn dangling_symlink_path_is_a_store_error() {
     let err = SqliteStore::open(&path).await.unwrap_err();
     assert!(matches!(&err, CoreError::Store(_)), "{err:?}");
 }
+
+/// A run id 0.4 made with `RunId::new` (UUID v7), and one it derived from
+/// that run with key `f:0` (UUID v8), as the text 0.4 stored.
+const RUN_0_4: &str = "019ad2b4-7c1e-7a3f-9b2d-4e5f60718293";
+const CHILD_0_4: &str = "4d6f7688-0d51-859e-b599-45eafe638f76";
+
+/// Writes a store at `path` in the 0.4.0 layout (schema version 2) with
+/// run ids as 0.4 wrote them: two checkpoints of `RUN_0_4`, one of
+/// `CHILD_0_4` and a pending job for each. The id text is literal, never
+/// made by this build. Input: a path that does not exist yet.
+fn write_0_4_file(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(V1_DDL).unwrap();
+    conn.execute_batch(V2_DDL).unwrap();
+    for (run, step) in [(RUN_0_4, 0i64), (RUN_0_4, 1), (CHILD_0_4, 0)] {
+        let state = serde_json::to_vec(&json!({"run_id": run, "step": step})).unwrap();
+        conn.execute(
+            "INSERT INTO checkpoint (run_id, step, state_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![run, step, state],
+        )
+        .unwrap();
+    }
+    for (run, due) in [(RUN_0_4, 10i64), (CHILD_0_4, 20)] {
+        conn.execute(
+            "INSERT INTO job (run_id, state, claim_at_ms, attempts) VALUES (?1, 'pending', ?2, 0)",
+            rusqlite::params![run, due],
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "user_version", 2).unwrap();
+}
+
+#[tokio::test]
+async fn run_ids_written_by_0_4_still_parse() {
+    use troupekit_core::store::JobQueue;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v0_4.db");
+    write_0_4_file(&path);
+    let store = SqliteStore::open(&path).await.unwrap();
+    let run: RunId = RUN_0_4.parse().unwrap();
+    let child: RunId = CHILD_0_4.parse().unwrap();
+    assert_eq!(run.to_string(), RUN_0_4);
+    assert_eq!(child.to_string(), CHILD_0_4);
+    assert_eq!(RunId::derived(run, "f:0"), child, "derived ids match 0.4");
+    let history = store.history(run).await.unwrap();
+    assert_eq!(history.iter().map(|cp| cp.step).collect::<Vec<_>>(), [0, 1]);
+    assert!(history.iter().all(|cp| cp.run_id == run));
+    let state_id: RunId = serde_json::from_value(history[1].state["run_id"].clone()).unwrap();
+    assert_eq!(state_id, run);
+    let latest = store.latest(child).await.unwrap().unwrap();
+    assert_eq!((latest.run_id, latest.step), (child, 0));
+    let leases = store.claim_due(10, 500).await.unwrap();
+    let mut claimed: Vec<String> = leases.iter().map(|l| l.run_id.to_string()).collect();
+    claimed.sort();
+    let mut expected = vec![RUN_0_4.to_string(), CHILD_0_4.to_string()];
+    expected.sort();
+    assert_eq!(claimed, expected);
+}

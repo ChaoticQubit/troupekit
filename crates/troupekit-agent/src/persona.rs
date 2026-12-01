@@ -399,7 +399,7 @@ impl SavedTrace {
 /// the I/O reason; callers step untraced on an error.
 pub fn open_trace(spec: &TraceSpec, name: &str, run_id: RunId) -> Result<Tracer, String> {
     let path = spec.file().map_or_else(
-        || default_trace_path(name, run_id.0.as_u128() as u64),
+        || default_trace_path(name, u128::from_be_bytes(run_id.to_bytes()) as u64),
         std::path::PathBuf::from,
     );
     let options = JsonlOptions::default().with_append(true);
