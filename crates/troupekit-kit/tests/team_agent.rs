@@ -431,6 +431,21 @@ async fn handoffs_in_one_line() {
 }
 
 #[tokio::test]
+async fn stream_refuses_a_team_agent_instead_of_running_its_leader_alone() {
+    let tech = Arc::new(AtomicUsize::new(0));
+    let lead = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", counted_echo(lead.clone()))
+        .manages([team_agent("tech", counted_echo(tech.clone()))])
+        .build()
+        .await
+        .unwrap();
+    let err = built.stream("Fix my network").await.unwrap_err();
+    assert!(team_config(err).contains("team agent"));
+    assert_eq!(lead.load(Ordering::SeqCst), 0, "the leader never ran alone");
+    assert_eq!(tech.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn manages_runs_hierarchical_crew() {
     let tech = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(InMemCheckpoints::with_history());
