@@ -3,7 +3,9 @@
 //! Run from the repo root with `TROUPEKIT_MODEL=vendor/model
 //! TROUPEKIT_API_KEY=... cargo run -p troupekit --example crew_report --
 //! "the history of the bicycle"`. The store file is `TROUPEKIT_DB`, by
-//! default `troupekit-crew.db` in the temp folder.
+//! default `troupekit-crew.db` in the temp folder. The whole run is capped
+//! at 0.03 USD, sized for a small model such as claude-haiku-5-5; a model
+//! whose next call could pass that cap pauses the run before the call.
 
 #[path = "teams/flows.rs"]
 mod flows;
