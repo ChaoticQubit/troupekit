@@ -1,6 +1,9 @@
 use super::{input_state, BuiltGraph, Graph, GraphReport};
-use crate::built::{detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
+use crate::built::{
+    detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW,
+};
 use crate::error::KitError;
+use crate::trace::{close_root, in_trace, open_root};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -11,6 +14,7 @@ use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::CheckpointStore;
 use troupekit_graph::{Conditions, GraphIo};
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
+use troupekit_trace::Trace;
 
 impl Graph {
     /// Sends every event of the graph and of its agent nodes to `sink`.
@@ -60,7 +64,13 @@ impl BuiltGraph {
     /// is `Pending`.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
-        let deadline_ms = self.inner.io.agent.clock().now_ms().saturating_add(budget_ms);
+        let deadline_ms = self
+            .inner
+            .io
+            .agent
+            .clock()
+            .now_ms()
+            .saturating_add(budget_ms);
         let run = self.load(run_id).await?;
         let store = self.durable("resume_for")?;
         let graph = self.clone();
@@ -160,19 +170,40 @@ impl BuiltGraph {
                 queue: queue.clone(),
             },
         };
+        let traced = inner.trace.clone();
+        let mut span = open_root(
+            traced.as_ref(),
+            Trace::Graphs,
+            "graph.run",
+            inner.workflow.name.as_str(),
+        );
         let state = input_state(&input.into());
-        let mut run =
-            GraphRun::new(inner.workflow.clone(), state, inner.limits.clone(), &io).await?;
-        let run_id = run.run_id();
-        let store: Arc<dyn CheckpointStore> = match &inner.store {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
+        let setup = async {
+            let run =
+                GraphRun::new(inner.workflow.clone(), state, inner.limits.clone(), &io).await?;
+            let store: Arc<dyn CheckpointStore> = match &inner.store {
+                Some(store) => store.clone(),
+                None => Arc::new(InMemCheckpoints::default()),
+            };
+            store.save(run.checkpoint()).await?;
+            Ok::<_, KitError>((run, store))
         };
-        store.save(run.checkpoint()).await?;
+        let (mut run, store) = match in_trace(traced.clone(), span.instrument(setup)).await {
+            Ok(ready) => ready,
+            Err(err) => {
+                span.fail("run did not start");
+                return Err(err);
+            }
+        };
+        let run_id = run.run_id();
+        span.record("run_id", run_id.to_string());
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { graph.finish(&io, &mut run, store.as_ref(), &stop).await };
+        let task = in_trace(traced, async move {
+            let work = graph.finish(&io, &mut run, store.as_ref(), &stop);
+            close_root(span, work).await
+        });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

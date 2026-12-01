@@ -272,3 +272,79 @@ async fn trace_path_is_reported() {
     let report = graph.run_with("hi").await.unwrap();
     assert_eq!(report.trace_path(), Some(dir_graph.as_path()));
 }
+
+fn root<'a>(records: &'a [Value], name: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|r| r["t"] == "start" && r["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} root span"))
+}
+
+#[tokio::test]
+async fn streamed_agent_run_writes_its_spans() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("hi").await.unwrap();
+    let outcome = stream.finish().await.unwrap();
+    drop(stream);
+    drop(built);
+    let records = records(&sink.lines());
+    let run = root(&records, "agent.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["fields"]["run_id"], outcome.run_id().to_string());
+    assert!(names(&records, "start").contains(&"model.call".to_owned()));
+}
+
+#[tokio::test]
+async fn streamed_run_that_fails_to_start_writes_a_failed_root_span() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let no_input: Vec<troupekit_core::message::Message> = Vec::new();
+    assert!(built.stream(no_input).await.is_err());
+    drop(built);
+    let records = records(&sink.lines());
+    let run = root(&records, "agent.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["ok"], false);
+}
+
+#[tokio::test]
+async fn streamed_graph_run_writes_its_spans() {
+    let sink = Arc::new(MemorySink::default());
+    let built = Graph::new("pipe")
+        .agent("first", echo("first"))
+        .agent("second", echo("second"))
+        .edge("first", "second")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("hi").await.unwrap();
+    stream.finish().await.unwrap();
+    drop(stream);
+    drop(built);
+    let records = records(&sink.lines());
+    assert_eq!(root(&records, "graph.run")["parent"], 0);
+    let starts = names(&records, "start");
+    assert!(starts.contains(&"graph.step".to_owned()));
+    assert!(starts.contains(&"model.call".to_owned()));
+}
