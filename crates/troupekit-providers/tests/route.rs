@@ -1554,6 +1554,23 @@ async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_pri
 }
 
 #[tokio::test]
+async fn a_cheaper_long_context_rate_never_bills_below_the_replys_own_cost() {
+    let declared = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 15,
+            input_usd_micros_per_mtok: 0,
+            output_usd_micros_per_mtok: 0,
+        }),
+        ..price(1_000_000, 2_000_000)
+    };
+    let (model, ledger) = declared_cloud("", retried_at(price(1, 1)), declared);
+    let (reply, spent) = model.complete_split(&req()).await.unwrap();
+    assert_eq!(reply.usage.cost_usd_micros, 30, "the reply alone stays below the long-context threshold");
+    assert_eq!(spent.cost_usd_micros, 0);
+    assert_eq!(ledger.costs(), [30], "the bill is never below the reply's own cost");
+}
+
+#[tokio::test]
 async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tries() {
     let declared = Price {
         long_context: Some(LongContextPrice {

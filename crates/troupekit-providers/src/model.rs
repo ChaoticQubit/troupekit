@@ -88,7 +88,8 @@ pub trait Model: Send + Sync {
     /// failed tries made before the reply, so a caller can return the
     /// reply's own usage and still bill the sum. Output: the reply and
     /// `spent`, or the failed call billed with every try. Default:
-    /// `complete_billed` with zero `spent`; a model that retries overrides it.
+    /// `complete_billed` with zero `spent`; a model that retries overrides
+    /// it, and a wrapper over a model that may retry forwards it.
     async fn complete_split(
         &self,
         req: &CompletionRequest,

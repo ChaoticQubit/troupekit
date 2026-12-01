@@ -213,10 +213,9 @@ impl RoutedModelBuilder {
 /// A `Model` that routes each request by a `RoutePolicy`: it plans the
 /// eligible targets with `decide` and tries them in order. A private
 /// request never reaches a remote target, even when every local one fails.
-/// Unlike `RetryModel` and `FallbackModel`, a plain `complete` or `stream`
-/// returns the billed sum: the reply's usage plus every failed try and
-/// target before it, the same usage `complete_billed` returns and the
-/// ledger records, since a target's reply already carries its retries.
+/// A plain `complete` or `stream` returns the reply's own usage, priced
+/// at its target; `complete_billed` and the ledger keep the sum with every
+/// failed try and target before it, and `complete_split` returns both.
 #[derive(Clone)]
 pub struct RoutedModel {
     shared: Arc<Shared>,
@@ -769,6 +768,10 @@ impl RoutedModel {
             );
             let cost = b.price.reply_cost_usd_micros(&own);
             own.usage.cost_usd_micros = own.usage.cost_usd_micros.max(cost);
+            billed.usage.cost_usd_micros = billed
+                .usage
+                .cost_usd_micros
+                .max(own.usage.cost_usd_micros);
         }
         if remote {
             shared.passive.record_remote(false);
@@ -777,11 +780,11 @@ impl RoutedModel {
             }
             self.charge(billed.usage, held).await;
         }
-        let rest = billed
-            .usage
-            .cost_usd_micros
-            .checked_sub(own.usage.cost_usd_micros);
-        let rest = rest.expect("the billed sum is never below the reply's own cost");
+        assert!(
+            billed.usage.cost_usd_micros >= own.usage.cost_usd_micros,
+            "the billed sum is never below the reply's own cost"
+        );
+        let rest = billed.usage.cost_usd_micros - own.usage.cost_usd_micros;
         let spent = Usage {
             cost_usd_micros: rest,
             ..spent
