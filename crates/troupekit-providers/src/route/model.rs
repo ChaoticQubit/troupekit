@@ -531,7 +531,7 @@ impl RoutedModel {
             let _admit = shared.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
             let worst = Usage {
-                input_tokens: estimate_prompt_tokens(req),
+                input_tokens: req.max_input_tokens(),
                 output_tokens: u64::from(req.max_tokens),
                 cost_usd_micros: 0,
             };

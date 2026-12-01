@@ -51,11 +51,12 @@ impl CompletionRequest {
         }
     }
 
-    /// The most input tokens this request can be billed for: one token per
-    /// byte of the system text and of the JSON of the messages, tool specs
-    /// and output schema, since a token covers at least one byte, plus
-    /// `IMAGE_URL_TOKENS` per image sent by URL and
-    /// `REQUEST_OVERHEAD_TOKENS`. Output: the token count.
+    /// An upper estimate of the input tokens this request is billed for:
+    /// one token per byte of the system text and of the JSON of the
+    /// messages, tool specs and output schema, since a token covers at
+    /// least one byte, plus the fixed allowances `IMAGE_URL_TOKENS` per
+    /// image sent by URL and `REQUEST_OVERHEAD_TOKENS`. Search results a
+    /// hosted search adds are not counted. Output: the token count.
     pub fn max_input_tokens(&self) -> u64 {
         let bytes = self.system.as_ref().map_or(0, String::len)
             + json_len(&self.messages)

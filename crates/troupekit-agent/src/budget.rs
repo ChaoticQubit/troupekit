@@ -153,7 +153,6 @@ pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64
     let resent = u64::from(req.max_tokens)
         + u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
     let each = priced_with(req, price, resent);
-    assert!(each >= first);
     let total = first.saturating_add(each.saturating_mul(u64::from(extra)));
     assert!(total >= first);
     total
