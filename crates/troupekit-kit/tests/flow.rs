@@ -324,7 +324,7 @@ async fn question_node_routes_on_answer() {
 }
 
 #[tokio::test]
-async fn answer_needs_kept_checkpoints() {
+async fn answer_works_with_memory_storage() {
     let built = Graph::new("gate")
         .step("clean", trim_input)
         .approval("ok", "Ship it?")
@@ -335,11 +335,12 @@ async fn answer_needs_kept_checkpoints() {
         .await
         .unwrap();
     let run = paused(built.run_with("hi").await.unwrap_err());
-    let err = built
-        .answer(run, "ok", serde_json::json!(true))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, troupekit::KitError::Config { .. }), "{err}");
+    assert_eq!(
+        built.answer(run, "ok", serde_json::json!(true)).await.unwrap(),
+        serde_json::json!("HI")
+    );
+    let other = built.answer(troupekit_core::ids::RunId::new(), "ok", serde_json::json!(true)).await;
+    assert!(matches!(other, Err(troupekit::KitError::Config { .. })), "{other:?}");
 }
 
 /// Lowercases the cleaned text.
@@ -589,4 +590,275 @@ async fn question_without_routes_and_reserved_ids_fail_build() {
         err.to_string().contains("kept for generated nodes"),
         "{err}"
     );
+}
+
+/// Labels the cleaned text `long` above five characters, else `short`.
+#[tool]
+fn size_label(clean: String) -> String {
+    if clean.chars().count() > 5 { "long" } else { "short" }.to_string()
+}
+
+/// Answers the long route with the label it was given.
+#[tool]
+fn long_route(size: String) -> String {
+    format!("long route for {size}")
+}
+
+/// Answers the short route with the label it was given.
+#[tool]
+fn short_route(size: String) -> String {
+    format!("short route for {size}")
+}
+
+#[tokio::test]
+async fn switch_on_node_output() {
+    let built = Graph::new("sized")
+        .step("clean", trim_input)
+        .step("size", size_label)
+        .step("long", long_route)
+        .step("short", short_route)
+        .edge("clean", "size")
+        .edge("size", "pick")
+        .switch("pick", "size", [("long", "long"), ("short", "short")])
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("  hello world ").await.unwrap(), serde_json::json!("long route for long"));
+    assert_eq!(built.run("hi").await.unwrap(), serde_json::json!("short route for short"));
+    let err = Graph::new("bad")
+        .step("clean", trim_input)
+        .step("size", size_label)
+        .step("long", long_route)
+        .edge("clean", "size")
+        .edge("size", "pick")
+        .switch("pick", "size", [("long", "long")])
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("at least two routes"), "{err}");
+}
+
+static ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Logs `first` and passes the text on.
+#[tool]
+fn first_leg(clean: String) -> String {
+    ORDER.lock().unwrap().push("first");
+    clean
+}
+
+/// Logs `second` and passes the text on.
+#[tool]
+fn second_leg(first: String) -> String {
+    ORDER.lock().unwrap().push("second");
+    first
+}
+
+/// Logs `late` and passes the text on.
+#[tool]
+fn late_leg(clean: String) -> String {
+    ORDER.lock().unwrap().push("late");
+    clean
+}
+
+/// Joins the two branch outputs.
+#[tool]
+fn legs_joined(second: String, late: String) -> String {
+    format!("{second}+{late}")
+}
+
+#[tokio::test]
+async fn deferred_node_runs_last() {
+    let built = Graph::new("defer")
+        .step("clean", trim_input)
+        .step("first", first_leg)
+        .step("second", second_leg)
+        .step("late", late_leg)
+        .step("glued", legs_joined)
+        .parallel("clean", ["first", "late"])
+        .edge("first", "second")
+        .join("both", ["second", "late"])
+        .edge("both", "glued")
+        .defer("late")
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("x").await.unwrap(), serde_json::json!("x+x"));
+    assert_eq!(*ORDER.lock().unwrap(), ["first", "second", "late"]);
+    let err = Graph::new("bad").step("clean", trim_input).defer("nope").build().await.unwrap_err();
+    assert!(err.to_string().contains("not an agent or step node"), "{err}");
+}
+
+/// Builds scratch text from the cleaned input.
+#[tool]
+fn scratch_note(clean: String) -> String {
+    format!("note:{clean}")
+}
+
+/// Uppercases the scratch note.
+#[tool]
+fn upper_scratch(scratch: String) -> String {
+    scratch.to_uppercase()
+}
+
+#[tokio::test]
+async fn untracked_key_not_in_checkpoint() {
+    let built = Graph::new("scratch")
+        .step("clean", trim_input)
+        .step("scratch", scratch_note)
+        .step("upper", upper_scratch)
+        .edge("clean", "scratch")
+        .edge("scratch", "upper")
+        .untracked("scratch")
+        .build()
+        .await
+        .unwrap();
+    let report = built.run_with(" hi ").await.unwrap();
+    assert_eq!(report.output(), &serde_json::json!("NOTE:HI"));
+    let history = built.history(report.run_id()).await.unwrap();
+    assert!(history.len() > 2, "{}", history.len());
+    for cp in &history {
+        let run = troupekit_graph::GraphRun::from_checkpoint(cp).unwrap();
+        let kept = run.state().get("scratch").filter(|v| !v.is_null());
+        assert!(kept.is_none(), "step {} kept the untracked key: {kept:?}", cp.step);
+        assert!(!cp.state.to_string().contains("note:hi"), "step {} holds the text", cp.step);
+    }
+}
+
+/// Answers the long path with the text the goto agent was fed.
+#[tool]
+fn long_path(clean: String) -> String {
+    format!("long:{clean}")
+}
+
+/// Answers the short path with the text the goto agent was fed.
+#[tool]
+fn short_path(clean: String) -> String {
+    format!("short:{clean}")
+}
+
+/// A router agent whose model picks `long_path` for input with a space,
+/// else `short_path`, as the goto reply object.
+fn router() -> Agent {
+    let model = troupekit_graph::testing::FnModel::new("fake/m", |req| {
+        let asked = req.messages.last().map(|m| m.text_content()).unwrap_or_default();
+        let next = if asked.contains("hello world") { "long_path" } else { "short_path" };
+        troupekit_graph::testing::text_reply(&format!(r#"{{"next": "{next}", "reason": "fits"}}"#), 5)
+    });
+    Agent::new("router")
+        .instructions("Pick the path.")
+        .model("fake/m")
+        .model_client(std::sync::Arc::new(model))
+}
+
+#[tokio::test]
+async fn goto_agent_picks_next_node() {
+    let built = Graph::new("routed")
+        .step("clean", trim_input)
+        .goto("route", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "route")
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run(" hello world ").await.unwrap(), serde_json::json!("long:hello world"));
+    assert_eq!(built.run("hi").await.unwrap(), serde_json::json!("short:hi"));
+    let err = Graph::new("bad")
+        .step("clean", trim_input)
+        .goto("route", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "route")
+        .edge("route", "long_path")
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("picks its next node"), "{err}");
+}
+
+/// Uppercases the subgraph input.
+#[tool]
+fn shout_input(input: String) -> String {
+    input.to_uppercase()
+}
+
+/// Adds a bang to the cleaned text.
+#[tool]
+fn bang_clean(clean: String) -> String {
+    format!("{clean}!")
+}
+
+/// Wraps the subgraph's answer in brackets.
+#[tool]
+fn wrap_loud(loud: String) -> String {
+    format!("[{loud}]")
+}
+
+/// Wraps the nested subgraph's answer in angle brackets.
+#[tool]
+fn seal_b(b: String) -> String {
+    format!("<{b}>")
+}
+
+/// The fan-out graph of `parallel_then_join_in_one_line`, unbuilt, so a
+/// test can embed it as a subgraph: answers `UPPER:count` of its input.
+fn fan() -> Graph {
+    Graph::new("fan")
+        .step("clean", trim_input)
+        .step("upper", upper_clean)
+        .step("count", count_clean)
+        .step("report", report_both)
+        .parallel("clean", ["upper", "count"])
+        .join("both", ["upper", "count"])
+        .edge("both", "report")
+}
+
+#[tokio::test]
+async fn subgraph_runs_as_one_node() {
+    let inner = Graph::new("inner").step("clean", shout_input).step("tail", bang_clean);
+    let built = Graph::new("outer")
+        .step("clean", trim_input)
+        .subgraph("loud", inner)
+        .step("done", wrap_loud)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("[HI!]"));
+    let ids: Vec<&str> = built.workflow().nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.iter().filter(|id| **id == "loud").count(), 1);
+    assert_eq!(ids.iter().filter(|id| **id == "clean").count(), 1, "the child's `clean` stays inside it");
+    assert!(!ids.contains(&"tail"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn subgraph_nests_and_repeats() {
+    let built = Graph::new("outer")
+        .subgraph("a", fan())
+        .subgraph("b", Graph::new("wrap").subgraph("inner", fan()))
+        .step("sealed", seal_b)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.run("  hi  ").await.unwrap(), serde_json::json!("<HI:2:4>"));
+}
+
+#[tokio::test]
+async fn subgraph_refuses_what_it_would_drop() {
+    let gated = Graph::new("gated")
+        .step("clean", trim_input)
+        .approval("ok", "Ship it?")
+        .step("upper", upper_clean)
+        .edge("clean", "ok")
+        .edge("ok", "upper");
+    let err = Graph::new("outer").subgraph("gate", gated).build().await.unwrap_err();
+    assert!(err.to_string().contains("subgraph `gate`"), "{err}");
+    let capped = Graph::new("capped")
+        .step("clean", trim_input)
+        .limits(troupekit_agent::Limits {
+            run: Some(5),
+            ..Default::default()
+        });
+    let err = Graph::new("outer").subgraph("cap", capped).build().await.unwrap_err();
+    assert!(err.to_string().contains("subgraph `cap`"), "{err}");
 }

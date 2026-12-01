@@ -11,7 +11,7 @@ const FORK_STEPS: u64 = 200;
 const FORKS: usize = 100;
 
 /// Latencies of one measured run: per step one branch write, then the
-/// checkpoint save that settles it, both of a 2 KiB state.
+/// checkpoint save and branch write drop that settle it, of a 2 KiB state.
 /// Each list is sorted, shortest first, and holds one entry per step.
 pub struct Measured {
     pub branch_writes: Vec<Duration>,
@@ -19,7 +19,8 @@ pub struct Measured {
 }
 
 /// Times `writes` steps at `durability` on a fresh file in a temp dir:
-/// each step does one `save_branch` and then the `save` of that step.
+/// each step does one `save_branch`, then the `save` of that step and
+/// the `drop_branch_writes` a host runs after it, timed together.
 /// Input: 1 to 1 000 000 steps and the level. Output: the sorted timings.
 pub async fn measure(writes: usize, durability: Durability) -> Measured {
     assert!((1..=WRITES_MAX).contains(&writes), "writes must be 1 to {WRITES_MAX}");
@@ -43,6 +44,7 @@ pub async fn measure(writes: usize, durability: Durability) -> Measured {
         measured.branch_writes.push(start.elapsed());
         let start = Instant::now();
         store.save(Checkpoint { run_id: run, step, state: state.clone() }).await.expect("save");
+        assert_eq!(store.drop_branch_writes(run, step + 1).await.expect("drop"), 1);
         measured.checkpoint_saves.push(start.elapsed());
     }
     measured.branch_writes.sort();

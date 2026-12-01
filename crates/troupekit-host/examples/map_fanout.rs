@@ -115,6 +115,17 @@ fn io(width: usize) -> SimpleGraphIo {
     )
 }
 
+/// Saves `run`'s checkpoint in `store`, then drops the branch writes
+/// below the lowest step the saved run still reads, as a host does.
+/// Store errors panic, as everywhere in this example.
+async fn keep(store: &InMemCheckpoints, run: &GraphRun) {
+    store.save(run.checkpoint()).await.expect("save");
+    store
+        .drop_branch_writes(run.run_id(), run.kept_writes_from())
+        .await
+        .expect("drop");
+}
+
 /// Times `runs` whole runs of `shape` at `width` items or branches, each
 /// from start to done on a fresh history store with `step_durable`, so
 /// every item or branch keeps its write. Input: width 1 to 253 (the node
@@ -142,16 +153,20 @@ pub async fn measure(shape: Shape, width: usize, runs: usize) -> Vec<Duration> {
         let mut run = GraphRun::start(flow.clone(), input.clone(), Limits::default(), &io)
             .await
             .expect("start");
-        store.save(run.checkpoint()).await.expect("save");
+        keep(&store, &run).await;
         let state = loop {
             match run.step_durable(&io, &store).await.expect("step") {
-                GraphOutcome::Continue => store.save(run.checkpoint()).await.expect("save"),
+                GraphOutcome::Continue => keep(&store, &run).await,
                 GraphOutcome::Done(state) => break state,
                 other => panic!("{shape:?} run stopped early: {other:?}"),
             }
         };
-        store.save(run.checkpoint()).await.expect("save");
+        keep(&store, &run).await;
         times.push(start.elapsed());
+        for step in 0..=run.steps() + 1 {
+            let left = store.branch_writes(run.run_id(), step).await.expect("read");
+            assert!(left.is_empty(), "step {step} kept {} branch writes", left.len());
+        }
         let filled = match shape {
             Shape::Map => state["results"].as_array().map_or(0, Vec::len),
             Shape::FanOut => (0..width)

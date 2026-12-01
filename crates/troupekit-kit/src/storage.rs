@@ -10,9 +10,10 @@ pub(crate) type Opened = (
     Option<Arc<dyn UsageLedger>>,
 );
 
-/// Where an agent or graph keeps run checkpoints.
-/// `memory()` (the default) uses a fresh in-memory store per run, so
-/// nothing grows; `sqlite(path)` and `custom(store)` keep runs for `resume`.
+/// Where an agent or graph keeps run checkpoints. `memory()` (the
+/// default) gives an agent a fresh store per run and a built graph one
+/// store with history for its life; `sqlite(path)` and `custom(store)`
+/// keep runs across processes.
 #[derive(Clone)]
 pub struct Storage(Kind);
 
@@ -25,6 +26,13 @@ enum Kind {
 }
 
 impl Storage {
+    /// Reports whether this is `Storage::memory()`, the default, which a
+    /// subgraph may keep since the outer graph's storage holds its run.
+    /// Read only.
+    pub(crate) fn is_memory(&self) -> bool {
+        matches!(self.0, Kind::Memory)
+    }
+
     #[cfg(feature = "knowledge")]
     pub(crate) fn sqlite_path(&self) -> Option<&std::path::Path> {
         match &self.0 {
@@ -33,9 +41,9 @@ impl Storage {
         }
     }
 
-    /// Keeps each run's checkpoints in memory, dropped when the run ends.
-    /// Runs cannot be resumed. This is the default.
-    /// Costs nothing at `build`.
+    /// Keeps checkpoints in memory: an agent's are dropped when its run
+    /// ends; a built graph keeps every run's steps until it is dropped, so
+    /// its runs resume, fork and replay in this process. The default.
     pub fn memory() -> Self {
         Storage(Kind::Memory)
     }

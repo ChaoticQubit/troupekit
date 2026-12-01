@@ -1,17 +1,33 @@
 use crate::error::KitError;
-use crate::graph::{step_name, Graph, Names, Node, Outputs, END, INPUT, MAX_NODES};
+use crate::graph::{step_name, Graph, Names, Node, END, INPUT, MAX_NODES};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use toml::Value as Toml;
 use troupekit_graph::{Flow, Reducer};
+use std::collections::BTreeMap as Flows;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 /// One flow part added by a builder method: a fan-out into parallel
-/// branches, a join that merges them, a reducer on a join, a map over a
-/// list, or a human node (an approval when `routes` is empty).
+/// branches, a join, a reducer on a join, a map, a human node (an approval
+/// when `routes` is empty), a switch, or a defer or untracked flag on a node.
 #[derive(Clone, Debug)]
 pub(crate) enum Part {
+    Switch {
+        id: String,
+        on: String,
+        routes: Vec<(String, String)>,
+    },
+    Defer {
+        id: String,
+    },
+    Goto {
+        id: String,
+        targets: Vec<String>,
+    },
+    Untracked {
+        id: String,
+    },
     Map {
         id: String,
         body: String,
@@ -52,6 +68,7 @@ pub enum Trigger {
 /// node in topological order, the keys each one reads and writes, the
 /// edges (each last node's edge goes to `end`), reducing joins, the keys
 /// an any-join may leave unset and the answer nodes. Built by `topology`.
+#[derive(Clone)]
 pub(crate) struct Topology {
     pub(crate) order: Vec<String>,
     pub(crate) steps: Vec<String>,
@@ -68,6 +85,7 @@ pub(crate) struct Topology {
 /// A map node's body (an agent or step node with no edges) and the one key
 /// its feeder writes, which the hidden items step parses as a JSON array.
 /// Held by `Topology::maps`, keyed by the map id.
+#[derive(Clone)]
 pub(crate) struct Mapped {
     pub(crate) body: String,
     pub(crate) feeder: String,
@@ -78,6 +96,31 @@ const ITEMS: &str = "__items";
 const ITEM: &str = "__item";
 const ROUTE: &str = "__route";
 const MAX_ID: usize = 64;
+const SUB_INPUT: &str = "sub__input";
+
+/// A subgraph node: the child graph, and what `build` sets when it embeds
+/// it: its flow name (its path), the key its answer is read from, the
+/// parent key that feeds it and its checked shape. Held by `Node::Sub`.
+#[derive(Clone)]
+pub(crate) struct Sub {
+    pub(crate) graph: Graph,
+    pub(crate) flow: String,
+    pub(crate) returns: String,
+    pub(crate) feed: String,
+    pub(crate) topo: Option<Topology>,
+}
+
+/// Returns the keys of `topo` that hold a list, not text: append joins
+/// and map results. A step fed one of them takes a `Vec<String>`.
+/// Read only.
+pub(crate) fn lists_of(topo: &Topology) -> Vec<String> {
+    topo.reducers
+        .iter()
+        .filter(|(_, r)| **r == Reducer::Append)
+        .map(|(j, _)| j.clone())
+        .chain(topo.maps.keys().cloned())
+        .collect()
+}
 
 impl Graph {
     /// Fans node `from` out into the parallel branches `to`, which run in
@@ -211,6 +254,145 @@ impl Graph {
         self
     }
 
+    /// Adds switch node `id`, which continues at the target of the label in
+    /// `routes` equal to node `on`'s text output; no label matching is a run
+    /// failure. A switch has no `.edge`; each target reads what fed the
+    /// switch. Returns the builder.
+    pub fn switch<I, L, T>(mut self, id: impl Into<String>, on: impl Into<String>, routes: I) -> Self
+    where
+        I: IntoIterator<Item = (L, T)>,
+        L: Into<String>,
+        T: Into<String>,
+    {
+        let routes = routes.into_iter().map(|(l, t)| (l.into(), t.into())).collect();
+        self.parts.push(Part::Switch {
+            id: id.into(),
+            on: on.into(),
+            routes,
+        });
+        self
+    }
+
+    /// Adds agent node `id` that picks the next node itself: its reply names
+    /// one of `targets`, which the run enters next. It writes no output and
+    /// takes no `.edge`; each target reads what fed it. Targets come later
+    /// in the graph. Returns the builder.
+    pub fn goto<I, S>(mut self, id: impl Into<String>, agent: crate::agent::Agent, targets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let id = id.into();
+        let targets = targets.into_iter().map(Into::into).collect();
+        self.parts.push(Part::Goto {
+            id: id.clone(),
+            targets,
+        });
+        self.agent(id, agent)
+    }
+
+    /// Defers agent or step node `id`: in a fan-out its branch waits until
+    /// every other branch has reached its join, then runs last.
+    /// Returns the builder.
+    pub fn defer(mut self, id: impl Into<String>) -> Self {
+        self.parts.push(Part::Defer { id: id.into() });
+        self
+    }
+
+    /// Keeps agent or step node `id`'s output out of every checkpoint: the
+    /// run reads it in this process only, so after `resume` it is null and
+    /// a step reading it should take `Option<String>`. Returns the builder.
+    pub fn untracked(mut self, id: impl Into<String>) -> Self {
+        self.parts.push(Part::Untracked { id: id.into() });
+        self
+    }
+
+    /// Adds node `id` that runs `graph` as one step of this graph: the child
+    /// reads what feeds `id` as its input and answers with its one last
+    /// node's output. The child keeps no storage, limits, ledger, laws,
+    /// tracing or human nodes of its own; `build` refuses them.
+    pub fn subgraph(mut self, id: impl Into<String>, graph: Graph) -> Self {
+        let sub = Sub {
+            graph,
+            flow: String::new(),
+            returns: String::new(),
+            feed: String::new(),
+            topo: None,
+        };
+        self.nodes.push((id.into(), Node::Sub(Box::new(sub))));
+        self
+    }
+
+    /// Embeds each subgraph node of this graph, shaped as `topo`: names its
+    /// flow after its path, checks what the child would drop, feeds it the
+    /// one text key its node reads and adds its flow to `flows`, nested
+    /// children first. Returns the first problem, naming the subgraph.
+    pub(crate) fn embed_subs(
+        &mut self,
+        owner: &str,
+        topo: &Topology,
+        flows: &mut Flows<String, Flow>,
+    ) -> Result<(), KitError> {
+        let lists = lists_of(topo);
+        let parent = self.path.clone();
+        let mut k = 0;
+        for (id, node) in &mut self.nodes {
+            let Node::Sub(sub) = node else {
+                continue;
+            };
+            let fail = |m: String| KitError::config(owner, format!("subgraph `{id}`: {m}"));
+            let path = if parent.is_empty() {
+                format!("sub-{k}")
+            } else {
+                format!("{parent}-{k}")
+            };
+            k += 1;
+            let feed = match &topo.reads[id.as_str()][..] {
+                [one] if !lists.contains(one) => one.clone(),
+                many => {
+                    return Err(fail(format!(
+                        "is fed by {}; it needs one text feeder, so give its join a last reducer",
+                        many.join(", ")
+                    )))
+                }
+            };
+            let child = &mut sub.graph;
+            if let Some(what) = child.dropped() {
+                return Err(fail(format!("sets its own {what}; set it on the outer graph")));
+            }
+            if child.parts.iter().any(|p| matches!(p, Part::Human { .. })) {
+                return Err(fail("has a human node; answers do not reach into a subgraph yet".into()));
+            }
+            child.path = path.clone();
+            child.link_chain();
+            let shape = child.topology().map_err(fail)?;
+            let last = match &shape.lasts[..] {
+                [one] if shape.writes.get(one) == Some(one) && !shape.nullable.contains(one) => one.clone(),
+                _ => {
+                    return Err(fail(format!(
+                        "ends at {}; it needs one last agent, step or subgraph node, whose output it answers",
+                        shape.lasts.join(", ")
+                    )))
+                }
+            };
+            child.embed_subs(owner, &shape, flows)?;
+            let mut table = child.flow_table(&shape)?;
+            table.insert("name".into(), text(&path));
+            if feed != INPUT {
+                feed_input(&mut table, &child.tool_prefix(), &feed).map_err(fail)?;
+            }
+            let file = toml::to_string(&table)
+                .map_err(|e| fail(format!("flow does not serialize: {e}")))?;
+            let flow = Flow::parse(owner, &file)?;
+            assert!(flows.insert(path.clone(), flow).is_none(), "subgraph paths are unique");
+            sub.flow = path;
+            sub.returns = last;
+            sub.feed = feed;
+            sub.topo = Some(shape);
+        }
+        Ok(())
+    }
+
     /// Checks the nodes, joins, human nodes and edges of a graph with parts
     /// and orders them. A node fans out only through `parallel`, merges only
     /// at a `join` and branches only at a `question`; one node starts it.
@@ -251,7 +433,11 @@ impl Graph {
                 || self.parts.iter().any(|p| match p {
                     Part::Parallel { from, to } => from == n || to.iter().any(|t| t == n),
                     Part::Join { from, .. } => from.iter().any(|f| f == n),
-                    Part::Human { routes, .. } => routes.iter().any(|(_, t)| t == n),
+                    Part::Human { routes, .. } | Part::Switch { routes, .. } => {
+                        routes.iter().any(|(_, t)| t == n)
+                    }
+                    Part::Defer { id } | Part::Untracked { id } => id == n,
+                    Part::Goto { id, targets } => id == n || targets.iter().any(|t| t == n),
                     _ => false,
                 })
         };
@@ -260,6 +446,7 @@ impl Graph {
         }
         let mut edges: Vec<(String, String)> = self.edges.clone();
         let mut sources: BTreeSet<&str> = BTreeSet::new();
+        let mut gotos: BTreeSet<&str> = BTreeSet::new();
         let taken = |id: &str,
                      joins: &BTreeMap<&str, &[String]>,
                      humans: &BTreeMap<&str, &[(String, String)]>| {
@@ -327,12 +514,50 @@ impl Graph {
                     humans.insert(id, routes);
                     edges.extend(routes.iter().map(|(_, t)| (id.clone(), t.clone())));
                 }
+                Part::Switch { id, on, routes } => {
+                    if taken(id, &joins, &humans) || id.len() > MAX_ID {
+                        return Err(format!("switch id `{id}` is taken or too long"));
+                    }
+                    if !nodes.contains(&on.as_str()) || bodies.contains(on.as_str()) {
+                        return Err(format!("switch `{id}` routes on `{on}`, which is not an agent or step node"));
+                    }
+                    let labels: BTreeSet<&String> = routes.iter().map(|(l, _)| l).collect();
+                    let targets: BTreeSet<&String> = routes.iter().map(|(_, t)| t).collect();
+                    if routes.len() < 2 || labels.len() != routes.len() || targets.len() != routes.len() {
+                        return Err(format!("switch `{id}` needs at least two routes with distinct labels and targets"));
+                    }
+                    if self.edges.iter().any(|e| e.0 == *id) {
+                        return Err(format!("switch `{id}` routes by `{on}`; give it no .edge"));
+                    }
+                    humans.insert(id, routes);
+                    edges.extend(routes.iter().map(|(_, t)| (id.clone(), t.clone())));
+                }
+                Part::Defer { id } | Part::Untracked { id } => {
+                    if !nodes.contains(&id.as_str()) || bodies.contains(id.as_str()) {
+                        return Err(format!("`{id}` is not an agent or step node; defer and untracked take one"));
+                    }
+                }
+                Part::Goto { id, targets } => {
+                    let distinct: BTreeSet<&String> = targets.iter().collect();
+                    if targets.len() < 2 || distinct.len() != targets.len() {
+                        return Err(format!("goto `{id}` needs at least two distinct targets"));
+                    }
+                    if self.edges.iter().any(|e| e.0 == *id) || sources.contains(id.as_str()) {
+                        return Err(format!("goto `{id}` picks its next node; give it no .edge or .parallel"));
+                    }
+                    if gotos.insert(id.as_str()) {
+                        edges.extend(targets.iter().map(|t| (id.clone(), t.clone())));
+                    } else {
+                        return Err(format!("node `{id}` is a goto twice"));
+                    }
+                }
                 Part::Reducer { .. } | Part::Map { .. } => {}
             }
         }
         let mut reducers: BTreeMap<String, Reducer> = BTreeMap::new();
         let mut writes: BTreeMap<String, String> = nodes
             .iter()
+            .filter(|n| !gotos.contains(*n))
             .map(|n| (n.to_string(), n.to_string()))
             .collect();
         for part in &self.parts {
@@ -351,6 +576,9 @@ impl Graph {
                 return Err(format!("join `{join}` has two reducers"));
             }
             for b in branches.iter() {
+                if self.parts.iter().any(|p| matches!(p, Part::Untracked { id } if id == b)) {
+                    return Err(format!("branch `{b}` of reducing join `{join}` cannot be untracked"));
+                }
                 let Some(key) = writes.get_mut(b) else {
                     return Err(format!(
                         "branch `{b}` of reducing join `{join}` must be an agent or step node"
@@ -430,7 +658,7 @@ impl Graph {
         {
             return Err(format!("`{open}` needs an .edge to the node after it"));
         }
-        let questions = humans.values().any(|r| !r.is_empty());
+        let questions = humans.values().any(|r| !r.is_empty()) || !gotos.is_empty();
         if sinks.len() > 1 && !questions {
             return Err(format!(
                 "nodes {} end the graph; join their branches",
@@ -443,7 +671,7 @@ impl Graph {
             .filter(|(j, _)| !reducers.contains_key(**j))
             .map(|(j, b)| (*j, b.to_vec()))
             .collect();
-        for h in humans.keys() {
+        for h in humans.keys().chain(gotos.iter()) {
             let feeds: Vec<String> = edges
                 .iter()
                 .filter(|e| e.1 == *h)
@@ -504,10 +732,16 @@ impl Graph {
             .collect();
         let mut nullable = BTreeSet::new();
         for part in &self.parts {
-            if let Part::Join { id, any: true, .. } = part {
-                let mut keys = Vec::new();
-                expand(id, &pass, &mut keys, 0);
-                nullable.extend(keys);
+            match part {
+                Part::Join { id, any: true, .. } => {
+                    let mut keys = Vec::new();
+                    expand(id, &pass, &mut keys, 0);
+                    nullable.extend(keys);
+                }
+                Part::Untracked { id } => {
+                    nullable.insert(id.clone());
+                }
+                _ => {}
             }
         }
         let lasts: Vec<String> = sinks.iter().map(|s| s.to_string()).collect();
@@ -530,23 +764,31 @@ impl Graph {
     /// Serializes the graph with parts as flow TOML and parses it, so the
     /// engine checks fan-outs, joins, routes and state. Each node writes
     /// its own id; an approval gates on a router, a question on a switch.
-    /// Agent nodes use their TOML persona name from `names`; a typed
-    /// `outputs` entry types the node's own key and is refused where a
-    /// join or map takes text. Returns the flow.
-    pub(crate) fn flow(
-        &self,
-        topo: &Topology,
-        names: &Names,
-        outputs: &Outputs,
-    ) -> Result<Flow, KitError> {
+    /// Returns the flow.
+    pub(crate) fn flow(&self, topo: &Topology) -> Result<Flow, KitError> {
         let owner = format!("graph:{}", self.name);
+        let table = self.flow_table(topo)?;
+        let text = toml::to_string(&table)
+            .map_err(|e| KitError::config(&owner, format!("flow does not serialize: {e}")))?;
+        Ok(Flow::parse(&owner, &text)?)
+    }
+
+    /// Builds the flow TOML table of a graph with parts, shaped as `topo`,
+    /// with tool names under this graph's tool prefix. Used by `flow` and,
+    /// for a subgraph, by `embed_subs`. Agent nodes use their TOML persona
+    /// name; a typed `[output]` types the node's own key and is refused
+    /// where a join, map or goto takes text. Returns the table.
+    pub(crate) fn flow_table(&self, topo: &Topology) -> Result<toml::Table, KitError> {
+        let (names, outputs) = self.persona_names(&topo.steps)?;
+        let names = &names;
         let joined = |id: &String| topo.writes.get(id).is_some_and(|key| key != id);
         let mapped = |id: &String| topo.maps.values().any(|m| &m.body == id);
-        if let Some(id) = outputs.keys().find(|id| joined(id) || mapped(id)) {
+        let goes = |id: &String| self.parts.iter().any(|p| matches!(p, Part::Goto { id: g, .. } if g == id));
+        if let Some(id) = outputs.keys().find(|id| joined(id) || mapped(id) || goes(id)) {
             return Err(KitError::config(
-                &owner,
+                &format!("graph:{}", self.name),
                 format!(
-                    "agent node `{id}` has typed output; a join or map takes text, \
+                    "agent node `{id}` has typed output; a join, map or goto takes text, \
                      so use an agent without [output] there"
                 ),
             ));
@@ -572,6 +814,26 @@ impl Graph {
                 _ => None,
             })
         };
+        let switch = |id: &str| {
+            self.parts.iter().find_map(|p| match p {
+                Part::Switch { id: w, on, routes } if w == id => Some((on, routes)),
+                _ => None,
+            })
+        };
+        let flagged = |id: &str, untracked: bool| {
+            self.parts.iter().any(|p| match p {
+                Part::Defer { id: d } => !untracked && d == id,
+                Part::Untracked { id: u } => untracked && u == id,
+                _ => false,
+            })
+        };
+        let goto = |id: &str| {
+            self.parts.iter().find_map(|p| match p {
+                Part::Goto { id: g, targets } if g == id => Some(targets),
+                _ => None,
+            })
+        };
+        let mut untracked = Vec::new();
         let target = |to: &str| match topo.maps.contains_key(to) {
             true => format!("{to}{ITEMS}"),
             false => to.to_string(),
@@ -585,7 +847,7 @@ impl Graph {
                 let mut parse = toml::Table::new();
                 parse.insert("id".into(), text(&items));
                 parse.insert("kind".into(), text("tool"));
-                parse.insert("tool".into(), text(&items_tool(id)));
+                parse.insert("tool".into(), text(&format!("{}{}", self.tool_prefix(), items_tool(id))));
                 parse.insert("reads".into(), keys(std::slice::from_ref(&m.feeder)));
                 parse.insert("writes".into(), text(&items));
                 node.insert("kind".into(), text("map"));
@@ -610,7 +872,10 @@ impl Graph {
                 nodes.extend([parse, node, body].map(Toml::Table));
                 continue;
             }
-            if let Some(any) = join(id) {
+            if let Some((on, _)) = switch(id) {
+                node.insert("kind".into(), text("switch"));
+                node.insert("on".into(), text(on));
+            } else if let Some(any) = join(id) {
                 node.insert("kind".into(), text("join"));
                 if any {
                     node.insert("mode".into(), text("any"));
@@ -641,11 +906,22 @@ impl Graph {
                 nodes.push(Toml::Table(node));
                 nodes.push(Toml::Table(next));
                 continue;
+            } else if let Some(targets) = goto(id) {
+                self.node_table(id, &mut node, names);
+                node.insert("reads".into(), keys(&topo.reads[id]));
+                node.insert("goto".into(), keys(&targets.iter().map(|t| target(t)).collect::<Vec<_>>()));
             } else {
                 self.node_table(id, &mut node, names);
                 node.insert("reads".into(), keys(&topo.reads[id]));
                 let key = &topo.writes[id];
                 node.insert("writes".into(), text(key));
+                if flagged(id, false) {
+                    node.insert("defer".into(), Toml::Boolean(true));
+                }
+                if flagged(id, true) {
+                    assert_eq!(key, id, "an untracked node writes its own key");
+                    untracked.push(id.clone());
+                }
                 if key == id {
                     let base = outputs.get(id).map_or("string", String::as_str);
                     let kind = if topo.nullable.contains(id) {
@@ -663,6 +939,14 @@ impl Graph {
         end.insert("kind".into(), text("end"));
         nodes.push(Toml::Table(end));
         for (from, to) in &topo.edges {
+            if goto(from).is_some() {
+                continue;
+            }
+            if let Some((_, routes)) = switch(from) {
+                let label = &routes.iter().find(|(_, t)| t == to).expect("switch edges come from routes").0;
+                edges.push(edge(from, &target(to), Some(label)));
+                continue;
+            }
             match human(from) {
                 Some((_, routes)) if routes.is_empty() => {
                     edges.push(edge(&format!("{from}{GATE}"), &target(to), Some("true")));
@@ -692,9 +976,10 @@ impl Graph {
         if !reducers.is_empty() {
             table.insert("reducers".into(), Toml::Table(reducers));
         }
-        let text = toml::to_string(&table)
-            .map_err(|e| KitError::config(&owner, format!("flow does not serialize: {e}")))?;
-        Ok(Flow::parse(&owner, &text)?)
+        if !untracked.is_empty() {
+            table.insert("untracked".into(), keys(&untracked));
+        }
+        Ok(table)
     }
 
     fn node_table(&self, id: &str, node: &mut toml::Table, names: &Names) {
@@ -706,7 +991,13 @@ impl Graph {
             }
             Node::Step(_) => {
                 node.insert("kind".into(), Toml::String("tool".into()));
-                node.insert("tool".into(), Toml::String(step_name(id)));
+                let name = format!("{}{}", self.tool_prefix(), step_name(id));
+                node.insert("tool".into(), Toml::String(name));
+            }
+            Node::Sub(sub) => {
+                node.insert("kind".into(), Toml::String("flow".into()));
+                node.insert("flow".into(), Toml::String(sub.flow.clone()));
+                node.insert("returns".into(), Toml::String(sub.returns.clone()));
             }
         }
     }
@@ -766,12 +1057,12 @@ pub(crate) struct ItemsTool {
 }
 
 impl ItemsTool {
-    /// Builds the items step of map `map` fed by state key `feeder`.
+    /// Builds items step `name` of map `map` fed by state key `feeder`.
     /// Its schema takes one text or list argument named after the feeder.
     /// Returns the tool, registered by `build`.
-    pub(crate) fn new(map: &str, feeder: &str) -> Self {
+    pub(crate) fn new(name: String, map: &str, feeder: &str) -> Self {
         let spec = ToolSpec {
-            name: items_tool(map),
+            name,
             description: format!("parses the items of map `{map}`"),
             schema: json!({
                 "type": "object",
@@ -815,5 +1106,97 @@ impl Tool for ItemsTool {
         Ok(ToolOutput::text(
             serde_json::to_string(&texts).expect("a list of text serializes"),
         ))
+    }
+}
+
+/// Makes subgraph flow `table` start at a hidden step that copies parent
+/// key `feed` into the child's `input`, under tool `<prefix>input`. A
+/// child node named `feed` overwrites it later, so only a text key may
+/// share the name. Returns why not, or when the child uses the step's id.
+fn feed_input(table: &mut toml::Table, prefix: &str, feed: &str) -> Result<(), String> {
+    let Some(Toml::Table(state)) = table.get_mut("state") else {
+        unreachable!("a flow table has a state table");
+    };
+    match state.get(feed).and_then(Toml::as_str) {
+        None => {
+            state.insert(feed.to_string(), text("string"));
+        }
+        Some("string") => {}
+        Some(kind) => {
+            return Err(format!(
+                "its key `{feed}` is `{kind}`, not text, and `{feed}` feeds it; rename that node"
+            ))
+        }
+    }
+    if state.contains_key(SUB_INPUT) {
+        return Err(format!("its nodes use `{SUB_INPUT}`; rename that node"));
+    }
+    let start = table
+        .get("start")
+        .and_then(Toml::as_str)
+        .expect("a flow table has a start")
+        .to_string();
+    let mut node = toml::Table::new();
+    node.insert("id".into(), text(SUB_INPUT));
+    node.insert("kind".into(), text("tool"));
+    node.insert("tool".into(), text(&format!("{prefix}{INPUT}")));
+    node.insert("reads".into(), keys(&[feed.to_string()]));
+    node.insert("writes".into(), text(INPUT));
+    let Some(Toml::Array(nodes)) = table.get_mut("nodes") else {
+        unreachable!("a flow table has nodes");
+    };
+    if nodes.iter().any(|n| n.get("id").and_then(Toml::as_str) == Some(SUB_INPUT)) {
+        return Err(format!("its nodes use `{SUB_INPUT}`; rename that node"));
+    }
+    nodes.insert(0, Toml::Table(node));
+    let Some(Toml::Array(edges)) = table.get_mut("edges") else {
+        unreachable!("a flow table has edges");
+    };
+    edges.push(edge(SUB_INPUT, &start, None));
+    table.insert("start".into(), text(SUB_INPUT));
+    Ok(())
+}
+
+/// The hidden first step of a subgraph fed by parent key `feed`: copies
+/// that text into the child's `input`, so the child runs exactly as it
+/// would on its own. Registered by `build` under the child's prefix.
+pub(crate) struct InputTool {
+    spec: ToolSpec,
+    feed: String,
+}
+
+impl InputTool {
+    /// Builds input step `name` reading parent key `feed`, one text
+    /// argument named after it. Returns the tool.
+    /// Registered once per subgraph.
+    pub(crate) fn new(name: String, feed: &str) -> Self {
+        let spec = ToolSpec {
+            name,
+            description: format!("passes `{feed}` to a subgraph as its input"),
+            schema: json!({
+                "type": "object",
+                "properties": { feed: { "type": "string" } },
+                "required": [feed],
+            }),
+            hosted: None,
+        };
+        InputTool {
+            spec,
+            feed: feed.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for InputTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        match args.get(&self.feed) {
+            Some(Value::String(input)) => Ok(ToolOutput::text(Value::String(input.clone()).to_string())),
+            _ => Ok(ToolOutput::error(format!("subgraph input `{}` is not text", self.feed))),
+        }
     }
 }

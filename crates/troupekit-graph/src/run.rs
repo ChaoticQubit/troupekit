@@ -1385,10 +1385,10 @@ impl GraphRun {
     }
 
     /// Runs one step as `step` does, keeping each finished branch's result
-    /// in `store` before its siblings finish; on a run from `restore`, kept
-    /// results apply instead of running again. On `Err` (store error or a
-    /// write that does not fit) the caller drops this run and reloads with
-    /// `restore`, never checkpointing it or using `from_checkpoint`.
+    /// in `store` before its siblings finish; a run from `restore` applies
+    /// kept results instead. After each save the caller calls
+    /// `store.drop_branch_writes(run_id, kept_writes_from())`. On `Err` it
+    /// drops this run and reloads with `restore`, never checkpointing it.
     pub async fn step_durable(
         &mut self,
         io: &dyn GraphIo,
