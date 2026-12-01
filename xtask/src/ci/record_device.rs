@@ -3,7 +3,8 @@
 //! demo-app UI test alone while the simulator or emulator screen is
 //! recorded, one video per test, named `slug(test name)`. Writes one
 //! result row per test to $E2E_RESULTS when it is set. Exits 1 when any
-//! test failed.
+//! test failed. A recorder that fails never stops a test: the test runs
+//! unrecorded and its video is missing from the index.
 //!
 //! iOS: `xcrun simctl io <udid> recordVideo` runs during
 //! `xcodebuild test-without-building -only-testing:<test>`, stopped with
@@ -62,8 +63,12 @@ fn ios(out: &Path, udid: &str, test: &str) -> Result<bool, String> {
             "--force",
         ])
         .arg(&video)
-        .spawn()
-        .map_err(|e| format!("record-device: simctl recordVideo: {e}"))?;
+        .spawn();
+    if let Err(e) = &recorder {
+        eprintln!(
+            "record-device: simctl recordVideo failed for {test}, running it unrecorded: {e}"
+        );
+    }
     std::thread::sleep(SETTLE);
     let passed = Command::new("xcodebuild")
         .args([
@@ -85,7 +90,11 @@ fn ios(out: &Path, udid: &str, test: &str) -> Result<bool, String> {
         .status()
         .map_err(|e| format!("record-device: xcodebuild: {e}"))?
         .success();
-    stop_with_sigint(recorder)?;
+    if let Ok(recorder) = recorder {
+        if let Err(e) = stop_with_sigint(recorder) {
+            eprintln!("{e}");
+        }
+    }
     Ok(passed)
 }
 
@@ -114,11 +123,9 @@ fn android(out: &Path, adb: &str, test: &str) -> Result<bool, String> {
         .args(["emu", "screenrecord", "start"])
         .arg(&video)
         .status()
-        .map_err(|e| format!("record-device: adb emu screenrecord: {e}"))?;
-    if !start.success() {
-        return Err(format!(
-            "record-device: the emulator refused to record {test}"
-        ));
+        .is_ok_and(|s| s.success());
+    if !start {
+        eprintln!("record-device: the emulator refused to record {test}, running it unrecorded");
     }
     let passed = Command::new("../../bindings/kotlin/gradlew")
         .current_dir("examples/android")
@@ -129,14 +136,14 @@ fn android(out: &Path, adb: &str, test: &str) -> Result<bool, String> {
         .status()
         .map_err(|e| format!("record-device: gradlew: {e}"))?
         .success();
-    let stop = Command::new(adb)
-        .args(["emu", "screenrecord", "stop"])
-        .status()
-        .map_err(|e| format!("record-device: adb emu screenrecord stop: {e}"))?;
-    if !stop.success() {
-        return Err(format!(
-            "record-device: the emulator did not stop recording {test}"
-        ));
+    if start {
+        let stop = Command::new(adb)
+            .args(["emu", "screenrecord", "stop"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !stop {
+            eprintln!("record-device: the emulator did not stop recording {test}");
+        }
     }
     Ok(passed)
 }

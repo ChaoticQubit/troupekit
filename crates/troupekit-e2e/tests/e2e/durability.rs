@@ -10,6 +10,7 @@ const DIR: &str = "E2E_DURABILITY_DIR";
 const ROUNDS: usize = 50;
 const KEY: &str = "durability";
 const MAX_WRITES: u64 = 1_000_000;
+const START_WAIT: Duration = Duration::from_secs(60);
 
 /// Opens the store file in the scratch folder with `Durability::Normal`.
 /// Input: the folder. Output: the store.
@@ -40,18 +41,39 @@ async fn normal_durability_keeps_every_commit_through_a_kill() {
     );
     let spend = Spend::open().await;
     let scratch = tempfile::tempdir().expect("temp dir");
+    let committed = scratch.path().join("committed");
+    let reported = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .count() as u64
+    };
     for round in 0..ROUNDS {
+        let before = reported(&committed);
         let mut writer = child("durability::commit_writer", "durability-writer", &spend)
             .env(DIR, scratch.path())
             .spawn()
             .expect("start the writer");
+        let started = std::time::Instant::now();
+        while reported(&committed) == before {
+            assert!(
+                writer.try_wait().expect("poll the writer").is_none(),
+                "round {round}: the writer exited before its first commit"
+            );
+            assert!(
+                started.elapsed() < START_WAIT,
+                "round {round}: no commit within a minute"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(jitter()).await;
         writer.kill().expect("kill the writer");
         let _ = writer.wait();
-        let reported = std::fs::read_to_string(scratch.path().join("committed"))
-            .unwrap_or_default()
-            .lines()
-            .count() as u64;
+        let reported = reported(&committed);
+        assert!(
+            reported > before,
+            "round {round}: the writer committed nothing"
+        );
         let kept = normal(scratch.path())
             .await
             .period_total(KEY)

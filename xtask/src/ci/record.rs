@@ -65,14 +65,23 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     record(Path::new(out), name, command)
 }
 
+/// The file `<out>/<stem>.<ext>`. The stem may hold dots, so the
+/// extension is appended, never swapped in. Output: the path.
+fn file(out: &Path, stem: &str, ext: &str) -> PathBuf {
+    out.join(format!("{stem}.{ext}"))
+}
+
 /// Records `command` as `<out>/<slug(name)>.cast`, renders the GIF and,
-/// with ffmpeg, the MP4. Input: out dir, test name, command. Output: the
-/// command's exit code, read from the file the inner `exit-code` wrote.
+/// with ffmpeg, the MP4. When the recorder itself fails the command runs
+/// once more without it, so a broken recorder never hides a test result;
+/// the video is then missing from the index. Input: out dir, test name,
+/// command. Output: the command's exit code.
 pub fn record(out: &Path, name: &str, command: &[String]) -> Result<u8, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("record: {}: {e}", out.display()))?;
-    let stem = out.join(slug(name));
-    let cast = stem.with_extension("cast");
-    let status_file = stem.with_extension("status");
+    let stem = slug(name);
+    let cast = file(out, &stem, "cast");
+    let status_file = file(out, &stem, "status");
+    let _ = std::fs::remove_file(&status_file);
     let me = std::env::current_exe().map_err(|e| format!("record: own path: {e}"))?;
     let inner: Vec<String> = [
         me.to_string_lossy().into_owned(),
@@ -88,26 +97,43 @@ pub fn record(out: &Path, name: &str, command: &[String]) -> Result<u8, String> 
         .args(["rec", "--headless", "--overwrite", "--window-size", WINDOW])
         .args(["--title", name, "--command", &inner.join(" ")])
         .arg(&cast)
-        .status()
-        .map_err(|e| format!("record: asciinema: {e}"))?;
-    if !ran.success() {
-        return Err(format!("record: asciinema failed for {name}: {ran}"));
-    }
+        .status();
     let code = std::fs::read_to_string(&status_file)
-        .map_err(|e| format!("record: {name} left no exit code: {e}"))?
-        .trim()
-        .parse::<u8>()
-        .map_err(|e| format!("record: {name}: bad exit code: {e}"))?;
-    render(&cast)?;
+        .ok()
+        .and_then(|t| t.trim().parse::<u8>().ok());
+    let (Ok(ran), Some(code)) = (ran, code) else {
+        eprintln!("record: the recorder failed for {name}; running it unrecorded");
+        let _ = std::fs::remove_file(&cast);
+        return unrecorded(command);
+    };
+    if !ran.success() {
+        eprintln!("record: asciinema exited {ran} for {name}; the test exited {code}");
+    }
+    if let Err(e) = render(out, &stem) {
+        eprintln!("{e}");
+    }
     Ok(code)
 }
 
-/// Renders `cast` to a GIF with agg, then to an MP4 when ffmpeg is on
-/// PATH. Input: the cast file. Output: Ok, or the failing tool.
-fn render(cast: &Path) -> Result<(), String> {
-    let gif = cast.with_extension("gif");
+/// Runs `command` with no recorder. Output: its exit code.
+fn unrecorded(command: &[String]) -> Result<u8, String> {
+    let [program, rest @ ..] = command else {
+        return Err("record: empty command".into());
+    };
+    let status = Command::new(program)
+        .args(rest)
+        .status()
+        .map_err(|e| format!("record: {program}: {e}"))?;
+    Ok(status.code().map_or(1, |c| u8::try_from(c).unwrap_or(1)))
+}
+
+/// Renders `<stem>.cast` to a GIF with agg, then to an MP4 when ffmpeg is
+/// on PATH. Input: out dir and stem. Output: Ok, or the failing tool.
+fn render(out: &Path, stem: &str) -> Result<(), String> {
+    let cast = file(out, stem, "cast");
+    let gif = file(out, stem, "gif");
     let agg = Command::new("agg")
-        .arg(cast)
+        .arg(&cast)
         .arg(&gif)
         .status()
         .map_err(|e| format!("record: agg: {e}"))?;
@@ -120,13 +146,12 @@ fn render(cast: &Path) -> Result<(), String> {
     if !probe.status.success() {
         return Ok(());
     }
-    let mp4 = cast.with_extension("mp4");
     let made = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&gif)
         .args(["-movflags", "faststart", "-pix_fmt", "yuv420p"])
         .args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
-        .arg(&mp4)
+        .arg(file(out, stem, "mp4"))
         .status()
         .map_err(|e| format!("record: ffmpeg: {e}"))?;
     if made.success() {
@@ -287,6 +312,23 @@ mod tests {
         assert_eq!(
             slug("dev.troupekit.demo.e2e.KillResumeTest#android_stream_shows_deltas"),
             "dev.troupekit.demo.e2e.KillResumeTest_android_stream_shows_deltas"
+        );
+    }
+
+    #[test]
+    fn dotted_names_keep_their_own_file() {
+        let out = Path::new("/r");
+        assert_eq!(
+            file(
+                out,
+                &slug("RealModelTest.kotlinAgentAnswersFromTheRealModel"),
+                "cast"
+            ),
+            Path::new("/r/RealModelTest.kotlinAgentAnswersFromTheRealModel.cast")
+        );
+        assert_ne!(
+            file(out, &slug("RealModelTest.a"), "cast"),
+            file(out, &slug("RealModelTest.b"), "cast")
         );
     }
 

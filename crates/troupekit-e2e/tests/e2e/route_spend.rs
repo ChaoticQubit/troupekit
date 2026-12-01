@@ -18,7 +18,7 @@ const NAME: &str = "E2E_ROUTE_NAME";
 const DIR: &str = "E2E_ROUTE_DIR";
 const HOLDING: &str = "a-holding";
 const RELEASE: &str = "a-release";
-const DAY_CAP_USD: &str = "0.0008";
+const DAY_CAP_USD: &str = "0.0005";
 const WAIT: Duration = Duration::from_secs(300);
 const DAY_MS: u128 = 86_400_000;
 
@@ -233,7 +233,7 @@ async fn refusal_at_the_daily_cap_is_a_budget_error() {
         )
         .await
         .expect("record the day's spend");
-    let (agent, _) = routed(&spend, policy(&name, "cloud", Some("0.001"), false), None);
+    let (agent, sink) = routed(&spend, policy(&name, "cloud", Some("0.001"), false), None);
     let err = agent
         .run_with("Hello!")
         .await
@@ -241,6 +241,16 @@ async fn refusal_at_the_daily_cap_is_a_budget_error() {
     assert!(
         !matches!(err, KitError::Retries { .. }),
         "a budget refusal was retried as a network error (#83): {err:?}"
+    );
+    let decided = sink
+        .lines()
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|r| r["t"] == "start" && r["name"] == "route.decide")
+        .count();
+    assert!(
+        decided <= 1,
+        "the refused call was routed {decided} times: a budget refusal was retried (#83)"
     );
     let text = err.to_string();
     assert!(

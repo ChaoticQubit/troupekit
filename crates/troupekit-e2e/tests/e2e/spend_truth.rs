@@ -99,7 +99,7 @@ impl Body for Tee {
 struct Recording {
     inner: ReqwestTransport,
     cache: bool,
-    replies: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
+    replies: Mutex<Vec<(u16, Arc<Mutex<Vec<u8>>>)>>,
 }
 
 impl Recording {
@@ -113,13 +113,15 @@ impl Recording {
         })
     }
 
-    /// Returns what the provider reported for each reply so far, in order.
+    /// Returns what the provider reported for each 2xx reply so far, in
+    /// order; a refused or retried request (429, 529) bills nothing.
     fn reported(&self) -> Vec<Reported> {
         self.replies
             .lock()
             .expect("replies lock")
             .iter()
-            .map(|r| reported(&r.lock().expect("reply lock")))
+            .filter(|(status, _)| (200..300).contains(status))
+            .map(|(_, r)| reported(&r.lock().expect("reply lock")))
             .collect()
     }
 }
@@ -138,7 +140,7 @@ impl Transport for Recording {
         self.replies
             .lock()
             .expect("replies lock")
-            .push(seen.clone());
+            .push((reply.status, seen.clone()));
         reply.body = Box::new(Tee {
             inner: reply.body,
             seen,
