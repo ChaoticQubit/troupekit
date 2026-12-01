@@ -412,7 +412,8 @@ async fn graph_refuses_one_local_agent_with_two_settings() {
         .expect("two settings for one named local agent were accepted");
     assert!(matches!(err, KitError::Config { .. }), "{err}");
     assert!(
-        err.to_string().contains("two different agents are named `helper`"),
+        err.to_string()
+            .contains("two different agents are named `helper`"),
         "{err}"
     );
 }

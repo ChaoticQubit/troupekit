@@ -78,7 +78,10 @@ async fn route_file_reads_and_bounds_the_policy() {
 fn a_named_pipe_route_file_is_refused_without_blocking() {
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("route.toml");
-    let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
     assert!(made.success());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

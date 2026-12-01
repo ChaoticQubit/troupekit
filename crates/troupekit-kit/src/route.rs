@@ -48,7 +48,9 @@ fn read_policy(owner: &str, path: &Path) -> Result<RoutePolicy, KitError> {
     let shown = path.display().to_string();
     let fail = |m: String| KitError::config(owner, format!("route file `{shown}` {m}"));
     let file = open_nonblocking(path).map_err(|e| fail(format!("cannot be read: {e}")))?;
-    let meta = file.metadata().map_err(|e| fail(format!("cannot be read: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| fail(format!("cannot be read: {e}")))?;
     if !meta.is_file() {
         return Err(fail("is not a regular file".into()));
     }
