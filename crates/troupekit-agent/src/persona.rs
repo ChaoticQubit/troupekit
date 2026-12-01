@@ -129,13 +129,13 @@ impl CacheMatch {
 /// Input: the text. Output: a positive count, or why it is not one.
 pub fn duration_ms(text: &str) -> Result<u64, String> {
     let bad = || format!("`{text}` must be a whole number followed by s, m, h or d, above 0");
-    let split = text.len().checked_sub(1).ok_or_else(bad)?;
-    let (number, unit) = text.split_at(split);
+    let unit = text.chars().last().ok_or_else(bad)?;
+    let number = &text[..text.len() - unit.len_utf8()];
     let unit_ms: u64 = match unit {
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
+        's' => 1_000,
+        'm' => 60_000,
+        'h' => 3_600_000,
+        'd' => 86_400_000,
         _ => return Err(bad()),
     };
     let n: u64 = number.parse().map_err(|_| bad())?;

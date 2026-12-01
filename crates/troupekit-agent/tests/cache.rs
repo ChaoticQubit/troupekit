@@ -193,7 +193,7 @@ fn cache_settings_parse_and_name_bad_values() {
     assert_eq!(duration_ms("30m"), Ok(1_800_000));
     assert_eq!(duration_ms("2h"), Ok(7_200_000));
     assert_eq!(duration_ms("1d"), Ok(86_400_000));
-    for bad in ["0m", "", "m", "10", "1.5h", "-1s", "10w"] {
+    for bad in ["0m", "", "m", "10", "1.5h", "-1s", "10w", "5µ", "µ"] {
         assert!(duration_ms(bad).is_err(), "{bad}");
     }
     let parse = |extra: &str| {

@@ -390,3 +390,26 @@ async fn step_fed_by_typed_agent_is_refused() {
     assert!(text.contains("step `loud`"), "{text}");
     assert!(text.contains("typed output"), "{text}");
 }
+
+#[tokio::test]
+async fn builder_record_and_cache_override_a_toml_agent() {
+    use std::time::Duration;
+    use troupekit_core::redact::{Kind, RedactConfig};
+    use troupekit_providers::CacheMode;
+    let built = Agent::from_toml(fixture_text())
+        .model_client(support_model())
+        .tool(lookup_order())
+        .record(RedactConfig {
+            kinds: vec![Kind::Email],
+            ..RedactConfig::default()
+        })
+        .cache_mode(CacheMode::Both)
+        .cache_ttl(Duration::from_secs(60))
+        .build()
+        .await
+        .unwrap();
+    let persona = built.persona();
+    assert_eq!(persona.record.as_ref().unwrap().kinds, [Kind::Email]);
+    assert_eq!(persona.cache.mode, CacheMode::Both);
+    assert_eq!(persona.cache.ttl_ms, Some(60_000));
+}

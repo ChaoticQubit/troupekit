@@ -858,8 +858,24 @@ impl Agent {
         if let Some(tokens) = self.max_tokens {
             table.insert("max_tokens".into(), Toml::Integer(i64::from(tokens)));
         }
+        self.merge_record_cache(&self.name, &mut table)?;
+        let text = toml::to_string(&table).map_err(|e| {
+            KitError::config(&self.name, format!("persona does not serialize: {e}"))
+        })?;
+        let persona = Persona::parse(&format!("agent:{}", self.name), &text)?;
+        Ok((persona, text))
+    }
+    /// Writes the builder's record and cache settings into a persona
+    /// `table`: a builder record replaces the table's `[record]`, and each
+    /// builder cache key replaces that key of `[cache]`. A record file is
+    /// read here. Input: the error source and the table. Output: `Ok`, or
+    /// the error naming an unreadable file or a bad TTL.
+    pub(crate) fn merge_record_cache(&self, source: &str, table: &mut toml::Table) -> Result<(), KitError> {
         if self.cache_mode.is_some() || self.cache_ttl.is_some() || self.cache_similar.is_some() {
-            let mut cache = toml::Table::new();
+            let mut cache = match table.remove("cache") {
+                Some(Toml::Table(kept)) => kept,
+                _ => toml::Table::new(),
+            };
             if let Some(mode) = self.cache_mode {
                 let mode = Toml::try_from(mode).expect("a cache mode serializes");
                 cache.insert("mode".into(), mode);
@@ -867,7 +883,7 @@ impl Agent {
             if let Some(ttl) = self.cache_ttl {
                 let secs = ttl.as_secs();
                 if secs == 0 || ttl.subsec_nanos() != 0 {
-                    return Err(KitError::config(&self.name, format!("cache_ttl must be whole seconds, at least 1, got {ttl:?}")));
+                    return Err(KitError::config(source, format!("cache_ttl must be whole seconds, at least 1, got {ttl:?}")));
                 }
                 cache.insert("ttl".into(), Toml::String(format!("{secs}s")));
             }
@@ -881,10 +897,10 @@ impl Agent {
         let from_file = match &self.record_file {
             Some(path) => {
                 let text = std::fs::read_to_string(path).map_err(|e| {
-                    KitError::config(&self.name, format!("record file {}: {e}", path.display()))
+                    KitError::config(source, format!("record file {}: {e}", path.display()))
                 })?;
                 let rules: RedactConfig = toml::from_str(&text).map_err(|e| {
-                    KitError::config(&self.name, format!("record file {}: {e}", path.display()))
+                    KitError::config(source, format!("record file {}: {e}", path.display()))
                 })?;
                 Some(rules)
             }
@@ -892,18 +908,14 @@ impl Agent {
         };
         if let Some(redact) = from_file.as_ref().or(self.record.as_ref()) {
             let redact = Toml::try_from(redact).map_err(|e| {
-                KitError::config(&self.name, format!("record.redact does not serialize: {e}"))
+                KitError::config(source, format!("record.redact does not serialize: {e}"))
             })?;
             let mut record = toml::Table::new();
             record.insert("enabled".into(), Toml::Boolean(true));
             record.insert("redact".into(), redact);
             table.insert("record".into(), Toml::Table(record));
         }
-        let text = toml::to_string(&table).map_err(|e| {
-            KitError::config(&self.name, format!("persona does not serialize: {e}"))
-        })?;
-        let persona = Persona::parse(&format!("agent:{}", self.name), &text)?;
-        Ok((persona, text))
+        Ok(())
     }
 }
 

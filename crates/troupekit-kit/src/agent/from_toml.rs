@@ -142,6 +142,7 @@ impl Agent {
         if let Some(key) = model_key {
             table.insert("model".into(), text(key));
         }
+        self.merge_record_cache(source, &mut table)?;
         let persona_text = toml::to_string(&table)
             .map_err(|e| KitError::config(source, format!("persona does not serialize: {e}")))?;
         let persona = Persona::parse(source, &persona_text)?;
