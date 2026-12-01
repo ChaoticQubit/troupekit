@@ -1,9 +1,10 @@
 use crate::agent::Agent;
 use crate::built::{describe, member_settings, BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
+use crate::graph::{keep_run, KitIo};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use toml::Value as Toml;
@@ -273,7 +274,7 @@ const RETRY_WAIT_MAX_MS: i64 = 30_000;
 /// `build`, shared by every run.
 pub(crate) struct TeamFlow {
     flow: Flow,
-    io: SimpleGraphIo,
+    io: KitIo,
     pub(crate) route_ledger: Arc<dyn UsageLedger>,
     answer: &'static str,
     tasks: bool,
@@ -329,7 +330,8 @@ impl Agent {
         let mut all: Vec<&Agent> = vec![&self];
         all.extend(members.iter());
         let route_ledger = leader.route_ledger().clone();
-        let io = team_io(&name, &all, &leader, &route_ledger)?;
+        let base = team_io(&name, &all, &leader, &route_ledger)?;
+        let io = KitIo::new(base, BTreeMap::new(), leader.store().cloned());
         let retries = self.retries_set.then_some(self.retries);
         let flow = team_flow(&format!("agent:{name}"), &text, retries)?;
         let probe = input_state("build check");
@@ -558,14 +560,14 @@ impl TeamFlow {
         let cap = 2 * u64::from(workflow.max_steps) + u64::from(workflow.max_retries) + 8;
         for _ in 0..cap {
             let before = run.steps();
-            let outcome = run.step(&self.io).await;
+            let outcome = run.step_durable(&self.io, store).await?;
             if run.steps() != before {
-                store.save(run.checkpoint()).await?;
+                keep_run(store, run).await?;
             }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    let wait = at_ms.saturating_sub(self.io.agent.clock().now_ms());
+                    let wait = at_ms.saturating_sub(self.io.base.agent.clock().now_ms());
                     let wait = u64::try_from(wait.clamp(0, RETRY_WAIT_MAX_MS)).expect("clamped");
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                 }
