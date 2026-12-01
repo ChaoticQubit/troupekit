@@ -4,8 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
+use troupekit::providers::model::{Endpoint, HttpModel, Model};
+use troupekit::providers::reqwest_transport::ReqwestTransport;
+use troupekit::providers::wire::{AuthStyle, Protocol, Quirks};
+use troupekit::providers::{CompletionRequest, Delta, RetryModel, RetryPolicy};
 
 const OLLAMA_MODEL: &str = "E2E_OLLAMA_MODEL";
 const OLLAMA: &str = "127.0.0.1:11434";
@@ -20,8 +23,8 @@ enum Step {
     TooMany,
     /// Answers 200 with stream headers and closes before any byte of body.
     CutBeforeBody,
-    /// Forwards to Ollama and closes once the reply holds three SSE
-    /// `data:` lines, so the first text delta has reached the caller.
+    /// Forwards to Ollama and closes right after the first chunk that
+    /// carries non-empty `"content"`, so a text delta reached the caller.
     CutAfterFirstDelta,
     /// Forwards to Ollama and copies the whole reply.
     Forward,
@@ -103,11 +106,26 @@ async fn read_request(client: &mut TcpStream) -> Vec<u8> {
     let kept: Vec<&str> = head
         .trim_end()
         .lines()
-        .filter(|l| !l.to_ascii_lowercase().starts_with("connection:"))
+        .filter(|l| {
+            let l = l.to_ascii_lowercase();
+            !l.starts_with("connection:") && !l.starts_with("host:")
+        })
         .collect();
-    let mut out = format!("{}\r\nconnection: close\r\n\r\n", kept.join("\r\n")).into_bytes();
+    let mut out = format!(
+        "{}\r\nhost: {OLLAMA}\r\nconnection: close\r\n\r\n",
+        kept.join("\r\n")
+    )
+    .into_bytes();
     out.extend_from_slice(&buf[head_end..head_end + length]);
     out
+}
+
+/// Whether an OpenAI-style stream so far holds a non-empty `"content"`
+/// string. Input: the bytes. Output: true once text was sent.
+fn has_text(seen: &[u8]) -> bool {
+    let key = b"\"content\":\"";
+    seen.windows(key.len() + 1)
+        .any(|w| w[..key.len()] == key[..] && w[key.len()] != b'"')
 }
 
 /// Plays one step for one connection. Input: the client and the step.
@@ -129,7 +147,7 @@ async fn serve(mut client: TcpStream, step: Step) {
         Step::CutAfterFirstDelta | Step::Forward => {
             let mut upstream = TcpStream::connect(OLLAMA).await.expect("reach Ollama");
             upstream.write_all(&request).await.expect("forward");
-            let mut data_lines = 0usize;
+            let mut seen = Vec::new();
             let mut chunk = [0u8; 8192];
             loop {
                 let n = upstream.read(&mut chunk).await.expect("read Ollama");
@@ -139,8 +157,8 @@ async fn serve(mut client: TcpStream, step: Step) {
                 if client.write_all(&chunk[..n]).await.is_err() {
                     return;
                 }
-                data_lines += chunk[..n].windows(5).filter(|w| w == b"data:").count();
-                if matches!(step, Step::CutAfterFirstDelta) && data_lines >= 3 {
+                seen.extend_from_slice(&chunk[..n]);
+                if matches!(step, Step::CutAfterFirstDelta) && has_text(&seen) {
                     let _ = client.flush().await;
                     return;
                 }
@@ -204,59 +222,70 @@ async fn a_rate_limited_call_waits_the_server_delay_then_answers() {
     );
 }
 
+/// `RetryModel`, as documented in concepts/models.md, around a real
+/// `HttpModel` sent through the proxy on `port` to the Ollama `model`.
+/// Output: the model.
+fn retrying(model: &str, port: u16) -> RetryModel {
+    let endpoint = Endpoint {
+        protocol: Protocol::OpenAiCompatible,
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        auth: AuthStyle::NoKey,
+        quirks: Quirks::default(),
+    };
+    let transport = Arc::new(ReqwestTransport::new().expect("reqwest transport"));
+    let inner = HttpModel::new(format!("proxied/{model}"), model, endpoint, None, transport)
+        .expect("an Ollama model id");
+    RetryModel::new(Box::new(inner), RetryPolicy::default()).expect("the default policy")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stream_cut_before_its_first_delta_is_retried() {
+async fn retry_model_resends_a_stream_cut_before_its_first_delta() {
     let row = row!(
         "provider.retry_stream",
-        "retry::a_stream_cut_before_its_first_delta_is_retried",
+        "retry::retry_model_resends_a_stream_cut_before_its_first_delta",
         Mode::Offline
     );
     let Some(model) = ollama() else {
         return row.skip();
     };
-    let spend = Spend::open().await;
     let proxy = Proxy::start(vec![Step::CutBeforeBody]).await;
-    let built = through(&spend, &model, proxy.port)
-        .build()
+    let req = CompletionRequest::user("Reply with one short greeting. /no_think", 200);
+    let mut deltas = 0usize;
+    let reply = retrying(&model, proxy.port)
+        .stream_billed(&req, &mut |_: &Delta| deltas += 1)
         .await
-        .expect("build");
-    let stream = built.stream("Hello!").await.expect("stream");
-    while stream.next().await.is_some() {}
-    let outcome = stream.finish().await.expect("the retried stream answers");
-    assert!(!outcome.text().trim().is_empty(), "an empty answer");
-    assert!(
-        proxy.arrivals().len() >= 2,
-        "a stream cut before any delta was not retried"
+        .expect("the resent stream answers");
+    assert!(deltas >= 1 && reply.usage.output_tokens > 0, "{reply:?}");
+    assert_eq!(
+        proxy.arrivals().len(),
+        2,
+        "a stream cut before any delta was not sent exactly once more"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stream_cut_after_its_first_delta_is_not_retried() {
+async fn retry_model_never_resends_a_stream_after_a_delta() {
     let row = row!(
         "provider.no_retry_after_delta",
-        "retry::a_stream_cut_after_its_first_delta_is_not_retried",
+        "retry::retry_model_never_resends_a_stream_after_a_delta",
         Mode::Offline
     );
     let Some(model) = ollama() else {
         return row.skip();
     };
-    let spend = Spend::open().await;
     let proxy = Proxy::start(vec![Step::CutAfterFirstDelta]).await;
-    let built = through(&spend, &model, proxy.port)
-        .build()
-        .await
-        .expect("build");
-    let stream = built.stream("Hello!").await.expect("stream");
-    let mut deltas = 0usize;
-    while let Some(event) = stream.next().await {
-        if matches!(event.body, EventBody::TextDelta { .. }) {
-            deltas += 1;
-        }
-    }
-    let result = stream.finish().await;
+    let req = CompletionRequest::user("Write three sentences about the sea. /no_think", 200);
+    let mut texts = 0usize;
+    let result = retrying(&model, proxy.port)
+        .stream_billed(&req, &mut |d: &Delta| {
+            if matches!(d, Delta::TextDelta { .. }) {
+                texts += 1;
+            }
+        })
+        .await;
     assert!(
-        deltas >= 1,
-        "the cut came before any delta reached the caller, so it proves nothing"
+        texts >= 1,
+        "the cut came before any text reached the caller, so it proves nothing"
     );
     assert!(
         result.is_err(),
@@ -265,6 +294,6 @@ async fn a_stream_cut_after_its_first_delta_is_not_retried() {
     assert_eq!(
         proxy.arrivals().len(),
         1,
-        "a stream that had shown a delta was sent again"
+        "a stream that had shown text was sent again"
     );
 }
