@@ -61,6 +61,7 @@ impl BuiltAgent {
         }
         let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
         run.tighten(&current);
+        self.settle_exhausted(&mut run, store.as_ref()).await?;
         let settled = if run.owes() { None } else { Some(run.state().clone()) };
         match settled {
             Some(RunState::Done { output }) => {

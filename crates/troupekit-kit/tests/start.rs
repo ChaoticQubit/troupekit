@@ -544,13 +544,15 @@ async fn run_that_owes() -> (troupekit::BuiltAgent, RunId, Arc<Downable>) {
 async fn resume_records_the_cost_a_run_still_owes_after_its_retries_ran_out() {
     use troupekit_core::store::UsageLedger;
     let (built, run_id, ledger) = run_that_owes().await;
-    assert_eq!(built.resume(run_id).await.unwrap(), "paid");
+    let err = built.resume(run_id).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "an exhausted run is not stepped: {err}");
     assert_eq!(
         ledger.period_total("user-1").await.unwrap(),
         10,
         "the owed reply is charged"
     );
-    assert_eq!(built.resume(run_id).await.unwrap(), "paid");
+    let err = built.resume(run_id).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "{err}");
     assert_eq!(
         ledger.period_total("user-1").await.unwrap(),
         10,
@@ -562,8 +564,8 @@ async fn resume_records_the_cost_a_run_still_owes_after_its_retries_ran_out() {
 async fn resume_for_records_the_cost_a_run_still_owes() {
     use troupekit_core::store::UsageLedger;
     let (built, run_id, ledger) = run_that_owes().await;
-    let progress = built.resume_for(run_id, LONG).await.unwrap();
-    assert_eq!(progress, Progress::Done("paid".into()));
+    let err = built.resume_for(run_id, LONG).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "an exhausted run is not stepped: {err}");
     assert_eq!(
         ledger.period_total("user-1").await.unwrap(),
         10,
