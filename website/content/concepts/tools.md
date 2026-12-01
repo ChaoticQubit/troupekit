@@ -23,7 +23,7 @@ Tool arguments are model output, so troupekit checks them with its own small val
 
 Some schemas are refused:
 - a regex `pattern`;
-- `unevaluatedProperties: false`, which `schemars` derives for a `#[serde(flatten)]` field in a struct with `deny_unknown_fields`;
+- `unevaluatedProperties: false` or `unevaluatedItems: false`;
 - a `$ref` to another file or URL.
 
 A check fails, rather than running on, when it descends more than 128 levels, counting each nested value, `$ref` and `anyOf`, `oneOf`, `allOf` or `not` branch, or needs more than ten million steps.

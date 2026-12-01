@@ -193,16 +193,15 @@ impl Schema {
         let mut run = Run {
             schema: self,
             steps: 0,
-            exhausted: false,
+            aborted: None,
             quiet: 0,
             errors: Vec::new(),
             path: Vec::new(),
         };
         let valid = run.check(0, value, 0);
-        if run.exhausted && run.errors.len() < MAX_ERRORS {
-            run.errors.push(format!(
-                "the check needed more than {MAX_STEPS} steps and stopped"
-            ));
+        if let Some(reason) = run.aborted.take() {
+            run.errors.truncate(MAX_ERRORS - 1);
+            run.errors.push(reason);
         }
         assert!(valid || !run.errors.is_empty(), "an invalid value has a reason");
         assert!(!valid || run.errors.is_empty(), "a valid value has no errors");
@@ -466,23 +465,44 @@ fn against_fraction(x: i128, f: f64) -> Option<Ordering> {
 }
 
 /// JSON equality, where `1` equals `1.0`, compared at most
-/// `MAX_VALUE_DEPTH` levels down; deeper values are unequal.
-/// Output: true when equal.
-fn equal(a: &Value, b: &Value, depth: usize) -> bool {
+/// `MAX_VALUE_DEPTH` levels down. Output: whether they are equal, or
+/// None when the comparison would go deeper.
+fn equal(a: &Value, b: &Value, depth: usize) -> Option<bool> {
     if depth > MAX_VALUE_DEPTH {
-        return false;
+        return None;
     }
-    match (a, b) {
+    Some(match (a, b) {
         (Value::Number(x), Value::Number(y)) => compare(x, y) == Some(Ordering::Equal),
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q, depth + 1))
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (p, q) in x.iter().zip(y) {
+                if !equal(p, q, depth + 1)? {
+                    return Some(false);
+                }
+            }
+            true
         }
         (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len()
-                && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| equal(p, q, depth + 1)))
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (k, p) in x {
+                match y.get(k) {
+                    Some(q) if equal(p, q, depth + 1)? => {}
+                    _ => return Some(false),
+                }
+            }
+            true
         }
         _ => a == b,
-    }
+    })
+}
+
+/// The reason a check that went too deep stops. Output: the message.
+fn too_deep() -> String {
+    format!("the check went deeper than {MAX_VALUE_DEPTH} levels and stopped")
 }
 
 /// A string that two values share exactly when they are JSON-equal,
@@ -581,7 +601,7 @@ fn clip(mut text: String) -> String {
 struct Run<'s> {
     schema: &'s Schema,
     steps: u64,
-    exhausted: bool,
+    aborted: Option<String>,
     quiet: usize,
     errors: Vec<String>,
     path: Vec<String>,
@@ -603,11 +623,28 @@ impl Run<'_> {
         self.errors.push(clip(line));
     }
 
+    /// Ends the whole check as failed with `reason`, whatever branch it is
+    /// in, so a `not` or `oneOf` can never turn a cut-off check into a pass.
+    fn abort(&mut self, reason: String) {
+        if self.aborted.is_none() {
+            self.aborted = Some(clip(reason));
+        }
+    }
+
+    /// JSON equality of `a` and `b`; a comparison too deep to finish
+    /// aborts the check. Output: true when equal.
+    fn same(&mut self, a: &Value, b: &Value) -> bool {
+        equal(a, b, 0).unwrap_or_else(|| {
+            self.abort(too_deep());
+            false
+        })
+    }
+
     /// Reports whether checking should stop at the first failure: while
     /// trying a branch quietly, once five errors are kept, or once the
     /// budget is spent. Output: true to stop.
     fn stop(&self) -> bool {
-        self.quiet > 0 || self.errors.len() >= MAX_ERRORS || self.exhausted
+        self.quiet > 0 || self.errors.len() >= MAX_ERRORS || self.aborted.is_some()
     }
 
     /// Checks `value` against `node` quietly, as a branch of a
@@ -633,13 +670,12 @@ impl Run<'_> {
     fn check(&mut self, node: usize, value: &Value, depth: usize) -> bool {
         self.steps += 1;
         if self.steps > MAX_STEPS {
-            self.exhausted = true;
-        }
-        if self.exhausted {
-            return false;
+            self.abort(format!("the check needed more than {MAX_STEPS} steps and stopped"));
         }
         if depth > MAX_VALUE_DEPTH {
-            self.report(format!("value nests deeper than {MAX_VALUE_DEPTH} levels"));
+            self.abort(too_deep());
+        }
+        if self.aborted.is_some() {
             return false;
         }
         let schema = self.schema;
@@ -674,12 +710,12 @@ impl Run<'_> {
             }
         }
         if let Some(values) = &n.enumeration {
-            if !values.iter().any(|v| equal(v, value, 0)) {
+            if !values.iter().any(|v| self.same(v, value)) {
                 fail!("value is not one of the allowed values");
             }
         }
         if let Some(constant) = &n.constant {
-            if !equal(constant, value, 0) {
+            if !self.same(constant, value) {
                 fail!("value is not the allowed constant");
             }
         }
@@ -723,8 +759,8 @@ impl Run<'_> {
                     for item in items {
                         let mut key = String::new();
                         if identity(item, depth + 1, &mut key).is_none() {
-                            fail!(format!("value nests deeper than {MAX_VALUE_DEPTH} levels"));
-                            break;
+                            self.abort(too_deep());
+                            return false;
                         }
                         if !seen.insert(key) {
                             fail!("array items are not unique");
@@ -782,7 +818,7 @@ impl Run<'_> {
                 fail!("value matches the `not` schema");
             }
         }
-        if self.exhausted {
+        if self.aborted.is_some() {
             return false;
         }
         ok

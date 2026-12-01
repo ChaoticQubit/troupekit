@@ -533,3 +533,29 @@ fn a_long_ref_chain_compiles_without_deep_recursion() {
     assert!(!s.is_valid(&json!(1)), "the chain is deeper than a check may go");
     assert!(!s.is_valid(&json!("a")));
 }
+
+fn nested_arrays(levels: usize) -> Value {
+    let mut value = json!([]);
+    for _ in 0..levels {
+        value = json!([value]);
+    }
+    value
+}
+
+#[test]
+fn a_cut_off_check_under_not_or_one_of_still_fails() {
+    let tree = json!({"type": "array", "items": {"$ref": "#/$defs/t"}});
+    let not = schema(json!({"$defs": {"t": tree.clone()}, "not": {"$ref": "#/$defs/t"}}));
+    assert!(!not.is_valid(&nested_arrays(2)), "a shallow tree matches the `not`");
+    let errors = not.errors(&nested_arrays(200));
+    assert!(errors.iter().any(|e| e.contains("deeper")), "{errors:?}");
+    let one_of = schema(json!({
+        "$defs": {"t": tree},
+        "oneOf": [{"type": "array"}, {"$ref": "#/$defs/t"}]
+    }));
+    assert!(!one_of.is_valid(&nested_arrays(2)), "both branches match");
+    assert!(!one_of.is_valid(&nested_arrays(200)));
+    let deep_const = schema(json!({"not": {"const": nested_arrays(200)}}));
+    let errors = deep_const.errors(&nested_arrays(200));
+    assert!(errors.iter().any(|e| e.contains("deeper")), "{errors:?}");
+}
