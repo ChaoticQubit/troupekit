@@ -555,7 +555,7 @@ impl AgentRun {
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
-        let _reservation = match budget::admit(
+        let reservation = match budget::admit(
             &self.limits,
             &handle.price,
             self.usage.cost_usd_micros,
@@ -582,6 +582,29 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
+        let result = self.call_admitted(io, handle, req, stream, used).await;
+        if let Err(e) = reservation.release(io.ledger()).await {
+            trace!(
+                Trace::Budget,
+                "budget.release",
+                ok = false,
+                error = content(e.to_string()),
+            );
+        }
+        result
+    }
+
+    /// Makes one admitted model call and bills it, on success and on a
+    /// failed call that reported usage, before the caller releases the
+    /// call's reservation. Output: the reply, or the step outcome.
+    async fn call_admitted(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        stream: bool,
+        used: &mut Usage,
+    ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
             "model.call",

@@ -210,6 +210,36 @@ async fn route_cap_is_shared_through_the_agent_ledger() {
     assert_eq!(fresh.run("hi").await.unwrap(), "Hello! You said: hi");
 }
 
+#[tokio::test]
+async fn a_spent_daily_cap_fails_the_run_without_retries() {
+    use std::sync::Arc;
+    use troupekit_core::store::UsageLedger;
+    let capped = policy(
+        "name = \"office\"\n[budget]\ncloud_usd_per_day = 0.0001\n[[target]]\nid = \"cloud\"\n",
+    );
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let ledger: Arc<dyn UsageLedger> = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let agent = || {
+        echo()
+            .price(paid)
+            .retries(3)
+            .route(capped.clone())
+            .ledger(ledger.clone())
+    };
+    let first = agent().build().await.unwrap();
+    assert_eq!(first.run("hi").await.unwrap(), "Hello! You said: hi");
+    let second = agent().build().await.unwrap();
+    let err = second.run("hi").await.unwrap_err();
+    assert!(
+        matches!(err, troupekit::KitError::Failed { .. }),
+        "a spent daily cap stops the run instead of retrying: {err:?}"
+    );
+    assert!(err.to_string().contains("budget"), "{err}");
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn route_cap_survives_rebuild_in_sqlite_storage() {
