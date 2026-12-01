@@ -2,6 +2,8 @@ package dev.troupekit.contract
 
 import dev.troupekit.AgentBuilder
 import java.io.File
+import java.nio.file.Files
+import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -128,13 +130,13 @@ class RealModelTest {
         needKey(test, line, started)
         try {
             ContractRuntime.ready()
-            val dir = java.nio.file.Files.createTempDirectory("troupekit-b4").toFile()
+            val dir = Files.createTempDirectory("troupekit-b4").toFile()
             val database = File(dir, "runs.db")
             val marker = File(dir, "marker")
             val idFile = File(dir, "run-id")
-            val java = File(System.getProperty("java.home"), "bin/java").path
+            val javaBin = File(System.getProperty("java.home"), "bin/java").path
             val worker = ProcessBuilder(
-                java,
+                javaBin,
                 "-cp",
                 System.getProperty("java.class.path"),
                 "-Djna.library.path=" + System.getProperty("jna.library.path"),
@@ -151,7 +153,7 @@ class RealModelTest {
                 Thread.sleep(100)
             }
             worker.destroyForcibly().waitFor()
-            val code = "K" + java.util.UUID.randomUUID().toString().take(8)
+            val code = "K" + UUID.randomUUID().toString().take(8)
             val tool = LockboxTool(code)
             val answer = keeper(database.path, tool).resume(idFile.readText().trim())
             assertTrue("the resumed run never ran the tool", tool.calls >= 1)
