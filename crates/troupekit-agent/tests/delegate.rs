@@ -720,3 +720,32 @@ async fn a_restored_member_takes_the_callers_current_period() {
         "the restored member is admitted against today's spent key"
     );
 }
+
+#[tokio::test]
+async fn a_member_leaves_a_key_it_still_owes_to_the_caller() {
+    let mut s = setup(vec![text("member answer")], PRICE);
+    let down = Arc::new(crate::run::DownLedger::default());
+    down.down.store(true, Ordering::SeqCst);
+    s.io.ledger = down.clone();
+    let ledger = LedgerId::of(down.as_ref());
+    let tool = helper(Arc::new(s.io), DelegateSettings::default());
+    let goal = PeriodLimit {
+        key: "goal:1".into(),
+        max_usd_micros: 1_000_000,
+    };
+    let ctx = ctx()
+        .1
+        .with_ledger(ledger, vec!["goal:1".into()])
+        .with_periods(Some(goal), None);
+    let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert_eq!(
+        out.usage.cost_usd_micros, 20,
+        "the member paid for one call"
+    );
+    assert_eq!(down.inner.usage("goal:1").cost_usd_micros, 0);
+    assert!(
+        out.recorded_keys.is_empty(),
+        "an owed key is the caller's to record: {:?}",
+        out.recorded_keys
+    );
+}

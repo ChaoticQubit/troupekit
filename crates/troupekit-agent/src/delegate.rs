@@ -386,7 +386,8 @@ impl AgentTool {
     /// `ctx.max_usd_micros` and the caller's period limits. Returns the
     /// fenced reply with the member run's whole usage, not yet counted by
     /// the caller, and the caller keys the member already recorded it under
-    /// when both write one ledger.
+    /// when both write one ledger. A key the member still owes is left to
+    /// the caller: a ledger failure can overcount it, never drop it.
     async fn run_member(
         &self,
         member: RunId,
@@ -432,16 +433,19 @@ impl AgentTool {
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
+        let owed = run.owed_keys();
         let recorded: Vec<String> = if same_ledger {
             run.period_keys()
                 .into_iter()
-                .filter(|k| ctx.ledger_keys.contains(k))
+                .filter(|k| ctx.ledger_keys.contains(k) && !owed.contains(k))
                 .collect()
         } else {
             Vec::new()
         };
         assert!(
-            recorded.iter().all(|k| ctx.ledger_keys.contains(k)),
+            recorded
+                .iter()
+                .all(|k| ctx.ledger_keys.contains(k) && !owed.contains(k)),
             "only caller keys are reported as recorded"
         );
         self.reply(member, outcome, run.usage())

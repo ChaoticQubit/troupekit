@@ -431,6 +431,17 @@ impl AgentRun {
         self.settle(io).await
     }
 
+    /// Returns the period keys this run still owes a recorded cost under,
+    /// without repeats. A member run reports only its other keys as
+    /// recorded, so its caller records these itself.
+    pub(crate) fn owed_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.unrecorded.iter().map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.is_empty(), !self.owes());
+        keys
+    }
+
     /// Returns the run's id.
     /// Every event and checkpoint of the run carries it.
     /// It never changes.
