@@ -40,6 +40,7 @@ pub use laws::Laws;
 #[cfg(feature = "knowledge")]
 pub use memory::AgentMemory;
 pub use output::{IntoToolOutput, Json};
+pub use patterns::{Crew, Handoff, Task, Team};
 pub use storage::Storage;
 pub use team_agent::TeamMode;
 pub use tool::{tool, AsTool};
@@ -51,12 +52,13 @@ pub use troupekit_tools::JsonSchema;
 pub use troupekit_tools as tools;
 
 /// The names most programs need, for `use troupekit::prelude::*;`.
-/// Builder, built agent, outcome, storage, laws, errors and tools.
+/// Builder, built agent, outcome, storage, laws, errors, tools and the
+/// team, crew and handoff builders.
 /// `AsTool`, `IntoToolOutput` and `Input` stay at the crate root.
 pub mod prelude {
     pub use crate::{
-        agent, tool, Agent, BuiltAgent, BuiltGraph, Graph, Json, KitError, Laws, RunOutcome,
-        Storage,
+        agent, tool, Agent, BuiltAgent, BuiltGraph, Crew, Graph, Handoff, Json, KitError, Laws,
+        RunOutcome, Storage, Task, Team,
     };
     #[cfg(feature = "knowledge")]
     pub use crate::{AgentMemory, Knowledge};

@@ -29,9 +29,9 @@ pub use troupekit_local as local;
 pub use troupekit_kit::__private;
 #[cfg(feature = "kit")]
 pub use troupekit_kit::{
-    agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Graph, GraphReport, Input,
+    agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Crew, Graph, GraphReport, Handoff, Input,
     IntoToolOutput, Json, KitError, Laws, Progress, RunOutcome, RunStream, Storage, StreamSettings,
-    Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES, MAX_STEPS_PER_WINDOW,
+    Task, Team, Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES, MAX_STEPS_PER_WINDOW,
 };
 #[cfg(feature = "local")]
 pub use troupekit_kit::LocalChoice;
