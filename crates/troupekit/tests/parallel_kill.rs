@@ -276,11 +276,46 @@ async fn wait_for_kill_point(store: &SqliteStore, id: RunId, kind: Kind) {
     }
 }
 
+/// The end of one run: its finished state and the call logs of tool A
+/// and tool B.
+struct Ended {
+    run: GraphRun,
+    a: Vec<String>,
+    b: Vec<String>,
+}
+
+/// Loads the finished run `id` from the file at `path` and reads both
+/// call logs. Input: the path, the run and a watcher on the file.
+/// Output: the run, checked Done with both branch answers, and the logs.
+async fn ended(path: &Path, id: RunId, watcher: &SqliteStore) -> Ended {
+    assert_eq!(watcher.job(id).await.unwrap(), Some(JobState::Done));
+    let troupe = troupe_on(path).await;
+    let cp = troupe.checkpoints().latest(id).await.unwrap().unwrap();
+    let run = GraphRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(run.status(), &GraphStatus::Done);
+    assert_eq!(run.state()["a"], json!("A"));
+    assert_eq!(run.state()["b"], json!("B"));
+    Ended { run, a: call_log(watcher, LOG_A).await, b: call_log(watcher, LOG_B).await }
+}
+
+/// Runs the parallel workflow once with no kill, in a worker process on a
+/// fresh file with the gate open. Output: its end, the reference a killed
+/// run must match.
+async fn uninterrupted(dir: &Path) -> Ended {
+    let path = dir.join("parallel-reference.db");
+    let gate = dir.join("gate-reference");
+    std::fs::write(&gate, b"open").unwrap();
+    let id = new_run(&path, &gate).await;
+    let watcher = SqliteStore::open(&path).await.unwrap();
+    Worker::spawn(&path, id, Kind::Durable, &gate).finish().await;
+    ended(&path, id, &watcher).await
+}
+
 /// Runs one kill round on a fresh file: worker one stalls in tool B and
 /// is killed at the kill point; with `bump`, the parent then raises the
 /// run's budget through the runner, a step bump that saves a checkpoint.
-/// Worker two resumes with the gate open. Returns tool A's and B's logs.
-async fn kill_round(dir: &Path, round: usize, kind: Kind, bump: bool) -> (Vec<String>, Vec<String>) {
+/// Worker two resumes with the gate open. Returns the run's end.
+async fn kill_round(dir: &Path, round: usize, kind: Kind, bump: bool) -> Ended {
     let tag = format!("{round}-{}-{bump}", kind.name());
     let path = dir.join(format!("parallel-{tag}.db"));
     let gate = dir.join(format!("gate-{tag}"));
@@ -297,21 +332,14 @@ async fn kill_round(dir: &Path, round: usize, kind: Kind, bump: bool) -> (Vec<St
     }
     std::fs::write(&gate, b"open").unwrap();
     Worker::spawn(&path, id, kind, &gate).finish().await;
-    assert_eq!(watcher.job(id).await.unwrap(), Some(JobState::Done));
-    let troupe = troupe_on(&path).await;
-    let cp = troupe.checkpoints().latest(id).await.unwrap().unwrap();
-    let done = GraphRun::from_checkpoint(&cp).unwrap();
-    assert_eq!(done.status(), &GraphStatus::Done);
-    assert_eq!(done.state()["a"], json!("A"));
-    assert_eq!(done.state()["b"], json!("B"));
-    (call_log(&watcher, LOG_A).await, call_log(&watcher, LOG_B).await)
+    ended(&path, id, &watcher).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kill_after_branch_a_resume_reruns_only_b() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..runs() {
-        let (a, b) = kill_round(dir.path(), round, Kind::Durable, false).await;
+        let Ended { a, b, .. } = kill_round(dir.path(), round, Kind::Durable, false).await;
         assert_eq!(a.len(), 1, "round {round}: tool A ran again: {a:?}");
         assert_eq!(b.len(), 2, "round {round}: {b:?}");
         assert_eq!(b[0], b[1], "round {round}: tool B kept its idempotency key");
@@ -322,7 +350,7 @@ async fn kill_after_branch_a_resume_reruns_only_b() {
 async fn kill_then_budget_raise_reruns_only_b() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..runs() {
-        let (a, b) = kill_round(dir.path(), round, Kind::Durable, true).await;
+        let Ended { a, b, .. } = kill_round(dir.path(), round, Kind::Durable, true).await;
         assert_eq!(a.len(), 1, "round {round}: the step bump dropped A's kept write: {a:?}");
         assert_eq!(b.len(), 2, "round {round}: {b:?}");
     }
@@ -332,11 +360,26 @@ async fn kill_then_budget_raise_reruns_only_b() {
 async fn kill_with_whole_step_store_reruns_both() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..runs() {
-        let (a, b) = kill_round(dir.path(), round, Kind::WholeSteps, false).await;
+        let Ended { a, b, .. } = kill_round(dir.path(), round, Kind::WholeSteps, false).await;
         assert_eq!(a.len(), 2, "round {round}: a whole-step store reruns A: {a:?}");
         assert_eq!(a[0], a[1], "round {round}");
         assert_eq!(b.len(), 2, "round {round}: {b:?}");
         assert_eq!(b[0], b[1], "round {round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_parallel_run_resumes_to_the_uninterrupted_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = uninterrupted(dir.path()).await;
+    assert_eq!((reference.a.len(), reference.b.len()), (1, 1), "an uninterrupted run calls each branch once");
+    for round in 0..runs() {
+        let killed = kill_round(dir.path(), round, Kind::Durable, false).await;
+        assert_eq!(killed.run.state(), reference.run.state(), "round {round}: final state differs");
+        assert_eq!(killed.run.steps(), reference.run.steps(), "round {round}: step count differs");
+        assert_eq!(killed.run.usage(), reference.run.usage(), "round {round}: usage differs");
+        assert_eq!(killed.a.len(), reference.a.len(), "round {round}: the finished branch ran again: {:?}", killed.a);
+        assert_eq!(killed.b.len(), reference.b.len() + 1, "round {round}: only the branch in flight reruns: {:?}", killed.b);
     }
 }
 
