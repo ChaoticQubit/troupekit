@@ -147,8 +147,9 @@ enum Backing {
 }
 
 /// One named vector index in a Postgres store. Implements `VectorStore`
-/// (cosine similarity, exact in portable mode, HNSW in pgvector mode when
-/// the search has no filter and `dims` is at most 2 000) and
+/// (cosine similarity, exact in portable mode and for filtered searches;
+/// approximate HNSW in pgvector mode when the search has no filter and
+/// `dims` is at most 2 000, so a true neighbour can be missed) and
 /// `KeywordStore` (BM25 with the same formula as SQLite FTS5).
 #[derive(Clone)]
 pub struct PgVectors {
@@ -691,10 +692,13 @@ impl PgVectors {
         Ok(ranked)
     }
 
-    /// Cosine search through pgvector. Without a filter it orders by the
-    /// bare distance so the HNSW index serves it; with a filter it orders
-    /// by an expression the index cannot serve, an exact scan of the rows
-    /// the filter keeps, so a filter never returns fewer than `k` matches.
+    /// Cosine search through pgvector. Without a filter the HNSW index
+    /// serves it, which is approximate: it reads the `max(k, 40)` nearest
+    /// candidates the index finds, the same number `hnsw.ef_search` makes
+    /// it visit, and ranks them by score then lower key, so ties among the
+    /// candidates break as on SQLite, but a true neighbour the index misses
+    /// is not returned. With a filter it orders by an expression the index
+    /// cannot serve, an exact scan of the rows the filter keeps.
     async fn search_pgvector(
         &self,
         tx: &Transaction<'_>,
@@ -715,12 +719,13 @@ impl PgVectors {
             tx.batch_execute(&format!("SET LOCAL hnsw.ef_search = {ef}"))
                 .await
                 .map_err(pg)?;
+            let candidates = i64::try_from(ef).expect("ef bounded by MAX_K");
             tx.query_typed(
                 &format!(
                     "SELECT v.key, {distance}::float8 FROM {s}.chunk_vec_{id} v \
                      ORDER BY v.embedding OPERATOR({ext}.<=>) $1::text::{ext}.vector LIMIT $2"
                 ),
-                &[(&q, TEXT), (&limit, INT8)],
+                &[(&q, TEXT), (&candidates, INT8)],
             )
             .await
             .map_err(pg)?
@@ -748,6 +753,7 @@ impl PgVectors {
             ranked.push(Ranked { score, key });
         }
         ranked.sort_by(|a, b| b.cmp(a));
+        ranked.truncate(k);
         Ok(ranked)
     }
 }
