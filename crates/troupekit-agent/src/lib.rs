@@ -16,6 +16,7 @@ pub mod eval;
 pub mod io;
 pub mod loader;
 pub mod persona;
+mod record;
 pub mod run;
 pub mod schema;
 

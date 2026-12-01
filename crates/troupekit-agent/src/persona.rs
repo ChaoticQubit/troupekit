@@ -1,4 +1,5 @@
 use crate::dsl::{parse_call, Call};
+use troupekit_core::redact::{RedactConfig, Redactor};
 use crate::error::PersonaError;
 use crate::schema::compile_output;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,7 @@ pub struct Persona {
     pub max_turns: u32,
     pub max_tokens: u32,
     pub budget: Budget,
+    pub record: Option<RedactConfig>,
     pub source: String,
 }
 
@@ -80,6 +82,16 @@ struct PersonaFile {
     trace: Option<toml::Value>,
     trace_content: Option<bool>,
     trace_file: Option<String>,
+    record: Option<RecordFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    redact: RedactConfig,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +207,13 @@ impl Persona {
             raw.trace_file.as_deref(),
         )
         .map_err(|(field, msg)| err(field, msg))?;
+        let record = match raw.record {
+            Some(r) if r.enabled => {
+                Redactor::new(&r.redact).map_err(|e| err("record.redact", e.to_string()))?;
+                Some(r.redact)
+            }
+            _ => None,
+        };
         Ok(Persona {
             name: raw.name,
             display_name: raw.display_name,
@@ -211,6 +230,7 @@ impl Persona {
             max_turns,
             max_tokens,
             budget,
+            record,
             source: file.to_string(),
         })
     }

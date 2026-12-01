@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::event::Event;
+use troupekit_core::store::InteractionStore;
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;
 
@@ -58,6 +59,12 @@ pub trait AgentIo: Send + Sync {
     fn ledger(&self) -> &dyn UsageLedger;
     fn events(&self) -> &dyn EventSink;
     fn clock(&self) -> &dyn Clock;
+
+    /// The store the interaction record of a persona with `record` on is
+    /// written to. Default: none, and such a persona fails to start.
+    fn interactions(&self) -> Option<&dyn InteractionStore> {
+        None
+    }
 }
 
 /// An `AgentIo` built from plain fields: models by exact selector, a tool
@@ -70,6 +77,7 @@ pub struct SimpleIo {
     pub ledger: Arc<dyn UsageLedger>,
     pub events: Arc<dyn EventSink>,
     pub clock: Arc<dyn Clock>,
+    pub interactions: Option<Arc<dyn InteractionStore>>,
 }
 
 impl SimpleIo {
@@ -84,6 +92,7 @@ impl SimpleIo {
             ledger: Arc::new(InMemoryLedger::default()),
             events: Arc::new(VecSink::default()),
             clock: Arc::new(SystemClock),
+            interactions: None,
         }
     }
 
@@ -93,6 +102,13 @@ impl SimpleIo {
     pub fn with_model(mut self, selector: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.models
             .insert(selector.to_string(), ModelHandle { model, price });
+        self
+    }
+
+    /// Writes the interaction record of personas with `record` on to
+    /// `store`. Returns the io.
+    pub fn with_interactions(mut self, store: Arc<dyn InteractionStore>) -> Self {
+        self.interactions = Some(store);
         self
     }
 }
@@ -124,5 +140,9 @@ impl AgentIo for SimpleIo {
 
     fn clock(&self) -> &dyn Clock {
         self.clock.as_ref()
+    }
+
+    fn interactions(&self) -> Option<&dyn InteractionStore> {
+        self.interactions.as_deref()
     }
 }

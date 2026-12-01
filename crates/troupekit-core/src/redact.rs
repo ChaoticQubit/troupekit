@@ -382,6 +382,30 @@ impl Redactor {
         (out, changed)
     }
 
+    /// Replaces findings inside every string of `value` without the
+    /// field rules, for vendor blocks whose keys are not the developer's.
+    /// Output: the redacted value and whether anything changed.
+    pub fn strings(&self, value: &Value) -> (Value, bool) {
+        let mut out = value.clone();
+        let mut changed = false;
+        self.walk_strings(&mut out, &mut changed);
+        (out, changed)
+    }
+
+    fn walk_strings(&self, value: &mut Value, changed: &mut bool) {
+        match value {
+            Value::String(s) => {
+                if let Cow::Owned(r) = self.text(s) {
+                    *s = r;
+                    *changed = true;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.walk_strings(v, changed)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.walk_strings(v, changed)),
+            _ => {}
+        }
+    }
+
     fn walk(&self, value: &mut Value, field: &Value, changed: &mut bool) {
         match value {
             Value::String(s) => {

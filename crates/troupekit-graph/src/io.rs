@@ -226,6 +226,10 @@ impl AgentIo for ToolsIo<'_> {
     fn clock(&self) -> &dyn Clock {
         self.inner.clock()
     }
+
+    fn interactions(&self) -> Option<&dyn troupekit_core::store::InteractionStore> {
+        self.inner.interactions()
+    }
 }
 
 #[async_trait]
@@ -252,5 +256,9 @@ impl AgentIo for NodeIo<'_> {
 
     fn clock(&self) -> &dyn Clock {
         self.inner.clock()
+    }
+
+    fn interactions(&self) -> Option<&dyn troupekit_core::store::InteractionStore> {
+        self.inner.interactions()
     }
 }

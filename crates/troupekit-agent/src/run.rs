@@ -3,6 +3,7 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
+use crate::record;
 use crate::persona::{open_trace, Persona, SavedTrace};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
@@ -13,7 +14,8 @@ use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::{Checkpoint, CheckpointStore, LedgerId};
+use troupekit_core::redact::{RedactConfig, Redactor};
+use troupekit_core::store::{Checkpoint, CheckpointStore, InteractionRow, LedgerId, ReplySource, ToolRow};
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
@@ -102,6 +104,8 @@ struct RunSpec {
     output: Option<Value>,
     max_turns: u32,
     max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<RedactConfig>,
 }
 
 /// One agent run as plain serializable data: the persona snapshot, the
@@ -131,6 +135,14 @@ pub struct AgentRun {
     host_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<(RunId, u64)>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    replies: u64,
+}
+
+/// Leaves a zero reply count out of the checkpoint, so a run without the
+/// record saves the same state as before. Input: the count.
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Tells serde to leave a zero retry count out of the checkpoint, so a
@@ -171,6 +183,12 @@ impl AgentRun {
         for m in &models {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
+        if let Some(config) = &persona.record {
+            Redactor::new(config).map_err(|e| setup(format!("record.redact: {e}")))?;
+            if io.interactions().is_none() {
+                return Err(setup("record is on but the host gives no interaction store".into()));
+            }
+        }
         Ok(AgentRun {
             format: RUN_FORMAT,
             run_id: RunId::new(),
@@ -183,6 +201,7 @@ impl AgentRun {
                 output: persona.output.clone(),
                 max_turns: persona.max_turns,
                 max_tokens: persona.max_tokens,
+                record: persona.record.clone(),
             },
             limits: limits.with_budget(&persona.budget),
             messages: input,
@@ -197,6 +216,7 @@ impl AgentRun {
             trace: None,
             host_failed: false,
             parent: None,
+            replies: 0,
         })
     }
 
@@ -699,6 +719,7 @@ impl AgentRun {
             messages = content(serde_json::to_string(&req.messages).expect("messages serialize")),
         );
         let started = span.is_enabled().then(Instant::now);
+        let started_ms = io.clock().now_ms();
         let mut first_delta: Option<Instant> = None;
         let result = if stream {
             let (sink, clock, run_id, seq) = (io.events(), io.clock(), self.run_id, &mut self.seq);
@@ -761,7 +782,59 @@ impl AgentRun {
         }
         drop(span);
         self.bill(io, reply.usage, used).await?;
+        self.record_reply(io, handle, req, &reply, started_ms).await?;
         Ok(reply)
+    }
+
+    /// Compiles the redactor of a run with the record on. Output: `None`
+    /// with the record off, else the redactor or the failed outcome.
+    fn redactor(&mut self) -> Result<Option<Redactor>, StepOutcome> {
+        let Some(config) = &self.spec.record else {
+            return Ok(None);
+        };
+        match Redactor::new(config) {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => Err(self.fail(format!("record.redact: {e}"))),
+        }
+    }
+
+    /// Writes one billed reply to the interaction record, redacted, when
+    /// the record is on. Every reply of the run gets the next sequence
+    /// number, so a resumed step writes the same keys and changes nothing.
+    /// Output: the failed outcome when the store refuses the row.
+    async fn record_reply(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        reply: &CompletionResponse,
+        started_ms: i64,
+    ) -> Result<(), StepOutcome> {
+        let Some(redactor) = self.redactor()? else {
+            return Ok(());
+        };
+        let seq = self.replies;
+        self.replies += 1;
+        let Some(store) = io.interactions() else {
+            return Err(self.fail("record is on but the host gives no interaction store".into()));
+        };
+        let row = InteractionRow {
+            run_id: self.run_id,
+            step: self.steps,
+            seq,
+            persona: self.spec.persona.clone(),
+            model: handle.model.id().to_string(),
+            source: ReplySource::Model,
+            request: record::request(&redactor, req).0,
+            response: record::response(&redactor, reply).0,
+            usage: reply.usage,
+            started_ms,
+            finished_ms: io.clock().now_ms(),
+        };
+        if let Err(e) = store.record_call(row).await {
+            return Err(self.fail(format!("interaction record: {e}")));
+        }
+        Ok(())
     }
 
     /// Adds `usage`, a reply's or a failed call's, already priced by
@@ -804,6 +877,7 @@ impl AgentRun {
             );
         }
         let (run_id, step) = (self.run_id, self.steps);
+        let started_ms = io.clock().now_ms();
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
@@ -827,10 +901,14 @@ impl AgentRun {
                     span.record("is_error", out.is_error);
                     span.record("output", content(out.content.as_str()));
                 }
-                out
+                (out, io.clock().now_ms())
             }
         }))
         .await;
+        let (outputs, finished): (Vec<ToolOutput>, Vec<i64>) = outputs.into_iter().unzip();
+        if let Err(outcome) = self.record_tools(io, calls, &outputs, started_ms, &finished).await {
+            return outcome;
+        }
         assert_eq!(outputs.len(), calls.len());
         let spent = outputs
             .iter()
@@ -863,6 +941,44 @@ impl AgentRun {
             .push(Message::new(Role::Tool, parts).expect("tool results form a valid tool message"));
         self.state = RunState::CallModel;
         StepOutcome::Continue
+    }
+
+    /// Writes the step's tool calls to the interaction record, redacted,
+    /// when the record is on. Output: the failed outcome when the store
+    /// refuses a row.
+    async fn record_tools(
+        &mut self,
+        io: &dyn AgentIo,
+        calls: &[PendingCall],
+        outputs: &[ToolOutput],
+        started_ms: i64,
+        finished: &[i64],
+    ) -> Result<(), StepOutcome> {
+        assert_eq!(calls.len(), outputs.len());
+        assert_eq!(calls.len(), finished.len());
+        let Some(redactor) = self.redactor()? else {
+            return Ok(());
+        };
+        let Some(store) = io.interactions() else {
+            return Err(self.fail("record is on but the host gives no interaction store".into()));
+        };
+        for ((c, out), &finished_ms) in calls.iter().zip(outputs).zip(finished) {
+            let row = ToolRow {
+                run_id: self.run_id,
+                step: self.steps,
+                call_id: c.id.clone(),
+                name: c.name.clone(),
+                arguments: redactor.value(&c.arguments).0,
+                result: record::tool_result(&redactor, &out.content).0,
+                is_error: out.is_error,
+                started_ms,
+                finished_ms,
+            };
+            if let Err(e) = store.record_tool(row).await {
+                return Err(self.fail(format!("interaction record: {e}")));
+            }
+        }
+        Ok(())
     }
 
     async fn check(&mut self, io: &dyn AgentIo, answer: &str, used: &mut Usage) -> StepOutcome {
