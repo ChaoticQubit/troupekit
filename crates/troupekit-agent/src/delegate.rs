@@ -382,7 +382,8 @@ impl AgentTool {
     }
 
     /// Runs or resumes member run `member` on `task` and `context` within
-    /// `ctx.max_usd_micros`. Returns the fenced reply with the member run's
+    /// `ctx.max_usd_micros`. A resumed member takes the current member
+    /// limits, so a new period key or a lowered cap binds it. Returns the fenced reply with the member run's
     /// whole usage, not yet counted by the caller, and the caller keys the
     /// member already recorded it under when both write one ledger.
     async fn run_member(
@@ -400,9 +401,7 @@ impl AgentTool {
         };
         let mut run = match restored {
             Some(mut run) => {
-                if let Some(max) = caller {
-                    run.cap_run(max);
-                }
+                run.tighten(&self.settings.member_limits(caller));
                 run
             }
             None => match self.start(member, task, context, caller).await {

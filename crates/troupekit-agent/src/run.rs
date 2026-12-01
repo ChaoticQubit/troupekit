@@ -289,14 +289,6 @@ impl AgentRun {
         budget::period_keys(&self.limits)
     }
 
-    /// Tightens the run cap to at most `max`, such as a restored member
-    /// run under a caller with less budget left. Never loosens the cap.
-    /// Returns nothing; the next model call checks the new cap.
-    pub(crate) fn cap_run(&mut self, max: u64) {
-        self.limits.run = Some(self.limits.run.map_or(max, |r| r.min(max)));
-        assert!(self.limits.run <= Some(max), "the cap only tightens");
-    }
-
     /// Returns the run and step this run was forked from, if any.
     /// A run started with `new` has no parent.
     /// The parent's checkpoints are never changed by a fork.
