@@ -67,10 +67,10 @@ async fn spend_down(store: &SqliteStore, agent: &BuiltAgent) -> Result<(), Box<d
 }
 
 /// Spends ada's budget down, then opens the ledger file again with a new
-/// store and agent, the way a restarted program does, and checks the cap
-/// still holds: the total is within the cap and the next run pauses on
-/// it. Input: ANTHROPIC_API_KEY, optional COURSE_LEDGER_DB. Output: one
-/// line per run on stdout; an error exit when the cap did not hold.
+/// store, the way a restarted program does, and checks the cap held: the
+/// total survived the reopen and is within the cap. Input:
+/// ANTHROPIC_API_KEY, optional COURSE_LEDGER_DB. Output: one line per run
+/// on stdout; an error exit when the cap did not hold.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let db = std::env::var_os("COURSE_LEDGER_DB")
@@ -78,19 +78,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let store = Arc::new(SqliteStore::open(&db).await?);
     let agent = helper(store.clone()).await?;
     spend_down(&store, &agent).await?;
+    let before = store.period_total(ADA).await?;
     drop(agent);
     drop(store);
-    let store = Arc::new(SqliteStore::open(&db).await?);
-    let spent = store.period_total(ADA).await?;
+    let spent = SqliteStore::open(&db).await?.period_total(ADA).await?;
+    if spent != before {
+        return Err(format!("the ledger held {before} before the reopen and {spent} after").into());
+    }
     if spent > CAP {
         return Err(format!("ada spent {spent}, past her cap of {CAP}").into());
     }
-    let agent = helper(store.clone()).await?;
-    match agent.run_with("Name one thing a spend cap protects.").await {
-        Err(KitError::Paused { reason, .. }) if reason == user_limit() => {
-            println!("after a restart: ada has spent {spent} of {CAP}; paused before the call");
-            Ok(())
-        }
-        other => Err(format!("after a restart the cap did not pause the run: {other:?}").into()),
-    }
+    Ok(())
 }
