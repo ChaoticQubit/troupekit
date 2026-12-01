@@ -191,6 +191,20 @@ jobs:
       - name: ledger reader test
         if: always()
         run: cargo test -p xtask --locked --features ledger ci::e2e_ledger
+      - name: release assertions row
+        if: always()
+        run: |
+          started=$(date +%s)
+          status=fail
+          if [ "$E2E_RECORD" = true ]; then
+            target/debug/xtask record "$E2E_RECORD_DIR/checks" "cargo xtask check-asserts" -- target/debug/xtask check-asserts && status=pass
+          else
+            target/debug/xtask check-asserts && status=pass
+          fi
+          jq -nc --arg status "$status" --argjson ms "$(( ($(date +%s) - started) * 1000 ))" \
+            '{feature: "assertions.release", test: "cargo xtask check-asserts", source: "xtask/src/ci/check_asserts.rs", mode: "offline", status: $status, duration_ms: $ms, cost_usd_micros: null}' \
+            >> "$E2E_RESULTS"
+          [ "$status" = pass ]
       - name: results file
         if: always()
         env:
@@ -321,7 +335,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
-            --jq '.artifacts[] | "\(.id) \(.name)"' > "$RUNNER_TEMP/artifacts.txt"
+            --jq '.artifacts[] | "\(.id) \(.name)"' > "$RUNNER_TEMP/artifacts.txt" || {
+            echo "::warning::could not list this run's artifacts; the index has no video links"
+            : > "$RUNNER_TEMP/artifacts.txt"
+          }
           cargo build --locked -p xtask
           target/debug/xtask recordings-index --run-url "$RUN_URL" --artifacts "$RUNNER_TEMP/artifacts.txt" \
             crates/troupekit-e2e/claims.toml recordings recordings/index.json \
