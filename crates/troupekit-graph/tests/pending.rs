@@ -876,6 +876,83 @@ async fn kept_write_whose_slot_is_gone_is_traced_and_refused() {
     assert_eq!(gates.calls("a").len(), 2, "a whose kept slot is gone runs again after the escape");
 }
 
+fn spent(write: &mut Value, input_tokens: u64, cost_usd_micros: u64) {
+    let finished = match write.get_mut("finished") {
+        Some(f) => f,
+        None => write,
+    };
+    finished["usage"] = json!({
+        "input_tokens": input_tokens,
+        "output_tokens": 0,
+        "cost_usd_micros": cost_usd_micros,
+    });
+}
+
+#[tokio::test]
+async fn dropped_kept_results_keep_their_usage() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let mut run = started(HUMAN_FAN, &io, &store, &gates).await;
+    let id = run.run_id();
+    gates.open("a");
+    run.step_durable(&io, &store).await.unwrap();
+    let kept = store.take(id, 2, 0);
+    assert_eq!(kept.node(), "a");
+    let mut write = kept.write().clone();
+    write["nth"] = json!(5);
+    spent(&mut write, 40, 7_000);
+    store.put(id, 2, BranchWrite::new(0, "a", write));
+    let before = GraphRun::restore(&store, id).await.unwrap().usage();
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["a".to_string()]);
+    assert_eq!(run.usage().cost_usd_micros, before.cost_usd_micros + 7_000);
+    assert_eq!(run.usage().input_tokens, before.input_tokens + 40);
+    let run = restart(&store, &run).await;
+    assert_eq!(run.usage().cost_usd_micros, before.cost_usd_micros + 7_000, "the saved run keeps it");
+}
+
+#[tokio::test]
+async fn a_dropped_agent_result_counts_each_model_call_once() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let id = crash_after_branch_a(AGENT_FAN, &io, &store, &gates).await;
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["a".to_string()]);
+    let mut run = restart(&store, &run).await;
+    gates.open("b");
+    done(drive(&mut run, &io, &store).await);
+    let calls = u64::try_from(model.calls()).unwrap();
+    assert_eq!(run.usage().input_tokens, 10 * calls, "the dropped call and its re-run are each counted once");
+}
+
+#[tokio::test]
+async fn dropped_kept_results_of_a_child_keep_their_usage() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = WithFlows {
+        inner: io(&gates, model()),
+        kid: KID_FAN,
+    };
+    let id = crash_inside_child(&io, &store, &gates).await;
+    let (child, step, branch) = store
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|((run, _, _), w)| *run != id && w.node() == "ka")
+        .map(|(key, _)| *key)
+        .unwrap();
+    let kept = store.take(child, step, branch);
+    let mut write = kept.write().clone();
+    spent(&mut write, 40, 7_000);
+    store.put(child, step, BranchWrite::new(branch, "zz", write));
+    let before = GraphRun::restore(&store, id).await.unwrap().usage();
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["f/zz".to_string()]);
+    assert_eq!(run.usage().cost_usd_micros, before.cost_usd_micros + 7_000);
+    assert_eq!(run.usage().input_tokens, before.input_tokens + 40);
+}
+
 async fn restart(store: &Store, run: &GraphRun) -> GraphRun {
     store.save(run.checkpoint()).await.unwrap();
     GraphRun::restore(store, run.run_id()).await.unwrap()

@@ -1577,6 +1577,7 @@ impl GraphRun {
         let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
+                run.keep_dropped_usage(&m.done);
                 m.done.into_keys().map(|slot| slot.node).collect()
             }
             None => Vec::new(),
@@ -1590,6 +1591,34 @@ impl GraphRun {
         run.status = GraphStatus::Queued;
         assert!(run.kept_writes_from() > next, "no dropped write is read again");
         Ok((run, dropped))
+    }
+
+    /// Adds to the run total what each kept result in `done` spent, before
+    /// `restore_dropping_kept` drops it, so the run cap still counts a
+    /// branch that pays again. A tool result, or a run no live branch
+    /// holds, counts whole; a branch's own agent or child run counts only
+    /// the part past the usage the live branch already carries.
+    fn keep_dropped_usage(&mut self, done: &BTreeMap<Slot, Finished>) {
+        let before = self.usage();
+        let live = slots(&self.branches);
+        for (slot, finished) in done {
+            let at = live.iter().position(|s| s == slot).map(|i| &self.branches[i].at);
+            let spent = match (finished, at) {
+                (Finished::Tool { usage, .. }, _) => *usage,
+                (Finished::Agent { run: kept, .. }, Some(At::Agent { run: current, .. }))
+                    if kept.run_id() == current.run_id() =>
+                {
+                    usage_past(kept.usage(), current.usage())
+                }
+                (Finished::Agent { run, .. }, _) => run.usage(),
+                (Finished::Flow { run: kept, .. }, Some(At::Flow { run: current })) if kept.run_id == current.run_id => {
+                    usage_past(kept.usage(), current.usage())
+                }
+                (Finished::Flow { run, .. }, _) => run.usage(),
+            };
+            self.usage += spent;
+        }
+        check_kept_usage(&before, &self.usage());
     }
 
     /// Takes the kept results the next step of each child run this run
@@ -1610,6 +1639,7 @@ impl GraphRun {
             if let Some(m) = child.marks.take() {
                 let next = child.steps + 1;
                 assert_eq!(m.step, next, "a child's marks are for its next step");
+                child.keep_dropped_usage(&m.done);
                 dropped.extend(m.done.into_keys().map(|slot| slot.node));
                 let makes_children = child
                     .workflow
@@ -3361,6 +3391,16 @@ fn check_grants(granted: u64, free: u64) {
 
 fn check_seq_range(first: u64, last: u64) {
     assert!(last - first < SEQ_STRIDE, "one attempt of a step stays inside its seq range");
+}
+
+/// Returns what `kept` spent past `counted`, field by field, never below
+/// zero: the part of a kept run's usage its live branch does not carry yet.
+fn usage_past(kept: Usage, counted: Usage) -> Usage {
+    Usage {
+        input_tokens: kept.input_tokens.saturating_sub(counted.input_tokens),
+        output_tokens: kept.output_tokens.saturating_sub(counted.output_tokens),
+        cost_usd_micros: kept.cost_usd_micros.saturating_sub(counted.cost_usd_micros),
+    }
 }
 
 fn check_kept_usage(before: &Usage, after: &Usage) {
