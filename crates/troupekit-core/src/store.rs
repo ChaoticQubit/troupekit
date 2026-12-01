@@ -188,8 +188,9 @@ pub enum Hold {
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A ledger
-/// shared by several processes overrides `hold`, `held` and `release`, so
-/// a call's worst case is held where every process sees it.
+/// shared by several processes overrides `hold`, `held`, `release` and
+/// `settle`, so a call's worst case is held where every process sees it
+/// and its cost replaces the hold in one step.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
