@@ -63,10 +63,6 @@ impl Cancel {
     fn set(&self) {
         self.0.store(true, Ordering::SeqCst)
     }
-
-    fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
 }
 
 /// Copies the flag out of an optional `_Cancel`, so the wait can read it

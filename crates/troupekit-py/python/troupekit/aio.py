@@ -19,7 +19,7 @@ async def _until_cancelled(call, *args):
     """
     cancel = _troupekit._Cancel()
     try:
-        return await asyncio.to_thread(call, *args, cancel=cancel)
+        return await asyncio.to_thread(call, *args, _cancel=cancel)
     except asyncio.CancelledError:
         cancel.set()
         raise

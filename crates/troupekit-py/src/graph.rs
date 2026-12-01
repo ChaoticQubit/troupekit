@@ -90,49 +90,49 @@ pub struct GraphHandle(Arc<neutral::GraphHandle>);
 
 #[pymethods]
 impl GraphHandle {
-    #[pyo3(signature = (input, *, cancel=None))]
+    #[pyo3(signature = (input, *, _cancel=None))]
     fn run(
         &self,
         py: Python<'_>,
         input: String,
-        cancel: Option<PyRef<'_, Cancel>>,
+        _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<String> {
-        wait_or_cancel(py, self.0.run(input), flag(cancel))
+        wait_or_cancel(py, self.0.run(input), flag(_cancel))
     }
 
-    #[pyo3(signature = (input, *, cancel=None))]
+    #[pyo3(signature = (input, *, _cancel=None))]
     fn run_result(
         &self,
         py: Python<'_>,
         input: String,
-        cancel: Option<PyRef<'_, Cancel>>,
+        _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<GraphResult> {
-        wait_or_cancel(py, self.0.run_result(input), flag(cancel)).map(Into::into)
+        wait_or_cancel(py, self.0.run_result(input), flag(_cancel)).map(Into::into)
     }
 
     fn start(&self, py: Python<'_>, input: String) -> PyResult<String> {
         wait(py, self.0.start(input))
     }
 
-    #[pyo3(signature = (run_id, *, cancel=None))]
+    #[pyo3(signature = (run_id, *, _cancel=None))]
     fn resume(
         &self,
         py: Python<'_>,
         run_id: String,
-        cancel: Option<PyRef<'_, Cancel>>,
+        _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<String> {
-        wait_or_cancel(py, self.0.resume(run_id), flag(cancel))
+        wait_or_cancel(py, self.0.resume(run_id), flag(_cancel))
     }
 
-    #[pyo3(signature = (run_id, budget_ms, *, cancel=None))]
+    #[pyo3(signature = (run_id, budget_ms, *, _cancel=None))]
     fn resume_for(
         &self,
         py: Python<'_>,
         run_id: String,
         budget_ms: u64,
-        cancel: Option<PyRef<'_, Cancel>>,
+        _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Progress> {
-        wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(cancel)).map(Into::into)
+        wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(_cancel)).map(Into::into)
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {
