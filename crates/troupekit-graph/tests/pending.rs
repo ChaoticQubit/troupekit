@@ -1506,3 +1506,107 @@ async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
     assert_eq!(state["y"], json!("a1"));
     assert!(!run.owes());
 }
+
+struct Nested {
+    inner: SimpleGraphIo,
+}
+
+#[async_trait]
+impl troupekit_graph::GraphIo for Nested {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.inner.agent()
+    }
+
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.inner.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.inner.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, GraphError> {
+        let text = match name {
+            "kid" => KID_NESTS,
+            "grandkid" => GRANDKID,
+            _ => panic!("no flow `{name}`"),
+        };
+        troupekit_graph::Flow::parse(&format!("test/{name}.toml"), text)
+            .map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+const KID_NESTS: &str = "name = 'kid'\nstart = 'p'\n[state]\nseed = 'string?'\nmore = 'string?'\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'gk'\nkind = 'flow'\nflow = 'grandkid'\nreturns = 'out'\nwrites = 'out'\n[[nodes]]\nid = 'q'\nkind = 'tool'\ntool = 's'\nwrites = 'more'\n[[nodes]]\nid = 'kb'\nkind = 'tool'\ntool = 'b'\nwrites = 'other'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'p'\nto = 'gk'\n[[edges]]\nfrom = 'p'\nto = 'q'\n[[edges]]\nfrom = 'q'\nto = 'kb'\n[[edges]]\nfrom = 'gk'\nto = 'j'\n[[edges]]\nfrom = 'kb'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+const GRANDKID: &str = "name = 'grandkid'\nstart = 'ga'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'ga'\nkind = 'agent'\npersona = 'judged'\nprompt = 'Write.'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'ga'\nto = 'e'\n";
+
+/// Dropping the kept results of a step cut two subflows deep counts the
+/// grandchild's dropped judge call once: the grandchild's own dropped
+/// result is counted before the child's kept copy of the grandchild, so
+/// the child counts only what the grandchild does not already hold.
+#[tokio::test]
+async fn dropped_kept_results_two_subflows_deep_count_each_call_once() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("{\"score\": 9}", 10)));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "judged.toml".to_string(),
+            "name = 'judged'\ndisplay_name = 'J'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\nevals = [\"judge('Short', 5)\"]\n".to_string(),
+        )],
+    ))]);
+    let io = Nested {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+    };
+    let flow = troupekit_graph::Flow::parse("test/line.toml", SUB_LINE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    for _ in 0..6 {
+        let out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(out, GraphOutcome::Continue);
+        if gates.calls("s").len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(gates.calls("s").len(), 3, "the parent seed and the child's p and q ran");
+    assert_eq!(model.calls(), 1, "the grandchild's agent answered");
+    let gk_kept = || store.writes.lock().unwrap().values().any(|w| w.node() == "gk");
+    bounded("the grandchild's kept result", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while kb waits: {out:?}"),
+            () = async {
+                while !gk_kept() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(model.calls(), 2, "the judge call ran in the cut step");
+    let before = GraphRun::restore(&store, id).await.unwrap().usage();
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert!(dropped.contains(&"f/gk".to_string()), "{dropped:?}");
+    assert_eq!(
+        run.usage().input_tokens,
+        before.input_tokens + 10,
+        "the dropped judge call counts once"
+    );
+}

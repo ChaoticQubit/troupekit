@@ -1629,15 +1629,18 @@ impl GraphRun {
     /// it took on by one step, so `child_writes` drops them after the save
     /// and no restore reads them again. A moved child that makes child runs
     /// of its own skips its child ids ahead, as the parent does, so the
-    /// re-run never reads rows of a grandchild the cut step began. Returns
-    /// the dropped nodes as `parent node/child node` paths, or the error
-    /// when a child has made too many child runs.
+    /// re-run never reads rows of a grandchild the cut step began. A child's
+    /// own children are dropped first, so the child's kept copy of a
+    /// grandchild counts only the usage that grandchild does not hold yet.
+    /// Returns the dropped nodes as `parent node/child node` paths, or the
+    /// error when a child has made too many child runs.
     fn drop_child_marks(&mut self) -> Result<Vec<String>, GraphError> {
         let mut out = Vec::new();
         for b in &mut self.branches {
             let At::Flow { run: child } = &mut b.at else {
                 continue;
             };
+            let nested = child.drop_child_marks()?;
             let mut dropped = Vec::new();
             if let Some(m) = child.marks.take() {
                 let next = child.steps + 1;
@@ -1664,7 +1667,7 @@ impl GraphRun {
                 child.steps = next;
                 assert!(child.kept_writes_from() > next, "no dropped child write is read again");
             }
-            dropped.extend(child.drop_child_marks()?);
+            dropped.extend(nested);
             out.extend(dropped.into_iter().map(|n| format!("{}/{n}", b.node)));
         }
         Ok(out)
