@@ -122,10 +122,6 @@ fn check_task(
             return err("when", m);
         }
     }
-    if t.when.is_some() && i + 1 == tasks.len() && base(tasks).is_none() {
-        let m = "the crew answers with its last result, and `when` can skip every task";
-        return err("when", m.to_string());
-    }
     if t.when.is_some() && t.human_input && i + 1 < tasks.len() {
         let m = "the next task reads this feedback, but `when` can skip it".to_string();
         return err("human_input", m);
@@ -264,6 +260,11 @@ impl Wiring {
 
 fn sequential(file: &str, name: &str, crew: &CrewRaw) -> Result<Table, WorkflowError> {
     let tasks = &crew.tasks;
+    if base(tasks).is_none() {
+        let field = format!("crew.tasks[{}].when", tasks.len() - 1);
+        let m = "the crew answers with its last result, and `when` can skip every task";
+        return Err(WorkflowError::new(file, &field, m));
+    }
     let closers = check_spans(file, tasks)?;
     let first = entry(&tasks[0]);
     let mut t = FlowTable::new(file, name, &first);

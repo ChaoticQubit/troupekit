@@ -481,8 +481,11 @@ fn a_skippable_last_task_shares_the_answer_key_with_the_last_task_without_when()
     assert_eq!(strs(&node(&table, "d")["reads"]), ["input", "a", "output"]);
     assert!(table["state"].get("b").is_none());
     assert!(edge_list(&table).contains(&("when_d", "end", Some("false"))));
-    let all_skippable = crew(&[&task("a", "when = 'go'"), &task("b", "when = 'more'")])
-        .replacen("[[crew.tasks]]", state, 1);
+    let all_skippable = crew(&[&task("a", "when = 'go'"), &task("b", "when = 'more'")]).replacen(
+        "[[crew.tasks]]",
+        state,
+        1,
+    );
     refused(&all_skippable, "crew.tasks[1].when", "can skip every task");
 }
 

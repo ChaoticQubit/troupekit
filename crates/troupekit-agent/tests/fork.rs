@@ -144,7 +144,11 @@ async fn fork_cut_from_a_run_that_hit_max_turns_makes_a_model_call() {
     assert_eq!(fork.retries(), 0);
     assert_eq!(fork.retry_at_ms(), None);
     assert!(!fork.host_failed());
-    assert_eq!(fork.usage(), run.usage(), "spend caps still count the source");
+    assert_eq!(
+        fork.usage(),
+        run.usage(),
+        "spend caps still count the source"
+    );
     assert_eq!(
         step_to_end(&mut fork, &s.io).await,
         StepOutcome::Done(json!("fresh"))
