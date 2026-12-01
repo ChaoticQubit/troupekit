@@ -745,3 +745,18 @@ partial = ["L3"]
 name = "test_python_killed_run_resumes_in_a_new_process"
 claims = ["B4", "D1"]
 partial = ["B4"]
+
+[[test]]
+name = "retry::a_rate_limited_call_waits_the_server_delay_then_answers"
+claims = ["P6"]
+partial = ["P6"]
+
+[[test]]
+name = "retry::a_stream_cut_before_its_first_delta_is_retried"
+claims = ["P6"]
+partial = ["P6"]
+
+[[test]]
+name = "retry::a_stream_cut_after_its_first_delta_is_not_retried"
+claims = ["P6"]
+partial = ["P6"]

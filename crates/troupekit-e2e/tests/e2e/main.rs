@@ -9,6 +9,7 @@ mod harness;
 #[cfg(feature = "local")]
 mod offline;
 mod retrieval;
+mod retry;
 #[cfg(feature = "local")]
 mod route_spend;
 mod spend;
