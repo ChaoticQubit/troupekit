@@ -35,12 +35,13 @@ class KillResumeTest {
         return FileInputStream(descriptor.fileDescriptor).use { it.readBytes().decodeToString() }.also { descriptor.close() }
     }
 
-    private fun launch(reset: Boolean, budgetMs: Long? = null) {
+    private fun launch(reset: Boolean, budgetMs: Long? = null, gapMs: Long? = null) {
         if (reset) shell("am force-stop $pkg")
         val extras = buildString {
             append(" --ez scripted true")
             if (reset) append(" --ez resetState true")
             if (budgetMs != null) append(" --el resumeForBudgetMs $budgetMs")
+            if (gapMs != null) append(" --el scriptedGapMs $gapMs")
         }
         shell("am start -W -n $pkg/.MainActivity$extras")
     }
@@ -130,10 +131,14 @@ class KillResumeTest {
 
     @Test
     fun android_stream_shows_deltas() {
-        launch(reset = true)
+        launch(reset = true, gapMs = 5_000)
         ask("How do I reset my password?")
-        waitUntil("partial answer") { text("streaming")?.contains("Open Settings") == true }
-        val partial = text("streaming")!!
+        var matched: String? = null
+        waitUntil("partial answer") {
+            matched = text("streaming")?.takeIf { it.contains("Open Settings") }
+            matched != null
+        }
+        val partial = matched!!
         waitUntil("answer") { nodes("answer").any { it.text?.contains("account-password-reset.md") == true } }
         val answer = nodes("answer").first().text.toString()
         assertTrue("$partial is not a prefix of $answer", answer.startsWith(partial))
