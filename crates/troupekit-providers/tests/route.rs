@@ -904,11 +904,26 @@ async fn a_failed_remote_call_before_a_fallback_is_charged_and_billed() {
     assert_eq!(
         reply.usage,
         Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_usd_micros: 0
+        },
+        "a plain call returns the local reply's own usage"
+    );
+    assert_eq!(ledger.costs(), [30], "the failed cloud try is charged");
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let billed = model.complete_billed(&req()).await.unwrap();
+    assert_eq!(
+        billed.usage,
+        Usage {
             input_tokens: 20,
             output_tokens: 20,
             cost_usd_micros: 30
         },
-        "the reply bills the failed cloud try too"
+        "the billed reply carries the failed cloud try too"
     );
     assert_eq!(ledger.costs(), [30], "only the remote try is charged");
 }
@@ -1588,7 +1603,11 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
     assert_eq!(declared.cost_usd_micros(&summed), 240, "the sum priced as one long call");
     let (model, ledger) = declared_cloud("", retried_at(declared), declared);
     let reply = model.complete(&req()).await.unwrap();
-    assert_eq!(reply.usage.cost_usd_micros, 60, "two short tries of 30");
+    assert_eq!(reply.usage.cost_usd_micros, 30, "a plain call returns the reply's own short try");
+    assert_eq!(ledger.costs(), [60], "the ledger bills two short tries of 30");
+    let (model, ledger) = declared_cloud("", retried_at(declared), declared);
+    let billed = model.complete_billed(&req()).await.unwrap();
+    assert_eq!(billed.usage.cost_usd_micros, 60, "two short tries of 30");
     assert_eq!(ledger.costs(), [60]);
 }
 
