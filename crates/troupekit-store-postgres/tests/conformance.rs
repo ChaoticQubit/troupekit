@@ -137,7 +137,7 @@ impl Opened for PgSchema {
             lines.push(
                 stdout
                     .lines()
-                    .filter_map(|l| l.strip_prefix(PEER_LINE))
+                    .filter_map(|l| l.split_once(PEER_LINE).map(|(_, rest)| rest))
                     .map(str::to_string)
                     .collect(),
             );
@@ -199,11 +199,9 @@ async fn postgres_backend_passes_the_suite() {
                 std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
                 "TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
             );
-            writeln!(
-                std::io::stderr(),
-                "SKIP postgres_backend_passes_the_suite: TROUPEKIT_PG_URL is not set"
-            )
-            .unwrap();
+            std::io::stderr()
+                .write_all(b"SKIP postgres_backend_passes_the_suite: TROUPEKIT_PG_URL is not set\n")
+                .unwrap();
             return;
         }
     };

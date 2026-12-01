@@ -1025,7 +1025,7 @@ mod tests {
 
     #[test]
     fn ranking_prefers_higher_scores_then_lower_keys() {
-        let mut r = vec![
+        let mut r = [
             Ranked { score: 0.5, key: 9 },
             Ranked { score: 0.9, key: 3 },
             Ranked { score: 0.5, key: 2 },

@@ -42,7 +42,9 @@ fn url(case: &str) -> Option<String> {
 /// Prints the skip of `case` on the real stderr, which the test harness
 /// does not capture, so a skipped run never looks like a passing one.
 fn skip(case: &str, why: &str) {
-    writeln!(std::io::stderr(), "SKIP {case}: {why}").unwrap();
+    std::io::stderr()
+        .write_all(format!("SKIP {case}: {why}\n").as_bytes())
+        .unwrap();
 }
 
 /// Returns a schema name no other case or run uses.
