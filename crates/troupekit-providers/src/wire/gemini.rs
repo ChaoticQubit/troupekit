@@ -26,7 +26,7 @@ pub fn encode(
         let mut parts = Vec::new();
         for part in &m.parts {
             parts.push(match part {
-                ContentPart::Hosted { .. } => continue,
+                ContentPart::Hosted { .. } | ContentPart::Reasoning { .. } => continue,
                 ContentPart::Text { text } => json!({"text": text}),
                 ContentPart::Image {
                     media_type,
@@ -105,12 +105,17 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     StreamDecoder::default().event(body)
 }
 
-/// Decodes one Gemini stream. Thought parts are skipped, each function
-/// call arrives whole, and calls without a wire id get `call_<n>`,
-/// numbered per reply. Make one per streamed reply.
+/// The reasoning block index of a reply's thought parts. Gemini gives
+/// thoughts no index; reasoning indexes are their own space in the fold.
+const THOUGHT_INDEX: u32 = 0;
+
+/// Decodes one Gemini stream. Thought parts join one reasoning block per
+/// reply, each function call arrives whole, and calls without a wire id
+/// get `call_<n>`, numbered per reply. Make one per streamed reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     next_call: u32,
+    thinking: bool,
 }
 
 impl StreamDecoder {
@@ -130,6 +135,17 @@ impl StreamDecoder {
                 .flatten()
             {
                 if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    if !self.thinking {
+                        self.thinking = true;
+                        out.push(Delta::ReasoningStarted {
+                            index: THOUGHT_INDEX,
+                            block: json!({"thought": true}),
+                        });
+                    }
+                    out.push(Delta::ReasoningDelta {
+                        index: THOUGHT_INDEX,
+                        text: str_at(part, "/text").unwrap_or_default().to_owned(),
+                    });
                     continue;
                 }
                 out.extend(text_delta(str_at(part, "/text")));

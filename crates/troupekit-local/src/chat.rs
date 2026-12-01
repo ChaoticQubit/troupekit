@@ -217,7 +217,7 @@ impl LocalChat {
                             "local models do not take images",
                         ))
                     }
-                    ContentPart::Hosted { .. } => {}
+                    ContentPart::Hosted { .. } | ContentPart::Reasoning { .. } => {}
                 }
             }
             if !lines.is_empty() {

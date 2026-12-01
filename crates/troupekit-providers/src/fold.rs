@@ -14,6 +14,7 @@ pub struct Fold {
     parts: Vec<ContentPart>,
     calls: BTreeMap<u32, (usize, String)>,
     hosted: BTreeMap<u32, (usize, String)>,
+    reasoning: BTreeMap<u32, usize>,
     usage: Usage,
     stop: Option<StopReason>,
 }
@@ -65,6 +66,26 @@ impl Fold {
                     block: block.clone(),
                 });
             }
+            Delta::ReasoningStarted { index, block } => {
+                if self.reasoning.contains_key(index) {
+                    return Err(decode_error(format!("reasoning {index} started twice")));
+                }
+                self.reasoning.insert(*index, self.parts.len());
+                self.parts.push(ContentPart::Reasoning {
+                    text: reasoning_text(block),
+                    block: block.clone(),
+                });
+            }
+            Delta::ReasoningDelta { index, text } => {
+                let (part, block) = self.reasoning_part(*index)?;
+                part.push_str(text);
+                let joined = Value::String(part.clone());
+                block[REASONING_TEXT_KEY] = joined;
+            }
+            Delta::ReasoningSignature { index, signature } => {
+                let (_, block) = self.reasoning_part(*index)?;
+                block["signature"] = Value::String(signature.clone());
+            }
             Delta::ToolCallArgs { index, json } => match self
                 .calls
                 .get_mut(index)
@@ -100,6 +121,19 @@ impl Fold {
         Ok(())
     }
 
+    /// The text and block of the reasoning part started at `index`.
+    /// Returns `Decode` when no reasoning block started there.
+    fn reasoning_part(&mut self, index: u32) -> Result<(&mut String, &mut Value), ProviderError> {
+        let pos = *self
+            .reasoning
+            .get(&index)
+            .ok_or_else(|| decode_error(format!("reasoning for unknown block {index}")))?;
+        match &mut self.parts[pos] {
+            ContentPart::Reasoning { text, block } => Ok((text, block)),
+            _ => unreachable!("a reasoning slot always points at its reasoning part"),
+        }
+    }
+
     /// The usage the deltas so far report, at zero cost, so a reply that
     /// fails after its usage arrived can still be billed. Output: the
     /// totals the last usage delta set, zero before any.
@@ -118,6 +152,7 @@ impl Fold {
             mut parts,
             calls,
             hosted,
+            reasoning: _,
             usage,
             stop,
         } = self;
@@ -166,4 +201,18 @@ impl Fold {
             stop,
         })
     }
+}
+
+/// The key of a reasoning block that holds its readable text: Anthropic
+/// `thinking` blocks carry it there, and Gemini thought parts are
+/// rebuilt with it so both fold the same way.
+const REASONING_TEXT_KEY: &str = "thinking";
+
+/// The readable text a reasoning `block` starts with: its `thinking`
+/// field, or empty for a redacted block. Output: the text.
+fn reasoning_text(block: &Value) -> String {
+    block[REASONING_TEXT_KEY]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }

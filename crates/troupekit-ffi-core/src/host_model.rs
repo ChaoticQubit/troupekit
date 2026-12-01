@@ -374,7 +374,7 @@ fn render_message(
                 }
                 out.push(result);
             }
-            ContentPart::Hosted { .. } => {}
+            ContentPart::Hosted { .. } | ContentPart::Reasoning { .. } => {}
         }
     }
     let role = match message.role {

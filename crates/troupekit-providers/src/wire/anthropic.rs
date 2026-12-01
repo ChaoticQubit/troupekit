@@ -91,7 +91,10 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
                     json: b["input"].to_string(),
                 });
             }
-            Some("thinking") | Some("redacted_thinking") => {}
+            Some("thinking") | Some("redacted_thinking") => out.push(Delta::ReasoningStarted {
+                index,
+                block: b.clone(),
+            }),
             Some(_) => out.push(hosted(index, b)),
             None => {}
         }
@@ -103,7 +106,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 }
 
 /// Decodes one Anthropic Messages stream. Wire block indexes key tool
-/// calls; thinking, signature, ping and stop events yield nothing.
+/// calls and thinking blocks; ping and stop events yield nothing.
 /// Make one per streamed reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder;
@@ -120,7 +123,13 @@ impl StreamDecoder {
                 match str_at(b, "/type") {
                     Some("tool_use") => vec![started(index_at(data, "/index")?, b)],
                     Some("text") => text_delta(str_at(b, "/text")).into_iter().collect(),
-                    Some("thinking") | Some("redacted_thinking") | None => Vec::new(),
+                    Some("thinking") | Some("redacted_thinking") => {
+                        vec![Delta::ReasoningStarted {
+                            index: index_at(data, "/index")?,
+                            block: b.clone(),
+                        }]
+                    }
+                    None => Vec::new(),
                     Some(_) => vec![hosted(index_at(data, "/index")?, b)],
                 }
             }
@@ -128,6 +137,18 @@ impl StreamDecoder {
                 Some("text_delta") => text_delta(str_at(data, "/delta/text"))
                     .into_iter()
                     .collect(),
+                Some("thinking_delta") => vec![Delta::ReasoningDelta {
+                    index: index_at(data, "/index")?,
+                    text: str_at(data, "/delta/thinking")
+                        .unwrap_or_default()
+                        .to_owned(),
+                }],
+                Some("signature_delta") => vec![Delta::ReasoningSignature {
+                    index: index_at(data, "/index")?,
+                    signature: str_at(data, "/delta/signature")
+                        .unwrap_or_default()
+                        .to_owned(),
+                }],
                 Some("input_json_delta") => vec![Delta::ToolCallArgs {
                     index: index_at(data, "/index")?,
                     json: str_at(data, "/delta/partial_json")
@@ -167,7 +188,7 @@ fn tool(t: &ToolSpec) -> Value {
 
 fn block(part: &ContentPart) -> Value {
     match part {
-        ContentPart::Hosted { block, .. } => block.clone(),
+        ContentPart::Hosted { block, .. } | ContentPart::Reasoning { block, .. } => block.clone(),
         ContentPart::Text { text } => json!({"type": "text", "text": text}),
         ContentPart::Image {
             source: MediaSource::Url { url },

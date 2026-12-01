@@ -229,3 +229,31 @@ fn streamed_usage_carries_the_cached_count() {
         cache_write_tokens: None,
     }));
 }
+
+#[test]
+fn reasoning_parts_are_never_sent_to_openai() {
+    let mut req = CompletionRequest::user("go", 10);
+    req.messages.push(
+        Message::new(
+            Role::Assistant,
+            vec![
+                ContentPart::Reasoning {
+                    text: "t".into(),
+                    block: json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+                },
+                ContentPart::Text { text: "ok".into() },
+            ],
+        )
+        .unwrap(),
+    );
+    req.messages.push(Message::text(Role::User, "and?"));
+    let body = encode(
+        Protocol::OpenAi,
+        &openai_quirks(),
+        "gpt-6.2-sol",
+        &req,
+        false,
+    )
+    .unwrap();
+    assert_eq!(body["messages"][1]["content"], "ok");
+}

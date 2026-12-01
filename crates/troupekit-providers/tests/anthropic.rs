@@ -3,7 +3,7 @@ use crate::common;
 use common::*;
 use serde_json::json;
 use troupekit_core::error::ProviderErrorKind;
-use troupekit_core::message::{Message, Role};
+use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 use troupekit_providers::wire::{decode_body, encode, Decoder, Protocol, Quirks, SchemaMode};
 
@@ -365,4 +365,103 @@ fn an_unpriced_cache_write_is_charged_at_twice_the_input_price() {
             "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
     let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
     assert_eq!(price.reply_cost_usd_micros(&reply), 4_000_000 + 8_000_000);
+}
+
+/// A reply that thinks, hides part of its thinking and calls a tool.
+fn thinking_reply() -> serde_json::Value {
+    json!({"type": "message", "stop_reason": "tool_use", "usage": {"input_tokens": 5, "output_tokens": 9},
+    "content": [
+        {"type": "thinking", "thinking": "Check the calendar.", "signature": "sig-1"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "tool_use", "id": "toolu_1", "name": "calendar", "input": {"days": 3}}
+    ]})
+}
+
+#[test]
+fn thinking_blocks_are_kept_as_reasoning() {
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &thinking_reply()).unwrap());
+    let blocks = thinking_reply()["content"].clone();
+    assert_eq!(
+        reply.message.parts[..2],
+        [
+            ContentPart::Reasoning {
+                text: "Check the calendar.".into(),
+                block: blocks[0].clone()
+            },
+            ContentPart::Reasoning {
+                text: String::new(),
+                block: blocks[1].clone()
+            },
+        ]
+    );
+    assert_eq!(reply.message.final_text(), "");
+}
+
+#[test]
+fn streamed_thinking_folds_like_the_reply() {
+    let events = [
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Check the "}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "calendar."}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "opaque"}}),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "calendar", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"days\": 3}"}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}}),
+    ];
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut deltas = vec![Delta::Usage {
+        input_tokens: Some(5),
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+    }];
+    for e in &events {
+        deltas.extend(decoder.event(e).unwrap());
+    }
+    let unary = fold_all(&decode_body(Protocol::Anthropic, &thinking_reply()).unwrap());
+    assert_eq!(fold_all(&deltas), unary);
+}
+
+#[test]
+fn thinking_blocks_are_sent_back_unchanged_before_the_tool_call() {
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &thinking_reply()).unwrap());
+    let mut req = CompletionRequest::user("plan my week", 100);
+    req.messages.push(reply.message);
+    req.messages.push(
+        Message::new(
+            Role::Tool,
+            vec![ContentPart::ToolResult {
+                call_id: "toolu_1".into(),
+                content: "free".into(),
+                is_error: false,
+            }],
+        )
+        .unwrap(),
+    );
+    let body = encode(
+        Protocol::Anthropic,
+        &anthropic_quirks(),
+        "claude-opus-5-5",
+        &req,
+        false,
+    )
+    .unwrap();
+    let sent = &body["messages"][1]["content"];
+    let blocks = thinking_reply()["content"].clone();
+    assert_eq!(sent[0], blocks[0]);
+    assert_eq!(sent[1], blocks[1]);
+    assert_eq!(sent[2]["type"], "tool_use");
+}
+
+#[test]
+fn reasoning_for_an_unknown_block_is_a_decode_error() {
+    let mut fold = troupekit_providers::fold::Fold::new();
+    let err = fold
+        .push(&Delta::ReasoningDelta {
+            index: 4,
+            text: "x".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Decode);
 }

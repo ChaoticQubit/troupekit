@@ -70,7 +70,8 @@ impl CompletionRequest {
     }
 
     /// Returns the copy a wire sends: blank text parts are dropped, hosted
-    /// blocks too unless `keep_hosted`, a message left with no part is
+    /// blocks too unless `keep_hosted`, reasoning unless `keep_hosted` and
+    /// it is an Anthropic thinking block, a message left with no part is
     /// dropped, and a blank tool result reads `(no output)` so it still
     /// answers its call. Returns `BadRequest` when no message is left.
     pub fn sendable(&self, keep_hosted: bool) -> Result<CompletionRequest, ProviderError> {
@@ -84,6 +85,16 @@ impl CompletionRequest {
                     .iter()
                     .filter(|p| !matches!(p, ContentPart::Text { text } if text.trim().is_empty()))
                     .filter(|p| keep_hosted || !matches!(p, ContentPart::Hosted { .. }))
+                    .filter(|p| match p {
+                        ContentPart::Reasoning { block, .. } => {
+                            keep_hosted
+                                && matches!(
+                                    block["type"].as_str(),
+                                    Some("thinking") | Some("redacted_thinking")
+                                )
+                        }
+                        _ => true,
+                    })
                     .cloned()
                     .map(|p| match p {
                         ContentPart::ToolResult {
@@ -163,9 +174,11 @@ pub struct CompletionResponse {
     pub stop: StopReason,
 }
 
-/// One piece of a reply as it arrives. Tool calls and hosted tool blocks
-/// are keyed by `index`, and their JSON arguments arrive as fragments;
-/// usage values are running totals. Serializes with a `type` tag.
+/// One piece of a reply as it arrives. Tool calls, hosted tool blocks and
+/// reasoning blocks are keyed by `index`; JSON arguments and reasoning
+/// text arrive as fragments, and a reasoning signature replaces the one
+/// its block started with. Usage values are running totals. Serializes
+/// with a `type` tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
@@ -185,6 +198,18 @@ pub enum Delta {
         index: u32,
         tool: Option<String>,
         block: Value,
+    },
+    ReasoningStarted {
+        index: u32,
+        block: Value,
+    },
+    ReasoningDelta {
+        index: u32,
+        text: String,
+    },
+    ReasoningSignature {
+        index: u32,
+        signature: String,
     },
     Usage {
         input_tokens: Option<u64>,
