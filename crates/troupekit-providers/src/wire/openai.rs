@@ -234,6 +234,13 @@ fn arguments(raw: &Value) -> String {
     }
 }
 
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported.
+/// Output: a usage delta, empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usage"])
+}
+
 fn usage(u: &Value) -> Delta {
     Delta::Usage {
         input_tokens: u64_at(u, "/prompt_tokens"),
