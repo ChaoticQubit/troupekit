@@ -10,6 +10,7 @@ mod harness;
 mod offline;
 mod providers;
 mod retrieval;
+mod retry;
 #[cfg(feature = "local")]
 mod route_spend;
 mod spend;

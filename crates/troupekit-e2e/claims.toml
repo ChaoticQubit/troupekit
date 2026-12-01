@@ -262,6 +262,65 @@ text = "Assertions run in release builds; the library has no debug_assert!"
 id = "A20"
 text = "The e2e suite builds agents through the public API and runs them on a real model and a real GGUF, nothing mocked"
 
+[[set]]
+claim = "A10"
+tests = [
+    "features::one_setting_traces_every_model_call_and_tool_call_without_content",
+    "features::one_setting_traces_every_graph_step",
+]
+
+[[set]]
+claim = "M2"
+tests = [
+    "spend::estimate_counts_the_full_max_tokens_before_the_call",
+    "spend::estimate_counts_every_allowed_web_search",
+]
+
+[[set]]
+claim = "P5"
+tests = [
+    "features::trace_sink_never_holds_the_api_key",
+    "features::wrong_api_key_is_a_clear_error_without_the_key",
+]
+
+[[set]]
+claim = "B4"
+tests = [
+    "test_python_killed_run_resumes_in_a_new_process",
+    "RealModelTest.kotlinKilledRunResumesInANewProcess",
+    "KillResumeRealTests.testSwiftKilledRunResumesInANewProcess",
+]
+
+[[test]]
+name = "RealModelTest.kotlinKilledRunResumesInANewProcess"
+claims = ["B4", "D1"]
+partial = ["B4"]
+
+[[test]]
+name = "KillResumeRealTests.testSwiftKilledRunResumesInANewProcess"
+claims = ["B4", "D1"]
+partial = ["B4"]
+
+[[test]]
+name = "retry::a_rate_limited_call_waits_the_server_delay_then_answers"
+claims = ["P6"]
+partial = ["P6"]
+
+[[test]]
+name = "retry::retry_model_resends_a_stream_cut_before_its_first_delta"
+claims = ["P6"]
+partial = ["P6"]
+
+[[test]]
+name = "retry::retry_model_never_resends_a_stream_after_a_delta"
+claims = ["P6"]
+partial = ["P6"]
+
+[[test]]
+name = "retry::an_agent_never_resends_a_stream_after_text_reached_the_caller"
+claims = ["P6"]
+partial = ["P6"]
+
 [[test]]
 name = "agents::macro_agent_greets_by_name"
 claims = ["A1", "P1"]

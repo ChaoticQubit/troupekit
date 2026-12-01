@@ -20,7 +20,7 @@ troupekit = { path = "../troupekit", features = ["knowledge"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process", "net", "io-util"] }
 
 [[test]]
 name = "e2e"

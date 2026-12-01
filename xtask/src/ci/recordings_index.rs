@@ -7,8 +7,10 @@
 //!
 //! A `[[test]]` may list some of its claims under `partial`: the test
 //! touches the claim but does not prove all of it. A claim is `covered`
-//! only when a test linked to it in full passed in this run; a partial
-//! link never covers a claim.
+//! only when a test linked to it in full passed in this run, or when every
+//! test of one of its `[[set]]` entries passed in this run; a partial link
+//! alone never covers a claim. A set names a claim and two or more tests,
+//! each of which must link to that claim.
 
 use super::record::slug;
 use serde_json::{json, Map, Value};
@@ -163,6 +165,28 @@ fn build(
             .collect();
         map.insert(name, (full, partial));
     }
+    let mut sets: Vec<(String, Vec<String>)> = Vec::new();
+    for set in list("set") {
+        let claim = text_of(&set, "claim").ok_or("a set without claim")?;
+        if !ids.contains(claim.as_str()) {
+            return Err(format!("a set names unknown claim {claim}"));
+        }
+        let members = strings(&set, "tests");
+        if members.len() < 2 {
+            return Err(format!("a set for {claim} needs two or more tests"));
+        }
+        for m in &members {
+            let linked = map
+                .get(m)
+                .is_some_and(|(full, partial)| full.contains(&claim) || partial.contains(&claim));
+            if !linked {
+                return Err(format!(
+                    "set for {claim} names {m}, which does not link to {claim}"
+                ));
+            }
+        }
+        sets.push((claim, members));
+    }
     let mut tests = Vec::new();
     let mut by_claim: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut partial_by_claim: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -202,6 +226,23 @@ fn build(
             "videos": videos.get(&slug(name)).cloned().unwrap_or_default(),
         }));
     }
+    let passed: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("pass"))
+        .filter_map(|r| r.get("test").and_then(Value::as_str))
+        .collect();
+    let mut sets_by_claim: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for (claim, members) in &sets {
+        let all = members.iter().all(|m| passed.contains(m.as_str()));
+        let key = ids.get(claim.as_str()).expect("checked above");
+        if all {
+            covered.insert(key);
+        }
+        sets_by_claim
+            .entry(key)
+            .or_default()
+            .push(json!({"tests": members, "passed": all}));
+    }
     let claims_out: Vec<Value> = claim_list
         .iter()
         .map(|(id, text)| {
@@ -211,6 +252,7 @@ fn build(
                 "covered": covered.contains(id.as_str()),
                 "tests": by_claim.get(id.as_str()).cloned().unwrap_or_default(),
                 "partial_tests": partial_by_claim.get(id.as_str()).cloned().unwrap_or_default(),
+                "sets": sets_by_claim.get(id.as_str()).cloned().unwrap_or_default(),
             })
         })
         .collect();
@@ -308,6 +350,65 @@ mod tests {
         assert_eq!(index["tests"][0]["partial_claims"], json!(["M5"]));
         assert_eq!(index["claims_without_tests"], json!(["M5"]));
         assert_eq!(index["claims_not_covered"], json!(["M5"]));
+    }
+
+    /// Claims M2 with two partial rows and one set of both.
+    /// Output: the claims table.
+    fn set_claims() -> toml::Table {
+        r#"
+            [[claim]]
+            id = "M2"
+            text = "estimate counts output and searches"
+            [[test]]
+            name = "a"
+            claims = ["M2"]
+            partial = ["M2"]
+            [[test]]
+            name = "b"
+            claims = ["M2"]
+            partial = ["M2"]
+            [[set]]
+            claim = "M2"
+            tests = ["a", "b"]
+        "#
+        .parse()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_set_covers_a_claim_only_when_every_test_passed() {
+        let both = "{\"test\":\"a\",\"status\":\"pass\"}\n{\"test\":\"b\",\"status\":\"pass\"}\n";
+        let (_, rows) = parse_results(both).unwrap();
+        let index = build(&set_claims(), &rows, &BTreeMap::new(), Value::Null).unwrap();
+        assert_eq!(index["claims"][0]["covered"], json!(true));
+        assert_eq!(index["claims"][0]["sets"][0]["passed"], json!(true));
+        for half in [
+            "{\"test\":\"a\",\"status\":\"pass\"}\n{\"test\":\"b\",\"status\":\"fail\"}\n",
+            "{\"test\":\"a\",\"status\":\"pass\"}\n",
+        ] {
+            let (_, rows) = parse_results(half).unwrap();
+            let index = build(&set_claims(), &rows, &BTreeMap::new(), Value::Null).unwrap();
+            assert_eq!(index["claims"][0]["covered"], json!(false), "{half}");
+            assert_eq!(index["claims_not_covered"], json!(["M2"]));
+        }
+    }
+
+    #[test]
+    fn refuses_a_set_that_is_not_linked_or_too_small() {
+        for bad in [
+            "[[set]]\nclaim = \"M2\"\ntests = [\"a\"]\n",
+            "[[set]]\nclaim = \"M2\"\ntests = [\"a\", \"c\"]\n",
+            "[[set]]\nclaim = \"Z9\"\ntests = [\"a\", \"b\"]\n",
+        ] {
+            let mut claims = set_claims();
+            claims.remove("set");
+            let extra: toml::Table = bad.parse().unwrap();
+            claims.extend(extra);
+            assert!(
+                build(&claims, &[], &BTreeMap::new(), Value::Null).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
