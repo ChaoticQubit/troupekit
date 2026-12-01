@@ -138,7 +138,7 @@ async fn transport_caps_body() {
     let err = body_of(&*transport, &format!("{BASE}/chat"))
         .await
         .unwrap_err();
-    assert_eq!(err, HttpErrorKind::Decode);
+    assert_eq!(err, HttpErrorKind::Rejected);
 }
 
 #[tokio::test]
@@ -241,7 +241,7 @@ async fn sink_tells_the_host_to_stop_once_over_the_cap() {
     let err = body_of(&*transport, &format!("{BASE}/chat"))
         .await
         .unwrap_err();
-    assert_eq!(err, HttpErrorKind::Decode);
+    assert_eq!(err, HttpErrorKind::Rejected);
     assert_eq!(*seen.lock().unwrap(), vec![true, true, false, false]);
 }
 
@@ -357,9 +357,9 @@ async fn a_stream_past_the_host_reply_cap_bills_at_least_max_tokens() {
         .stream_billed(&req, &mut |_: &Delta| {})
         .await
         .unwrap_err();
-    assert_eq!(
-        failed.error.kind,
-        troupekit_core::error::ProviderErrorKind::Decode,
+    assert!(
+        failed.error.kind == troupekit_core::error::ProviderErrorKind::BadRequest
+            && failed.error.message.contains("over the reply cap"),
         "the stream failed before the reply cap: {:?}",
         failed.error
     );
