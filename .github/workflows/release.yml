@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Dry-run version, such as 0.5.0-dryrun.1. Stages Maven Central as USER_MANAGED and drops it, and pushes the Swift package to troupekit-swift-dryrun.
+        required: true
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,7 +20,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   verify:
@@ -27,13 +34,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+      - name: dry-run input
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          test "$GITHUB_REF" = refs/heads/main || { echo "::error::dry runs start from main"; exit 1; }
+          [[ "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dryrun\.[0-9]+$ ]] || { echo "::error::version must look like 0.5.0-dryrun.1"; exit 1; }
       - name: tag object
+        if: github.event_name == 'push'
         run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           echo "COMMIT=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_ENV"
       - name: tag is on main
+        if: github.event_name == 'push'
         run: git merge-base --is-ancestor "$COMMIT" origin/main
       - name: tag matches every published crate
+        if: github.event_name == 'push'
         shell: bash
         run: |
           want="${TAG#v}"
@@ -47,6 +63,7 @@ jobs:
             exit 1
           fi
       - name: homepage is live
+        if: github.event_name == 'push'
         shell: bash
         run: |
           url="$(cargo metadata --no-deps --format-version 1 --locked \
@@ -62,6 +79,7 @@ jobs:
           fi
           curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null "$url"
       - name: release PR checks passed
+        if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,7 +109,7 @@ jobs:
             exit 1
           fi
       - name: signed tag
-        if: ${{ hashFiles('.github/allowed_signers') != '' }}
+        if: ${{ github.event_name == 'push' && hashFiles('.github/allowed_signers') != '' }}
         run: git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAG"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: deny-cache
@@ -107,6 +125,7 @@ jobs:
   cli:
     name: cli ${{ matrix.target }}
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -166,6 +185,7 @@ jobs:
 
   sbom:
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -203,6 +223,7 @@ jobs:
   wheels:
     name: wheel ${{ matrix.name }}
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -246,6 +267,7 @@ jobs:
 
   sdist:
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -363,6 +385,7 @@ jobs:
 
   crates:
     needs: [verify, cli, sbom, wheels, sdist, aar, xcframework]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -443,6 +466,7 @@ jobs:
 
   maven:
     needs: [crates, aar]
+    if: ${{ !cancelled() && needs.aar.result == 'success' && (needs.crates.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     environment: maven
     permissions:
@@ -480,23 +504,32 @@ jobs:
           TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
         run: |
           set -euo pipefail
+          api=https://central.sonatype.com/api/v1/publisher
           auth="Authorization: Bearer $(printf '%s:%s' "$TOKEN_USER" "$TOKEN_PASSWORD" | base64 -w0)"
+          if [ "$DRY_RUN" = true ]; then kind=USER_MANAGED; done_state=VALIDATED; else kind=AUTOMATIC; done_state=PUBLISHED; fi
           id="$(curl --proto '=https' --tlsv1.2 -sS --fail-with-body -X POST \
             -H "$auth" --form "bundle=@central-bundle.zip" \
-            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=troupekit-${TAG#v}")"
-          echo "deployment $id"
+            "$api/upload?publishingType=$kind&name=troupekit-${TAG#v}")"
+          echo "deployment $id ($kind)"
           deadline=$((SECONDS + 3600))
           while [ "$SECONDS" -lt "$deadline" ]; do
             state="$(curl --proto '=https' --tlsv1.2 -sS --fail-with-body -X POST -H "$auth" \
-              "https://central.sonatype.com/api/v1/publisher/status?id=$id" | jq -r .deploymentState)"
+              "$api/status?id=$id" | jq -r .deploymentState)"
             echo "state $state"
-            case "$state" in
-              PUBLISHED) exit 0 ;;
-              FAILED) echo "::error::deployment $id failed; see the Portal, do not drop it"; exit 1 ;;
-            esac
+            if [ "$state" = "$done_state" ]; then
+              if [ "$DRY_RUN" = true ]; then
+                curl --proto '=https' --tlsv1.2 -sS --fail-with-body -X DELETE -H "$auth" "$api/deployment/$id"
+                echo "dry run validated and dropped deployment $id"
+              fi
+              exit 0
+            fi
+            if [ "$state" = FAILED ]; then
+              echo "::error::deployment $id failed; see the Portal, do not drop it"
+              exit 1
+            fi
             sleep 30
           done
-          echo "::error::deployment $id not published within an hour"
+          echo "::error::deployment $id did not reach $done_state within an hour"
           exit 1
 
   github-release:
@@ -543,7 +576,8 @@ jobs:
   swift:
     needs: [github-release, xcframework]
     runs-on: macos-latest
-    environment: swift
+    if: ${{ !cancelled() && needs.xcframework.result == 'success' && (needs.github-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'swift-dryrun' || 'swift' }}
     permissions:
       contents: read
     steps:
@@ -552,7 +586,7 @@ jobs:
           path: main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: ChaoticQubit/troupekit-swift
+          repository: ${{ github.event_name == 'workflow_dispatch' && 'ChaoticQubit/troupekit-swift-dryrun' || 'ChaoticQubit/troupekit-swift' }}
           ssh-key: ${{ secrets.SWIFT_DEPLOY_KEY }}
           path: swift
           fetch-depth: 0
@@ -561,6 +595,7 @@ jobs:
           name: xcframework
           path: xcf
       - name: the release asset is the built zip
+        if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
