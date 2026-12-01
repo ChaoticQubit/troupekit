@@ -9,6 +9,7 @@ mod harness;
 mod offline;
 mod retrieval;
 mod spend;
+mod spend_truth;
 mod tools;
 #[cfg(feature = "local")]
 mod twins;

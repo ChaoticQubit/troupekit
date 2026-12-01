@@ -3137,6 +3137,7 @@ dependencies = [
 name = "troupekit-e2e"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "schemars",
  "serde",
  "serde_json",
