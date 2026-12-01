@@ -1,7 +1,7 @@
 use crate::agent::AgentBuilder;
 use crate::error::TroupekitError;
 use crate::host::{HostTool, ToolBridge, TraceBridge, TraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, Reducer};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -35,6 +35,22 @@ impl GraphBuilder {
 
     pub fn edge(&self, from: String, to: String) -> Arc<Self> {
         Self::wrap(self.0.edge(from, to))
+    }
+
+    pub fn parallel(&self, from: String, to: Vec<String>) -> Arc<Self> {
+        Self::wrap(self.0.parallel(from, to))
+    }
+
+    pub fn join(&self, id: String, from: Vec<String>) -> Arc<Self> {
+        Self::wrap(self.0.join(id, from))
+    }
+
+    pub fn join_any(&self, id: String, from: Vec<String>) -> Arc<Self> {
+        Self::wrap(self.0.join_any(id, from))
+    }
+
+    pub fn reducer(&self, join: String, reducer: Reducer) -> Arc<Self> {
+        Self::wrap(self.0.reducer(join, reducer.into()))
     }
 
     pub fn sqlite(&self, path: String) -> Arc<Self> {
@@ -120,5 +136,46 @@ impl GraphHandle {
 
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {
         Ok(Arc::new(RunStream(self.0.stream(input).await?)))
+    }
+
+    pub async fn history(&self, run_id: String) -> Result<Vec<Checkpoint>, TroupekitError> {
+        Ok(self
+            .0
+            .history(run_id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn fork(&self, run_id: String, step: u64) -> Result<String, TroupekitError> {
+        Ok(self.0.fork(run_id, step).await?)
+    }
+
+    pub async fn forks(&self, run_id: String) -> Result<Vec<ForkLink>, TroupekitError> {
+        Ok(self
+            .0
+            .forks(run_id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn replay_from(
+        &self,
+        run_id: String,
+        node: String,
+    ) -> Result<String, TroupekitError> {
+        Ok(self.0.replay_from(run_id, node).await?)
+    }
+
+    pub async fn update_state(
+        &self,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> Result<(), TroupekitError> {
+        Ok(self.0.update_state(run_id, node, value_json).await?)
     }
 }
