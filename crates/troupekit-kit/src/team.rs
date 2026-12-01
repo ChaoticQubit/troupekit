@@ -130,6 +130,7 @@ impl Team {
             answer,
             tasks: self.mode == TeamMode::Tasks,
             human: !self.approve.is_empty(),
+            nullable: false,
         }
     }
 

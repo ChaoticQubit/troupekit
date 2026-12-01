@@ -388,6 +388,11 @@ impl Graph {
                         "has a human node; answers do not reach into a subgraph yet".into(),
                     ));
                 }
+                if pattern.nullable {
+                    return Err(fail(
+                        "can end without an answer: its last task has `when`".into(),
+                    ));
+                }
                 if pattern.tasks || pattern.answer != "output" {
                     return Err(fail(
                         "is a tasks or broadcast team, which cannot be a graph node yet".into(),

@@ -91,6 +91,7 @@ impl Handoff {
             answer: "output",
             tasks: false,
             human: false,
+            nullable: false,
         }
     }
 

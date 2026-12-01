@@ -18,13 +18,15 @@ pub use team::Team;
 /// A team, crew or handoff a builder made: its pattern TOML table, which
 /// `patterns::compile` lowers to the same flow a pattern file gives, the
 /// state key that holds the answer, whether the run must end with `done`
-/// true (team mode `tasks`) and whether it has a human node.
+/// true (team mode `tasks`), whether it has a human node and whether a
+/// run can end without its answer (a crew whose last task has `when`).
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
     pub(crate) table: Table,
     pub(crate) answer: &'static str,
     pub(crate) tasks: bool,
     pub(crate) human: bool,
+    pub(crate) nullable: bool,
 }
 
 impl Pattern {

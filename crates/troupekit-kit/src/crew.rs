@@ -176,6 +176,7 @@ impl Crew {
             answer: "output",
             tasks: false,
             human: self.tasks.iter().any(|t| t.human_input),
+            nullable: self.manager.is_none() && self.tasks.last().is_some_and(|t| t.when.is_some()),
         }
     }
 
@@ -214,8 +215,8 @@ impl Crew {
 impl Graph {
     /// Adds node `id` that runs `crew` as one step of this graph: the crew
     /// reads what feeds `id` as its input and answers with its last result.
-    /// The crew keeps no settings or human reviews of its own; `build`
-    /// refuses them.
+    /// The crew keeps no settings or human reviews of its own, and its last
+    /// task has no `when`, so it always answers; `build` refuses the rest.
     pub fn crew(self, id: impl Into<String>, crew: Crew) -> Self {
         self.subgraph(id, crew.into_graph())
     }
