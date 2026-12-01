@@ -25,7 +25,7 @@ files = ["crates/troupekit-kit/tests/memory.rs"]
 [[block]]
 page = "concepts/knowledge.md"
 n = 2
-starts = "pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {"
+starts = "pub async fn open("
 files = ["crates/troupekit/examples/support/agent.rs"]
 
 [[block]]
