@@ -371,6 +371,21 @@ fn an_unpriced_cache_write_is_charged_at_twice_the_input_price() {
 }
 
 #[test]
+fn a_stream_keeps_the_ttl_split_of_message_start() {
+    let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [],
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 100, "output_tokens": 1,
+            "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 0}}}});
+    let delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 100, "output_tokens": 5}});
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut deltas = decoder.event(&start).unwrap();
+    deltas.extend(decoder.event(&delta).unwrap());
+    let reply = fold_all(&deltas);
+    assert_eq!(reply.usage.cache_write_tokens, 100);
+    assert_eq!(reply.usage.cache_write_1h_tokens, 0, "a 5-minute write stays 5-minute");
+}
+
+#[test]
 fn one_hour_cache_writes_are_charged_at_twice_the_input_price() {
     let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
         "usage": {"input_tokens": 0, "cache_creation_input_tokens": 3_000_000, "output_tokens": 0,

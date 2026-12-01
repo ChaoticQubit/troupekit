@@ -107,17 +107,43 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 
 /// Decodes one Anthropic Messages stream. Wire block indexes key tool
 /// calls and thinking blocks; ping and stop events yield nothing.
-/// Make one per streamed reply.
+/// Remembers whether the stream reported the cache-write TTL split, so a
+/// later usage update without it keeps that split. Make one per reply.
 #[derive(Debug, Default)]
-pub struct StreamDecoder;
+pub struct StreamDecoder {
+    split_seen: bool,
+}
 
 impl StreamDecoder {
     /// Decodes one event's parsed `data`.
     /// Returns its deltas, or the mapped error for an `error` event.
     /// Usage arrives in message_start and message_delta.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.decode(data)
+    }
+
+    /// Maps one usage object, keeping a TTL split seen earlier in the
+    /// stream when this object has none. Output: the usage delta.
+    fn usage(&mut self, u: &Value) -> Delta {
+        let has_split = u.get("cache_creation").is_some_and(Value::is_object);
+        let mut delta = usage(u);
+        if has_split {
+            self.split_seen = true;
+        } else if self.split_seen {
+            if let Delta::Usage {
+                cache_write_1h_tokens,
+                ..
+            } = &mut delta
+            {
+                *cache_write_1h_tokens = None;
+            }
+        }
+        delta
+    }
+
+    fn decode(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         Ok(match str_at(data, "/type").unwrap_or("") {
-            "message_start" => vec![usage(&data["message"]["usage"])],
+            "message_start" => vec![self.usage(&data["message"]["usage"])],
             "content_block_start" => {
                 let b = &data["content_block"];
                 match str_at(b, "/type") {
@@ -158,7 +184,7 @@ impl StreamDecoder {
                 _ => Vec::new(),
             },
             "message_delta" => {
-                let mut out = vec![usage(&data["usage"])];
+                let mut out = vec![self.usage(&data["usage"])];
                 if let Some(reason) = str_at(data, "/delta/stop_reason") {
                     out.push(Delta::Stop {
                         reason: stop_reason(reason),
