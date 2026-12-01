@@ -2119,6 +2119,48 @@ async fn a_failed_record_keeps_the_hold_and_the_cost_until_recorded() {
     assert_eq!(ledger.holds(), 0, "the hold ends once the cost is recorded");
 }
 
+#[tokio::test]
+async fn a_restored_run_releases_the_store_hold_of_its_unrecorded_cost() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(FlakyLedger {
+        fail_at: 2,
+        ..FlakyLedger::default()
+    });
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:9".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        user: Some(PeriodLimit {
+            key: "u9".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let cost = run.usage().cost_usd_micros;
+    assert_eq!(ledger.holds(), 1, "the hold stays while the cost is unrecorded");
+    let saved = run.checkpoint();
+    drop(run);
+    assert_eq!(ledger.holds(), 1, "a store hold outlives the process that took it");
+    let mut restored = AgentRun::from_checkpoint(&saved).unwrap();
+    assert!(restored.owes());
+    let out = step_to_end(&mut restored, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(s.model.seen().len(), 1, "the paid call is not repeated");
+    assert_eq!(ledger.total("u9"), cost);
+    assert_eq!(
+        ledger.holds(),
+        0,
+        "the restored run ends the store hold once the cost is recorded"
+    );
+    assert!(restored.checkpoint().state.get("holds").is_none());
+}
+
 /// A ledger that refuses every record while `down` is set.
 #[derive(Default)]
 struct DownLedger {

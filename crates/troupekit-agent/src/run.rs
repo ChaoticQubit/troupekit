@@ -131,6 +131,8 @@ pub struct AgentRun {
     host_failed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unrecorded: Vec<(String, Usage)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holds: Vec<u64>,
     #[serde(skip)]
     kept: KeptHolds,
 }
@@ -241,6 +243,7 @@ impl AgentRun {
             trace: None,
             host_failed: false,
             unrecorded: Vec::new(),
+            holds: Vec::new(),
             kept: KeptHolds::default(),
         })
     }
@@ -704,6 +707,7 @@ impl AgentRun {
         if self.unrecorded.is_empty() {
             release(io, reservation).await;
         } else {
+            self.holds.extend(reservation.stored());
             self.kept.0.push(reservation);
         }
         result
@@ -712,16 +716,31 @@ impl AgentRun {
     /// Records the cost the ledger has not taken yet, key by key, dropping
     /// each entry once its key took it, so a key already charged is never
     /// charged again. When nothing is left, releases the holds kept for
-    /// that cost. Output: the first ledger failure, with the rest kept.
+    /// that cost, and the store holds a restored run only knows by the id
+    /// its checkpoint saved. Output: the first ledger failure, with the
+    /// rest kept.
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
         while let Some((key, usage)) = self.unrecorded.first().cloned() {
             io.ledger().record(&key, usage).await?;
             self.unrecorded.remove(0);
         }
         assert!(self.unrecorded.is_empty());
+        let mut ids = std::mem::take(&mut self.holds);
         for reservation in std::mem::take(&mut self.kept.0) {
+            ids.retain(|id| Some(*id) != reservation.stored());
             release(io, reservation).await;
         }
+        for id in ids {
+            if let Err(e) = io.ledger().release(id).await {
+                trace!(
+                    Trace::Budget,
+                    "budget.release",
+                    ok = false,
+                    error = content(e.to_string()),
+                );
+            }
+        }
+        assert!(self.holds.is_empty() && self.kept.0.is_empty());
         Ok(())
     }
 
