@@ -955,9 +955,9 @@ impl AgentRun {
     /// `local` or `both`, the record on and a TTL set. A request that
     /// redaction would change has no key, so it is never looked up or
     /// stored and no stored key holds what redaction removes. Matching by
-    /// meaning keys the entry by scope and request hash, embeds the text
-    /// parts, and filters on the exact bytes of everything else; a request
-    /// with no text has no key.
+    /// meaning keys the entry by scope and request hash, embeds the latest
+    /// user text, and filters on the exact bytes of everything else; a
+    /// request with no user text has no key.
     /// Output: the key, `None`, or the failed outcome for a bad redactor.
     fn local_key(&mut self, handle: &ModelHandle, req: &CompletionRequest) -> Result<Option<LocalKey>, StepOutcome> {
         let cache = self.spec.cache;
@@ -1503,31 +1503,38 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
 /// Index hash of the local cache: std SipHash with fixed zero keys. A
 /// toolchain that changes it only makes old entries miss, since a hit
 /// also compares the stored bytes. Input: the bytes. Output: the hash.
-/// The text a lookup by meaning embeds: the system prompt and every text
-/// part of every message, in order, one blank line apart.
-/// Output: the text, empty when the request has none.
+/// The position of the latest user message, the one a lookup by meaning
+/// compares. Output: the index, or `None` without a user message.
+fn last_user(req: &CompletionRequest) -> Option<usize> {
+    req.messages.iter().rposition(|m| m.role == Role::User)
+}
+
+/// The text a lookup by meaning embeds: the text parts of the latest user
+/// message, one blank line apart. Everything before it must match exactly,
+/// so a shared history never makes two different questions look alike.
+/// Output: the text, empty when there is none.
 fn request_text(req: &CompletionRequest) -> String {
-    let parts = req.messages.iter().flat_map(|m| &m.parts).filter_map(|p| match p {
+    let Some(i) = last_user(req) else {
+        return String::new();
+    };
+    let parts = req.messages[i].parts.iter().filter_map(|p| match p {
         ContentPart::Text { text } => Some(text.as_str()),
         _ => None,
     });
-    req.system.as_deref().into_iter().chain(parts).collect::<Vec<_>>().join("\n\n")
+    parts.collect::<Vec<_>>().join("\n\n")
 }
 
 /// The canonical bytes of everything a lookup by meaning matches
-/// exactly: the model id and the request with its system prompt and text
-/// parts blanked, so roles, tool calls, tool results, images, tools,
-/// schema and parameters must all be equal. Output: the bytes.
+/// exactly: the model id and the request with the text parts of its
+/// latest user message blanked, so the system prompt, the history, tool
+/// calls, tool results, images, tools, schema and parameters must all be
+/// equal. Output: the bytes.
 fn request_shape(model: &str, req: &CompletionRequest) -> Vec<u8> {
     let mut value = serde_json::to_value(req).expect("a request serializes");
-    if let Some(system) = value.get_mut("system").filter(|s| s.is_string()) {
-        *system = Value::from("");
-    }
-    if let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) {
-        for part in messages.iter_mut().filter_map(|m| m.get_mut("parts")?.as_array_mut()).flatten() {
-            if part["type"] == "text" {
-                part["text"] = Value::from("");
-            }
+    let parts = last_user(req).and_then(|i| value.pointer_mut(&format!("/messages/{i}/parts")));
+    for part in parts.and_then(Value::as_array_mut).into_iter().flatten() {
+        if part["type"] == "text" {
+            part["text"] = Value::from("");
         }
     }
     serde_json::to_vec(&serde_json::json!({"model": model, "request": value})).expect("a request serializes")

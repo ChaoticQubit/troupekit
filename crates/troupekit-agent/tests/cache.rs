@@ -232,6 +232,30 @@ async fn a_reworded_request_is_served_by_meaning() {
 }
 
 #[tokio::test]
+async fn a_new_question_after_the_same_history_misses() {
+    let c = similar(vec![text("welcome"), text("dinner")], hashing());
+    let plan = "Monday gym Tuesday groceries Wednesday dentist Thursday laundry Friday cinema \
+                Saturday hiking Sunday family lunch then reading early sleep and quiet evening walks";
+    let p = persona(SIMILAR);
+    for question in ["Thanks", "Now cook dinner"] {
+        let history = vec![
+            Message::text(Role::User, "Plan my week"),
+            Message::text(Role::Assistant, plan),
+            Message::text(Role::User, question),
+        ];
+        let mut run = AgentRun::new(&p, history, Limits::default(), &c.s.io)
+            .await
+            .unwrap();
+        run_to_end(&mut run, &c.s.io).await;
+    }
+    assert_eq!(
+        c.s.model.seen().len(),
+        2,
+        "only the latest user message is compared by meaning"
+    );
+}
+
+#[tokio::test]
 async fn similar_text_with_another_tool_result_misses() {
     let c = similar(
         vec![
