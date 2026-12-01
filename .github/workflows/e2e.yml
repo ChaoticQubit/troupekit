@@ -132,3 +132,32 @@ jobs:
           name: e2e-results
           path: e2e-results.json
           if-no-files-found: error
+  swift:
+    name: swift binding rows on the real model
+    if: >-
+      github.event_name != 'pull_request' ||
+      ((startsWith(github.head_ref, 'release/') ||
+        startsWith(github.base_ref, 'release/')) &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: macos-latest
+    environment: e2e
+    timeout-minutes: 60
+    env:
+      E2E_REQUIRE: anthropic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: build the XCFramework and the Swift bindings
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo xtask build-xcframework
+      - name: swift real-model rows
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          E2E_RESULTS="$RUNNER_TEMP/e2e-results-swift.jsonl" swift test --filter RealModelTests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: e2e-results-swift
+          path: ${{ runner.temp }}/e2e-results-swift.jsonl
+          if-no-files-found: error
