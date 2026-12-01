@@ -423,14 +423,14 @@ async fn one_setting_traces_every_model_call_and_tool_call_without_content() {
 
 /// Upper-cases the text.
 #[tool]
-fn shout(input: String) -> String {
+fn uppercase(input: String) -> String {
     input.to_uppercase()
 }
 
 /// Adds an exclamation mark.
 #[tool]
-fn exclaim(loud: String) -> String {
-    format!("{loud}!")
+fn exclaim(shout: String) -> String {
+    format!("{shout}!")
 }
 
 #[tokio::test]
@@ -443,7 +443,7 @@ async fn one_setting_traces_every_graph_step() {
     let secret_word = nonce("word");
     let sink = Arc::new(MemorySink::new(10_000));
     let graph = Graph::new("loud")
-        .step("shout", shout)
+        .step("shout", uppercase)
         .step("exclaim", exclaim)
         .edge("shout", "exclaim")
         .tracing(true)
