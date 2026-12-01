@@ -2467,6 +2467,8 @@ impl GraphRun {
         let ledger = LedgerId::of(io.agent().ledger());
         let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
         let ledger_keys = &ledger_keys;
+        let periods = (self.limits.scope.clone(), self.limits.user.clone());
+        let periods = &periods;
         let merged = (!self.scratch.is_empty()).then(|| {
             let mut m = self.state.clone();
             m.extend(self.scratch.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -2525,7 +2527,8 @@ impl GraphRun {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index)
                                 .with_max_usd_micros(tool_cap)
-                                .with_ledger(ledger, ledger_keys.clone());
+                                .with_ledger(ledger, ledger_keys.clone())
+                                .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);
                             let target = ToolNode { node, tool, item: b.item.as_deref() };
                             let call = call_tool(io, em, wf, target, state, ctx);

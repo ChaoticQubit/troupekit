@@ -341,14 +341,6 @@ impl AgentRun {
         budget::period_keys(&self.limits)
     }
 
-    /// Tightens the run cap to at most `max`, such as a restored member
-    /// run under a caller with less budget left. Never loosens the cap.
-    /// Returns nothing; the next model call checks the new cap.
-    pub(crate) fn cap_run(&mut self, max: u64) {
-        self.limits.run = Some(self.limits.run.map_or(max, |r| r.min(max)));
-        assert!(self.limits.run <= Some(max), "the cap only tightens");
-    }
-
     /// Returns the run and step this run was forked from, if any.
     /// A run started with `new` has no parent.
     /// The parent's checkpoints are never changed by a fork.
@@ -963,6 +955,8 @@ impl AgentRun {
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
+        let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());
+        let (scope, user) = (&scope, &user);
         for c in calls {
             self.emit(
                 io,
@@ -977,7 +971,8 @@ impl AgentRun {
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
-                .with_ledger(ledger, keys.clone());
+                .with_ledger(ledger, keys.clone())
+                .with_periods(scope.clone(), user.clone());
             async move {
                 let mut span = trace_span!(
                     Trace::Tools,

@@ -1,4 +1,4 @@
-use crate::budget::Limits;
+use crate::budget::{Limits, PeriodLimit};
 use crate::error::AgentError;
 use crate::io::AgentIo;
 use crate::persona::Persona;
@@ -37,7 +37,9 @@ static ACTIVE: Mutex<BTreeMap<RunId, u32>> = Mutex::new(BTreeMap::new());
 
 /// Bounds and options for agents called as tools: delegation depth, base
 /// limits and a spend cap per member run, a member checkpoint store and
-/// `ask_question`. Members also stay within the caller's remaining budget.
+/// `ask_question`. Members also stay within the caller's remaining run
+/// budget and its scope and user period limits, and refuse to start when
+/// the caller has period limits on a ledger the member does not write.
 /// `Default` is safe: depth 3, no base limits, the member persona budget,
 /// no store, `ask_question` on.
 #[non_exhaustive]
@@ -298,7 +300,7 @@ impl AgentTool {
         member: RunId,
         task: &str,
         context: Option<&str>,
-        caller: Option<u64>,
+        limits: Limits,
     ) -> Result<AgentRun, String> {
         let mut text = task.to_string();
         if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
@@ -306,7 +308,6 @@ impl AgentTool {
             text.push_str(c);
         }
         let input = vec![Message::text(Role::User, text)];
-        let limits = self.settings.member_limits(caller);
         let run = AgentRun::new(&self.persona, input, limits, self.io.as_ref())
             .await
             .map_err(|e| e.to_string())?;
@@ -382,9 +383,10 @@ impl AgentTool {
     }
 
     /// Runs or resumes member run `member` on `task` and `context` within
-    /// `ctx.max_usd_micros`. Returns the fenced reply with the member run's
-    /// whole usage, not yet counted by the caller, and the caller keys the
-    /// member already recorded it under when both write one ledger.
+    /// `ctx.max_usd_micros` and the caller's period limits. Returns the
+    /// fenced reply with the member run's whole usage, not yet counted by
+    /// the caller, and the caller keys the member already recorded it under
+    /// when both write one ledger.
     async fn run_member(
         &self,
         member: RunId,
@@ -392,24 +394,35 @@ impl AgentTool {
         context: Option<&str>,
         ctx: &ToolContext,
     ) -> ToolOutput {
-        let caller = ctx.max_usd_micros;
         let none = Usage::default();
+        let same_ledger = ctx.ledger == Some(LedgerId::of(self.io.ledger()));
+        let limits = match member_caps(
+            self.settings.member_limits(ctx.max_usd_micros),
+            ctx,
+            same_ledger,
+        ) {
+            Ok(limits) => limits,
+            Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
+        };
         let restored = match self.restore(member).await {
             Ok(r) => r,
             Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
         };
         let mut run = match restored {
             Some(mut run) => {
-                if let Some(max) = caller {
-                    run.cap_run(max);
-                }
+                run.tighten(&limits);
                 run
             }
-            None => match self.start(member, task, context, caller).await {
+            None => match self.start(member, task, context, limits).await {
                 Ok(run) => run,
                 Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
             },
         };
+        assert!(
+            ctx.max_usd_micros
+                .is_none_or(|max| run.limits().run.is_some_and(|r| r <= max)),
+            "a member never spends past the caller's share"
+        );
         let outcome = match run.state() {
             RunState::Done { output } => StepOutcome::Done(output.clone()),
             RunState::Failed { error } => StepOutcome::Failed(error.clone()),
@@ -419,7 +432,6 @@ impl AgentTool {
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
-        let same_ledger = ctx.ledger == Some(LedgerId::of(self.io.ledger()));
         let recorded: Vec<String> = if same_ledger {
             run.period_keys()
                 .into_iter()
@@ -435,6 +447,42 @@ impl AgentTool {
         self.reply(member, outcome, run.usage())
             .with_recorded_keys(recorded)
     }
+}
+
+/// The limits of a member run under caller context `ctx`: `limits` with
+/// the caller's scope and user period caps added, so the member stays
+/// within the caller's remaining period budget. `same_ledger` says the
+/// member writes the caller's ledger. Fails when the caller has a period
+/// cap and the member writes another ledger, or when a slot holds two keys.
+fn member_caps(mut limits: Limits, ctx: &ToolContext, same_ledger: bool) -> Result<Limits, String> {
+    if (ctx.scope.is_some() || ctx.user.is_some()) && !same_ledger {
+        return Err(
+            "the caller has period limits on a ledger this member does not write; \
+                    build the member on the caller's ledger"
+                .into(),
+        );
+    }
+    let inherit =
+        |own: Option<PeriodLimit>, caller: &Option<PeriodLimit>, slot: &str| match (own, caller) {
+            (own, None) => Ok(own),
+            (None, Some(c)) => Ok(Some(c.clone())),
+            (Some(o), Some(c)) if o.key == c.key => Ok(Some(PeriodLimit {
+                max_usd_micros: o.max_usd_micros.min(c.max_usd_micros),
+                key: o.key,
+            })),
+            (Some(o), Some(c)) => Err(format!(
+                "the member's {slot} limit `{}` and the caller's `{}` differ",
+                o.key, c.key
+            )),
+        };
+    limits.scope = inherit(limits.scope, &ctx.scope, "scope")?;
+    limits.user = inherit(limits.user, &ctx.user, "user")?;
+    assert!(
+        ctx.user.is_none()
+            || limits.user.as_ref().map(|l| &l.key) == ctx.user.as_ref().map(|l| &l.key),
+        "a member keeps the caller's user period"
+    );
+    Ok(limits)
 }
 
 fn text_arg<'a>(args: &'a Value, key: &str, required: bool) -> Result<Option<&'a str>, ToolError> {

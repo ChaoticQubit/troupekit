@@ -12,7 +12,7 @@ use troupekit_core::event::{EventBody, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LedgerId, UsageLedger};
 use troupekit_providers::{CompletionResponse, StopReason};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry};
 
@@ -513,14 +513,21 @@ async fn member_spend_counts_in_the_callers_run_and_period() {
         }),
         ..Limits::default()
     };
-    let (run, leader, member_side) = leader_over_helper(limits, "").await;
+    let shared = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (run, _, member_side) = leader_over(
+        limits,
+        "",
+        DelegateSettings::default(),
+        Some(shared.clone()),
+    )
+    .await;
     assert_eq!(member_side.model.seen().len(), 1);
     assert_eq!(
         run.usage().cost_usd_micros,
         60,
         "two leader calls and one member call"
     );
-    assert_eq!(leader.ledger.usage("goal:9").cost_usd_micros, 60);
+    assert_eq!(shared.usage("goal:9").cost_usd_micros, 60);
 }
 
 #[tokio::test]
@@ -568,13 +575,148 @@ async fn shared_ledger_and_key_records_member_spend_once() {
         60,
         "the member records its 20 once; the leader records only its own 40"
     );
-    let (run, leader, member_side) =
-        leader_over(goal(1_000_000), "", member_settings(), None).await;
-    assert_eq!(run.usage().cost_usd_micros, 60);
-    assert_eq!(
-        leader.ledger.usage("goal:1").cost_usd_micros,
-        60,
-        "another ledger books it too"
+}
+
+#[tokio::test]
+async fn a_member_on_another_ledger_never_runs_under_the_callers_period_caps() {
+    let goal = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let settings = DelegateSettings::default().with_limits(goal.clone());
+    let (run, leader, member_side) = leader_over(goal, "", settings, None).await;
+    assert!(
+        member_side.model.seen().is_empty(),
+        "the member's own ledger cannot see the caller's period total"
     );
-    assert_eq!(member_side.ledger.usage("goal:1").cost_usd_micros, 20);
+    let error = tool_results(&run)[0].clone();
+    assert!(error.contains("does not write"), "{error}");
+    assert_eq!(run.usage().cost_usd_micros, 40, "two leader calls only");
+    assert_eq!(leader.ledger.usage("goal:1").cost_usd_micros, 40);
+    assert_eq!(member_side.ledger.usage("goal:1").cost_usd_micros, 0);
+}
+
+fn tool_results(run: &troupekit_agent::AgentRun) -> Vec<String> {
+    run.messages()
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            ContentPart::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_member_without_limits_pauses_on_the_leaders_user_cap() {
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 12_000,
+        }),
+        ..Limits::default()
+    };
+    let shared = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (run, _, member_side) = leader_over(
+        limits,
+        "max_tokens = 8192",
+        DelegateSettings::default(),
+        Some(shared.clone()),
+    )
+    .await;
+    assert!(
+        member_side.model.seen().is_empty(),
+        "the member estimate is above what the user has left"
+    );
+    let error = tool_results(&run)[0].clone();
+    assert!(error.contains(r#""limit":"user""#), "{error}");
+    assert_eq!(
+        shared.usage("user:u").cost_usd_micros,
+        run.usage().cost_usd_micros,
+        "the user key is charged once for what ran"
+    );
+    assert!(shared.usage("user:u").cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn a_member_whose_slot_names_another_key_is_refused() {
+    let s = setup(vec![text("cheap")], PRICE);
+    let ledger = LedgerId::of(s.io.ledger());
+    let model = s.model.clone();
+    let own = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:2".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let tool = helper(Arc::new(s.io), DelegateSettings::default().with_limits(own));
+    let caller = PeriodLimit {
+        key: "goal:1".into(),
+        max_usd_micros: 10,
+    };
+    let ctx = ctx()
+        .1
+        .with_ledger(ledger, vec!["goal:1".into()])
+        .with_periods(Some(caller), None);
+    let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("differ"), "{}", out.content);
+    assert!(model.seen().is_empty(), "a refused member makes no call");
+}
+
+#[tokio::test]
+async fn a_restored_member_takes_the_callers_current_period() {
+    let transient = Err(ProviderError::new(
+        ProviderErrorKind::RateLimited,
+        "slow down",
+    ));
+    let s = setup(vec![transient, text("done")], PRICE);
+    let (model, shared) = (s.model.clone(), s.ledger.clone());
+    let ledger = LedgerId::of(s.io.ledger());
+    let store = Arc::new(InMemCheckpoints::default());
+    let tool = helper(
+        Arc::new(s.io),
+        DelegateSettings::default().with_store(store.clone()),
+    );
+    let day = |key: &str| PeriodLimit {
+        key: key.into(),
+        max_usd_micros: 1_000_000,
+    };
+    let base = ctx().1;
+    let monday = base
+        .clone()
+        .with_ledger(ledger, vec!["user:u:d1".into()])
+        .with_periods(None, Some(day("user:u:d1")));
+    let first = tool.call(json!({"task": "Go"}), &monday).await.unwrap();
+    assert!(first.content.contains("transient"), "{}", first.content);
+    assert_eq!(model.seen().len(), 1);
+    shared
+        .record(
+            "user:u:d2",
+            Usage {
+                cost_usd_micros: 1_000_000,
+                ..Usage::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tuesday = base
+        .with_ledger(ledger, vec!["user:u:d2".into()])
+        .with_periods(None, Some(day("user:u:d2")));
+    let second = tool.call(json!({"task": "Go"}), &tuesday).await.unwrap();
+    assert!(second.is_error, "{}", second.content);
+    assert!(
+        second.content.contains(r#""limit":"user""#),
+        "{}",
+        second.content
+    );
+    assert_eq!(
+        model.seen().len(),
+        1,
+        "the restored member is admitted against today's spent key"
+    );
 }
