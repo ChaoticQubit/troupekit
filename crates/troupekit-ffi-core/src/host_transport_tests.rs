@@ -138,7 +138,7 @@ async fn transport_caps_body() {
     let err = body_of(&*transport, &format!("{BASE}/chat"))
         .await
         .unwrap_err();
-    assert_eq!(err, HttpErrorKind::Rejected);
+    assert_eq!(err, HttpErrorKind::Decode);
 }
 
 #[tokio::test]
@@ -241,7 +241,7 @@ async fn sink_tells_the_host_to_stop_once_over_the_cap() {
     let err = body_of(&*transport, &format!("{BASE}/chat"))
         .await
         .unwrap_err();
-    assert_eq!(err, HttpErrorKind::Rejected);
+    assert_eq!(err, HttpErrorKind::Decode);
     assert_eq!(*seen.lock().unwrap(), vec![true, true, false, false]);
 }
 
