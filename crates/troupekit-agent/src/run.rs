@@ -4,7 +4,7 @@ use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
 use crate::record::{self, Shrink};
-use crate::persona::{open_trace, Persona, SavedTrace};
+use crate::persona::{open_trace, CacheMatch, CacheSettings, Persona, SavedTrace};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
-use troupekit_core::store::{Checkpoint, CheckpointStore, InteractionRow, LedgerId, ReplySource, ToolRow};
+use troupekit_core::store::{CacheEntry, Checkpoint, CheckpointStore, InteractionRow, LedgerId, ReplySource, ToolRow};
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
@@ -106,6 +106,22 @@ struct RunSpec {
     max_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     record: Option<RedactConfig>,
+    #[serde(default, skip_serializing_if = "is_default_cache")]
+    cache: CacheSettings,
+}
+
+/// Leaves default cache settings out of the checkpoint, so a run that
+/// sets none saves the same state as before. Input: the settings.
+fn is_default_cache(c: &CacheSettings) -> bool {
+    *c == CacheSettings::default()
+}
+
+/// Where a request's reply lives in the local response cache: the
+/// agent's scope, the request's canonical bytes and their index hash.
+struct LocalKey {
+    scope: String,
+    hash: u64,
+    key: Vec<u8>,
 }
 
 /// One agent run as plain serializable data: the persona snapshot, the
@@ -197,6 +213,24 @@ impl AgentRun {
         for m in &models {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
+        let cache = persona.cache;
+        if let CacheMatch::Similar(_) = cache.matching {
+            return Err(setup("cache.match similar needs an embedder; none is configured".into()));
+        }
+        if cache.mode.uses_local() {
+            let missing = match (persona.record.is_some(), cache.ttl_ms.is_some()) {
+                (false, _) => Some("the record is off"),
+                (true, false) => Some("cache.ttl is not set"),
+                (true, true) => None,
+            };
+            match missing {
+                Some(why) => trace!(Trace::Agents, "cache.local_inactive", persona = persona.name.as_str(), missing = why),
+                None if io.response_cache().is_none() => {
+                    return Err(setup("the local cache is on but the host gives no response cache store".into()));
+                }
+                None => {}
+            }
+        }
         if let Some(config) = &persona.record {
             Redactor::new(config).map_err(|e| setup(format!("record.redact: {e}")))?;
             if io.interactions().is_none() {
@@ -216,6 +250,7 @@ impl AgentRun {
                 max_turns: persona.max_turns,
                 max_tokens: persona.max_tokens,
                 record: persona.record.clone(),
+                cache: persona.cache,
             },
             limits: limits.with_budget(&persona.budget),
             messages: input,
@@ -696,7 +731,7 @@ impl AgentRun {
             max_tokens: self.spec.max_tokens,
             temperature: None,
             output_schema: self.spec.output.clone(),
-            cache: None,
+            cache: Some(self.spec.cache.mode),
             cache_scope: Some(self.spec.persona.clone()),
             keep_reasoning: self.spec.record.is_some(),
         }
@@ -793,6 +828,13 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
+        let started_ms = io.clock().now_ms();
+        let local = self.local_key(handle, req)?;
+        if let Some(k) = &local {
+            if let Some(hit) = self.cached_reply(io, k).await {
+                return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
+            }
+        }
         let mut span = trace_span!(
             Trace::Models,
             "model.call",
@@ -801,7 +843,6 @@ impl AgentRun {
             messages = content(serde_json::to_string(&req.messages).expect("messages serialize")),
         );
         let started = span.is_enabled().then(Instant::now);
-        let started_ms = io.clock().now_ms();
         let mut first_delta: Option<Instant> = None;
         let result = if stream {
             let (sink, clock, run_id, seq) = (io.events(), io.clock(), self.run_id, &mut self.seq);
@@ -845,7 +886,7 @@ impl AgentRun {
                     let billed = priced(handle, usage);
                     self.bill(io, billed, used).await?;
                     let error = e.to_string();
-                    self.record_call(io, handle, req, Err(&error), billed, started_ms)
+                    self.record_call(io, handle, req, Err(&error), billed, started_ms, ReplySource::Model)
                         .await?;
                 }
                 if e.is_retryable() {
@@ -868,9 +909,104 @@ impl AgentRun {
         }
         drop(span);
         self.bill(io, reply.usage, used).await?;
-        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms)
+        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::Model)
+            .await?;
+        if let Some(k) = local {
+            self.cache_reply(io, k, &reply).await;
+        }
+        Ok(reply)
+    }
+
+    /// The local cache key of `req`, when the local cache is active: mode
+    /// `local` or `both`, the record on and a TTL set. A request that
+    /// redaction would change has no key, so it is never looked up or
+    /// stored and no stored key holds what redaction removes.
+    /// Output: the key, `None`, or the failed outcome for a bad redactor.
+    fn local_key(&mut self, handle: &ModelHandle, req: &CompletionRequest) -> Result<Option<LocalKey>, StepOutcome> {
+        let cache = self.spec.cache;
+        if !cache.mode.uses_local() || cache.ttl_ms.is_none() || cache.matching != CacheMatch::Exact {
+            return Ok(None);
+        }
+        let Some(redactor) = self.redactor()? else {
+            return Ok(None);
+        };
+        if record::request(&redactor, req).1 {
+            return Ok(None);
+        }
+        let key = serde_json::to_vec(&serde_json::json!({"model": handle.model.id(), "request": req}))
+            .expect("a request serializes");
+        let spec = serde_json::to_vec(&self.spec).expect("a run spec serializes");
+        Ok(Some(LocalKey {
+            scope: format!("{}:{:016x}", self.spec.persona, sip(&spec)),
+            hash: sip(&key),
+            key,
+        }))
+    }
+
+    /// Looks `k` up in the host's response cache. A store error or a
+    /// stored reply that no longer decodes is a miss. Output: the reply.
+    async fn cached_reply(&self, io: &dyn AgentIo, k: &LocalKey) -> Option<CompletionResponse> {
+        let store = io.response_cache()?;
+        let value = store.cached(&k.scope, k.hash, &k.key, io.clock().now_ms()).await.ok()??;
+        serde_json::from_value(value).ok()
+    }
+
+    /// Answers from the local cache without a model call: replays the
+    /// text as a delta event when streaming, bills the original token
+    /// counts at cost 0 with one local hit, and records a `local_cache`
+    /// row. Output: the reply, or the failed outcome of billing.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_hit(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        mut reply: CompletionResponse,
+        stream: bool,
+        used: &mut Usage,
+        started_ms: i64,
+    ) -> Result<CompletionResponse, StepOutcome> {
+        reply.usage = Usage {
+            cost_usd_micros: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            local_cache_hits: 1,
+            ..reply.usage
+        };
+        let text = reply.message.text_content();
+        if stream && !text.is_empty() {
+            self.emit(io, EventBody::TextDelta { text });
+        }
+        self.bill(io, reply.usage, used).await?;
+        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::LocalCache)
             .await?;
         Ok(reply)
+    }
+
+    /// Stores a fresh reply under `k` until the TTL passes, unless it is
+    /// a stop other than an end of turn or a tool call, holds hosted tool
+    /// blocks, or redaction would change it. A store error only loses the
+    /// entry; expired entries are pruned on the way.
+    async fn cache_reply(&mut self, io: &dyn AgentIo, k: LocalKey, reply: &CompletionResponse) {
+        let Some(store) = io.response_cache() else { return };
+        let Ok(Some(redactor)) = self.redactor() else { return };
+        let stop_ok = matches!(reply.stop, StopReason::EndTurn | StopReason::ToolUse);
+        let hosted = reply.message.parts.iter().any(|p| matches!(p, ContentPart::Hosted { .. }));
+        if !stop_ok || hosted || record::response(&redactor, reply).1 {
+            return;
+        }
+        let ttl = self.spec.cache.ttl_ms.expect("a local key needs a TTL");
+        let now = io.clock().now_ms();
+        let entry = CacheEntry {
+            scope: k.scope,
+            hash: k.hash,
+            key: k.key,
+            reply: serde_json::to_value(reply).expect("a reply serializes"),
+            expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
+        };
+        let _ = store.prune_cache(now).await;
+        let _ = store.cache(entry).await;
     }
 
     /// Compiles the redactor of a run with the record on. Output: `None`
@@ -899,6 +1035,7 @@ impl AgentRun {
         reply: Result<&CompletionResponse, &str>,
         usage: Usage,
         started_ms: i64,
+        source: ReplySource,
     ) -> Result<(), StepOutcome> {
         let Some(redactor) = self.redactor()? else {
             return Ok(());
@@ -915,7 +1052,7 @@ impl AgentRun {
             seq,
             persona: self.spec.persona.clone(),
             model: handle.model.id().to_string(),
-            source: ReplySource::Model,
+            source,
             request: record::request(&redactor, req).0,
             response,
             usage,
@@ -1246,4 +1383,14 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
         .tool_calls()
         .map(|(id, _, _)| id)
         .find(|id| !answered.contains(id))
+}
+
+/// Index hash of the local cache: std SipHash with fixed zero keys. A
+/// toolchain that changes it only makes old entries miss, since a hit
+/// also compares the stored bytes. Input: the bytes. Output: the hash.
+fn sip(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
 }

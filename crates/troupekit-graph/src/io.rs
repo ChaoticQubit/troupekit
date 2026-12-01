@@ -230,6 +230,10 @@ impl AgentIo for ToolsIo<'_> {
     fn interactions(&self) -> Option<&dyn troupekit_core::store::InteractionStore> {
         self.inner.interactions()
     }
+
+    fn response_cache(&self) -> Option<&dyn troupekit_core::store::ResponseCache> {
+        self.inner.response_cache()
+    }
 }
 
 #[async_trait]
@@ -260,5 +264,9 @@ impl AgentIo for NodeIo<'_> {
 
     fn interactions(&self) -> Option<&dyn troupekit_core::store::InteractionStore> {
         self.inner.interactions()
+    }
+
+    fn response_cache(&self) -> Option<&dyn troupekit_core::store::ResponseCache> {
+        self.inner.response_cache()
     }
 }

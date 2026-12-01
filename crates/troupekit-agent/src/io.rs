@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::event::Event;
-use troupekit_core::store::InteractionStore;
+use troupekit_core::store::{InteractionStore, ResponseCache};
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;
 
@@ -65,6 +65,12 @@ pub trait AgentIo: Send + Sync {
     fn interactions(&self) -> Option<&dyn InteractionStore> {
         None
     }
+
+    /// The local response cache of personas whose cache mode is `local`
+    /// or `both`. Default: none, and such a persona fails to start.
+    fn response_cache(&self) -> Option<&dyn ResponseCache> {
+        None
+    }
 }
 
 /// An `AgentIo` built from plain fields: models by exact selector, a tool
@@ -78,6 +84,7 @@ pub struct SimpleIo {
     pub events: Arc<dyn EventSink>,
     pub clock: Arc<dyn Clock>,
     pub interactions: Option<Arc<dyn InteractionStore>>,
+    pub response_cache: Option<Arc<dyn ResponseCache>>,
 }
 
 impl SimpleIo {
@@ -93,6 +100,7 @@ impl SimpleIo {
             events: Arc::new(VecSink::default()),
             clock: Arc::new(SystemClock),
             interactions: None,
+            response_cache: None,
         }
     }
 
@@ -144,5 +152,9 @@ impl AgentIo for SimpleIo {
 
     fn interactions(&self) -> Option<&dyn InteractionStore> {
         self.interactions.as_deref()
+    }
+
+    fn response_cache(&self) -> Option<&dyn ResponseCache> {
+        self.response_cache.as_deref()
     }
 }

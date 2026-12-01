@@ -1,4 +1,5 @@
 use crate::dsl::{parse_call, Call};
+use troupekit_providers::CacheMode;
 use troupekit_core::redact::{RedactConfig, Redactor};
 use crate::error::PersonaError;
 use crate::schema::compile_output;
@@ -54,6 +55,7 @@ pub struct Persona {
     pub max_tokens: u32,
     pub budget: Budget,
     pub record: Option<RedactConfig>,
+    pub cache: CacheSettings,
     pub source: String,
 }
 
@@ -83,6 +85,86 @@ struct PersonaFile {
     trace_content: Option<bool>,
     trace_file: Option<String>,
     record: Option<RecordFile>,
+    cache: Option<CacheFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheFile {
+    mode: Option<CacheMode>,
+    ttl: Option<String>,
+    #[serde(rename = "match")]
+    matching: Option<toml::Value>,
+}
+
+/// How an agent uses caches: the mode (default `provider`), the local
+/// cache's time to live in milliseconds (no default: without it the
+/// local cache does nothing) and how a local entry must match.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CacheSettings {
+    pub mode: CacheMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "CacheMatch::is_exact")]
+    pub matching: CacheMatch,
+}
+
+/// How a local cache entry must match a request: byte for byte, or by
+/// meaning with a cosine score at or above the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMatch {
+    #[default]
+    Exact,
+    Similar(f32),
+}
+
+impl CacheMatch {
+    fn is_exact(&self) -> bool {
+        *self == CacheMatch::Exact
+    }
+}
+
+/// Parses a duration such as `90s`, `30m`, `2h` or `1d` to milliseconds.
+/// Input: the text. Output: a positive count, or why it is not one.
+pub fn duration_ms(text: &str) -> Result<u64, String> {
+    let bad = || format!("`{text}` must be a whole number followed by s, m, h or d, above 0");
+    let split = text.len().checked_sub(1).ok_or_else(bad)?;
+    let (number, unit) = text.split_at(split);
+    let unit_ms: u64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(bad()),
+    };
+    let n: u64 = number.parse().map_err(|_| bad())?;
+    match n.checked_mul(unit_ms) {
+        Some(ms) if ms > 0 && ms <= i64::MAX as u64 => Ok(ms),
+        _ => Err(bad()),
+    }
+}
+
+/// Reads a `match` value: `"exact"` or `{ similar = <0..1> }`.
+/// Output: the setting, or why it is not one.
+fn cache_match(value: &toml::Value) -> Result<CacheMatch, String> {
+    let bad = || "must be \"exact\" or { similar = <0.0 to 1.0> }".to_string();
+    match value {
+        toml::Value::String(s) if s == "exact" => Ok(CacheMatch::Exact),
+        toml::Value::Table(t) if t.len() == 1 => {
+            let score = match t.get("similar") {
+                Some(toml::Value::Float(f)) => *f,
+                Some(toml::Value::Integer(i)) => *i as f64,
+                _ => return Err(bad()),
+            };
+            if (0.0..=1.0).contains(&score) {
+                Ok(CacheMatch::Similar(score as f32))
+            } else {
+                Err(format!("similar = {score} is outside 0.0 to 1.0"))
+            }
+        }
+        _ => Err(bad()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -214,6 +296,14 @@ impl Persona {
             }
             _ => None,
         };
+        let cache = match raw.cache {
+            None => CacheSettings::default(),
+            Some(c) => CacheSettings {
+                mode: c.mode.unwrap_or_default(),
+                ttl_ms: c.ttl.as_deref().map(duration_ms).transpose().map_err(|e| err("cache.ttl", e))?,
+                matching: c.matching.as_ref().map(cache_match).transpose().map_err(|e| err("cache.match", e))?.unwrap_or_default(),
+            },
+        };
         Ok(Persona {
             name: raw.name,
             display_name: raw.display_name,
@@ -231,6 +321,7 @@ impl Persona {
             max_tokens,
             budget,
             record,
+            cache,
             source: file.to_string(),
         })
     }
