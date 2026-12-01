@@ -285,8 +285,7 @@ async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
         .agent("first", traced)
         .build()
         .await
-        .err()
-        .expect("a graph took a persona that turns on its own tracing");
+        .expect_err("a graph took a persona that turns on its own tracing");
     assert!(
         err.to_string().contains("turns on tracing in its persona"),
         "{err}"

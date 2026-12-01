@@ -408,8 +408,7 @@ async fn graph_refuses_one_local_agent_with_two_settings() {
         .edge("first", "second")
         .build()
         .await
-        .err()
-        .expect("two settings for one named local agent were accepted");
+        .expect_err("two settings for one named local agent were accepted");
     assert!(matches!(err, KitError::Config { .. }), "{err}");
     assert!(
         err.to_string()
