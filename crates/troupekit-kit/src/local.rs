@@ -215,6 +215,16 @@ impl Agent {
         }
     }
 
+    /// Returns true when the agent runs an on-device model: one set with
+    /// `.local(..)`, one already loaded, or a `local/<id>` selector without
+    /// its own model client. Read only.
+    pub(crate) fn wants_local(&self) -> bool {
+        let selector = self.selector().filter(|_| !self.has_client());
+        self.route.local_model.is_some()
+            || self.local.is_some()
+            || selector.is_some_and(|s| s.starts_with("local/"))
+    }
+
     /// Loads the on-device model named by `.local(..)` or a
     /// `local/<id>` selector, from `.model(..)` or a TOML persona, into
     /// the route's on-device slot; without a cloud model the agent becomes
