@@ -30,7 +30,7 @@ The fn can be sync or async, and you can still call its body yourself as `add::i
 `tool(name, description, f)` builds a tool without a macro, which suits a closure or a tool you create at run time. `f` takes the parsed arguments, of any `Deserialize + JsonSchema` type, and returns any `IntoToolOutput` value. We define the argument type first:
 
 ```rust
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct AddArgs {
     a: i64,
     b: i64,

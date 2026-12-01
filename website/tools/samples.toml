@@ -73,7 +73,7 @@ files = ["crates/troupekit/examples/tool_agent/tools.rs"]
 [[block]]
 page = "concepts/tools.md"
 n = 2
-starts = "#[derive(Deserialize, schemars::JsonSchema)]"
+starts = "#[derive(Deserialize, troupekit::JsonSchema)]"
 files = ["crates/troupekit-kit/tests/output.rs"]
 
 [[block]]
