@@ -6,7 +6,7 @@
 //! already published. A round after a full wait that publishes nothing
 //! fails the job, as does running out of rounds. Each round first runs
 //! release-plz once per publish phase of `check_dev_deps::levels`, with
-//! the crates of later phases set to `publish = false`, so a crate goes
+//! the crates of later phases set to `release = false`, so a crate goes
 //! up only after the crates its versioned dev-dependencies name.
 
 use std::collections::BTreeMap;
@@ -151,7 +151,7 @@ fn phase_files() -> Result<(tempfile::TempDir, Vec<PathBuf>), u8> {
 }
 
 /// The release-plz config of each publish phase before the last: phase k
-/// sets `publish = false` on every crate above level k, in its existing
+/// sets `release = false` on every crate above level k, in its existing
 /// `[[package]]` table or a new one. Input: release-plz.toml text and the
 /// crate levels. Output: one TOML text per phase, or the parse error.
 pub(crate) fn phase_configs(
@@ -176,12 +176,12 @@ pub(crate) fn phase_configs(
                 .find(|p| p.get("name").and_then(toml::Value::as_str) == Some(name.as_str()));
             match found {
                 Some(package) => {
-                    package.insert("publish".into(), toml::Value::Boolean(false));
+                    package.insert("release".into(), toml::Value::Boolean(false));
                 }
                 None => {
                     let mut package = toml::Table::new();
                     package.insert("name".into(), toml::Value::String(name.clone()));
-                    package.insert("publish".into(), toml::Value::Boolean(false));
+                    package.insert("release".into(), toml::Value::Boolean(false));
                     packages.push(toml::Value::Table(package));
                 }
             }
@@ -330,7 +330,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|p| p.get("publish").and_then(toml::Value::as_bool) == Some(false))
+            .filter(|p| p.get("release").and_then(toml::Value::as_bool) == Some(false))
             .map(|p| p["name"].as_str().unwrap().to_string())
             .collect();
         names.sort();

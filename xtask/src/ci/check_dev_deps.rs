@@ -1,7 +1,8 @@
 //! `cargo xtask check-dev-deps [dir]`: fails when a published crate in the
-//! workspace at `dir` (default ".") has a path dev-dependency without a
-//! version, since cargo strips it from the published manifest and the
-//! crates.io package can no longer build its tests, or when the workspace
+//! workspace at `dir` (default ".") has a path dependency on another
+//! published crate without a version, since cargo strips it from the
+//! published manifest and a dev one leaves the crates.io package unable
+//! to build its tests, or when the workspace
 //! crates cannot be put in publish phases. crates.io resolves a versioned
 //! dev-dependency at upload, and release-plz orders crates by normal
 //! dependencies only, so `publish-crates` publishes in the phases of
@@ -41,10 +42,10 @@ pub(crate) fn metadata(dir: &Path) -> Result<Value, u8> {
 }
 
 /// The problems. Input: the workspace folder. Output: rows "crate -> dep
-/// (dev)" for each bare dependency, a cycle row, or cargo's exit code.
+/// (kind)" for each bare dependency, a cycle row, or cargo's exit code.
 fn check(dir: &Path) -> Result<Vec<String>, u8> {
     let meta = metadata(dir)?;
-    let mut bad = bare_dev(&meta);
+    let mut bad = bare_path(&meta);
     if let Err(cycle) = levels(&meta) {
         bad.push(cycle);
     }
@@ -71,21 +72,23 @@ fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
         .collect()
 }
 
-/// Path dev-dependencies without a version in published packages. Input:
-/// cargo metadata JSON. Output: "crate -> dep (dev)" rows.
-fn bare_dev(meta: &Value) -> Vec<String> {
+/// Path dependencies without a version, of any kind, from published
+/// packages on published crates; cargo strips them from the published
+/// manifest. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
+fn bare_path(meta: &Value) -> Vec<String> {
+    let packages = published(meta);
+    let names: Vec<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
     let mut bad = Vec::new();
-    for package in published(meta) {
+    for package in packages {
         let name = package["name"].as_str().unwrap_or("");
         let deps = package["dependencies"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         for dep in deps {
-            if !dep["path"].is_null() && dep["kind"] == "dev" && dep["req"] == "*" {
-                bad.push(format!(
-                    "{name} -> {} (dev)",
-                    dep["name"].as_str().unwrap_or("")
-                ));
+            let target = dep["name"].as_str().unwrap_or("");
+            if !dep["path"].is_null() && dep["req"] == "*" && names.contains(&target) {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                bad.push(format!("{name} -> {target} ({kind})"));
             }
         }
     }
