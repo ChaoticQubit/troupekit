@@ -489,10 +489,15 @@ mod tests {
         let (second, ()) = tokio::join!(admit(&limits, &PRICE, 0, 100, &ledger), settle);
         assert_eq!(
             second.unwrap().err(),
-            Some("scope"),
+            Some("scope_held"),
             "a call recorded and released during the read was counted zero times"
         );
         assert_eq!(ledger.inner.usage("goal:race").cost_usd_micros, 100);
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope"),
+            "the next check still read the billed call as held"
+        );
     }
 
     #[tokio::test]
