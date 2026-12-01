@@ -236,7 +236,6 @@ jobs:
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features llama,knowledge --examples
 
   postgres:
-    if: ${{ !startsWith(github.base_ref, 'release/') }}
     name: postgres store
     runs-on: ubuntu-latest
     env:
