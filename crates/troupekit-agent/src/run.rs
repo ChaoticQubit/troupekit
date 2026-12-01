@@ -160,6 +160,10 @@ impl AgentRun {
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
         }
+        if let Some(schema) = &persona.output {
+            troupekit_tools::compile_schema(schema)
+                .map_err(|e| setup(format!("output schema: {e}")))?;
+        }
         let mut models = vec![persona.model.clone()];
         for e in &persona.evals {
             if e.name == "judge" {

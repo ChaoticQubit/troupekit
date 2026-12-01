@@ -12,6 +12,7 @@ pub mod declarative;
 pub mod fetch;
 pub mod http;
 pub mod registry;
+pub mod schema_check;
 pub mod search;
 pub mod secrets;
 pub mod text;
@@ -27,6 +28,7 @@ pub use http::{
 #[cfg(feature = "reqwest")]
 pub use http::GuardedHttp;
 pub use registry::{compile_schema, schema_errors, valid_tool_name, ToolRegistry, Toolkit};
+pub use schema_check::Schema;
 pub use search::{BraveSearch, SearchHit, SearchProvider, SearchToolkit, SearxngSearch};
 pub use secrets::{EnvSecrets, SecretSource};
 pub use text::{
