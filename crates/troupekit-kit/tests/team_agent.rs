@@ -715,3 +715,76 @@ async fn private_leader_refuses_a_built_agent_tool_that_is_not_private() {
         "{message}"
     );
 }
+
+struct SavesThenFails {
+    inner: InMemCheckpoints,
+    left: std::sync::Mutex<usize>,
+    run: std::sync::Mutex<Option<RunId>>,
+}
+
+#[async_trait::async_trait]
+impl CheckpointStore for SavesThenFails {
+    async fn save(
+        &self,
+        cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        *self.run.lock().unwrap() = Some(cp.run_id);
+        {
+            let mut left = self.left.lock().unwrap();
+            if *left == 0 {
+                return Err(troupekit_core::error::CoreError::InvalidMessage(
+                    "disk full".into(),
+                ));
+            }
+            *left -= 1;
+        }
+        self.inner.save(cp).await
+    }
+
+    async fn latest(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.inner.latest(run_id).await
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_crew_takes_the_agent_s_current_limits() {
+    let store = Arc::new(SavesThenFails {
+        inner: InMemCheckpoints::default(),
+        left: std::sync::Mutex::new(1),
+        run: std::sync::Mutex::new(None),
+    });
+    let tech = Arc::new(AtomicUsize::new(0));
+    let crew = |limits: Limits| {
+        team_agent("manager", delegate_then_answer())
+            .checkpoints(Storage::custom(store.clone()))
+            .limits(limits)
+            .manages([team_agent("tech", counted_echo(tech.clone()))])
+    };
+    let first = crew(Limits::default()).build().await.unwrap();
+    first
+        .run_with("Fix my network")
+        .await
+        .expect_err("the second checkpoint save fails");
+    let run_id = store
+        .run
+        .lock()
+        .unwrap()
+        .expect("the run saved a checkpoint");
+    *store.left.lock().unwrap() = usize::MAX;
+    let lowered = Limits {
+        run: Some(1),
+        ..Limits::default()
+    };
+    let second = crew(lowered).build().await.unwrap();
+    let err = second
+        .resume(run_id)
+        .await
+        .expect_err("a run cap of one micro stops the resumed crew");
+    assert!(
+        matches!(err, KitError::Paused { .. }),
+        "the lowered cap pauses the run: {err:?}"
+    );
+}
