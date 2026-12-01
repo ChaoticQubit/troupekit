@@ -731,3 +731,8 @@ claims = ["A10"]
 [[test]]
 name = "features::one_setting_traces_every_graph_step"
 claims = ["A10"]
+
+[[test]]
+name = "offline::private_agent_with_a_cloud_route_connects_nowhere_off_the_device"
+claims = ["L3"]
+partial = ["L3"]
