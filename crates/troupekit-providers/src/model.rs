@@ -64,8 +64,10 @@ pub trait Model: Send + Sync {
 
     /// Runs `complete` and, when the call fails, keeps the usage the
     /// provider reported before it failed, so a caller can bill it.
-    /// Default: `complete`, with a failure billed as `unreported` bills
-    /// it, since this model reports no usage. A model that sees usage
+    /// Default: `complete`; since this model reports no usage, a failure
+    /// is billed the request bound, `max_input_tokens` in and
+    /// `max_tokens` out, unless the provider refused the call with a
+    /// rate-limit, auth or bad-request error, which is billed nothing. A model that sees usage
     /// overrides it, and a wrapper forwards it to its inner model.
     async fn complete_billed(
         &self,
@@ -78,7 +80,7 @@ pub trait Model: Send + Sync {
 
     /// Runs `stream` and, when the call fails, keeps the usage the
     /// provider reported before it failed, as `complete_billed` does.
-    /// Default: `stream`, with a failure billed as `unreported` bills it.
+    /// Default: `stream`, a failure billed as for `complete_billed`.
     async fn stream_billed(
         &self,
         req: &CompletionRequest,
@@ -117,7 +119,7 @@ fn refused(error: &ProviderError) -> bool {
 /// A failed model call and the usage to bill for it: what its provider
 /// reported, zero when the provider never accepted the request. A model
 /// that keeps the default `*_billed` methods bills a failure that is not
-/// a refusal at the request bound, as `unreported` does. An
+/// a rate-limit, auth or bad-request refusal at the request bound. An
 /// `HttpModel` reply accepted and then cut off, unread or reporting no
 /// usage bills the request bound, `max_input_tokens` in and
 /// `max_tokens` out. A provider-declared error, such as an in-band

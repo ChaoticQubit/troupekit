@@ -304,6 +304,33 @@ async fn failed_repair_bills_the_first_reply() {
 }
 
 #[tokio::test]
+async fn a_priced_host_failure_with_no_reply_bills_the_request_bound() {
+    let host = std::sync::Arc::new(Billed {
+        caps: HostModelCaps::default(),
+        replies: std::sync::Mutex::new(Vec::new()),
+    });
+    let (model, _) = crate::host_model::wrap_model(host, true).unwrap();
+    let failed = model.complete_billed(&with_tool()).await.unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Host
+    );
+    assert!(
+        failed.usage.input_tokens > troupekit_providers::request::REQUEST_OVERHEAD_TOKENS,
+        "a priced host failure was billed nothing: {:?}",
+        failed.usage
+    );
+    assert_eq!(failed.usage.output_tokens, 100);
+    let host = std::sync::Arc::new(Billed {
+        caps: HostModelCaps::default(),
+        replies: std::sync::Mutex::new(Vec::new()),
+    });
+    let (free, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let failed = free.complete_billed(&with_tool()).await.unwrap_err();
+    assert_eq!(failed.usage, troupekit_core::event::Usage::default());
+}
+
+#[tokio::test]
 async fn unparsed_repair_bills_both_replies() {
     let failed = billed_failure(
         HostModelCaps::default(),
