@@ -298,6 +298,36 @@ async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
 }
 
 #[tokio::test]
+async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
+    let overloaded = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+    );
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![
+        Scripted::chunked(overloaded, 16),
+        Scripted::body(200, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+    ]);
+    let req = CompletionRequest::user("hi", 10);
+    let streamed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(streamed.error.kind, ProviderErrorKind::Server);
+    assert_eq!(
+        streamed.usage,
+        Usage {
+            input_tokens: 7,
+            output_tokens: 0,
+            cost_usd_micros: 0
+        },
+        "a declared error was billed as a cut-off reply"
+    );
+    let unary = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(unary.error.kind, ProviderErrorKind::Server);
+    assert_eq!(unary.usage, Usage::default());
+}
+
+#[tokio::test]
 async fn rejects_invalid_or_mismatched_requests_before_sending() {
     let (model, transport) = scripted_model(Protocol::OpenAi, vec![]);
     let mut req = CompletionRequest::user("hi", 0);

@@ -88,8 +88,9 @@ pub trait Model: Send + Sync {
 /// A failed model call and the usage to bill for it: what its provider
 /// reported, zero when the provider never accepted the request. An
 /// `HttpModel` reply accepted and then cut off, unread or reporting no
-/// usage bills the most it can cost, `max_input_tokens` in and
-/// `max_tokens` out. `cost_usd_micros` is set by whatever prices the
+/// usage bills the request bound, `max_input_tokens` in and
+/// `max_tokens` out. A provider-declared error, such as an in-band
+/// overloaded event, keeps the usage the reply reported. `cost_usd_micros` is set by whatever prices the
 /// call, as for a reply. Returned by the `*_billed` calls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailedCall {
@@ -362,7 +363,13 @@ impl HttpModel {
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
-        let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(cut)?;
+        let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
+            if declared(&error) {
+                FailedCall::from(error)
+            } else {
+                cut(error)
+            }
+        })?;
         let usage = whole(req, reported(&deltas));
         let mut fold = Fold::new();
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
@@ -405,6 +412,7 @@ impl HttpModel {
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => whole(req, fold.usage()),
+            Err(error) if declared(error) => fold.usage(),
             _ => cut_off(req, fold.usage()),
         };
         read.and_then(|()| fold.finish())
@@ -412,10 +420,24 @@ impl HttpModel {
     }
 }
 
+/// Reports whether `error` is one the provider declared in its reply,
+/// such as an overloaded or rate-limit error event, rather than a cut,
+/// stall or unreadable reply. A declared error keeps the usage the reply
+/// reported. Output: true for a declared error.
+fn declared(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited
+            | ProviderErrorKind::Auth
+            | ProviderErrorKind::BadRequest
+            | ProviderErrorKind::Server
+    )
+}
+
 /// The usage to bill for an accepted reply that was cut off before it
-/// ended: each of `reported` raised to the most the provider can have
-/// billed, `max_input_tokens` in and `max_tokens` out, since the provider
-/// counts what it generated, not what arrived. Output: the usage.
+/// ended: each of `reported` raised to the request bound,
+/// `max_input_tokens` in and `max_tokens` out, since the provider counts
+/// what it generated, not what arrived. Output: the usage.
 fn cut_off(req: &CompletionRequest, reported: Usage) -> Usage {
     Usage {
         input_tokens: reported.input_tokens.max(req.max_input_tokens()),
