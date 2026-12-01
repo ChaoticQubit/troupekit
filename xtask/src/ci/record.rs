@@ -9,12 +9,20 @@
 //!
 //! Every file is named `slug(test name)` plus its extension, the same key
 //! `recordings-index` joins on.
+//!
+//! The cast header captures no environment variable, a command that
+//! dumps the environment is refused, and a cast is rendered to video only
+//! after `scan-secrets` finds no secret in it; a cast that fails the scan
+//! stays on disk unrendered, so the upload scan fails the job.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const WINDOW: &str = "160x48";
 const MAX_TESTS: usize = 2_000;
+const ALWAYS_DUMPS: [&str; 3] = ["printenv", "compgen", "env"];
+const BARE_DUMPS: [&str; 3] = ["export", "declare", "typeset"];
+const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "dash", "ksh"];
 
 /// Turns a test name into a file name: `::` becomes `--`, every other
 /// character outside `A-Za-z0-9._-` becomes `_`. Input: the test name.
@@ -65,6 +73,53 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     record(Path::new(out), name, command)
 }
 
+/// Whether one command's words print the environment: printenv, compgen,
+/// `env` with no program to run, bare set, or export, declare or typeset
+/// with options only. Input: the words, program first. Output: the dumping word.
+fn dumps(words: &[&str]) -> Option<String> {
+    let [program, rest @ ..] = words else {
+        return None;
+    };
+    let base = Path::new(program)
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let options_only = rest
+        .iter()
+        .all(|w| w.starts_with('-') || w.starts_with('+') || w.contains('='));
+    let dumping = match base.as_str() {
+        "env" => options_only,
+        "set" => rest.is_empty(),
+        b if ALWAYS_DUMPS.contains(&b) => true,
+        b if BARE_DUMPS.contains(&b) => rest.iter().all(|w| w.starts_with('-')),
+        _ => false,
+    };
+    dumping.then_some(base)
+}
+
+/// Whether a command would print the environment into the recording:
+/// a dumping program, a shell script with a dumping command, or a read
+/// of a process environ file. Input: the command. Output: what dumps it.
+fn env_dump(command: &[String]) -> Option<String> {
+    if let Some(arg) = command.iter().find(|a| a.contains("/environ")) {
+        return Some(arg.clone());
+    }
+    let words: Vec<&str> = command.iter().map(String::as_str).collect();
+    if let Some(found) = dumps(&words) {
+        return Some(found);
+    }
+    let program = Path::new(command.first()?).file_name()?.to_string_lossy();
+    if !SHELLS.contains(&program.as_ref()) {
+        return None;
+    }
+    command[1..]
+        .iter()
+        .flat_map(|script| {
+            script
+                .split(|c: char| matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '\n' | '{' | '}'))
+        })
+        .find_map(|part| dumps(&part.split_whitespace().collect::<Vec<_>>()))
+}
+
 /// The file `<out>/<stem>.<ext>`. The stem may hold dots, so the
 /// extension is appended, never swapped in. Output: the path.
 fn file(out: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -81,6 +136,11 @@ type Runner<'a> = Box<dyn Fn(&str) -> Vec<String> + 'a>;
 /// the video is then missing from the index. Input: out dir, test name,
 /// command. Output: the command's exit code.
 pub fn record(out: &Path, name: &str, command: &[String]) -> Result<u8, String> {
+    if let Some(dump) = env_dump(command) {
+        return Err(format!(
+            "record: {name} runs {dump}, which prints the environment; the recorder never records an environment dump"
+        ));
+    }
     std::fs::create_dir_all(out).map_err(|e| format!("record: {}: {e}", out.display()))?;
     let stem = slug(name);
     let cast = file(out, &stem, "cast");
@@ -98,7 +158,8 @@ pub fn record(out: &Path, name: &str, command: &[String]) -> Result<u8, String> 
     .map(|a| quote(&a))
     .collect();
     let ran = Command::new("asciinema")
-        .args(["rec", "--headless", "--overwrite", "--window-size", WINDOW])
+        .args(["rec", "--headless", "--overwrite", "--capture-env="])
+        .args(["--window-size", WINDOW])
         .args(["--title", name, "--command", &inner.join(" ")])
         .arg(&cast)
         .status();
@@ -113,10 +174,29 @@ pub fn record(out: &Path, name: &str, command: &[String]) -> Result<u8, String> 
     if !ran.success() {
         eprintln!("record: asciinema exited {ran} for {name}; the test exited {code}");
     }
-    if let Err(e) = render(out, &stem) {
-        eprintln!("{e}");
+    match scanned(&cast) {
+        Ok(()) => {
+            if let Err(e) = render(out, &stem) {
+                eprintln!("{e}");
+            }
+        }
+        Err(e) => eprintln!("{e}; {name} gets no GIF or MP4 and the upload scan fails the job"),
     }
     Ok(code)
+}
+
+/// Scans a finished cast for the job's secrets and key patterns before
+/// any frame is rendered from it. Input: the cast. Output: Ok when clean,
+/// else every finding, named without the matched text.
+fn scanned(cast: &Path) -> Result<(), String> {
+    let rules = super::scan_secrets::rules_from_env()?;
+    let bytes = std::fs::read(cast).map_err(|e| format!("record: {}: {e}", cast.display()))?;
+    let findings = super::scan_secrets::scan_bytes(&rules, cast, &bytes);
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = findings.iter().map(|f| format!("::error::{f}")).collect();
+    Err(list.join("\n"))
 }
 
 /// Runs `command` with no recorder. Output: its exit code.
@@ -336,6 +416,45 @@ mod tests {
             file(out, &slug("RealModelTest.a"), "cast"),
             file(out, &slug("RealModelTest.b"), "cast")
         );
+    }
+
+    #[test]
+    fn env_dumps_are_found_and_test_runners_pass() {
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for dump in [
+            &["env"][..],
+            &["/usr/bin/env", "-0"],
+            &["printenv", "HOME"],
+            &["bash", "-c", "cargo test; env"],
+            &["sh", "-c", "set"],
+            &["bash", "-c", "export -p | sort"],
+            &["cat", "/proc/self/environ"],
+        ] {
+            assert!(env_dump(&argv(dump)).is_some(), "{dump:?}");
+        }
+        for runner in [
+            &["cargo", "test", "-p", "troupekit-e2e"][..],
+            &["env", "RUST_LOG=info", "cargo", "test"],
+            &["bash", "-c", "set -euo pipefail; export X=1; cargo test"],
+            &["sh", "-c", "set -e; cargo test"],
+            &["./gradlew", "--no-daemon", ":troupekit:testDebugUnitTest"],
+            &[
+                "swift",
+                "test",
+                "--filter",
+                "RealModelTests/testSwiftAgentAnswersFromTheRealModel",
+            ],
+        ] {
+            assert_eq!(env_dump(&argv(runner)), None, "{runner:?}");
+        }
+    }
+
+    #[test]
+    fn record_refuses_an_env_dump_before_recording() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let refused = record(dir.path(), "dump", &["printenv".to_string()]);
+        assert!(refused.is_err_and(|e| e.contains("environment dump")));
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
     }
 
     #[test]

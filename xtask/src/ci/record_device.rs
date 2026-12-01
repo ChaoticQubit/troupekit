@@ -11,6 +11,10 @@
 //! SIGINT so it finishes the file. Android: the emulator console recorder
 //! (`adb emu screenrecord start|stop`) runs during
 //! `gradlew :e2e:connectedAndroidTest` filtered to the one test method.
+//!
+//! A test listed in `KEY_SCREEN` opens the app's key screen, so it runs
+//! with no screen video and no result bundle: a published recording never
+//! shows a settings or key screen. Its row still lands in the results.
 
 use super::record::slug;
 use std::path::{Path, PathBuf};
@@ -18,6 +22,11 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const MAX_TESTS: usize = 64;
+/// The device tests that open the cloud API key screen.
+pub const KEY_SCREEN: [&str; 2] = [
+    "TroupekitDemoUITests/KillResumeTests/test_ios_key_changed_mid_run_rebuilds_next_call",
+    "dev.troupekit.demo.e2e.KillResumeTest#android_key_changed_mid_run_rebuilds_next_call",
+];
 const SETTLE: Duration = Duration::from_secs(2);
 
 /// Runs the command. Input: out dir, platform, device handle, tests.
@@ -35,9 +44,15 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     let mut failed = 0u8;
     for test in tests {
         let started = Instant::now();
+        let video = !KEY_SCREEN.contains(&test.as_str());
+        if !video {
+            eprintln!(
+                "record-device: {test} opens the key screen, so it runs with no screen video"
+            );
+        }
         let passed = match platform.as_str() {
-            "ios" => ios(&out, device, test)?,
-            "android" => android(&out, device, test)?,
+            "ios" => ios(&out, device, test, video)?,
+            "android" => android(&out, device, test, video)?,
             _ => return Err(usage.to_string()),
         };
         if !passed {
@@ -49,10 +64,14 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     Ok(failed)
 }
 
-/// Runs one iOS UI test while the simulator records. Input: out dir,
-/// simulator udid, test id `Target/Class/method`. Output: whether it passed.
-fn ios(out: &Path, udid: &str, test: &str) -> Result<bool, String> {
-    let video = out.join(format!("{}.mov", slug(test)));
+/// Runs one iOS UI test while the simulator records, or unrecorded with
+/// no result bundle when `video` is false. Input: out dir, simulator
+/// udid, test id `Target/Class/method`, video. Output: whether it passed.
+fn ios(out: &Path, udid: &str, test: &str, video: bool) -> Result<bool, String> {
+    if !video {
+        return xcodebuild(udid, test, None);
+    }
+    let file = out.join(format!("{}.mov", slug(test)));
     let recorder = Command::new("xcrun")
         .args([
             "simctl",
@@ -62,7 +81,7 @@ fn ios(out: &Path, udid: &str, test: &str) -> Result<bool, String> {
             "--codec=h264",
             "--force",
         ])
-        .arg(&video)
+        .arg(&file)
         .spawn();
     if let Err(e) = &recorder {
         eprintln!(
@@ -70,32 +89,44 @@ fn ios(out: &Path, udid: &str, test: &str) -> Result<bool, String> {
         );
     }
     std::thread::sleep(SETTLE);
-    let passed = Command::new("xcodebuild")
-        .args([
-            "test-without-building",
-            "-project",
-            "examples/ios/TroupekitDemo.xcodeproj",
-        ])
-        .args([
-            "-scheme",
-            "TroupekitDemo",
-            "-derivedDataPath",
-            "build/ios-demo",
-        ])
-        .arg("-destination")
-        .arg(format!("id={udid}"))
-        .arg(format!("-only-testing:{test}"))
-        .arg("-resultBundlePath")
-        .arg(out.join(format!("{}.xcresult", slug(test))))
-        .status()
-        .map_err(|e| format!("record-device: xcodebuild: {e}"))?
-        .success();
+    let passed = xcodebuild(
+        udid,
+        test,
+        Some(&out.join(format!("{}.xcresult", slug(test)))),
+    );
     if let Ok(recorder) = recorder {
         if let Err(e) = stop_with_sigint(recorder) {
             eprintln!("{e}");
         }
     }
-    Ok(passed)
+    passed
+}
+
+/// Runs one iOS UI test. Input: simulator udid, test id and the result
+/// bundle path, if one is kept. Output: whether it passed.
+fn xcodebuild(udid: &str, test: &str, bundle: Option<&Path>) -> Result<bool, String> {
+    let mut cmd = Command::new("xcodebuild");
+    cmd.args([
+        "test-without-building",
+        "-project",
+        "examples/ios/TroupekitDemo.xcodeproj",
+    ])
+    .args([
+        "-scheme",
+        "TroupekitDemo",
+        "-derivedDataPath",
+        "build/ios-demo",
+    ])
+    .arg("-destination")
+    .arg(format!("id={udid}"))
+    .arg(format!("-only-testing:{test}"));
+    if let Some(bundle) = bundle {
+        cmd.arg("-resultBundlePath").arg(bundle);
+    }
+    Ok(cmd
+        .status()
+        .map_err(|e| format!("record-device: xcodebuild: {e}"))?
+        .success())
 }
 
 /// Sends SIGINT to a recorder and waits for it to write its file.
@@ -114,17 +145,19 @@ fn stop_with_sigint(mut recorder: Child) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs one Android UI test while the emulator records. Input: out dir,
-/// adb path, test id `package.Class#method`. Output: whether it passed.
-fn android(out: &Path, adb: &str, test: &str) -> Result<bool, String> {
-    let video = out.join(format!("{}.webm", slug(test)));
-    let video = std::path::absolute(&video).map_err(|e| format!("record-device: {e}"))?;
-    let start = Command::new(adb)
-        .args(["emu", "screenrecord", "start"])
-        .arg(&video)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !start {
+/// Runs one Android UI test while the emulator records, or unrecorded
+/// when `video` is false. Input: out dir, adb path, test id
+/// `package.Class#method`, video. Output: whether it passed.
+fn android(out: &Path, adb: &str, test: &str, video: bool) -> Result<bool, String> {
+    let file = out.join(format!("{}.webm", slug(test)));
+    let file = std::path::absolute(&file).map_err(|e| format!("record-device: {e}"))?;
+    let start = video
+        && Command::new(adb)
+            .args(["emu", "screenrecord", "start"])
+            .arg(&file)
+            .status()
+            .is_ok_and(|s| s.success());
+    if video && !start {
         eprintln!("record-device: the emulator refused to record {test}, running it unrecorded");
     }
     let passed = Command::new("../../bindings/kotlin/gradlew")
@@ -174,4 +207,64 @@ fn row(platform: &str, test: &str, passed: bool, took: Duration) {
         .open(&path)
         .and_then(|mut f| writeln!(f, "{line}"));
     assert!(written.is_ok(), "write the device result row to {path}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex::Regex;
+
+    /// The test functions in a UI test source whose body holds a marker.
+    /// Input: the source and the marker. Output: the function names.
+    fn opening(source: &str, marker: &str) -> Vec<String> {
+        let starts = Regex::new(r"(?m)^\s*(?:fun|func) (\w+)\(").expect("regex");
+        let found: Vec<(usize, String)> = starts
+            .captures_iter(source)
+            .filter_map(|c| Some((c.get(0)?.start(), c.get(1)?.as_str().to_string())))
+            .collect();
+        found
+            .iter()
+            .enumerate()
+            .filter(|(i, (at, _))| {
+                let end = found.get(i + 1).map_or(source.len(), |next| next.0);
+                source[*at..end].contains(marker)
+            })
+            .map(|(_, (_, name))| name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn every_test_that_opens_the_key_screen_runs_without_video() {
+        let root = super::super::repo_root();
+        let sources = [
+            (
+                "examples/android/e2e/src/main/kotlin/dev/troupekit/demo/e2e/KillResumeTest.kt",
+                "tap(\"Key\")",
+                '#',
+            ),
+            (
+                "examples/ios/TroupekitDemoUITests/KillResumeTests.swift",
+                "\"Cloud API key\"",
+                '/',
+            ),
+        ];
+        let mut names = Vec::new();
+        for (path, marker, sep) in sources {
+            let source = std::fs::read_to_string(root.join(path)).expect(path);
+            for name in opening(&source, marker) {
+                assert!(
+                    KEY_SCREEN
+                        .iter()
+                        .any(|t| t.rsplit(sep).next() == Some(name.as_str())),
+                    "{path}: {name} opens the key screen but is not in KEY_SCREEN"
+                );
+                names.push(name);
+            }
+        }
+        assert_eq!(
+            names.len(),
+            KEY_SCREEN.len(),
+            "KEY_SCREEN lists no stale test: {names:?}"
+        );
+    }
 }

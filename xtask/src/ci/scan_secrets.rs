@@ -3,15 +3,35 @@
 //! files, the job summary) and fails when one holds the value of a secret
 //! the job holds or a key-shaped string. The secret names come from
 //! $E2E_SECRET_ENV, a comma-separated list; each set value is read from
-//! the environment and never printed. Exits 1 on any finding, naming the
-//! file, the rule and the byte offset, never the matched text.
+//! the environment and never printed. A cast is also read as its decoded
+//! output stream, so a secret split across events is found, and every
+//! text is read again with terminal escape codes removed. Video and image
+//! files are skipped: GIF and MP4 frames are rendered from casts this scan
+//! covers. Exits 1 on any finding, naming the file, the rule and the byte
+//! offset, never the matched text.
 
 use regex::Regex;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// The variable that lists the names of the secrets a job holds.
 pub const SECRET_ENV: &str = "E2E_SECRET_ENV";
+
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_FILES: usize = 200_000;
+const MIN_SECRET_CHARS: usize = 8;
+const MEDIA: [&str; 7] = ["gif", "mp4", "mov", "webm", "png", "jpg", "jpeg"];
+const CAST_ENV_ALLOWED: [&str; 2] = ["SHELL", "TERM"];
+const PATTERNS: [(&str, &str); 6] = [
+    ("sk- key", r"\bsk-[A-Za-z0-9_\-]{20,}"),
+    ("Google API key", r"AIza[0-9A-Za-z_\-]{35}"),
+    ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
+    ("GitHub token", r"\bgithub_pat_[A-Za-z0-9_]{22,}"),
+    ("Bearer token", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{12,}"),
+    ("password=", r#"(?i)password=[^\s&;,'"]+"#),
+];
+const ESCAPES: &str = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])";
 
 /// One match: the file, which reading of it, the byte offset in that
 /// reading and the rule that fired. Never holds the matched text.
@@ -40,47 +60,231 @@ impl fmt::Display for Finding {
 pub struct Rules {
     secrets: Vec<(String, String)>,
     patterns: Vec<(&'static str, Regex)>,
+    escapes: Regex,
 }
 
 impl Rules {
     /// Builds the rules. Input: (name, value) pairs of the job's secrets.
     /// Output: the rules, or an error naming a value too short to scan for.
     pub fn new(secrets: Vec<(String, String)>) -> Result<Self, String> {
+        for (name, value) in &secrets {
+            if value.chars().count() < MIN_SECRET_CHARS {
+                return Err(format!(
+                    "scan-secrets: {name} holds a value under {MIN_SECRET_CHARS} characters, too short to scan for"
+                ));
+            }
+        }
+        let patterns = PATTERNS
+            .iter()
+            .map(|(rule, re)| {
+                Regex::new(re)
+                    .map(|r| (*rule, r))
+                    .map_err(|e| format!("scan-secrets: {rule}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(patterns.len(), PATTERNS.len(), "every pattern compiles");
+        let escapes = Regex::new(ESCAPES).map_err(|e| format!("scan-secrets: escapes: {e}"))?;
         Ok(Self {
             secrets,
-            patterns: Vec::new(),
+            patterns,
+            escapes,
         })
+    }
+
+    /// The first hit of each rule in one text. Input: the text. Output:
+    /// (rule, byte offset) pairs.
+    fn hits(&self, text: &str) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for (name, value) in &self.secrets {
+            if let Some(at) = text.find(value.as_str()) {
+                out.push((format!("the value of {name}"), at));
+            }
+        }
+        for (rule, re) in &self.patterns {
+            if let Some(m) = re.find(text) {
+                out.push(((*rule).to_string(), m.start()));
+            }
+        }
+        out
+    }
+
+    /// Removes terminal escape sequences. Input: text. Output: the text
+    /// without CSI, OSC and two-byte escapes.
+    fn plain(&self, text: &str) -> String {
+        self.escapes.replace_all(text, "").into_owned()
     }
 }
 
 /// Reads the secrets a list names. Input: the comma-separated names and a
 /// lookup. Output: (name, trimmed value) pairs for the set, non-empty ones.
 pub fn secrets_from(list: &str, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
-    let _ = (list, lookup);
-    Vec::new()
+    list.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            let value = lookup(name)?.trim().to_string();
+            (!value.is_empty()).then(|| (name.to_string(), value))
+        })
+        .collect()
+}
+
+/// The rules for this process: the secrets $E2E_SECRET_ENV names plus
+/// every key pattern. Output: the rules, or the short-value error.
+pub fn rules_from_env() -> Result<Rules, String> {
+    let list = std::env::var(SECRET_ENV).unwrap_or_default();
+    Rules::new(secrets_from(&list, |name| std::env::var(name).ok()))
+}
+
+/// Splits a cast into the env names its header captured and its decoded
+/// event stream. Input: the cast text. Output: the names and every
+/// event's data joined in order.
+fn cast_parts(text: &str) -> (Vec<String>, String) {
+    let mut lines = text.lines();
+    let env = lines
+        .next()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|header| {
+            header
+                .get("env")
+                .and_then(|env| env.as_object())
+                .map(|env| env.keys().cloned().collect())
+        })
+        .unwrap_or_default();
+    let mut stream = String::new();
+    for line in lines {
+        if let Ok(serde_json::Value::Array(event)) = serde_json::from_str(line) {
+            if let Some(data) = event.get(2).and_then(|d| d.as_str()) {
+                stream.push_str(data);
+            }
+        }
+    }
+    (env, stream)
 }
 
 /// Scans one file's bytes. Input: the rules, the file path and its bytes.
 /// Output: one finding per rule, from the first reading that shows it.
 pub fn scan_bytes(rules: &Rules, file: &Path, bytes: &[u8]) -> Vec<Finding> {
-    let _ = (rules, file, bytes);
-    Vec::new()
+    let raw = String::from_utf8_lossy(bytes);
+    let plain = rules.plain(&raw);
+    let mut views: Vec<(&'static str, String)> =
+        vec![("raw", raw.into_owned()), ("escape-free", plain)];
+    let mut findings = Vec::new();
+    if file.extension().is_some_and(|e| e == "cast") {
+        let (env, stream) = cast_parts(&views[0].1);
+        for name in env
+            .iter()
+            .filter(|n| !CAST_ENV_ALLOWED.contains(&n.as_str()))
+        {
+            findings.push(Finding {
+                file: file.to_path_buf(),
+                view: "cast header",
+                offset: 0,
+                rule: format!("environment variable {name} captured in the cast header"),
+            });
+        }
+        let plain = rules.plain(&stream);
+        views.push(("cast output", stream));
+        views.push(("escape-free cast output", plain));
+    }
+    let mut seen = HashSet::new();
+    for (view, text) in &views {
+        for (rule, offset) in rules.hits(text) {
+            if seen.insert(rule.clone()) {
+                findings.push(Finding {
+                    file: file.to_path_buf(),
+                    view,
+                    offset,
+                    rule,
+                });
+            }
+        }
+    }
+    findings
 }
 
-/// Scans every file under the paths. Input: the rules and the paths.
-/// Output: files read, video or image files skipped, and the findings.
+/// Whether a file is a video or an image, which the scan cannot read as
+/// text. Input: the path. Output: true for the media extensions.
+fn media(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Scans every file under the paths, following links. Input: the rules
+/// and the paths. Output: files read, video or image files skipped, and
+/// the findings, or an error for a missing path or an unreadable file.
 pub fn scan_paths(
     rules: &Rules,
     paths: &[PathBuf],
 ) -> Result<(usize, usize, Vec<Finding>), String> {
-    let _ = (rules, paths);
-    Ok((0, 0, Vec::new()))
+    let mut read = 0usize;
+    let mut skipped = 0usize;
+    let mut findings = Vec::new();
+    for path in paths {
+        if !path.exists() {
+            return Err(format!("scan-secrets: {} does not exist", path.display()));
+        }
+        for entry in walkdir::WalkDir::new(path).follow_links(true) {
+            let entry = entry.map_err(|e| format!("scan-secrets: {e}"))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if read + skipped >= MAX_FILES {
+                return Err(format!("scan-secrets: over {MAX_FILES} files"));
+            }
+            let file = entry.path();
+            if media(file) {
+                skipped += 1;
+                continue;
+            }
+            let size = entry
+                .metadata()
+                .map_err(|e| format!("scan-secrets: {}: {e}", file.display()))?
+                .len();
+            if size > MAX_FILE_BYTES {
+                findings.push(Finding {
+                    file: file.to_path_buf(),
+                    view: "raw",
+                    offset: 0,
+                    rule: format!("over {} MiB, too large to scan", MAX_FILE_BYTES >> 20),
+                });
+                continue;
+            }
+            let bytes = std::fs::read(file)
+                .map_err(|e| format!("scan-secrets: {}: {e}", file.display()))?;
+            findings.extend(scan_bytes(rules, file, &bytes));
+            read += 1;
+        }
+    }
+    assert!(read + skipped <= MAX_FILES, "the walk is bounded");
+    Ok((read, skipped, findings))
 }
 
-/// Runs the command. Input: the paths. Output: 0 when clean, else 1.
+/// Runs the command. Input: the paths. Output: 0 when clean, else 1
+/// after printing each finding as a workflow error.
 pub fn main(args: &[String]) -> Result<u8, String> {
-    let _ = args;
-    Ok(0)
+    if args.is_empty() {
+        return Err("usage: scan-secrets <path...>".into());
+    }
+    let rules = rules_from_env()?;
+    let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    let (read, skipped, findings) = scan_paths(&rules, &paths)?;
+    println!(
+        "scan-secrets: {read} files read, {skipped} video or image files skipped, {} secret values and {} key patterns checked",
+        rules.secrets.len(),
+        rules.patterns.len()
+    );
+    if findings.is_empty() {
+        return Ok(0);
+    }
+    for finding in &findings {
+        eprintln!("::error::{finding}");
+    }
+    eprintln!(
+        "scan-secrets: {} findings; nothing under these paths may be uploaded or published",
+        findings.len()
+    );
+    Ok(1)
 }
 
 #[cfg(test)]
