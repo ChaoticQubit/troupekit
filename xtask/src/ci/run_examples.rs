@@ -9,26 +9,78 @@ use std::time::Instant;
 
 use super::{cargo, fail, repo_root, run};
 
-/// One table row: crate, example, features, need, arguments.
+/// One table row: crate, example, features, need, arguments, and the
+/// declared worst-case spend of one run of the example in micro-dollars
+/// (0 for an example that calls no paid model).
 type Row = (
     &'static str,
     &'static str,
     &'static str,
     &'static str,
     &'static str,
+    u64,
 );
 
+/// The e2e spend cap in micro-dollars, the same 5 USD as
+/// `RUN_CAP_USD_MICROS` in crates/troupekit-e2e/tests/e2e/harness.rs and
+/// `cap_usd_micros` in .github/workflows/e2e.yml.
+const SPEND_CAP_USD_MICROS: u64 = 5_000_000;
+
+/// How far a call's real cost can pass its estimate. The library checks a
+/// run cap against an estimate that counts input as JSON bytes / 4, and a
+/// token is never shorter than one byte, so real input is at most four
+/// times the estimate and a run ends at most four times over its cap.
+const ESTIMATE_SLACK: u64 = 4;
+
+/// Worst case of an example with a run cap. Input: the runs the example
+/// starts and the cap of each in micro-dollars. Output: micro-dollars.
+const fn capped(runs: u64, run_cap: u64) -> u64 {
+    runs * run_cap * ESTIMATE_SLACK
+}
+
+/// Input tokens one call of an example without limits can send, 2^17: the
+/// prompt and tool schemas (under 4 096), every earlier reply at the
+/// default 4 096 tokens (7 x 4 096), and every earlier tool result, at
+/// most the 11 273 bytes of support articles each (7 x 11 273), counting
+/// one token per byte.
+const UNCAPPED_INPUT_TOKENS: u64 = 131_072;
+
+/// Worst case of an example with no limits: `DEFAULT_MAX_TURNS` (8) calls,
+/// each sending `UNCAPPED_INPUT_TOKENS` and receiving the default 4 096
+/// tokens. Input: the catalog prices in micro-dollars per million tokens
+/// at that input size. Output: micro-dollars, rounded up.
+const fn uncapped(input_per_mtok: u64, output_per_mtok: u64) -> u64 {
+    let per_call = UNCAPPED_INPUT_TOKENS * input_per_mtok + 4096 * output_per_mtok;
+    (8 * per_call).div_ceil(1_000_000)
+}
+
+/// `hello` and `tool_agent` on openai/gpt-6-luna: 0.10 and 0.50 USD per
+/// million tokens, since 2^17 input tokens stay under its 272 000 step.
+const UNCAPPED_OPENAI: u64 = uncapped(100_000, 500_000);
+
+/// `support_agent` on anthropic/claude-haiku-5-5: 0.50 and 2.50 USD per
+/// million tokens, its price above 100 000 input tokens.
+const UNCAPPED_ANTHROPIC: u64 = uncapped(500_000, 2_500_000);
+
 const TABLE: &[Row] = &[
-    ("troupekit", "hello", "kit", "openai", ""),
-    ("troupekit", "tool_agent", "kit", "openai", ""),
-    ("troupekit", "kill_resume", "sqlite", "none", ""),
-    ("troupekit", "parallel_kill", "sqlite", "none", ""),
+    ("troupekit", "hello", "kit", "openai", "", UNCAPPED_OPENAI),
+    (
+        "troupekit",
+        "tool_agent",
+        "kit",
+        "openai",
+        "",
+        UNCAPPED_OPENAI,
+    ),
+    ("troupekit", "kill_resume", "sqlite", "none", "", 0),
+    ("troupekit", "parallel_kill", "sqlite", "none", "", 0),
     (
         "troupekit",
         "crew_report",
         "sqlite",
         "anthropic",
         "the history of the bicycle",
+        capped(1, 30_000),
     ),
     (
         "troupekit",
@@ -36,6 +88,7 @@ const TABLE: &[Row] = &[
         "sqlite",
         "anthropic",
         "My invoice shows a charge twice.",
+        capped(1, 30_000),
     ),
     (
         "troupekit",
@@ -43,6 +96,7 @@ const TABLE: &[Row] = &[
         "knowledge",
         "anthropic",
         "How long do I have to return an item?",
+        UNCAPPED_ANTHROPIC,
     ),
     (
         "troupekit",
@@ -50,6 +104,7 @@ const TABLE: &[Row] = &[
         "knowledge",
         "none",
         "2000 50",
+        0,
     ),
     (
         "troupekit",
@@ -57,6 +112,7 @@ const TABLE: &[Row] = &[
         "llama,knowledge",
         "gguf",
         "",
+        0,
     ),
     (
         "troupekit",
@@ -64,28 +120,80 @@ const TABLE: &[Row] = &[
         "llama,sqlite",
         "gguf-test",
         "",
+        0,
     ),
-    ("troupekit", "course_hello", "kit", "anthropic", ""),
-    ("troupekit", "course_first_agent", "kit", "anthropic", ""),
-    ("troupekit", "course_tools", "kit", "anthropic", ""),
-    ("troupekit", "course_spend_cap", "kit", "anthropic", ""),
-    ("troupekit", "course_memory", "knowledge", "anthropic", ""),
+    (
+        "troupekit",
+        "course_hello",
+        "kit",
+        "anthropic",
+        "",
+        capped(1, 20_000),
+    ),
+    (
+        "troupekit",
+        "course_first_agent",
+        "kit",
+        "anthropic",
+        "",
+        capped(2, 20_000),
+    ),
+    (
+        "troupekit",
+        "course_tools",
+        "kit",
+        "anthropic",
+        "",
+        capped(3, 30_000),
+    ),
+    (
+        "troupekit",
+        "course_spend_cap",
+        "kit",
+        "anthropic",
+        "",
+        capped(2, 5_000),
+    ),
+    (
+        "troupekit",
+        "course_memory",
+        "knowledge",
+        "anthropic",
+        "",
+        capped(3, 30_000),
+    ),
     (
         "troupekit",
         "course_knowledge",
         "knowledge",
         "anthropic",
         "",
+        capped(3, 40_000),
     ),
-    ("troupekit", "course_graph", "kit", "anthropic", ""),
-    ("troupekit", "course_tracing", "kit", "anthropic", ""),
-    ("troupekit", "course_resume", "sqlite", "none", ""),
+    (
+        "troupekit",
+        "course_graph",
+        "kit",
+        "anthropic",
+        "",
+        capped(1, 20_000),
+    ),
+    (
+        "troupekit",
+        "course_tracing",
+        "kit",
+        "anthropic",
+        "",
+        capped(1, 20_000),
+    ),
+    ("troupekit", "course_resume", "sqlite", "none", "", 0),
     (
         "troupekit",
         "course_shared_budget",
         "sqlite",
         "anthropic",
         "",
+        capped(12, 5_000),
     ),
     (
         "troupekit",
@@ -93,6 +201,7 @@ const TABLE: &[Row] = &[
         "knowledge",
         "anthropic",
         "",
+        capped(2, 20_000),
     ),
     (
         "troupekit",
@@ -100,22 +209,31 @@ const TABLE: &[Row] = &[
         "sqlite",
         "anthropic",
         "",
+        capped(1, 30_000),
     ),
-    ("troupekit", "course_app_team", "sqlite", "anthropic", ""),
-    ("troupekit", "course_app_offline", "llama", "gguf", ""),
-    ("troupekit-host", "map_fanout", "", "none", "1"),
-    ("troupekit-ffi", "overhead", "", "none", ""),
-    ("troupekit-index", "latency", "", "none", ""),
-    ("troupekit-index", "recall", "", "none", "5000"),
-    ("troupekit-kit", "kit_loop", "", "none", ""),
-    ("troupekit-kit", "kit_loop_traced", "", "none", ""),
-    ("troupekit-kit", "kit_overhead", "", "none", ""),
+    (
+        "troupekit",
+        "course_app_team",
+        "sqlite",
+        "anthropic",
+        "",
+        capped(4, 10_000),
+    ),
+    ("troupekit", "course_app_offline", "llama", "gguf", "", 0),
+    ("troupekit-host", "map_fanout", "", "none", "1", 0),
+    ("troupekit-ffi", "overhead", "", "none", "", 0),
+    ("troupekit-index", "latency", "", "none", "", 0),
+    ("troupekit-index", "recall", "", "none", "5000", 0),
+    ("troupekit-kit", "kit_loop", "", "none", "", 0),
+    ("troupekit-kit", "kit_loop_traced", "", "none", "", 0),
+    ("troupekit-kit", "kit_overhead", "", "none", "", 0),
     (
         "troupekit-local",
         "embed_fixture",
         "llama,embed",
         "gguf-embed",
         "",
+        0,
     ),
     (
         "troupekit-local",
@@ -123,6 +241,7 @@ const TABLE: &[Row] = &[
         "llama",
         "gguf",
         "--runs 1 --gen-tokens 8",
+        0,
     ),
     (
         "troupekit-store-sqlite",
@@ -130,11 +249,19 @@ const TABLE: &[Row] = &[
         "",
         "none",
         "normal",
+        0,
     ),
-    ("troupekit-store-sqlite", "branch_writes", "", "none", "100"),
-    ("troupekit-trace", "point_cost", "", "none", ""),
-    ("troupekit-cli", "ingest", "", "none", ""),
-    ("troupekit-cli", "trace", "", "none", ""),
+    (
+        "troupekit-store-sqlite",
+        "branch_writes",
+        "",
+        "none",
+        "100",
+        0,
+    ),
+    ("troupekit-trace", "point_cost", "", "none", "", 0),
+    ("troupekit-cli", "ingest", "", "none", "", 0),
+    ("troupekit-cli", "trace", "", "none", "", 0),
 ];
 
 const SELF: &str = "xtask/src/ci/run_examples.rs";
@@ -161,7 +288,9 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
     let record_dir = std::env::var_os("E2E_RECORD_DIR").map(std::path::PathBuf::from);
-    for &(krate, name, features, need, rest) in TABLE {
+    let spent = suite_spend().unwrap_or(SPEND_CAP_USD_MICROS);
+    let mut committed = 0u64;
+    for &(krate, name, features, need, rest, bound) in TABLE {
         let mode = if matches!(need, "anthropic" | "openai") {
             "online"
         } else {
@@ -169,9 +298,18 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         };
         let state = ready(need);
         if state == Ready::Skip {
-            record(&results, krate, name, mode, "skip", 0);
+            record(&results, krate, name, mode, "skip", 0, 0);
             continue;
         }
+        if !fits(spent, committed, bound) {
+            failed = 1;
+            eprintln!(
+                "FAIL example {krate}/{name}: its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} spent by the suite and {committed} bounded for earlier examples"
+            );
+            record(&results, krate, name, mode, "fail", 0, 0);
+            continue;
+        }
+        committed += bound;
         let start = Instant::now();
         let passed = state == Ready::Yes
             && match &record_dir {
@@ -190,22 +328,33 @@ pub fn main(args: &[String]) -> Result<u8, String> {
             mode,
             status,
             start.elapsed().as_secs() * 1000,
+            bound,
         );
         println!("{status} example {krate}/{name}");
     }
+    println!("examples bounded at {committed} micro-dollars, suite spent {spent}");
     Ok(failed)
 }
 
 /// Runs `--one <crate>/<name>`: that table row alone, with no results
-/// row. Input: the root and the row key. Output: 0 on pass, 1 on fail.
+/// row, and only when its worst case fits under the e2e cap after the
+/// suite's spend. Input: the root and the row key. Output: 0 on pass, 1
+/// on fail.
 fn run_single(root: &Path, one: &str) -> Result<u8, String> {
     let (krate, name) = one
         .split_once('/')
         .ok_or_else(|| format!("run-examples --one <crate>/<name>, got {one}"))?;
-    let &(krate, name, features, need, rest) = TABLE
+    let &(krate, name, features, need, rest, bound) = TABLE
         .iter()
         .find(|row| row.0 == krate && row.1 == name)
         .ok_or_else(|| format!("run-examples: {one} is not in the table"))?;
+    let spent = suite_spend().unwrap_or(SPEND_CAP_USD_MICROS);
+    if !fits(spent, 0, bound) {
+        eprintln!(
+            "FAIL example {krate}/{name}: its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} spent by the suite"
+        );
+        return Ok(1);
+    }
     Ok(if run_one(root, krate, name, features, need, rest) {
         0
     } else {
@@ -226,6 +375,38 @@ fn recorded(dir: &Path, krate: &str, name: &str) -> Result<bool, String> {
     ];
     let test = format!("cargo xtask run-examples {krate}/{name}");
     Ok(super::record::record(dir, &test, &command)? == 0)
+}
+
+/// What the e2e suite already spent, read from the ledger at
+/// `E2E_SPEND_DB` under `E2E_RUN_KEY`. Output: micro-dollars, 0 when
+/// either variable is unset or the file does not exist yet, or the exit
+/// code when the ledger cannot be read, which the caller treats as no
+/// room left.
+fn suite_spend() -> Result<u64, u8> {
+    let (Some(path), Some(key)) = (
+        std::env::var_os("E2E_SPEND_DB"),
+        std::env::var_os("E2E_RUN_KEY"),
+    ) else {
+        println!("no E2E_SPEND_DB and E2E_RUN_KEY: the suite spend counts as 0");
+        return Ok(0);
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let micros = super::e2e_ledger::total(&path, &key.to_string_lossy())?;
+    Ok(u64::try_from(micros).expect("spend is never negative"))
+}
+
+/// Whether one more example fits under the e2e cap. Input: the suite's
+/// spend, the worst cases of the examples already started and this
+/// example's worst case, all in micro-dollars. Output: true when their
+/// sum stays at or under `SPEND_CAP_USD_MICROS`.
+fn fits(spent: u64, committed: u64, bound: u64) -> bool {
+    spent
+        .checked_add(committed)
+        .and_then(|sum| sum.checked_add(bound))
+        .is_some_and(|total| total <= SPEND_CAP_USD_MICROS)
 }
 
 /// Every example on disk as "crate|name". Input: the repository root.
@@ -323,8 +504,9 @@ fn source_of(root: &Path, krate: &str, name: &str) -> String {
 }
 
 /// Appends one result row when $E2E_RESULTS is set. Input: the results
-/// file, the example, its mode, status and duration.
-fn record(results: &str, krate: &str, name: &str, mode: &str, status: &str, ms: u64) {
+/// file, the example, its mode, status, duration and the worst case
+/// counted for it against the e2e cap (0 when it did not run).
+fn record(results: &str, krate: &str, name: &str, mode: &str, status: &str, ms: u64, bound: u64) {
     if results.is_empty() {
         return;
     }
@@ -335,7 +517,7 @@ fn record(results: &str, krate: &str, name: &str, mode: &str, status: &str, ms: 
     };
     let s = |v: &str| serde_json::to_string(v).expect("string to JSON");
     let line = format!(
-        "{{\"feature\":{},\"test\":{},\"source\":{},\"mode\":{},\"status\":{},\"duration_ms\":{ms},\"cost_usd_micros\":null}}\n",
+        "{{\"feature\":{},\"test\":{},\"source\":{},\"mode\":{},\"status\":{},\"duration_ms\":{ms},\"cost_usd_micros\":null,\"bound_usd_micros\":{bound}}}\n",
         s(&format!("{prefix}.{name}")),
         s(&format!("cargo xtask run-examples {krate}/{name}")),
         s(&source_of(&repo_root(), krate, name)),
@@ -468,5 +650,101 @@ mod tests {
             missing(&["troupekit|new_one".into()]),
             ["troupekit|new_one"]
         );
+    }
+
+    #[test]
+    fn an_example_runs_only_when_its_worst_case_fits_under_the_cap() {
+        assert!(fits(0, 0, SPEND_CAP_USD_MICROS));
+        assert!(!fits(1, 0, SPEND_CAP_USD_MICROS));
+        assert!(!fits(0, 1, SPEND_CAP_USD_MICROS));
+        assert!(fits(4_000_000, 500_000, 500_000));
+        assert!(!fits(4_000_000, 500_000, 500_001));
+        assert!(!fits(u64::MAX, 1, 0));
+    }
+
+    #[test]
+    fn uncapped_bounds_use_the_catalog_prices_at_2_17_input_tokens() {
+        assert_eq!(UNCAPPED_OPENAI, 121_242);
+        assert_eq!(UNCAPPED_ANTHROPIC, 606_208);
+        assert_eq!(capped(3, 30_000), 360_000);
+    }
+
+    #[test]
+    fn every_online_example_declares_a_bound_and_no_offline_one_does() {
+        let mut online = 0u64;
+        for &(krate, name, _, need, _, bound) in TABLE {
+            if matches!(need, "anthropic" | "openai") {
+                assert!(bound > 0, "{krate}/{name} declares no worst case");
+                online += bound;
+            } else {
+                assert_eq!(bound, 0, "{krate}/{name} calls no paid model");
+            }
+        }
+        assert!(
+            fits(0, 0, online),
+            "all online examples together must fit under the cap: {online}"
+        );
+    }
+
+    /// The text of an example source and of every module it pulls in with
+    /// `#[path = "..."]`, so a run cap set in a shared module counts.
+    /// Input: the example file. Output: the texts joined.
+    fn with_path_modules(file: &Path) -> String {
+        let mut text = std::fs::read_to_string(file).expect("example source");
+        let dir = file.parent().expect("an example sits in a folder");
+        let modules: Vec<String> = text
+            .split("#[path = \"")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"').map(|(path, _)| path.to_string()))
+            .collect();
+        for module in modules {
+            let path = dir.join(&module);
+            text.push_str(&std::fs::read_to_string(&path).expect("path module"));
+        }
+        text
+    }
+
+    #[test]
+    fn a_run_cap_in_a_path_module_counts_for_its_example() {
+        let root = repo_root();
+        let text = with_path_modules(&root.join(source_of(&root, "troupekit", "crew_report")));
+        assert!(text.contains("pub async fn start("), "flows.rs is read");
+    }
+
+    #[test]
+    fn declared_bounds_follow_each_example_run_cap() {
+        let root = repo_root();
+        for &(krate, name, _, need, _, bound) in TABLE {
+            if !matches!(need, "anthropic" | "openai") {
+                continue;
+            }
+            let text = with_path_modules(&root.join(source_of(&root, krate, name)));
+            let caps: Vec<u64> = text
+                .split("run: Some(")
+                .skip(1)
+                .map(|rest| {
+                    let digits: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '_')
+                        .filter(|c| *c != '_')
+                        .collect();
+                    digits.parse().expect("a literal run cap")
+                })
+                .collect();
+            match caps.as_slice() {
+                [] => assert!(
+                    bound == UNCAPPED_OPENAI || bound == UNCAPPED_ANTHROPIC,
+                    "{name} sets no run cap, so it needs an uncapped bound"
+                ),
+                [cap, rest @ ..] => {
+                    assert!(rest.iter().all(|c| c == cap), "{name} has several run caps");
+                    let per_run = cap * ESTIMATE_SLACK;
+                    assert!(
+                        bound >= per_run && bound % per_run == 0,
+                        "{name}: bound {bound} is not whole runs of cap {cap}"
+                    );
+                }
+            }
+        }
     }
 }
