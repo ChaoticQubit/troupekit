@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use futures_util::future::BoxFuture;
+use troupekit_core::join::BoxFuture;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};

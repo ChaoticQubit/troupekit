@@ -5,7 +5,7 @@ use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
 use crate::persona::{open_trace, Persona, SavedTrace};
 use crate::schema::{parse_json, validate};
-use futures_util::future::join_all;
+use troupekit_core::join::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
