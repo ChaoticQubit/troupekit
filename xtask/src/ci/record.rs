@@ -178,6 +178,9 @@ pub fn exit_code(args: &[String]) -> Result<u8, String> {
     Ok(code)
 }
 
+/// Builds the command line that runs one test by name.
+type Runner<'a> = Box<dyn Fn(&str) -> Vec<String> + 'a>;
+
 /// Runs `record-each`. Input: out dir, kind, `--`, the kind's args.
 /// Output: 0 when every test passed, else 1.
 pub fn each(args: &[String]) -> Result<u8, String> {
@@ -187,7 +190,7 @@ pub fn each(args: &[String]) -> Result<u8, String> {
         return Err(usage.to_string());
     };
     let out = PathBuf::from(out);
-    let (tests, runner): (Vec<String>, Box<dyn Fn(&str) -> Vec<String>>) = match kind.as_str() {
+    let (tests, runner): (Vec<String>, Runner<'_>) = match kind.as_str() {
         "cargo" => (cargo_tests(rest)?, Box::new(|t: &str| cargo_one(rest, t))),
         "pytest" => {
             let [python, file] = rest else {

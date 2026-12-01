@@ -92,6 +92,9 @@ impl Body for Tee {
     }
 }
 
+/// One recorded reply: its HTTP status and its body, filled as it streams.
+type Reply = (u16, Arc<Mutex<Vec<u8>>>);
+
 /// The real reqwest transport with a recorder around it: every reply
 /// body is kept as the provider sent it. With `cache` on, it adds the
 /// documented top-level `cache_control` to each Anthropic request, so the
@@ -99,7 +102,7 @@ impl Body for Tee {
 struct Recording {
     inner: ReqwestTransport,
     cache: bool,
-    replies: Mutex<Vec<(u16, Arc<Mutex<Vec<u8>>>)>>,
+    replies: Mutex<Vec<Reply>>,
 }
 
 impl Recording {
