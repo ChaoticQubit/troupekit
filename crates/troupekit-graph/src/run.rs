@@ -466,6 +466,8 @@ pub struct GraphRun {
     owed_tries: u32,
     #[serde(default, skip_serializing_if = "no_tries")]
     gotos: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owed: Vec<(String, Usage)>,
 }
 
 /// Whether a count is zero, such as owed settle tries or goto moves, so
@@ -549,6 +551,7 @@ impl GraphRun {
             retries: 0,
             owed_tries: 0,
             gotos: 0,
+            owed: Vec::new(),
             seq: 0,
             steps: 0,
             time_limit_ms: None,
@@ -860,13 +863,16 @@ impl GraphRun {
         self.owed_tries
     }
 
-    /// Returns true while an agent node holds a call cost the ledger has
-    /// not taken: the next `step` records it first, even on a failed run,
-    /// so a host keeps the job queued until it does.
+    /// Returns true while an agent node, or tool node spend the run keeps,
+    /// holds a cost the ledger has not taken: the next `step` of a finished
+    /// run records it first, even on a failed run, so a host keeps the job
+    /// queued until it does.
     pub fn owes(&self) -> bool {
-        self.branches
-            .iter()
-            .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
+        !self.owed.is_empty()
+            || self
+                .branches
+                .iter()
+                .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
     }
 
     /// Returns the step number: how many durable changes the run has had.
@@ -900,6 +906,7 @@ impl GraphRun {
         self.gone.clear();
         self.made.clear();
         self.owed_tries = 0;
+        self.owed.clear();
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -1781,7 +1788,13 @@ impl GraphRun {
     /// even when only some keys took it; a ledger that still fails keeps
     /// the rest owed for the next resume.
     async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
-        let mut tried = false;
+        let mut tried = !self.owed.is_empty();
+        while let Some((key, usage)) = self.owed.first().cloned() {
+            if io.agent().ledger().record(&key, usage).await.is_err() {
+                break;
+            }
+            self.owed.remove(0);
+        }
         for branch in &mut self.branches {
             if let At::Agent { run, .. } = &mut branch.at {
                 if run.owes() {
@@ -2503,6 +2516,8 @@ impl GraphRun {
         let print = print.as_ref();
         let flow = self.flow.as_deref();
         let keep = store.is_some();
+        let owed = std::sync::Mutex::new(Vec::new());
+        let owed = &owed;
         let futures = self
             .branches
             .iter_mut()
@@ -2552,7 +2567,7 @@ impl GraphRun {
                                 .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);
                             let target = ToolNode { node, tool, item: b.item.as_deref() };
-                            let call = call_tool(io, em, wf, target, state, ctx);
+                            let call = call_tool(io, em, wf, target, state, ctx, owed);
                             let (result, spent) = span.instrument(call).await;
                             let finished = result.as_ref().ok().filter(|_| keep).map(|output| Finished::Tool {
                                 output: output.clone(),
@@ -2580,6 +2595,8 @@ impl GraphRun {
                 }
             });
         let results = join_all(futures).await;
+        self.owed
+            .extend(owed.lock().unwrap_or_else(|p| p.into_inner()).drain(..));
         let mut works = Vec::with_capacity(results.len());
         let mut failed = None;
         for (work, error) in results {
@@ -3424,8 +3441,10 @@ struct ToolNode<'a> {
 
 /// Calls `target`'s tool on its node's reads with `ctx`, capped at the
 /// branch's part of the run budget, and records the spend it reports under
-/// each of `ctx.ledger_keys` it did not record. Returns the output or the
-/// failure, and the spend, which the run charges.
+/// each of `ctx.ledger_keys` it did not record, plus what it hands over as
+/// owed. A key the ledger refuses goes to `owed`, which the run keeps and
+/// records later. Returns the output or the failure, and the spend, which
+/// the run charges.
 async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
@@ -3433,6 +3452,7 @@ async fn call_tool(
     target: ToolNode<'_>,
     state: &Map<String, Value>,
     ctx: ToolContext,
+    owed: &std::sync::Mutex<Vec<(String, Usage)>>,
 ) -> (Result<Value, ToolFailure>, Usage) {
     let ToolNode { node, tool, item } = target;
     let args = match reads(workflow, state, &node.reads, item) {
@@ -3487,14 +3507,23 @@ async fn call_tool(
     });
     let spent = result.as_ref().map_or(Usage::default(), |o| o.usage);
     let recorded = result.as_ref().map_or(&[][..], |o| o.recorded_keys.as_slice());
+    let handed = result.as_ref().map_or(&[][..], |o| o.owed.as_slice());
     let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
-    for k in unrecorded.filter(|_| spent != Usage::default()) {
-        if let Err(e) = io.agent().ledger().record(k, spent).await {
-            let failure = ToolFailure {
-                message: format!("usage ledger: {e}"),
-                transient: false,
-            };
-            return (Err(failure), spent);
+    let mut due: Vec<(String, Usage)> = unrecorded
+        .filter(|_| spent != Usage::default())
+        .map(|k| (k.clone(), spent))
+        .collect();
+    due.extend(
+        handed
+            .iter()
+            .filter(|(k, _)| ctx.ledger_keys.contains(k))
+            .cloned(),
+    );
+    for (k, usage) in due {
+        if io.agent().ledger().record(&k, usage).await.is_err() {
+            owed.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((k, usage));
         }
     }
     let result = match result {

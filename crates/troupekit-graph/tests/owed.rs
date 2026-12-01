@@ -230,3 +230,39 @@ async fn a_restored_agent_branch_takes_the_personas_current_caps() {
     );
     assert_eq!(model.calls(), 1);
 }
+
+#[tokio::test]
+async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
+    let ledger = Arc::new(InMemoryLedger::default());
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok")
+                .with_usage(spend)
+                .with_recorded_keys(vec!["goal:1".into()])
+                .with_owed(vec![("goal:1".into(), owed)]))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.usage("goal:1").cost_usd_micros,
+        300,
+        "the tool recorded the rest itself"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}
