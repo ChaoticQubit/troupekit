@@ -227,16 +227,26 @@ impl CheckpointStore for PgStore {
         let max_bytes = self.limits().history_bytes_max;
         let mut client = self.client().await?;
         let tx = self.begin(&mut client, IsolationLevel::RepeatableRead, true).await?;
-        let count: i64 = tx
-            .query_typed_one(&format!("SELECT count(*) FROM {s}.checkpoint WHERE run_id = $1"), &[(&run, TEXT)])
+        let sizes = tx
+            .query_typed_one(
+                &format!(
+                    "SELECT count(*), coalesce(sum(octet_length(state)), 0)::bigint \
+                     FROM {s}.checkpoint WHERE run_id = $1"
+                ),
+                &[(&run, TEXT)],
+            )
             .await
-            .map_err(pg)?
-            .try_get(0)
             .map_err(pg)?;
-        let count = from_sql_int("count", count)?;
+        let count = from_sql_int("count", sizes.try_get(0).map_err(pg)?)?;
+        let bytes = from_sql_int("history bytes", sizes.try_get(1).map_err(pg)?)?;
         if count > max {
             return Err(CoreError::TooLarge(format!(
                 "run has {count} kept steps, above max_history_steps {max}"
+            )));
+        }
+        if bytes > max_bytes {
+            return Err(CoreError::Store(format!(
+                "run history is above max_history_bytes {max_bytes}"
             )));
         }
         let rows = tx

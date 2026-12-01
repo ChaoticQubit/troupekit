@@ -95,9 +95,11 @@ impl std::fmt::Debug for PgStoreBuilder {
 
 impl PgStoreBuilder {
     /// Takes every connection setting from a `postgres://` URL, kept as a
-    /// secret because it can hold the password. Setters called as well
-    /// override the URL's values. A URL with `sslmode=disable` is refused
-    /// for a host that is not local. Returns the builder.
+    /// secret because it can hold the password. `database`, `user` and
+    /// `password` override the URL's values; `host` and `port` with a URL
+    /// are refused at `open`, because the driver would add them as further
+    /// hosts. `sslmode=disable` is refused for a host that is not local.
+    /// Returns the builder.
     pub fn url(mut self, url: Secret) -> Self {
         self.url = Some(url);
         self
@@ -273,6 +275,11 @@ impl PgStoreBuilder {
     /// the fixed settings. Output: the config, or `CoreError::Store` that
     /// never echoes the URL.
     fn config(&self) -> Result<Config, CoreError> {
+        if self.url.is_some() && (self.host.is_some() || self.port.is_some()) {
+            return Err(CoreError::Store(
+                "postgres: set host and port in the url or with the setters, not both".into(),
+            ));
+        }
         let mut config = match &self.url {
             Some(url) => Config::from_str(url.expose())
                 .map_err(|_| CoreError::Store("postgres: the connection url is not valid".into()))?,
@@ -308,6 +315,11 @@ impl PgStoreBuilder {
 /// Refuses settings `open` cannot honour. Input: the builder. Output:
 /// `Ok`, or `CoreError::Store` naming the setting and its range.
 fn validate(b: &PgStoreBuilder) -> Result<(), CoreError> {
+    if b.schema == "public" {
+        return Err(CoreError::Store(
+            "schema must not be public: Supabase exposes it through its REST API".into(),
+        ));
+    }
     if !valid_schema(&b.schema) {
         return Err(CoreError::Store(format!(
             "schema must be 1 to {SCHEMA_NAME_MAX} lowercase ASCII letters, digits or _, not starting with a digit"
@@ -569,6 +581,14 @@ mod tests {
     async fn a_bad_url_is_refused_without_echoing_it() {
         let msg = err(PgStore::open(Secret::new(format!("postgres://a:{CANARY}@h:notaport/db")).unwrap()).await);
         assert_eq!(msg, "store error: postgres: the connection url is not valid");
+    }
+
+    #[tokio::test]
+    async fn a_url_with_host_or_port_setters_is_refused() {
+        let url = || Secret::new("postgres://u@db.example.com/app".into()).unwrap();
+        for b in [PgStore::builder().url(url()).host("other"), PgStore::builder().url(url()).port(6543)] {
+            assert!(err(b.open().await).contains("not both"));
+        }
     }
 
     #[test]

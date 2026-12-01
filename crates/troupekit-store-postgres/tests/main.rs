@@ -6,6 +6,7 @@
 //! cases also need `TROUPEKIT_PG_TLS_URL` and `TROUPEKIT_PG_ROOT_PEM`.
 
 use serde_json::json;
+use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,10 +31,16 @@ fn url(case: &str) -> Option<String> {
             panic!("{case}: TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not")
         }
         Err(_) => {
-            eprintln!("SKIP {case}: TROUPEKIT_PG_URL is not set");
+            skip(case, "TROUPEKIT_PG_URL is not set");
             None
         }
     }
+}
+
+/// Prints the skip of `case` on the real stderr, which the test harness
+/// does not capture, so a skipped run never looks like a passing one.
+fn skip(case: &str, why: &str) {
+    writeln!(std::io::stderr(), "SKIP {case}: {why}").unwrap();
 }
 
 /// Returns a schema name no other case or run uses.
@@ -142,6 +149,12 @@ async fn history_past_its_cap_is_refused() {
         store.save(cp(run, step)).await.unwrap();
     }
     assert!(matches!(store.history(run).await, Err(CoreError::TooLarge(_))));
+    let small = builder(&url, &fresh_schema()).max_history_bytes(20).open().await.unwrap();
+    for step in 0..3 {
+        small.save(cp(run, step)).await.unwrap();
+    }
+    let err = small.history(run).await.unwrap_err().to_string();
+    assert!(err.contains("max_history_bytes"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -293,7 +306,7 @@ async fn tls_checks_the_server_certificate() {
             std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
             "TROUPEKIT_PG_REQUIRED needs TROUPEKIT_PG_TLS_URL and TROUPEKIT_PG_ROOT_PEM"
         );
-        eprintln!("SKIP tls_checks_the_server_certificate: TROUPEKIT_PG_TLS_URL is not set");
+        skip("tls_checks_the_server_certificate", "TROUPEKIT_PG_TLS_URL is not set");
         return;
     };
     let root = std::fs::read(pem).unwrap();
