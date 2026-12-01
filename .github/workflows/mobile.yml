@@ -1,15 +1,8 @@
 name: mobile
 
 on:
-  pull_request:
-    paths:
-      - 'bindings/kotlin/**'
-      - 'bindings/swift/**'
-      - 'examples/ios/**'
-      - 'examples/android/**'
-      - 'crates/troupekit/examples/support/**'
-      - 'Package.swift'
-      - '.github/workflows/mobile.yml'
+  push:
+    branches: [main]
   workflow_call:
     inputs:
       record:
@@ -24,8 +17,43 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    env:
+      FULL: ${{ github.event_name != 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.FULL != 'true'
+        continue-on-error: true
+        with:
+          fetch-depth: 2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.FULL != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-changes-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-changes-
+      - name: scope
+        id: scope
+        shell: bash
+        run: |
+          code=true
+          if [ "$FULL" != "true" ] && out="$(cargo xtask code-changed HEAD^1)" && [ "$out" = "false" ]; then
+            code=false
+          fi
+          echo "code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   android-adapters:
-    if: ${{ !startsWith(github.base_ref, 'release/') }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -61,7 +89,8 @@ jobs:
           if-no-files-found: warn
 
   android-apk:
-    if: ${{ !startsWith(github.base_ref, 'release/') }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -93,11 +122,20 @@ jobs:
           if-no-files-found: warn
 
   android-e2e:
-    if: ${{ !startsWith(github.base_ref, 'release/') }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-android-e2e-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-android-e2e-
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
         with:
           distribution: temurin
@@ -217,10 +255,19 @@ jobs:
           if-no-files-found: warn
 
   ios-build:
-    if: ${{ !startsWith(github.base_ref, 'release/') }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macOS-ios-build-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macOS-ios-build-
       - name: build the XCFramework
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
