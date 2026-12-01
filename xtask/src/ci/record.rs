@@ -71,6 +71,10 @@ fn file(out: &Path, stem: &str, ext: &str) -> PathBuf {
     out.join(format!("{stem}.{ext}"))
 }
 
+/// Builds the command that runs one listed test. Input: the test name.
+/// Output: the program and its arguments.
+type Runner<'a> = Box<dyn Fn(&str) -> Vec<String> + 'a>;
+
 /// Records `command` as `<out>/<slug(name)>.cast`, renders the GIF and,
 /// with ffmpeg, the MP4. When the recorder itself fails the command runs
 /// once more without it, so a broken recorder never hides a test result;
@@ -187,7 +191,7 @@ pub fn each(args: &[String]) -> Result<u8, String> {
         return Err(usage.to_string());
     };
     let out = PathBuf::from(out);
-    let (tests, runner): (Vec<String>, Box<dyn Fn(&str) -> Vec<String>>) = match kind.as_str() {
+    let (tests, runner): (Vec<String>, Runner<'_>) = match kind.as_str() {
         "cargo" => (cargo_tests(rest)?, Box::new(|t: &str| cargo_one(rest, t))),
         "pytest" => {
             let [python, file] = rest else {
