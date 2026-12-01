@@ -262,13 +262,15 @@ const RETRY_WAIT_MAX_MS: i64 = 30_000;
 
 /// A team agent's flow and the graph io its nodes run on: the leader's
 /// and members' personas, models, tools and evals, the leader's ledger and
-/// events, and the state key that holds the answer: `answers` for
+/// events, the leader's route ledger, which every member's route
+/// records in, and the state key that holds the answer: `answers` for
 /// broadcast, which keeps every member's answer, else `output`, and for
 /// `tasks` that a run ending with `done` false fails. Built once at
 /// `build`, shared by every run.
 pub(crate) struct TeamFlow {
     flow: Flow,
     io: SimpleGraphIo,
+    pub(crate) route_ledger: Arc<dyn UsageLedger>,
     answer: &'static str,
     tasks: bool,
 }
@@ -319,12 +321,7 @@ impl Agent {
         }
         let mut all: Vec<&Agent> = vec![&self];
         all.extend(members.iter());
-        let (_, durable) = self.storage.open().await?;
-        let route_ledger = self
-            .ledger
-            .clone()
-            .or(durable)
-            .unwrap_or_else(|| leader.io().ledger.clone());
+        let route_ledger = leader.route_ledger().clone();
         let io = team_io(&name, &all, &leader, &route_ledger)?;
         let retries = self.retries_set.then_some(self.retries);
         let flow = team_flow(&format!("agent:{name}"), &text, retries)?;
@@ -334,6 +331,7 @@ impl Agent {
         Ok(leader.with_team(TeamFlow {
             flow,
             io,
+            route_ledger,
             answer,
             tasks,
         }))

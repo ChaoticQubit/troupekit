@@ -10,6 +10,7 @@ use std::time::Duration;
 use troupekit_agent::delegate::{AgentTool, DelegateSettings};
 use troupekit_agent::{
     AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
+    UsageLedger,
 };
 use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
@@ -162,6 +163,7 @@ struct Inner {
     team: Option<crate::team_agent::TeamFlow>,
     limits: Limits,
     store: Option<Arc<dyn CheckpointStore>>,
+    route_ledger: Arc<dyn UsageLedger>,
     retries: u32,
     laws: Laws,
     trace: Option<Traced>,
@@ -175,6 +177,7 @@ impl BuiltAgent {
         io: SimpleIo,
         limits: Limits,
         store: Option<Arc<dyn CheckpointStore>>,
+        route_ledger: Arc<dyn UsageLedger>,
         retries: u32,
         laws: Laws,
     ) -> Self {
@@ -198,6 +201,7 @@ impl BuiltAgent {
                 team: None,
                 limits,
                 store,
+                route_ledger,
                 retries,
                 laws,
                 trace: None,
@@ -386,6 +390,13 @@ impl BuiltAgent {
         self.inner.io.clone()
     }
 
+    /// Returns the ledger the agent's route records cloud spend in: its own
+    /// ledger, else the durable one its storage opened, else its run ledger.
+    /// A team's members share it, so its reservations are one table.
+    pub(crate) fn route_ledger(&self) -> &Arc<dyn UsageLedger> {
+        &self.inner.route_ledger
+    }
+
     pub(crate) fn limits(&self) -> &Limits {
         &self.inner.limits
     }
@@ -393,6 +404,10 @@ impl BuiltAgent {
     pub(crate) fn with_team(mut self, team: crate::team_agent::TeamFlow) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltAgent is not shared");
         assert!(inner.team.is_none(), "a team is set once");
+        assert!(
+            Arc::ptr_eq(&team.route_ledger, &inner.route_ledger),
+            "a team records route spend in its leader's route ledger"
+        );
         inner.team = Some(team);
         self
     }
@@ -764,5 +779,32 @@ mod tests {
         assert_eq!(retry_delay(20, None), Duration::from_millis(30_000));
         assert_eq!(retry_delay(0, Some(7)), Duration::from_millis(7));
         assert_eq!(retry_delay(0, Some(90_000)), Duration::from_millis(30_000));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn team_members_share_the_leader_route_ledger() {
+        use troupekit_graph::testing::{text_reply, FnModel};
+        let model = || -> Arc<dyn troupekit_providers::Model> {
+            Arc::new(FnModel::new("fake/m", |_| text_reply("ok", 1)))
+        };
+        let agent = |name: &str| {
+            crate::Agent::new(name)
+                .instructions("Do the work.")
+                .model("fake/m")
+                .model_client(model())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let built = agent("lead")
+            .checkpoints(crate::Storage::sqlite(dir.path().join("team.db")))
+            .members([agent("a")], crate::TeamMode::Route)
+            .build()
+            .await
+            .unwrap();
+        let team = built.inner.team.as_ref().expect("a team agent");
+        assert!(
+            Arc::ptr_eq(&team.route_ledger, built.route_ledger()),
+            "one ledger instance, so one reservation table"
+        );
     }
 }

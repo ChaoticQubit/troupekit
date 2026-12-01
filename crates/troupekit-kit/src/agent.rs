@@ -461,6 +461,7 @@ impl Agent {
             io,
             this.limits,
             store,
+            route_ledger.clone(),
             this.retries,
             prepared.laws,
         )
