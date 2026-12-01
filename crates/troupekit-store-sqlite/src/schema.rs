@@ -246,6 +246,62 @@ mod tests {
         rows.map(Result::unwrap).collect()
     }
 
+    /// Step 3 exactly as v0.4.1 released it. A file 0.4.1 opened is at
+    /// version 3 with these tables.
+    const RELEASED_0_4_1_STEP_3: &str = "
+CREATE TABLE usage_hold (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  expires_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX usage_hold_expiry ON usage_hold (expires_at_ms);
+
+CREATE TABLE usage_hold_key (
+  hold INTEGER NOT NULL,
+  ledger_key TEXT NOT NULL,
+  PRIMARY KEY (ledger_key, hold)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
+";
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY name")
+            .unwrap();
+        let rows = stmt.query_map([table], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn step_3_is_the_step_0_4_1_released() {
+        assert_eq!(STEPS[2], RELEASED_0_4_1_STEP_3);
+    }
+
+    #[test]
+    fn a_file_0_4_1_opened_gets_every_later_table() {
+        let mut conn = memory();
+        assert_eq!(
+            migrate(&mut conn, &[STEP_1, STEP_2, RELEASED_0_4_1_STEP_3]).unwrap(),
+            3
+        );
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let names = tables(&conn);
+        for table in ["usage_hold", "usage_hold_key", "branch_write", "run_fork"] {
+            assert!(
+                names.iter().any(|n| n == table),
+                "{table} missing: {names:?}"
+            );
+        }
+        assert!(
+            columns(&conn, "vector_index")
+                .iter()
+                .any(|c| c == "embedder"),
+            "vector_index.embedder missing"
+        );
+    }
+
     #[test]
     fn fresh_database_migrates_to_latest() {
         let mut conn = memory();
