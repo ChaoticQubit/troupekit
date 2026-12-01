@@ -119,4 +119,26 @@ mod tests {
     fn this_workspace_leaves_path_dev_dependencies_unversioned() {
         assert_eq!(check(&repo_root()), Ok(vec![]));
     }
+
+    #[test]
+    fn every_published_crate_links_the_docs_site() {
+        let meta = capture(cargo().current_dir(repo_root()).args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ]))
+        .unwrap();
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        let packages = meta["packages"].as_array().unwrap();
+        let wrong: Vec<&str> = packages
+            .iter()
+            .filter(|p| p["publish"].is_null())
+            .filter(|p| p["homepage"] != "https://chaoticqubit.github.io/troupekit/")
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(packages.len() > 1);
+        assert_eq!(wrong, Vec::<&str>::new());
+    }
 }
