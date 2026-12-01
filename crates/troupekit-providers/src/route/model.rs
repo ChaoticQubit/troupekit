@@ -265,6 +265,10 @@ impl RoutedModelBuilder {
 /// A `Model` that routes each request by a `RoutePolicy`: it plans the
 /// eligible targets with `decide` and tries them in order. A private
 /// request never reaches a remote target, even when every local one fails.
+/// Unlike `RetryModel` and `FallbackModel`, a plain `complete` or `stream`
+/// returns the billed sum: the reply's usage plus every failed try and
+/// target before it, the same usage `complete_billed` returns and the
+/// ledger records, since a target's reply already carries its retries.
 #[derive(Clone)]
 pub struct RoutedModel {
     shared: Arc<Shared>,
