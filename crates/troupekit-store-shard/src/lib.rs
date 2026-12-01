@@ -8,8 +8,10 @@
 
 #[cfg(feature = "sqlite")]
 mod sqlite;
+mod tenant;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqliteShards, DEFAULT_MAX_OPEN};
+pub use tenant::TenantView;
 
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
@@ -139,6 +141,7 @@ impl Shard {
 pub struct Directory {
     default: String,
     tenants: BTreeMap<String, String>,
+    strict: bool,
 }
 
 impl Directory {
@@ -148,7 +151,18 @@ impl Directory {
         Self {
             default: default_shard.into(),
             tenants: BTreeMap::new(),
+            strict: false,
         }
+    }
+
+    /// Refuses runs without a tenant and log names or blob paths without
+    /// a `tenant:<id>:` prefix instead of placing them on the default
+    /// shard, which then holds only the run-to-tenant rows. Use it when
+    /// every run belongs to a tenant, so a write that misses its tenant
+    /// fails instead of landing in shared storage. Output: the directory.
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
     }
 
     /// Places tenant `id` on the shard named `shard`. Output: the
@@ -179,6 +193,7 @@ enum Route {
     Directory {
         default: usize,
         tenants: BTreeMap<String, usize>,
+        strict: bool,
     },
 }
 
@@ -211,7 +226,7 @@ struct Inner {
     source: Source,
     route: Route,
     next: AtomicUsize,
-    cache: Mutex<HashMap<RunId, usize>>,
+    cache: Mutex<HashMap<RunId, String>>,
 }
 
 /// Several named stores behind one checkpoint store, memory log, blob
@@ -297,7 +312,11 @@ fn build_route(names: &[String], router: Router) -> Result<Route, CoreError> {
                 check_name("tenant id", id)?;
                 tenants.insert(id.clone(), find(shard)?);
             }
-            Route::Directory { default, tenants }
+            Route::Directory {
+                default,
+                tenants,
+                strict: dir.strict,
+            }
         }
     })
 }
@@ -448,7 +467,10 @@ impl Sharded {
     /// for an unknown tenant, for a run already given another tenant, or
     /// for a run that already has a checkpoint on another shard.
     pub async fn assign(&self, run_id: RunId, tenant: &str) -> Result<(), CoreError> {
-        let Route::Directory { default, tenants } = &self.inner.route else {
+        let Route::Directory {
+            default, tenants, ..
+        } = &self.inner.route
+        else {
             return Err(CoreError::Store("the hash router has no tenants".into()));
         };
         check_name("tenant id", tenant)?;
@@ -467,69 +489,104 @@ impl Sharded {
                 "run {run_id} belongs to tenant `{found}`, not `{tenant}`"
             )));
         }
-        self.remember(run_id, index);
+        self.remember(run_id, tenant);
         Ok(())
     }
 
-    fn remember(&self, run_id: RunId, index: usize) {
+    fn remember(&self, run_id: RunId, tenant: &str) {
         let mut cache = self.inner.cache.lock().expect("cache lock");
         if cache.len() >= CACHE_MAX {
             cache.clear();
         }
-        cache.insert(run_id, index);
+        cache.insert(run_id, tenant.to_string());
         assert!(cache.len() <= CACHE_MAX);
     }
 
+    /// The tenant run `run_id` was assigned to, or `None` when it has
+    /// none or the router is `Hash`. A found tenant is cached; a miss is
+    /// read again next time.
+    pub(crate) async fn tenant_of(&self, run_id: RunId) -> Result<Option<String>, CoreError> {
+        let Route::Directory { default, .. } = &self.inner.route else {
+            return Ok(None);
+        };
+        let cached = self
+            .inner
+            .cache
+            .lock()
+            .expect("cache lock")
+            .get(&run_id)
+            .cloned();
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        let log = format!("{TENANT_LOG}{run_id}");
+        let found = read_once(self.shard(*default).await?.memory.as_ref(), &log).await?;
+        if let Some(tenant) = &found {
+            self.remember(run_id, tenant);
+        }
+        Ok(found)
+    }
+
+    /// The shard index of tenant `tenant`. Output: the index, or
+    /// `CoreError::Store` for a tenant not in the directory or the hash
+    /// router.
+    pub(crate) fn tenant_index(&self, tenant: &str) -> Result<usize, CoreError> {
+        let Route::Directory { tenants, .. } = &self.inner.route else {
+            return Err(CoreError::Store("the hash router has no tenants".into()));
+        };
+        tenants
+            .get(tenant)
+            .copied()
+            .ok_or_else(|| CoreError::Store(format!("tenant `{tenant}` is not in the directory")))
+    }
+
     /// The shard index of run `run_id`. A run with no tenant goes to the
-    /// default shard and is not cached, so a later `assign` takes effect.
+    /// default shard, or is refused by a strict directory; the miss is not
+    /// cached, so a later `assign` takes effect.
     async fn route_run(&self, run_id: RunId) -> Result<usize, CoreError> {
         let index = match &self.inner.route {
             Route::Hash => hash_index(run_id.to_string().as_bytes(), self.n()),
-            Route::Directory { default, tenants } => {
-                let cached = self
-                    .inner
-                    .cache
-                    .lock()
-                    .expect("cache lock")
-                    .get(&run_id)
-                    .copied();
-                if let Some(index) = cached {
-                    return Ok(index);
+            Route::Directory {
+                default, strict, ..
+            } => match self.tenant_of(run_id).await? {
+                Some(tenant) => self.tenant_index(&tenant).map_err(|_| {
+                    CoreError::Store(format!(
+                        "run {run_id} belongs to tenant `{tenant}`, which is not in the directory"
+                    ))
+                })?,
+                None if *strict => {
+                    return Err(CoreError::Store(format!(
+                        "run {run_id} has no tenant and the directory is strict"
+                    )))
                 }
-                let log = format!("{TENANT_LOG}{run_id}");
-                match read_once(self.shard(*default).await?.memory.as_ref(), &log).await? {
-                    None => *default,
-                    Some(tenant) => {
-                        let index = *tenants.get(&tenant).ok_or_else(|| {
-                            CoreError::Store(format!(
-                                "run {run_id} belongs to tenant `{tenant}`, which is not in the directory"
-                            ))
-                        })?;
-                        self.remember(run_id, index);
-                        index
-                    }
-                }
-            }
+                None => *default,
+            },
         };
         assert!(index < self.n());
         Ok(index)
     }
 
     /// The shard index of a log name or blob path. A `tenant:<id>:` name
-    /// under `Router::Directory` needs a known tenant.
+    /// under `Router::Directory` needs a known tenant; a strict directory
+    /// refuses a name without one.
     fn route_name(&self, name: &str) -> Result<usize, CoreError> {
         let index = match &self.inner.route {
             Route::Hash => hash_index(name.as_bytes(), self.n()),
-            Route::Directory { default, tenants } => match name.strip_prefix(TENANT_PREFIX) {
+            Route::Directory {
+                default, strict, ..
+            } => match name.strip_prefix(TENANT_PREFIX) {
+                None if *strict => {
+                    return Err(CoreError::Store(
+                        "the directory is strict: name a tenant with `tenant:<id>:`".into(),
+                    ))
+                }
                 None => *default,
                 Some(rest) => {
                     let id = rest.split_once(':').map(|(id, _)| id).ok_or_else(|| {
                         CoreError::Store("a tenant name is `tenant:<id>:<rest>`".into())
                     })?;
                     check_name("tenant id", id)?;
-                    *tenants.get(id).ok_or_else(|| {
-                        CoreError::Store(format!("tenant `{id}` is not in the directory"))
-                    })?
+                    self.tenant_index(id)?
                 }
             },
         };

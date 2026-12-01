@@ -428,3 +428,136 @@ async fn sqlite_shards_keep_each_tenant_in_its_own_file() {
         .await
         .is_err());
 }
+
+/// A checkpoint store that refuses every save: the default shard of the
+/// tenant tests, so any run write that misses its tenant fails loudly.
+struct RefuseSaves;
+
+#[async_trait]
+impl CheckpointStore for RefuseSaves {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        Err(CoreError::Store(format!(
+            "run {} reached the default shard",
+            cp.run_id
+        )))
+    }
+
+    async fn latest(&self, _run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        Ok(None)
+    }
+}
+
+/// A strict directory over a refusing default shard and two tenant
+/// shards, with handles on each tenant shard's checkpoints and memory.
+async fn tenants() -> (
+    Sharded,
+    Arc<InMemCheckpoints>,
+    Arc<InMemCheckpoints>,
+    Arc<InMemMemory>,
+) {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let (acme, globex) = (
+        Arc::new(InMemCheckpoints::with_history()),
+        Arc::new(InMemCheckpoints::with_history()),
+    );
+    let acme_memory = Arc::new(InMemMemory::default());
+    let shard = |name: &str, cps: Arc<dyn CheckpointStore>, memory: Arc<dyn MemoryLog>| {
+        Shard::from_parts(
+            name,
+            cps,
+            memory,
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        )
+    };
+    let parts = vec![
+        shard(
+            "main",
+            Arc::new(RefuseSaves),
+            Arc::new(InMemMemory::default()),
+        ),
+        shard("acme-db", acme.clone(), acme_memory.clone()),
+        shard(
+            "globex-db",
+            globex.clone(),
+            Arc::new(InMemMemory::default()),
+        ),
+    ];
+    let dir = Directory::new("main")
+        .tenant("acme", "acme-db")
+        .tenant("globex", "globex-db")
+        .strict();
+    let store = Sharded::open(parts, Router::Directory(dir)).await.unwrap();
+    (store, acme, globex, acme_memory)
+}
+
+#[tokio::test]
+async fn a_tenant_view_places_every_run_it_writes_on_the_tenant_shard() {
+    let (store, acme, globex, acme_memory) = tenants().await;
+    let view = store.tenant("acme").unwrap();
+    let run = RunId::new();
+    view.save(cp(run, 0)).await.unwrap();
+    view.save(cp(run, 1)).await.unwrap();
+    let member = RunId::derived(run, "call-1");
+    assert!(view.latest(member).await.unwrap().is_none());
+    view.save(cp(member, 0)).await.unwrap();
+    assert!(
+        acme.latest(member).await.unwrap().is_some(),
+        "a derived run follows the view"
+    );
+    let fork = RunId::new();
+    view.save(cp(fork, 0)).await.unwrap();
+    assert!(view.link_fork(ForkLink::new(fork, run, 1)).await.unwrap());
+    assert_eq!(view.forks(run).await.unwrap().len(), 1);
+    for id in [run, member, fork] {
+        assert!(acme.latest(id).await.unwrap().is_some());
+        assert!(globex.latest(id).await.unwrap().is_none());
+        assert_eq!(
+            store.latest(id).await.unwrap(),
+            acme.latest(id).await.unwrap()
+        );
+    }
+    store.enqueue(run, START_MS).await.unwrap();
+    let leases = store.claim_due(10, 60_000).await.unwrap();
+    assert_eq!(leases.len(), 1);
+    store.complete(&leases[0]).await.unwrap();
+
+    let globex_view = store.tenant("globex").unwrap();
+    let err = globex_view.latest(run).await.unwrap_err();
+    assert!(
+        err.to_string().contains("belongs to tenant `acme`"),
+        "{err}"
+    );
+    assert!(globex_view.save(cp(run, 2)).await.is_err());
+    assert!(globex_view
+        .link_fork(ForkLink::new(RunId::new(), run, 0))
+        .await
+        .is_err());
+
+    let note = vec![Message::text(Role::User, "hi")];
+    view.append("notes", 0, note.clone()).await.unwrap();
+    assert_eq!(acme_memory.read("tenant:acme:notes").await.unwrap(), note);
+    assert_eq!(view.read("tenant:acme:notes").await.unwrap(), note);
+    assert!(view.read("tenant:globex:notes").await.is_err());
+    view.put("report", vec![3]).await.unwrap();
+    assert_eq!(store.get("tenant:acme:report").await.unwrap(), vec![3]);
+    assert!(store.tenant("initech").is_err());
+    assert!(store.tenant("Acme").is_err());
+}
+
+#[tokio::test]
+async fn a_strict_directory_refuses_writes_without_a_tenant() {
+    let (store, ..) = tenants().await;
+    let err = store.save(cp(RunId::new(), 0)).await.unwrap_err();
+    assert!(err.to_string().contains("strict"), "{err}");
+    assert!(store.append("plain", 0, Vec::new()).await.is_err());
+    assert!(store.put("plain", vec![1]).await.is_err());
+    assert!(store.enqueue(RunId::new(), START_MS).await.is_err());
+    let hash = Sharded::open(
+        shards(1, &Arc::new(FixedClock::new(START_MS))),
+        Router::Hash,
+    )
+    .await
+    .unwrap();
+    assert!(hash.tenant("acme").is_err());
+}
