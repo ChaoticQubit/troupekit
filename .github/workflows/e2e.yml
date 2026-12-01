@@ -29,7 +29,7 @@ jobs:
     environment: e2e
     timeout-minutes: 120
     env:
-      E2E_REQUIRE: anthropic,gguf
+      E2E_REQUIRE: anthropic,gguf,ollama
       E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
       E2E_RECORD: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
     steps:
@@ -73,6 +73,45 @@ jobs:
         run: |
           echo "TROUPEKIT_TEST_GGUF=$(target/debug/xtask fetch-test-model)" >> "$GITHUB_ENV"
           echo "TROUPEKIT_TEST_EMBED_GGUF=$(target/debug/xtask fetch-test-model embed)" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.ollama/models
+          key: ollama-qwen3-0.6b-7df6b6e09427a769808717c0a93cadc4ae99ed4eb8bf5ca557c90846becea435
+      - name: Ollama server and pinned model
+        env:
+          OLLAMA_VERSION: 0.40.17
+          OLLAMA_SHA256: 1df9d6228bac5a22e420b242708c0d10e5b886db97bab99d446a41760f4e79af
+          OLLAMA_MODEL: qwen3:0.6b
+          OLLAMA_MODEL_DIGEST: 7df6b6e09427a769808717c0a93cadc4ae99ed4eb8bf5ca557c90846becea435
+          OLLAMA_WEIGHTS_SHA256: 7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ollama"
+          mkdir -p "$dir"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$dir/ollama.tar.zst" \
+            "https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/ollama-linux-amd64.tar.zst"
+          echo "${OLLAMA_SHA256}  $dir/ollama.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$dir/ollama.tar.zst" -C "$dir"
+          rm "$dir/ollama.tar.zst"
+          export OLLAMA_MODELS="$HOME/.ollama/models"
+          nohup "$dir/bin/ollama" serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for _ in $(seq 60); do
+            if curl -fsS http://127.0.0.1:11434/api/version > "$dir/version.json" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          test "$(jq -r .version "$dir/version.json")" = "$OLLAMA_VERSION"
+          digest() { curl -fsS http://127.0.0.1:11434/api/tags | jq -r --arg m "$OLLAMA_MODEL" '.models[] | select(.name == $m) | .digest'; }
+          if [ "$(digest)" != "$OLLAMA_MODEL_DIGEST" ]; then
+            "$dir/bin/ollama" pull "$OLLAMA_MODEL"
+          fi
+          got="$(digest)"
+          if [ "$got" != "$OLLAMA_MODEL_DIGEST" ]; then
+            echo "::error::$OLLAMA_MODEL is $got, pinned $OLLAMA_MODEL_DIGEST; the registry tag moved, re-pin it"
+            exit 1
+          fi
+          echo "${OLLAMA_WEIGHTS_SHA256}  $OLLAMA_MODELS/blobs/sha256-${OLLAMA_WEIGHTS_SHA256}" | sha256sum -c -
+          echo "E2E_OLLAMA_MODEL=$OLLAMA_MODEL" >> "$GITHUB_ENV"
       - name: every example is listed
         run: target/debug/xtask run-examples --check
       - name: e2e suite
