@@ -1023,12 +1023,17 @@ struct Gated {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     calls: AtomicUsize,
+    extra: u32,
 }
 
 #[async_trait]
 impl Model for Gated {
     fn id(&self) -> &str {
         "cloud"
+    }
+
+    fn extra_calls(&self, _: &CompletionRequest) -> u32 {
+        self.extra
     }
 
     async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
@@ -1077,6 +1082,70 @@ async fn in_flight_remote_call_holds_the_cap() {
     );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_in_flight_call_reserves_its_extra_calls_against_the_cap() {
+    let gate = Arc::new(Gated {
+        extra: 1,
+        ..Gated::default()
+    });
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let one_call_is_most_of_the_cap = price(0, 37_500_000_000);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), one_call_is_most_of_the_cap)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = req();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&req())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second = second.expect("the second call went to the cloud: one call was reserved, not two");
+    assert_eq!(text(&second.unwrap()), "local");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
+    let gate: Arc<dyn Model> = Arc::new(Gated {
+        extra: 1,
+        ..Gated::default()
+    });
+    let (local, _) = scripted("local", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate, price(1, 2))
+        .build()
+        .unwrap();
+    assert_eq!(
+        model.extra_calls(&req()),
+        1,
+        "a routed call was budgeted as one call"
+    );
+    let extra: Vec<(String, u32)> = model
+        .views("r")
+        .into_iter()
+        .map(|(name, view, _)| (name, view.extra_calls(&req())))
+        .collect();
+    assert_eq!(
+        extra,
+        [
+            ("r".to_owned(), 1),
+            ("r:private".to_owned(), 0),
+            ("r:small".to_owned(), 0),
+            ("r:large".to_owned(), 1),
+        ]
+    );
 }
 
 const LOCAL_FIRST: &str = r#"

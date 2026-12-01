@@ -269,7 +269,8 @@ fn reserved(id: usize, key: &str) -> u64 {
 /// Checks a call costing up to `estimate` against every layer of `limits`,
 /// given `run_spent` so far and the ledger's period totals plus in-flight
 /// reservations, and reserves nothing. Returns the first crossed layer:
-/// `unverified_price`, `call`, `run`, `scope`, `user`.
+/// `unverified_price`, `call`, `run`, `scope`, `user`, or `scope_held`,
+/// `user_held` when only other calls' reservations cross that cap.
 pub async fn check(
     limits: &Limits,
     price: &Price,
@@ -355,7 +356,10 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
 /// period key's reservations are read before its ledger total, so a call
 /// recorded and released between the two reads counts twice, never zero
 /// times. A key whose reservations plus `estimate` would overflow is
-/// crossed. Output: the layer, or None when the call fits.
+/// crossed. A period cap crossed only with other calls' reservations
+/// counted is `scope_held` or `user_held`, room that may come back once
+/// those calls are billed; a cap the recorded spend crosses on its own
+/// wins over a held one. Output: the layer, or None when the call fits.
 async fn crossed(
     limits: &Limits,
     price: &Price,
@@ -379,19 +383,28 @@ async fn crossed(
     {
         return Ok(Some("run"));
     }
-    for (name, limit) in [("scope", &limits.scope), ("user", &limits.user)] {
+    let mut first_held = None;
+    for (name, held_name, limit) in [
+        ("scope", "scope_held", &limits.scope),
+        ("user", "user_held", &limits.user),
+    ] {
         if let Some(l) = limit {
             let held = reserved(id, &l.key);
-            let Some(holding) = held.checked_add(estimate) else {
-                return Ok(Some(name));
-            };
-            let total = ledger.period_total(&l.key).await?.saturating_add(holding);
-            if total > l.max_usd_micros {
+            let spent = ledger.period_total(&l.key).await?;
+            let over = held
+                .checked_add(estimate)
+                .is_none_or(|holding| spent.saturating_add(holding) > l.max_usd_micros);
+            if !over {
+                continue;
+            }
+            if spent.saturating_add(estimate) > l.max_usd_micros {
                 return Ok(Some(name));
             }
+            assert!(held > 0, "a cap crossed without a hold is spent");
+            first_held.get_or_insert(held_name);
         }
     }
-    Ok(None)
+    Ok(first_held)
 }
 
 /// Adds one call's `usage` to the ledger under the scope and user keys of
@@ -476,10 +489,15 @@ mod tests {
         let (second, ()) = tokio::join!(admit(&limits, &PRICE, 0, 100, &ledger), settle);
         assert_eq!(
             second.unwrap().err(),
-            Some("scope"),
+            Some("scope_held"),
             "a call recorded and released during the read was counted zero times"
         );
         assert_eq!(ledger.inner.usage("goal:race").cost_usd_micros, 100);
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope"),
+            "the next check still read the billed call as held"
+        );
     }
 
     #[tokio::test]
@@ -512,7 +530,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             check(&limits, &PRICE, 0, 2, &ledger).await.unwrap(),
-            Some("scope")
+            Some("scope_held")
         );
         drop(first);
         assert_eq!(reserved(ledger_id(&ledger), "goal:max"), 0);
@@ -697,6 +715,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cap_crossed_only_by_a_hold_is_held_and_a_spent_cap_wins() {
+        let ledger = InMemoryLedger::default();
+        let scope = capped("goal:held", 150);
+        let hold = admit(&scope, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            check(&scope, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope_held"),
+            "a pause another call's hold caused reads like a spent cap"
+        );
+        let spent = |n| Usage {
+            cost_usd_micros: n,
+            ..Usage::default()
+        };
+        ledger.record("user:spent", spent(100)).await.unwrap();
+        let both = Limits {
+            user: Some(PeriodLimit {
+                key: "user:spent".into(),
+                max_usd_micros: 150,
+            }),
+            ..scope.clone()
+        };
+        assert_eq!(
+            check(&both, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("user"),
+            "a held scope hid a user cap the recorded spend crosses"
+        );
+        ledger.record("goal:held", spent(100)).await.unwrap();
+        assert_eq!(
+            check(&scope, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope"),
+            "a cap the recorded spend crosses on its own read as held"
+        );
+        drop(hold);
+        assert_eq!(
+            check(&scope, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope")
+        );
+        assert_eq!(check(&scope, &PRICE, 0, 50, &ledger).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn concurrent_checks_never_share_the_last_room() {
         let ledger = InMemoryLedger::default();
         let limits = Limits {
@@ -723,7 +785,7 @@ mod tests {
         let held = if a.is_ok() { a } else { b }.unwrap();
         assert_eq!(
             check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
-            Some("scope"),
+            Some("scope_held"),
             "a third check passed while the first call was in flight"
         );
         record(
