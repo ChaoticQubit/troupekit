@@ -736,3 +736,8 @@ claims = ["A10"]
 name = "offline::private_agent_with_a_cloud_route_connects_nowhere_off_the_device"
 claims = ["L3"]
 partial = ["L3"]
+
+[[test]]
+name = "test_python_killed_run_resumes_in_a_new_process"
+claims = ["B4", "D1"]
+partial = ["B4"]
