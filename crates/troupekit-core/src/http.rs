@@ -163,9 +163,8 @@ pub trait Transport: Send + Sync {
 
 /// Kind of a failed transport call.
 /// `Invalid` is a malformed request, `Blocked` a refused address or scheme,
-/// `Rejected` a reply that broke a request rule, `Timeout` a time limit,
-/// `Decode` a reply that arrived but cannot be read whole, such as one
-/// past a reply cap.
+/// `Rejected` a reply that broke a request rule, such as one past a reply
+/// cap, `Timeout` a time limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpErrorKind {
     Invalid,
@@ -173,7 +172,6 @@ pub enum HttpErrorKind {
     Network,
     Timeout,
     Rejected,
-    Decode,
 }
 
 /// A failed transport call: its kind and a message without secrets.
@@ -206,7 +204,6 @@ impl From<HttpError> for ProviderError {
                 ProviderErrorKind::BadRequest
             }
             HttpErrorKind::Network => ProviderErrorKind::Network,
-            HttpErrorKind::Decode => ProviderErrorKind::Decode,
         };
         ProviderError::new(kind, e.message)
     }
@@ -316,7 +313,6 @@ mod tests {
             (HttpErrorKind::Network, ProviderErrorKind::Network),
             (HttpErrorKind::Blocked, ProviderErrorKind::BadRequest),
             (HttpErrorKind::Rejected, ProviderErrorKind::BadRequest),
-            (HttpErrorKind::Decode, ProviderErrorKind::Decode),
         ];
         for (from, to) in cases {
             let e: ProviderError = HttpError::new(from, "boom").into();
