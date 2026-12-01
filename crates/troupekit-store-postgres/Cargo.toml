@@ -23,6 +23,8 @@ deadpool-postgres = { version = "=0.14.2", default-features = false, features = 
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-platform-verifier = "0.7"
 rustls-pki-types = { version = "1", features = ["std"] }
+unicode-normalization = "0.1"
+troupekit-index.workspace = true
 
 [dev-dependencies]
 troupekit-store-conformance = { path = "../troupekit-store-conformance" }

@@ -6,6 +6,7 @@
 //! cases also need `TROUPEKIT_PG_TLS_URL` and `TROUPEKIT_PG_ROOT_PEM`.
 
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::secret::Secret;
 use troupekit_core::store::*;
-use troupekit_store_postgres::{PgStore, PgStoreBuilder, Tls};
+use troupekit_store_postgres::{PgStore, PgStoreBuilder, PgVectorSettings, Tls, VectorMode};
 
 const CANARY: &str = "canary-pw-9b3e";
 const WRITERS: usize = 8;
@@ -726,4 +727,221 @@ async fn a_failed_settle_records_nothing_and_keeps_the_hold() {
         .is_err());
     assert_eq!(store.period_total("a").await.unwrap(), 0);
     assert_eq!(store.held_total("a").await.unwrap(), 10);
+}
+
+fn record(id: &str, vector: [f32; 3], text: &str, tag: &str) -> VectorRecord {
+    VectorRecord {
+        id: id.into(),
+        vector: vector.to_vec(),
+        text: text.into(),
+        meta: BTreeMap::from([("tag".to_string(), tag.to_string())]),
+    }
+}
+
+fn tag(value: &str) -> Filter {
+    Filter(BTreeMap::from([("tag".to_string(), value.to_string())]))
+}
+
+/// Runs the vector cases on index `name` of `store` in `mode`: exact
+/// order, filters that keep `k` matches, upsert in place, dims checks.
+async fn vector_cases(store: &PgStore, name: &str, mode: VectorMode) {
+    let v = store
+        .vectors(name, PgVectorSettings::new(3).with_mode(mode))
+        .await
+        .unwrap();
+    v.upsert(vec![
+        record("a", [1.0, 0.0, 0.0], "alpha", "x"),
+        record("b", [0.9, 0.1, 0.0], "beta", "y"),
+        record("c", [0.0, 1.0, 0.0], "gamma", "x"),
+        record("d", [0.0, 0.0, 1.0], "delta", "y"),
+    ])
+    .await
+    .unwrap();
+    let ids = |hits: Vec<Scored>| hits.into_iter().map(|h| h.id).collect::<Vec<_>>();
+    let all = v
+        .search(&[1.0, 0.0, 0.0], 3, &Filter::default())
+        .await
+        .unwrap();
+    assert!((all[0].score - 1.0).abs() < 1e-5, "{all:?}");
+    assert_eq!(ids(all), ["a", "b", "c"]);
+    assert_eq!(
+        ids(v.search(&[1.0, 0.0, 0.0], 2, &tag("y")).await.unwrap()),
+        ["b", "d"]
+    );
+    assert!(v
+        .search(&[1.0, 0.0, 0.0], 0, &Filter::default())
+        .await
+        .unwrap()
+        .is_empty());
+    v.upsert(vec![record("b", [0.0, 0.0, 1.0], "beta again", "y")])
+        .await
+        .unwrap();
+    assert_eq!(v.len().await.unwrap(), 4);
+    assert_eq!(
+        ids(v.search(&[0.0, 0.0, 1.0], 2, &tag("y")).await.unwrap()),
+        ["b", "d"]
+    );
+    assert!(matches!(
+        v.search(&[1.0, 0.0], 1, &Filter::default()).await,
+        Err(CoreError::DimensionMismatch { .. })
+    ));
+    assert!(matches!(
+        v.upsert(vec![VectorRecord {
+            id: "e".into(),
+            vector: vec![1.0],
+            text: String::new(),
+            meta: BTreeMap::new()
+        }])
+        .await,
+        Err(CoreError::DimensionMismatch { .. })
+    ));
+    assert!(matches!(
+        store.vectors(name, PgVectorSettings::new(4)).await,
+        Err(CoreError::DimensionMismatch { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn portable_vectors_search_exactly() {
+    let Some(url) = url("portable_vectors_search_exactly") else {
+        return;
+    };
+    let store = fresh(&url).await;
+    vector_cases(&store, "docs", VectorMode::Portable).await;
+    let v = store
+        .vectors("emb", PgVectorSettings::new(3).with_embedder("m1"))
+        .await
+        .unwrap();
+    assert!(v.is_empty().await.unwrap());
+    let err = store
+        .vectors("emb", PgVectorSettings::new(3).with_embedder("m2"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("embedder"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pgvector_vectors_search_through_the_extension() {
+    let Some(url) = url("pgvector_vectors_search_through_the_extension") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let err = store
+        .vectors(
+            "needs_ext",
+            PgVectorSettings::new(3).with_mode(VectorMode::Pgvector),
+        )
+        .await;
+    let installed = err.is_ok();
+    if !installed {
+        assert!(err
+            .unwrap_err()
+            .to_string()
+            .contains("CREATE EXTENSION vector"));
+        raw(&url, "CREATE EXTENSION IF NOT EXISTS vector").await;
+    }
+    vector_cases(&store, "docs", VectorMode::Pgvector).await;
+    let v = store
+        .vectors("auto", PgVectorSettings::new(3))
+        .await
+        .unwrap();
+    assert!(format!("{v:?}").contains("pgvector: true"), "{v:?}");
+}
+
+/// The BM25 score SQLite FTS5 gives one document: `idf` per query term
+/// floored at 1e-6, k1 = 1.2, b = 0.75. Input: the document's term counts,
+/// its length, each term's document count, the corpus size and average
+/// length. Output: the score.
+fn bm25(tf: &[(f64, f64)], len: f64, n_docs: f64, avgdl: f64) -> f64 {
+    tf.iter()
+        .map(|(f, n)| {
+            let idf = ((n_docs - n + 0.5) / (n + 0.5)).ln();
+            let idf = if idf <= 0.0 { 1e-6 } else { idf };
+            idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * len / avgdl))
+        })
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyword_search_ranks_by_the_fts5_bm25_formula() {
+    let Some(url) = url("keyword_search_ranks_by_the_fts5_bm25_formula") else {
+        return;
+    };
+    let store = fresh(&url).await;
+    let v = store
+        .vectors(
+            "kw",
+            PgVectorSettings::new(3).with_mode(VectorMode::Portable),
+        )
+        .await
+        .unwrap();
+    v.upsert(vec![
+        record("d1", [1.0, 0.0, 0.0], "Apple banana APPLE", "x"),
+        record("d2", [1.0, 0.0, 0.0], "banana cherry", "y"),
+        record("d3", [1.0, 0.0, 0.0], "cherry date elder fig", "x"),
+        record("d4", [1.0, 0.0, 0.0], "grape", "x"),
+    ])
+    .await
+    .unwrap();
+    let hits = v
+        .search_text("apple, cherry", 10, &Filter::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["d1", "d2", "d3"]
+    );
+    let (n, avgdl) = (4.0, 10.0 / 4.0);
+    let want = [
+        bm25(&[(2.0, 1.0)], 3.0, n, avgdl),
+        bm25(&[(1.0, 2.0)], 2.0, n, avgdl),
+        bm25(&[(1.0, 2.0)], 4.0, n, avgdl),
+    ];
+    for (hit, want) in hits.iter().zip(want) {
+        assert!(
+            (f64::from(hit.score) - want).abs() <= want.abs() * 1e-4 + 1e-9,
+            "{}: {} vs {want}",
+            hit.id,
+            hit.score
+        );
+    }
+    let twice = v
+        .search_text("apple apple", 1, &Filter::default())
+        .await
+        .unwrap();
+    assert!(
+        (f64::from(twice[0].score) - 2.0 * want[0]).abs() <= want[0] * 1e-4,
+        "a repeated term counts twice, as in FTS5"
+    );
+    let filtered = v.search_text("cherry", 10, &tag("x")).await.unwrap();
+    assert_eq!(
+        filtered.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["d3"]
+    );
+    assert!(v
+        .search_text("!!", 10, &Filter::default())
+        .await
+        .unwrap()
+        .is_empty());
+    v.upsert(vec![record("d1", [1.0, 0.0, 0.0], "grape", "x")])
+        .await
+        .unwrap();
+    assert!(v
+        .search_text("apple", 10, &Filter::default())
+        .await
+        .unwrap()
+        .is_empty());
+    let bad = VectorRecord {
+        id: "z".into(),
+        vector: vec![1.0, 0.0, 0.0],
+        text: "a\0b".into(),
+        meta: BTreeMap::new(),
+    };
+    assert!(v
+        .upsert(vec![bad])
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("NUL"));
 }

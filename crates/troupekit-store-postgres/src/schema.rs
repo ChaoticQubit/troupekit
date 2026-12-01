@@ -5,7 +5,7 @@ use troupekit_core::error::CoreError;
 /// The migration steps, in order. Step `i` moves a schema from version `i`
 /// to `i + 1`. `{s}` stands for the quoted schema name. A released step is
 /// never edited: a change is a new step at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3];
 
 const STEP_1: &str = "
 CREATE TABLE {s}.checkpoint (
@@ -78,6 +78,36 @@ CREATE TABLE {s}.usage_hold_key (
     PRIMARY KEY (hold, ledger_key)
 );
 CREATE INDEX usage_hold_key_key ON {s}.usage_hold_key (ledger_key);
+";
+
+const STEP_3: &str = "
+CREATE TABLE {s}.vector_index (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL UNIQUE CHECK (length(name) BETWEEN 1 AND 64),
+    dims integer NOT NULL CHECK (dims BETWEEN 1 AND 65536),
+    mode text NOT NULL CHECK (mode IN ('portable', 'pgvector')),
+    embedder text,
+    docs bigint NOT NULL DEFAULT 0 CHECK (docs >= 0),
+    tokens bigint NOT NULL DEFAULT 0 CHECK (tokens >= 0)
+);
+CREATE TABLE {s}.chunk (
+    key bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    index_id bigint NOT NULL REFERENCES {s}.vector_index (id),
+    id text NOT NULL CHECK (length(id) BETWEEN 1 AND 256),
+    text text NOT NULL,
+    meta jsonb NOT NULL,
+    vector bytea NOT NULL,
+    tokens integer NOT NULL CHECK (tokens >= 0),
+    UNIQUE (index_id, id)
+);
+CREATE INDEX chunk_meta ON {s}.chunk USING gin (meta jsonb_path_ops);
+CREATE TABLE {s}.chunk_term (
+    key bigint NOT NULL REFERENCES {s}.chunk (key) ON DELETE CASCADE,
+    term text NOT NULL,
+    tf integer NOT NULL CHECK (tf > 0),
+    PRIMARY KEY (key, term)
+);
+CREATE INDEX chunk_term_term ON {s}.chunk_term (term, key);
 ";
 
 const APPLICATION: &str = "troupekit";
