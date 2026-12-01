@@ -126,7 +126,9 @@ impl PgStore {
         let mut client = self.client().await?;
         let tx = self.begin(&mut client, IsolationLevel::ReadCommitted, false).await?;
         let now = self.now_in(&tx).await?;
-        let expires_at_ms = now.saturating_add(self.hold_ms());
+        let expires_at_ms = now
+            .checked_add(self.hold_ms())
+            .ok_or_else(|| CoreError::Store(format!("hold of {} ms overflows the clock", self.hold_ms())))?;
         assert!(expires_at_ms > now, "a hold outlives its admission");
         lock_keys(&tx, s, &keys).await?;
         tx.execute_typed(

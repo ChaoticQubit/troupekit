@@ -25,11 +25,16 @@ rustls-platform-verifier = "0.7"
 rustls-pki-types = { version = "1", features = ["std"] }
 
 [dev-dependencies]
+troupekit-store-conformance = { path = "../troupekit-store-conformance" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

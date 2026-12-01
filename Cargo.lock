@@ -2555,6 +2555,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "troupekit-core",
+ "troupekit-store-conformance",
  "troupekit-trace",
 ]
 
