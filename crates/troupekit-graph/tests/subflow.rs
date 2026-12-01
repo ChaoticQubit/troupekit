@@ -379,3 +379,88 @@ async fn child_with_an_unregistered_tool_is_refused_at_start() {
     );
     assert!(gates.calls("c2").is_empty(), "no root tool ran");
 }
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+const OWING_CHILD: &str = "name = 'polish'\nstart = 'c1'\n[state]\ntopic = 'string'\nc1 = 'string?'\nbad = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'c1'\nkind = 'tool'\ntool = 'c1'\nreads = ['topic']\nwrites = 'c1'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nreads = ['c1']\nwrites = 'summary'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'bad'\nwrites = 'bad'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'c1'\nto = 'w'\n[[edges]]\nfrom = 'c1'\nto = 'b'\n[[edges]]\nfrom = 'w'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// A child flow's agent whose cost the ledger refuses, next to a sibling
+/// tool that fails the child and so the parent, is still owed by the
+/// parent: a host keeps the job queued, and the next step records the
+/// cost once.
+#[tokio::test]
+async fn a_failed_parent_owes_what_a_child_agent_owes() {
+    use troupekit_core::store::UsageLedger;
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("c1", |_| ToolOutput::text("c1!")))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("bad", |_, _| async {
+            Err(troupekit_tools::ToolError::InvalidArgs("bad".into()))
+        }))
+        .unwrap();
+    let ledger = Arc::new(Downable::default());
+    let model = model();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    let io = Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: [("parent", parent("polish")), ("polish", OWING_CHILD.into())]
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t))
+            .collect(),
+    };
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), limits, &io).await.unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Failed(_)), "{out:?}");
+    assert_eq!(model.calls(), 1);
+    assert!(run.owes(), "the child agent's refused cost is owed by the parent");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Failed(_)));
+    assert!(!run.owes());
+    let recorded = ledger.period_total("user-1").await.unwrap();
+    assert!(recorded > 0, "the cost is recorded");
+    assert!(matches!(run.step(&io).await, GraphOutcome::Failed(_)));
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), recorded, "only once");
+    assert_eq!(model.calls(), 1);
+}

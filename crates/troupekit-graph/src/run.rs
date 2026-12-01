@@ -868,13 +868,16 @@ impl GraphRun {
         self.owed_tries
     }
 
-    /// Returns true while an agent node holds a call cost the ledger has
-    /// not taken: the next `step` records it first, even on a failed run,
-    /// so a host keeps the job queued until it does.
+    /// Returns true while an agent node, at any depth of child flows,
+    /// holds a call cost the ledger has not taken: the next `step` records
+    /// it first, even on a failed run, so a host keeps the job queued until
+    /// it does.
     pub fn owes(&self) -> bool {
-        self.branches
-            .iter()
-            .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
+        self.branches.iter().any(|b| match &b.at {
+            At::Agent { run, .. } => run.owes(),
+            At::Flow { run } => run.owes(),
+            _ => false,
+        })
     }
 
     /// Returns the step number: how many durable changes the run has had.
@@ -1813,27 +1816,36 @@ impl GraphRun {
         }
     }
 
-    /// Records what the agent nodes of a finished run still owe, so a
-    /// resumed run that failed or waits charges every call it made.
-    /// Output: true when a node owed a cost, so the caller saves the run
-    /// even when only some keys took it; a ledger that still fails keeps
-    /// the rest owed for the next resume.
-    async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
-        let mut tried = false;
-        for branch in &mut self.branches {
-            if let At::Agent { run, .. } = &mut branch.at {
-                if run.owes() {
-                    let _still_owed = run.settle_owed(io.agent()).await;
-                    tried = true;
+    /// Records what the agent nodes of a finished run still owe, at any
+    /// depth of child flows, so a resumed run that failed or waits charges
+    /// every call it made. Output: true when a node owed a cost, so the
+    /// caller saves the run even when only some keys took it; a ledger that
+    /// still fails keeps the rest owed for the next resume.
+    fn settle_owed<'a>(
+        &'a mut self,
+        io: &'a dyn GraphIo,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let mut tried = false;
+            for branch in &mut self.branches {
+                match &mut branch.at {
+                    At::Agent { run, .. } if run.owes() => {
+                        let _still_owed = run.settle_owed(io.agent()).await;
+                        tried = true;
+                    }
+                    At::Flow { run } if run.owes() => {
+                        tried |= run.settle_owed(io).await;
+                    }
+                    _ => {}
                 }
             }
-        }
-        self.owed_tries = if self.owes() {
-            self.owed_tries.saturating_add(1)
-        } else {
-            0
-        };
-        tried
+            self.owed_tries = if self.owes() {
+                self.owed_tries.saturating_add(1)
+            } else {
+                0
+            };
+            tried
+        })
     }
 
     fn queue(&mut self) {
