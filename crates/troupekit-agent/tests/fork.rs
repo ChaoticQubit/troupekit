@@ -119,6 +119,40 @@ async fn fork_at_message_truncates_and_continues() {
 }
 
 #[tokio::test]
+async fn fork_cut_from_a_run_that_hit_max_turns_makes_a_model_call() {
+    let mut replies: Vec<_> = (0..8)
+        .map(|i| calls(&[(&format!("c{i}"), "echo")]))
+        .collect();
+    replies.push(text("fresh"));
+    let s = setup(replies, PRICE);
+    let mut run = AgentRun::new(
+        &persona("tools = ['echo']"),
+        ask(),
+        Limits::default(),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Failed("max_turns 8 reached".into())
+    );
+    assert_eq!(run.model_calls(), 8);
+    let again = Message::text(Role::User, "Try a shorter plan");
+    let mut fork = AgentRun::fork_at_message(&run.checkpoint(), 1, Some(again)).unwrap();
+    assert_eq!(fork.model_calls(), 0, "the cut keeps no assistant turn");
+    assert_eq!(fork.retries(), 0);
+    assert_eq!(fork.retry_at_ms(), None);
+    assert!(!fork.host_failed());
+    assert_eq!(fork.usage(), run.usage(), "spend caps still count the source");
+    assert_eq!(
+        step_to_end(&mut fork, &s.io).await,
+        StepOutcome::Done(json!("fresh"))
+    );
+    assert_eq!(s.model.seen().len(), 9);
+}
+
+#[tokio::test]
 async fn fork_at_message_inside_tool_exchange_is_refused() {
     let (cp, _s) = tool_turn_then_answer().await;
     let refused = |r: Result<AgentRun, AgentError>| match r {
