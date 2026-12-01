@@ -228,13 +228,12 @@ async fn transport_refuses_a_reported_redirect() {
 
 #[tokio::test]
 async fn sink_tells_the_host_to_stop_once_over_the_cap() {
-    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
-    let record = seen.clone();
+    let (done_tx, done_rx) = mpsc::channel::<Vec<bool>>();
+    let done_tx = Mutex::new(done_tx);
     let host = host(Box::new(move |request, sink| {
         sink.head(200, request.url, Vec::new());
-        for _ in 0..4 {
-            record.lock().unwrap().push(sink.chunk(vec![b'a'; 400]));
-        }
+        let seen: Vec<bool> = (0..4).map(|_| sink.chunk(vec![b'a'; 400])).collect();
+        done_tx.lock().unwrap().send(seen).unwrap();
         Ok(())
     }));
     let transport = wrap_transport(host, BASE, false, 1000);
@@ -242,7 +241,10 @@ async fn sink_tells_the_host_to_stop_once_over_the_cap() {
         .await
         .unwrap_err();
     assert_eq!(err, HttpErrorKind::Rejected);
-    assert_eq!(*seen.lock().unwrap(), vec![true, true, false, false]);
+    let seen = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the host call finished its four chunks");
+    assert_eq!(seen, vec![true, true, false, false]);
 }
 
 #[tokio::test]
