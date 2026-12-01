@@ -315,10 +315,12 @@ impl BuiltAgent {
 
     /// Refuses a restored run whose saved retry count is past this agent's
     /// cap, before any step: an earlier call already ended it with
-    /// `Retries`. A count equal to the cap may still take its last retry.
+    /// `Retries`. A count equal to the cap may still take its last retry,
+    /// and a run that still owes a cost is never refused, so a resume can
+    /// record it once the ledger is back.
     fn refuse_exhausted(&self, run: &AgentRun) -> Result<(), KitError> {
         let retries = run.retries();
-        if retries <= self.inner.retries {
+        if retries <= self.inner.retries || run.owes() {
             return Ok(());
         }
         assert!(retries > 0);
@@ -336,12 +338,13 @@ impl BuiltAgent {
         store: &dyn CheckpointStore,
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
-        match run.state().clone() {
-            RunState::Done { output } => return Ok(self.outcome(run, output)),
-            RunState::Failed { error } => {
+        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        match settled {
+            Some(RunState::Done { output }) => return Ok(self.outcome(run, output)),
+            Some(RunState::Failed { error }) => {
                 return Err(KitError::failed(run.run_id(), error, run.host_failed()))
             }
-            RunState::Paused { reason, .. } => {
+            Some(RunState::Paused { reason, .. }) => {
                 return Err(KitError::Paused {
                     run_id: run.run_id(),
                     reason,
