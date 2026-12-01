@@ -170,6 +170,34 @@ fn linear() -> (Fixture, SaveLog) {
     )
 }
 
+const SKIPPABLE_LAST: &str = "name = 'report'\n[crew]\nprocess = 'sequential'\n\
+    [crew.state]\ngo = 'bool'\n\
+    [[crew.tasks]]\nid = 'research'\nagent = 'writer'\ndescription = 'Collect facts.'\n\
+    [[crew.tasks]]\nid = 'write'\nagent = 'writer'\ndescription = 'Write the report.'\n\
+    context = ['research']\nwhen = 'go'\n";
+
+#[tokio::test]
+async fn crew_whose_last_task_is_skipped_answers_with_the_task_before() {
+    let model = FnModel::new("fake/m", |req| {
+        let asked = req.messages.iter().map(Message::text_content).collect::<String>();
+        let reply = if asked.contains("Collect facts.") { "facts" } else { "report" };
+        text_reply(reply, 10)
+    });
+    let f = fixture(model, ToolRegistry::new(), Conditions::new());
+    for (go, answer, calls) in [(false, "facts", 1), (true, "report", 2)] {
+        let flow = troupekit_graph::patterns::load("test/crew.toml", SKIPPABLE_LAST).unwrap();
+        let start = input(&[("input", json!("rust")), ("go", json!(go))]);
+        let mut run = GraphRun::start(flow, start, Limits::default(), &f.io)
+            .await
+            .unwrap();
+        let GraphOutcome::Done(state) = drive(&mut run, &f.io).await else {
+            panic!("the crew finishes with go = {go}");
+        };
+        assert_eq!(state.get("output"), Some(&json!(answer)), "go = {go}");
+        assert_eq!(run.usage().input_tokens, 10 * calls, "go = {go}");
+    }
+}
+
 #[tokio::test]
 async fn linear_agent_then_tool_finishes() {
     let (f, _) = linear();

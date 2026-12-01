@@ -122,6 +122,10 @@ fn check_task(
             return err("when", m);
         }
     }
+    if t.when.is_some() && i + 1 == tasks.len() && base(tasks).is_none() {
+        let m = "the crew answers with its last result, and `when` can skip every task";
+        return err("when", m.to_string());
+    }
     if t.when.is_some() && t.human_input && i + 1 < tasks.len() {
         let m = "the next task reads this feedback, but `when` can skip it".to_string();
         return err("human_input", m);
@@ -210,12 +214,30 @@ fn task_prompt(t: &Task) -> String {
     p
 }
 
+/// Returns the base: the last task without `when`. It and the last task
+/// both write `output`, so a skipped last task leaves the base's result as
+/// the crew's answer. `None` when every task has `when`.
+fn base(tasks: &[Task]) -> Option<usize> {
+    tasks.iter().rposition(|t| t.when.is_none())
+}
+
+/// Returns the key task `i` writes: `output` for the base and the last
+/// task, else the task's id.
 fn key_of(tasks: &[Task], i: usize) -> String {
-    if i + 1 == tasks.len() {
+    if i + 1 == tasks.len() || base(tasks) == Some(i) {
         "output".to_string()
     } else {
         tasks[i].id.clone()
     }
+}
+
+/// Returns the key holding task `name`'s result, as read by a later task.
+fn read_key(tasks: &[Task], name: &str) -> String {
+    let i = tasks
+        .iter()
+        .position(|t| t.id == name)
+        .expect("context names a checked task");
+    key_of(tasks, i)
 }
 
 /// Edges waiting for the next node: each from-node with its label, such
@@ -257,7 +279,7 @@ fn sequential(file: &str, name: &str, crew: &CrewRaw) -> Result<Table, WorkflowE
             close_join(&mut t, &mut wiring, &open.take().expect("checked").0)?;
         }
         let field = format!("crew.tasks[{i}]");
-        if i + 1 < tasks.len() {
+        if key_of(tasks, i) != "output" {
             t.state(&field, &task.id, Value::String("string?".into()))?;
         }
         add_task(&mut t, &field, tasks, i)?;
@@ -321,11 +343,11 @@ fn close_join(t: &mut FlowTable, wiring: &mut Wiring, join: &str) -> Result<(), 
 /// Adds task `i`: its `when` switch, its agent node and its review node,
 /// with the edges between them. The agent reads `input`, its context keys
 /// and the previous task's feedback, and writes its own key, or `output`
-/// for the last task.
+/// for the base and the last task.
 fn add_task(t: &mut FlowTable, field: &str, tasks: &[Task], i: usize) -> Result<(), WorkflowError> {
     let task = &tasks[i];
     let mut reads = vec!["input".to_string()];
-    reads.extend(task.context.iter().cloned());
+    reads.extend(task.context.iter().map(|c| read_key(tasks, c)));
     if i > 0 && tasks[i - 1].human_input {
         reads.push(format!("{}_feedback", tasks[i - 1].id));
     }

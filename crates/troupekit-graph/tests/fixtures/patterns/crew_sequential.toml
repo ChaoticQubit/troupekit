@@ -2,7 +2,6 @@ name = "report"
 start = "research"
 
 [state]
-fact_check = "string?"
 input = "string"
 needs_report = "bool"
 output = "string"
@@ -23,7 +22,7 @@ kind = "agent"
 persona = "checker"
 prompt = "Check the facts."
 reads = ["input", "research"]
-writes = "fact_check"
+writes = "output"
 
 [[nodes]]
 id = "join_fact_check"
@@ -39,7 +38,7 @@ id = "write"
 kind = "agent"
 persona = "writer"
 prompt = "Write the report."
-reads = ["input", "research", "fact_check"]
+reads = ["input", "research", "output"]
 writes = "output"
 
 [[nodes]]
