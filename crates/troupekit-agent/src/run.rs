@@ -252,6 +252,22 @@ async fn release(io: &dyn AgentIo, reservation: budget::Reservation) {
     }
 }
 
+/// The warning for a local cache that matches by meaning under `limits`
+/// with neither a user key nor a scope key: such a cache is shared by
+/// every caller of the agent, so one user's answer may be served to
+/// another. Input: the persona and the run's limits. Output: the warning
+/// naming the setting and the fix, or `None`.
+pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String> {
+    let similar = matches!(persona.cache.matching, CacheMatch::Similar(_));
+    let keyed = limits.user.is_some() || limits.scope.is_some();
+    (similar && persona.cache.mode.uses_local() && !keyed).then(|| {
+        format!(
+            "{}: cache.match similar is on with no user or scope key, so cached answers may be shared across users; set a user or scope limit key, or turn similar matching off",
+            persona.source
+        )
+    })
+}
+
 /// The retry of a step that could not record a call's cost: the run waits
 /// with its state unchanged, so no paid call is made again.
 /// Output: the retry outcome.
@@ -298,6 +314,9 @@ impl AgentRun {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
         let cache = persona.cache;
+        if let Some(warning) = shared_cache_warning(persona, &limits) {
+            trace!(Trace::Agents, "cache.shared_across_users", level = "warn", persona = persona.name.as_str(), warning = warning);
+        }
         if let CacheMatch::Similar(threshold) = cache.matching {
             if !(0.0..=1.0).contains(&threshold) {
                 return Err(setup(format!("cache.match similar = {threshold} is outside 0.0 to 1.0")));
@@ -1148,7 +1167,9 @@ impl AgentRun {
     /// request's mode `local` or `both` (a judge request sets none, so a
     /// verdict is never replayed), the record on and a TTL set. A request that
     /// redaction would change has no key, so it is never looked up or
-    /// stored and no stored key holds what redaction removes. Matching by
+    /// stored and no stored key holds what redaction removes. The scope
+    /// holds the run's scope and user limit keys when set, so callers with
+    /// other keys never share an entry. Matching by
     /// meaning keys the entry by scope and request hash, embeds the latest
     /// user text, and filters on the exact bytes of everything else; a
     /// request with no user text has no key.
@@ -1167,7 +1188,12 @@ impl AgentRun {
         let key = serde_json::to_vec(&serde_json::json!({"model": handle.model.id(), "request": req}))
             .expect("a request serializes");
         let spec = serde_json::to_vec(&self.spec).expect("a run spec serializes");
-        let scope = format!("{}:{:016x}", self.spec.persona, sip(&spec));
+        let mut scope = format!("{}:{:016x}", self.spec.persona, sip(&spec));
+        let keys = [&self.limits.scope, &self.limits.user].map(|l| l.as_ref().map(|l| l.key.as_str()));
+        if keys.iter().any(Option::is_some) {
+            let keyed = serde_json::to_vec(&keys).expect("period keys serialize");
+            scope = format!("{scope}:{:016x}", sip(&keyed));
+        }
         let CacheMatch::Similar(threshold) = cache.matching else {
             return Ok(Some(LocalKey {
                 scope,

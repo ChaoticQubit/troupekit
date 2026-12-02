@@ -473,6 +473,41 @@ async fn similar_cache_on_sqlite_storage_answers_after_a_rebuild() {
 }
 
 #[tokio::test]
+async fn similar_cache_with_no_user_or_scope_key_builds_with_a_warning() {
+    use troupekit_context::embed::HashingEmbedder;
+    let built = similar_calc()
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let warnings = built.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("cache.match") && warnings[0].contains("shared across users"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_user_key_removes_the_shared_cache_warning() {
+    use troupekit_agent::{Limits, PeriodLimit};
+    use troupekit_context::embed::HashingEmbedder;
+    let built = similar_calc()
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .limits(Limits {
+            user: Some(PeriodLimit {
+                key: "user:ada".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Limits::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    assert!(built.warnings().is_empty(), "{:?}", built.warnings());
+}
+
+#[tokio::test]
 async fn similar_cache_without_an_embedder_fails_build() {
     let err = similar_calc().build().await.unwrap_err();
     assert!(err.to_string().contains("cache.match"), "{err}");

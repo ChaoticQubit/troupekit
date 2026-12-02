@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::delegate::{AgentTool, DelegateSettings};
 use troupekit_agent::{
-    AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
-    UsageLedger,
+    shared_cache_warning, AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState,
+    SimpleIo, StepOutcome, UsageLedger,
 };
 use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
@@ -378,6 +378,14 @@ impl BuiltAgent {
     /// Read only.
     pub fn persona(&self) -> &Persona {
         &self.inner.persona
+    }
+
+    /// Returns what `build` warned about; the same warnings go to the
+    /// `agents` trace at warn level. Today: a cache that matches by meaning
+    /// with no user or scope key, so answers may be shared across users.
+    /// Output: one line per warning, empty when there is none.
+    pub fn warnings(&self) -> Vec<String> {
+        shared_cache_warning(&self.inner.persona, &self.inner.limits).into_iter().collect()
     }
 
     /// Returns the laws checked at `build`.

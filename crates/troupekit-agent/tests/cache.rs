@@ -315,6 +315,31 @@ async fn an_expired_best_match_does_not_hide_a_live_one() {
     assert_eq!(run.messages().last().unwrap().text_content(), "second");
 }
 
+#[tokio::test]
+async fn two_users_never_share_an_answer_by_meaning() {
+    use troupekit_agent::budget::PeriodLimit;
+    let c = similar(vec![text("for ada"), text("for bo")], hashing());
+    let p = persona(SIMILAR);
+    let mut answers = Vec::new();
+    for user in ["user:ada", "user:bo"] {
+        let limits = Limits {
+            user: Some(PeriodLimit {
+                key: user.into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Limits::default()
+        };
+        let mut run = AgentRun::new(&p, crate::run::ask(), limits, &c.s.io)
+            .await
+            .unwrap();
+        assert!(matches!(run_to_end(&mut run, &c.s.io).await, StepOutcome::Done(_)));
+        assert_eq!(run.usage().local_cache_hits, 0, "{user} is never served another user's answer");
+        answers.push(run.messages().last().unwrap().text_content());
+    }
+    assert_eq!(answers, ["for ada", "for bo"]);
+    assert_eq!(c.s.model.seen().len(), 2);
+}
+
 struct Priced;
 
 #[async_trait::async_trait]
