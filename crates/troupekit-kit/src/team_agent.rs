@@ -1,7 +1,7 @@
 use crate::agent::Agent;
 use crate::built::{describe, member_settings, BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
-use crate::graph::{keep_run, owed_retry_at, KitIo};
+use crate::graph::{cap_failed, keep_run, owed_retry_at, KitIo};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -630,10 +630,7 @@ impl TeamFlow {
                 }
             }
         }
-        Err(KitError::Failed {
-            run_id: run.run_id(),
-            reason: format!("did not finish within {cap} steps"),
-        })
+        Err(cap_failed(run, cap))
     }
 }
 
@@ -654,4 +651,85 @@ fn team_outcome(
         Message::text(Role::Assistant, text.clone()),
     ];
     RunOutcome::team(text, output, run.usage(), run.run_id(), messages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troupekit_core::error::CoreError;
+    use troupekit_core::event::Usage;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_graph::testing::{text_reply, FnModel};
+
+    #[derive(Default)]
+    struct DownLedger(troupekit_agent::InMemoryLedger);
+
+    #[async_trait]
+    impl UsageLedger for DownLedger {
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            self.0.period_total(key).await
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Err(CoreError::Store("database is locked".into()))
+        }
+    }
+
+    /// A team run stopped at the step cap while it still owes names the key
+    /// and amount in its `Failed` reason, as `Retries` does.
+    #[tokio::test]
+    async fn the_step_cap_error_of_an_owing_team_run_names_its_debt() {
+        let model = || -> Arc<dyn troupekit_providers::Model> {
+            Arc::new(FnModel::new("fake/m", |_| text_reply("ok", 10)))
+        };
+        let agent = |name: &str| {
+            crate::Agent::new(name)
+                .instructions("Do the work.")
+                .model("fake/m")
+                .model_client(model())
+                .price(troupekit_providers::Price {
+                    input_usd_micros_per_mtok: 1_000_000,
+                    output_usd_micros_per_mtok: 2_000_000,
+                    verified: true,
+                    long_context: None,
+                    search_usd_micros: 0,
+                    cache_read_usd_micros_per_mtok: None,
+                    cache_write_usd_micros_per_mtok: None,
+                })
+        };
+        let store = Arc::new(InMemCheckpoints::default());
+        let built = agent("lead")
+            .limits(troupekit_agent::Limits {
+                user: Some(troupekit_agent::PeriodLimit {
+                    key: "user:u".into(),
+                    max_usd_micros: 1_000_000,
+                }),
+                ..troupekit_agent::Limits::default()
+            })
+            .ledger(Arc::new(DownLedger::default()))
+            .retries(0)
+            .checkpoints(crate::Storage::custom(store.clone()))
+            .members([agent("a")], crate::TeamMode::Route)
+            .build()
+            .await
+            .unwrap();
+        let err = built.run_with("Fix it").await.unwrap_err();
+        let KitError::Retries { run_id, .. } = err else {
+            panic!("the leader's refused cost ends the run owing: {err:?}");
+        };
+        let run = GraphRun::restore(store.as_ref(), run_id).await.unwrap();
+        assert!(run.owes(), "the saved run keeps the debt");
+        let KitError::Failed { reason, .. } = cap_failed(&run, 7) else {
+            panic!("the cap error stays Failed");
+        };
+        assert!(
+            reason.starts_with("did not finish within 7 steps; usage ledger: "),
+            "{reason}"
+        );
+        assert!(reason.contains("user:u 20 micro-USD"), "{reason}");
+        assert!(
+            reason.contains(&run.debt_text(run.owed_tries())),
+            "{reason}"
+        );
+    }
 }

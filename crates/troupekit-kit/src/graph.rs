@@ -1276,10 +1276,7 @@ impl BuiltGraph {
                 }
             }
         }
-        Err(KitError::Failed {
-            run_id: run.run_id(),
-            reason: format!("did not finish within {cap} steps"),
-        })
+        Err(cap_failed(run, cap))
     }
 }
 
@@ -1357,6 +1354,27 @@ impl Tool for StepTool {
 
     fn needs_held_room(&self) -> bool {
         self.inner.needs_held_room()
+    }
+}
+
+/// The error of `run` stopped after `cap` steps without finishing:
+/// `Failed` naming the cap and, while the run owes, the debt text that
+/// `Retries` carries. The cap is above what an owing run can reach while
+/// every retry moves its step, so the debt is named if that ever changes.
+/// Output: the error.
+pub(crate) fn cap_failed(run: &GraphRun, cap: u64) -> KitError {
+    let mut reason = format!("did not finish within {cap} steps");
+    if run.owes() {
+        reason.push_str("; usage ledger: ");
+        reason.push_str(&run.debt_text(run.owed_tries()));
+    }
+    assert!(
+        !run.owes() || reason.contains("micro-USD"),
+        "an owing cap error names its debt"
+    );
+    KitError::Failed {
+        run_id: run.run_id(),
+        reason,
     }
 }
 
