@@ -1,4 +1,4 @@
-//! The Python bindings of Troupekit, built with PyO3 and shipped as the
+//! The Python bindings of Troupekit, built with PyO3 as the
 //! `troupekit` wheel: a thin adapter over `troupekit-ffi-core`, so Python
 //! behaves as the Swift and Kotlin bindings do.
 //!
