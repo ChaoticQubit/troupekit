@@ -277,4 +277,9 @@ impl JobQueue for TenantView {
         self.own(run_id).await?;
         self.store.claim(run_id, lease_ms).await
     }
+
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        self.own(lease.run_id).await?;
+        self.store.renew(lease, lease_ms).await
+    }
 }

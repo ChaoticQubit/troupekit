@@ -971,6 +971,11 @@ impl JobQueue for Sharded {
             None => Ok(None),
         }
     }
+
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index).await?.queue.renew(&inner, lease_ms).await
+    }
 }
 
 #[cfg(test)]
