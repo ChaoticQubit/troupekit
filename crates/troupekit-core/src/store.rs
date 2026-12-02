@@ -380,6 +380,24 @@ pub enum Hold {
     Unsupported,
 }
 
+/// The most characters a record-once op may hold: the `usage_op` CHECK
+/// `length(op) BETWEEN 1 AND 512` of the SQLite and Postgres stores,
+/// which count characters, not bytes.
+pub const RECORD_OP_MAX_CHARS: usize = 512;
+
+/// Checks that `op` is 1 to `RECORD_OP_MAX_CHARS` characters, the rule
+/// every `record_once` applies before it writes anything. Input: the op.
+/// Output: `InvalidMessage` naming the character count when it is outside.
+pub fn check_record_op(op: &str) -> Result<(), CoreError> {
+    let chars = op.chars().count();
+    if chars == 0 || chars > RECORD_OP_MAX_CHARS {
+        return Err(CoreError::InvalidMessage(format!(
+            "a record-once op is 1 to {RECORD_OP_MAX_CHARS} characters, got {chars}"
+        )));
+    }
+    Ok(())
+}
+
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A record

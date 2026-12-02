@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{LedgerId, PeriodLimit};
+use troupekit_core::store::{check_record_op, LedgerId, PeriodLimit};
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
 /// Per-call context handed to every tool, cheap to clone across awaits.
@@ -148,17 +149,20 @@ impl OwedEntry {
 
     /// Returns this entry with `op`, the id that makes a hold-less record of
     /// it count once across retries (`UsageLedger::record_once`). Input: the
-    /// op, 1 to 512 bytes, unique per debt. Output: the entry.
-    pub fn with_op(self, op: impl Into<String>) -> Self {
+    /// op, 1 to 512 characters, unique per debt. Output: the entry, or
+    /// InvalidArgs for an op that is empty or over 512 characters.
+    pub fn with_op(self, op: impl Into<String>) -> Result<Self, ToolError> {
         let op = op.into();
-        assert!(
-            (1..=512).contains(&op.len()),
-            "a record-once op is 1 to 512 bytes"
-        );
-        OwedEntry {
+        if let Err(e) = check_record_op(&op) {
+            let CoreError::InvalidMessage(message) = e else {
+                unreachable!("the op check fails only with InvalidMessage");
+            };
+            return Err(ToolError::InvalidArgs(message));
+        }
+        Ok(OwedEntry {
             op: Some(op),
             ..self
-        }
+        })
     }
 }
 
@@ -391,6 +395,29 @@ pub fn hosted(inner: Arc<dyn Tool>, kind: HostedTool) -> Arc<dyn Tool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn with_op_takes_1_to_512_characters_and_refuses_the_rest() {
+        let entry = || super::OwedEntry::new("user:1", Usage::default(), None, None);
+        for op in [String::new(), "x".repeat(513), "é".repeat(513)] {
+            let err = entry().with_op(op.clone()).unwrap_err();
+            let got = op.chars().count();
+            assert_eq!(
+                err,
+                super::ToolError::InvalidArgs(format!(
+                    "a record-once op is 1 to 512 characters, got {got}"
+                ))
+            );
+        }
+        for op in ["x".repeat(512), "é".repeat(512)] {
+            let e = entry().with_op(op.clone()).unwrap();
+            assert_eq!(e.op, Some(op));
+        }
+        assert!(
+            "é".repeat(512).len() > 512,
+            "the multi-byte op is over 512 bytes"
+        );
+    }
+
     use super::*;
 
     #[test]

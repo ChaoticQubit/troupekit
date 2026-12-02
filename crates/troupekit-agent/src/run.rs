@@ -820,7 +820,9 @@ impl AgentRun {
             .map(|(i, o)| {
                 let e = OwedEntry::new(o.key.clone(), o.usage, o.hold, o.at_ms);
                 match o.hold {
-                    None => e.with_op(op_at(self.run_id, self.steps, i)),
+                    None => e
+                        .with_op(op_at(self.run_id, self.steps, i))
+                        .expect("an op built from a run id and step fits 512 characters"),
                     Some(_) => e,
                 }
             })
