@@ -34,8 +34,12 @@ context_window = 1050000
 input_usd_micros_per_mtok = 100000
 output_usd_micros_per_mtok = 500000
 price_verified = true
-long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000, output_usd_micros_per_mtok = 750000 }
+cache_read_usd_micros_per_mtok = 10000
+cache_write_usd_micros_per_mtok = 125000
+long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000, output_usd_micros_per_mtok = 750000 , cache_read_usd_micros_per_mtok = 20000, cache_write_usd_micros_per_mtok = 250000 }
 ```
+
+The `cache_read_usd_micros_per_mtok` and `cache_write_usd_micros_per_mtok` fields price the input tokens a call reads from and writes to the vendor's prompt cache (a 1-hour cache write costs twice the input price), and inside `long_context` they replace the model's cache prices above its threshold.
 
 The catalog also has `[[embedding]]` rows for the embedding models used by [Knowledge](knowledge.md): `openai/text-embedding-3-small`, `openai/text-embedding-3-large` and `google/gemini-embedding-001`.
 
