@@ -572,8 +572,16 @@ impl Agent {
             let recorder = crate::memory::Recorder::new(&limits, ledger.as_ref(), retries);
             let attached = crate::memory::attach(this, &spent, cap, &recorder).await;
             let owed = recorder.into_owed();
-            if let Some(error) = owed.error {
-                return Err(error.into());
+            if let Some(source) = owed.error {
+                assert!(!owed.owed.is_empty(), "an unrecorded key comes with its error");
+                let debt_holds = crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
+                let paid = owed.owed.iter().filter(|(_, u)| u.cost_usd_micros > 0).count();
+                if debt_holds.len() == paid {
+                    if let Some(hold) = hold {
+                        let _ = hold.release(ledger.as_ref()).await;
+                    }
+                }
+                return Err(KitError::SpendNotRecorded { owed: owed.owed, debt_holds, source });
             }
             if let Some(hold) = hold {
                 let _ = hold.release(ledger.as_ref()).await;

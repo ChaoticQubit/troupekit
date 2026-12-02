@@ -376,6 +376,10 @@ impl troupekit_agent::UsageLedger for FailsFirst {
     async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
         self.inner.release(id).await
     }
+
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, troupekit_core::error::CoreError> {
+        self.inner.hold_debt(keys, amount).await
+    }
 }
 
 fn user_cap(max_usd_micros: u64) -> troupekit_agent::Limits {
@@ -530,6 +534,32 @@ async fn an_ingest_record_that_fails_twice_is_retried_and_counted_once() {
     ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).build().await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent, "recorded once");
     assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the room hold ended");
+}
+
+#[tokio::test]
+async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db")).hold_ms(1).open().await.unwrap();
+    let ledger = Arc::new(FailsFirst { inner: store, failing: std::sync::Mutex::new(usize::MAX) });
+    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
+    let err = build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1)).await;
+    let KitError::SpendNotRecorded { owed, debt_holds, .. } = err else {
+        panic!("expected SpendNotRecorded, got {err}");
+    };
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].0, "user:u");
+    assert_eq!(owed[0].1.cost_usd_micros, spent, "the error names what the ingest paid");
+    assert_eq!(debt_holds.len(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let counted = ledger.period_total("user:u").await.unwrap() + ledger.held("user:u").await.unwrap();
+    assert!(counted >= spent, "the debt outlives hold_ms: {counted} < {spent}");
+    *ledger.failing.lock().unwrap() = 0;
+    ledger.record("user:u", owed[0].1).await.unwrap();
+    ledger.release(debt_holds[0]).await.unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the host settled the debt");
 }
 
 #[tokio::test]

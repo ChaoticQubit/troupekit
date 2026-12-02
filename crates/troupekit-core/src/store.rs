@@ -377,11 +377,21 @@ pub trait UsageLedger: Send + Sync {
         Ok(0)
     }
 
-    /// Ends the hold `id` that `hold` returned. An unknown or expired id
-    /// is a no-op. Default: a no-op.
+    /// Ends the hold `id` that `hold` or `hold_debt` returned. An unknown
+    /// or expired id is a no-op. Default: a no-op.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
+    }
+
+    /// Holds `amount`, above zero, once under each distinct key with no
+    /// expiry and no cap check, for spend already paid that `record` could
+    /// not write, so the caps keep counting it until `release(id)`.
+    /// Output: the hold id, or `None` for a ledger with no durable holds
+    /// (the default).
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        let _ = (keys, amount);
+        Ok(None)
     }
 }
 

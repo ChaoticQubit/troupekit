@@ -786,4 +786,40 @@ impl UsageLedger for SqliteStore {
         })
         .await
     }
+
+    /// Writes the debt as a hold row that expires at `i64::MAX`, so the
+    /// expiry sweep never drops it and every process counts it.
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a debt amount must be above zero".into()));
+        }
+        let held_amount = to_sql_int("debt amount", amount)?;
+        let mut keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            tx.execute(
+                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
+                params![held_amount, i64::MAX],
+            )
+            .map_err(db)?;
+            let id = tx.last_insert_rowid();
+            for key in &keys {
+                tx.execute(
+                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            }
+            let now_ms = clock.now_ms();
+            for key in &keys {
+                assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
+            }
+            tx.commit().map_err(db)?;
+            Ok(Some(from_sql_int("hold id", id)?))
+        })
+        .await
+    }
 }

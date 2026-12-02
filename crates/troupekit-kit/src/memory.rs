@@ -159,6 +159,32 @@ impl<'a> Recorder<'a> {
     }
 }
 
+/// Holds each owed key's cost as a debt in `ledger`, each tried `retries`
+/// more times on the kit backoff. Output: the debt hold ids, one per owed
+/// key with a cost; fewer when the ledger keeps no durable holds or a
+/// debt could not be written.
+pub(crate) async fn hold_debts(ledger: &dyn UsageLedger, owed: &[(String, Usage)], retries: u32) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(owed.len());
+    for (key, usage) in owed.iter().filter(|(_, u)| u.cost_usd_micros > 0) {
+        let mut attempt = 0;
+        loop {
+            match ledger.hold_debt(&[key.as_str()], usage.cost_usd_micros).await {
+                Ok(Some(id)) => {
+                    ids.push(id);
+                    break;
+                }
+                Ok(None) => return ids,
+                Err(_) if attempt < retries => {
+                    tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
+                    attempt += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    ids
+}
+
 /// The ingest embedder as the build sees it: each call's usage, paid or
 /// failed, goes through the `Recorder` before the next call is sent, and
 /// a call after an unrecorded one is refused before it is paid.
