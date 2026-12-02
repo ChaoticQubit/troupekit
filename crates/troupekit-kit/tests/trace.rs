@@ -181,7 +181,8 @@ async fn api_key_is_scrubbed_from_spans() {
 async fn toml_persona_env_key_is_scrubbed_from_spans() {
     let key = "sk-kit-toml-trace-canary-8830";
     let var = "TROUPEKIT_TEST_TOML_TRACE_KEY";
-    std::env::set_var(var, key);
+    // FIXME: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var(var, key) };
     let sink = Arc::new(MemorySink::default());
     Agent::from_toml(
         "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\

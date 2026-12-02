@@ -36,7 +36,7 @@ pub use value::{content, Value};
 /// Keys are identifiers; values are anything that converts into `Value`.
 #[macro_export]
 macro_rules! trace {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+    ($cat:expr_2021, $name:expr_2021 $(, $key:ident = $value:expr_2021)* $(,)?) => {{
         let cat: $crate::Trace = $cat;
         if $crate::enabled(cat) {
             $crate::point(
@@ -53,7 +53,7 @@ macro_rules! trace {
 /// otherwise the macro returns a disabled `Span`.
 #[macro_export]
 macro_rules! trace_span {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+    ($cat:expr_2021, $name:expr_2021 $(, $key:ident = $value:expr_2021)* $(,)?) => {{
         let cat: $crate::Trace = $cat;
         if $crate::enabled(cat) {
             $crate::Span::open(

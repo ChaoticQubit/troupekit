@@ -100,7 +100,7 @@ impl Span {
     /// Wraps `fut` so this span is the current parent on every poll.
     /// A disabled span leaves the caller's scope as it is. Nothing is
     /// boxed: the future is pinned inside the returned future.
-    pub fn instrument<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> {
+    pub fn instrument<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> + use<F> {
         let ctx = self.open.as_ref().map(|open| open.ctx.clone());
         async move {
             let mut fut = pin!(fut);
