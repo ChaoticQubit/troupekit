@@ -177,6 +177,52 @@ async fn subflow_cycle_is_refused_at_start() {
     assert!(gates.calls("c1").is_empty());
 }
 
+/// A child flow that waits at human node `h` for an approval, which no
+/// resume can reach yet, so setup refuses any flow that runs it.
+const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
+
+/// Human nodes in child flows are refused at setup, at any depth, naming
+/// the subflow node and the child's human node; a child flow without one
+/// and a human node in the top-level flow still start.
+#[tokio::test]
+async fn a_human_node_in_a_child_flow_is_refused_at_start() {
+    let gates = GatedTool::new();
+    let io = io(
+        &gates,
+        model(),
+        &[
+            ("parent", parent("asks")),
+            ("asks", ASKS.into()),
+            ("outer", nests("outer", "mid")),
+            ("mid", nests("mid", "asks")),
+            (
+                "plain",
+                parent("polish").replace("name = 'parent'", "name = 'plain'"),
+            ),
+            ("polish", CHILD.into()),
+            ("top", ASKS.replace("name = 'asks'", "name = 'top'")),
+        ],
+    );
+    for (root, flow) in [("parent", "asks"), ("outer", "asks")] {
+        let err = start(root, &io).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Setup(m) if m.contains("node `sub`")
+                && m.contains(&format!("flow `{flow}`"))
+                && m.contains("node `h`")
+                && m.contains("human nodes in child flows are not supported yet")),
+            "{root}: {err}"
+        );
+    }
+    assert!(
+        start("plain", &io).await.is_ok(),
+        "a child without a human node starts"
+    );
+    assert!(
+        start("top", &io).await.is_ok(),
+        "a top-level human node starts"
+    );
+}
+
 #[tokio::test]
 async fn subflow_depth_cap_holds() {
     let gates = GatedTool::new();
