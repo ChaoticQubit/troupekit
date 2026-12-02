@@ -1440,6 +1440,10 @@ async fn a_flush_that_lands_a_refused_charge_releases_its_hold() {
     assert!(ledger.holds.lock().unwrap().is_empty());
 }
 
+/// Each target's bound, 16 output tokens, costs 600_000 of the 1_000_000
+/// daily cap. The failed cloud call is billed its bound, so the spare
+/// fits only once the cloud's hold is freed: with that hold kept, spend,
+/// hold and the spare's bound cross the cap and the spare is refused.
 #[tokio::test]
 async fn a_failed_remote_call_frees_its_ledger_hold_for_the_fallback() {
     let policy = RoutePolicy::parse(
@@ -1453,10 +1457,10 @@ async fn a_failed_remote_call_frees_its_ledger_hold_for_the_fallback() {
     let ledger = Arc::new(HoldingLedger::default());
     let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
     let (spare, spare_calls) = scripted("spare", vec![Step::Reply(0)]);
-    let costly = price(0, 100_000_000_000);
+    let bound_600k = price(0, 37_500_000_000);
     let model = RoutedModel::builder(policy)
-        .remote("cloud", cloud, costly)
-        .remote("spare", spare, costly)
+        .remote("cloud", cloud, bound_600k)
+        .remote("spare", spare, bound_600k)
         .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
         .ledger(ledger.clone())
         .build()
