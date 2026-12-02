@@ -511,7 +511,7 @@ impl HttpModel {
     /// The usage to bill for an accepted reply that was cut off before it
     /// ended: `reported` with its input raised to `max_input_tokens` and its
     /// output to `max_tokens`, since the provider counts what it generated,
-    /// not what arrived. Reported cache tokens are kept. With none reported,
+    /// not what arrived. Reported tokens are kept. When nothing was reported,
     /// a cache-marked `req` to a vendor that charges writes (the Anthropic
     /// protocol, or a price with a write rate) bills the whole input as a
     /// cold write, as `worst_case_cost_usd_micros` prices it. Output: usage.
@@ -522,10 +522,12 @@ impl HttpModel {
             cost_usd_micros: 0,
             ..reported
         };
-        let no_cache_report = reported.cache_read_tokens == 0 && reported.cache_write_tokens == 0;
+        let nothing_reported = reported.input_tokens == 0
+            && reported.cache_read_tokens == 0
+            && reported.cache_write_tokens == 0;
         let writes_charged = self.endpoint.protocol == Protocol::Anthropic
             || self.price.is_some_and(|p| p.cache_write_usd_micros_per_mtok.is_some());
-        if !(no_cache_report && writes_charged && req.cache.unwrap_or_default().uses_provider()) {
+        if !(nothing_reported && writes_charged && req.cache.unwrap_or_default().uses_provider()) {
             return bound;
         }
         let five_minute = Usage {
@@ -538,7 +540,7 @@ impl HttpModel {
             ..five_minute
         };
         let Some(price) = self.price else {
-            return five_minute;
+            return one_hour;
         };
         let cold = [bound, five_minute, one_hour]
             .into_iter()

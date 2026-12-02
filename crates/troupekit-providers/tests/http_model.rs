@@ -236,6 +236,29 @@ async fn a_cut_off_stream_keeps_the_cache_write_it_reported() {
 }
 
 #[tokio::test]
+async fn a_cut_off_stream_that_reported_no_cache_write_bills_none() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n\n";
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![Scripted::chunked(start, 4)]);
+    let req = CompletionRequest::user("hi", 10);
+    assert!(req.cache.unwrap_or_default().uses_provider());
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
+            cost_usd_micros: 0,
+            ..Default::default()
+        },
+        "a prompt the vendor reported it did not cache was billed a cold write"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_call_keeps_the_usage_it_reported() {
     let (model, _) = scripted_model(Protocol::Anthropic, vec![
         Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n", 4),
@@ -253,10 +276,9 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
             input_tokens: req.max_input_tokens(),
             output_tokens: 10,
             cost_usd_micros: 0,
-            cache_write_tokens: req.max_input_tokens(),
             ..Default::default()
         },
-        "a stream cut before its stop is billed the most it can cost, a cold write included"
+        "a stream cut before its stop is billed the most it can cost"
     );
     let failed = model
         .stream_billed(&req, &mut |_: &Delta| {})
@@ -475,7 +497,6 @@ async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
         input_tokens: req.max_input_tokens(),
         output_tokens: 10,
         cost_usd_micros: 0,
-        cache_write_tokens: req.max_input_tokens(),
         ..Default::default()
     };
     for kind in [
