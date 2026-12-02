@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_providers::reqwest_transport::ReqwestTransport;
-use troupekit_providers::transport::{read_body, HttpRequest, Method, Transport};
+use troupekit_providers::transport::{HttpRequest, Method, Transport, read_body};
 
 fn serve_once(reply: &'static str, delay: Duration) -> (String, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -65,10 +65,12 @@ async fn sends_a_post_and_reads_status_headers_and_body() {
     let t = ReqwestTransport::new().unwrap();
     let mut reply = t.send(post(&url)).await.unwrap();
     assert_eq!(reply.status, 429);
-    assert!(reply
-        .headers
-        .iter()
-        .any(|(k, v)| k == "retry-after" && v == "3"));
+    assert!(
+        reply
+            .headers
+            .iter()
+            .any(|(k, v)| k == "retry-after" && v == "3")
+    );
     assert_eq!(read_body(reply.body.as_mut(), 1024).await.unwrap(), b"{}");
     let seen = server.join().unwrap();
     assert!(seen.starts_with("POST /v1/messages HTTP/1.1\r\n"));
@@ -119,10 +121,12 @@ async fn honours_the_request_method() {
     let reply = ReqwestTransport::new().unwrap().send(req).await.unwrap();
     assert_eq!(reply.status, 204);
     assert!(reply.url.ends_with("/v1/messages"));
-    assert!(server
-        .join()
-        .unwrap()
-        .starts_with("PUT /v1/messages HTTP/1.1\r\n"));
+    assert!(
+        server
+            .join()
+            .unwrap()
+            .starts_with("PUT /v1/messages HTTP/1.1\r\n")
+    );
 }
 
 #[tokio::test]

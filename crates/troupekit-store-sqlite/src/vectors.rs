@@ -1,15 +1,15 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use troupekit_core::error::CoreError;
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorRecord, VectorStore};
 use troupekit_index::{
-    new_index, HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex,
-    MAX_DIMS, MAX_K,
+    HnswParams, IndexError, IndexKind, MAX_DIMS, MAX_K, PageChange, PageKey, Quantization,
+    VectorIndex, new_index,
 };
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 const NAME_BYTES_MAX: usize = 64;
 const ID_BYTES_MAX: usize = 256;
@@ -281,12 +281,20 @@ impl std::fmt::Debug for SqliteVectors {
 /// Output: `Ok`, or `CoreError::Store` naming the conflict.
 fn fts_secure_delete(tx: &rusqlite::Transaction<'_>, wanted: bool) -> Result<(), CoreError> {
     let stored: Option<i64> = tx
-        .query_row("SELECT v FROM chunk_fts_config WHERE k = 'secure-delete'", [], |row| row.get(0))
+        .query_row(
+            "SELECT v FROM chunk_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(db)?;
     let on = stored == Some(1);
     if wanted && !on {
-        tx.execute("INSERT INTO chunk_fts (chunk_fts, rank) VALUES ('secure-delete', 1)", []).map_err(db)?;
+        tx.execute(
+            "INSERT INTO chunk_fts (chunk_fts, rank) VALUES ('secure-delete', 1)",
+            [],
+        )
+        .map_err(db)?;
     }
     if !wanted && on {
         return Err(CoreError::Store(
@@ -420,10 +428,16 @@ fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
         Ok(map) => map,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if map.get(&state.name).is_some_and(|cached| Arc::ptr_eq(cached, state)) {
+    if map
+        .get(&state.name)
+        .is_some_and(|cached| Arc::ptr_eq(cached, state))
+    {
         map.remove(&state.name);
     }
-    assert!(map.get(&state.name).is_none_or(|cached| !Arc::ptr_eq(cached, state)));
+    assert!(
+        map.get(&state.name)
+            .is_none_or(|cached| !Arc::ptr_eq(cached, state))
+    );
 }
 
 impl SqliteVectors {
@@ -716,7 +730,9 @@ impl VectorStore for SqliteVectors {
             return Err(CoreError::Store("query vector must be finite".into()));
         }
         if k > MAX_K {
-            return Err(CoreError::Store(format!("k must be at most {MAX_K}, got {k}")));
+            return Err(CoreError::Store(format!(
+                "k must be at most {MAX_K}, got {k}"
+            )));
         }
         let settings = read_cached(&self.state).settings.clone();
         if filter.0.len() > settings.max_meta_pairs {
@@ -1329,7 +1345,10 @@ fn fts_query(text: &str) -> (Vec<String>, String) {
         .filter(|t| t.chars().any(char::is_alphanumeric))
         .map(str::to_lowercase)
         .collect();
-    let quoted: Vec<String> = terms.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect();
+    let quoted: Vec<String> = terms
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
     (terms, quoted.join(" OR "))
 }
 
@@ -1596,7 +1615,12 @@ fn decode(bytes: &[u8], dims: usize) -> Result<Vec<f32>, CoreError> {
             dims * 4
         )));
     }
-    Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
 }
 
 /// Converts a stored chunk key or page number to an index id.
@@ -1670,7 +1694,10 @@ mod tests {
         );
         assert_eq!(fts_query("\" ^ * ()").0.len(), 0);
         assert_eq!(fts_query("Café-au-lait").0, ["café", "au", "lait"]);
-        assert_eq!(fts_query("Re\u{301}sume\u{301} x").0, ["re\u{301}sume\u{301}", "x"]);
+        assert_eq!(
+            fts_query("Re\u{301}sume\u{301} x").0,
+            ["re\u{301}sume\u{301}", "x"]
+        );
         assert_eq!(fts_query("a \u{301} b").0, ["a", "b"]);
     }
 

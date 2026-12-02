@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use troupekit_local::llama::{LlamaModel, LlamaSettings};
 use troupekit_local::{
     ChatMessage, ChatRole, Flow, GenParams, GenStop, Grammar, LocalError, LocalModel,
@@ -68,9 +68,11 @@ fn tokenize_round_trips_ascii() {
     let text = "The quick brown fox jumps over the lazy dog.";
     let tokens = model.tokenize(text, false).expect("tokenizes");
     assert!(!tokens.is_empty());
-    assert!(tokens
-        .iter()
-        .all(|t| (*t as usize) < model.info().vocab_size()));
+    assert!(
+        tokens
+            .iter()
+            .all(|t| (*t as usize) < model.info().vocab_size())
+    );
     let back = model.detokenize(&tokens).expect("detokenizes");
     assert_eq!(back.trim_start(), text);
     assert_eq!(model.count_tokens(text).expect("counts"), tokens.len());

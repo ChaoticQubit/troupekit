@@ -11,13 +11,15 @@ use args::{Command, EmbedderChoice, IngestArgs, Kind, Quant};
 use troupekit::context::chunk::ChunkConfig;
 use troupekit::context::embed::{Embedder, HashingEmbedder};
 use troupekit::core::secret::Secret;
-use troupekit::knowledge::{ingest_dir, IngestReport, IngestSettings};
+use troupekit::knowledge::{IngestReport, IngestSettings, ingest_dir};
 use troupekit::{HnswParams, IndexKind, Quantization, SqliteStore, VectorSettings};
-use troupekit_providers::{Catalog, CatalogError, BUILTIN_CATALOG};
-
+use troupekit_providers::{BUILTIN_CATALOG, Catalog, CatalogError};
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let call = match args::command(&argv) {
         Ok(Command::Ingest(call)) => call,
         Ok(Command::Trace(call)) => return trace_main(&call),
@@ -28,7 +30,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("troupekit: cannot start the async runtime: {e}");
@@ -101,17 +106,26 @@ fn embedder(call: &IngestArgs) -> Result<Box<dyn Embedder>, String> {
         EmbedderChoice::Catalog(selector) => selector,
     };
     let text = match &call.catalog {
-        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("cannot read catalog {}: {e}", path.display()))?,
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read catalog {}: {e}", path.display()))?,
         None => BUILTIN_CATALOG.to_owned(),
     };
     let catalog = Catalog::load(&text).map_err(|e| format!("catalog: {e}"))?;
     let key = match std::env::var(&call.key_env) {
-        Ok(value) if !value.is_empty() => Some(Secret::new(value).map_err(|_| format!("environment variable {} does not hold a usable key", call.key_env))?),
+        Ok(value) if !value.is_empty() => Some(Secret::new(value).map_err(|_| {
+            format!(
+                "environment variable {} does not hold a usable key",
+                call.key_env
+            )
+        })?),
         _ => None,
     };
     match catalog.embedder(selector, key) {
         Ok(e) => Ok(Box::new(e)),
-        Err(e @ CatalogError::MissingKey(_)) => Err(format!("{e}: set the environment variable {}", call.key_env)),
+        Err(e @ CatalogError::MissingKey(_)) => Err(format!(
+            "{e}: set the environment variable {}",
+            call.key_env
+        )),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -131,22 +145,38 @@ async fn run(call: &IngestArgs) -> Result<IngestReport, String> {
         Quant::F16 => Quantization::F16,
         Quant::I8 => Quantization::I8,
     };
-    let mut ingest = IngestSettings::default().with_scope(call.scope.clone()).with_allow_remove_all(call.allow_remove_all);
+    let mut ingest = IngestSettings::default()
+        .with_scope(call.scope.clone())
+        .with_allow_remove_all(call.allow_remove_all);
     if let Some(percent) = call.max_remove_share {
         ingest = ingest.with_max_remove_share(percent);
     }
     if call.chunk_tokens.is_some() || call.overlap_tokens.is_some() {
         let base = ingest.chunk();
-        let chunk = ChunkConfig { max_tokens: call.chunk_tokens.unwrap_or(base.max_tokens), overlap_tokens: call.overlap_tokens.unwrap_or(base.overlap_tokens) };
+        let chunk = ChunkConfig {
+            max_tokens: call.chunk_tokens.unwrap_or(base.max_tokens),
+            overlap_tokens: call.overlap_tokens.unwrap_or(base.overlap_tokens),
+        };
         if chunk.overlap_tokens >= chunk.max_tokens {
-            return Err(format!("--overlap-tokens {} must be below the chunk size {}", chunk.overlap_tokens, chunk.max_tokens));
+            return Err(format!(
+                "--overlap-tokens {} must be below the chunk size {}",
+                chunk.overlap_tokens, chunk.max_tokens
+            ));
         }
         ingest = ingest.with_chunk(chunk);
     }
-    let store = SqliteStore::open(&call.db).await.map_err(|e| format!("cannot open {}: {e}", call.db.display()))?;
-    let settings = VectorSettings::new(embedder.dims()).with_kind(kind).with_quantization(quantization);
-    let vectors = store.vectors(&call.index, settings).await.map_err(|e| format!("index {}: {e}", call.index))?;
-    let report = ingest_dir(&vectors, embedder.as_ref(), &call.dir, &ingest).await.map_err(|e| format!("ingest of {}: {e}", call.dir.display()))?;
+    let store = SqliteStore::open(&call.db)
+        .await
+        .map_err(|e| format!("cannot open {}: {e}", call.db.display()))?;
+    let settings = VectorSettings::new(embedder.dims())
+        .with_kind(kind)
+        .with_quantization(quantization);
+    let vectors = store
+        .vectors(&call.index, settings)
+        .await
+        .map_err(|e| format!("index {}: {e}", call.index))?;
+    let report = ingest_dir(&vectors, embedder.as_ref(), &call.dir, &ingest)
+        .await
+        .map_err(|e| format!("ingest of {}: {e}", call.dir.display()))?;
     Ok(report)
 }
-

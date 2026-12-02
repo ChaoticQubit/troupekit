@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::compat::{read, write};
 use crate::ci::release_update::workspace_version;
@@ -73,7 +73,9 @@ fn description(text: &str) -> Result<String, String> {
         None => raw,
     };
     if value.is_empty() || value.chars().count() > 1024 || value.contains(['"', '\\']) {
-        return Err(format!("SKILL.md: description must be 1 to 1024 chars with no quote or backslash, got {value:?}"));
+        return Err(format!(
+            "SKILL.md: description must be 1 to 1024 chars with no quote or backslash, got {value:?}"
+        ));
     }
     Ok(value.to_string())
 }

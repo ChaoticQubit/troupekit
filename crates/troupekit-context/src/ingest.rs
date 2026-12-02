@@ -1,10 +1,10 @@
-use crate::chunk::{chunk, ChunkConfig};
-use crate::embed::{embed_checked, Embedder};
+use crate::chunk::{ChunkConfig, chunk};
+use crate::embed::{Embedder, embed_checked};
 use crate::error::ContextError;
 use crate::text::stable_hash;
 use std::collections::BTreeMap;
 use troupekit_core::store::{VectorRecord, VectorStore};
-use troupekit_trace::{content, trace_span, Trace};
+use troupekit_trace::{Trace, content, trace_span};
 
 pub const META_SCOPE: &str = "scope";
 pub const META_SOURCE: &str = "source";
@@ -77,9 +77,21 @@ pub fn chunk_id(doc: &Document, index: usize) -> String {
 /// Each record carries the reserved meta keys plus `doc.meta`.
 /// Returns the chunk count, or `ContextError::Invalid` for a blank scope or
 /// source or a reserved key in `doc.meta`; blank text writes nothing.
-pub async fn ingest(vectors: &dyn VectorStore, embedder: &dyn Embedder, doc: &Document, cfg: &ChunkConfig) -> Result<usize, ContextError> {
-    let mut span = trace_span!(Trace::Knowledge, "knowledge.ingest", text_bytes = doc.text.len(), source = content(doc.source.as_str()));
-    let result = span.instrument(ingest_records(vectors, embedder, doc, cfg)).await;
+pub async fn ingest(
+    vectors: &dyn VectorStore,
+    embedder: &dyn Embedder,
+    doc: &Document,
+    cfg: &ChunkConfig,
+) -> Result<usize, ContextError> {
+    let mut span = trace_span!(
+        Trace::Knowledge,
+        "knowledge.ingest",
+        text_bytes = doc.text.len(),
+        source = content(doc.source.as_str())
+    );
+    let result = span
+        .instrument(ingest_records(vectors, embedder, doc, cfg))
+        .await;
     match &result {
         Ok(chunks) => span.record("chunks", *chunks),
         Err(e) => {
@@ -90,7 +102,12 @@ pub async fn ingest(vectors: &dyn VectorStore, embedder: &dyn Embedder, doc: &Do
     result
 }
 
-async fn ingest_records(vectors: &dyn VectorStore, embedder: &dyn Embedder, doc: &Document, cfg: &ChunkConfig) -> Result<usize, ContextError> {
+async fn ingest_records(
+    vectors: &dyn VectorStore,
+    embedder: &dyn Embedder,
+    doc: &Document,
+    cfg: &ChunkConfig,
+) -> Result<usize, ContextError> {
     let records = document_records(embedder, doc, cfg).await?;
     if records.is_empty() {
         return Ok(0);
@@ -104,7 +121,11 @@ async fn ingest_records(vectors: &dyn VectorStore, embedder: &dyn Embedder, doc:
 /// same ids and meta keys, without writing them. Returns the records, none
 /// for blank text, or `ContextError::Invalid` for a blank scope or source
 /// or a reserved key in `doc.meta`.
-pub async fn document_records(embedder: &dyn Embedder, doc: &Document, cfg: &ChunkConfig) -> Result<Vec<VectorRecord>, ContextError> {
+pub async fn document_records(
+    embedder: &dyn Embedder,
+    doc: &Document,
+    cfg: &ChunkConfig,
+) -> Result<Vec<VectorRecord>, ContextError> {
     if doc.scope.trim().is_empty() {
         return Err(ContextError::Invalid("scope must not be empty".into()));
     }
@@ -131,7 +152,12 @@ pub async fn document_records(embedder: &dyn Embedder, doc: &Document, cfg: &Chu
             meta.insert(META_CHUNK.into(), index.to_string());
             meta.insert(META_AT.into(), doc.at_ms.to_string());
             meta.insert(META_ORIGIN.into(), doc.origin.as_str().into());
-            VectorRecord { id: chunk_id(doc, index), vector, text, meta }
+            VectorRecord {
+                id: chunk_id(doc, index),
+                vector,
+                text,
+                meta,
+            }
         })
         .collect();
     assert_eq!(records.len(), count, "one record per chunk");
@@ -159,20 +185,36 @@ mod tests {
     }
 
     fn small() -> ChunkConfig {
-        ChunkConfig { max_tokens: 8, overlap_tokens: 2 }
+        ChunkConfig {
+            max_tokens: 8,
+            overlap_tokens: 2,
+        }
     }
 
     async fn all(store: &InMemVectors, filter: &[(&str, &str)]) -> Vec<Scored> {
-        let f = Filter(filter.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        let f = Filter(
+            filter
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        );
         store.search(&[1.0; DIMS], 1000, &f).await.unwrap()
     }
 
-    const TEXT: &str = "Eat protein at breakfast.\n\nWalk ten thousand steps.\n\nSleep eight hours each night.";
+    const TEXT: &str =
+        "Eat protein at breakfast.\n\nWalk ten thousand steps.\n\nSleep eight hours each night.";
 
     #[tokio::test]
     async fn ingest_writes_chunks_with_meta() {
         let store = InMemVectors::new(DIMS);
-        let n = ingest(&store, &HashingEmbedder::new(DIMS), &doc("goal:1", "notes.md", TEXT), &small()).await.unwrap();
+        let n = ingest(
+            &store,
+            &HashingEmbedder::new(DIMS),
+            &doc("goal:1", "notes.md", TEXT),
+            &small(),
+        )
+        .await
+        .unwrap();
         assert!(n >= 3);
         let hits = all(&store, &[(META_SCOPE, "goal:1")]).await;
         assert_eq!(hits.len(), n);
@@ -188,8 +230,12 @@ mod tests {
     async fn reingest_is_idempotent() {
         let store = InMemVectors::new(DIMS);
         let e = HashingEmbedder::new(DIMS);
-        let n = ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small()).await.unwrap();
-        ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small()).await.unwrap();
+        let n = ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small())
+            .await
+            .unwrap();
+        ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small())
+            .await
+            .unwrap();
         assert_eq!(all(&store, &[]).await.len(), n);
     }
 
@@ -197,8 +243,12 @@ mod tests {
     async fn same_source_two_scopes_keeps_both() {
         let store = InMemVectors::new(DIMS);
         let e = HashingEmbedder::new(DIMS);
-        let n = ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small()).await.unwrap();
-        ingest(&store, &e, &doc("goal:2", "notes.md", TEXT), &small()).await.unwrap();
+        let n = ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small())
+            .await
+            .unwrap();
+        ingest(&store, &e, &doc("goal:2", "notes.md", TEXT), &small())
+            .await
+            .unwrap();
         assert_eq!(all(&store, &[(META_SCOPE, "goal:1")]).await.len(), n);
         assert_eq!(all(&store, &[(META_SCOPE, "goal:2")]).await.len(), n);
     }
@@ -209,7 +259,9 @@ mod tests {
         let e = HashingEmbedder::new(DIMS);
         let mut theirs = doc("goal:1", "notes.md", TEXT);
         theirs.meta.insert("user".into(), "8".into());
-        let n = ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small()).await.unwrap();
+        let n = ingest(&store, &e, &doc("goal:1", "notes.md", TEXT), &small())
+            .await
+            .unwrap();
         ingest(&store, &e, &theirs, &small()).await.unwrap();
         assert_eq!(all(&store, &[("user", "7")]).await.len(), n);
         assert_eq!(all(&store, &[("user", "8")]).await.len(), n);
@@ -220,18 +272,34 @@ mod tests {
         let store = InMemVectors::new(DIMS);
         let e = HashingEmbedder::new(DIMS);
         for d in [doc(" ", "notes.md", TEXT), doc("goal:1", "", TEXT)] {
-            assert!(matches!(ingest(&store, &e, &d, &small()).await, Err(ContextError::Invalid(_))));
+            assert!(matches!(
+                ingest(&store, &e, &d, &small()).await,
+                Err(ContextError::Invalid(_))
+            ));
         }
         let mut d = doc("goal:1", "notes.md", TEXT);
         d.meta.insert(META_SCOPE.into(), "goal:9".into());
-        assert!(matches!(ingest(&store, &e, &d, &small()).await, Err(ContextError::Invalid(_))));
+        assert!(matches!(
+            ingest(&store, &e, &d, &small()).await,
+            Err(ContextError::Invalid(_))
+        ));
         assert!(all(&store, &[]).await.is_empty());
     }
 
     #[tokio::test]
     async fn empty_text_writes_nothing() {
         let store = InMemVectors::new(DIMS);
-        assert_eq!(ingest(&store, &HashingEmbedder::new(DIMS), &doc("goal:1", "a", "  "), &small()).await.unwrap(), 0);
+        assert_eq!(
+            ingest(
+                &store,
+                &HashingEmbedder::new(DIMS),
+                &doc("goal:1", "a", "  "),
+                &small()
+            )
+            .await
+            .unwrap(),
+            0
+        );
     }
 
     #[test]

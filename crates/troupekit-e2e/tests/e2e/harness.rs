@@ -304,7 +304,7 @@ impl Drop for Row {
 /// Output: a `Row` guard that records the outcome when dropped.
 #[macro_export]
 macro_rules! row {
-    ($id:expr, $test:expr, $mode:expr) => {
+    ($id:expr_2021, $test:expr_2021, $mode:expr_2021) => {
         $crate::harness::Row::new($id, $test, file!(), line!(), $mode)
     };
 }

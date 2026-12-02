@@ -1,11 +1,11 @@
 use crate::agent::Agent;
 use crate::error::KitError;
-use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
+use crate::knowledge::{IngestSettings, Knowledge, ingest_dir};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use troupekit_context::embed::Embedder;
 use troupekit_context::tools::{
-    KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
+    FORGET_FACT, KnowledgeKit, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
 };
 use troupekit_core::message::{ContentPart, Message, Role};

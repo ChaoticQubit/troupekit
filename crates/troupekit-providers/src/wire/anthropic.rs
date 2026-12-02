@@ -1,7 +1,7 @@
-use super::{index_at, position, push_turn, str_at, text_delta, u64_at, Quirks, SchemaMode};
+use super::{Quirks, SchemaMode, index_at, position, push_turn, str_at, text_delta, u64_at};
 use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::decode_error;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::message::{ContentPart, MediaSource, Role};
 use troupekit_core::tool::{HostedTool, ToolSpec};

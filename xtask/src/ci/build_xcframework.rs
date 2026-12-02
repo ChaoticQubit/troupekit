@@ -33,7 +33,7 @@ pub fn main(args: &[String]) -> Result<u8, String> {
                 return code(Err(fail(
                     2,
                     "usage: cargo xtask build-xcframework [--check]",
-                )))
+                )));
             }
         }
     }

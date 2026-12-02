@@ -24,7 +24,10 @@ pub fn main(args: &[String]) -> Result<u8, String> {
 /// the repository directory and the base ref. Output: the paths.
 fn changed_paths(dir: &Path, base: &str) -> Result<Vec<String>, u8> {
     let from = capture(&mut git(dir, &["merge-base", base, "HEAD"]))?;
-    let diff = capture(&mut git(dir, &["diff", "--name-only", "--no-renames", from.trim(), "HEAD"]))?;
+    let diff = capture(&mut git(
+        dir,
+        &["diff", "--name-only", "--no-renames", from.trim(), "HEAD"],
+    ))?;
     Ok(diff
         .lines()
         .filter(|l| !l.is_empty())
@@ -49,8 +52,8 @@ fn docs_only(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::testing::git as tgit;
+    use super::*;
 
     fn paths(list: &[&str]) -> Vec<String> {
         list.iter().map(|p| (*p).to_string()).collect()
@@ -86,14 +89,21 @@ mod tests {
         tgit(repo, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(repo.join("crates/a/src")).unwrap();
         std::fs::create_dir_all(repo.join("website")).unwrap();
-        std::fs::write(repo.join("crates/a/src/lib.rs"), "pub fn a() -> u32 {\n    1\n}\n").unwrap();
+        std::fs::write(
+            repo.join("crates/a/src/lib.rs"),
+            "pub fn a() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
         tgit(repo, &["add", "-A"]);
         tgit(repo, &["commit", "-q", "-m", "chore: root"]);
         tgit(repo, &["checkout", "-q", "-b", "side"]);
         tgit(repo, &["mv", "crates/a/src/lib.rs", "website/lib.rs"]);
         tgit(repo, &["commit", "-q", "-m", "docs: move"]);
         let paths = changed_paths(repo, "main").unwrap();
-        assert!(paths.contains(&"crates/a/src/lib.rs".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&"crates/a/src/lib.rs".to_string()),
+            "{paths:?}"
+        );
         assert!(needs_code(&paths), "{paths:?}");
         tgit(repo, &["checkout", "-q", "-b", "docs", "main"]);
         std::fs::create_dir_all(repo.join("website")).unwrap();

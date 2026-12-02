@@ -10,7 +10,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::CheckpointStore;
 use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, Stop};
-use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
+use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
@@ -208,7 +208,9 @@ impl Runner {
         };
         let before = run.steps();
         let outcome = if run.over_time() {
-            let limit_ms = run.time_limit_ms().expect("only a limited run is over time");
+            let limit_ms = run
+                .time_limit_ms()
+                .expect("only a limited run is over time");
             let _finished = run.stop(Stop::TimeLimit { limit_ms });
             self.step(&mut run).await
         } else {

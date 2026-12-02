@@ -5,15 +5,15 @@ use async_trait::async_trait;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, USER_AGENT};
 #[cfg(feature = "reqwest")]
 use reqwest::redirect::Policy;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(feature = "reqwest")]
 use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
-use troupekit_trace::{content, trace_span, url_for_trace, Trace};
 pub use troupekit_core::http::{
-    media_type, read_limited, Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
-    Method, Transport,
+    Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse, Method, Transport,
+    media_type, read_limited,
 };
+use troupekit_trace::{Trace, content, trace_span, url_for_trace};
 #[cfg(feature = "reqwest")]
 use url::{Host, Url};
 
@@ -539,12 +539,17 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     fn redirect(to: &str) -> String {
-        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
     }
 
     #[cfg(feature = "reqwest")]
     fn ok(mime: &str, body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[cfg(feature = "reqwest")]
@@ -722,10 +727,7 @@ mod trace_tests {
         let mut req = HttpRequest::get("https://user:pw@api.example.com/v1/x?token=sekrit#frag");
         req.headers
             .push(("Authorization".into(), "Bearer sk-hidden".into()));
-        let got = tracer
-            .in_scope(receive(http.as_ref(), req))
-            .await
-            .unwrap();
+        let got = tracer.in_scope(receive(http.as_ref(), req)).await.unwrap();
         drop(tracer);
         assert_eq!(got.status, 200);
         let lines = sink.lines();
@@ -735,12 +737,25 @@ mod trace_tests {
             .expect("one tool.http span");
         assert!(start.contains("\"cat\":\"tools\"") && start.contains("\"name\":\"tool.http\""));
         assert!(start.contains("\"method\":\"GET\""), "{start}");
-        assert!(start.contains("\"url\":\"https://api.example.com\""), "{start}");
+        assert!(
+            start.contains("\"url\":\"https://api.example.com\""),
+            "{start}"
+        );
         assert!(start.contains("\"path\":\"/v1/x\""), "{start}");
         let end = lines.iter().find(|l| l.contains("\"t\":\"end\"")).unwrap();
-        assert!(end.contains("\"status\":200") && end.contains("\"body_bytes\":5"), "{end}");
+        assert!(
+            end.contains("\"status\":200") && end.contains("\"body_bytes\":5"),
+            "{end}"
+        );
         for line in &lines {
-            for needle in ["sekrit", "sk-hidden", "Authorization", "pw@", "frag", "hello"] {
+            for needle in [
+                "sekrit",
+                "sk-hidden",
+                "Authorization",
+                "pw@",
+                "frag",
+                "hello",
+            ] {
                 assert!(!line.contains(needle), "{needle} in {line}");
             }
         }
@@ -767,7 +782,10 @@ mod trace_tests {
             drop(tracer);
             let lines = sink.lines();
             assert!(lines.iter().all(|l| !l.contains("secret-bot")), "{lines:?}");
-            assert!(lines.iter().any(|l| l.contains("\"url\":\"https://")), "{lines:?}");
+            assert!(
+                lines.iter().any(|l| l.contains("\"url\":\"https://")),
+                "{lines:?}"
+            );
         }
         assert_eq!(split_origin("https://h:1/a/b"), ("https://h:1", "/a/b"));
         assert_eq!(split_origin("https://h"), ("https://h", ""));

@@ -1,10 +1,10 @@
-use crate::http::{receive, HttpRequest, Transport};
 #[cfg(feature = "reqwest")]
-use crate::http::{is_public_ip, GuardedHttp, HttpLimits};
+use crate::http::{GuardedHttp, HttpLimits, is_public_ip};
+use crate::http::{HttpRequest, Transport, receive};
 use crate::registry::Toolkit;
 #[cfg(feature = "reqwest")]
 use crate::secrets::SecretSource;
-use crate::text::{fence_capped, html_to_text, MAX_TEXT_CHARS};
+use crate::text::{MAX_TEXT_CHARS, fence_capped, html_to_text};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
 use async_trait::async_trait;
@@ -348,7 +348,7 @@ impl SearchToolkit {
                     return Err(ToolError::Config(format!(
                         "{}: brave needs key_env",
                         inst.name
-                    )))
+                    )));
                 }
                 (Adapter::Searxng, None) => Arc::new(SearxngSearch::new(
                     &inst.name,
@@ -359,7 +359,7 @@ impl SearchToolkit {
                     return Err(ToolError::Config(format!(
                         "{}: searxng takes no key_env",
                         inst.name
-                    )))
+                    )));
                 }
             };
             providers.push(provider);
@@ -414,8 +414,18 @@ impl SearchToolkit {
             move |args: SearchArgs, _ctx: ToolContext| {
                 let kit = kit.clone();
                 async move {
-                    let hits = kit.search(&args.query, usize::from(args.limit.unwrap_or(DEFAULT_LIMIT))).await?;
-                    Ok(ToolOutput::text(fence_capped("web_search", &render(&hits), MAX_TEXT_CHARS, false)))
+                    let hits = kit
+                        .search(
+                            &args.query,
+                            usize::from(args.limit.unwrap_or(DEFAULT_LIMIT)),
+                        )
+                        .await?;
+                    Ok(ToolOutput::text(fence_capped(
+                        "web_search",
+                        &render(&hits),
+                        MAX_TEXT_CHARS,
+                        false,
+                    )))
                 }
             },
         );
@@ -699,9 +709,11 @@ mod tests {
         assert_eq!(kit.skipped(), ["brave"]);
         assert!(format!("{kit:?}").contains("brave"));
         assert_eq!(kit.search("rust", 1).await.unwrap().len(), 1);
-        assert!(fake.requests()[0]
-            .url
-            .starts_with("http://127.0.0.1:8888/search"));
+        assert!(
+            fake.requests()[0]
+                .url
+                .starts_with("http://127.0.0.1:8888/search")
+        );
         assert!(SearchToolkit::from_toml(CATALOG, &secrets, HttpLimits::default()).is_ok());
     }
 
@@ -723,7 +735,13 @@ mod tests {
             "",
             "not toml [",
         ] {
-            assert!(matches!(SearchToolkit::from_toml(bad, &secrets, HttpLimits::default()), Err(ToolError::Config(_))), "{bad:?}");
+            assert!(
+                matches!(
+                    SearchToolkit::from_toml(bad, &secrets, HttpLimits::default()),
+                    Err(ToolError::Config(_))
+                ),
+                "{bad:?}"
+            );
         }
     }
 

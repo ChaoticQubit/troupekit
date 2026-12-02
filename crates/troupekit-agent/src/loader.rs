@@ -1,5 +1,5 @@
 use crate::error::{AgentError, PersonaError};
-use crate::persona::{valid_name, valid_relative_path, Persona};
+use crate::persona::{Persona, valid_name, valid_relative_path};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -194,7 +194,9 @@ mod tests {
     use super::*;
 
     fn persona(name: &str, role: &str) -> String {
-        format!("name = '{name}'\ndisplay_name = 'P'\nrole = '{role}'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fast'\n")
+        format!(
+            "name = '{name}'\ndisplay_name = 'P'\nrole = '{role}'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fast'\n"
+        )
     }
 
     fn mem(label: &str, files: &[(&str, String)]) -> Arc<dyn PersonaSource> {

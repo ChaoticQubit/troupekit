@@ -1,10 +1,10 @@
 use crate::common::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::{Agent, BuiltAgent, KitError};
 use troupekit_agent::EvalFn;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_tools::ToolError;
 
 #[tokio::test]

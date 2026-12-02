@@ -24,19 +24,19 @@ pub mod view;
 pub use category::{Trace, TraceSet};
 pub use error::TraceError;
 pub use redact::url_for_trace;
-pub use sink::{default_trace_path, CallbackSink, JsonlOptions, JsonlSink, MemorySink, TraceSink};
+pub use sink::{CallbackSink, JsonlOptions, JsonlSink, MemorySink, TraceSink, default_trace_path};
 pub use span::Span;
 pub use spec::TraceSpec;
 pub use switch::{enabled, live_categories};
-pub use tracer::{current, point, Ctx, Instrumented, Tracer, TracerBuilder};
-pub use value::{content, Value};
+pub use tracer::{Ctx, Instrumented, Tracer, TracerBuilder, current, point};
+pub use value::{Value, content};
 
 /// Writes one point event: `trace!(Trace::Laws, "law.check", held = true)`.
 /// Field expressions run only when the category is on in the current scope.
 /// Keys are identifiers; values are anything that converts into `Value`.
 #[macro_export]
 macro_rules! trace {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+    ($cat:expr_2021, $name:expr_2021 $(, $key:ident = $value:expr_2021)* $(,)?) => {{
         let cat: $crate::Trace = $cat;
         if $crate::enabled(cat) {
             $crate::point(
@@ -53,7 +53,7 @@ macro_rules! trace {
 /// otherwise the macro returns a disabled `Span`.
 #[macro_export]
 macro_rules! trace_span {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+    ($cat:expr_2021, $name:expr_2021 $(, $key:ident = $value:expr_2021)* $(,)?) => {{
         let cat: $crate::Trace = $cat;
         if $crate::enabled(cat) {
             $crate::Span::open(

@@ -39,7 +39,8 @@ impl SessionSummary {
         let path = path_of(session)?;
         match self.blobs.get(&path).await {
             Ok(bytes) => {
-                let text = String::from_utf8(bytes).map_err(|_| CoreError::Store(format!("corrupt summary at {path}")))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| CoreError::Store(format!("corrupt summary at {path}")))?;
                 Ok(Some(text))
             }
             Err(CoreError::NotFound(_)) => Ok(None),
@@ -71,6 +72,9 @@ mod tests {
         s.set("s1", "second").await.unwrap();
         assert_eq!(s.get("s1").await.unwrap().as_deref(), Some("second"));
         assert_eq!(s.get("s2").await.unwrap(), None);
-        assert!(matches!(s.set(" ", "x").await, Err(ContextError::Invalid(_))));
+        assert!(matches!(
+            s.set(" ", "x").await,
+            Err(ContextError::Invalid(_))
+        ));
     }
 }

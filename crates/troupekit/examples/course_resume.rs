@@ -3,9 +3,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use troupekit::ToolContext;
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
-use troupekit::ToolContext;
 
 const MODE: &str = "COURSE_RESUME_MODE";
 const DIR: &str = "COURSE_RESUME_DIR";

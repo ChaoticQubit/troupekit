@@ -120,9 +120,11 @@ fn path_is_none_for_partial_file() {
 #[test]
 fn model_dir_variable_sets_the_default_folder() {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
+    // FIXME: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
     let cache = ModelCache::default_dir().expect("default");
-    std::env::remove_var("TROUPEKIT_MODEL_DIR");
+    // FIXME: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::remove_var("TROUPEKIT_MODEL_DIR") };
     assert_eq!(cache.dir(), dir.path());
     let _shared: Arc<ModelCache> = Arc::new(cache);
 }
@@ -303,7 +305,7 @@ async fn fetch_refuses_a_redirect_off_https_or_without_end() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = ModelCache::new(dir.path());
     let plain = ScriptedTransport::new(vec![
-        Scripted::body(302, "").with_header("Location", "http://example.org/tiny.gguf")
+        Scripted::body(302, "").with_header("Location", "http://example.org/tiny.gguf"),
     ]);
     let err = cache
         .fetch(&spec_for(BODY), &plain)

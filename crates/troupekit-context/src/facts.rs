@@ -73,7 +73,9 @@ impl FactBook {
     pub async fn put(&self, subject: &str, fact: Fact) -> Result<(), ContextError> {
         check_key(&fact.key)?;
         if !(0.0..=1.0).contains(&fact.confidence) {
-            return Err(ContextError::Invalid("confidence must be within 0.0..=1.0".into()));
+            return Err(ContextError::Invalid(
+                "confidence must be within 0.0..=1.0".into(),
+            ));
         }
         self.append(subject, FactEntry::Set { fact }, None).await
     }
@@ -82,12 +84,20 @@ impl FactBook {
     /// when the log holds `caps.max_log_entries` edits or the subject has
     /// `caps.max_facts` live keys and `fact.key` is not one of them. Both
     /// caps are checked again on every retry. Output: `Ok` when written.
-    pub async fn put_capped(&self, subject: &str, fact: Fact, caps: FactCaps) -> Result<(), ContextError> {
+    pub async fn put_capped(
+        &self,
+        subject: &str,
+        fact: Fact,
+        caps: FactCaps,
+    ) -> Result<(), ContextError> {
         check_key(&fact.key)?;
         if !(0.0..=1.0).contains(&fact.confidence) {
-            return Err(ContextError::Invalid("confidence must be within 0.0..=1.0".into()));
+            return Err(ContextError::Invalid(
+                "confidence must be within 0.0..=1.0".into(),
+            ));
         }
-        self.append(subject, FactEntry::Set { fact }, Some(caps)).await
+        self.append(subject, FactEntry::Set { fact }, Some(caps))
+            .await
     }
 
     /// Hides `key` for `subject` as of `at_ms`, until a newer `put`.
@@ -95,16 +105,41 @@ impl FactBook {
     /// and passes store errors through.
     pub async fn remove(&self, subject: &str, key: &str, at_ms: i64) -> Result<(), ContextError> {
         check_key(key)?;
-        self.append(subject, FactEntry::Remove { key: key.to_string(), at_ms }, None).await
+        self.append(
+            subject,
+            FactEntry::Remove {
+                key: key.to_string(),
+                at_ms,
+            },
+            None,
+        )
+        .await
     }
 
     /// Hides `key` like `remove`, refusing it with `ContextError::Invalid`
     /// when the log holds `max_log_entries` edits, checked again on every
     /// retry. Input: subject, key, time and the cap. Output: `Ok` when written.
-    pub async fn remove_capped(&self, subject: &str, key: &str, at_ms: i64, max_log_entries: usize) -> Result<(), ContextError> {
+    pub async fn remove_capped(
+        &self,
+        subject: &str,
+        key: &str,
+        at_ms: i64,
+        max_log_entries: usize,
+    ) -> Result<(), ContextError> {
         check_key(key)?;
-        let caps = FactCaps { max_facts: usize::MAX, max_log_entries };
-        self.append(subject, FactEntry::Remove { key: key.to_string(), at_ms }, Some(caps)).await
+        let caps = FactCaps {
+            max_facts: usize::MAX,
+            max_log_entries,
+        };
+        self.append(
+            subject,
+            FactEntry::Remove {
+                key: key.to_string(),
+                at_ms,
+            },
+            Some(caps),
+        )
+        .await
     }
 
     /// Lists the current facts of `subject`, sorted by key.
@@ -133,7 +168,12 @@ impl FactBook {
     /// the length just read, after checking `caps` against that same read.
     /// Retries on `CoreError::Conflict` up to `MAX_ATTEMPTS` times in total,
     /// then returns the conflict; other store errors return at once.
-    async fn append(&self, subject: &str, entry: FactEntry, caps: Option<FactCaps>) -> Result<(), ContextError> {
+    async fn append(
+        &self,
+        subject: &str,
+        entry: FactEntry,
+        caps: Option<FactCaps>,
+    ) -> Result<(), ContextError> {
         let name = log_name(subject)?;
         let json = serde_json::to_string(&entry).expect("fact entry serializes");
         for attempt in 1..=MAX_ATTEMPTS {
@@ -142,7 +182,11 @@ impl FactBook {
                 check_caps(&name, &entries, &entry, caps)?;
             }
             let len = entries.len() as u64;
-            match self.log.append(&name, len, vec![Message::text(Role::System, json.clone())]).await {
+            match self
+                .log
+                .append(&name, len, vec![Message::text(Role::System, json.clone())])
+                .await
+            {
                 Ok(_) => return Ok(()),
                 Err(CoreError::Conflict { .. }) if attempt < MAX_ATTEMPTS => continue,
                 Err(e) => return Err(e.into()),
@@ -161,7 +205,10 @@ fn fold(name: &str, messages: &[Message]) -> Result<BTreeMap<String, FactEntry>,
         let entry: FactEntry = serde_json::from_str(&message.text_content())
             .map_err(|e| CoreError::Store(format!("corrupt fact entry in {name}: {e}")))?;
         let (key, at_ms) = entry.key_and_time();
-        if current.get(key).is_none_or(|old| at_ms >= old.key_and_time().1) {
+        if current
+            .get(key)
+            .is_none_or(|old| at_ms >= old.key_and_time().1)
+        {
             current.insert(key.to_string(), entry);
         }
     }
@@ -171,7 +218,12 @@ fn fold(name: &str, messages: &[Message]) -> Result<BTreeMap<String, FactEntry>,
 /// Refuses `entry` when the read log is at `caps.max_log_entries`, or when
 /// it sets a new key while `caps.max_facts` keys are live. Input: the log
 /// name, its read entries, the edit and caps. Output: `Ok` or `Invalid`.
-fn check_caps(name: &str, entries: &[Message], entry: &FactEntry, caps: FactCaps) -> Result<(), ContextError> {
+fn check_caps(
+    name: &str,
+    entries: &[Message],
+    entry: &FactEntry,
+    caps: FactCaps,
+) -> Result<(), ContextError> {
     if entries.len() >= caps.max_log_entries {
         return Err(ContextError::Invalid(format!(
             "fact log holds max_fact_log_entries {} edits; no more fact writes for this subject",
@@ -182,7 +234,9 @@ fn check_caps(name: &str, entries: &[Message], entry: &FactEntry, caps: FactCaps
         return Ok(());
     };
     let current = fold(name, entries)?;
-    let live = current.values().filter(|e| matches!(e, FactEntry::Set { .. }));
+    let live = current
+        .values()
+        .filter(|e| matches!(e, FactEntry::Set { .. }));
     let is_live = |key: &str| matches!(current.get(key), Some(FactEntry::Set { .. }));
     if live.count() >= caps.max_facts && !is_live(&fact.key) {
         return Err(ContextError::Invalid(format!(
@@ -222,7 +276,13 @@ mod tests {
     use troupekit_core::message::Message;
 
     fn fact(key: &str, value: &str, at_ms: i64) -> Fact {
-        Fact { key: key.into(), value: value.into(), source: "chat".into(), at_ms, confidence: 0.9 }
+        Fact {
+            key: key.into(),
+            value: value.into(),
+            source: "chat".into(),
+            at_ms,
+            confidence: 0.9,
+        }
     }
 
     fn book() -> FactBook {
@@ -230,7 +290,10 @@ mod tests {
     }
 
     fn values(facts: &[Fact]) -> Vec<(&str, &str)> {
-        facts.iter().map(|f| (f.key.as_str(), f.value.as_str())).collect()
+        facts
+            .iter()
+            .map(|f| (f.key.as_str(), f.value.as_str()))
+            .collect()
     }
 
     #[tokio::test]
@@ -239,7 +302,10 @@ mod tests {
         b.put("u1", fact("weight", "80", 10)).await.unwrap();
         b.put("u1", fact("weight", "78", 20)).await.unwrap();
         b.put("u1", fact("height", "180", 5)).await.unwrap();
-        assert_eq!(values(&b.list("u1").await.unwrap()), vec![("height", "180"), ("weight", "78")]);
+        assert_eq!(
+            values(&b.list("u1").await.unwrap()),
+            vec![("height", "180"), ("weight", "78")]
+        );
     }
 
     #[tokio::test]
@@ -255,7 +321,10 @@ mod tests {
         let b = book();
         b.put("u1", fact("diet", "vegan", 10)).await.unwrap();
         b.put("u1", fact("diet", "vegetarian", 10)).await.unwrap();
-        assert_eq!(values(&b.list("u1").await.unwrap()), vec![("diet", "vegetarian")]);
+        assert_eq!(
+            values(&b.list("u1").await.unwrap()),
+            vec![("diet", "vegetarian")]
+        );
     }
 
     #[tokio::test]
@@ -280,13 +349,28 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid() {
         let b = book();
-        assert!(matches!(b.put("", fact("k", "v", 1)).await, Err(ContextError::Invalid(_))));
-        assert!(matches!(b.put("u1", fact(" ", "v", 1)).await, Err(ContextError::Invalid(_))));
+        assert!(matches!(
+            b.put("", fact("k", "v", 1)).await,
+            Err(ContextError::Invalid(_))
+        ));
+        assert!(matches!(
+            b.put("u1", fact(" ", "v", 1)).await,
+            Err(ContextError::Invalid(_))
+        ));
         for confidence in [-0.1, 1.5, f32::NAN] {
-            let f = Fact { confidence, ..fact("k", "v", 1) };
-            assert!(matches!(b.put("u1", f).await, Err(ContextError::Invalid(_))));
+            let f = Fact {
+                confidence,
+                ..fact("k", "v", 1)
+            };
+            assert!(matches!(
+                b.put("u1", f).await,
+                Err(ContextError::Invalid(_))
+            ));
         }
-        assert!(matches!(b.remove("u1", "", 1).await, Err(ContextError::Invalid(_))));
+        assert!(matches!(
+            b.remove("u1", "", 1).await,
+            Err(ContextError::Invalid(_))
+        ));
         assert!(matches!(b.list("").await, Err(ContextError::Invalid(_))));
     }
 
@@ -297,10 +381,18 @@ mod tests {
 
     #[async_trait]
     impl MemoryLog for Flaky {
-        async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError> {
+        async fn append(
+            &self,
+            log: &str,
+            expected_len: u64,
+            entries: Vec<Message>,
+        ) -> Result<u64, CoreError> {
             if self.conflicts.load(Ordering::SeqCst) > 0 {
                 self.conflicts.fetch_sub(1, Ordering::SeqCst);
-                return Err(CoreError::Conflict { expected: expected_len, actual: expected_len + 1 });
+                return Err(CoreError::Conflict {
+                    expected: expected_len,
+                    actual: expected_len + 1,
+                });
             }
             self.inner.append(log, expected_len, entries).await
         }
@@ -312,10 +404,19 @@ mod tests {
 
     #[tokio::test]
     async fn retries_on_conflict_then_gives_up() {
-        let b = FactBook::new(Arc::new(Flaky { inner: InMemMemory::default(), conflicts: AtomicUsize::new(2) }));
+        let b = FactBook::new(Arc::new(Flaky {
+            inner: InMemMemory::default(),
+            conflicts: AtomicUsize::new(2),
+        }));
         b.put("u1", fact("diet", "vegan", 10)).await.unwrap();
         assert_eq!(b.list("u1").await.unwrap().len(), 1);
-        let b = FactBook::new(Arc::new(Flaky { inner: InMemMemory::default(), conflicts: AtomicUsize::new(9) }));
-        assert!(matches!(b.put("u1", fact("diet", "vegan", 10)).await, Err(ContextError::Core(CoreError::Conflict { .. }))));
+        let b = FactBook::new(Arc::new(Flaky {
+            inner: InMemMemory::default(),
+            conflicts: AtomicUsize::new(9),
+        }));
+        assert!(matches!(
+            b.put("u1", fact("diet", "vegan", 10)).await,
+            Err(ContextError::Core(CoreError::Conflict { .. }))
+        ));
     }
 }

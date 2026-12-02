@@ -61,7 +61,10 @@ async fn custom_store_keeps_runs_for_resume() {
 }
 
 #[cfg(feature = "sqlite")]
-async fn exhausted_run(path: &std::path::Path, model: std::sync::Arc<troupekit_graph::testing::FnModel>) -> troupekit_core::ids::RunId {
+async fn exhausted_run(
+    path: &std::path::Path,
+    model: std::sync::Arc<troupekit_graph::testing::FnModel>,
+) -> troupekit_core::ids::RunId {
     let err = greeter()
         .model_client(model)
         .retries(1)
@@ -70,7 +73,9 @@ async fn exhausted_run(path: &std::path::Path, model: std::sync::Arc<troupekit_g
         .await
         .unwrap_err();
     match err {
-        troupekit::KitError::Retries { run_id, attempts, .. } => {
+        troupekit::KitError::Retries {
+            run_id, attempts, ..
+        } => {
             assert_eq!(attempts, 1);
             run_id
         }
@@ -94,8 +99,15 @@ async fn resume_keeps_the_retry_budget_of_the_run() {
         .await
         .unwrap();
     let err = again.resume(run_id).await.unwrap_err();
-    assert!(matches!(err, troupekit::KitError::Retries { attempts: 1, .. }), "{err}");
-    assert_eq!(model.calls(), 2, "an exhausted run makes no further model call");
+    assert!(
+        matches!(err, troupekit::KitError::Retries { attempts: 1, .. }),
+        "{err}"
+    );
+    assert_eq!(
+        model.calls(),
+        2,
+        "an exhausted run makes no further model call"
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -103,7 +115,11 @@ async fn resume_keeps_the_retry_budget_of_the_run() {
 async fn resume_refuses_a_run_of_another_agent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runs.db");
-    let run_id = exhausted_run(&path, failing_model(troupekit_core::error::ProviderErrorKind::Server)).await;
+    let run_id = exhausted_run(
+        &path,
+        failing_model(troupekit_core::error::ProviderErrorKind::Server),
+    )
+    .await;
     let other = troupekit::Agent::new("other")
         .instructions("Greet the user.")
         .model("fake/m")
@@ -124,7 +140,10 @@ async fn resume_applies_the_stricter_current_limits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runs.db");
     let model = troupekit_graph::testing::FnModel::new("fake/m", |_req| {
-        Err(troupekit_core::error::ProviderError::new(troupekit_core::error::ProviderErrorKind::Server, "busy"))
+        Err(troupekit_core::error::ProviderError::new(
+            troupekit_core::error::ProviderErrorKind::Server,
+            "busy",
+        ))
     });
     let err = greeter()
         .model_client(std::sync::Arc::new(model))
@@ -137,10 +156,17 @@ async fn resume_applies_the_stricter_current_limits() {
         panic!("expected Retries, got {err}");
     };
     let ledger = std::sync::Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = troupekit_core::event::Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000 };
+    let spent = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 1_000,
+    };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
-        user: Some(troupekit_agent::PeriodLimit { key: "user-1".into(), max_usd_micros: 10 }),
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 10,
+        }),
         ..Default::default()
     };
     let strict = greeter()
@@ -152,7 +178,10 @@ async fn resume_applies_the_stricter_current_limits() {
         .await
         .unwrap();
     let resumed = strict.resume(run_id).await;
-    assert!(matches!(resumed, Err(troupekit::KitError::Paused { .. })), "{resumed:?}");
+    assert!(
+        matches!(resumed, Err(troupekit::KitError::Paused { .. })),
+        "{resumed:?}"
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -222,8 +251,12 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
             .limits(limits.clone())
             .ledger(ledger)
     };
-    let first_store = troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap();
-    let second_store = troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap();
+    let first_store = troupekit_store_sqlite::SqliteStore::open(&path)
+        .await
+        .unwrap();
+    let second_store = troupekit_store_sqlite::SqliteStore::open(&path)
+        .await
+        .unwrap();
     let first = agent(Arc::new(first_store)).build().await.unwrap();
     let second = agent(Arc::new(second_store.clone())).build().await.unwrap();
     let running = first.run("hi");
@@ -243,5 +276,8 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
     assert_eq!(running.await.unwrap(), "paid");
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let spent = second_store.period_total("user:9").await.unwrap();
-    assert!(spent > 0 && spent <= 1_000, "one call billed within its estimate: {spent}");
+    assert!(
+        spent > 0 && spent <= 1_000,
+        "one call billed within its estimate: {spent}"
+    );
 }

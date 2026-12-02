@@ -5,14 +5,14 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use troupekit_agent::persona::{SavedTrace, open_trace};
 use troupekit_agent::{AgentRun, Budget, Limits, RunState, StepOutcome};
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::Checkpoint;
-use troupekit_tools::{fence_untrusted, ToolContext, ToolError};
-use troupekit_agent::persona::{open_trace, SavedTrace};
-use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
+use troupekit_tools::{ToolContext, ToolError, fence_untrusted};
+use troupekit_trace::{Span, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized graph run.
 /// `from_checkpoint` refuses any other, so a deploy never resumes
@@ -50,7 +50,9 @@ pub enum Stop {
 impl Stop {
     fn error(&self) -> String {
         match self {
-            Stop::TimeLimit { limit_ms } => format!("time limit of {limit_ms} ms of active work reached"),
+            Stop::TimeLimit { limit_ms } => {
+                format!("time limit of {limit_ms} ms of active work reached")
+            }
             Stop::Cancelled => "cancelled".into(),
         }
     }
@@ -80,7 +82,9 @@ impl Failure {
             .strip_prefix("error after ")
             .is_some_and(|rest| rest.contains(" retries: "));
         match after_node {
-            Some(rest) if rest.starts_with("failed: ") || rest.starts_with("http: ") => Failure::Tool,
+            Some(rest) if rest.starts_with("failed: ") || rest.starts_with("http: ") => {
+                Failure::Tool
+            }
             _ if retries => Failure::Transient,
             _ => Failure::Final,
         }
@@ -336,7 +340,8 @@ impl GraphRun {
     /// Always false without a limit.
     /// The host checks it before every step.
     pub fn over_time(&self) -> bool {
-        self.time_limit_ms.is_some_and(|limit| self.active_ms >= limit)
+        self.time_limit_ms
+            .is_some_and(|limit| self.active_ms >= limit)
     }
 
     /// Returns why the run was stopped, while it is stopped.
@@ -376,15 +381,23 @@ impl GraphRun {
                 "only a stopped run or one failed on a transient error can be retried".into(),
             ));
         }
-        assert!(matches!(self.status, GraphStatus::Failed { .. }), "a retryable run is failed");
+        assert!(
+            matches!(self.status, GraphStatus::Failed { .. }),
+            "a retryable run is failed"
+        );
         if self.stopped.is_none() && self.failure == Some(Failure::Tool) {
             let step = self.steps;
             let tools: Vec<bool> = self
                 .branches
                 .iter()
-                .map(|b| b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. }))
+                .map(|b| {
+                    b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. })
+                })
                 .collect();
-            assert!(tools.iter().any(|t| *t), "a tool failure leaves its branch at the tool");
+            assert!(
+                tools.iter().any(|t| *t),
+                "a tool failure leaves its branch at the tool"
+            );
             for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
                 if tool {
                     b.call.get_or_insert(CallKey { step, index });
@@ -428,7 +441,9 @@ impl GraphRun {
                     .map_err(|e| bad(format!("node `{}`: {e}", b.node)))?;
             }
         }
-        if let (GraphStatus::Failed { error }, None, None) = (&run.status, &run.stopped, run.failure) {
+        if let (GraphStatus::Failed { error }, None, None) =
+            (&run.status, &run.stopped, run.failure)
+        {
             run.failure = Some(Failure::of_error(error));
         }
         Ok(run)
@@ -581,9 +596,19 @@ impl GraphRun {
         let spent = self.usage().cost_usd_micros;
         let base = self.limits.clone();
         for b in &mut self.branches {
-            if let At::Agent { run, call_cap, run_cap } = &mut b.at {
+            if let At::Agent {
+                run,
+                call_cap,
+                run_cap,
+            } = &mut b.at
+            {
                 let own = run.usage().cost_usd_micros;
-                run.tighten(&node_limits(&base, spent.saturating_sub(own), *call_cap, *run_cap));
+                run.tighten(&node_limits(
+                    &base,
+                    spent.saturating_sub(own),
+                    *call_cap,
+                    *run_cap,
+                ));
             }
         }
     }
@@ -648,7 +673,7 @@ impl GraphRun {
             GraphStatus::Done => return GraphOutcome::Done(self.state.clone()),
             GraphStatus::Failed { error } => return GraphOutcome::Failed(error.clone()),
             GraphStatus::WaitingHuman { reason } | GraphStatus::WaitingBudget { reason } => {
-                return GraphOutcome::Waiting(reason.clone())
+                return GraphOutcome::Waiting(reason.clone());
             }
             GraphStatus::Running => unreachable!("a step never starts inside another"),
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
@@ -713,11 +738,11 @@ impl GraphRun {
     async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
         let mut tried = false;
         for branch in &mut self.branches {
-            if let At::Agent { run, .. } = &mut branch.at {
-                if run.owes() {
-                    let _still_owed = run.settle_owed(io.agent()).await;
-                    tried = true;
-                }
+            if let At::Agent { run, .. } = &mut branch.at
+                && run.owes()
+            {
+                let _still_owed = run.settle_owed(io.agent()).await;
+                tried = true;
             }
         }
         self.owed_tries = if self.owes() {
@@ -1029,13 +1054,25 @@ impl GraphRun {
 /// Input: the node id, its kind name and the run step. Output: the span,
 /// disabled when the `graphs` category is off.
 fn graph_step_span(node: &str, kind: &'static str, step: u64) -> Span {
-    trace_span!(Trace::Graphs, "graph.step", node = node, kind = kind, step = step)
+    trace_span!(
+        Trace::Graphs,
+        "graph.step",
+        node = node,
+        kind = kind,
+        step = step
+    )
 }
 
 /// Writes one `graph.edge` event for the edge taken from `from` to `to`.
 /// Input: both node ids and the edge label, if any. Output: none.
 fn graph_edge(from: &str, to: &str, label: Option<&str>) {
-    trace!(Trace::Graphs, "graph.edge", from = from, to = to, label = label.unwrap_or(""));
+    trace!(
+        Trace::Graphs,
+        "graph.edge",
+        from = from,
+        to = to,
+        label = label.unwrap_or("")
+    );
 }
 
 fn node_limits(
@@ -1087,7 +1124,10 @@ async fn call_tool(
     })?;
     let key = ctx.idempotency_key.clone().expect("for_call sets the key");
     let step = format!("{}/tool", node.id);
-    em.emit(EventBody::StepStarted { step: step.clone(), persona: None });
+    em.emit(EventBody::StepStarted {
+        step: step.clone(),
+        persona: None,
+    });
     em.emit(EventBody::ToolCallStarted {
         call_id: key.clone(),
         name: tool.to_string(),

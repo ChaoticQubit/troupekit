@@ -300,10 +300,10 @@ impl Pdf {
         let mut keys: Vec<&u64> = objs.keys().collect();
         keys.sort();
         for k in keys {
-            if let (head, Some(data)) = &objs[k] {
-                if head.windows(7).any(|w| w == b"/ObjStm") {
-                    packed.extend(Self::unpack(head, data)?);
-                }
+            if let (head, Some(data)) = &objs[k]
+                && head.windows(7).any(|w| w == b"/ObjStm")
+            {
+                packed.extend(Self::unpack(head, data)?);
             }
         }
         for (n, body) in packed {

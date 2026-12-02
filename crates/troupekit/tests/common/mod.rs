@@ -1,16 +1,16 @@
 #![allow(dead_code)]
 
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use troupekit::Troupe;
 use troupekit::agent::{Limits, PersonaLoader, SimpleIo};
 use troupekit::core::clock::Clock;
 use troupekit::core::ids::RunId;
 use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit::host::TickOptions;
-use troupekit::Troupe;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 
 pub const WORKFLOW: &str = r#"

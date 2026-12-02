@@ -36,7 +36,10 @@ pub struct LoadSettings {
 impl Default for LoadSettings {
     fn default() -> Self {
         Self {
-            extensions: EXTENSIONS_DEFAULT.iter().map(|e| (*e).to_string()).collect(),
+            extensions: EXTENSIONS_DEFAULT
+                .iter()
+                .map(|e| (*e).to_string())
+                .collect(),
             max_files: MAX_FILES_DEFAULT,
             max_file_bytes: MAX_FILE_BYTES_DEFAULT,
             max_depth: MAX_DEPTH_DEFAULT,
@@ -56,7 +59,10 @@ impl LoadSettings {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.extensions = extensions.into_iter().map(|e| e.into().to_ascii_lowercase()).collect();
+        self.extensions = extensions
+            .into_iter()
+            .map(|e| e.into().to_ascii_lowercase())
+            .collect();
         self
     }
 
@@ -185,11 +191,16 @@ pub struct Walked {
 /// source and the skip counts, or `ContextError::Invalid` naming the
 /// cap and relative path, or the source on invalid UTF-8 or a read error.
 pub fn walk(dir: &Path, settings: &LoadSettings) -> Result<Walked, ContextError> {
-    let root_meta = fs::metadata(dir).map_err(|e| ContextError::Invalid(format!("cannot read folder: {e}")))?;
+    let root_meta =
+        fs::metadata(dir).map_err(|e| ContextError::Invalid(format!("cannot read folder: {e}")))?;
     if !root_meta.is_dir() {
         return Err(ContextError::Invalid("not a folder".into()));
     }
-    let mut walked = Walked { files: Vec::new(), unsupported: 0, symlinks: 0 };
+    let mut walked = Walked {
+        files: Vec::new(),
+        unsupported: 0,
+        symlinks: 0,
+    };
     let mut pending: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
     let mut entries_seen: usize = 0;
     while let Some((folder, depth)) = pending.pop() {
@@ -200,25 +211,36 @@ pub fn walk(dir: &Path, settings: &LoadSettings) -> Result<Walked, ContextError>
             let path = entry.path();
             entries_seen += 1;
             if entries_seen > settings.max_entries {
-                return Err(invalid(dir, &path, &format!("more than max_entries {} entries", settings.max_entries)));
+                return Err(invalid(
+                    dir,
+                    &path,
+                    &format!("more than max_entries {} entries", settings.max_entries),
+                ));
             }
             if settings.skip_hidden && entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let file_type = entry.file_type().map_err(|e| invalid(dir, &path, &e.to_string()))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| invalid(dir, &path, &e.to_string()))?;
             let (is_dir, is_file) = if file_type.is_symlink() {
                 if !settings.follow_symlinks {
                     walked.symlinks += 1;
                     continue;
                 }
-                let target = fs::metadata(&path).map_err(|e| invalid(dir, &path, &e.to_string()))?;
+                let target =
+                    fs::metadata(&path).map_err(|e| invalid(dir, &path, &e.to_string()))?;
                 (target.is_dir(), target.is_file())
             } else {
                 (file_type.is_dir(), file_type.is_file())
             };
             if is_dir {
                 if depth + 1 > settings.max_depth {
-                    return Err(invalid(dir, &path, &format!("folder deeper than max_depth {}", settings.max_depth)));
+                    return Err(invalid(
+                        dir,
+                        &path,
+                        &format!("folder deeper than max_depth {}", settings.max_depth),
+                    ));
                 }
                 pending.push((path, depth + 1));
                 continue;
@@ -228,15 +250,28 @@ pub fn walk(dir: &Path, settings: &LoadSettings) -> Result<Walked, ContextError>
                 continue;
             };
             if walked.files.len() == settings.max_files {
-                return Err(invalid(dir, &path, &format!("more than max_files {} files", settings.max_files)));
+                return Err(invalid(
+                    dir,
+                    &path,
+                    &format!("more than max_files {} files", settings.max_files),
+                ));
             }
             walked.files.push(load_file(dir, &path, &ext, settings)?);
         }
     }
     walked.files.sort_by(|a, b| a.source.cmp(&b.source));
-    assert!(walked.files.len() <= settings.max_files, "loaded past max_files");
-    assert!(entries_seen <= settings.max_entries, "visited past max_entries");
-    assert!(walked.files.windows(2).all(|w| w[0].source < w[1].source), "sources not unique and sorted");
+    assert!(
+        walked.files.len() <= settings.max_files,
+        "loaded past max_files"
+    );
+    assert!(
+        entries_seen <= settings.max_entries,
+        "visited past max_entries"
+    );
+    assert!(
+        walked.files.windows(2).all(|w| w[0].source < w[1].source),
+        "sources not unique and sorted"
+    );
     Ok(walked)
 }
 
@@ -252,10 +287,20 @@ fn extension(path: &Path, settings: &LoadSettings) -> Option<String> {
 /// Reads one file under the byte cap and turns it into plain text.
 /// Input: the walk root, the file, its extension and the settings.
 /// Output: the loaded file, or `Invalid` naming the source.
-fn load_file(root: &Path, path: &Path, ext: &str, settings: &LoadSettings) -> Result<LoadedFile, ContextError> {
+fn load_file(
+    root: &Path,
+    path: &Path,
+    ext: &str,
+    settings: &LoadSettings,
+) -> Result<LoadedFile, ContextError> {
     let source = source_of(root, path)?;
     let fail = |why: String| ContextError::Invalid(format!("{source}: {why}"));
-    let checked = if settings.follow_symlinks { fs::metadata(path) } else { fs::symlink_metadata(path) }.map_err(|e| fail(e.to_string()))?;
+    let checked = if settings.follow_symlinks {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .map_err(|e| fail(e.to_string()))?;
     if !checked.is_file() {
         return Err(fail("not a regular file".into()));
     }
@@ -265,12 +310,20 @@ fn load_file(root: &Path, path: &Path, ext: &str, settings: &LoadSettings) -> Re
     }
     let size = opened.len();
     if size > settings.max_file_bytes {
-        return Err(fail(format!("{size} bytes, over max_file_bytes {}", settings.max_file_bytes)));
+        return Err(fail(format!(
+            "{size} bytes, over max_file_bytes {}",
+            settings.max_file_bytes
+        )));
     }
     let mut bytes = Vec::new();
-    file.take(settings.max_file_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| fail(e.to_string()))?;
+    file.take(settings.max_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| fail(e.to_string()))?;
     if bytes.len() as u64 > settings.max_file_bytes {
-        return Err(fail(format!("grew over max_file_bytes {} while read", settings.max_file_bytes)));
+        return Err(fail(format!(
+            "grew over max_file_bytes {} while read",
+            settings.max_file_bytes
+        )));
     }
     let raw = String::from_utf8(bytes).map_err(|_| fail("not valid UTF-8".into()))?;
     let text = if HTML_EXTENSIONS.contains(&ext) {
@@ -282,20 +335,41 @@ fn load_file(root: &Path, path: &Path, ext: &str, settings: &LoadSettings) -> Re
     };
     let content_hash = format!("{:016x}", stable_hash(&[&text]));
     assert_eq!(content_hash.len(), 16, "hash is 16 hex chars");
-    Ok(LoadedFile { source, text, content_hash })
+    Ok(LoadedFile {
+        source,
+        text,
+        content_hash,
+    })
 }
 
 /// `O_NONBLOCK` of the targets std builds for, since this crate has no
 /// `libc` edge: 4 on the BSD family, 0o4000 on Linux and Android. On any
 /// other target it is 0, and a FIFO swapped in after the check can block.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
 const O_NONBLOCK: i32 = 0x0004;
 /// `O_NONBLOCK` on Linux and Android for every architecture except the
 /// MIPS, SPARC, Alpha and PA-RISC families, which number it differently.
 /// Opening a FIFO with it returns at once instead of waiting for a writer.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "s390x", target_arch = "loongarch64")
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
 ))]
 const O_NONBLOCK: i32 = 0o4000;
 /// No known `O_NONBLOCK` value for this target, so open stays blocking.
@@ -303,10 +377,27 @@ const O_NONBLOCK: i32 = 0o4000;
 /// Listed in the eng-log as a known gap.
 #[cfg(all(
     unix,
-    not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")),
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )),
     not(all(
         any(target_os = "linux", target_os = "android"),
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "s390x", target_arch = "loongarch64")
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
     ))
 ))]
 const O_NONBLOCK: i32 = 0;
@@ -327,7 +418,10 @@ fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, fs::Metadata), S
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
     #[cfg(windows)]
     if !follow {
-        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        );
     }
     #[cfg(not(windows))]
     let _ = follow;
@@ -361,7 +455,10 @@ fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
 /// that is `---`. Input: the file text. Output: the text after the
 /// closing line, or the whole text when no closed block opens it.
 fn strip_front_matter(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
         return text;
     };
     let mut offset = 0;
@@ -378,13 +475,17 @@ fn strip_front_matter(text: &str) -> &str {
 /// Input: the walk root and a path inside it. Output: the relative
 /// source, or `Invalid` for a name that is not UTF-8.
 fn source_of(root: &Path, path: &Path) -> Result<String, ContextError> {
-    let relative = path.strip_prefix(root).expect("walked path is under the root");
+    let relative = path
+        .strip_prefix(root)
+        .expect("walked path is under the root");
     let mut parts = Vec::new();
     for component in relative.components() {
         let Component::Normal(name) = component else {
             unreachable!("read_dir yields plain names only");
         };
-        let name = name.to_str().ok_or_else(|| ContextError::Invalid(format!("{}: name is not UTF-8", relative.to_string_lossy())))?;
+        let name = name.to_str().ok_or_else(|| {
+            ContextError::Invalid(format!("{}: name is not UTF-8", relative.to_string_lossy()))
+        })?;
         parts.push(name);
     }
     assert!(!parts.is_empty(), "a file has a name");
@@ -395,8 +496,14 @@ fn source_of(root: &Path, path: &Path) -> Result<String, ContextError> {
 /// Input: the root, the entry and the reason.
 /// Output: `Invalid` with the path and the reason.
 fn invalid(root: &Path, path: &Path, why: &str) -> ContextError {
-    let shown = path.strip_prefix(root).map_or_else(|_| String::from("."), |p| p.to_string_lossy().into_owned());
-    let shown = if shown.is_empty() { String::from(".") } else { shown };
+    let shown = path
+        .strip_prefix(root)
+        .map_or_else(|_| String::from("."), |p| p.to_string_lossy().into_owned());
+    let shown = if shown.is_empty() {
+        String::from(".")
+    } else {
+        shown
+    };
     ContextError::Invalid(format!("{shown}: {why}"))
 }
 
@@ -413,18 +520,39 @@ mod tests {
         target_os = "dragonfly",
         all(
             any(target_os = "linux", target_os = "android"),
-            any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm", target_arch = "aarch64", target_arch = "riscv64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "s390x", target_arch = "loongarch64")
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
         )
     ))]
     #[test]
     fn open_regular_refuses_a_fifo_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("swapped.txt");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(open_regular(&fifo, false).map(|_| ())).unwrap());
-        let result = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("open blocked on a FIFO");
-        assert!(matches!(result, Err(ref why) if why.contains("not a regular file")), "{result:?}");
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("open blocked on a FIFO");
+        assert!(
+            matches!(result, Err(ref why) if why.contains("not a regular file")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -445,7 +573,10 @@ mod tests {
         let link = dir.path().join("link.txt");
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
         let result = open_regular(&link, false).map(|_| ());
-        assert!(matches!(result, Err(ref why) if why.contains("not a regular file")), "{result:?}");
+        assert!(
+            matches!(result, Err(ref why) if why.contains("not a regular file")),
+            "{result:?}"
+        );
         let (_, opened) = open_regular(&link, true).unwrap();
         assert_eq!(opened.len(), 4);
     }
@@ -455,6 +586,9 @@ mod tests {
         assert_eq!(strip_front_matter("---\ntitle: a\n---\nbody"), "body");
         assert_eq!(strip_front_matter("---\r\ntitle: a\r\n---\r\nbody"), "body");
         assert_eq!(strip_front_matter("---\nno close"), "---\nno close");
-        assert_eq!(strip_front_matter("body\n---\nx\n---\n"), "body\n---\nx\n---\n");
+        assert_eq!(
+            strip_front_matter("body\n---\nx\n---\n"),
+            "body\n---\nx\n---\n"
+        );
     }
 }

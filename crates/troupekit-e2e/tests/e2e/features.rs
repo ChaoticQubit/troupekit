@@ -1,14 +1,14 @@
-use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, nonce};
 use crate::row;
 use serde::Deserialize;
 use std::io::BufReader;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::agent::VecSink;
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
-use troupekit::trace::view::{read_jsonl, render_html, render_terminal, TermOptions, ViewLimits};
 use troupekit::trace::MemorySink;
+use troupekit::trace::view::{TermOptions, ViewLimits, read_jsonl, render_html, render_terminal};
 
 static CLOSURE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -277,9 +277,10 @@ async fn custom_storage_and_catalog_run_the_agent() {
     let store = troupekit::SqliteStore::open(dir.path().join("own.db"))
         .await
         .expect("open my own store");
-    let catalog =
-        troupekit::providers::Catalog::load(include_str!("../../../troupekit-providers/catalog/providers.toml"))
-            .expect("my catalog");
+    let catalog = troupekit::providers::Catalog::load(include_str!(
+        "../../../troupekit-providers/catalog/providers.toml"
+    ))
+    .expect("my catalog");
     let price = catalog.price(ANTHROPIC.model).expect("a priced model");
     let (built, run_id) = spend
         .cap(

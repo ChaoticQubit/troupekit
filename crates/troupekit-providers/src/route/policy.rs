@@ -368,7 +368,7 @@ impl RoutePolicy {
                     return Err(invalid(
                         &format!("target.{}.context_tokens", t.id),
                         format!("{n} is out of range 1 to {MAX_CONTEXT_TOKENS}"),
-                    ))
+                    ));
                 }
             };
             targets.push(RouteTarget {
@@ -377,10 +377,10 @@ impl RoutePolicy {
                 context_tokens,
             });
         }
-        if let Some(d) = &raw.default {
-            if !ids.contains(d) {
-                return Err(invalid("default", format!("names no target: {d}")));
-            }
+        if let Some(d) = &raw.default
+            && !ids.contains(d)
+        {
+            return Err(invalid("default", format!("names no target: {d}")));
         }
         let mut order = Vec::with_capacity(targets.len());
         for id in raw.order {
@@ -410,7 +410,7 @@ impl RoutePolicy {
                 return Err(invalid(
                     "budget.cloud_usd_per_day",
                     format!("{usd} is out of range 0 to {MAX_CLOUD_USD_PER_DAY}"),
-                ))
+                ));
             }
         };
         let min_battery_percent = match raw.device.min_battery_percent {
@@ -463,7 +463,7 @@ impl RoutePolicy {
                 return Err(invalid(
                     "network.retry_online_after_ms",
                     format!("{n} is out of range 1 to {MAX_RETRY_ONLINE_AFTER_MS}"),
-                ))
+                ));
             }
         };
         Ok(NetworkPolicy {

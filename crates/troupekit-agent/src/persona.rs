@@ -1,4 +1,4 @@
-use crate::dsl::{parse_call, Call};
+use crate::dsl::{Call, parse_call};
 use crate::error::PersonaError;
 use crate::schema::compile_output;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_providers::model::valid_model_id;
 use troupekit_tools::valid_tool_name;
-use troupekit_trace::{default_trace_path, JsonlOptions, JsonlSink, TraceSpec, Tracer};
+use troupekit_trace::{JsonlOptions, JsonlSink, TraceSpec, Tracer, default_trace_path};
 
 /// Model calls a run may make when the persona sets no `max_turns`.
 /// Counts every agent model call, the repair call included;
@@ -116,23 +116,23 @@ impl Persona {
                 return Err(err(
                     "instructions",
                     "set instructions or instructions_file, not both".into(),
-                ))
+                ));
             }
             (None, None) => {
                 return Err(err(
                     "instructions",
                     "set instructions or instructions_file".into(),
-                ))
+                ));
             }
             (Some(text), None) if text.trim().is_empty() => {
-                return Err(err("instructions", "must not be blank".into()))
+                return Err(err("instructions", "must not be blank".into()));
             }
             (Some(text), None) => text,
             (None, Some(path)) if !valid_relative_path(path) => {
                 return Err(err(
                     "instructions_file",
                     format!("`{path}` must be a relative path of [A-Za-z0-9_./-] without `..`"),
-                ))
+                ));
             }
             (None, Some(_)) => String::new(),
         };
@@ -308,7 +308,7 @@ pub fn trace_keys(
             return Err((
                 "trace",
                 "must be true, false, a category name or a list of names".into(),
-            ))
+            ));
         }
     };
     let mut spec = TraceSpec::parse_value(names).map_err(|e| ("trace", e.to_string()))?;
@@ -373,9 +373,9 @@ impl SavedTrace {
     pub fn check_loaded(&self) -> Result<(), String> {
         self.spec()?;
         match &self.file {
-            Some(path) if !valid_relative_path(path) => {
-                Err(format!("trace file `{path}` must be a relative path without `..`"))
-            }
+            Some(path) if !valid_relative_path(path) => Err(format!(
+                "trace file `{path}` must be a relative path without `..`"
+            )),
             _ => Ok(()),
         }
     }
@@ -702,7 +702,9 @@ actions = "list<{name, minutes: int}>"
     }
 
     fn traced(keys: &str) -> String {
-        format!("name = 'coach'\ndisplay_name = 'C'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fast'\n{keys}")
+        format!(
+            "name = 'coach'\ndisplay_name = 'C'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fast'\n{keys}"
+        )
     }
 
     #[test]
@@ -774,7 +776,13 @@ actions = "list<{name, minutes: int}>"
 
     #[test]
     fn trace_file_must_be_a_jsonl_file() {
-        for path in [".env", "agent.db", ".git/config", "Cargo.toml", "traces/run.json"] {
+        for path in [
+            ".env",
+            "agent.db",
+            ".git/config",
+            "Cargo.toml",
+            "traces/run.json",
+        ] {
             let keys = format!("trace = true\ntrace_file = '{path}'\n");
             let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
             assert_eq!(err.field, "trace_file", "{path}");

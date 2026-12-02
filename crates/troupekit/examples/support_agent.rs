@@ -24,7 +24,11 @@ const SESSION: &str = "demo-session";
 /// Builds the embedder named by `selector`: `hashing:<dims>` offline, or
 /// a catalog `vendor/model` embedding row over the network with `key`.
 /// Input: catalog, selector and key. Output: the embedder or the error.
-fn embedder(catalog: &Catalog, selector: &str, key: Option<Secret>) -> agent::Outcome<Arc<dyn Embedder>> {
+fn embedder(
+    catalog: &Catalog,
+    selector: &str,
+    key: Option<Secret>,
+) -> agent::Outcome<Arc<dyn Embedder>> {
     let Some(dims) = selector.strip_prefix("hashing:") else {
         return Ok(Arc::new(catalog.embedder(selector, key)?));
     };
@@ -32,7 +36,9 @@ fn embedder(catalog: &Catalog, selector: &str, key: Option<Secret>) -> agent::Ou
         .parse::<usize>()
         .ok()
         .filter(|d| (1..=65_536).contains(d))
-        .ok_or_else(|| format!("TROUPEKIT_EMBEDDER hashing:<dims> needs dims 1 to 65536, got {selector}"))?;
+        .ok_or_else(|| {
+            format!("TROUPEKIT_EMBEDDER hashing:<dims> needs dims 1 to 65536, got {selector}")
+        })?;
     Ok(Arc::new(HashingEmbedder::new(dims)))
 }
 
@@ -50,19 +56,33 @@ async fn run() -> agent::Outcome<()> {
     if question.trim().is_empty() {
         return Err("usage: support_agent <question>".into());
     }
-    let selector = std::env::var("TROUPEKIT_MODEL").map_err(|_| "set TROUPEKIT_MODEL to vendor/model")?;
+    let selector =
+        std::env::var("TROUPEKIT_MODEL").map_err(|_| "set TROUPEKIT_MODEL to vendor/model")?;
     let key = env_key("TROUPEKIT_API_KEY")?;
     let catalog = Catalog::load(CATALOG)?;
     let embed_key = env_key("TROUPEKIT_EMBEDDER_KEY")?.or_else(|| key.clone());
-    let embedder = embedder(&catalog, &std::env::var("TROUPEKIT_EMBEDDER").unwrap_or_else(|_| EMBEDDER_DEFAULT.to_string()), embed_key)?;
+    let embedder = embedder(
+        &catalog,
+        &std::env::var("TROUPEKIT_EMBEDDER").unwrap_or_else(|_| EMBEDDER_DEFAULT.to_string()),
+        embed_key,
+    )?;
     let price = catalog.price(&selector)?;
     let model = Arc::from(catalog.connect(&selector, key)?);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/support");
-    let db = std::env::var_os("TROUPEKIT_DB").map_or_else(|| std::env::temp_dir().join("troupekit-support.db"), PathBuf::from);
+    let db = std::env::var_os("TROUPEKIT_DB").map_or_else(
+        || std::env::temp_dir().join("troupekit-support.db"),
+        PathBuf::from,
+    );
     let (store, vectors, report) = agent::open(&db, &root.join("docs"), embedder.as_ref()).await?;
-    eprintln!("ingested: {} added, {} replaced, {} unchanged", report.added, report.replaced, report.skipped);
+    eprintln!(
+        "ingested: {} added, {} replaced, {} unchanged",
+        report.added, report.replaced, report.skipped
+    );
     let kit = agent::kit(&store, &vectors, embedder, USER, SESSION)?;
-    println!("{}", agent::answer(&store, &kit, &selector, model, price, &question).await?);
+    println!(
+        "{}",
+        agent::answer(&store, &kit, &selector, model, price, &question).await?
+    );
     Ok(())
 }
 

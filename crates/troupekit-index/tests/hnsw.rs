@@ -1,9 +1,14 @@
-use troupekit_index::{new_index, HnswParams, IndexKind, Quantization, VectorIndex};
+use troupekit_index::{HnswParams, IndexKind, Quantization, VectorIndex, new_index};
 
-use crate::contract::{brute, clustered, contract, recall_at_10, Rng};
+use crate::contract::{Rng, brute, clustered, contract, recall_at_10};
 
 fn hnsw(dims: usize) -> Box<dyn VectorIndex> {
-    new_index(&IndexKind::Hnsw(HnswParams::default()), dims, Quantization::F32).expect("hnsw index")
+    new_index(
+        &IndexKind::Hnsw(HnswParams::default()),
+        dims,
+        Quantization::F32,
+    )
+    .expect("hnsw index")
 }
 
 fn hnsw_with(dims: usize, params: HnswParams) -> Box<dyn VectorIndex> {
@@ -46,7 +51,10 @@ fn same_seed_same_results() {
         b.insert(i as u64, v).unwrap();
     }
     for q in queries {
-        assert_eq!(a.search(q, 10, None).unwrap(), b.search(q, 10, None).unwrap());
+        assert_eq!(
+            a.search(q, 10, None).unwrap(),
+            b.search(q, 10, None).unwrap()
+        );
     }
 }
 
@@ -59,7 +67,12 @@ fn links_never_exceed_m_and_2m() {
     for (i, v) in data.iter().enumerate() {
         index.insert(i as u64, v).unwrap();
         if i % 7 == 0 {
-            index.insert(rng.next_u64() % (i as u64 + 1), &data[(rng.next_u64() % 3_000) as usize]).unwrap();
+            index
+                .insert(
+                    rng.next_u64() % (i as u64 + 1),
+                    &data[(rng.next_u64() % 3_000) as usize],
+                )
+                .unwrap();
         }
         if i % 11 == 0 {
             index.remove(rng.next_u64() % (i as u64 + 1));
@@ -67,7 +80,10 @@ fn links_never_exceed_m_and_2m() {
     }
     let vectors = index.len() * 16 * 4;
     let link_bytes = index.heap_bytes() - vectors;
-    assert!(link_bytes <= 3_000 * (2 * m + 16 * m) * 4, "link bytes {link_bytes}");
+    assert!(
+        link_bytes <= 3_000 * (2 * m + 16 * m) * 4,
+        "link bytes {link_bytes}"
+    );
 }
 
 #[test]
@@ -83,10 +99,16 @@ fn filtered_search_returns_only_allowed() {
         assert!(got.iter().all(|n| n.id % 5 == 0));
         assert_eq!(got.len(), 10);
         let want = oracle.search(q, 10, Some(&allow)).unwrap();
-        found += got.iter().filter(|n| want.iter().any(|w| w.id == n.id)).count();
+        found += got
+            .iter()
+            .filter(|n| want.iter().any(|w| w.id == n.id))
+            .count();
     }
     let queries = data.iter().step_by(97).count();
-    assert!(found as f64 / (queries * 10) as f64 >= 0.9, "filtered recall {found}");
+    assert!(
+        found as f64 / (queries * 10) as f64 >= 0.9,
+        "filtered recall {found}"
+    );
 }
 
 #[test]
@@ -98,7 +120,9 @@ fn filter_matching_one_node_still_finds_it() {
     }
     for target in [0u64, 777, 1_999] {
         let only = move |id: u64| id == target;
-        let got = index.search(&data[((target + 1000) % 2000) as usize], 10, Some(&only)).unwrap();
+        let got = index
+            .search(&data[((target + 1000) % 2000) as usize], 10, Some(&only))
+            .unwrap();
         assert_eq!(got.len(), 1, "target {target}");
         assert_eq!(got[0].id, target);
     }
@@ -135,7 +159,10 @@ fn rebuild_after_deleted_fraction_keeps_recall() {
         assert!(oracle.remove(id));
     }
     assert_eq!(index.len(), 2_400);
-    assert!(index.heap_bytes() < bytes_before, "removal must free vector memory");
+    assert!(
+        index.heap_bytes() < bytes_before,
+        "removal must free vector memory"
+    );
     let recall = recall_at_10(index.as_ref(), oracle.as_ref(), queries);
     assert!(recall >= 0.95, "recall@10 after rebuild {recall}");
 }
@@ -169,7 +196,10 @@ fn hnsw_params_out_of_range_are_invalid() {
         HnswParams::default().with_max_deleted_fraction(0.0),
         HnswParams::default().with_max_deleted_fraction(f32::NAN),
     ] {
-        assert!(matches!(new_index(&IndexKind::Hnsw(p), 4, Quantization::F32), Err(troupekit_index::IndexError::Invalid(_))));
+        assert!(matches!(
+            new_index(&IndexKind::Hnsw(p), 4, Quantization::F32),
+            Err(troupekit_index::IndexError::Invalid(_))
+        ));
     }
 }
 
@@ -221,6 +251,12 @@ fn hard_data_recall_rises_with_ef_search() {
         }
         recalls.push(recall_at_10(index.as_ref(), oracle.as_ref(), queries));
     }
-    assert!(recalls[1] > recalls[0], "recall must rise with ef_search: {recalls:?}");
-    assert!(recalls[1] >= 0.95, "a connected graph reaches 0.95 with a wide beam: {recalls:?}");
+    assert!(
+        recalls[1] > recalls[0],
+        "recall must rise with ef_search: {recalls:?}"
+    );
+    assert!(
+        recalls[1] >= 0.95,
+        "a connected graph reaches 0.95 with a wide beam: {recalls:?}"
+    );
 }

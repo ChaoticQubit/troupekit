@@ -6,10 +6,10 @@ use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, MediaSource};
-use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
+use troupekit_providers::model::{Endpoint, HttpModel, MAX_REPLY_BYTES, Model, valid_model_id};
 use troupekit_providers::request::{CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
-use troupekit_providers::wire::{anthropic, AuthStyle, Protocol, Quirks};
+use troupekit_providers::wire::{AuthStyle, Protocol, Quirks, anthropic};
 
 fn endpoint(protocol: Protocol, auth: AuthStyle) -> Endpoint {
     Endpoint {
@@ -109,14 +109,16 @@ fn rejects_unsafe_model_ids() {
         assert!(valid_model_id(good), "{good}");
     }
     let transport = Arc::new(ScriptedTransport::default());
-    assert!(HttpModel::new(
-        "v/x",
-        "a b",
-        endpoint(Protocol::OpenAi, AuthStyle::Bearer),
-        None,
-        transport
-    )
-    .is_err());
+    assert!(
+        HttpModel::new(
+            "v/x",
+            "a b",
+            endpoint(Protocol::OpenAi, AuthStyle::Bearer),
+            None,
+            transport
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -199,10 +201,19 @@ async fn maps_error_statuses_bodies_and_transport_failures() {
 
 #[tokio::test]
 async fn stream_maps_statuses_and_truncation() {
-    let (model, _) = scripted_model(Protocol::Anthropic, vec![
-        Scripted::body(401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#),
-        Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n", 4),
-    ]);
+    let (model, _) = scripted_model(
+        Protocol::Anthropic,
+        vec![
+            Scripted::body(
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            ),
+            Scripted::chunked(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+                4,
+            ),
+        ],
+    );
     let req = CompletionRequest::user("hi", 10);
     let mut sink = |_: &Delta| {};
     let err = model.stream(&req, &mut sink).await.unwrap_err();
@@ -218,10 +229,16 @@ async fn stream_maps_statuses_and_truncation() {
 
 #[tokio::test]
 async fn a_failed_call_keeps_the_usage_it_reported() {
-    let (model, _) = scripted_model(Protocol::Anthropic, vec![
-        Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n", 4),
-        Scripted::body(503, "upstream down"),
-    ]);
+    let (model, _) = scripted_model(
+        Protocol::Anthropic,
+        vec![
+            Scripted::chunked(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+                4,
+            ),
+            Scripted::body(503, "upstream down"),
+        ],
+    );
     let req = CompletionRequest::user("hi", 10);
     let failed = model
         .stream_billed(&req, &mut |_: &Delta| {})
@@ -251,7 +268,10 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
     );
     let failed = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(failed.error.kind, ProviderErrorKind::Decode);
-    assert_eq!((failed.usage.input_tokens, failed.usage.output_tokens), (7, 3));
+    assert_eq!(
+        (failed.usage.input_tokens, failed.usage.output_tokens),
+        (7, 3)
+    );
     assert_eq!(
         model.complete(&req).await.unwrap_err(),
         failed.error,
@@ -277,13 +297,23 @@ async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
     );
     let truncated = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(truncated.error.kind, ProviderErrorKind::Decode);
-    assert_eq!(truncated.usage, bound, "a truncated body was billed nothing");
+    assert_eq!(
+        truncated.usage, bound,
+        "a truncated body was billed nothing"
+    );
     let oversized = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(oversized.error.kind, ProviderErrorKind::Decode);
-    assert_eq!(oversized.usage, bound, "a body over the size cap was billed nothing");
+    assert_eq!(
+        oversized.usage, bound,
+        "a body over the size cap was billed nothing"
+    );
     let refused = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(refused.error.kind, ProviderErrorKind::Server);
-    assert_eq!(refused.usage, Usage::default(), "a refused call is never billed");
+    assert_eq!(
+        refused.usage,
+        Usage::default(),
+        "a refused call is never billed"
+    );
 
     let cut_mid_text = concat!(
         "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}],\"usage\":null}\n\n",
@@ -295,7 +325,10 @@ async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
         .await
         .unwrap_err();
     assert_eq!(cut.error.kind, ProviderErrorKind::Network);
-    assert_eq!(cut.usage, bound, "a stream cut mid-reply was billed nothing");
+    assert_eq!(
+        cut.usage, bound,
+        "a stream cut mid-reply was billed nothing"
+    );
 }
 
 #[tokio::test]
@@ -374,10 +407,16 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
         "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
     );
-    let (model, _) = scripted_model(Protocol::Anthropic, vec![
-        Scripted::chunked(overloaded, 16),
-        Scripted::body(200, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
-    ]);
+    let (model, _) = scripted_model(
+        Protocol::Anthropic,
+        vec![
+            Scripted::chunked(overloaded, 16),
+            Scripted::body(
+                200,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            ),
+        ],
+    );
     let req = CompletionRequest::user("hi", 10);
     let streamed = model
         .stream_billed(&req, &mut |_: &Delta| {})

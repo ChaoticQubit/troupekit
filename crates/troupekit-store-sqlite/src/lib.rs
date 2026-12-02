@@ -589,11 +589,13 @@ mod tests {
                 "{err:?}"
             );
         }
-        assert!(SqliteStore::builder(&path)
-            .max_blob_bytes(1_000_000_000)
-            .open()
-            .await
-            .is_ok());
+        assert!(
+            SqliteStore::builder(&path)
+                .max_blob_bytes(1_000_000_000)
+                .open()
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

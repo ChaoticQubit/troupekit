@@ -204,7 +204,9 @@ async fn history_above_the_setting_is_rejected() {
 #[tokio::test]
 async fn history_above_the_byte_setting_is_rejected() {
     let t = temp();
-    let one = serde_json::to_vec(&cp(RunId::new(), 0).state).unwrap().len() as u64;
+    let one = serde_json::to_vec(&cp(RunId::new(), 0).state)
+        .unwrap()
+        .len() as u64;
     let s = t.with(|b| b.max_history_bytes(2 * one + 1)).await;
     let run = RunId::new();
     save_steps(&s, run, 0..=2).await;
@@ -322,7 +324,13 @@ async fn append_reads_the_length_from_the_last_index() {
     assert_eq!(m.append("gap", 5, more).await.unwrap(), 6);
     let err = m.append("gap", 2, Vec::new()).await.unwrap_err();
     assert!(
-        matches!(err, CoreError::Conflict { expected: 2, actual: 6 }),
+        matches!(
+            err,
+            CoreError::Conflict {
+                expected: 2,
+                actual: 6
+            }
+        ),
         "{err:?}"
     );
 }
@@ -691,7 +699,7 @@ async fn blocking_store_call_keeps_parent_span() {
     use std::sync::Arc;
     use troupekit_core::store::{Filter, VectorRecord, VectorStore};
     use troupekit_store_sqlite::VectorSettings;
-    use troupekit_trace::{trace_span, MemorySink, Trace, Tracer};
+    use troupekit_trace::{MemorySink, Trace, Tracer, trace_span};
     let t = temp();
     let s = t.open().await;
     let vectors = s.vectors("docs", VectorSettings::new(4)).await.unwrap();
@@ -751,10 +759,17 @@ async fn two_handles_cannot_both_hold_the_last_room() {
     };
     assert_eq!(second.hold(&caps, 100).await.unwrap(), Hold::Crossed(0));
     assert_eq!(second.held("user:1").await.unwrap(), 100);
-    assert_eq!(second.period_total("user:1").await.unwrap(), 50, "a hold is not spend");
+    assert_eq!(
+        second.period_total("user:1").await.unwrap(),
+        50,
+        "a hold is not spend"
+    );
     first.release(id).await.unwrap();
     assert_eq!(second.held("user:1").await.unwrap(), 0);
-    assert!(matches!(second.hold(&caps, 100).await.unwrap(), Hold::Held(_)));
+    assert!(matches!(
+        second.hold(&caps, 100).await.unwrap(),
+        Hold::Held(_)
+    ));
 }
 
 #[tokio::test]
@@ -828,9 +843,16 @@ async fn a_hold_checks_every_cap_and_holds_each_key_once() {
     store.record("user:2", paid(90)).await.unwrap();
     let caps = [("team:2", 1_000), ("user:2", 100)];
     assert_eq!(store.hold(&caps, 20).await.unwrap(), Hold::Crossed(1));
-    assert_eq!(store.held("team:2").await.unwrap(), 0, "a refusal holds nothing");
+    assert_eq!(
+        store.held("team:2").await.unwrap(),
+        0,
+        "a refusal holds nothing"
+    );
     let same = [("team:2", 1_000), ("team:2", 1_000)];
-    assert!(matches!(store.hold(&same, 30).await.unwrap(), Hold::Held(_)));
+    assert!(matches!(
+        store.hold(&same, 30).await.unwrap(),
+        Hold::Held(_)
+    ));
     assert_eq!(store.held("team:2").await.unwrap(), 30);
     assert!(store.hold(&caps, 0).await.is_err());
 }
@@ -839,9 +861,7 @@ async fn a_hold_checks_every_cap_and_holds_each_key_once() {
 async fn an_expired_hold_stops_counting() {
     let t = temp();
     let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
-    let store = t
-        .with(|b| b.clock(clock.clone()).hold_ms(60_000))
-        .await;
+    let store = t.with(|b| b.clock(clock.clone()).hold_ms(60_000)).await;
     let caps = [("user:3", 100)];
     let Hold::Held(id) = store.hold(&caps, 100).await.unwrap() else {
         panic!("the hold fits");
@@ -850,9 +870,16 @@ async fn an_expired_hold_stops_counting() {
     assert_eq!(store.hold(&caps, 1).await.unwrap(), Hold::Crossed(0));
     clock.advance(1);
     assert_eq!(store.held("user:3").await.unwrap(), 0);
-    assert!(matches!(store.hold(&caps, 100).await.unwrap(), Hold::Held(_)));
+    assert!(matches!(
+        store.hold(&caps, 100).await.unwrap(),
+        Hold::Held(_)
+    ));
     store.release(id).await.unwrap();
-    assert_eq!(store.held("user:3").await.unwrap(), 100, "a stale release frees no newer hold");
+    assert_eq!(
+        store.held("user:3").await.unwrap(),
+        100,
+        "a stale release frees no newer hold"
+    );
 }
 
 /// A clock that reads `CALLER_MS` on the thread that built it and
@@ -891,8 +918,16 @@ async fn a_record_against_a_live_hold_counts_once() {
     };
     store.record_held("goal:3", usage, id).await.unwrap();
     assert_eq!(store.period_total("goal:3").await.unwrap(), 40);
-    assert_eq!(store.held("goal:3").await.unwrap(), 0, "the record ends the key's hold");
-    assert_eq!(store.held("user:3").await.unwrap(), 100, "the other key is still held");
+    assert_eq!(
+        store.held("goal:3").await.unwrap(),
+        0,
+        "the record ends the key's hold"
+    );
+    assert_eq!(
+        store.held("user:3").await.unwrap(),
+        100,
+        "the other key is still held"
+    );
     store.record_held("goal:3", usage, id).await.unwrap();
     assert_eq!(
         store.period_total("goal:3").await.unwrap(),
@@ -991,9 +1026,7 @@ async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
 async fn a_record_retried_after_its_hold_expired_counts_once() {
     let t = temp();
     let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
-    let store = t
-        .with(|b| b.clock(clock.clone()).hold_ms(60_000))
-        .await;
+    let store = t.with(|b| b.clock(clock.clone()).hold_ms(60_000)).await;
     let Hold::Held(id) = store
         .hold(&[("goal:5", 1_000), ("user:5", 1_000)], 100)
         .await
@@ -1008,8 +1041,15 @@ async fn a_record_retried_after_its_hold_expired_counts_once() {
     };
     store.record_held("goal:5", usage, id).await.unwrap();
     clock.advance(60_001);
-    assert_eq!(store.held("user:5").await.unwrap(), 0, "an expired hold holds nothing");
-    assert!(matches!(store.hold(&[("other:5", 1_000)], 1).await.unwrap(), Hold::Held(_)));
+    assert_eq!(
+        store.held("user:5").await.unwrap(),
+        0,
+        "an expired hold holds nothing"
+    );
+    assert!(matches!(
+        store.hold(&[("other:5", 1_000)], 1).await.unwrap(),
+        Hold::Held(_)
+    ));
     store.record_held("goal:5", usage, id).await.unwrap();
     assert_eq!(
         store.period_total("goal:5").await.unwrap(),
@@ -1050,6 +1090,10 @@ async fn a_hold_expires_hold_ms_after_its_write_runs() {
 #[tokio::test]
 async fn hold_ms_of_zero_is_refused() {
     let t = temp();
-    let err = SqliteStore::builder(&t.path).hold_ms(0).open().await.unwrap_err();
+    let err = SqliteStore::builder(&t.path)
+        .hold_ms(0)
+        .open()
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("hold_ms"), "{err}");
 }

@@ -1,4 +1,4 @@
-use crate::gbnf::{literal, schema_to_gbnf, GbnfBuilder, MAX_LENGTH};
+use crate::gbnf::{GbnfBuilder, MAX_LENGTH, literal, schema_to_gbnf};
 use crate::{Grammar, LocalError};
 use serde_json::Value;
 use troupekit_core::tool::ToolSpec;

@@ -1,6 +1,6 @@
 use crate::category::Trace;
 use crate::json::{push_f64, push_i64, push_key, push_str, push_u64};
-use crate::redact::{self, Clean, Policy, FIELDS_MAX};
+use crate::redact::{self, Clean, FIELDS_MAX, Policy};
 use crate::span::Open;
 use crate::tracer::{Ctx, Inner, Shared};
 use crate::value::Value;

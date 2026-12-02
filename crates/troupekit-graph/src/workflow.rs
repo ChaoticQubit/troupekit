@@ -2,11 +2,11 @@ use crate::error::WorkflowError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use troupekit_agent::dsl::{is_ident, parse_call, Call};
+use troupekit_agent::dsl::{Call, is_ident, parse_call};
 use troupekit_agent::persona::{toml_error, trace_keys, valid_name};
-use troupekit_trace::TraceSpec;
 use troupekit_agent::{compile_output, validate};
 use troupekit_tools::valid_tool_name;
+use troupekit_trace::TraceSpec;
 
 const MAX_NODES: usize = 256;
 const MAX_STEPS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
@@ -138,8 +138,12 @@ impl Workflow {
             .map_err(|m| err("max_steps", m))?;
         let max_retries = ranged(raw.max_retries, MAX_RETRIES_RANGE, DEFAULT_MAX_RETRIES)
             .map_err(|m| err("max_retries", m))?;
-        trace_keys(raw.trace.as_ref(), raw.trace_content, raw.trace_file.as_deref())
-            .map_err(|(field, m)| err(field, m))?;
+        trace_keys(
+            raw.trace.as_ref(),
+            raw.trace_content,
+            raw.trace_file.as_deref(),
+        )
+        .map_err(|(field, m)| err(field, m))?;
         let state = state_schemas(&raw.state).map_err(|m| err("state", m))?;
         if raw.nodes.is_empty() || raw.nodes.len() > MAX_NODES {
             return Err(err(
@@ -237,7 +241,7 @@ impl Workflow {
             }
             match (&from.kind, &e.when) {
                 (NodeKind::Router { .. }, None) => {
-                    return Err((field("when"), "a router edge needs `when`".into()))
+                    return Err((field("when"), "a router edge needs `when`".into()));
                 }
                 (NodeKind::Router { .. }, Some(w)) => {
                     if w.trim().is_empty() {
@@ -252,7 +256,7 @@ impl Workflow {
                     }
                 }
                 (_, Some(_)) => {
-                    return Err((field("when"), "only router edges have `when`".into()))
+                    return Err((field("when"), "only router edges have `when`".into()));
                 }
                 (_, None) => {}
             }
@@ -261,7 +265,7 @@ impl Workflow {
             let out = self.next(&n.id).len();
             match n.kind {
                 NodeKind::End if out > 0 => {
-                    return Err(nf(&n.id, "an end node has no out-edges".into()))
+                    return Err(nf(&n.id, "an end node has no out-edges".into()));
                 }
                 NodeKind::End => {}
                 _ if out == 0 => return Err(nf(&n.id, "has no out-edges".into())),
@@ -361,13 +365,13 @@ impl Workflow {
                             ),
                         ));
                     }
-                    if let Some(w) = &n.writes {
-                        if writes.insert(w.as_str(), b).is_some_and(|other| other != b) {
-                            return Err(nf(
-                                &f.id,
-                                format!("two branches of the fan-out write `{w}`"),
-                            ));
-                        }
+                    if let Some(w) = &n.writes
+                        && writes.insert(w.as_str(), b).is_some_and(|other| other != b)
+                    {
+                        return Err(nf(
+                            &f.id,
+                            format!("two branches of the fan-out write `{w}`"),
+                        ));
                     }
                     prev = cur;
                     cur = self.next(cur)[0].to.as_str();
@@ -415,8 +419,12 @@ pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, WorkflowE
         let p = toml_error(file, text, &e);
         WorkflowError::new(&p.file, &p.field, p.message)
     })?;
-    trace_keys(raw.trace.as_ref(), raw.trace_content, raw.trace_file.as_deref())
-        .map_err(|(field, m)| WorkflowError::new(file, field, m))
+    trace_keys(
+        raw.trace.as_ref(),
+        raw.trace_content,
+        raw.trace_file.as_deref(),
+    )
+    .map_err(|(field, m)| WorkflowError::new(file, field, m))
 }
 
 fn ranged(
@@ -468,7 +476,7 @@ fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, S
             return Err(e(
                 "kind",
                 format!("unknown kind `{other}`; use agent, tool, human, router, join or end"),
-            ))
+            ));
         }
     };
     if let Some((f, _)) = set.iter().find(|(f, s)| *s && !allowed.contains(f)) {
@@ -524,7 +532,7 @@ fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, S
                     return Err(e(
                         "ask",
                         format!("`{other}` must be `approval` or `question`"),
-                    ))
+                    ));
                 }
             };
             let w = n

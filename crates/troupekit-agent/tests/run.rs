@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_agent::io::{AgentIo, SimpleIo, VecSink};
-use troupekit_agent::run::{drive, AgentRun, RunState, StepOutcome};
+use troupekit_agent::run::{AgentRun, RunState, StepOutcome, drive};
 use troupekit_agent::{AgentError, InMemoryLedger, Limits, PeriodLimit, Persona, UsageLedger};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
@@ -22,7 +22,7 @@ use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, MeteredModel, Model, Price,
     RetryModel, RetryPolicy, StopReason,
 };
-use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput, ToolRegistry};
+use troupekit_tools::{HostedTool, ToolContext, ToolOutput, ToolRegistry, hosted, typed_tool};
 
 const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -119,7 +119,9 @@ fn calls(list: &[(&str, &str)]) -> Reply {
 }
 
 fn persona(extra: &str) -> Persona {
-    let text = format!("name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n{extra}");
+    let text = format!(
+        "name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n{extra}"
+    );
     Persona::parse("test/coach.toml", &text).unwrap()
 }
 
@@ -263,10 +265,12 @@ async fn answers_without_tools_and_streams_events() {
         bodies.last().unwrap(),
         EventBody::RunFinished { .. }
     ));
-    assert!(events
-        .iter()
-        .enumerate()
-        .all(|(i, e)| e.seq == i as u64 && e.run_id == run.run_id() && e.at_ms == 1_000));
+    assert!(
+        events
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.seq == i as u64 && e.run_id == run.run_id() && e.at_ms == 1_000)
+    );
     let cost = PRICE.cost_usd_micros(&usage(10, 5));
     assert_eq!(
         run.usage(),
@@ -277,11 +281,12 @@ async fn answers_without_tools_and_streams_events() {
         }
     );
     let req = &s.model.seen()[0];
-    assert!(req
-        .system
-        .as_deref()
-        .unwrap()
-        .starts_with("You are Coach. Plans."));
+    assert!(
+        req.system
+            .as_deref()
+            .unwrap()
+            .starts_with("You are Coach. Plans.")
+    );
     assert!(req.tools.is_empty() && req.output_schema.is_none());
 }
 
@@ -608,9 +613,11 @@ async fn non_json_is_a_validation_failure() {
         run_to_end(&mut run, &s.io).await,
         StepOutcome::Done(json!({"n": 2, "items": []}))
     );
-    assert!(run.messages()[2]
-        .text_content()
-        .contains("answer is not JSON"));
+    assert!(
+        run.messages()[2]
+            .text_content()
+            .contains("answer is not JSON")
+    );
 }
 
 #[tokio::test]
@@ -685,9 +692,11 @@ async fn low_judge_score_repairs() {
         run_to_end(&mut run, &s.io).await,
         StepOutcome::Done(json!("short"))
     );
-    assert!(run.messages()[2]
-        .text_content()
-        .contains("judge: score 2 is below 7: long"));
+    assert!(
+        run.messages()[2]
+            .text_content()
+            .contains("judge: score 2 is below 7: long")
+    );
 }
 
 #[tokio::test]
@@ -940,12 +949,13 @@ async fn checkpoint_every_step_matches_uninterrupted() {
         serde_json::to_value(&straight).unwrap()
     );
     assert_eq!(a.sink.events(), b.sink.events());
-    assert!(b
-        .sink
-        .events()
-        .iter()
-        .enumerate()
-        .all(|(i, e)| e.seq == i as u64));
+    assert!(
+        b.sink
+            .events()
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.seq == i as u64)
+    );
 }
 
 #[tokio::test]
@@ -1113,7 +1123,10 @@ impl Model for FailsBilled {
         Err(failed_after_usage(&self.0).error)
     }
 
-    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
         Err(failed_after_usage(&self.0))
     }
 
@@ -1129,9 +1142,8 @@ impl Model for FailsBilled {
 #[tokio::test]
 async fn a_failed_call_that_reported_usage_is_billed() {
     let s = setup(vec![], PRICE);
-    let io = s
-        .io
-        .with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
+    let io =
+        s.io.with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
     let limits = Limits {
         scope: Some(PeriodLimit {
             key: "goal:1".into(),
@@ -1145,7 +1157,11 @@ async fn a_failed_call_that_reported_usage_is_billed() {
     let one = PRICE.cost_usd_micros(&usage(10, 5));
     assert!(one > 0);
     assert!(matches!(run.step(&io).await, StepOutcome::Retry { .. }));
-    assert_eq!(run.usage().cost_usd_micros, one, "a retryable failure is billed");
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        one,
+        "a retryable failure is billed"
+    );
     assert_eq!(
         run.step(&io).await,
         StepOutcome::Failed("Decode: cut after usage".into())
@@ -1232,7 +1248,10 @@ impl Model for FailsOnceThenAnswers {
         self.next().map_err(|failed| failed.error)
     }
 
-    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
         self.next()
     }
 
@@ -1355,7 +1374,10 @@ async fn a_model_metered_at_another_price_is_billed_at_the_handle_price() {
 
 #[tokio::test]
 async fn retry_count_survives_the_checkpoint() {
-    let limited = Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"));
+    let limited = Err(ProviderError::new(
+        ProviderErrorKind::RateLimited,
+        "slow down",
+    ));
     let s = setup(vec![limited, text("hi")], PRICE);
     let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
         .await
@@ -1370,15 +1392,34 @@ async fn retry_count_survives_the_checkpoint() {
 
 #[test]
 fn stricter_limits_tighten_a_shared_key_and_a_new_period_key_replaces_the_saved_one() {
-    let period = |key: &str, max: u64| Some(PeriodLimit { key: key.into(), max_usd_micros: max });
-    let saved = Limits { call: Some(5), run: None, scope: period("goal:1", 100), user: period("u1", 50) };
-    let current = Limits { call: Some(9), run: Some(30), scope: period("goal:1", 40), user: period("u2", 70) };
+    let period = |key: &str, max: u64| {
+        Some(PeriodLimit {
+            key: key.into(),
+            max_usd_micros: max,
+        })
+    };
+    let saved = Limits {
+        call: Some(5),
+        run: None,
+        scope: period("goal:1", 100),
+        user: period("u1", 50),
+    };
+    let current = Limits {
+        call: Some(9),
+        run: Some(30),
+        scope: period("goal:1", 40),
+        user: period("u2", 70),
+    };
     let combined = saved.stricter(&current);
     assert_eq!(combined.call, Some(5));
     assert_eq!(combined.run, Some(30));
     assert_eq!(combined.scope, period("goal:1", 40));
     assert_eq!(combined.user, period("u2", 70));
-    let kept = Limits { user: period("u1", 50), ..Limits::default() }.stricter(&Limits::default());
+    let kept = Limits {
+        user: period("u1", 50),
+        ..Limits::default()
+    }
+    .stricter(&Limits::default());
     assert_eq!(kept.user, period("u1", 50));
 }
 
@@ -1403,9 +1444,11 @@ async fn unknown_tool_or_eval_fails_at_new() {
         instructions: String::new(),
         ..persona("")
     };
-    assert!(AgentRun::new(&unloaded, ask(), Limits::default(), &s.io)
-        .await
-        .is_err());
+    assert!(
+        AgentRun::new(&unloaded, ask(), Limits::default(), &s.io)
+            .await
+            .is_err()
+    );
     assert!(
         AgentRun::new(&persona(""), vec![], Limits::default(), &s.io)
             .await
@@ -1473,9 +1516,11 @@ async fn http_model_end_to_end() {
         ]
     );
     assert_eq!(transport.sent()[0].url, "https://h.test/chat/completions");
-    assert!(!serde_json::to_string(&run)
-        .unwrap()
-        .contains("sk-test-not-real"));
+    assert!(
+        !serde_json::to_string(&run)
+            .unwrap()
+            .contains("sk-test-not-real")
+    );
 }
 
 #[tokio::test]
@@ -1689,9 +1734,10 @@ async fn max_turns_law_event_is_emitted() {
     let records = trace_records(&sink);
     let laws = starts(&records, "law.check");
     assert!(laws.iter().all(|r| r["t"] == "event" && r["cat"] == "laws"));
-    assert!(laws
-        .iter()
-        .all(|r| r["fields"]["law"] == "step_keeps_model_calls_within_max_turns"));
+    assert!(
+        laws.iter()
+            .all(|r| r["fields"]["law"] == "step_keeps_model_calls_within_max_turns")
+    );
     assert_eq!(
         laws.iter().filter(|r| r["fields"]["held"] == true).count(),
         8
@@ -1827,9 +1873,15 @@ async fn set_trace_accepts_an_absolute_file() {
     run.set_trace(spec.clone());
     assert_eq!(run.trace(), Some(spec.clone()));
     let cp = run.checkpoint();
-    assert!(cp.state["trace"]["file"].is_null(), "a code-set absolute path is not stored");
+    assert!(
+        cp.state["trace"]["file"].is_null(),
+        "a code-set absolute path is not stored"
+    );
     let restored = AgentRun::from_checkpoint(&cp).unwrap();
-    assert_eq!(restored.trace(), Some(troupekit_trace::TraceSpec::default()));
+    assert_eq!(
+        restored.trace(),
+        Some(troupekit_trace::TraceSpec::default())
+    );
 }
 
 #[tokio::test]
@@ -1918,7 +1970,10 @@ async fn only_a_host_kind_marks_the_run_host_failed() {
         (ProviderErrorKind::Auth, false),
     ] {
         let s = setup(
-            vec![Err(ProviderError::new(kind, "host model callback failed: offline"))],
+            vec![Err(ProviderError::new(
+                kind,
+                "host model callback failed: offline",
+            ))],
             PRICE,
         );
         let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
@@ -1972,12 +2027,21 @@ async fn run_usage_saturates_instead_of_wrapping() {
 
 #[tokio::test]
 async fn step_keeps_content_only_when_scope_and_spec_both_keep_it() {
-    for (scope, spec, kept) in [(true, false, false), (false, true, false), (true, true, true)] {
+    for (scope, spec, kept) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
         let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
         let (tracer, sink) = traced(scope);
-        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-            .await
-            .unwrap();
+        let mut run = AgentRun::new(
+            &persona("tools = ['echo']"),
+            ask(),
+            Limits::default(),
+            &s.io,
+        )
+        .await
+        .unwrap();
         run.set_trace(troupekit_trace::TraceSpec::default().with_content(spec));
         tracer.in_scope(run_to_end(&mut run, &s.io)).await;
         drop(tracer);
@@ -2277,10 +2341,18 @@ async fn a_restored_run_releases_the_store_hold_of_its_unrecorded_cost() {
         .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     let cost = run.usage().cost_usd_micros;
-    assert_eq!(ledger.holds(), 1, "the hold stays while the cost is unrecorded");
+    assert_eq!(
+        ledger.holds(),
+        1,
+        "the hold stays while the cost is unrecorded"
+    );
     let saved = run.checkpoint();
     drop(run);
-    assert_eq!(ledger.holds(), 1, "a store hold outlives the process that took it");
+    assert_eq!(
+        ledger.holds(),
+        1,
+        "a store hold outlives the process that took it"
+    );
     let mut restored = AgentRun::from_checkpoint(&saved).unwrap();
     assert!(restored.owes());
     let out = step_to_end(&mut restored, &s.io).await;
@@ -2387,8 +2459,14 @@ async fn a_settle_cancelled_after_the_ledger_wrote_records_the_cost_once() {
         .await
         .unwrap();
     let cut = tokio::time::timeout(Duration::from_millis(200), run.step(&s.io)).await;
-    assert!(cut.is_err(), "the step was cancelled inside the ledger write");
-    assert!(ledger.total("goal:5") > 0, "the ledger took the cost before the cancel");
+    assert!(
+        cut.is_err(),
+        "the step was cancelled inside the ledger write"
+    );
+    assert!(
+        ledger.total("goal:5") > 0,
+        "the ledger took the cost before the cancel"
+    );
     let out = step_to_end(&mut run, &s.io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
     assert_eq!(
