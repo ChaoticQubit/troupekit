@@ -875,11 +875,32 @@ impl GraphRun {
     /// it first, even on a failed run, so a host keeps the job queued until
     /// it does.
     pub fn owes(&self) -> bool {
-        self.branches.iter().any(|b| match &b.at {
-            At::Agent { run, .. } => run.owes(),
-            At::Flow { run } => run.owes(),
-            _ => false,
-        })
+        let settled = self.kept_settled();
+        self.branches
+            .iter()
+            .zip(settled)
+            .any(|(b, settled)| match &b.at {
+                At::Agent { run, .. } => run.owes() && !settled,
+                At::Flow { run } => run.owes(),
+                _ => false,
+            })
+    }
+
+    /// Returns, per branch, whether the next step's kept writes hold a
+    /// finished agent run for it that owes nothing: that run's step already
+    /// recorded what the branch's restored run still lists as owed, so
+    /// settling it again would charge the cost twice. Read only.
+    fn kept_settled(&self) -> Vec<bool> {
+        let next = self.marks.as_ref().filter(|m| m.step == self.steps + 1);
+        let out: Vec<bool> = slots(&self.branches)
+            .iter()
+            .map(|slot| {
+                next.and_then(|m| m.done.get(slot))
+                    .is_some_and(|f| matches!(f, Finished::Agent { run, .. } if !run.owes()))
+            })
+            .collect();
+        assert_eq!(out.len(), self.branches.len());
+        out
     }
 
     /// Returns the step number: how many durable changes the run has had.
@@ -1833,7 +1854,8 @@ impl GraphRun {
 
     /// Records what the agent nodes of a finished run still owe, at any
     /// depth of child flows, so a resumed run that failed or waits charges
-    /// every call it made. Output: true when a node owed a cost, so the
+    /// every call it made; a node whose kept write for the next step already
+    /// recorded it is skipped. Output: true when a node owed a cost, so the
     /// caller saves the run even when only some keys took it; a ledger that
     /// still fails keeps the rest owed for the next resume.
     fn settle_owed<'a>(
@@ -1842,9 +1864,10 @@ impl GraphRun {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let mut tried = false;
-            for branch in &mut self.branches {
+            let settled = self.kept_settled();
+            for (branch, settled) in self.branches.iter_mut().zip(settled) {
                 match &mut branch.at {
-                    At::Agent { run, .. } if run.owes() => {
+                    At::Agent { run, .. } if run.owes() && !settled => {
                         let _still_owed = run.settle_owed(io.agent()).await;
                         tried = true;
                     }
