@@ -205,7 +205,6 @@ async fn local_only_agent_defaults_to_local_embedder() {
 #[tokio::test]
 async fn local_selector_needs_file_or_download() {
     let dir = tempfile::tempdir().unwrap();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
     let agent = Agent::new("solo")
         .instructions("Answer.")
@@ -243,7 +242,6 @@ async fn toml_local_model_is_the_on_device_model() {
 #[tokio::test]
 async fn toml_local_model_loads_from_the_cache() {
     let dir = tempfile::tempdir().unwrap();
-    // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
     let text = config_error(toml_persona("local/smollm2-135m-instruct-q2k")).await;
     assert!(text.contains(".download(true)"), "{text}");

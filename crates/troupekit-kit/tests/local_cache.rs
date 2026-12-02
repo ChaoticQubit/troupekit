@@ -8,7 +8,6 @@ const ID: &str = "smollm2-135m-instruct-q2k";
 #[tokio::test]
 async fn agent_build_refuses_a_planted_cache_file() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
     let spec = LocalCatalog::builtin().get(ID).expect("catalog row");
     let planted = dir.path().join(format!("{ID}-{}.gguf", spec.sha256()));

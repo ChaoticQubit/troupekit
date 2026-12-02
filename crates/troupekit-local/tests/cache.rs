@@ -120,10 +120,8 @@ fn path_is_none_for_partial_file() {
 #[test]
 fn model_dir_variable_sets_the_default_folder() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
     let cache = ModelCache::default_dir().expect("default");
-    // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::remove_var("TROUPEKIT_MODEL_DIR") };
     assert_eq!(cache.dir(), dir.path());
     let _shared: Arc<ModelCache> = Arc::new(cache);
