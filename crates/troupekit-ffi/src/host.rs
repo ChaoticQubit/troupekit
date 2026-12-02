@@ -92,8 +92,7 @@ pub trait TraceListener: Send + Sync {
     fn on_record(&self, line: String);
 }
 
-/// Presents a foreign `TraceListener` as the neutral trait.
-/// Input: the foreign object. Output: a neutral listener that forwards
+/// Presents a foreign `TraceListener` as the neutral trait, forwarding
 /// each record unchanged.
 pub(crate) struct TraceBridge(pub(crate) Arc<dyn TraceListener>);
 
@@ -103,9 +102,8 @@ impl neutral::TraceListener for TraceBridge {
     }
 }
 
-/// Presents a foreign `EventListener` as the neutral trait.
-/// Input: the foreign object. Output: a neutral listener that converts
-/// each event and forwards it unchanged.
+/// Presents a foreign `EventListener` as the neutral trait, converting
+/// each event and forwarding it unchanged.
 pub(crate) struct ListenerBridge(pub(crate) Arc<dyn EventListener>);
 
 impl neutral::EventListener for ListenerBridge {
@@ -114,9 +112,8 @@ impl neutral::EventListener for ListenerBridge {
     }
 }
 
-/// Presents a foreign `HostTool` as the neutral trait.
-/// Input: the foreign object. Output: a neutral tool whose calls and
-/// errors are converted and forwarded unchanged.
+/// Presents a foreign `HostTool` as the neutral trait, converting its
+/// calls and errors and forwarding them unchanged.
 pub(crate) struct ToolBridge(pub(crate) Arc<dyn HostTool>);
 
 impl neutral::HostTool for ToolBridge {
@@ -137,9 +134,8 @@ impl neutral::HostTool for ToolBridge {
     }
 }
 
-/// Presents a foreign `HostModel` as the neutral trait.
-/// Input: the foreign object. Output: a neutral model whose requests,
-/// sinks, replies and errors are converted and forwarded unchanged.
+/// Presents a foreign `HostModel` as the neutral trait, converting its
+/// requests, sinks, replies and errors and forwarding them unchanged.
 pub(crate) struct ModelBridge(pub(crate) Arc<dyn HostModel>);
 
 impl neutral::HostModel for ModelBridge {
@@ -164,9 +160,8 @@ impl neutral::HostModel for ModelBridge {
     }
 }
 
-/// Presents a foreign `HostEmbedder` as the neutral trait.
-/// Input: the foreign object. Output: a neutral embedder whose results and
-/// errors are forwarded unchanged.
+/// Presents a foreign `HostEmbedder` as the neutral trait, forwarding its
+/// results and errors unchanged.
 #[cfg(feature = "knowledge")]
 pub(crate) struct EmbedderBridge(pub(crate) Arc<dyn HostEmbedder>);
 
@@ -181,9 +176,8 @@ impl neutral::HostEmbedder for EmbedderBridge {
     }
 }
 
-/// Presents a foreign `HostTransport` as the neutral trait.
-/// Input: the foreign object. Output: a neutral transport whose requests,
-/// sinks and errors are converted and forwarded unchanged.
+/// Presents a foreign `HostTransport` as the neutral trait, converting
+/// its requests, sinks and errors and forwarding them unchanged.
 pub(crate) struct TransportBridge(pub(crate) Arc<dyn HostTransport>);
 
 impl neutral::HostTransport for TransportBridge {

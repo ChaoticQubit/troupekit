@@ -1,3 +1,18 @@
+//! The Swift and Kotlin bindings of Troupekit, generated with UniFFI.
+//!
+//! Every exported type wraps one from `troupekit-ffi-core` and converts
+//! its records and errors, so Swift, Kotlin and Python (through
+//! `troupekit-py`) behave the same. Apps use the generated `Troupekit`
+//! Swift package or the `dev.troupekit` Kotlin library; Rust programs use
+//! the `troupekit` crate instead.
+//!
+//! # Features
+//!
+//! - `sqlite`, `reqwest` and `knowledge` (all default): passed through to
+//!   `troupekit-ffi-core`.
+//! - `bindgen`: builds the `uniffi-bindgen` binary that generates the
+//!   Swift and Kotlin sources.
+
 uniffi::setup_scaffolding!();
 
 mod agent;
