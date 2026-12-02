@@ -35,8 +35,9 @@ extension RunStream {
 
 /// Runs one model-running call with a fresh `CancelToken` that a
 /// cancelled awaiting `Task` sets, so the run stops after its step in
-/// flight, which is billed. Input: the call given its token. Output: the
-/// call's value; a cancelled `Task` gets `TroupekitError` `Cancelled`.
+/// flight, which is billed. The wrappers below sit on the protocols only,
+/// so class- and protocol-typed callers reach one definition per name.
+/// Input: the call given its token. Output: its value, or `Cancelled`.
 func untilTaskCancelled<T>(_ call: (CancelToken) async throws -> T) async throws -> T {
     let token = CancelToken()
     return try await withTaskCancellationHandler {
@@ -46,7 +47,7 @@ func untilTaskCancelled<T>(_ call: (CancelToken) async throws -> T) async throws
     }
 }
 
-extension AgentHandle {
+extension AgentHandleProtocol {
     /// Runs the agent; cancelling the awaiting `Task` stops the run.
     /// Input: the user text. Output: the answer text.
     public func run(input: String) async throws -> String {
@@ -84,7 +85,7 @@ extension AgentHandle {
     }
 }
 
-extension GraphHandle {
+extension GraphHandleProtocol {
     /// Runs the graph; cancelling the awaiting `Task` stops the run.
     /// Input: the input text. Output: the output text.
     public func run(input: String) async throws -> String {
@@ -121,7 +122,7 @@ extension GraphHandle {
     }
 }
 
-extension RunStream {
+extension RunStreamProtocol {
     /// Waits for the next event; cancelling the awaiting `Task` cancels
     /// the run, which stops after its step in flight.
     /// Input: none. Output: the next event, or nil once the run ended.
