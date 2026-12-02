@@ -10,7 +10,9 @@ use troupekit::core::error::CoreError;
 use troupekit::core::event::Usage;
 use troupekit::core::ids::RunId;
 use troupekit::core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
-use troupekit::core::store::{CheckpointStore, JobQueue, JobState, Lease, UsageLedger};
+use troupekit::core::store::{
+    BranchWrite, Checkpoint, CheckpointStore, JobQueue, JobState, Lease, UsageLedger,
+};
 use troupekit::graph::testing::FnTool;
 use troupekit::graph::SimpleGraphIo;
 use troupekit::host::{HostError, InMemQueue, Runner, TickOptions};
@@ -99,6 +101,16 @@ impl Shared {
     /// Builds the one-step graph `a` over this store and `queue`, its step
     /// held by `gate`, recording spend under key `user-1`.
     async fn graph(&self, gate: Arc<Gate>, queue: Arc<dyn JobQueue>) -> BuiltGraph {
+        self.graph_on(gate, queue, self.store.clone()).await
+    }
+
+    /// Builds the graph `graph` builds over `store` in place of this one.
+    async fn graph_on(
+        &self,
+        gate: Arc<Gate>,
+        queue: Arc<dyn JobQueue>,
+        store: Arc<dyn CheckpointStore>,
+    ) -> BuiltGraph {
         let spend = Usage {
             cost_usd_micros: COST,
             ..Default::default()
@@ -115,7 +127,7 @@ impl Shared {
         });
         Graph::new("lease")
             .step("a", Step::new(step))
-            .checkpoints(Storage::custom_with_queue(self.store.clone(), queue))
+            .checkpoints(Storage::custom_with_queue(store, queue))
             .lease_ms(LEASE_MS)
             .ledger(self.ledger.clone())
             .limits(Limits {
@@ -425,6 +437,95 @@ async fn a_dead_kit_lease_is_adopted_only_on_a_run_the_host_queued() {
     gate.open.notify_one();
     stepping.await.unwrap().unwrap();
     assert_eq!(shared.queue.job(kit_only), None);
+}
+
+/// Delegates to an in-memory store; while `hold` is set, a save waits
+/// for `open` after notifying `entered`, so a test acts mid save.
+#[derive(Default)]
+struct SlowSaves {
+    inner: Arc<InMemCheckpoints>,
+    hold: AtomicBool,
+    entered: Notify,
+    open: Notify,
+}
+
+#[async_trait]
+impl CheckpointStore for SlowSaves {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        if self.hold.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.open.notified().await;
+        }
+        self.inner.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.latest(run_id).await
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.inner.history(run_id).await
+    }
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.at(run_id, step).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.inner.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.inner.drop_branch_writes(run_id, below).await
+    }
+}
+
+/// An edit whose caller drops it mid save still lands and ends its lease
+/// at once: the edit runs on a detached task, so the run is free for the
+/// next call rather than held until the lease runs out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_kit_edit_lands_and_ends_its_lease() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let store = Arc::new(SlowSaves {
+        inner: shared.store.clone(),
+        ..Default::default()
+    });
+    let built = shared
+        .graph_on(gate.clone(), shared.queue.clone(), store.clone())
+        .await;
+    let id = built.start("in").await.unwrap();
+    store.hold.store(true, Ordering::SeqCst);
+    let kit = built.clone();
+    let editing = tokio::spawn(async move { kit.update_state(id, "a", json!("v")).await });
+    tokio::time::timeout(Duration::from_secs(5), store.entered.notified())
+        .await
+        .expect("the edit reached its save");
+    editing.abort();
+    assert!(editing.await.unwrap_err().is_cancelled());
+    store.hold.store(false, Ordering::SeqCst);
+    store.open.notify_one();
+    let freed = tokio::time::timeout(Duration::from_secs(5), async {
+        while shared.queue.job(id).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        freed.is_ok(),
+        "the dropped edit kept its lease: {:?}",
+        shared.queue.job(id)
+    );
+    assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 1);
+    built.update_state(id, "a", json!("w")).await.unwrap();
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        0,
+        "an edit stepped the run"
+    );
 }
 
 /// Opens each shard in memory with a queue that cannot renew leases.
