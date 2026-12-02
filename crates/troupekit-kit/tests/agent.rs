@@ -442,6 +442,7 @@ async fn similar_cache_from_the_builder_answers_a_reworded_run() {
     assert_eq!(second.text(), "The sum is 42");
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn similar_cache_on_sqlite_storage_answers_after_a_rebuild() {
     use troupekit::Storage;
