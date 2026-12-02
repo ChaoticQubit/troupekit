@@ -123,9 +123,10 @@ pub struct OwedEntry {
     pub hold: Option<u64>,
     pub spent_at_ms: Option<i64>,
     /// The id a caller passes to `UsageLedger::record_once` when it records
-    /// this entry without a hold: `{run_id}@{step}#{index}` of the owing run
-    /// at rest, so a retry after a lost save counts it once. `None` records
-    /// it plainly. Set it with `with_op`.
+    /// this entry without a hold: the spending call's own op, or for an
+    /// entry saved without one `{run_id}@{step}#{index}` of the owing run at
+    /// rest, so a retry after a lost save counts it once. `None` records it
+    /// plainly. Set it with `with_op`.
     pub op: Option<String>,
 }
 
