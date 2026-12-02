@@ -135,7 +135,7 @@ mod tests {
         let wrong: Vec<&str> = packages
             .iter()
             .filter(|p| p["publish"].is_null())
-            .filter(|p| p["homepage"] != "https://chaoticqubit.github.io/troupekit/")
+            .filter(|p| p["homepage"] != "https://troupekit.org")
             .filter_map(|p| p["name"].as_str())
             .collect();
         assert!(packages.len() > 1);
