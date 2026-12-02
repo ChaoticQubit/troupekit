@@ -83,7 +83,7 @@ jobs:
           "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         if: always()
         with:
           distribution: temurin

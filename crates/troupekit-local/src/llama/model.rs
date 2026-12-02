@@ -420,7 +420,7 @@ impl LlamaModel {
                         limit: self.n_ctx,
                     }
                 } else {
-                    LocalError::Decode(format!("llama_decode returned {rc}"))
+                    LocalError::Decode(format!("llama_process returned {rc}"))
                 });
             }
             state.cached.extend_from_slice(chunk);
