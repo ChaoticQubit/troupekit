@@ -1755,3 +1755,131 @@ async fn a_debt_handed_through_two_members_days_late_ages_from_the_spend() {
     );
     assert!(reports[0]["fields"]["age_ms"].as_i64().unwrap() >= 30 * DAY_MS);
 }
+
+/// R3-6: a member whose clock runs 2 days ahead of its caller hands a debt
+/// stamped in the caller's future. C caps the stamp at its take-over time,
+/// so past the hold's retention and a sweep, the restored C drops the
+/// entry by its own clock and never counts it again; unclamped, it would
+/// look 28 days old, be recorded again on the swept hold and count twice.
+#[tokio::test]
+async fn a_debt_from_a_member_clock_ahead_of_its_caller_counts_once() {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_700_000_000_000));
+    let ahead = Arc::new(troupekit_core::clock::FixedClock::new(
+        1_700_000_000_000 + 2 * DAY_MS,
+    ));
+    let ledger = Arc::new(RefusingSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db"))
+            .clock(clock.clone())
+            .hold_ms(60_000)
+            .open()
+            .await
+            .unwrap(),
+        refused: std::sync::Mutex::new(Vec::new()),
+    });
+    let m_model = FakeModel::new(vec![text("member answer")]);
+    let mut m_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", m_model, PRICE);
+    m_io.ledger = ledger.clone();
+    m_io.clock = ahead.clone();
+    let member = AgentTool::new(
+        "inner",
+        "Asks the inner helper.",
+        helper(),
+        Arc::new(m_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let c_store = Arc::new(Saves::default());
+    let refusing = Arc::new(LosesStep {
+        member: Arc::new(member),
+        c_store: c_store.clone(),
+        ledger: ledger.clone(),
+        before: std::sync::Mutex::new(None),
+    });
+    let mut c_tools = ToolRegistry::new();
+    c_tools.register(refusing).unwrap();
+    let c_model = FakeModel::new(vec![ask_member("m1", "inner"), text("middle answer")]);
+    let mut c_io = SimpleIo::new(c_tools).with_model("fake/m", c_model, PRICE);
+    c_io.ledger = ledger.clone();
+    c_io.clock = clock.clone();
+    let c_persona = Persona::parse(
+        "test/middle.toml",
+        "name = 'middle'\ndisplay_name = 'middle'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+         instructions = 'Answer it.'\nmodel = 'fake/m'\ntools = ['inner']\n",
+    )
+    .unwrap();
+    let middle = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        c_persona,
+        Arc::new(c_io),
+        DelegateSettings::default().with_store(c_store.clone()),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0)
+        .with_ledger(
+            troupekit_core::store::LedgerId::of(ledger.as_ref()),
+            vec!["user:1".into()],
+        )
+        .with_periods(
+            None,
+            Some(PeriodLimit {
+                key: "user:1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+        );
+    let first = troupekit_tools::Tool::call(&middle, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    let [entry] = first.owed.as_slice() else {
+        panic!("C hands M's debt once: {:?}", first.owed);
+    };
+    assert_eq!(
+        entry.spent_at_ms,
+        Some(troupekit_core::clock::Clock::now_ms(clock.as_ref())),
+        "C caps M's future stamp at its own take-over time"
+    );
+    let hold = entry.hold.expect("M's debt keeps its hold");
+    ledger.refused.lock().unwrap().clear();
+    ledger
+        .record_held(&entry.key, entry.usage, hold)
+        .await
+        .unwrap();
+    let recorded = ledger.period_total("user:1").await.unwrap();
+    clock.advance(30 * DAY_MS + 120_000);
+    ahead.advance(30 * DAY_MS + 120_000);
+    let troupekit_core::store::Hold::Held(sweep) =
+        ledger.hold(&[("user:1", 1_000_000)], 1).await.unwrap()
+    else {
+        panic!("the sweeping hold fits");
+    };
+    ledger.release(sweep).await.unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let mut finished = Usage::default();
+    for _ in 0..2 {
+        let call = troupekit_tools::Tool::call(&middle, json!({"task": "Go"}), &ctx);
+        let again = tracer.in_scope(call).await.unwrap();
+        assert!(again.owed.is_empty(), "{:?}", again.owed);
+        finished = again.usage;
+    }
+    drop(tracer);
+    let c_last = finished.cost_usd_micros - first.usage.cost_usd_micros;
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        recorded + c_last,
+        "a debt stamped by a member clock ahead of its caller counted twice"
+    );
+    let reports = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["name"] == "budget.handed" && r["fields"]["hold"] == hold)
+        .count();
+    assert_eq!(reports, 1, "the swept entry is reported once");
+}

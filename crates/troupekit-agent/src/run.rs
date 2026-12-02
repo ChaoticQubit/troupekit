@@ -162,7 +162,9 @@ const SIMILAR_PREFIX: &str = "similar:";
 
 /// How long a handed entry may be recorded or handed again: one day less
 /// than the 30 days the SQLite and Postgres stores keep an ended hold, so
-/// `record_held` still finds the hold and counts the key at most once.
+/// `record_held` still finds the hold and counts the key at most once. The
+/// day also covers clock skew between the app and its ledger (the SQLite
+/// store clock, the Postgres database clock); more than a day can re-count.
 const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
 
 /// One cost this run owes: the ledger key, the usage, the id of the hold
@@ -975,15 +977,18 @@ impl AgentRun {
     /// key in `keys`, with the hold id each entry was admitted under. The
     /// id lets `settle` record it with `record_held`, so a retried settle
     /// counts it once; the hold belongs to the run that took it, so this
-    /// run never releases it. Each entry keeps its spend time, or takes
-    /// `at_ms`, the take-over time, when it has none. Output: none.
+    /// run never releases it. Each entry keeps its spend time, capped at
+    /// `at_ms`, the take-over time, since a spend cannot be in this run's
+    /// future, or takes `at_ms` when it has none. Output: none.
     fn take_over(&mut self, owed: &[OwedEntry], keys: &[String], at_ms: i64) {
         for e in owed.iter().filter(|e| keys.contains(&e.key)) {
+            let spent = e.spent_at_ms.map_or(at_ms, |t| t.min(at_ms));
+            assert!(spent <= at_ms, "a taken-over spend is never in the future");
             self.unrecorded.push(Owed {
                 key: e.key.clone(),
                 usage: e.usage,
                 hold: e.hold,
-                at_ms: e.spent_at_ms.or(Some(at_ms)),
+                at_ms: Some(spent),
             });
             if let Some(id) = e.hold.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
