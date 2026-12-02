@@ -149,7 +149,7 @@ pub fn case_allow_excludes(new: Factory) {
     for (id, v) in &items {
         index.insert(*id, v).unwrap();
     }
-    let even = |id: u64| id % 2 == 0;
+    let even = |id: u64| id.is_multiple_of(2);
     let q = rng.vector(8);
     let got = index.search(&q, 10, Some(&even)).unwrap();
     assert_eq!(ids(&got), ids(&exact(&items, &q, 10, &even)));
