@@ -16,7 +16,7 @@ use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, JobQueue};
 use troupekit_tools::Tool;
 use troupekit_trace::Trace;
 
@@ -24,7 +24,10 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{detached, held_elsewhere, leased, Cancel, Claim, Held, Queue, StreamIo};
+pub(crate) use stream::{
+    detached, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Held, Queue,
+    StreamIo,
+};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -164,6 +167,8 @@ struct Inner {
     team: Option<crate::team_agent::TeamFlow>,
     limits: Limits,
     store: Option<Arc<dyn CheckpointStore>>,
+    queue: Option<Arc<dyn JobQueue>>,
+    lease_ms: i64,
     route_ledger: Arc<dyn UsageLedger>,
     retries: u32,
     private: bool,
@@ -203,6 +208,8 @@ impl BuiltAgent {
                 team: None,
                 limits,
                 store,
+                queue: None,
+                lease_ms: crate::graph::DEFAULT_LEASE_MS,
                 route_ledger,
                 retries,
                 private: false,
@@ -212,6 +219,51 @@ impl BuiltAgent {
                 preamble: None,
             }),
         }
+    }
+
+    /// Sets the job queue this agent leases its runs on and the lease
+    /// length, as `build` opened them from its storage. Returns the agent.
+    pub(crate) fn with_queue(mut self, queue: Option<Arc<dyn JobQueue>>, lease_ms: i64) -> Self {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltAgent is not shared");
+        inner.queue = queue;
+        inner.lease_ms = lease_ms;
+        self
+    }
+
+    /// Leases run `run_id` on this agent's job queue, if any, and runs
+    /// `work` given `store` behind the lease under `leased`. Called inside
+    /// `detached`, so the lease is taken and ended on the detached task.
+    /// Output: `work`'s result, or `Config` while another holder has it.
+    pub(crate) async fn with_lease<T, F>(
+        &self,
+        run_id: RunId,
+        store: Arc<dyn CheckpointStore>,
+        work: impl FnOnce(Arc<dyn CheckpointStore>) -> F,
+    ) -> Result<T, KitError>
+    where
+        F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let held = self.lease(run_id).await?;
+        let store = kept_store(store, held.as_ref().map(Held::keeper));
+        leased(run_id, held, work(store)).await
+    }
+
+    /// Leases run `run_id` as `with_lease` does. Output: the lease, `None`
+    /// without a queue, or `Config` while another holder has it.
+    pub(crate) async fn lease(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
+        let inner = &self.inner;
+        let (owner, io) = (&inner.persona.name, inner.io.clone());
+        lease(owner, inner.queue.as_ref(), run_id, inner.lease_ms, io).await
+    }
+
+    /// Leases run `run_id` as `lease` does. Output: `Some` lease, `Some(None)`
+    /// without a queue, or `None` while another holder's lease is live.
+    pub(crate) async fn try_lease(&self, run_id: RunId) -> Result<Option<Option<Held>>, KitError> {
+        let inner = &self.inner;
+        let (owner, io) = (&inner.persona.name, inner.io.clone());
+        try_lease(owner, inner.queue.as_ref(), run_id, inner.lease_ms, io).await
     }
 
     pub(crate) fn with_private(mut self, private: bool) -> Self {
@@ -294,8 +346,25 @@ impl BuiltAgent {
 
     async fn run_untraced(&self, input: Input) -> Result<RunOutcome, KitError> {
         let inner = &self.inner;
+        let store: Arc<dyn CheckpointStore> = match &inner.store {
+            Some(store) => store.clone(),
+            None => Arc::new(InMemCheckpoints::default()),
+        };
         if let Some(team) = &inner.team {
-            return team.run(self, input).await;
+            let (run, text) = team.start(self, input).await?;
+            let claim = Claim::wait(run.run_id()).await;
+            let agent = self.clone();
+            return detached(claim, move |stop| async move {
+                let lessor = agent.clone();
+                lessor
+                    .with_lease(run.run_id(), store, move |store| async move {
+                        let team = agent.inner.team.as_ref().expect("a team agent");
+                        let mut run = run;
+                        team.finish(&mut run, store.as_ref(), &text, &stop).await
+                    })
+                    .await
+            })
+            .await;
         }
         let messages = self.messages(input).await?;
         let run = AgentRun::new(
@@ -305,16 +374,17 @@ impl BuiltAgent {
             inner.io.as_ref(),
         )
         .await?;
-        let store: Arc<dyn CheckpointStore> = match &inner.store {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
-        };
         let claim = Claim::wait(run.run_id()).await;
         let agent = self.clone();
         detached(claim, move |stop| async move {
-            let mut run = run;
-            agent
-                .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
+            let lessor = agent.clone();
+            lessor
+                .with_lease(run.run_id(), store, move |store| async move {
+                    let mut run = run;
+                    agent
+                        .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
+                        .await
+                })
                 .await
         })
         .await
@@ -333,22 +403,51 @@ impl BuiltAgent {
 
     async fn resume_untraced(&self, run_id: RunId) -> Result<String, KitError> {
         let name = self.inner.persona.name.as_str();
-        let Some(store) = &self.inner.store else {
+        let Some(store) = self.inner.store.clone() else {
             return Err(KitError::config(
                 name,
                 "resume needs Storage::sqlite(..) or Storage::custom(..) checkpoints",
             ));
         };
         let claim = Claim::wait(run_id).await;
+        if store.latest(run_id).await?.is_none() {
+            return Err(KitError::config(
+                name,
+                format!("no checkpoint for run {run_id}"),
+            ));
+        }
+        let agent = self.clone();
+        detached(claim, move |stop| async move {
+            let lessor = agent.clone();
+            lessor
+                .with_lease(run_id, store, move |store| async move {
+                    agent.resume_held(run_id, store.as_ref(), &stop).await
+                })
+                .await
+        })
+        .await
+    }
+
+    /// Continues run `run_id` under its claim and lease: a team run as the
+    /// team does, else the agent run from its latest checkpoint in `store`
+    /// under the stricter of its saved and current limits. Output: the
+    /// answer, or `Config` for another agent's run.
+    async fn resume_held(
+        &self,
+        run_id: RunId,
+        store: &dyn CheckpointStore,
+        cancel: &Cancel,
+    ) -> Result<String, KitError> {
+        let name = self.inner.persona.name.as_str();
+        if let Some(team) = &self.inner.team {
+            return team.resume(self, store, run_id, cancel).await;
+        }
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 name,
                 format!("no checkpoint for run {run_id}"),
             ));
         };
-        if let Some(team) = &self.inner.team {
-            return team.resume(self, store.as_ref(), run_id).await;
-        }
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
         if run.persona() != name {
             return Err(KitError::config(
@@ -365,15 +464,8 @@ impl BuiltAgent {
             .clone()
             .with_budget(&self.inner.persona.budget);
         run.tighten(&current);
-        let agent = self.clone();
-        let store = store.clone();
-        let outcome = detached(claim, move |stop| async move {
-            let mut run = run;
-            agent
-                .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
-                .await
-        })
-        .await?;
+        let io = self.inner.io.as_ref();
+        let outcome = self.finish(io, &mut run, store, cancel).await?;
         Ok(outcome.text)
     }
 
@@ -492,10 +584,20 @@ impl BuiltAgent {
             return Ok(());
         }
         let _still_owed = run.settle_owed(self.inner.io.as_ref()).await;
-        store
-            .save(run.checkpoint())
-            .await
-            .map_err(|e| KitError::in_run(run.run_id(), e.into()))
+        match store.save(run.checkpoint()).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.lost(run, e.into()).await),
+        }
+    }
+
+    /// Ties `e` to `run` and, when it says another holder took the run
+    /// before its step was saved, records once what the run owed, as
+    /// `settle_if_lost` does. Output: the error to return.
+    pub(crate) async fn lost(&self, run: &AgentRun, e: KitError) -> KitError {
+        let run_id = run.run_id();
+        let e = KitError::in_run(run_id, e);
+        let ledger = self.inner.io.ledger();
+        settle_if_lost(run_id, ledger, run.owed_entries(), e).await
     }
 
     pub(crate) async fn finish(
@@ -531,9 +633,10 @@ impl BuiltAgent {
         }
         run.set_retry_at_ms(None);
         loop {
-            let step = drive_until(run, io, store, cancel)
-                .await
-                .map_err(|e| KitError::in_run(run.run_id(), e.into()))?;
+            let step = match drive_until(run, io, store, cancel).await {
+                Ok(step) => step,
+                Err(e) => return Err(self.lost(run, e.into()).await),
+            };
             let Some(step) = step else {
                 return Err(KitError::Cancelled {
                     run_id: run.run_id(),

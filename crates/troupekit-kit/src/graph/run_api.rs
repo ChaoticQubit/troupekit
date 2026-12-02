@@ -1,7 +1,7 @@
 use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
-    detached, leased, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo, StreamSettings,
-    MAX_STEPS_PER_WINDOW,
+    detached, leased, settle_if_lost, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo,
+    StreamSettings, MAX_STEPS_PER_WINDOW,
 };
 use crate::error::KitError;
 use async_trait::async_trait;
@@ -135,7 +135,9 @@ impl BuiltGraph {
             let outcome = match stepped {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    let e = super::settle_if_lost(&inner.io, &run, e).await;
+                    let owed = run.owed_entries();
+                    let ledger = inner.io.agent().ledger();
+                    let e = settle_if_lost(run_id, ledger, owed, e).await;
                     return Err(KitError::in_run(run_id, e));
                 }
             };

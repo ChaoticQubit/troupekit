@@ -150,9 +150,14 @@ impl BuiltAgent {
         let agent = self.clone();
         let claim = Claim::wait(child.run_id()).await;
         detached(claim, move |stop| async move {
-            let mut run = child;
-            agent
-                .finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop)
+            let lessor = agent.clone();
+            lessor
+                .with_lease(child.run_id(), store, move |store| async move {
+                    let mut run = child;
+                    agent
+                        .finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop)
+                        .await
+                })
                 .await
         })
         .await

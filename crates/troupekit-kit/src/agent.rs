@@ -78,6 +78,7 @@ pub struct Agent {
     pub(crate) leader_ledger: Option<Arc<dyn UsageLedger>>,
     pub(crate) retries: u32,
     pub(crate) retries_set: bool,
+    lease_ms: i64,
     law_paths: Vec<PathBuf>,
     inline_laws: Vec<String>,
     auto_laws: bool,
@@ -136,6 +137,7 @@ impl Agent {
             leader_ledger: None,
             retries: DEFAULT_RETRIES,
             retries_set: false,
+            lease_ms: crate::graph::DEFAULT_LEASE_MS,
             law_paths: Vec::new(),
             inline_laws: Vec::new(),
             auto_laws: true,
@@ -472,6 +474,17 @@ impl Agent {
         self
     }
 
+    /// Sets how long this agent's lease on a run's job lasts, in ms, on
+    /// storage with a job queue; it is renewed every third of `lease_ms`
+    /// while the agent steps the run. A process killed mid-run holds the
+    /// run until the lease ends, so `resume` waits until then. Defaults to
+    /// 300_000. Panics when `lease_ms` is not positive.
+    pub fn lease_ms(mut self, lease_ms: i64) -> Self {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        self.lease_ms = lease_ms;
+        self
+    }
+
     /// Adds a `.bend` law file, checked at `build`.
     /// 0.2 stores laws; no run proves them yet.
     /// Returns the builder.
@@ -546,7 +559,7 @@ impl Agent {
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
         let this = self;
-        let (store, durable, opened_record, opened_cache, _) = this.storage.open().await?;
+        let (store, durable, opened_record, opened_cache, queue) = this.storage.open().await?;
         let ledger = this
             .ledger
             .clone()
@@ -653,6 +666,7 @@ impl Agent {
             prepared.laws,
         )
         .with_trace(traced)
+        .with_queue(queue, this.lease_ms)
         .with_member_tools(member_tools)
         .with_private(private);
         #[cfg(feature = "knowledge")]

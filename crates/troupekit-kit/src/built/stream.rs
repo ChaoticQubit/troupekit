@@ -16,9 +16,12 @@ use troupekit_core::event::{Event, EventBody};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::{
-    CheckpointStore, InteractionStore, JobQueue, JobState, LeaseKeeper, ResponseCache, VectorStore,
+    BranchWrite, Checkpoint, CheckpointStore, ForkLink, InteractionStore, JobQueue, JobState,
+    LeaseKeeper, ResponseCache, VectorStore,
 };
-use troupekit_tools::ToolRegistry;
+use troupekit_graph::settle::settle_lost;
+use troupekit_graph::GraphError;
+use troupekit_tools::{OwedEntry, ToolRegistry};
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
 /// `MIN_CAPACITY` to `MAX_CAPACITY`) bounds queued events: when full a new
@@ -236,6 +239,155 @@ impl Held {
             Err(CoreError::Conflict { .. } | CoreError::NotFound(_)) => Ok(()),
             ended => ended,
         }
+    }
+}
+
+/// Leases run `run_id`'s job on `queue`, if any, for `lease_ms`, with
+/// `io`'s clock ending it as `Held` does. Output: `Some` lease, `Some(None)`
+/// without a queue, `None` while another holder's lease is live, or
+/// `Config` naming `owner` for a queue that cannot lease it.
+pub(crate) async fn try_lease(
+    owner: &str,
+    queue: Option<&Arc<dyn JobQueue>>,
+    run_id: RunId,
+    lease_ms: i64,
+    io: Arc<dyn AgentIo>,
+) -> Result<Option<Option<Held>>, KitError> {
+    let Some(queue) = queue else {
+        return Ok(Some(None));
+    };
+    match Held::take(queue.clone(), run_id, lease_ms, io).await {
+        Ok(held) => Ok(held.map(Some)),
+        Err(e) => Err(KitError::config(
+            owner,
+            format!("run {run_id} cannot be leased: {e}"),
+        )),
+    }
+}
+
+/// Leases run `run_id` as `try_lease` does. Output: the lease, `None`
+/// without a queue, or `Config` while another holder's lease is live,
+/// naming about how long it has left.
+pub(crate) async fn lease(
+    owner: &str,
+    queue: Option<&Arc<dyn JobQueue>>,
+    run_id: RunId,
+    lease_ms: i64,
+    io: Arc<dyn AgentIo>,
+) -> Result<Option<Held>, KitError> {
+    if let Some(held) = try_lease(owner, queue, run_id, lease_ms, io).await? {
+        return Ok(held);
+    }
+    let queue = queue.expect("only a job queue refuses a lease");
+    Err(held_elsewhere(owner, queue.as_ref(), run_id).await)
+}
+
+/// Records once what run `run_id` owed, `owed`, on `ledger` when `e` says
+/// another holder took the run before its step was saved, as
+/// `settle_lost` does. Output: `LeaseLost` naming what the ledger
+/// refused, or `e` unchanged otherwise.
+pub(crate) async fn settle_if_lost(
+    run_id: RunId,
+    ledger: &dyn UsageLedger,
+    owed: Vec<OwedEntry>,
+    e: KitError,
+) -> KitError {
+    match lost_conflict(e) {
+        Ok(source) => KitError::LeaseLost {
+            run_id,
+            unsettled: settle_lost(run_id, ledger, owed).await,
+            source,
+        },
+        Err(e) => e,
+    }
+}
+
+/// Splits the store conflict out of `e`, at any wrapping depth. Output:
+/// the conflict, or `e` unchanged when it is not one.
+fn lost_conflict(e: KitError) -> Result<CoreError, KitError> {
+    match e {
+        KitError::Store(c @ CoreError::Conflict { .. })
+        | KitError::Graph(GraphError::Store(c @ CoreError::Conflict { .. }))
+        | KitError::Agent(AgentError::Store(c @ CoreError::Conflict { .. })) => Ok(c),
+        KitError::InRun { run_id, source } => {
+            lost_conflict(*source).map_err(|source| KitError::InRun {
+                run_id,
+                source: Box::new(source),
+            })
+        }
+        other => Err(other),
+    }
+}
+
+/// A checkpoint store whose saves first renew the run's lease, so a step
+/// is never saved after another holder took the run. Branch writes and
+/// reads pass through: a finished branch stays kept for the next holder.
+pub(crate) struct LeasedStore {
+    inner: Arc<dyn CheckpointStore>,
+    keeper: LeaseKeeper,
+}
+
+/// Returns `store` behind `keeper`'s lease when there is one. Output: the
+/// store a held run saves to.
+pub(crate) fn kept_store(
+    store: Arc<dyn CheckpointStore>,
+    keeper: Option<LeaseKeeper>,
+) -> Arc<dyn CheckpointStore> {
+    match keeper {
+        Some(keeper) => Arc::new(LeasedStore {
+            inner: store,
+            keeper,
+        }),
+        None => store,
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for LeasedStore {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.keeper.check().await?;
+        self.inner.save(cp).await
+    }
+
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.latest(run_id).await
+    }
+
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.inner.history(run_id).await
+    }
+
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.at(run_id, step).await
+    }
+
+    async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
+        self.inner.prune(run_id, keep_last).await
+    }
+
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.inner.save_branch(run_id, step, write).await
+    }
+
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.inner.drop_branch_writes(run_id, below).await
+    }
+
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        self.inner.link_fork(link).await
+    }
+
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        self.inner.forks(parent).await
     }
 }
 
@@ -508,7 +660,12 @@ impl BuiltAgent {
         let stop = cancel.clone();
         let task = async move {
             let _claim = claim;
-            agent.finish(&io, &mut run, store.as_ref(), &stop).await
+            let lessor = agent.clone();
+            lessor
+                .with_lease(run_id, store, move |store| async move {
+                    agent.finish(&io, &mut run, store.as_ref(), &stop).await
+                })
+                .await
         };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))

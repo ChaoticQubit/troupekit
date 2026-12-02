@@ -1,5 +1,7 @@
 use crate::agent::Agent;
-use crate::built::{detached, held_elsewhere, leased, Cancel, Claim, Discard, Held};
+use crate::built::{
+    detached, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Discard, Held,
+};
 use crate::error::KitError;
 use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
 use crate::laws::Laws;
@@ -20,13 +22,11 @@ use troupekit_agent::{
     SimpleIo, UsageLedger,
 };
 use troupekit_core::clock::Clock;
-use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
 use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper};
-use troupekit_graph::settle::settle_lost;
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };
@@ -862,24 +862,6 @@ pub(crate) async fn keep_run(store: &dyn CheckpointStore, run: &GraphRun) -> Res
     Ok(())
 }
 
-/// Settles once what `run` owed when `e` says another holder took the run
-/// before its step was saved, as `settle_lost` does. Output: `LeaseLost`
-/// naming what the ledger did not record, or `e` unchanged otherwise.
-pub(crate) async fn settle_if_lost(io: &dyn GraphIo, run: &GraphRun, e: KitError) -> KitError {
-    let source = match e {
-        KitError::Store(c @ CoreError::Conflict { .. }) => c,
-        KitError::Graph(GraphError::Store(c @ CoreError::Conflict { .. })) => c,
-        other => return other,
-    };
-    let run_id = run.run_id();
-    let unsettled = settle_lost(run_id, io.agent().ledger(), run.owed_entries()).await;
-    KitError::LeaseLost {
-        run_id,
-        unsettled,
-        source,
-    }
-}
-
 #[async_trait]
 impl GraphIo for KitIo {
     fn agent(&self) -> &dyn AgentIo {
@@ -1265,15 +1247,16 @@ impl BuiltGraph {
     /// Output: the lease, `None` without a queue, or `Config` while another
     /// process or host worker holds it or for a queue that cannot renew.
     pub(crate) async fn hold(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
-        if let Some(held) = self.try_hold(run_id).await? {
-            return Ok(held);
-        }
         let inner = &self.inner;
-        let queue = inner
-            .queue
-            .as_ref()
-            .expect("only a job queue refuses a lease");
-        Err(held_elsewhere(&inner.owner, queue.as_ref(), run_id).await)
+        let io = inner.io.base.agent.clone();
+        lease(
+            &inner.owner,
+            inner.queue.as_ref(),
+            run_id,
+            inner.lease_ms,
+            io,
+        )
+        .await
     }
 
     /// Leases run `run_id` as `hold` does and runs `work`, given the
@@ -1299,17 +1282,15 @@ impl BuiltGraph {
     /// is live.
     pub(crate) async fn try_hold(&self, run_id: RunId) -> Result<Option<Option<Held>>, KitError> {
         let inner = &self.inner;
-        let Some(queue) = &inner.queue else {
-            return Ok(Some(None));
-        };
         let io = inner.io.base.agent.clone();
-        match Held::take(queue.clone(), run_id, inner.lease_ms, io).await {
-            Ok(held) => Ok(held.map(Some)),
-            Err(e) => Err(KitError::config(
-                &inner.owner,
-                format!("run {run_id} cannot be leased: {e}"),
-            )),
-        }
+        try_lease(
+            &inner.owner,
+            inner.queue.as_ref(),
+            run_id,
+            inner.lease_ms,
+            io,
+        )
+        .await
     }
 
     /// Returns the validated workflow this graph runs: for a chain, built
@@ -1367,7 +1348,11 @@ impl BuiltGraph {
             };
             let outcome = match stepped {
                 Ok(outcome) => outcome,
-                Err(e) => return Err(in_run(settle_if_lost(io, run, e).await)),
+                Err(e) => {
+                    let owed = run.owed_entries();
+                    let e = settle_if_lost(run_id, io.agent().ledger(), owed, e).await;
+                    return Err(in_run(e));
+                }
             };
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
