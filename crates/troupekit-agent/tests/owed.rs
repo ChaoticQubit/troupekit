@@ -65,6 +65,16 @@ fn helper() -> Persona {
     Persona::parse("test/helper.toml", text).unwrap()
 }
 
+/// Steps `run` through one tool turn: the model call that asks for the
+/// tools, then the step that runs them, since a run starts at its model
+/// call and runs tools on the next step. Both steps continue.
+/// Input: the run and its io. Output: none.
+async fn tool_turn(run: &mut AgentRun, io: &dyn troupekit_agent::io::AgentIo) {
+    for _ in 0..2 {
+        assert_eq!(run.step(io).await, troupekit_agent::StepOutcome::Continue);
+    }
+}
+
 /// The member records its first call, the ledger refuses its second, and
 /// the member stops owing that one. The caller must record only the owed
 /// call under the shared key, never the member's whole usage again.
@@ -633,10 +643,7 @@ async fn a_caller_settle_retried_after_the_write_counts_a_handed_debt_once() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        run.step(&s.io).await,
-        troupekit_agent::StepOutcome::Continue
-    );
+    tool_turn(&mut run, &s.io).await;
     assert!(run.owes(), "the refused handed debt stays owed");
     let cut = run.checkpoint();
     let at_cut = run.usage().cost_usd_micros;
@@ -839,10 +846,7 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
     )
     .await
     .unwrap();
-    assert_eq!(
-        run.step(&s.io).await,
-        troupekit_agent::StepOutcome::Continue
-    );
+    tool_turn(&mut run, &s.io).await;
     assert_eq!(a_model.seen().len(), 1, "member A ran");
     assert!(
         b_model.seen().is_empty(),
@@ -940,14 +944,11 @@ impl Rerun {
         }
     }
 
-    /// Runs the caller's step from its saved start and drops it unsaved,
-    /// as a crash before the step's save does. Output: none.
+    /// Runs the caller's tool turn from its saved start and drops it
+    /// unsaved, as a crash before the tool step's save does. Output: none.
     async fn crash_after_step(&self) {
         let mut run = AgentRun::from_checkpoint(&self.start).unwrap();
-        assert_eq!(
-            run.step(&self.io).await,
-            troupekit_agent::StepOutcome::Continue
-        );
+        tool_turn(&mut run, &self.io).await;
     }
 }
 
@@ -1137,10 +1138,7 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
     .checkpoint();
     let crash_after_step = || async {
         let mut run = AgentRun::from_checkpoint(&start).unwrap();
-        assert_eq!(
-            run.step(&s.io).await,
-            troupekit_agent::StepOutcome::Continue
-        );
+        tool_turn(&mut run, &s.io).await;
     };
     crash_after_step().await;
     assert_eq!(
