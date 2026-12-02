@@ -745,36 +745,33 @@ impl AgentRun {
     /// a caller that takes the debt over, such as the caller of a member
     /// run on its ledger. Entries under other keys stay owed here. Taking
     /// any moves the run to its next step, so the caller saves it as such.
-    /// A hold a taken entry names that an entry left here also names is
+    /// With `kept_at`, a hold a taken entry shares with one left here is
     /// marked handed, so this run never releases it while the caller may
-    /// still record under it; a handed id no entry left here names is
-    /// passed on, so the saved run no longer lists it. A taken entry with
-    /// a hold id is kept in `handed_out` with `now_ms`, saved with the run,
-    /// so a rerun of the same call after a caller crash can hand it again.
+    /// record under it, and a taken entry with a hold id is kept in
+    /// `handed_out` with that time, so a rerun after a caller crash can hand
+    /// it again. A handed id no entry left here names is passed on.
     /// Output: the entries taken, with hold ids.
     pub(crate) fn hand_over_owed(
         &mut self,
         keys: &[String],
-        now_ms: i64,
+        kept_at: Option<i64>,
     ) -> Vec<(String, Usage, Option<u64>)> {
         let before = self.unrecorded.len();
         let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
             .into_iter()
             .partition(|(k, _, _)| keys.contains(k));
         self.unrecorded = kept;
-        for (_, _, h) in &taken {
+        for (k, u, h) in taken.iter().filter(|_| kept_at.is_some()) {
             let shared = h.filter(|id| self.unrecorded.iter().any(|(_, _, o)| *o == Some(*id)));
             if let Some(id) = shared.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
             }
-        }
-        for (k, u, h) in &taken {
             if let Some(id) = h {
                 self.handed_out.push(Handed {
                     key: k.clone(),
                     usage: *u,
                     hold: *id,
-                    at_ms: Some(now_ms),
+                    at_ms: kept_at,
                 });
             }
         }
@@ -803,8 +800,9 @@ impl AgentRun {
                 .handed_out
                 .iter()
                 .rposition(|h| h.key == *k && h.usage == *u && h.hold == *id);
-            let at = at.expect("hand_over_owed kept every entry with an id");
-            self.handed_out.remove(at);
+            if let Some(at) = at {
+                self.handed_out.remove(at);
+            }
         }
         self.unrecorded.splice(0..0, owed);
         self.handed.append(&mut self.passed);
@@ -966,6 +964,42 @@ impl AgentRun {
                 !owed_here || self.handed.contains(&id),
                 "a shared hold is marked handed"
             );
+        }
+        if !self.owes() {
+            let settled = self.settle(io).await;
+            assert!(settled.is_ok(), "settling nothing records nothing");
+            assert!(self.kept.0.is_empty(), "a settled run keeps no hold");
+        }
+    }
+
+    /// Ends the store holds of the debt in `handed` at hand-over, for a
+    /// ledger whose `record_held` may count a key twice: each hold no entry
+    /// still owed here names is released, kept or known only by id, so its
+    /// room frees now and the caller records the debt itself. Once nothing
+    /// is owed, settles to end the rest. Output: none.
+    pub(crate) async fn release_handed_holds(
+        &mut self,
+        io: &dyn AgentIo,
+        handed: &[(String, Usage, Option<u64>)],
+    ) {
+        self.passed.clear();
+        let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|id| self.unrecorded.iter().all(|(_, _, h)| *h != Some(*id)));
+        for id in ids {
+            if let Some(at) = self.kept.0.iter().position(|r| r.stored() == Some(id)) {
+                release(io, self.kept.0.remove(at)).await;
+                continue;
+            }
+            if let Err(e) = io.ledger().release(id).await {
+                trace!(
+                    Trace::Budget,
+                    "budget.release",
+                    ok = false,
+                    error = content(e.to_string()),
+                );
+            }
         }
         if !self.owes() {
             let settled = self.settle(io).await;

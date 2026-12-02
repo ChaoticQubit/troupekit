@@ -57,6 +57,11 @@ pub(crate) fn cases() -> Vec<Case> {
             body: retained_hold,
         },
         Case {
+            name: "ledger_that_records_held_once_counts_a_key_once_per_hold",
+            needs: &[Cap::Ledger],
+            body: records_held_once,
+        },
+        Case {
             name: "ledger_records_an_op_once_per_key",
             needs: &[Cap::Ledger],
             body: records_once,
@@ -185,6 +190,43 @@ fn expired_hold(opened: &dyn Opened) -> CaseFuture<'_> {
         ensure!(
             total(l.as_ref(), "user:5").await? == 40,
             "a key the expired hold still names did not record once"
+        );
+        Ok(())
+    })
+}
+
+/// A ledger that says `records_held_once` must keep holds and count each
+/// key once per hold id while the hold is live, after its release, and
+/// for 30 days after it ended, sweeps included. A ledger that says false
+/// passes: its caller records handed debt alone.
+fn records_held_once(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        if !l.records_held_once() {
+            return Ok(());
+        }
+        let id = match ok(l.hold(&[("goal:9", 1_000)], 100).await, "hold")? {
+            Hold::Held(id) => id,
+            other => {
+                return Err(format!(
+                    "records_held_once is true but hold returned {other:?}"
+                ))
+            }
+        };
+        for _ in 0..2 {
+            ok(l.record_held("goal:9", spend(40), id).await, "record_held")?;
+        }
+        ensure!(
+            total(l.as_ref(), "goal:9").await? == 40,
+            "a key counted twice under one live hold"
+        );
+        ok(l.release(id).await, "release")?;
+        opened.advance(HOLD_RETENTION_MS - 1);
+        admit_other(l.as_ref(), "other:9").await?;
+        ok(l.record_held("goal:9", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "goal:9").await? == 40,
+            "a key counted again within 30 days of its hold's end"
         );
         Ok(())
     })

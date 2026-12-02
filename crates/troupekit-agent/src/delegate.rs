@@ -416,7 +416,8 @@ impl AgentTool {
         let mut run = match restored {
             Some(mut run) => {
                 run.tighten(&limits);
-                if run.record_handed(self.io.as_ref()).await {
+                let once = self.io.ledger().records_held_once();
+                if once && run.record_handed(self.io.as_ref()).await {
                     if let Some(store) = &self.settings.store {
                         run.save_next(store.as_ref()).await;
                     }
@@ -473,8 +474,11 @@ impl AgentTool {
     /// are left to the caller, which can overcount but never drops spend.
     /// Either way the member's in-process room under the keys the caller
     /// records goes with them, so it stays held until the caller records.
-    /// Entries with a hold id handed in earlier calls are handed again, so
-    /// a caller that crashed before saving its step never loses them.
+    /// On a ledger that `records_held_once`, entries with a hold id handed
+    /// in earlier calls are handed again, so a caller that crashed before
+    /// saving its step never loses them; on any other ledger the member
+    /// ends their holds at hand-over and keeps none, so a caller crash
+    /// between the member's return and the caller's record loses that debt.
     /// Output: the keys reported as recorded, the owed entries with their
     /// hold ids, and the in-process room handed over.
     async fn hand_over(
@@ -486,9 +490,13 @@ impl AgentTool {
         Vec<(String, Usage, Option<u64>)>,
         Vec<Reservation>,
     ) {
-        let now_ms = self.io.clock().now_ms();
-        let again = run.handed_again(&shared, now_ms);
-        let owed = run.hand_over_owed(&shared, now_ms);
+        let kept_at =
+            Some(self.io.clock().now_ms()).filter(|_| self.io.ledger().records_held_once());
+        let again = match kept_at {
+            Some(now_ms) => run.handed_again(&shared, now_ms),
+            None => Vec::new(),
+        };
+        let owed = run.hand_over_owed(&shared, kept_at);
         if owed.is_empty() {
             return (shared, again, Vec::new());
         }
@@ -507,7 +515,11 @@ impl AgentTool {
             }
         }
         let room = run.hand_room(&keys);
-        run.hand_holds_over(self.io.as_ref(), &owed).await;
+        if kept_at.is_some() {
+            run.hand_holds_over(self.io.as_ref(), &owed).await;
+        } else {
+            run.release_handed_holds(self.io.as_ref(), &owed).await;
+        }
         let mut owed = owed;
         owed.extend(again);
         (shared, owed, room)

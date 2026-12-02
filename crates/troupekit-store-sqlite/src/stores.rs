@@ -766,6 +766,12 @@ fn drop_old_ops(tx: &Transaction<'_>, now_ms: i64, horizon_ms: i64) -> Result<()
 
 #[async_trait]
 impl UsageLedger for SqliteStore {
+    /// True: `record_held` counts a key once per hold id, and an ended
+    /// hold's row stays `HOLD_RETENTION_MS`, 30 days, before a sweep.
+    fn records_held_once(&self) -> bool {
+        true
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         let key = key.to_string();
         self.call(move |conn| Ok(read_usage(conn, &key)?.cost_usd_micros))

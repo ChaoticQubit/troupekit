@@ -453,6 +453,14 @@ pub trait UsageLedger: Send + Sync {
         let _ = (keys, amount);
         Ok(None)
     }
+
+    /// True only if `record_held` counts a key at most once per hold id
+    /// while the ledger keeps the hold, live, ended or released, for at
+    /// least 30 days after it ends. The default false means a member's
+    /// handed debt is recorded only by its caller.
+    fn records_held_once(&self) -> bool {
+        false
+    }
 }
 
 /// Names one ledger object by its address, so a caller run and a member

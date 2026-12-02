@@ -394,6 +394,10 @@ impl Holding {
 
 #[async_trait]
 impl UsageLedger for Holding {
+    fn records_held_once(&self) -> bool {
+        true
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -842,6 +846,10 @@ impl RefusesOnceSqlite {
 
 #[async_trait]
 impl UsageLedger for RefusesOnceSqlite {
+    fn records_held_once(&self) -> bool {
+        self.inner.records_held_once()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }

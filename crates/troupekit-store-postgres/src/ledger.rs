@@ -276,6 +276,12 @@ impl PgStore {
 
 #[async_trait]
 impl UsageLedger for PgStore {
+    /// True: `record_held` counts a key once per hold id, and an ended
+    /// hold's row stays `HOLD_RETENTION_MS`, 30 days, before a sweep.
+    fn records_held_once(&self) -> bool {
+        true
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         let rows = self
             .one(

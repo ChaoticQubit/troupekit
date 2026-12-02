@@ -276,6 +276,10 @@ impl Holding {
 
 #[async_trait]
 impl UsageLedger for Holding {
+    fn records_held_once(&self) -> bool {
+        true
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -1102,6 +1106,10 @@ impl RefusingSqlite {
 
 #[async_trait]
 impl UsageLedger for RefusingSqlite {
+    fn records_held_once(&self) -> bool {
+        self.inner.records_held_once()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -1345,4 +1353,86 @@ async fn a_member_restored_past_the_hold_retention_never_records_its_handed_debt
     assert_eq!(reports[0]["fields"]["ok"], false);
     assert_eq!(reports[0]["fields"]["hold"], *hold);
     assert_eq!(reports[0]["fields"]["cost_usd_micros"], spend);
+}
+
+/// A host ledger with store holds whose `record_held` is the default
+/// `record`, so it may count a key twice under one hold.
+struct PlainHolds(Arc<Holding>);
+
+#[async_trait]
+impl UsageLedger for PlainHolds {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.0.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.0.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
+        self.0.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        self.0.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.0.release(id).await
+    }
+}
+
+/// G10: on a ledger that does not record held debt once, a stored member
+/// ends its handed hold at hand-over and keeps no handed entry, so its
+/// caller's record is the only one and a later call adds nothing.
+#[tokio::test]
+async fn a_member_on_a_ledger_without_held_once_leaves_its_handed_debt_to_the_caller() {
+    let holding = Arc::new(Holding::default());
+    holding.refused.lock().unwrap().push("user:1".into());
+    let ledger = Arc::new(PlainHolds(holding.clone()));
+    let model = FakeModel::new(vec![text("member answer")]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default().with_store(Arc::new(Saves::default())),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0)
+        .with_ledger(
+            troupekit_core::store::LedgerId::of(ledger.as_ref()),
+            vec!["user:1".into()],
+        )
+        .with_periods(
+            None,
+            Some(PeriodLimit {
+                key: "user:1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+        );
+    let call = || troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx);
+    let first = call().await.unwrap();
+    let [(key, usage, Some(hold))] = first.owed.as_slice() else {
+        panic!("the member hands one entry with its hold: {:?}", first.owed);
+    };
+    assert!(
+        holding.released().contains(hold),
+        "the handed hold was not ended at hand-over"
+    );
+    holding.refused.lock().unwrap().clear();
+    ledger.record_held(key, *usage, *hold).await.unwrap();
+    let again = call().await.unwrap();
+    assert!(again.owed.is_empty(), "handed again: {:?}", again.owed);
+    assert_eq!(
+        holding.cost("user:1"),
+        usage.cost_usd_micros,
+        "the handed debt was counted twice"
+    );
 }
