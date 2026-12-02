@@ -807,4 +807,49 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn the_release_pr_runs_the_release_build_assertions() {
+        let root = super::super::repo_root().join(".github/workflows");
+        let ci = std::fs::read_to_string(root.join("ci.yml")).expect("ci.yml");
+        let condition = Regex::new(r"(?m)^    if:\s*(.+?)\s*$").expect("regex");
+        let release: Vec<String> = jobs_of(&ci)
+            .1
+            .into_iter()
+            .filter(|(_, parts)| {
+                condition.captures(&parts[0]).is_some_and(|c| {
+                    c[1].contains("startsWith(github.head_ref, 'release/')")
+                        && !c[1].contains("!startsWith(github.head_ref, 'release/')")
+                })
+            })
+            .filter(|(_, parts)| {
+                parts[1..]
+                    .iter()
+                    .any(|s| s.contains("cargo xtask check-asserts"))
+            })
+            .map(|(job, _)| job)
+            .collect();
+        assert!(!release.is_empty(), "no release PR job runs check-asserts");
+    }
+
+    #[test]
+    fn mobile_has_no_push_path() {
+        let root = super::super::repo_root().join(".github/workflows");
+        let mobile = std::fs::read_to_string(root.join("mobile.yml")).expect("mobile.yml");
+        let e2e = std::fs::read_to_string(root.join("e2e.yml")).expect("e2e.yml");
+        assert!(
+            mobile.contains("  workflow_call:"),
+            "mobile.yml is only called"
+        );
+        assert!(
+            e2e.contains("github.event_name == 'pull_request' &&\n      startsWith(github.head_ref, 'release/')"),
+            "e2e.yml calls mobile.yml on pull requests only"
+        );
+        for dead in ["FULL", "github.event_name", "needs.changes"] {
+            assert!(
+                !mobile.contains(dead),
+                "mobile.yml still has the push path: {dead}"
+            );
+        }
+    }
 }
