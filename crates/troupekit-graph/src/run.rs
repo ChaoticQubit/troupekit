@@ -385,7 +385,7 @@ struct Marks {
 /// Which branch a kept write belongs to, stable across settle, restore and
 /// step bumps: its node, its map item when it is one, and how many earlier
 /// branches share both. Branch indices move when a settled branch fans out.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Slot {
     node: String,
     item: Option<(String, usize)>,
@@ -485,6 +485,8 @@ pub struct GraphRun {
     gotos: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owed: Vec<Owed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owed_taken: Vec<Slot>,
 }
 
 /// One cost the ledger has not taken: its key, the usage, and the id of
@@ -574,6 +576,7 @@ impl GraphRun {
             owed_tries: 0,
             gotos: 0,
             owed: Vec::new(),
+            owed_taken: Vec::new(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -903,11 +906,28 @@ impl GraphRun {
     /// keeps the job queued until it does.
     pub fn owes(&self) -> bool {
         !self.owed.is_empty()
+            || self.pending_kept_owed().next().is_some()
             || self.branches.iter().any(|b| match &b.at {
                 At::Agent { run, .. } => run.owes(),
                 At::Flow { run } => run.owes(),
                 _ => false,
             })
+    }
+
+    /// Returns the kept tool results of the next step, as loaded by
+    /// `restore`, that carry spend their ledger refused and have not given
+    /// it to `owed` yet: a stopped run never applies them, so `owes` and
+    /// `settle_owed` read them here. Read only.
+    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, &Vec<Owed>)> {
+        self.marks
+            .iter()
+            .filter(|m| m.step == self.steps + 1)
+            .flat_map(|m| m.done.iter())
+            .filter_map(|(slot, f)| match f {
+                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed)),
+                _ => None,
+            })
+            .filter(|(slot, _)| !self.owed_taken.contains(slot))
     }
 
     /// Returns the step number: how many durable changes the run has had.
@@ -936,6 +956,7 @@ impl GraphRun {
         self.parent = None;
         self.recovered.clear();
         self.marks = None;
+        self.owed_taken.clear();
         self.reserve = None;
         self.unread_kept = false;
         self.gone.clear();
@@ -1666,7 +1687,9 @@ impl GraphRun {
             let at = live.iter().position(|s| s == slot).map(|i| &self.branches[i].at);
             let spent = match (finished, at) {
                 (Finished::Tool { usage, owed, .. }, _) => {
-                    self.owed.extend(owed.iter().cloned());
+                    if !self.owed_taken.contains(slot) {
+                        self.owed.extend(owed.iter().cloned());
+                    }
                     *usage
                 }
                 (Finished::Agent { run: kept, .. }, Some(At::Agent { run: current, .. }))
@@ -1682,6 +1705,7 @@ impl GraphRun {
             };
             self.usage += spent;
         }
+        self.owed_taken.clear();
         check_kept_usage(&before, &self.usage());
     }
 
@@ -1787,7 +1811,16 @@ impl GraphRun {
         self.worked = false;
         self.gone.clear();
         self.made.clear();
-        let marks = self.marks.take();
+        let mut marks = self.marks.take();
+        let taken = std::mem::take(&mut self.owed_taken);
+        if let Some(m) = marks.as_mut().filter(|m| m.step == self.steps + 1) {
+            for slot in &taken {
+                let Some(Finished::Tool { owed, .. }) = m.done.get_mut(slot) else {
+                    unreachable!("a taken slot names a kept tool result of the next step");
+                };
+                owed.clear();
+            }
+        }
         let reserve = self.reserve.take();
         self.recovered.clear();
         match (reserve, store) {
@@ -1906,6 +1939,15 @@ impl GraphRun {
         io: &'a dyn GraphIo,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
+            let pending: Vec<(Slot, Vec<Owed>)> = self
+                .pending_kept_owed()
+                .map(|(slot, owed)| (slot.clone(), owed.clone()))
+                .collect();
+            for (slot, owed) in pending {
+                self.owed.extend(owed);
+                self.owed_taken.push(slot);
+            }
+            assert!(self.pending_kept_owed().next().is_none(), "every pending kept debt moved once");
             let mut tried = !self.owed.is_empty();
             self.settle_own_owed(io).await;
             for branch in &mut self.branches {
