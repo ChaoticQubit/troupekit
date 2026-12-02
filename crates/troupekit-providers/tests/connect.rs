@@ -31,7 +31,10 @@ async fn connect_with_returns_a_metered_model_for_the_vendor() {
     let mut req = CompletionRequest::user("hi", 64);
     req.temperature = Some(0.3);
     let reply = model.complete(&req).await.unwrap();
-    assert_eq!(reply.usage.cost_usd_micros, 648);
+    assert_eq!(
+        reply.usage.cost_usd_micros, 641,
+        "10 input at 4, 2 cache reads at 0.2 and 30 output at 20 micros: 640.4, rounded up"
+    );
     let sent = &transport.sent()[0];
     assert_eq!(sent.url, "https://api.anthropic.com/v1/messages");
     assert_eq!(sent.header("x-api-key"), Some("test-key"));
