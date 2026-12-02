@@ -1,9 +1,11 @@
+//! What the host supplies to a graph run on every step.
+
 use crate::condition::Conditions;
 use crate::error::GraphError;
 use crate::flow::Flow;
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use troupekit_agent::budget::UsageLedger;
 use troupekit_agent::eval::EvalRegistry;
 use troupekit_agent::{AgentError, AgentIo, EventSink, ModelHandle, Persona, PersonaLoader};
@@ -15,17 +17,27 @@ use troupekit_tools::ToolRegistry;
 use troupekit_trace::TraceSpec;
 
 /// Everything live a graph run needs, supplied by the host on every step:
-/// the `AgentIo` its agent and tool nodes use, persona loading by name
+/// the [`AgentIo`] its agent and tool nodes use, persona loading by name
 /// and the router conditions.
+///
+/// [`SimpleGraphIo`] builds one from plain fields.
 #[async_trait]
 pub trait GraphIo: Send + Sync {
+    /// Returns the agent io that agent and tool nodes use.
     fn agent(&self) -> &dyn AgentIo;
+
+    /// Loads persona `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`AgentError`] of a persona that does not load.
     async fn persona(&self, name: &str) -> Result<Persona, AgentError>;
+
+    /// Returns the router conditions.
     fn conditions(&self) -> &Conditions;
 
     /// Returns the trace settings of persona `name`, applied to the agent
     /// run of every node using it. The default is `None`, no tracing.
-    /// Input: the persona name. Output: the spec.
     async fn persona_trace(&self, _name: &str) -> Option<TraceSpec> {
         None
     }
@@ -62,19 +74,22 @@ pub trait GraphIo: Send + Sync {
     }
 }
 
-/// A `GraphIo` built from plain fields: an agent io, a persona loader and
+/// A [`GraphIo`] built from plain fields: an agent io, a persona loader and
 /// conditions. Good for tests, examples and single-user hosts.
-/// `new` starts with the built-in conditions.
+///
+/// [`SimpleGraphIo::new`] starts with the built-in conditions.
 pub struct SimpleGraphIo {
+    /// The agent io for agent and tool nodes.
     pub agent: Arc<dyn AgentIo>,
+    /// The persona loader.
     pub personas: PersonaLoader,
+    /// The router conditions.
     pub conditions: Conditions,
 }
 
 impl SimpleGraphIo {
     /// Builds an io over `agent` and `personas` with only the built-in
     /// `flag` condition; add more through the `conditions` field.
-    /// Returns the io.
     pub fn new(agent: Arc<dyn AgentIo>, personas: PersonaLoader) -> Self {
         Self {
             agent,
@@ -172,7 +187,7 @@ pub(crate) struct NodeIo<'a> {
 impl<'a> NodeIo<'a> {
     /// Builds the io for agent node `node` running persona slug `persona`,
     /// emitting through `emitter`. Everything else delegates to the
-    /// emitter's agent io. Returns the io.
+    /// emitter's agent io.
     pub fn new(emitter: &'a Emitter<'a>, node: &'a str, persona: &'a str) -> Self {
         Self {
             inner: emitter.io,

@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_agent::io::{AgentIo, SimpleIo, VecSink};
-use troupekit_agent::run::{drive, AgentRun, RunState, StepOutcome};
+use troupekit_agent::run::{AgentRun, RunState, StepOutcome, drive};
 use troupekit_agent::{AgentError, InMemoryLedger, Limits, PeriodLimit, Persona, UsageLedger};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
@@ -22,7 +22,7 @@ use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, MeteredModel, Model, Price,
     RetryModel, RetryPolicy, StopReason,
 };
-use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput, ToolRegistry};
+use troupekit_tools::{HostedTool, ToolContext, ToolOutput, ToolRegistry, hosted, typed_tool};
 
 pub(crate) const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -267,10 +267,12 @@ async fn answers_without_tools_and_streams_events() {
         bodies.last().unwrap(),
         EventBody::RunFinished { .. }
     ));
-    assert!(events
-        .iter()
-        .enumerate()
-        .all(|(i, e)| e.seq == i as u64 && e.run_id == run.run_id() && e.at_ms == 1_000));
+    assert!(
+        events
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.seq == i as u64 && e.run_id == run.run_id() && e.at_ms == 1_000)
+    );
     let cost = PRICE.cost_usd_micros(&usage(10, 5));
     assert_eq!(
         run.usage(),
@@ -282,11 +284,12 @@ async fn answers_without_tools_and_streams_events() {
         }
     );
     let req = &s.model.seen()[0];
-    assert!(req
-        .system
-        .as_deref()
-        .unwrap()
-        .starts_with("You are Coach. Plans."));
+    assert!(
+        req.system
+            .as_deref()
+            .unwrap()
+            .starts_with("You are Coach. Plans.")
+    );
     assert!(req.tools.is_empty() && req.output_schema.is_none());
 }
 
@@ -613,9 +616,11 @@ async fn non_json_is_a_validation_failure() {
         run_to_end(&mut run, &s.io).await,
         StepOutcome::Done(json!({"n": 2, "items": []}))
     );
-    assert!(run.messages()[2]
-        .text_content()
-        .contains("answer is not JSON"));
+    assert!(
+        run.messages()[2]
+            .text_content()
+            .contains("answer is not JSON")
+    );
 }
 
 #[tokio::test]
@@ -741,9 +746,11 @@ async fn low_judge_score_repairs() {
         run_to_end(&mut run, &s.io).await,
         StepOutcome::Done(json!("short"))
     );
-    assert!(run.messages()[2]
-        .text_content()
-        .contains("judge: score 2 is below 7: long"));
+    assert!(
+        run.messages()[2]
+            .text_content()
+            .contains("judge: score 2 is below 7: long")
+    );
 }
 
 #[tokio::test]
@@ -1083,12 +1090,13 @@ async fn checkpoint_every_step_matches_uninterrupted() {
         serde_json::to_value(&straight).unwrap()
     );
     assert_eq!(a.sink.events(), b.sink.events());
-    assert!(b
-        .sink
-        .events()
-        .iter()
-        .enumerate()
-        .all(|(i, e)| e.seq == i as u64));
+    assert!(
+        b.sink
+            .events()
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.seq == i as u64)
+    );
 }
 
 #[tokio::test]
@@ -1598,9 +1606,11 @@ async fn unknown_tool_or_eval_fails_at_new() {
         instructions: String::new(),
         ..persona("")
     };
-    assert!(AgentRun::new(&unloaded, ask(), Limits::default(), &s.io)
-        .await
-        .is_err());
+    assert!(
+        AgentRun::new(&unloaded, ask(), Limits::default(), &s.io)
+            .await
+            .is_err()
+    );
     assert!(
         AgentRun::new(&persona(""), vec![], Limits::default(), &s.io)
             .await
@@ -1668,9 +1678,11 @@ async fn http_model_end_to_end() {
         ]
     );
     assert_eq!(transport.sent()[0].url, "https://h.test/chat/completions");
-    assert!(!serde_json::to_string(&run)
-        .unwrap()
-        .contains("sk-test-not-real"));
+    assert!(
+        !serde_json::to_string(&run)
+            .unwrap()
+            .contains("sk-test-not-real")
+    );
 }
 
 #[tokio::test]
@@ -1884,9 +1896,10 @@ async fn max_turns_law_event_is_emitted() {
     let records = trace_records(&sink);
     let laws = starts(&records, "law.check");
     assert!(laws.iter().all(|r| r["t"] == "event" && r["cat"] == "laws"));
-    assert!(laws
-        .iter()
-        .all(|r| r["fields"]["law"] == "step_keeps_model_calls_within_max_turns"));
+    assert!(
+        laws.iter()
+            .all(|r| r["fields"]["law"] == "step_keeps_model_calls_within_max_turns")
+    );
     assert_eq!(
         laws.iter().filter(|r| r["fields"]["held"] == true).count(),
         8

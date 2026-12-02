@@ -29,8 +29,38 @@ impl<A, F> TypedTool<A, F> {
 }
 
 /// Builds a tool called `name` from the argument type `A` and closure `f`.
-/// `f` receives the parsed arguments and an owned `ToolContext`, so it may
-/// hold the context across awaits. Returns the tool; wrap it in an `Arc`.
+///
+/// `f` receives the parsed arguments and an owned [`ToolContext`], so it
+/// may hold the context across awaits. Wrap the tool in an `Arc` to
+/// register it. A call whose arguments do not parse as `A` returns
+/// [`ToolError::InvalidArgs`] without running `f`.
+///
+/// # Examples
+///
+/// ```
+/// use schemars::JsonSchema;
+/// use serde::Deserialize;
+/// use std::sync::Arc;
+/// use troupekit_tools::{ToolContext, ToolOutput, ToolRegistry, typed_tool};
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// struct Args {
+///     city: String,
+/// }
+///
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// let weather = typed_tool("weather", "Forecast for a city", |a: Args, _ctx: ToolContext| async move {
+///     Ok(ToolOutput::text(format!("Sunny in {}", a.city)))
+/// });
+/// let mut tools = ToolRegistry::new();
+/// tools.register(Arc::new(weather))?;
+/// let out = tools
+///     .call("weather", serde_json::json!({ "city": "Oslo" }), &ToolContext::default())
+///     .await?;
+/// assert_eq!(out.content, "Sunny in Oslo");
+/// # Ok(())
+/// # }
+/// ```
 pub fn typed_tool<A, F, Fut>(name: &str, description: &str, f: F) -> TypedTool<A, F>
 where
     A: DeserializeOwned + JsonSchema + Send + 'static,

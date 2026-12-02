@@ -1,3 +1,5 @@
+//! The graph run state machine: status, outcomes, steps and checkpoints.
+
 use crate::error::GraphError;
 use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, GRAPH_FORMAT_FLOW};
 use crate::io::{Emitter, GraphIo, NodeIo, ToolsIo};
@@ -32,28 +34,36 @@ pub const GRAPH_FORMAT: u32 = 1;
 const MAX_RETRY_DELAY_MS: u64 = 300_000;
 const BASE_RETRY_DELAY_MS: u64 = 1_000;
 
-/// Where a graph run stands, as in the run lifecycle: `queued` until its
-/// first step or after a resume, `running` only inside `step`,
-/// `checkpointed` between steps, waiting for a human or budget, or final.
+/// Where a graph run stands, as in the run lifecycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GraphStatus {
+    /// Before its first step or after a resume.
     Queued,
+    /// Only inside [`GraphRun::step`].
     Running,
+    /// Between steps.
     Checkpointed,
+    /// Waiting for a human answer; `reason` says why.
     WaitingHuman { reason: PauseReason },
+    /// Waiting for a budget raise; `reason` says why.
     WaitingBudget { reason: PauseReason },
+    /// Finished.
     Done,
+    /// Failed or stopped; `error` says what went wrong.
     Failed { error: String },
 }
 
 /// Why a run was stopped from outside a step: it used up its active-work
 /// time limit, or its owner cancelled it. A stopped run is `failed` and
-/// takes no step until `GraphRun::retry`.
+/// takes no step until [`GraphRun::retry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stop {
+    /// The run used up its active-work time limit of `limit_ms`
+    /// milliseconds.
     TimeLimit { limit_ms: u64 },
+    /// The owner cancelled the run.
     Cancelled,
 }
 
@@ -133,21 +143,30 @@ struct ToolFailure {
 /// stepping until `owes()` is false.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphOutcome {
+    /// Step again now.
     Continue,
+    /// A transient `error`; step again at `at_ms`, in Unix milliseconds.
     RetryAt { at_ms: i64, error: String },
+    /// Waiting for a human answer or a budget raise.
     Waiting(PauseReason),
+    /// Finished; holds the final state.
     Done(Map<String, Value>),
+    /// Failed; holds the error.
     Failed(String),
 }
 
 /// A human node waiting for its answer: the node, what it asks, its
 /// prompt and the state keys it reads, as the host shows them.
-/// Answer it with `GraphRun::resume`.
+/// Answer it with [`GraphRun::resume`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct HumanAsk {
+    /// The human node id.
     pub node: String,
+    /// What the node asks for.
     pub ask: Ask,
+    /// The node's prompt, if any.
     pub prompt: Option<String>,
+    /// The state keys the node reads, with their values.
     pub data: Map<String, Value>,
 }
 
@@ -445,8 +464,62 @@ enum KeptWrite {
 
 /// One graph run as plain serializable data: the workflow snapshot, the
 /// limits, the typed state, the active branches, status, usage, retry
-/// count, event `seq` and step number. The host calls `step` and saves
-/// `checkpoint()` after every step whose number moved.
+/// count, event `seq` and step number.
+///
+/// The host calls [`GraphRun::step`] and saves [`GraphRun::checkpoint`]
+/// after every step whose number moved.
+///
+/// # Examples
+///
+/// A run restored from its checkpoint goes on where it was saved; the
+/// crate root shows how the io in this example is built.
+///
+/// ```
+/// # use serde_json::Map;
+/// # use std::sync::Arc;
+/// # use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
+/// # use troupekit_graph::testing::{FnModel, text_reply};
+/// # use troupekit_graph::SimpleGraphIo;
+/// # use troupekit_providers::Price;
+/// # use troupekit_tools::ToolRegistry;
+/// use troupekit_agent::Limits;
+/// use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus, Workflow};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let model = Arc::new(FnModel::new("fake/m", |_| text_reply("hello", 10)));
+/// # let price = Price {
+/// #     input_usd_micros_per_mtok: 1_000_000,
+/// #     output_usd_micros_per_mtok: 2_000_000,
+/// #     verified: true,
+/// #     long_context: None,
+/// #     search_usd_micros: 0,
+/// # };
+/// # let agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, price);
+/// # let persona = "name = 'helper'\ndisplay_name = 'Helper'\nrole = 'Greets.'\n\
+/// #                goal = 'Say hello.'\ninstructions = 'Be brief.'\nmodel = 'fake/m'\n";
+/// # let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+/// #     "app",
+/// #     [("helper.toml".to_string(), persona.to_string())],
+/// # ))]);
+/// # let io = SimpleGraphIo::new(Arc::new(agent), personas);
+/// # let text = "name = 'greet'\nstart = 'hello'\n[state]\nreply = 'string'\n\
+/// #             [[nodes]]\nid = 'hello'\nkind = 'agent'\npersona = 'helper'\n\
+/// #             prompt = 'Say hello.'\nwrites = 'reply'\n\
+/// #             [[nodes]]\nid = 'done'\nkind = 'end'\n\
+/// #             [[edges]]\nfrom = 'hello'\nto = 'done'\n";
+/// let workflow = Workflow::parse("greet.toml", text)?;
+/// let run = GraphRun::new(workflow, Map::new(), Limits::default(), &io).await?;
+/// let saved = run.checkpoint();
+/// assert_eq!(saved.step, 0);
+///
+/// let mut run = GraphRun::from_checkpoint(&saved)?;
+/// while run.step(&io).await == GraphOutcome::Continue {}
+/// assert_eq!(run.status(), &GraphStatus::Done);
+/// assert_eq!(run.state()["reply"], "hello");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphRun {
@@ -668,6 +741,12 @@ impl GraphRun {
     /// Starts a run of `workflow` on `input` under `limits`. Checks before
     /// any step that every persona loads and can run, every tool and
     /// condition is registered and every input key is declared and typed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::Setup`] when a persona does not load or cannot
+    /// start an agent run, a tool or condition is not registered, or an
+    /// input key is undeclared or does not match its type.
     pub async fn new(
         workflow: Workflow,
         input: Map<String, Value>,
@@ -745,15 +824,13 @@ impl GraphRun {
     }
 
     /// Traces this run with `spec` from its next step on; the spec is kept
-    /// in the checkpoint, so a resumed run keeps it. Input: the spec.
-    /// Output: none.
+    /// in the checkpoint, so a resumed run keeps it.
     pub fn set_trace(&mut self, spec: TraceSpec) {
         self.trace = Some(SavedTrace::from_spec(&spec));
         assert_eq!(self.trace(), Some(spec));
     }
 
-    /// Returns the trace spec set with `set_trace`, if any.
-    /// Input: none. Output: the spec.
+    /// Returns the trace spec set with [`GraphRun::set_trace`], if any.
     pub fn trace(&self) -> Option<TraceSpec> {
         self.trace
             .as_ref()
@@ -819,8 +896,12 @@ impl GraphRun {
     }
 
     /// Sets the active-work time limit: the run stops once its steps have
-    /// taken `limit_ms` in total; time spent waiting never counts.
-    /// Returns the run. Call it before the first step.
+    /// taken `limit_ms` in total; time spent waiting never counts. Call it
+    /// before the first step.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `limit_ms` is 0.
     pub fn with_time_limit(mut self, limit_ms: u64) -> GraphRun {
         assert!(limit_ms > 0, "a time limit allows some work");
         self.time_limit_ms = Some(limit_ms);
@@ -848,7 +929,7 @@ impl GraphRun {
         self.time_limit_ms
     }
 
-    /// Whether the run has used up its active-work time limit.
+    /// Returns whether the run has used up its active-work time limit.
     /// Always false without a limit.
     /// The host checks it before every step.
     pub fn over_time(&self) -> bool {
@@ -858,7 +939,7 @@ impl GraphRun {
 
     /// Returns why the run was stopped, while it is stopped.
     /// None for runs that run, wait, finished or failed on their own.
-    /// Cleared by `retry`.
+    /// Cleared by [`GraphRun::retry`].
     pub fn stopped(&self) -> Option<&Stop> {
         self.stopped.as_ref()
     }
@@ -878,7 +959,8 @@ impl GraphRun {
         Ok(())
     }
 
-    /// Whether `retry` would continue the run: it was stopped, or it failed
+    /// Returns whether [`GraphRun::retry`] would continue the run: it was
+    /// stopped, or it failed
     /// on a tool's store or network error or ran out of transient retries.
     /// False for runs that run, wait, finished, or failed for good.
     pub fn retryable(&self) -> bool {
@@ -894,7 +976,11 @@ impl GraphRun {
     /// Continues a stopped or retryably failed run where it stopped, with
     /// active time back at zero and `time_limit_ms` as its new limit, and
     /// queues it. A failed tool call re-runs with its first idempotency key.
-    /// Returns `Resume` when the run is not `retryable`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::Resume`] when the run is not
+    /// [`retryable`](GraphRun::retryable).
     pub fn retry(&mut self, time_limit_ms: Option<u64>) -> Result<(), GraphError> {
         if !self.retryable() {
             return Err(GraphError::Resume(
@@ -942,9 +1028,13 @@ impl GraphRun {
         Ok(())
     }
 
-    /// Restores a run from `cp`. Returns `Checkpoint` when the state does
-    /// not parse, has another `GRAPH_FORMAT`, holds an agent run of another
-    /// format, is `running`, or does not match the checkpoint header.
+    /// Restores a run from `cp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::Checkpoint`] when the state does not parse, has
+    /// another [`GRAPH_FORMAT`], holds a trace or an agent run that does not
+    /// load, is `running`, or does not match the checkpoint header.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<GraphRun, GraphError> {
         let bad = |m: String| GraphError::Checkpoint(m);
         let mut run: GraphRun =
@@ -985,9 +1075,8 @@ impl GraphRun {
         Ok(run)
     }
 
-    /// Snapshots the run for a `CheckpointStore`: step 0 before the first
+    /// Snapshots the run for a checkpoint store: step 0 before the first
     /// step, then one more after every durable change.
-    /// Returns the checkpoint.
     pub fn checkpoint(&self) -> Checkpoint {
         assert_ne!(
             self.status,
@@ -1001,7 +1090,7 @@ impl GraphRun {
         }
     }
 
-    /// Whether the run failed because an agent node's host model failed in
+    /// Returns whether the run failed because an agent node's host model failed in
     /// its own callback. Taken from the node's typed failure, never from the
     /// error text, and saved in every checkpoint.
     pub fn host_failed(&self) -> bool {
@@ -1016,7 +1105,8 @@ impl GraphRun {
     }
 
     /// Returns the current status.
-    /// It changes only in `step`, `resume` and `raise_budget`.
+    /// It changes only in [`GraphRun::step`], [`GraphRun::resume`] and
+    /// [`GraphRun::raise_budget`].
     /// It is never `running` outside `step`.
     pub fn status(&self) -> &GraphStatus {
         &self.status
@@ -1595,7 +1685,12 @@ impl GraphRun {
 
     /// Answers human node `node` with `answer`, checked against the node's
     /// `writes` type, and queues the run; the branch moves on at the next
-    /// step. Returns `Resume` when no branch waits there or it does not fit.
+    /// step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::Resume`] when the run is done or failed, no
+    /// branch waits at `node`, or `answer` does not match the node's type.
     pub fn resume(&mut self, node: &str, answer: Value) -> Result<(), GraphError> {
         let bad = |m: String| GraphError::Resume(m);
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
@@ -4620,8 +4715,7 @@ fn check_kept_usage(before: &Usage, after: &Usage) {
 }
 
 /// Opens the `graph.step` span for one branch's work at `node`.
-/// Input: the node id, its kind name and the run step. Output: the span,
-/// disabled when the `graphs` category is off.
+/// The span is disabled when the `graphs` category is off.
 fn graph_step_span(node: &str, kind: &'static str, step: u64) -> Span {
     trace_span!(
         Trace::Graphs,
@@ -4632,8 +4726,8 @@ fn graph_step_span(node: &str, kind: &'static str, step: u64) -> Span {
     )
 }
 
-/// Writes one `graph.edge` event for the edge taken from `from` to `to`.
-/// Input: both node ids and the edge label, if any. Output: none.
+/// Writes one `graph.edge` event for the edge taken from `from` to `to`,
+/// with its label, if any.
 fn graph_edge(from: &str, to: &str, label: Option<&str>) {
     trace!(
         Trace::Graphs,

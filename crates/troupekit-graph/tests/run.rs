@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::{EventBody, PauseReason};
 use troupekit_core::message::{Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
 };
@@ -37,7 +37,9 @@ fn last_user(req: &CompletionRequest) -> String {
 fn persona(name: &str, extra: &str) -> (String, String) {
     (
         format!("{name}.toml"),
-        format!("name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"),
+        format!(
+            "name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"
+        ),
     )
 }
 
@@ -424,7 +426,9 @@ async fn new_checks_personas_tools_conditions_and_input() {
     let missing_tool = wf(&LINEAR.replace("tool = \"save_plan\"", "tool = \"nope\""));
     let m = setup(GraphRun::new(missing_tool, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("tool `nope`"), "{m}");
-    let routed = wf("name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n");
+    let routed = wf(
+        "name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n",
+    );
     let m = setup(GraphRun::new(routed, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("condition `custom`"), "{m}");
     let m = setup(
@@ -1324,12 +1328,13 @@ async fn a_failed_checkpoint_from_before_the_class_is_classified_from_its_error(
     let (f, run, log) =
         failed_in_save(ToolError::Failed("database: max clients reached".into())).await;
     let mut cp = run.checkpoint();
-    assert!(cp
-        .state
-        .as_object_mut()
-        .unwrap()
-        .remove("failure")
-        .is_some());
+    assert!(
+        cp.state
+            .as_object_mut()
+            .unwrap()
+            .remove("failure")
+            .is_some()
+    );
     let mut old = GraphRun::from_checkpoint(&cp).unwrap();
     assert!(old.retryable(), "a store failure saved without its class");
     old.retry(None).unwrap();

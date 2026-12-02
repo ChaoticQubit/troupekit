@@ -227,15 +227,7 @@ async fn local_only_agent_defaults_to_local_embedder() {
 }
 
 #[tokio::test]
-async fn local_selector_needs_file_or_download() {
-    let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
-    let agent = Agent::new("solo")
-        .instructions("Answer.")
-        .model("local/smollm2-135m-instruct-q2k");
-    let text = config_error(agent).await;
-    assert!(text.contains(".download(true)"), "{text}");
-    assert!(text.contains("ModelCache::fetch"), "{text}");
+async fn local_selector_names_unknown_and_doubled_models() {
     let unknown = Agent::new("solo")
         .instructions("Answer.")
         .local("no-such-model");
@@ -260,15 +252,6 @@ async fn toml_local_model_is_the_on_device_model() {
     let twice = toml_persona("local/smollm2-135m-instruct-q2k").local(on_device("x", 0));
     let text = config_error(twice).await;
     assert!(text.contains("once"), "{text}");
-}
-
-#[cfg(feature = "knowledge")]
-#[tokio::test]
-async fn toml_local_model_loads_from_the_cache() {
-    let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
-    let text = config_error(toml_persona("local/smollm2-135m-instruct-q2k")).await;
-    assert!(text.contains(".download(true)"), "{text}");
 }
 
 #[tokio::test]

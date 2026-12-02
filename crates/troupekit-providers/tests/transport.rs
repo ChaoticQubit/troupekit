@@ -1,6 +1,6 @@
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_providers::transport::{
-    read_body, HttpError, HttpErrorKind, HttpRequest, Scripted, ScriptedTransport, Transport,
+    HttpError, HttpErrorKind, HttpRequest, Scripted, ScriptedTransport, Transport, read_body,
 };
 
 fn req(url: &str) -> HttpRequest {

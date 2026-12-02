@@ -78,12 +78,12 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("a/Cargo.toml"),
-            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
         std::fs::write(
             dir.join("b/Cargo.toml"),
-            format!("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{package}\n\n[dev-dependencies]\n{dev}\n"),
+            format!("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{package}\n\n[dev-dependencies]\n{dev}\n"),
         )
         .unwrap();
         dir

@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use troupekit_context::load::{walk, LoadSettings, Walked};
-use troupekit_context::text::stable_hash;
 use troupekit_context::ContextError;
+use troupekit_context::load::{LoadSettings, Walked, walk};
+use troupekit_context::text::stable_hash;
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/load")
@@ -28,13 +28,24 @@ fn invalid_message(result: Result<Walked, ContextError>) -> String {
 #[test]
 fn walk_reads_txt_md_html_sorted() {
     let walked = walk(&fixture(), &LoadSettings::default()).unwrap();
-    assert_eq!(sources(&walked), ["guides/shipping.md", "guides/warranty.markdown", "notes.txt", "returns.html"]);
+    assert_eq!(
+        sources(&walked),
+        [
+            "guides/shipping.md",
+            "guides/warranty.markdown",
+            "notes.txt",
+            "returns.html"
+        ]
+    );
     assert_eq!(walked.unsupported, 1);
     assert_eq!(walked.symlinks, 0);
     let notes = &walked.files[2];
     assert_eq!(notes.text, "Refunds are paid within 14 days.\n");
     for file in &walked.files {
-        assert_eq!(file.content_hash, format!("{:016x}", stable_hash(&[&file.text])));
+        assert_eq!(
+            file.content_hash,
+            format!("{:016x}", stable_hash(&[&file.text]))
+        );
         assert_eq!(file.content_hash.len(), 16);
     }
     assert_eq!(walk(&fixture(), &LoadSettings::default()).unwrap(), walked);
@@ -43,9 +54,17 @@ fn walk_reads_txt_md_html_sorted() {
 #[test]
 fn html_scripts_and_tags_are_removed() {
     let walked = walk(&fixture(), &LoadSettings::default()).unwrap();
-    let html = walked.files.iter().find(|f| f.source == "returns.html").unwrap();
+    let html = walked
+        .files
+        .iter()
+        .find(|f| f.source == "returns.html")
+        .unwrap();
     assert!(html.text.contains("Returns"), "{}", html.text);
-    assert!(html.text.contains("Send items back with the label."), "{}", html.text);
+    assert!(
+        html.text.contains("Send items back with the label."),
+        "{}",
+        html.text
+    );
     for gone in ["<", ">", "steal", "color"] {
         assert!(!html.text.contains(gone), "{gone} left in {}", html.text);
     }
@@ -54,7 +73,11 @@ fn html_scripts_and_tags_are_removed() {
 #[test]
 fn front_matter_is_dropped() {
     let walked = walk(&fixture(), &LoadSettings::default()).unwrap();
-    let md = walked.files.iter().find(|f| f.source == "guides/shipping.md").unwrap();
+    let md = walked
+        .files
+        .iter()
+        .find(|f| f.source == "guides/shipping.md")
+        .unwrap();
     assert_eq!(md.text, "# Shipping\n\nOrders ship in 2 days.\n");
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "open.md", b"---\nnever closed\n");
@@ -72,7 +95,11 @@ fn symlink_outside_dir_is_not_followed() {
     write(outside.path(), "more/also.txt", b"private too");
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "inside.txt", b"public");
-    std::os::unix::fs::symlink(outside.path().join("secret.txt"), dir.path().join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        dir.path().join("link.txt"),
+    )
+    .unwrap();
     std::os::unix::fs::symlink(outside.path().join("more"), dir.path().join("linked_dir")).unwrap();
     let walked = walk(dir.path(), &LoadSettings::default()).unwrap();
     assert_eq!(sources(&walked), ["inside.txt"]);
@@ -111,7 +138,10 @@ fn hidden_files_are_skipped() {
     assert_eq!(walked.unsupported, 0);
     assert_eq!(walked.symlinks, 0);
     let shown = walk(dir.path(), &LoadSettings::default().with_skip_hidden(false)).unwrap();
-    assert_eq!(sources(&shown), [".env.txt", ".git/notes.txt", "visible.txt"]);
+    assert_eq!(
+        sources(&shown),
+        [".env.txt", ".git/notes.txt", "visible.txt"]
+    );
 }
 
 #[test]
@@ -129,16 +159,34 @@ fn file_count_depth_and_size_caps() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.txt", b"12345");
     write(dir.path(), "b.txt", b"1234");
-    let message = invalid_message(walk(dir.path(), &LoadSettings::default().with_max_file_bytes(4)));
-    assert!(message.contains("a.txt") && message.contains("max_file_bytes 4"), "{message}");
-    let walked = walk(dir.path(), &LoadSettings::default().with_max_file_bytes(5).with_max_files(2)).unwrap();
+    let message = invalid_message(walk(
+        dir.path(),
+        &LoadSettings::default().with_max_file_bytes(4),
+    ));
+    assert!(
+        message.contains("a.txt") && message.contains("max_file_bytes 4"),
+        "{message}"
+    );
+    let walked = walk(
+        dir.path(),
+        &LoadSettings::default()
+            .with_max_file_bytes(5)
+            .with_max_files(2),
+    )
+    .unwrap();
     assert_eq!(walked.files.len(), 2);
     let message = invalid_message(walk(dir.path(), &LoadSettings::default().with_max_files(1)));
     assert!(message.contains("max_files 1"), "{message}");
     write(dir.path(), "x/y/z.txt", b"deep");
     let message = invalid_message(walk(dir.path(), &LoadSettings::default().with_max_depth(1)));
     assert!(message.contains("max_depth 1"), "{message}");
-    assert_eq!(walk(dir.path(), &LoadSettings::default().with_max_depth(2)).unwrap().files.len(), 3);
+    assert_eq!(
+        walk(dir.path(), &LoadSettings::default().with_max_depth(2))
+            .unwrap()
+            .files
+            .len(),
+        3
+    );
 }
 
 #[test]
@@ -152,7 +200,10 @@ fn over_max_files_is_an_error_naming_the_cap() {
     assert_eq!(at_cap.files.len(), 3);
     let message = invalid_message(walk(dir.path(), &LoadSettings::default().with_max_files(2)));
     assert!(message.contains("max_files 2"), "{message}");
-    assert!(!message.contains(&dir.path().to_string_lossy().into_owned()), "{message}");
+    assert!(
+        !message.contains(&dir.path().to_string_lossy().into_owned()),
+        "{message}"
+    );
 }
 
 #[test]
@@ -174,7 +225,10 @@ fn over_max_entries_is_an_error() {
     }
     let at_cap = walk(dir.path(), &LoadSettings::default().with_max_entries(5)).unwrap();
     assert_eq!(at_cap.unsupported, 5);
-    let message = invalid_message(walk(dir.path(), &LoadSettings::default().with_max_entries(4)));
+    let message = invalid_message(walk(
+        dir.path(),
+        &LoadSettings::default().with_max_entries(4),
+    ));
     assert!(message.contains("max_entries 4"), "{message}");
 }
 
@@ -183,7 +237,10 @@ fn invalid_utf8_is_an_error_naming_the_source() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "docs/bad.txt", &[0x66, 0xff, 0xfe]);
     let message = invalid_message(walk(dir.path(), &LoadSettings::default()));
-    assert!(message.contains("docs/bad.txt") && message.contains("UTF-8"), "{message}");
+    assert!(
+        message.contains("docs/bad.txt") && message.contains("UTF-8"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -203,7 +260,10 @@ fn not_a_folder_is_refused() {
     write(dir.path(), "file.txt", b"x");
     let message = invalid_message(walk(&dir.path().join("file.txt"), &LoadSettings::default()));
     assert!(message.contains("not a folder"), "{message}");
-    assert!(matches!(walk(&dir.path().join("missing"), &LoadSettings::default()), Err(ContextError::Invalid(_))));
+    assert!(matches!(
+        walk(&dir.path().join("missing"), &LoadSettings::default()),
+        Err(ContextError::Invalid(_))
+    ));
 }
 
 #[test]
@@ -223,12 +283,18 @@ fn defaults_are_the_safe_values() {
 fn non_regular_files_are_skipped_not_opened() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.txt", b"a");
-    let status = std::process::Command::new("mkfifo").arg(dir.path().join("waiting.txt")).status().unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("waiting.txt"))
+        .status()
+        .unwrap();
     assert!(status.success());
     let root = dir.path().to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(walk(&root, &LoadSettings::default())).unwrap());
-    let walked = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("walk blocked on a FIFO").unwrap();
+    let walked = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("walk blocked on a FIFO")
+        .unwrap();
     assert_eq!(sources(&walked), ["a.txt"]);
     assert_eq!(walked.unsupported, 1);
     let follow = LoadSettings::default().with_follow_symlinks(true);
@@ -236,7 +302,10 @@ fn non_regular_files_are_skipped_not_opened() {
     let root = dir.path().to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(walk(&root, &follow)).unwrap());
-    let walked = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("walk blocked on a linked FIFO").unwrap();
+    let walked = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("walk blocked on a linked FIFO")
+        .unwrap();
     assert_eq!(sources(&walked), ["a.txt"]);
     assert_eq!(walked.unsupported, 2);
 }

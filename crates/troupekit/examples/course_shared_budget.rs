@@ -1,10 +1,10 @@
 use std::error::Error;
 use std::sync::Arc;
+use troupekit::SqliteStore;
 use troupekit::agent::{Limits, PeriodLimit};
 use troupekit::core::event::PauseReason;
 use troupekit::core::store::UsageLedger;
 use troupekit::prelude::*;
-use troupekit::SqliteStore;
 
 const MODEL: &str = "anthropic/claude-haiku-5-5";
 const ADA: &str = "user:ada";

@@ -4,15 +4,20 @@ use std::fmt;
 const SHOWN_BYTES_MAX: usize = 64;
 
 /// Errors from parsing trace settings or building a tracer.
-/// Input: caller settings. Output: one variant naming what was wrong.
-/// Later releases may add variants.
+///
+/// Each variant names what was wrong. Later releases may add variants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TraceError {
+    /// A category name matched no [`Trace`](crate::Trace); holds the name, cut to 64 bytes.
     UnknownTrace(String),
+    /// More than 64 trace names were given; holds the count.
     TooManyNames(usize),
+    /// More than 1024 secrets to scrub were given; holds the count.
     TooManySecrets(usize),
+    /// A tracer was built with no sink.
     MissingSink,
+    /// A tracer was built from inside a sink write or flush.
     InsideSink,
 }
 

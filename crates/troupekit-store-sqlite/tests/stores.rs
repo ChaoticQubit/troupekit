@@ -751,7 +751,7 @@ async fn blocking_store_call_keeps_parent_span() {
     use std::sync::Arc;
     use troupekit_core::store::{Filter, VectorRecord, VectorStore};
     use troupekit_store_sqlite::VectorSettings;
-    use troupekit_trace::{trace_span, MemorySink, Trace, Tracer};
+    use troupekit_trace::{MemorySink, Trace, Tracer, trace_span};
     let t = temp();
     let s = t.open().await;
     let vectors = s.vectors("docs", VectorSettings::new(4)).await.unwrap();
@@ -1144,14 +1144,18 @@ async fn record_once_refuses_an_op_outside_1_to_512_chars() {
     let t = temp();
     let store = t.open().await;
     assert!(store.record_once("user:7", paid(10), "").await.is_err());
-    assert!(store
-        .record_once("user:7", paid(10), &"a".repeat(513))
-        .await
-        .is_err());
-    assert!(store
-        .record_once("user:7", paid(10), &"é".repeat(513))
-        .await
-        .is_err());
+    assert!(
+        store
+            .record_once("user:7", paid(10), &"a".repeat(513))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .record_once("user:7", paid(10), &"é".repeat(513))
+            .await
+            .is_err()
+    );
     assert_eq!(
         store.period_total("user:7").await.unwrap(),
         0,

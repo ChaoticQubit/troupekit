@@ -25,9 +25,15 @@ struct Jobs {
     next_token: u64,
 }
 
-/// In-memory `JobQueue` for tests, examples and single-process hosts.
-/// Times come from the injected clock, so tests move leases forward
-/// with a `FixedClock`.
+/// In-memory [`JobQueue`] for tests, examples and single-process hosts.
+///
+/// Times come from the injected clock, so tests move leases forward with a
+/// [`FixedClock`](troupekit_core::clock::FixedClock).
+///
+/// # Panics
+///
+/// [`claim_due`](JobQueue::claim_due) panics when `lease_ms` is not
+/// positive.
 pub struct InMemQueue {
     clock: Arc<dyn Clock>,
     jobs: Mutex<Jobs>,
@@ -35,8 +41,8 @@ pub struct InMemQueue {
 
 impl InMemQueue {
     /// Builds an empty queue reading time from `clock`.
+    ///
     /// Share the clock with the runner's io.
-    /// Returns the queue.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
@@ -44,8 +50,9 @@ impl InMemQueue {
         }
     }
 
-    /// Returns the state of `run_id`'s job.
-    /// `None` when the run was never enqueued.
+    /// Returns the state of `run_id`'s job, or `None` when the run was
+    /// never enqueued.
+    ///
     /// Tests read it to check what the runner did.
     pub fn job(&self, run_id: RunId) -> Option<JobState> {
         self.lock().map.get(&run_id).map(|j| j.state.clone())

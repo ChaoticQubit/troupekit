@@ -3,14 +3,14 @@ use std::io::{BufReader, Write};
 use std::path::Path;
 
 use troupekit_trace::view::{
-    read_jsonl, render_html_only, render_terminal, SpanTree, TermOptions, ViewLimits,
+    SpanTree, TermOptions, ViewLimits, read_jsonl, render_html_only, render_terminal,
 };
 
 use crate::args::TraceArgs;
 
 /// Runs one `troupekit trace` call: reads the file, then prints the tree
 /// and timeline or writes the HTML page. `tty` says whether stdout is a
-/// terminal. Output: the text to print, or a message for exit code 1.
+/// terminal. Returns the text to print, or a message for exit code 1.
 pub fn run(call: &TraceArgs, tty: bool) -> Result<String, String> {
     let tree = read(&call.file)?;
     match &call.html {

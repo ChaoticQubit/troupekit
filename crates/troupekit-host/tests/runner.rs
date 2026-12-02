@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{planner_model, saving_tools, stack, APPROVAL, LINEAR};
+use common::{APPROVAL, LINEAR, planner_model, saving_tools, stack};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -255,9 +255,10 @@ async fn runner_process_emits_job_span() {
     };
     let jobs = starts("graph.job");
     assert_eq!(jobs.len(), 3);
-    assert!(jobs
-        .iter()
-        .all(|r| r["cat"] == "graphs" && r["fields"]["run"] == id.to_string().as_str()));
+    assert!(
+        jobs.iter()
+            .all(|r| r["cat"] == "graphs" && r["fields"]["run"] == id.to_string().as_str())
+    );
     let job_ids: Vec<&serde_json::Value> = jobs.iter().map(|r| &r["span"]).collect();
     let steps = starts("graph.step");
     assert_eq!(steps.len(), 3);

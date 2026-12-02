@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [dependencies]
@@ -34,6 +34,9 @@ knowledge = ["troupekit-kit/knowledge", "dep:troupekit-context"]
 
 [lints.cargo]
 unused_dependencies = "allow"
+
+[lints.rust]
+unsafe_code = "deny"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

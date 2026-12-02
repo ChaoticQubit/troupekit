@@ -1,4 +1,4 @@
-use crate::gbnf::{literal, schema_to_gbnf, GbnfBuilder, MAX_LENGTH};
+use crate::gbnf::{GbnfBuilder, MAX_LENGTH, literal, schema_to_gbnf};
 use crate::{Grammar, LocalError};
 use serde_json::Value;
 use troupekit_core::tool::ToolSpec;
@@ -13,20 +13,23 @@ const ARGUMENT_ONLY: [&str; 4] = [
     "propertyNames",
 ];
 
-/// Whether a local model may answer in text when tools are offered.
-/// `Auto` allows text or one tool call; `Required` allows only a call.
-/// Default `Auto`.
+/// Whether a local model may answer in text when tools are offered,
+/// [`ToolMode::Auto`] by default.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolMode {
+    /// Text or one tool call.
     #[default]
     Auto,
+    /// Exactly one tool call.
     Required,
 }
 
 /// Builds the system prompt block that lists the tools and the reply
-/// format `parse_reply` reads. Tool names and schemas are written as
-/// JSON, so a name cannot break out of its quotes. Empty for no tools.
+/// format [`parse_reply`](crate::parse_reply) reads; empty for no tools.
+///
+/// Tool names and schemas are written as JSON, so a name cannot break out
+/// of its quotes.
 pub fn tool_prompt(tools: &[ToolSpec], mode: ToolMode) -> String {
     turn_prompt(tools, mode, None)
 }
@@ -66,21 +69,29 @@ pub(crate) fn turn_prompt(tools: &[ToolSpec], mode: ToolMode, output: Option<&Va
 /// `{"tool":"<name>","arguments":<schema>}`, plus a plain-text branch in
 /// `ToolMode::Auto` that cannot open with `{` or `<`. Each branch may
 /// follow one `<think>...</think>` block, as a thinking model writes.
-/// Errors: no tools, more than 64, a root schema not `type: "object"`.
+///
+/// # Errors
+///
+/// Returns [`LocalError::Grammar`] for no tools, more than 64 tools, a
+/// tool schema without `type: "object"` at its root, a tool schema
+/// [`schema_to_gbnf`] refuses, or a grammar above [`Grammar::MAX_BYTES`].
 pub fn tool_grammar(tools: &[ToolSpec], mode: ToolMode) -> Result<Grammar, LocalError> {
     turn_grammar(tools, mode, None)
 }
 
-/// Builds the grammar for `output_schema`: generation must produce one
-/// JSON value of the schema. Input: the schema. Output: the grammar, or
-/// `LocalError::Grammar` for a schema the converter refuses.
+/// Builds the grammar for an output schema, so generation must produce
+/// one JSON value of the schema.
+///
+/// # Errors
+///
+/// Returns the [`schema_to_gbnf`] errors.
 pub fn output_grammar(schema: &Value) -> Result<Grammar, LocalError> {
     schema_to_gbnf(schema)
 }
 
 /// Builds the grammar a `LocalChat` turn uses: tool branches and, in
 /// `Auto`, the output schema (when given) or plain text as the last
-/// branch. Output: `None` when there is neither a tool nor a schema.
+/// branch; `None` when there is neither a tool nor a schema.
 pub(crate) fn request_grammar(
     tools: &[ToolSpec],
     mode: ToolMode,
@@ -153,7 +164,7 @@ fn turn_grammar(
 
 /// Tells whether a value of `schema` may be an object with a top-level
 /// `tool` key. Root `$ref`, `anyOf` and `oneOf` count as may, since
-/// their targets are not walked. Input: the output schema.
+/// their targets are not walked.
 fn may_hold_tool_key(schema: &Value) -> bool {
     let holds = |value: &Value| value.get("tool").is_some();
     ["$ref", "anyOf", "oneOf"]
@@ -229,8 +240,8 @@ fn arguments_schema(schema: &Value) -> Value {
 
 /// Rewrites an object whose keys come from a `propertyNames` enum and
 /// whose values share one `additionalProperties` schema as the same object
-/// with one optional property per key and no others. Output: `None` for
-/// any other object.
+/// with one optional property per key and no others; `None` for any other
+/// object.
 fn closed_map(obj: &serde_json::Map<String, Value>) -> Option<Value> {
     let names = obj.get("propertyNames")?.get("enum")?.as_array()?;
     let values = obj.get("additionalProperties").filter(|v| v.is_object())?;

@@ -7,13 +7,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use troupekit_context::ContextError;
 pub use troupekit_context::chunk::ChunkConfig;
 pub use troupekit_context::embed::Embedder;
-use troupekit_context::ingest::{document_records, Document, Origin};
-use troupekit_context::load::walk;
+use troupekit_context::ingest::{Document, Origin, document_records};
 pub use troupekit_context::load::LoadSettings;
+use troupekit_context::load::walk;
 use troupekit_context::text::stable_hash;
-use troupekit_context::ContextError;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_store_sqlite::SqliteVectors;
 
@@ -163,12 +163,22 @@ pub struct IngestReport {
     pub chunks: usize,
 }
 
-/// Ingests every loadable file under `dir` into `vectors`: unchanged
-/// files are skipped, others swapped in with `replace_source`, and after
-/// a complete walk a source is removed only when its file is gone from
-/// disk, checked again just before removal; filtered-out files stay.
-/// Output: the report, or an error for a walk cap, a blank scope or a
-/// store write that fails.
+/// Ingests every loadable file under `dir` into `vectors` and returns
+/// what it did.
+///
+/// Unchanged files are skipped, others swapped in with `replace_source`,
+/// and after a complete walk a source is removed only when its file is
+/// gone from disk, checked again just before removal; filtered-out files
+/// stay. A file that fails to chunk, embed or store is listed in
+/// [`IngestReport::failed`] instead of ending the call.
+///
+/// # Errors
+///
+/// - [`ContextError::Invalid`] for a blank scope, a
+///   [`max_remove_share`](IngestSettings::with_max_remove_share) above
+///   100, or a run that would remove more sources than the settings allow.
+/// - The walk's error when it passes one of its caps, before any write.
+/// - [`ContextError::Core`] when a store read or write fails.
 pub async fn ingest_dir(
     vectors: &SqliteVectors,
     embedder: &dyn Embedder,
@@ -264,8 +274,7 @@ pub async fn ingest_dir(
 /// origin and chunk config its chunks were made with and the embedder's
 /// id, so a settings or embedder change no longer matches and the file is
 /// ingested again. An embedder with no id hashes as before ids existed.
-/// Input: the content hash, the settings and the embedder id. Output: 16
-/// hex chars.
+/// Returns 16 hex chars.
 fn ingest_hash(content_hash: &str, settings: &IngestSettings, embedder: Option<&str>) -> String {
     let max = settings.chunk.max_tokens.to_string();
     let overlap = settings.chunk.overlap_tokens.to_string();
@@ -278,8 +287,7 @@ fn ingest_hash(content_hash: &str, settings: &IngestSettings, embedder: Option<&
 
 /// Refuses a run that would wipe the scope from an empty folder, or
 /// remove more than `max_remove_share` percent of its sources, unless
-/// `allow_remove_all`. Input: planned and stored counts, whether the walk
-/// found no file, and settings. Output: `Ok`, or `Invalid` with the count.
+/// `allow_remove_all`, with an `Invalid` error naming the count.
 fn check_removals(
     planned: usize,
     stored: usize,
@@ -374,7 +382,6 @@ impl Knowledge {
 
     /// Sets the SQLite file the index lives in.
     /// Default: the agent's `Storage::sqlite` file, else `./troupekit.db`.
-    /// Returns the settings.
     pub fn store(mut self, path: impl AsRef<Path>) -> Self {
         self.store = Some(path.as_ref().to_path_buf());
         self
@@ -383,7 +390,6 @@ impl Knowledge {
     /// Sets the embedder for the folder and for searches, overriding the
     /// catalog embedder of the agent's vendor; dimensions must match an
     /// existing index of the same name.
-    /// Returns the settings.
     pub fn embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.embedder = Some(embedder);
         self.on_device = false;
@@ -422,7 +428,6 @@ impl Knowledge {
 
     /// Sets the folder walk bounds and filters.
     /// Default `LoadSettings::default()`.
-    /// Returns the settings.
     pub fn load(mut self, load: LoadSettings) -> Self {
         self.load = load;
         self
@@ -430,7 +435,6 @@ impl Knowledge {
 
     /// Sets the chunk size and overlap, in estimated tokens.
     /// Default 200 tokens with 20 of overlap.
-    /// Returns the settings.
     pub fn chunk(mut self, chunk: ChunkConfig) -> Self {
         self.chunk = chunk;
         self

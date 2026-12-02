@@ -2,6 +2,9 @@
 use crate::common::{finish, graph_io, start, tools};
 use std::sync::Arc;
 #[cfg(feature = "sqlite")]
+use troupekit::SqliteStore;
+use troupekit::Troupe;
+#[cfg(feature = "sqlite")]
 use troupekit::core::clock::SystemClock;
 use troupekit::core::clock::{Clock, FixedClock};
 #[cfg(feature = "sqlite")]
@@ -13,9 +16,6 @@ use troupekit::core::message::{Message, Role};
 use troupekit::core::store::Checkpoint;
 #[cfg(feature = "sqlite")]
 use troupekit::core::store::JobState;
-#[cfg(feature = "sqlite")]
-use troupekit::SqliteStore;
-use troupekit::Troupe;
 
 #[cfg(feature = "sqlite")]
 fn system() -> Arc<dyn Clock> {

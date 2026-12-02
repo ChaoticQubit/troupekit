@@ -1,8 +1,8 @@
-use crate::host::{HostTransport, HttpSink, HOST_IDLE};
+use crate::host::{HOST_IDLE, HostTransport, HttpSink};
 use crate::records::{HostError, HostHeader, HostHttpRequest};
 use async_trait::async_trait;
 use std::any::Any;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -24,7 +24,7 @@ pub(crate) struct Head {
 /// Wraps host transport `host` as a core transport for one vendor: it
 /// sends only to URLs under `base`, plain `http` only when `plain_ok`,
 /// refuses a reported redirect and a final URL on another origin, and
-/// ends a body past `cap` bytes with `Rejected`. Output: the transport.
+/// ends a body past `cap` bytes with `Rejected`.
 pub(crate) fn wrap_transport(
     host: Arc<dyn HostTransport>,
     base: &str,

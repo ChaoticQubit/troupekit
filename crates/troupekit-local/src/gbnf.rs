@@ -54,10 +54,40 @@ integer ::= "-"? ( "0" | [1-9] [0-9]{0,15} )
 number ::= integer ( "." [0-9]{1,16} )? ( [eE] [-+]? [0-9]{1,3} )?
 "#;
 
-/// Converts a JSON Schema into a GBNF grammar whose start rule is `root`.
-/// Input: the schema; the supported keywords are listed in the 0.3 plan
-/// (R2). Output: the grammar, or `LocalError::Grammar` naming the first
-/// unsupported keyword, a broken bound, a cyclic `$ref` or the size cap.
+/// Converts a JSON Schema into a GBNF [`Grammar`] whose start rule is
+/// `root`.
+///
+/// Supported keywords: `type`, `properties`, `required`,
+/// `additionalProperties` (only `false`), `items`, `minItems`, `maxItems`, `enum`,
+/// `const`, `anyOf`, `oneOf`, `$ref` (to `#/$defs/<name>`), `maxLength`,
+/// `minimum`, `maximum` and `$defs`. Annotations such as `title`,
+/// `description` and `format` are accepted and ignored.
+///
+/// # Errors
+///
+/// Returns [`LocalError::Grammar`] naming the first unsupported keyword, a
+/// malformed or broken bound, a `$ref` that is cyclic or names no
+/// definition, a limit passed (nesting depth, list lengths, enum size), or
+/// a grammar above [`Grammar::MAX_BYTES`].
+///
+/// # Examples
+///
+/// ```
+/// use serde_json::json;
+/// use troupekit_local::schema_to_gbnf;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let schema = json!({
+///     "type": "object",
+///     "properties": { "city": { "type": "string", "maxLength": 64 } },
+///     "required": ["city"]
+/// });
+/// let grammar = schema_to_gbnf(&schema)?;
+/// assert_eq!(grammar.root(), "root");
+/// assert!(schema_to_gbnf(&json!({ "pattern": "^a" })).is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn schema_to_gbnf(schema: &Value) -> Result<Grammar, LocalError> {
     let mut builder = GbnfBuilder::new();
     let root = builder.schema(schema)?;
@@ -83,8 +113,8 @@ fn too_big(bytes: usize) -> LocalError {
 }
 
 /// Quotes `text` as one GBNF literal. Quotes, backslashes and control
-/// characters are escaped, so no input can end the literal early.
-/// Output: the literal with its surrounding double quotes.
+/// characters are escaped, so no input can end the literal early; the
+/// result includes its surrounding double quotes.
 pub(crate) fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -152,8 +182,8 @@ fn same_value(a: &Value, b: &Value) -> bool {
 
 /// Writes `value` in a canonical form where two values are JSON Schema
 /// equal exactly when their forms are equal: numbers by value (whole
-/// values as integer digits), object keys sorted. Input: the value and
-/// the output string. Output: the form, appended to `out`.
+/// values as integer digits), object keys sorted; the form is appended to
+/// `out`.
 fn canonical(value: &Value, out: &mut String) {
     match value {
         Value::Number(n) => out.push_str(&number_key(n)),
@@ -221,8 +251,8 @@ fn same_number(x: &serde_json::Number, y: &serde_json::Number) -> bool {
 }
 
 /// Reads bound `key` as an exact integer: integer JSON numbers as they
-/// are, fractions rounded up (`round_up`) or down. Output: the bound,
-/// `None` when absent, or an error past 16 digits or for a non-number.
+/// are, fractions rounded up (`round_up`) or down; `None` when absent, an
+/// error past 16 digits or for a non-number.
 fn integer_bound(
     obj: &Map<String, Value>,
     key: &str,
@@ -265,8 +295,8 @@ fn kind_of_name(name: &str) -> &'static str {
 
 /// Returns the `$defs` key a `$ref` of the form `#/$defs/<token>` names:
 /// exactly one non-empty JSON Pointer token, decoded per RFC 6901 (`~1`
-/// then `~0`). A deeper pointer such as `#/$defs/a/b` is not a key.
-/// Output: the key, or `None` for any other form.
+/// then `~0`). A deeper pointer such as `#/$defs/a/b`, or any other form,
+/// gives `None`.
 fn def_name(path: &str) -> Option<String> {
     let token = path.strip_prefix("#/$defs/")?;
     if token.is_empty() || token.contains('/') {
@@ -295,8 +325,8 @@ fn only_with(obj: &Map<String, Value>, form: &str, allowed: &[&str]) -> Result<(
 }
 
 /// Reads the whole `type` declaration: one type name or a list of 1 to
-/// 64 names, each a JSON Schema type. Output: the names, `None` when
-/// `type` is absent, or an error for any malformed member.
+/// 64 names, each a JSON Schema type; `None` when `type` is absent, an
+/// error for any malformed member.
 fn type_names(obj: &Map<String, Value>) -> Result<Option<Vec<&str>>, LocalError> {
     let not_strings = || fail("`type` must be a string or a list of strings");
     let names: Vec<&str> = match obj.get("type") {
@@ -322,7 +352,7 @@ fn type_names(obj: &Map<String, Value>) -> Result<Option<Vec<&str>>, LocalError>
 
 /// Checks that literal `value` (from `const` or `enum`) has a type the
 /// sibling `type` keyword allows, after checking the whole `type`
-/// declaration. Output: `Ok`, or an error naming `type`.
+/// declaration; a mismatch is an error naming `type`.
 fn check_literal(obj: &Map<String, Value>, form: &str, value: &Value) -> Result<(), LocalError> {
     let Some(names) = type_names(obj)? else {
         return Ok(());
@@ -435,8 +465,8 @@ fn non_negative(low: u64, high: u64) -> Vec<String> {
     parts
 }
 
-/// Checks the list form of `anyOf` and `oneOf`: 1 to 64 schemas.
-/// Output: the branches, or the error naming the limit.
+/// Checks the list form of `anyOf` and `oneOf`, 1 to 64 schemas, and
+/// returns the branches.
 fn branch_list(list: &Value) -> Result<&[Value], LocalError> {
     list.as_array()
         .map(Vec::as_slice)
@@ -525,7 +555,7 @@ impl GbnfBuilder {
     }
 
     /// Adds the rules for `schema`, whose `$ref`s resolve against its own
-    /// top-level `$defs`. Output: the GBNF expression that matches a
+    /// top-level `$defs`, and returns the GBNF expression that matches a
     /// value of the schema, to use in `rule` or `finish`.
     pub(crate) fn schema(&mut self, schema: &Value) -> Result<String, LocalError> {
         assert!(self.stack.is_empty(), "no $ref is open between schemas");
@@ -540,15 +570,15 @@ impl GbnfBuilder {
         Ok(expr)
     }
 
-    /// Adds one rule with GBNF body `body` under a generated name.
-    /// Output: the rule name, or the size-cap error.
+    /// Adds one rule with GBNF body `body` under a generated name and
+    /// returns the name; past the size cap it fails.
     pub(crate) fn rule(&mut self, body: String) -> Result<String, LocalError> {
         let id = self.alloc();
         self.set(id, body)
     }
 
     /// Builds the grammar with `root ::= <root>`, every rule, then the
-    /// base rules. Output: the checked `Grammar`, or `LocalError::Grammar`.
+    /// base rules, into a checked `Grammar`.
     pub(crate) fn finish(self, root: &str) -> Result<Grammar, LocalError> {
         let mut text = format!("{ROOT} ::= {root}\n");
         for rule in self.rules {
@@ -585,7 +615,7 @@ impl GbnfBuilder {
         let obj = match node {
             Value::Object(obj) => obj,
             Value::Bool(true) => {
-                return Err(fail("schema `true` allows any value; give it a `type`"))
+                return Err(fail("schema `true` allows any value; give it a `type`"));
             }
             Value::Bool(false) => return Err(fail("schema `false` allows no value")),
             _ => return Err(fail("a schema must be a JSON object")),
@@ -615,7 +645,7 @@ impl GbnfBuilder {
         }
         match (obj.get("anyOf"), obj.get("oneOf")) {
             (Some(_), Some(_)) => {
-                return Err(fail("a schema cannot hold both `anyOf` and `oneOf`"))
+                return Err(fail("a schema cannot hold both `anyOf` and `oneOf`"));
             }
             (Some(list), None) => {
                 only_with(obj, "anyOf", &[])?;
@@ -823,8 +853,8 @@ impl GbnfBuilder {
 
     /// Reads what `node` can match, following `$ref` and `anyOf`/`oneOf`
     /// lists up to 16 levels and at most 4,096 nodes per `oneOf`; past
-    /// either limit a node matches anything. Output: the shape, or an
-    /// error for an `enum` over 1,024 values.
+    /// either limit a node matches anything. An `enum` over 1,024 values
+    /// is an error.
     fn shape(&self, node: &Value, hops: usize, budget: &mut usize) -> Result<Shape, LocalError> {
         let Some(obj) = node.as_object().filter(|_| *budget > 0) else {
             return Ok(Shape::any());
@@ -926,7 +956,7 @@ impl GbnfBuilder {
             Some(_) => {
                 return Err(fail(
                     "`additionalProperties` other than false is not supported",
-                ))
+                ));
             }
         }
         let empty = Map::new();

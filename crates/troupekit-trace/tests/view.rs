@@ -2,9 +2,9 @@ use crate::support::lock;
 use std::io::Cursor;
 use std::sync::Arc;
 use troupekit_trace::view::{
-    read_jsonl, render_terminal, FieldValue, NodeKind, SpanTree, TermOptions, ViewLimits,
+    FieldValue, NodeKind, SpanTree, TermOptions, ViewLimits, read_jsonl, render_terminal,
 };
-use troupekit_trace::{content, trace, trace_span, MemorySink, Trace, TraceSet, Tracer};
+use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span};
 
 fn read(text: &str, limits: ViewLimits) -> SpanTree {
     read_jsonl(Cursor::new(text.as_bytes()), limits).unwrap()
@@ -199,9 +199,11 @@ fn control_characters_are_escaped() {
     let colored = render_terminal(&tree, &plain(40).with_color(true));
     for (at, _) in colored.match_indices('\u{1b}') {
         let code = &colored[at..];
-        assert!(["\u{1b}[0m", "\u{1b}[32m", "\u{1b}[31m", "\u{1b}[33m"]
-            .iter()
-            .any(|c| code.starts_with(c)));
+        assert!(
+            ["\u{1b}[0m", "\u{1b}[32m", "\u{1b}[31m", "\u{1b}[33m"]
+                .iter()
+                .any(|c| code.starts_with(c))
+        );
     }
 }
 
@@ -244,11 +246,23 @@ fn appended_sessions_keep_both_trees_and_sum_footers() {
     }
     let text = sink.lines().join("\n") + "\n";
     let tree = read(&text, ViewLimits::default());
-    let steps: Vec<_> = tree.nodes().iter().filter(|n| n.name() == "agent.step").collect();
+    let steps: Vec<_> = tree
+        .nodes()
+        .iter()
+        .filter(|n| n.name() == "agent.step")
+        .collect();
     assert_eq!(steps.len(), 2, "same span id in two traces stays two spans");
-    assert!(steps.iter().all(|n| n.kind() == NodeKind::Span && n.end_us().is_some()));
+    assert!(
+        steps
+            .iter()
+            .all(|n| n.kind() == NodeKind::Span && n.end_us().is_some())
+    );
     let (dropped, _) = tree.footer_counts().expect("footers read");
-    assert_eq!(dropped, 2 * 8, "each session dropped 8 end fields past the cap");
+    assert_eq!(
+        dropped,
+        2 * 8,
+        "each session dropped 8 end fields past the cap"
+    );
 }
 
 const HEADER_AB: &str = "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000ab\",\"name\":\"demo\",\"started_us\":1}\n";
@@ -291,12 +305,22 @@ fn reader_caps_fields_text_and_memory() {
 
 #[test]
 fn terminal_marks_partial_traces() {
-    let truncated = format!("{SAMPLE}{{\"v\":1,\"t\":\"truncated\",\"trace\":\"00000000000000ab\",\"ts_us\":3000}}\n");
+    let truncated = format!(
+        "{SAMPLE}{{\"v\":1,\"t\":\"truncated\",\"trace\":\"00000000000000ab\",\"ts_us\":3000}}\n"
+    );
     let out = render_terminal(&read(&truncated, ViewLimits::default()), &plain(40));
-    assert!(out.starts_with("trace demo 00000000000000ab\npartial: the writer stopped at its byte limit\n"), "{out}");
+    assert!(
+        out.starts_with(
+            "trace demo 00000000000000ab\npartial: the writer stopped at its byte limit\n"
+        ),
+        "{out}"
+    );
     let text: String = (1..=10).map(|i| start(i, 0, "s", i)).collect();
     let limited = read(&text, ViewLimits::default().with_records_max(3));
-    assert!(render_terminal(&limited, &plain(40)).contains("\npartial: the reader stopped at its limit\n"));
+    assert!(
+        render_terminal(&limited, &plain(40))
+            .contains("\npartial: the reader stopped at its limit\n")
+    );
     assert!(!render_terminal(&read(SAMPLE, ViewLimits::default()), &plain(40)).contains("partial"));
 }
 
@@ -306,18 +330,25 @@ fn terminal_header_names_combined_sessions() {
     let tree = read(&format!("{SAMPLE}{second}"), ViewLimits::default());
     assert_eq!(tree.sessions(), 2);
     let out = render_terminal(&tree, &plain(40));
-    assert!(out.starts_with("trace combined 2 sessions, last demo 00000000000000cd\n"), "{out}");
+    assert!(
+        out.starts_with("trace combined 2 sessions, last demo 00000000000000cd\n"),
+        "{out}"
+    );
     assert_eq!(read(SAMPLE, ViewLimits::default()).sessions(), 1);
 }
 
 #[test]
 fn timeline_labels_are_measured_in_columns() {
-    let text = start(1, 0, "\u{51e6}\u{7406}", 1) + &end(1, 5, 4) + &start(2, 0, "ab", 1) + &end(2, 5, 4);
+    let text =
+        start(1, 0, "\u{51e6}\u{7406}", 1) + &end(1, 5, 4) + &start(2, 0, "ab", 1) + &end(2, 5, 4);
     let tree = read(&text, ViewLimits::default());
     let out = render_terminal(&tree, &plain(40));
     let rows: Vec<&str> = out.lines().filter(|l| l.ends_with('|')).collect();
     assert_eq!(rows.len(), 2);
     let wide = rows[0].chars().count() + 2;
     assert_eq!(wide, rows[1].chars().count(), "{rows:?}");
-    assert_eq!(rows[0].find('|').unwrap(), "\u{51e6}\u{7406}".len() + 20 + 1);
+    assert_eq!(
+        rows[0].find('|').unwrap(),
+        "\u{51e6}\u{7406}".len() + 20 + 1
+    );
 }

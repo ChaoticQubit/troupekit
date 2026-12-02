@@ -10,8 +10,8 @@ use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 pub use troupekit_core::http::{
-    media_type, read_limited, Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
-    Method, Transport,
+    Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse, Method, Transport,
+    media_type, read_limited,
 };
 use troupekit_trace::{content, trace_span, url_for_trace, Trace};
 #[cfg(feature = "reqwest")]
@@ -20,9 +20,11 @@ use url::{Host, Url};
 #[cfg(feature = "reqwest")]
 const AGENT: &str = concat!("troupekit/", env!("CARGO_PKG_VERSION"));
 
-/// A tool's view of an answer read into memory: status, final URL, lower-case
-/// media type without parameters, the body cut at the size limit, and
-/// `truncated` when bytes were dropped.
+/// A tool's view of an answer read into memory.
+///
+/// Holds the status, the final URL, the lower-case media type without
+/// parameters, the body cut at the size limit, and `truncated` when bytes
+/// were dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     pub status: u16,
@@ -32,11 +34,19 @@ pub struct Received {
     pub truncated: bool,
 }
 
-/// Sends `req` through `http` and reads the whole body into memory, at most
-/// `HttpLimits::default().max_body_bytes` even when the transport has no cap.
-/// The span keeps the URL's origin in clear and its path as content, since
-/// some APIs carry a token in the path.
-/// Returns the answer, or the transport failure as a `ToolError`.
+/// Sends `req` through `http` and reads the whole body into memory.
+///
+/// The body is cut at `HttpLimits::default().max_body_bytes` even when the
+/// transport has no cap. The trace span keeps the URL's origin in clear and
+/// its path as content, since some APIs carry a token in the path. Any
+/// status counts as an answer.
+///
+/// # Errors
+///
+/// Returns the transport failure converted to a [`ToolError`]:
+/// [`ToolError::InvalidArgs`] for a malformed request,
+/// [`ToolError::Blocked`] for a refused address or scheme and
+/// [`ToolError::Http`] for every other failure.
 pub async fn receive(http: &dyn Transport, req: HttpRequest) -> Result<Received, ToolError> {
     let clean = url_for_trace(&req.url);
     let (origin, path) = split_origin(&clean);
@@ -63,7 +73,6 @@ pub async fn receive(http: &dyn Transport, req: HttpRequest) -> Result<Received,
 /// authority) and the rest, at the first `/` or `\\` after the authority.
 /// `//` marks an authority only at the start or right after a scheme; any
 /// other input has an empty origin, so a relative path stays withheld.
-/// Input: the clean URL. Output: the origin and the path.
 fn split_origin(clean: &str) -> (&str, &str) {
     let Some(at) = clean
         .find("//")
@@ -79,9 +88,8 @@ fn split_origin(clean: &str) -> (&str, &str) {
     clean.split_at(end)
 }
 
-/// Reports whether `text` is a URL scheme with its colon: an ASCII letter,
-/// then letters, digits, `+`, `-` or `.`, then `:`.
-/// Input: the text before `//`. Output: true for a scheme.
+/// Reports whether `text`, the text before `//`, is a URL scheme with its
+/// colon: an ASCII letter, then letters, digits, `+`, `-` or `.`, then `:`.
 fn is_scheme(text: &str) -> bool {
     let Some(name) = text.strip_suffix(':') else {
         return false;
@@ -106,6 +114,7 @@ async fn receive_body(http: &dyn Transport, req: HttpRequest) -> Result<Received
 }
 
 /// Limits for one request, redirects included.
+///
 /// The default is 2 MiB of body, 15 seconds in total and 5 redirects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpLimits {
@@ -125,10 +134,24 @@ impl Default for HttpLimits {
 }
 
 /// HTTP client that only reaches allowed addresses, public unicast by
-/// default. Each hop's host is resolved, every address checked and the
-/// connection pinned to a checked address; GET redirects are re-checked and
-/// a cross-origin hop drops all request headers. The body is read eagerly
+/// default.
+///
+/// Each hop's host is resolved, every address checked and the connection
+/// pinned to a checked address; GET redirects are re-checked and a
+/// cross-origin hop drops all request headers. The body is read eagerly
 /// inside the time and size limits. No proxy is used.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_tools::{GuardedHttp, HttpLimits, MAX_TEXT_CHARS, Tool, web_fetch};
+///
+/// let http = Arc::new(GuardedHttp::new(HttpLimits::default()));
+/// let fetch = web_fetch(http, MAX_TEXT_CHARS);
+/// assert_eq!(fetch.spec().name, "web_fetch");
+/// assert!(fetch.uses_network());
+/// ```
 #[cfg(feature = "reqwest")]
 #[derive(Debug, Clone)]
 pub struct GuardedHttp {
@@ -138,8 +161,8 @@ pub struct GuardedHttp {
 
 #[cfg(feature = "reqwest")]
 impl GuardedHttp {
-    /// Builds a client that reaches public unicast addresses only.
-    /// Returns the client with `limits` applied to every request.
+    /// Builds a client that reaches public unicast addresses only, with
+    /// `limits` applied to every request.
     pub fn new(limits: HttpLimits) -> Self {
         Self {
             limits,
@@ -325,10 +348,22 @@ async fn pinned_addr(url: &Url, allow: fn(IpAddr) -> bool) -> Result<SocketAddr,
         .ok_or_else(|| network(format!("{url}: host has no address")))
 }
 
-/// Whether `ip` is a public unicast address a tool may reach.
+/// Reports whether `ip` is a public unicast address a tool may reach.
+///
 /// Private, loopback, link-local, unspecified, multicast, broadcast, CGNAT,
 /// documentation, reserved and unique-local ranges are not, nor IPv6 forms
 /// that embed such an IPv4 address.
+///
+/// # Examples
+///
+/// ```
+/// use std::net::IpAddr;
+/// use troupekit_tools::is_public_ip;
+///
+/// assert!(is_public_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+/// assert!(!is_public_ip("10.0.0.1".parse::<IpAddr>().unwrap()));
+/// assert!(!is_public_ip("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+/// ```
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -539,12 +574,17 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     fn redirect(to: &str) -> String {
-        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
     }
 
     #[cfg(feature = "reqwest")]
     fn ok(mime: &str, body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[cfg(feature = "reqwest")]

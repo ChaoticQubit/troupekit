@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use troupekit::context::ContextError;
 use troupekit::context::chunk::ChunkConfig;
 use troupekit::context::embed::{Embedder, HashingEmbedder};
-use troupekit::context::ingest::{Origin, META_ORIGIN, META_SCOPE, META_SOURCE};
+use troupekit::context::ingest::{META_ORIGIN, META_SCOPE, META_SOURCE, Origin};
 use troupekit::context::load::LoadSettings;
-use troupekit::context::ContextError;
 use troupekit::core::store::{Filter, KeywordStore, VectorStore};
-use troupekit::knowledge::{ingest_dir, IngestSettings};
+use troupekit::knowledge::{IngestSettings, ingest_dir};
 use troupekit::{SqliteStore, SqliteVectors, VectorSettings};
 
 const DIMS: usize = 32;
@@ -39,10 +39,10 @@ impl Embedder for Counting {
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(word) = self.poison {
-            if texts.iter().any(|t| t.contains(word)) {
-                return Err(ContextError::Embed("model refused the batch".into()));
-            }
+        if let Some(word) = self.poison
+            && texts.iter().any(|t| t.contains(word))
+        {
+            return Err(ContextError::Embed("model refused the batch".into()));
         }
         self.inner.embed(texts).await
     }

@@ -42,8 +42,7 @@ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 
 /// Reads and parses the route policy file at `path`: a regular file of at
 /// most `RoutePolicy::MAX_BYTES`, opened without waiting on a named pipe.
-/// Input: the owner for errors and the path. Output: the policy or the
-/// reason it was refused.
+/// Errors name `owner` and the reason the file was refused.
 fn read_policy(owner: &str, path: &Path) -> Result<RoutePolicy, KitError> {
     let shown = path.display().to_string();
     let fail = |m: String| KitError::config(owner, format!("route file `{shown}` {m}"));
@@ -124,7 +123,7 @@ impl RouteConfig {
     /// Picks the model handle the agent runs on; a route keeps its daily
     /// cloud spend in `ledger`. `cloud` resolves the `.model(..)` selector
     /// and is called only when the result can use it, so a private or
-    /// local-only agent needs no cloud key. Output: the handle or an error.
+    /// local-only agent needs no cloud key.
     pub(crate) fn handle(
         &self,
         owner: &str,
@@ -159,14 +158,14 @@ impl RouteConfig {
                         return Err(KitError::config(
                             owner,
                             "route target `local` needs an on-device model: call .local(..)",
-                        ))
+                        ));
                     }
                 },
                 CLOUD if self.local_only => {
                     return Err(KitError::config(
                         owner,
                         "route target `cloud` needs a cloud model: call .model(\"vendor/model\")",
-                    ))
+                    ));
                 }
                 CLOUD if self.private => builder.remote(CLOUD, Arc::new(Unreachable), Price::FREE),
                 CLOUD => {
@@ -178,9 +177,9 @@ impl RouteConfig {
                     return Err(KitError::config(
                         owner,
                         format!(
-                        "route target `{other}` is not a kit target: name them `local` and `cloud`"
-                    ),
-                    ))
+                            "route target `{other}` is not a kit target: name them `local` and `cloud`"
+                        ),
+                    ));
                 }
             };
         }
@@ -253,8 +252,7 @@ impl Model for Unreachable {
         Err(unreachable_call())
     }
 
-    /// Fails like `complete`, billed nothing, since no request is sent.
-    /// Output: the failed call with zero usage.
+    /// Fails like `complete` with zero usage, since no request is sent.
     async fn complete_billed(
         &self,
         _req: &CompletionRequest,
@@ -262,8 +260,7 @@ impl Model for Unreachable {
         Err(FailedCall::from(unreachable_call()))
     }
 
-    /// Fails like `stream`, billed nothing, since no request is sent.
-    /// Output: the failed call with zero usage.
+    /// Fails like `stream` with zero usage, since no request is sent.
     async fn stream_billed(
         &self,
         _req: &CompletionRequest,

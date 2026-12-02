@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 /// In-memory `CheckpointStore` for tests and examples.
 /// `default()` keeps only the latest checkpoint per run and no branch writes
@@ -222,9 +222,10 @@ impl CheckpointStore for InMemCheckpoints {
     }
 }
 
-/// In-memory `MemoryLog` for tests and examples.
-/// Applies the same conditional-append rule as durable stores;
-/// an unknown log reads as empty.
+/// In-memory [`MemoryLog`] for tests and examples.
+///
+/// Applies the same conditional-append rule as durable stores; an unknown
+/// log reads as empty.
 #[derive(Default)]
 pub struct InMemMemory(Mutex<HashMap<String, Vec<Message>>>);
 
@@ -254,7 +255,8 @@ impl MemoryLog for InMemMemory {
     }
 }
 
-/// In-memory `VectorStore` doing a full cosine scan.
+/// In-memory [`VectorStore`] doing a full cosine scan.
+///
 /// Fine for tests and small corpora; records with the same id are replaced.
 /// Ties in score are broken by id for a stable order.
 pub struct InMemVectors {
@@ -264,8 +266,10 @@ pub struct InMemVectors {
 
 impl InMemVectors {
     /// Creates an empty index for vectors of `dims` dimensions.
+    ///
+    /// # Panics
+    ///
     /// Panics when `dims` is zero, which no embedding model produces.
-    /// Returns the new index.
     pub fn new(dims: usize) -> Self {
         assert!(dims > 0, "vector dimension must be positive");
         Self {
@@ -275,8 +279,8 @@ impl InMemVectors {
     }
 
     /// Checks a vector length `len` against the index dimension.
-    /// Returns `CoreError::DimensionMismatch` when they differ,
-    /// otherwise `Ok(())`.
+    ///
+    /// Returns `CoreError::DimensionMismatch` when they differ.
     fn check(&self, len: usize) -> Result<(), CoreError> {
         if len == self.dims {
             Ok(())
@@ -339,9 +343,10 @@ impl VectorStore for InMemVectors {
     }
 }
 
-/// In-memory `BlobStore` for tests and examples.
-/// Holds every blob's bytes in a map keyed by path;
-/// `get` of an unknown path returns `CoreError::NotFound`.
+/// In-memory [`BlobStore`] for tests and examples.
+///
+/// Holds every blob's bytes in a map keyed by path; `get` of an unknown
+/// path returns [`CoreError::NotFound`].
 #[derive(Default)]
 pub struct InMemBlobs(Mutex<HashMap<String, Vec<u8>>>);
 

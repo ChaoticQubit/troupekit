@@ -6,9 +6,27 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 
-/// Builds one `CompletionResponse` from the deltas of one reply.
+/// Builds one [`CompletionResponse`] from the deltas of one reply.
+///
 /// Unary and streamed replies both go through it, so they cannot drift.
-/// Feed deltas in order with `push`, then call `finish` once.
+/// Feed deltas in order with [`push`](Fold::push), then call
+/// [`finish`](Fold::finish) once.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_providers::fold::Fold;
+/// use troupekit_providers::{Delta, StopReason};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut fold = Fold::new();
+/// fold.push(&Delta::TextDelta { text: "Hel".into() })?;
+/// fold.push(&Delta::TextDelta { text: "lo".into() })?;
+/// fold.push(&Delta::Stop { reason: StopReason::EndTurn })?;
+/// assert_eq!(fold.finish()?.message.text_content(), "Hello");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct Fold {
     parts: Vec<ContentPart>,
@@ -21,15 +39,20 @@ pub struct Fold {
 
 impl Fold {
     /// Starts an empty fold for one reply.
-    /// Returns the fold.
-    /// Push every delta of the reply, then call `finish`.
+    ///
+    /// Push every delta of the reply, then call [`finish`](Fold::finish).
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Adds one `delta`: text joins the previous text part, argument
     /// fragments join their call, usage overwrites the totals so far.
-    /// Returns `Decode` for a call started twice or arguments for no call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `Decode` for a tool call without
+    /// an id or a name, a call or hosted block started twice, or arguments
+    /// for no call.
     pub fn push(&mut self, delta: &Delta) -> Result<(), ProviderError> {
         match delta {
             Delta::TextDelta { text } => {
@@ -95,7 +118,7 @@ impl Fold {
                 None => {
                     return Err(decode_error(format!(
                         "arguments for unknown tool call {index}"
-                    )))
+                    )));
                 }
             },
             Delta::Usage {
@@ -146,16 +169,22 @@ impl Fold {
         }
     }
 
-    /// Reports whether a stop reason has arrived, which a reply sends at
-    /// its end, so a stream read to its end without one was cut off.
-    /// Output: true once a stop delta was pushed.
+    /// Reports whether a stop delta was pushed, which a reply sends at its
+    /// end, so a stream read to its end without one was cut off.
     pub(crate) fn stopped(&self) -> bool {
         self.stop.is_some()
     }
 
-    /// Ends the reply and builds the response. Tool arguments are parsed
-    /// as JSON (empty means `{}`), and an end-turn stop with tool calls
-    /// becomes `ToolUse`. Returns `Network` when no stop reason arrived.
+    /// Ends the reply and builds the response.
+    ///
+    /// Tool arguments are parsed as JSON (empty means `{}`), and an end-turn
+    /// stop with tool calls becomes `ToolUse`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `Network` when no stop reason
+    /// arrived, and of kind `Decode` when tool arguments or a hosted tool's
+    /// input are not JSON.
     pub fn finish(self) -> Result<CompletionResponse, ProviderError> {
         let Fold {
             mut parts,

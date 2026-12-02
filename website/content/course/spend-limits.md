@@ -48,7 +48,9 @@ The run that stops comes back as an error you can match on:
 
 ```rust
 Err(KitError::Paused { run_id, reason }) => {
-    println!("max_tokens {max_tokens}: run {run_id} paused before any model call: {reason:?}")
+    println!(
+        "max_tokens {max_tokens}: run {run_id} paused before any model call: {reason:?}"
+    )
 }
 ```
 

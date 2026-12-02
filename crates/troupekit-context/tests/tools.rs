@@ -1,12 +1,12 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use troupekit_context::ContextError;
 use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_context::ingest::{META_ORIGIN, META_SCOPE, META_SOURCE};
 use troupekit_context::text::estimate_tokens;
 use troupekit_context::tools::*;
-use troupekit_context::ContextError;
 use troupekit_core::error::CoreError;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BlobStore, Filter, MemoryLog, VectorRecord, VectorStore};

@@ -1,4 +1,4 @@
-use crate::http::{receive, HttpRequest, Transport};
+use crate::http::{HttpRequest, Transport, receive};
 use crate::text::{fence_capped, response_text};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
@@ -15,11 +15,13 @@ struct FetchArgs {
     url: String,
 }
 
-/// Builds the `web_fetch` tool: GETs one page through `http`, keeps the
-/// visible text of HTML, caps it at `max_chars` characters and returns it
-/// fenced as untrusted with the final URL as source. Only `text/html` and
-/// `text/plain` are accepted; a non-2xx status is `ToolError::Http`. Give it
-/// a `GuardedHttp`: an unguarded transport would reach private addresses.
+/// Builds the `web_fetch` tool.
+///
+/// The tool GETs one page through `http`, keeps the visible text of HTML,
+/// caps it at `max_chars` characters and returns it fenced as untrusted
+/// with the final URL as source. Only `text/html` and `text/plain` are
+/// accepted; a non-2xx status is [`ToolError::Http`]. Give it a
+/// `GuardedHttp`: an unguarded transport would reach private addresses.
 pub fn web_fetch(http: Arc<dyn Transport>, max_chars: usize) -> Arc<dyn Tool> {
     crate::tool::networked(Arc::new(typed_tool(
         "web_fetch",
@@ -33,7 +35,12 @@ pub fn web_fetch(http: Arc<dyn Transport>, max_chars: usize) -> Arc<dyn Tool> {
                 if !(200..300).contains(&res.status) {
                     return Err(ToolError::Http(format!("{}: HTTP {}", res.url, res.status)));
                 }
-                Ok(ToolOutput::text(fence_capped(&res.url, &response_text(&res), max_chars, res.truncated)))
+                Ok(ToolOutput::text(fence_capped(
+                    &res.url,
+                    &response_text(&res),
+                    max_chars,
+                    res.truncated,
+                )))
             }
         },
     )))

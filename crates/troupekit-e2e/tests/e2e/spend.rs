@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role, nonce};
 use crate::row;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};

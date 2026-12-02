@@ -5,12 +5,12 @@
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
-use troupekit::agent::run::{drive, AgentRun, StepOutcome};
+use troupekit::agent::run::{AgentRun, StepOutcome, drive};
 use troupekit::agent::{Limits, Persona, SimpleIo};
 use troupekit::context::embed::Embedder;
 use troupekit::context::tools::KnowledgeKit;
 use troupekit::core::message::{Message, Role};
-use troupekit::knowledge::{ingest_dir, IngestReport, IngestSettings};
+use troupekit::knowledge::{IngestReport, IngestSettings, ingest_dir};
 use troupekit::{SqliteStore, SqliteVectors, VectorSettings};
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;

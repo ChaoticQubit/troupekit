@@ -3,7 +3,7 @@ use crate::host::EventListener;
 use crate::records::{FfiEvent, FfiEventKind, FfiPause, FfiUsage, RunResult};
 use crate::runtime;
 use async_trait::async_trait;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_kit::{GraphReport, RunOutcome};
@@ -27,7 +27,6 @@ enum Mode {
 impl std::fmt::Debug for RunStream {
     /// Writes the run id and the delivery mode.
     /// The queued events are not shown.
-    /// Output: the debug text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunStream")
             .field("run_id", &self.run_id)
@@ -79,9 +78,13 @@ impl RunStream {
         }
     }
 
-    /// Waits for the next event of the run.
-    /// Output: the event, `None` once the run has finished, failed,
-    /// paused or been cancelled, or `InvalidArgument` with a listener set.
+    /// Waits for the next event of the run; `None` once the run has
+    /// finished, failed, paused or been cancelled.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`](crate::ErrorCode::InvalidArgument)
+    /// when a listener was set with [`set_listener`](Self::set_listener).
     pub async fn next(&self) -> Result<Option<FfiEvent>, FfiError> {
         self.enter(Mode::Pulling)?;
         Ok(self.inner.next().await.map(mirror))
@@ -90,7 +93,13 @@ impl RunStream {
     /// Sends every remaining event to `listener` on its own thread,
     /// `troupekit-listener`, instead of `next`. The run goes on if the host
     /// drops the stream or the listener panics, which stops delivery only.
-    /// Output: `Ok`, or `InvalidArgument` after `next`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`](crate::ErrorCode::InvalidArgument)
+    /// when events were already read with [`next`](Self::next) or a
+    /// listener is already set, and `Internal` when the runtime or the
+    /// listener thread cannot start.
     pub fn set_listener(&self, listener: Arc<dyn EventListener>) -> Result<(), FfiError> {
         self.listen_with(|| self.start_listener(listener))
     }
@@ -98,7 +107,7 @@ impl RunStream {
     /// Claims the stream for a listener, then runs `setup`; when setup
     /// fails the mode goes back to `Idle`, so a retry or `next` still
     /// works. The claim comes first, so two callers never both set up.
-    /// Output: the setup result, or `InvalidArgument` when claimed.
+    /// Fails with `InvalidArgument` when the stream is already claimed.
     pub(crate) fn listen_with(
         &self,
         setup: impl FnOnce() -> Result<(), FfiError>,
@@ -145,21 +154,24 @@ impl RunStream {
 
     /// Returns the run id text, known before the first event.
     /// Store it to resume the run after the app restarts.
-    /// Output: the id.
     pub fn run_id(&self) -> String {
         self.run_id.clone()
     }
 
     /// Returns how many text deltas were dropped because the buffer
-    /// was full. The final text in `result` is complete either way.
-    /// Output: the count.
+    /// was full. The final text in [`result`](Self::result) is complete
+    /// either way.
     pub fn dropped_deltas(&self) -> u64 {
         self.inner.dropped()
     }
 
     /// Waits for the run to end and returns its result, once.
-    /// Output: the result, the run's error with its code, `Cancelled`
-    /// after `cancel`, or `Config` on a second call.
+    ///
+    /// # Errors
+    ///
+    /// The run's error with its [`ErrorCode`](crate::ErrorCode),
+    /// `Cancelled` after [`cancel`](Self::cancel), or `Config` on a second
+    /// call.
     pub async fn result(&self) -> Result<RunResult, FfiError> {
         let inner = self.inner.clone();
         runtime::spawn(async move { inner.result().await }).await

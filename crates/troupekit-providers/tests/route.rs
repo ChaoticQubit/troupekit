@@ -190,8 +190,8 @@ fn bounds_are_enforced() {
 use std::sync::Arc;
 use troupekit_core::clock::FixedClock;
 use troupekit_providers::route::{
-    decide, BoundTarget, DeviceState, NetworkProbe, NetworkState, PassiveProbe, RoutePlan,
-    RouteTags, Signals,
+    BoundTarget, DeviceState, NetworkProbe, NetworkState, PassiveProbe, RoutePlan, RouteTags,
+    Signals, decide,
 };
 
 const OFFICE: &str = r#"
@@ -457,8 +457,8 @@ fn private_assert_fires_on_forged_plan() {
 
 use async_trait::async_trait;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{Message, Role};

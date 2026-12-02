@@ -1,8 +1,8 @@
-use crate::harness::{Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend};
 use crate::row;
 use std::sync::Arc;
 use troupekit::prelude::*;
-use troupekit::tools::{http_toolkit_from_toml, web_fetch, EnvSecrets, GuardedHttp, HttpLimits};
+use troupekit::tools::{EnvSecrets, GuardedHttp, HttpLimits, http_toolkit_from_toml, web_fetch};
 
 const PAGE: &str = r#"
 [[tool]]

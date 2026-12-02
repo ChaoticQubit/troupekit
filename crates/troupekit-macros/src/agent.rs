@@ -1,6 +1,6 @@
-use crate::args::{parse_args, split_top_level, Arg};
+use crate::args::{Arg, parse_args, split_top_level};
 use crate::doc::doc_text;
-use crate::item::{parse_fn, Attr};
+use crate::item::{Attr, parse_fn};
 use crate::lit::quote_str;
 use crate::tokens::{Delim, Error, Piece, SpanId, Tok};
 use crate::tool::crate_path;
@@ -142,7 +142,9 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
     if let Some(span) = extra {
         return Err(Error::new(
             span,
-            format!("{WHAT} fn must take no arguments, return nothing and have an empty body {{}}; configure it with attribute keys or use Agent::new"),
+            format!(
+                "{WHAT} fn must take no arguments, return nothing and have an empty body {{}}; configure it with attribute keys or use Agent::new"
+            ),
         ));
     }
     let ident = f.ident.strip_prefix("r#").unwrap_or(&f.ident);
@@ -351,7 +353,9 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
     if instructions.is_none() {
         return Err(Error::new(
             f.ident_span,
-            format!("{WHAT} needs a /// doc comment or instructions = \"...\"; it becomes the instructions"),
+            format!(
+                "{WHAT} needs a /// doc comment or instructions = \"...\"; it becomes the instructions"
+            ),
         ));
     }
     Ok(AgentFn {
@@ -950,7 +954,10 @@ mod tests {
     fn rejects_missing_doc() {
         let item = lex("fn calc() {}");
         let err = parse_agent(&[], &item).unwrap_err();
-        assert_eq!(err.message, "#[agent] needs a /// doc comment or instructions = \"...\"; it becomes the instructions");
+        assert_eq!(
+            err.message,
+            "#[agent] needs a /// doc comment or instructions = \"...\"; it becomes the instructions"
+        );
         assert_eq!(err.span, item[1].span());
     }
 

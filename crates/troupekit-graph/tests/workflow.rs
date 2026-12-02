@@ -243,10 +243,12 @@ fn rejects_missing_join() {
             ("k", "e")
         ])
     );
-    assert!(parse(&two_joins)
-        .unwrap_err()
-        .message
-        .contains("different joins"));
+    assert!(
+        parse(&two_joins)
+            .unwrap_err()
+            .message
+            .contains("different joins")
+    );
     let r = "id = 'r'\nkind = 'router'\ncondition = 'flag(ok)'";
     let outside = format!(
         "{}{}{}{}{}",
@@ -266,10 +268,12 @@ fn rejects_missing_join() {
         routed("r", "b", "false"),
         routed("r", "e", "true")
     );
-    assert!(parse(&loop_in)
-        .unwrap_err()
-        .message
-        .contains("before a join"));
+    assert!(
+        parse(&loop_in)
+            .unwrap_err()
+            .message
+            .contains("before a join")
+    );
     let no_fan_out = format!(
         "{HEAD}{}{}",
         nodes(&[TOOL_A, j, END]),

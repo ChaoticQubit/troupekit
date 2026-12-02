@@ -1,15 +1,17 @@
 use crate::error::KitError;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use troupekit_trace::{trace, Trace};
+use troupekit_trace::{Trace, trace};
 
 const MAX_LAW_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INLINE_LAW_BYTES: usize = 64 * 1024;
 const MAX_LAWS: usize = 64;
 
 /// The laws attached to an agent or graph, checked at `build`.
-/// 0.2 stores and validates them; no run proves them yet. `auto` asks
-/// the verifier to also derive laws from the code, and defaults to `true`.
+///
+/// Laws are stored and validated; no run proves them yet.
+/// [`auto`](Self::auto) asks the verifier to also derive laws from the
+/// code, and defaults to `true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Laws {
     paths: Vec<PathBuf>,
@@ -33,8 +35,8 @@ impl Laws {
     }
 
     /// Reports whether laws derived from the code are wanted.
-    /// Set with `.auto_laws(..)`; `true` unless turned off.
-    /// 0.2 records the choice only.
+    /// Set with [`Agent::auto_laws`](crate::Agent::auto_laws); `true`
+    /// unless turned off. Only the choice is recorded.
     pub fn auto(&self) -> bool {
         self.auto
     }
@@ -168,7 +170,7 @@ const O_NONBLOCK: i32 = 0;
 
 /// Opens a user-named file for reading without waiting on a FIFO, as the
 /// context loader does; the caller then checks the handle is a regular
-/// file. Input: the path. Output: the file or the I/O error.
+/// file.
 pub(crate) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -222,9 +224,8 @@ pub(crate) fn read_checked(
 }
 
 /// Reads at most `max_bytes` plus one byte, so a file that grew after its
-/// size check is refused without reading it all. Input: the opened file
-/// and the cap. Output: the bytes, `Err(None)` past the cap, or the I/O
-/// failure as text.
+/// size check is refused without reading it all. Returns the bytes,
+/// `Err(None)` past the cap, or the I/O failure as text.
 fn read_bounded(file: impl Read, max_bytes: u64) -> Result<Vec<u8>, Option<String>> {
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)

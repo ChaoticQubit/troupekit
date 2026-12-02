@@ -1,14 +1,14 @@
-use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, nonce};
 use crate::row;
 use serde::Deserialize;
 use std::io::BufReader;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::agent::VecSink;
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
-use troupekit::trace::view::{read_jsonl, render_html, render_terminal, TermOptions, ViewLimits};
 use troupekit::trace::MemorySink;
+use troupekit::trace::view::{TermOptions, ViewLimits, read_jsonl, render_html, render_terminal};
 
 static CLOSURE_CALLS: AtomicUsize = AtomicUsize::new(0);
 

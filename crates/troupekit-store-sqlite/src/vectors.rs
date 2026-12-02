@@ -1,15 +1,15 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use troupekit_core::error::CoreError;
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorRecord, VectorStore};
 use troupekit_index::{
-    new_index, HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex,
-    MAX_DIMS, MAX_K,
+    HnswParams, IndexError, IndexKind, MAX_DIMS, MAX_K, PageChange, PageKey, Quantization,
+    VectorIndex, new_index,
 };
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 const NAME_BYTES_MAX: usize = 64;
 const ID_BYTES_MAX: usize = 256;
@@ -29,10 +29,12 @@ const KIND_HNSW: &str = "hnsw";
 const SCOPE_KEY: &str = "scope";
 const SOURCE_KEY: &str = "source";
 
-/// Settings of one named vector index. `dims` is required; the rest has
-/// safe defaults: brute force, f32 in memory, 1 MiB of text per chunk,
-/// 64 meta pairs of at most 256 and 4 096 bytes, 10 000 records per call,
-/// keyword queries of 32 terms and 2 000 chars. Built with `new(dims)`.
+/// Settings of one named vector index, passed to [`SqliteStore::vectors`].
+///
+/// `dims` is required; the rest has safe defaults: brute force, f32 in
+/// memory, 1 MiB of text per chunk, 64 meta pairs of at most 256 and
+/// 4 096 bytes, 10 000 records per call, and keyword queries of 32 terms
+/// and 2 000 chars. Start from [`VectorSettings::new`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorSettings {
@@ -50,9 +52,10 @@ pub struct VectorSettings {
 }
 
 impl VectorSettings {
-    /// Starts settings for vectors of `dims` dimensions.
-    /// Input: `dims`, checked in `1..=65 536` when the index opens.
-    /// Output: settings with every other value at its default.
+    /// Starts settings for vectors of `dims` dimensions, every other value
+    /// at its default.
+    ///
+    /// [`SqliteStore::vectors`] refuses a `dims` outside `1..=65 536`.
     pub fn new(dims: usize) -> Self {
         Self {
             dims,
@@ -273,9 +276,12 @@ pub(crate) struct IndexState {
 }
 
 /// A named vector index in the store file, with text, metadata and a
-/// keyword index kept in the same transactions. Cheap to clone; clones
-/// and other handles of the same name share one in-memory index. Every
-/// call checks the dimension and the bounds of its `VectorSettings`.
+/// keyword index kept in the same transactions.
+///
+/// Opened by [`SqliteStore::vectors`]. Cheap to clone; clones and other
+/// handles of the same name share one in-memory index. Every call checks
+/// the dimension and the bounds of its [`VectorSettings`]. It implements
+/// [`VectorStore`] and [`KeywordStore`].
 #[derive(Clone)]
 pub struct SqliteVectors {
     store: SqliteStore,
@@ -294,8 +300,8 @@ impl std::fmt::Debug for SqliteVectors {
 /// Applies this handle's FTS5 `secure-delete` wish to the file, where the
 /// option is persistent and shared by every handle. It may be raised,
 /// never lowered: a handle asking for off on a file that has it on is
-/// refused, so one store cannot weaken deletes for another.
-/// Output: `Ok`, or `CoreError::Store` naming the conflict.
+/// refused with `CoreError::Store`, so one store cannot weaken deletes for
+/// another.
 fn fts_secure_delete(tx: &rusqlite::Transaction<'_>, wanted: bool) -> Result<(), CoreError> {
     let stored: Option<i64> = tx
         .query_row(
@@ -323,9 +329,47 @@ fn fts_secure_delete(tx: &rusqlite::Transaction<'_>, wanted: bool) -> Result<(),
 
 impl SqliteStore {
     /// Opens the vector index `name`, creating it on first use.
-    /// Input: a name of 1 to 64 chars in `[a-z0-9_]` and its settings.
-    /// Output: a handle, `CoreError::DimensionMismatch` when the stored
-    /// index has other dims, or `CoreError::Store` for bad settings.
+    ///
+    /// A kind or HNSW params other than the stored ones rebuild the index
+    /// and rewrite its pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DimensionMismatch`] when the stored index has
+    /// other dims, and [`CoreError::Store`] when `name` is not 1 to 64
+    /// chars in `[a-z0-9_]`, `dims` is outside `1..=65 536`, a bound in
+    /// `settings` is 0, this store has secure delete off while the file
+    /// has FTS5 secure-delete on, or the file cannot be read or written.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use troupekit_core::store::{Filter, VectorRecord, VectorStore};
+    /// use troupekit_store_sqlite::{SqliteStore, VectorSettings};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// let store = SqliteStore::open(dir.path().join("troupekit.db")).await?;
+    /// let docs = store.vectors("docs", VectorSettings::new(2)).await?;
+    /// docs.upsert(vec![VectorRecord {
+    ///     id: "a".into(),
+    ///     vector: vec![1.0, 0.0],
+    ///     text: "first chunk".into(),
+    ///     meta: BTreeMap::new(),
+    /// }])
+    /// .await?;
+    ///
+    /// let hits = docs.search(&[1.0, 0.0], 1, &Filter::default()).await?;
+    /// assert_eq!(hits[0].id, "a");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn vectors(
         &self,
         name: &str,
@@ -446,7 +490,7 @@ impl SqliteStore {
 
 /// Removes the cache entry of `state` that a failed first open put in,
 /// so a later open with other dims or settings starts clean. Only the
-/// same `Arc` is removed. Input: the store and the state. Output: none.
+/// same `Arc` is removed.
 fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
     let mut map = match store.inner.vectors.lock() {
         Ok(map) => map,
@@ -465,15 +509,22 @@ fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
 
 impl SqliteVectors {
     /// Returns how often this index was loaded and rebuilt since the
-    /// store opened. Input: none. Output: the counts, shared by every
-    /// handle of the same name.
+    /// store opened, counts shared by every handle of the same name.
     pub fn open_report(&self) -> OpenReport {
         read_cached(&self.state).report
     }
 
-    /// Returns the live ids in the index after a freshness check, so a
-    /// write from another connection is counted. Input: none. Output:
-    /// the count, or `CoreError::Store`.
+    /// Returns the number of live ids in the index after a freshness
+    /// check, so a write from another connection is counted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the file cannot be read or the
+    /// index cannot be reloaded from it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn len(&self) -> Result<usize, CoreError> {
         let state = Arc::clone(&self.state);
         self.store
@@ -485,17 +536,39 @@ impl SqliteVectors {
     }
 
     /// Returns whether the index holds no live ids, after the same
-    /// freshness check as `len`. Input: none. Output: `true` when empty,
-    /// or `CoreError::Store`.
+    /// freshness check as [`len`](SqliteVectors::len).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`len`](SqliteVectors::len).
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn is_empty(&self) -> Result<bool, CoreError> {
         Ok(self.len().await? == 0)
     }
 
-    /// Replaces every chunk of one source in one transaction: deletes
-    /// the old rows, keyword rows and index entries, writes `records` and
-    /// marks the source `done` with `content_hash`. Every record's meta
-    /// must carry `scope` and `source` equal to the arguments. Output: the
-    /// number of records written, or an error that writes nothing.
+    /// Replaces every chunk of one source in one transaction and returns
+    /// the number of records written.
+    ///
+    /// The call deletes the source's old rows, keyword rows and index
+    /// entries, writes `records` and marks the source `done` with
+    /// `content_hash`. On any error nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when `scope` or `source` is empty or
+    /// above `max_meta_value_bytes`, `content_hash` is not 1 to 256 bytes,
+    /// a record breaks a bound of the [`VectorSettings`] or has a
+    /// non-finite component, a record's meta does not carry `scope` and
+    /// `source` equal to the arguments, a record id belongs to another
+    /// source, or the write fails. A record of other dims returns
+    /// [`CoreError::DimensionMismatch`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn replace_source(
         &self,
         scope: &str,
@@ -564,8 +637,16 @@ impl SqliteVectors {
     }
 
     /// Lists every source of `scope` that has an ingest status row, done
-    /// or failed, sorted. Input: the scope. Output: the sources, so a
-    /// folder ingest can find the ones whose file is gone.
+    /// or failed, sorted, so a folder ingest can find the ones whose file
+    /// is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the read fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn sources(&self, scope: &str) -> Result<Vec<String>, CoreError> {
         let state = Arc::clone(&self.state);
         let scope = scope.to_string();
@@ -580,10 +661,21 @@ impl SqliteVectors {
             .await
     }
 
-    /// Removes one source in one transaction: its chunk, meta and keyword
-    /// rows, its index entries and pages, and its ingest status row.
-    /// Input: the scope and source. Output: the chunks removed, 0 when
-    /// the source had none, or an error that removes nothing.
+    /// Removes one source in one transaction and returns the chunks
+    /// removed, 0 when the source had none.
+    ///
+    /// The call removes the source's chunk, meta and keyword rows, its
+    /// index entries and pages, and its ingest status row. On any error
+    /// nothing is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when `scope` or `source` is empty or
+    /// above `max_meta_value_bytes`, or the write fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn remove_source(&self, scope: &str, source: &str) -> Result<usize, CoreError> {
         let settings = read_cached(&self.state).settings.clone();
         check_source(scope, source, &settings)?;
@@ -613,9 +705,17 @@ impl SqliteVectors {
             .await
     }
 
-    /// Returns the content hash of a source last replaced with success.
-    /// Input: the scope and source. Output: the hash, or `None` when the
-    /// source was never ingested or its last attempt failed.
+    /// Returns the content hash of a source last replaced with success, or
+    /// `None` when the source was never ingested or its last attempt
+    /// failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the read fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn source_hash(
         &self,
         scope: &str,
@@ -639,9 +739,20 @@ impl SqliteVectors {
     }
 
     /// Records that ingesting a source failed, with the error cut to
-    /// 1 024 bytes. The source's chunks stay as they were, and
-    /// `source_hash` returns `None` so the next run retries it.
-    /// Output: `Ok`, or `CoreError::Store`.
+    /// 1 024 bytes.
+    ///
+    /// The source's chunks stay as they were, and
+    /// [`source_hash`](SqliteVectors::source_hash) returns `None` so the
+    /// next run retries it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when `scope` or `source` is empty or
+    /// above `max_meta_value_bytes`, or the write fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn record_failed_source(
         &self,
         scope: &str,
@@ -849,8 +960,7 @@ impl VectorStore for SqliteVectors {
 
 /// Deletes every chunk of one source, with its meta and keyword rows,
 /// and removes the chunks from the cached index, inside the caller's
-/// write transaction. Input: the transaction, state, cache, scope and
-/// source. Output: the number of chunks deleted.
+/// write transaction, and returns the number of chunks deleted.
 fn delete_source_rows(
     tx: &Connection,
     state: &IndexState,
@@ -885,8 +995,7 @@ fn delete_source_rows(
 
 /// Searches the cached index and reads the hits inside one read
 /// transaction whose generation matches the cache, so a hit's score and
-/// its text come from the same committed version. Input: the open
-/// transaction, the state, its matching cache, query, k and filter pairs.
+/// its text come from the same committed version.
 fn search_snapshot(
     tx: &rusqlite::Transaction<'_>,
     state: &IndexState,
@@ -1038,7 +1147,7 @@ impl KeywordStore for SqliteVectors {
 
 /// Takes the write lock of a cached index. A lock poisoned by a panic
 /// mid-update is taken anyway and marked stale, so the next step reloads
-/// it from the file. Output: the guard.
+/// it from the file.
 fn write_cached(state: &IndexState) -> RwLockWriteGuard<'_, Cached> {
     match state.cached.write() {
         Ok(guard) => guard,
@@ -1053,7 +1162,6 @@ fn write_cached(state: &IndexState) -> RwLockWriteGuard<'_, Cached> {
 
 /// Takes the read lock of a cached index, poisoned or not. Callers
 /// that search first run `refresh`, which reloads a poisoned index.
-/// Output: the guard.
 fn read_cached(state: &IndexState) -> RwLockReadGuard<'_, Cached> {
     match state.cached.read() {
         Ok(guard) => guard,
@@ -1062,8 +1170,7 @@ fn read_cached(state: &IndexState) -> RwLockReadGuard<'_, Cached> {
 }
 
 /// Reloads the index when another connection wrote since it was loaded,
-/// or when it is stale or poisoned. Input: the connection, outside any
-/// transaction. Output: `Ok` once memory matches the file.
+/// or when it is stale or poisoned; called outside any transaction.
 fn refresh(conn: &mut Connection, state: &IndexState) -> Result<(), CoreError> {
     let generation = read_generation(conn, &state.name)?;
     if !state.cached.is_poisoned() {
@@ -1083,8 +1190,8 @@ fn refresh(conn: &mut Connection, state: &IndexState) -> Result<(), CoreError> {
 
 /// Loads the index from the file when its generation differs from the
 /// cached one or the cache is stale. Pages refused as corrupt are
-/// rebuilt from vectors and rewritten. Input: a connection inside a
-/// write transaction. Output: `Ok` with `cached` fresh.
+/// rebuilt from vectors and rewritten. Runs inside a write transaction
+/// and leaves `cached` fresh.
 fn reload_if_needed(
     conn: &Connection,
     state: &IndexState,
@@ -1135,8 +1242,8 @@ fn reload_if_needed(
 
 /// Rebuilds the index under the kind in `cached.settings`, rewrites all
 /// pages and stores the new kind, all in the caller's transaction. The
-/// cache stays stale: the caller publishes the generation after commit.
-/// Input: a connection inside a write transaction. Output: the new generation.
+/// cache stays stale: the caller publishes the returned generation after
+/// commit.
 fn rebuild_kind(
     conn: &Connection,
     state: &IndexState,
@@ -1169,9 +1276,8 @@ fn rebuild_kind(
     Ok(generation)
 }
 
-/// Builds a fresh index by inserting every stored vector of `name`.
-/// Input: the connection, kind, dims, format and name. Output: the index
-/// with its page changes not yet taken.
+/// Builds a fresh index by inserting every stored vector of `name`, its
+/// page changes not yet taken.
 fn build_from_file(
     conn: &Connection,
     kind: &IndexKind,
@@ -1186,9 +1292,8 @@ fn build_from_file(
     Ok(index)
 }
 
-/// Reads every stored vector of `name` in key order, checking each blob
-/// is `4 * dims` bytes. Input: the connection, name and dims. Output:
-/// pairs of index id and vector, or `CoreError::Store` on a bad blob.
+/// Reads every stored vector of `name` in key order as index id and
+/// vector pairs, refusing a blob that is not `4 * dims` bytes.
 fn load_vectors(
     conn: &Connection,
     name: &str,
@@ -1211,8 +1316,7 @@ fn load_vectors(
 }
 
 /// Reads every stored page of `name` in page order. Page 0 is the
-/// header and page `n >= 1` is node `n`. Input: the connection and the
-/// name. Output: the pages, or `CoreError::Store`.
+/// header and page `n >= 1` is node `n`.
 fn load_pages(conn: &Connection, name: &str) -> Result<Vec<(PageKey, Vec<u8>)>, CoreError> {
     let mut stmt = conn
         .prepare("SELECT page, bytes FROM index_page WHERE index_name = ?1 ORDER BY page")
@@ -1235,9 +1339,8 @@ fn load_pages(conn: &Connection, name: &str) -> Result<Vec<(PageKey, Vec<u8>)>, 
     Ok(out)
 }
 
-/// Applies page changes to `index_page`. Input: a connection inside a
-/// write transaction, the name and the changes. Output: `Ok`, or
-/// `CoreError::Store` for a page key the store cannot map.
+/// Applies page changes to `index_page` inside a write transaction,
+/// refusing a page key the store cannot map.
 fn write_pages(conn: &Connection, name: &str, changes: Vec<PageChange>) -> Result<(), CoreError> {
     for change in changes {
         match change {
@@ -1263,8 +1366,8 @@ fn write_pages(conn: &Connection, name: &str, changes: Vec<PageChange>) -> Resul
 }
 
 /// Maps a page key to its `index_page.page` number: 0 for the header,
-/// `n` for node `n`. Input: the key. Output: the number, or
-/// `CoreError::Store` for node 0, a number past `i64` or an unknown key.
+/// `n` for node `n`, refusing node 0, a number past `i64` or an unknown
+/// key.
 fn page_number(key: PageKey) -> Result<i64, CoreError> {
     match key {
         PageKey::Header => Ok(0),
@@ -1277,8 +1380,8 @@ fn page_number(key: PageKey) -> Result<i64, CoreError> {
 
 /// Writes or updates the rows of `records`: the chunk, its meta pairs
 /// and its keyword row. An existing id keeps its key, so the index entry
-/// is replaced in place. Input: a connection inside a write transaction.
-/// Output: the index id of each record, in order.
+/// is replaced in place. Runs inside a write transaction and returns the
+/// index id of each record, in order.
 fn write_rows(
     conn: &Connection,
     name: &str,
@@ -1345,8 +1448,7 @@ fn write_rows(
 }
 
 /// Deletes one chunk: its keyword row, meta pairs and row. `text` must
-/// be the stored text, which the FTS5 `delete` command needs. Input: a
-/// connection inside a write transaction. Output: `Ok`.
+/// be the stored text, which the FTS5 `delete` command needs.
 fn delete_row(conn: &Connection, key: i64, text: &str) -> Result<(), CoreError> {
     conn.prepare_cached("INSERT INTO chunk_fts (chunk_fts, rowid, text) VALUES ('delete', ?1, ?2)")
         .map_err(db)?
@@ -1366,8 +1468,8 @@ fn delete_row(conn: &Connection, key: i64, text: &str) -> Result<(), CoreError> 
 }
 
 /// Returns the keys of chunks of `name` whose meta has every pair.
-/// Values are bound as parameters; only the pair count shapes the SQL.
-/// Input: a connection, the name and at least one pair. Output: the keys.
+/// Values are bound as parameters; only the pair count, at least one,
+/// shapes the SQL.
 fn allowed_keys(
     conn: &Connection,
     name: &str,
@@ -1396,8 +1498,7 @@ fn allowed_keys(
 
 /// Builds one `AND <column> IN (...)` clause per filter pair, with the
 /// key and value of pair `i` bound at `?first + 2i` and the next number.
-/// Input: the key column, the pair count and the first parameter number.
-/// Output: SQL text shaped by the count alone, never by a value.
+/// The SQL text is shaped by the count alone, never by a value.
 fn meta_clauses(column: &str, pairs: usize, first: usize) -> String {
     let mut sql = String::new();
     for position in 0..pairs {
@@ -1412,8 +1513,8 @@ fn meta_clauses(column: &str, pairs: usize, first: usize) -> String {
 
 /// Turns caller text into an FTS5 query of plain terms: split on every
 /// non-alphanumeric char, lowercased, each term quoted, joined with `OR`.
-/// No operator, column filter, prefix or `NEAR` survives. Input: the
-/// text. Output: the terms and the query, empty when no term is left.
+/// No operator, column filter, prefix or `NEAR` survives. Returns the
+/// terms and the query, both empty when no term is left.
 fn fts_query(text: &str) -> (Vec<String>, String) {
     let terms: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
@@ -1429,14 +1530,12 @@ fn fts_query(text: &str) -> (Vec<String>, String) {
 
 /// Tells whether `c` is in a combining diacritical mark block, so a
 /// decomposed `e` plus U+0301 stays one term and the unicode61 tokenizer
-/// folds it like the composed form. Input: a char. Output: the answer.
+/// folds it like the composed form.
 fn is_combining_mark(c: char) -> bool {
     matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
 }
 
-/// Reads the generation of index `name`. Input: a connection and the
-/// name. Output: the generation, or `CoreError::Store` when the row is
-/// gone.
+/// Reads the generation of index `name`, refusing a missing row.
 fn read_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
     conn.query_row(
         "SELECT generation FROM vector_index WHERE name = ?1",
@@ -1449,8 +1548,7 @@ fn read_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
 }
 
 /// Raises the generation of index `name` by one, so other connections
-/// see the write. Input: a connection inside a write transaction.
-/// Output: the new generation.
+/// see the write, inside a write transaction; returns the new generation.
 fn bump_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
     let before = read_generation(conn, name)?;
     let updated = conn
@@ -1465,9 +1563,8 @@ fn bump_generation(conn: &Connection, name: &str) -> Result<i64, CoreError> {
     Ok(after)
 }
 
-/// Reads the stored kind and params of index `name`. Input: a
-/// connection and the name. Output: the kind, or `CoreError::Store` for
-/// an unknown kind or params that do not parse.
+/// Reads the stored kind and params of index `name`, refusing an unknown
+/// kind or params that do not parse.
 fn stored_kind(conn: &Connection, name: &str) -> Result<IndexKind, CoreError> {
     let (kind, params): (String, String) = conn
         .query_row(
@@ -1507,9 +1604,8 @@ fn stored_kind(conn: &Connection, name: &str) -> Result<IndexKind, CoreError> {
     }
 }
 
-/// Returns the `vector_index.kind` text of a kind.
-/// Input: the kind. Output: `brute_force` or `hnsw`, or
-/// `CoreError::Store` for a kind this store does not know.
+/// Returns the `vector_index.kind` text of a kind, `brute_force` or
+/// `hnsw`, refusing a kind this store does not know.
 fn kind_name(kind: &IndexKind) -> Result<&'static str, CoreError> {
     match kind {
         IndexKind::BruteForce => Ok(KIND_BRUTE),
@@ -1538,7 +1634,6 @@ fn params_json(kind: &IndexKind) -> Result<String, CoreError> {
 
 /// Maps an index error to a store error. A dimension mismatch keeps its
 /// own `CoreError` variant; every other failure is `CoreError::Store`.
-/// Input: the index error. Output: the core error.
 fn index_err(e: IndexError) -> CoreError {
     match e {
         IndexError::DimensionMismatch { expected, actual } => {
@@ -1549,7 +1644,7 @@ fn index_err(e: IndexError) -> CoreError {
 }
 
 /// Checks an index name: 1 to 64 chars, each a lowercase ASCII letter,
-/// a digit or `_`. Input: the name. Output: `Ok`, or `CoreError::Store`.
+/// a digit or `_`.
 fn check_name(name: &str) -> Result<(), CoreError> {
     let ok = (1..=NAME_BYTES_MAX).contains(&name.len())
         && name
@@ -1564,9 +1659,8 @@ fn check_name(name: &str) -> Result<(), CoreError> {
     }
 }
 
-/// Checks settings: `dims` in `1..=MAX_DIMS` and every bound above 0.
-/// Input: the settings. Output: `Ok`, or `CoreError::Store` naming the
-/// first bad value.
+/// Checks settings: `dims` in `1..=MAX_DIMS` and every bound above 0,
+/// naming the first bad value.
 fn check_settings(settings: &VectorSettings) -> Result<(), CoreError> {
     if settings.dims == 0 || settings.dims > MAX_DIMS {
         return Err(CoreError::Store(format!(
@@ -1618,8 +1712,7 @@ fn check_embedder(
 }
 
 /// Checks a scope and source used as meta values: not empty and within
-/// `max_meta_value_bytes`. Input: both and the settings. Output: `Ok`,
-/// or `CoreError::Store`.
+/// `max_meta_value_bytes`.
 fn check_source(scope: &str, source: &str, settings: &VectorSettings) -> Result<(), CoreError> {
     for (field, value) in [(SCOPE_KEY, scope), (SOURCE_KEY, source)] {
         if value.is_empty() || value.len() > settings.max_meta_value_bytes {
@@ -1634,8 +1727,7 @@ fn check_source(scope: &str, source: &str, settings: &VectorSettings) -> Result<
 
 /// Checks a batch before anything is written: its size, and per record
 /// the id length, dimension, finite components, text bytes and meta
-/// bounds. Input: the records, settings and dims. Output: `Ok`, or the
-/// first failure, naming the record position and never its text.
+/// bounds. The first failure names the record position, never its text.
 fn check_records(
     records: &[VectorRecord],
     settings: &VectorSettings,
@@ -1697,18 +1789,16 @@ fn check_records(
     Ok(())
 }
 
-/// Encodes a vector as little-endian f32 bytes, `4 * len` long.
-/// Input: the vector. Output: the bytes stored in `chunk.vector`.
-/// The inverse of `decode`.
+/// Encodes a vector as the little-endian f32 bytes stored in
+/// `chunk.vector`, `4 * len` long; the inverse of `decode`.
 fn encode(vector: &[f32]) -> Vec<u8> {
     let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
     assert_eq!(bytes.len(), vector.len() * 4);
     bytes
 }
 
-/// Decodes a stored vector blob. Input: the bytes and the index dims.
-/// Output: the vector, or `CoreError::Store` when the blob is not
-/// `4 * dims` bytes. The inverse of `encode`.
+/// Decodes a stored vector blob, refusing one that is not `4 * dims`
+/// bytes; the inverse of `encode`.
 fn decode(bytes: &[u8], dims: usize) -> Result<Vec<f32>, CoreError> {
     if bytes.len() != dims * 4 {
         return Err(CoreError::Store(format!(
@@ -1725,9 +1815,8 @@ fn decode(bytes: &[u8], dims: usize) -> Result<Vec<f32>, CoreError> {
         .collect())
 }
 
-/// Converts a stored chunk key or page number to an index id.
-/// Input: the stored value. Output: the id, or `CoreError::Store` for a
-/// value below 1, which the schema never writes.
+/// Converts a stored chunk key or page number to an index id, refusing
+/// a value below 1, which the schema never writes.
 fn to_id(key: i64) -> Result<u64, CoreError> {
     match u64::try_from(key) {
         Ok(id) if id >= 1 => Ok(id),
@@ -1735,9 +1824,8 @@ fn to_id(key: i64) -> Result<u64, CoreError> {
     }
 }
 
-/// Cuts `text` to at most `max` bytes on a char boundary.
-/// Input: the text and the cap. Output: the longest prefix that fits.
-/// Never splits a UTF-8 char.
+/// Returns the longest prefix of `text` of at most `max` bytes that ends
+/// on a char boundary.
 fn cut_utf8(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;

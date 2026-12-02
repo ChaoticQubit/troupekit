@@ -100,7 +100,9 @@ fn report(root: &Path, dry: bool, label: &str) -> Result<(), u8> {
                 continue;
             }
             if name == "c" && !has_llama {
-                println!("| {target} | ({name}) | missing: feature llama not in troupekit-ffi (0.3) | | {label} |");
+                println!(
+                    "| {target} | ({name}) | missing: feature llama not in troupekit-ffi (0.3) | | {label} |"
+                );
                 continue;
             }
             if target == "aarch64-linux-android"

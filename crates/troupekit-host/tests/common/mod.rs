@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo};
 use troupekit_core::clock::FixedClock;
@@ -8,7 +8,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::Role;
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphRun, SimpleGraphIo, Workflow};
 use troupekit_host::{EventLog, InMemQueue, Runner};
 use troupekit_providers::Price;

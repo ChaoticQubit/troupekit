@@ -1,13 +1,13 @@
 use crate::agent::Agent;
 use crate::error::KitError;
-use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
+use crate::knowledge::{IngestSettings, Knowledge, ingest_dir};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::budget::{period_keys, Limits, PeriodHold, UsageLedger};
 use troupekit_context::embed::{EmbedFailure, Embedded, Embedder, Meter};
 use troupekit_context::tools::{
-    KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
+    FORGET_FACT, KnowledgeKit, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
 };
 use troupekit_context::ContextError;
@@ -61,9 +61,9 @@ impl AgentMemory {
         }
     }
 
-    /// Sets the SQLite file facts and summaries live in. Required in 0.2
-    /// unless the agent also has `.knowledge(..)`, whose store is used.
-    /// Returns the memory settings.
+    /// Sets the SQLite file facts and summaries live in. Required unless
+    /// the agent also has [`Agent::knowledge`](crate::Agent::knowledge),
+    /// whose store is used.
     pub fn sqlite(mut self, path: impl AsRef<Path>) -> Self {
         self.sqlite = Some(path.as_ref().to_path_buf());
         self
@@ -71,7 +71,6 @@ impl AgentMemory {
 
     /// Turns the preamble of facts and summary before each run on or off.
     /// Default `true`.
-    /// Returns the memory settings.
     pub fn preamble(mut self, on: bool) -> Self {
         self.preamble = on;
         self
@@ -79,7 +78,6 @@ impl AgentMemory {
 
     /// Caps one fact's bytes, the facts per user and the fact log length.
     /// Defaults 1024, 200 and 1000; zero is refused at `build`.
-    /// Returns the memory settings.
     pub fn fact_caps(mut self, max_fact_bytes: usize, max_facts: usize, max_log: usize) -> Self {
         self.fact_caps = Some((max_fact_bytes, max_facts, max_log));
         self
@@ -87,7 +85,6 @@ impl AgentMemory {
 
     /// Caps the session summary in bytes.
     /// Default 4096; zero is refused at `build`.
-    /// Returns the memory settings.
     pub fn max_summary_bytes(mut self, bytes: usize) -> Self {
         self.max_summary_bytes = Some(bytes);
         self
@@ -95,7 +92,6 @@ impl AgentMemory {
 
     /// Caps the preamble in estimated tokens; facts that do not fit are
     /// left out. Default 800; zero is refused at `build`.
-    /// Returns the memory settings.
     pub fn preamble_budget_tokens(mut self, tokens: usize) -> Self {
         self.preamble_budget_tokens = Some(tokens);
         self

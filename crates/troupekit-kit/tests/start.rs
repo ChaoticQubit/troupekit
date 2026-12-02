@@ -7,7 +7,7 @@ use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::{Checkpoint, CheckpointStore};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 
 const LONG: Duration = Duration::from_secs(60);
 

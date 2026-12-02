@@ -1,3 +1,42 @@
+//! The builders, macros and prelude behind the `troupekit` crate: [`Agent`]
+//! and [`Graph`] turn a name, a model and instructions into a checked,
+//! runnable agent or pipeline, with tools, limits, checkpoints and laws.
+//!
+//! Most programs depend on `troupekit` and use `troupekit::prelude::*`,
+//! which re-exports this crate; the `#[agent]` and `#[tool]` macros expand
+//! to paths under `troupekit`. Depend on `troupekit-kit` directly only to
+//! use the builders without the facade.
+//!
+//! # Features
+//!
+//! - `sqlite` (default): `Storage::sqlite` checkpoints that runs resume
+//!   from, also in a later process.
+//! - `reqwest` (default): the HTTP transport for cloud models.
+//! - `knowledge`: `AgentMemory`, `Knowledge` and folder search.
+//! - `local`: on-device models through `LocalChoice`; `llama` adds the
+//!   llama.cpp backend.
+//!
+//! # Examples
+//!
+//! ```no_run
+//! use troupekit_kit::{Agent, KitError, Storage};
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), KitError> {
+//! let agent = Agent::new("support")
+//!     .model("anthropic/claude-haiku-5-5")
+//!     .instructions("Answer questions about the user's order.")
+//!     .checkpoints(Storage::sqlite("runs.db"))
+//!     .build()
+//!     .await?;
+//! let outcome = agent.run_with("Where is order A-1001?").await?;
+//! println!("{}", outcome.text());
+//! let again = agent.resume(outcome.run_id()).await?;
+//! assert_eq!(again, outcome.text());
+//! # Ok(())
+//! # }
+//! ```
+
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
     html_favicon_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/favicon.svg"
@@ -29,7 +68,7 @@ pub mod __private;
 
 pub use agent::{Agent, MAX_PERSONA_BYTES};
 pub use built::{
-    BuiltAgent, Input, Progress, RunOutcome, RunStream, StreamSettings, MAX_STEPS_PER_WINDOW,
+    BuiltAgent, Input, MAX_STEPS_PER_WINDOW, Progress, RunOutcome, RunStream, StreamSettings,
 };
 pub use error::KitError;
 pub use flow::Trigger;

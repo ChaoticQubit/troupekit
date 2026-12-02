@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 version = "0.4.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ChaoticQubit/troupekit"
@@ -11,7 +11,10 @@ homepage = "https://troupekit.org"
 readme = "README.md"
 keywords = ["agents", "llm", "workflow", "toml", "ai"]
 categories = ["asynchronous", "development-tools"]
-rust-version = "1.85"
+rust-version = "1.89"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
 
 [workspace.dependencies]
 troupekit-core = { path = "crates/troupekit-core", version = "0.4.1" }

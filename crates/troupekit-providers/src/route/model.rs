@@ -1,7 +1,7 @@
-use super::decide::{decide, BoundTarget, RoutePlan};
+use super::RouteError;
+use super::decide::{BoundTarget, RoutePlan, decide};
 use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
-use super::RouteError;
 use crate::catalog::Price;
 use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
@@ -13,7 +13,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::store::{Hold, UsageLedger};
-use troupekit_trace::{trace, trace_span, Span, Trace};
+use troupekit_trace::{Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -75,7 +75,7 @@ struct Parked {
 }
 
 impl Parked {
-    /// Sums the spend parked under `key`, loose and held. Output: the sum.
+    /// Sums the spend parked under `key`, loose and held.
     fn usage(&self, key: &str) -> Usage {
         let held = self.held.iter().filter(|(_, k, _)| k == key);
         held.fold(
@@ -84,7 +84,7 @@ impl Parked {
         )
     }
 
-    /// Whether nothing is parked. Output: true when both parts are empty.
+    /// Reports whether nothing is parked: both parts are empty.
     fn is_empty(&self) -> bool {
         self.loose.is_empty() && self.held.is_empty()
     }
@@ -128,7 +128,7 @@ impl Reservation<'_> {
 }
 
 /// Ends the store hold `id`, tracing a failure; the hold then expires in
-/// the store, which refuses more than it must until then. Output: none.
+/// the store, which refuses more than it must until then.
 async fn release_hold(shared: &Shared, id: u64) {
     if shared.ledger.release(id).await.is_err() {
         trace!(
@@ -144,22 +144,22 @@ impl Drop for Reservation<'_> {
     /// Releases the in-process amount, and a store hold that `charge` or
     /// `release` did not take, such as a cancelled call's: the release is
     /// spawned on the current runtime, best effort. Without a runtime, or
-    /// when that release fails, the store expires the hold. Output: none.
+    /// when that release fails, the store expires the hold.
     fn drop(&mut self) {
-        if let Some((id, _)) = self.ledger_hold.take() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let ledger = Arc::clone(&self.shared.ledger);
-                runtime.spawn(async move {
-                    if ledger.release(id).await.is_err() {
-                        trace!(
-                            Trace::Laws,
-                            "law.check",
-                            law = "route_hold_released",
-                            held = false,
-                        );
-                    }
-                });
-            }
+        if let Some((id, _)) = self.ledger_hold.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let ledger = Arc::clone(&self.shared.ledger);
+            runtime.spawn(async move {
+                if ledger.release(id).await.is_err() {
+                    trace!(
+                        Trace::Laws,
+                        "law.check",
+                        law = "route_hold_released",
+                        held = false,
+                    );
+                }
+            });
         }
         let mut reserved = self
             .shared
@@ -174,9 +174,11 @@ impl Drop for Reservation<'_> {
     }
 }
 
-/// Builds a `RoutedModel`: bind every policy target to a model, on the
-/// device or remote, then `build`. Defaults: a passive network probe, no
-/// device state, an in-memory spend ledger per UTC day, the wall clock.
+/// Builds a [`RoutedModel`]: bind every policy target to a model, on the
+/// device or remote, then [`build`](RoutedModelBuilder::build).
+///
+/// Defaults: a passive network probe, no device state, an in-memory spend
+/// ledger per UTC day, the wall clock.
 pub struct RoutedModelBuilder {
     policy: RoutePolicy,
     bound: Vec<Bound>,
@@ -188,9 +190,10 @@ pub struct RoutedModelBuilder {
 
 impl RoutedModelBuilder {
     /// Binds target `id` to `model`, declared as running on the device.
-    /// `price` prices its replies for views and the spend ledger.
-    /// A model metered at another price never bills below it.
-    /// Private and offline requests may reach it.
+    ///
+    /// `price` prices its replies for views and the spend ledger. A model
+    /// metered at another price never bills below it. Private and offline
+    /// requests may reach it.
     pub fn on_device(mut self, id: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.bound.push(Bound {
             target: BoundTarget::on_device(id),
@@ -201,10 +204,10 @@ impl RoutedModelBuilder {
     }
 
     /// Binds target `id` to `model`, declared as remote.
-    /// Its spend counts against the daily cap.
-    /// `price` bills each reply; a model metered at another price never
-    /// bills below it.
-    /// Private and offline requests never reach it.
+    ///
+    /// Its spend counts against the daily cap. `price` bills each reply; a
+    /// model metered at another price never bills below it. Private and
+    /// offline requests never reach it.
     pub fn remote(mut self, id: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.bound.push(Bound {
             target: BoundTarget::remote(id),
@@ -215,22 +218,26 @@ impl RoutedModelBuilder {
     }
 
     /// Reads the network state from `probe`, for example the app's
-    /// `NetworkState`. When it reports unknown, the passive probe decides.
-    /// Ignored when the policy pins `[network] mode`.
+    /// [`NetworkState`](crate::route::NetworkState).
+    ///
+    /// When it reports unknown, the passive probe decides. Ignored when the
+    /// policy pins `[network] mode`.
     pub fn network(mut self, probe: Arc<dyn NetworkProbe>) -> Self {
         self.app_probe = Some(probe);
         self
     }
 
     /// Reads battery and thermal state from `device` at each call.
-    /// Without it both are unknown and their rules are skipped.
-    /// Keep a clone to update it.
+    ///
+    /// Without it both are unknown and their rules are skipped. Keep a
+    /// clone to update it.
     pub fn device(mut self, device: DeviceState) -> Self {
         self.device = Some(device);
         self
     }
 
     /// Keeps remote spend in `ledger`, one key per policy and UTC day.
+    ///
     /// Default: in memory, lost on restart. A failed read counts as the cap
     /// reached; a failed write is kept in memory, counted and retried. Calls
     /// in flight and unwritten spend are seen only by this model and its
@@ -241,16 +248,19 @@ impl RoutedModelBuilder {
     }
 
     /// Reads time from `clock` for the UTC day and the passive probe.
-    /// Default: the wall clock.
-    /// Tests inject a `FixedClock`.
+    ///
+    /// Default: the wall clock. Tests inject a `FixedClock`.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
     }
 
-    /// Checks the bindings and builds the routed model. Returns
-    /// `RouteError::Bind` for an id the policy does not name, an id bound
-    /// twice, or a policy target left unbound.
+    /// Checks the bindings and builds the routed model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteError::Bind`] for an id the policy does not name, an
+    /// id bound twice, or a policy target left unbound.
     pub fn build(self) -> Result<RoutedModel, RouteError> {
         let bind_error = |target: &str, message: &str| RouteError::Bind {
             target: target.to_owned(),
@@ -351,8 +361,8 @@ fn estimate_prompt_tokens(req: &CompletionRequest) -> u64 {
 /// Usage of one call with `req` that makes `extra` more provider calls:
 /// `max_input_tokens` in for the first, and for each extra one the same
 /// input plus the previous reply (`max_tokens`) and `RESEND_NOTE_BYTES` of
-/// note, one token per note byte. Output: the summed input and output
-/// tokens, so its cost never prices fewer calls or a smaller prompt.
+/// note, one token per note byte. The input and output tokens are summed,
+/// so its cost never prices fewer calls or a smaller prompt.
 fn worst_usage(req: &CompletionRequest, extra: u32) -> Usage {
     let prompt = req.max_input_tokens();
     let reply = u64::from(req.max_tokens);
@@ -370,9 +380,12 @@ fn worst_usage(req: &CompletionRequest, extra: u32) -> Usage {
 }
 
 impl RoutedModel {
-    /// Starts a builder for `policy`. Every policy target must be bound
-    /// with `on_device` or `remote` before `build`.
-    /// Returns the builder.
+    /// Starts a builder for `policy`.
+    ///
+    /// Every policy target must be bound with
+    /// [`on_device`](RoutedModelBuilder::on_device) or
+    /// [`remote`](RoutedModelBuilder::remote) before
+    /// [`build`](RoutedModelBuilder::build).
     pub fn builder(policy: RoutePolicy) -> RoutedModelBuilder {
         RoutedModelBuilder {
             policy,
@@ -384,16 +397,18 @@ impl RoutedModel {
         }
     }
 
-    /// The policy this model routes by.
-    /// Never changes after `build`.
-    /// Shared by every view.
+    /// Returns the policy this model routes by.
+    ///
+    /// Never changes after `build`. Shared by every view.
     pub fn policy(&self) -> &RoutePolicy {
         &self.shared.policy
     }
 
     /// Returns a view of this model with `tags` added: a cheap clone that
-    /// shares targets, probe and ledger. `private` is sticky, so a view of
-    /// a private view stays private; a missing tier keeps the current one.
+    /// shares targets, probe and ledger.
+    ///
+    /// `private` is sticky, so a view of a private view stays private; a
+    /// missing tier keeps the current one.
     pub fn view(&self, tags: RouteTags) -> RoutedModel {
         let private = self.tags.private || tags.private;
         let tier = tags.tier.or_else(|| self.tags.tier.clone());
@@ -418,8 +433,10 @@ impl RoutedModel {
     }
 
     /// Lists the views to register under `prefix`: `prefix`,
-    /// `prefix:private` and `prefix:<tier>` per policy tier, each with the
-    /// highest price among the targets it can reach, so budgets stay safe.
+    /// `prefix:private` and `prefix:<tier>` per policy tier.
+    ///
+    /// Each comes with the highest price among the targets it can reach,
+    /// so budgets stay safe.
     pub fn views(&self, prefix: &str) -> Vec<(String, Arc<dyn Model>, Price)> {
         let base = self.view(RouteTags::default());
         let mut tagged = vec![
@@ -453,8 +470,10 @@ impl RoutedModel {
         out
     }
 
-    /// The highest price among the targets this view can reach: on-device
-    /// only when private, only targets serving the tier when one is set.
+    /// Returns the highest price among the targets this view can reach:
+    /// on-device only when private, only targets serving the tier when one
+    /// is set.
+    ///
     /// Budgets charge it, so they never under-count.
     pub fn price(&self) -> Price {
         max_price(self.reachable().map(|b| b.price))
@@ -462,7 +481,7 @@ impl RoutedModel {
 
     /// The bound targets this view can plan: on-device only when private,
     /// only targets serving the tier when one is set, as `decide` drops
-    /// the rest. Output: those targets in binding order.
+    /// the rest. The targets come in binding order.
     fn reachable(&self) -> impl Iterator<Item = &Bound> {
         let shared = &self.shared;
         shared.bound.iter().filter(move |b| {
@@ -483,7 +502,7 @@ impl RoutedModel {
 
     /// Reads today's remote spend: the ledger total plus spend parked for
     /// today. Both are read under the ledger lock every write holds, so an
-    /// amount is counted parked or written, once. Output: the total, or
+    /// amount is counted parked or written, once. Returns the total, or
     /// `None` when the ledger read failed.
     async fn spent_today(&self) -> Option<u64> {
         let (spent, key, _io) = self.ledger_today().await;
@@ -494,7 +513,8 @@ impl RoutedModel {
     /// and keeps the ledger lock so no write moves parked spend into the
     /// ledger before the caller reads it. When the UTC day changes during
     /// the read the new day is read, so yesterday's spend never routes
-    /// today. A failed read is `None`. Output: total, day key, lock.
+    /// today. Returns the total, `None` for a failed read, the day key
+    /// and the lock.
     async fn ledger_today(&self) -> (Option<u64>, String, tokio::sync::OwnedMutexGuard<()>) {
         let parked = !self
             .shared
@@ -613,10 +633,10 @@ impl RoutedModel {
         if waits {
             return;
         }
-        if let Err(e) = write.await {
-            if e.is_panic() {
-                std::panic::resume_unwind(e.into_panic());
-            }
+        if let Err(e) = write.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
         }
     }
 }
@@ -627,8 +647,7 @@ impl RoutedModel {
 type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
 
 /// Traces a parked write that failed and stays parked:
-/// `law.check route_spend_recorded held=false`. Input: the usage.
-/// Output: none.
+/// `law.check route_spend_recorded held=false`, with `usage`'s cost.
 fn trace_unwritten(usage: Usage) {
     trace!(
         Trace::Laws,
@@ -711,7 +730,7 @@ impl RoutedModel {
     /// locked: a charge parks before it releases its reservation, so a
     /// cancelled charge is seen as one or the other.
     /// Emits `route.fallback` after a failure.
-    /// Output: the reservation to hold until the reply is charged, or the
+    /// Returns the reservation to hold until the reply is charged, or the
     /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
     /// when in-flight reservations fill the rest, `unread_cap` when the
     /// ledger read failed.
@@ -1082,7 +1101,7 @@ impl RoutedModel {
 
 /// The refusal when today's remote spend has reached the daily cloud
 /// budget. `BadRequest`, so no retry spends the run's retries on a cap
-/// that holds until the next UTC day. Output: the error.
+/// that holds until the next UTC day.
 fn over_cap() -> ProviderError {
     ProviderError::new(
         ProviderErrorKind::BadRequest,
@@ -1091,7 +1110,7 @@ fn over_cap() -> ProviderError {
 }
 
 /// The refusal when today's remote spend could not be read. `Network`,
-/// as before, so a run retries once the ledger answers. Output: the error.
+/// as before, so a run retries once the ledger answers.
 fn unread_cap() -> ProviderError {
     ProviderError::new(
         ProviderErrorKind::Network,
@@ -1102,7 +1121,7 @@ fn unread_cap() -> ProviderError {
 /// The refusal when only in-flight remote calls hold the rest of the
 /// daily cloud budget. Their room can come back once they are billed, so
 /// it is `RateLimited`, which a run retries, not `Network`, which would
-/// mark the network as down. Output: the error.
+/// mark the network as down.
 fn held_cap() -> ProviderError {
     ProviderError::new(
         ProviderErrorKind::RateLimited,

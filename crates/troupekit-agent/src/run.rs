@@ -1,3 +1,5 @@
+//! The agent run state machine: states, outcomes, steps, checkpoints and billing.
+
 use crate::budget::{self, Limits};
 use crate::dsl::Call;
 use crate::error::AgentError;
@@ -28,7 +30,7 @@ use troupekit_tools::{OwedEntry, ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
 /// Version of the serialized run.
-/// `from_checkpoint` refuses any other, so a deploy never resumes
+/// [`AgentRun::from_checkpoint`] refuses any other, so a deploy never resumes
 /// a run it cannot read.
 pub const RUN_FORMAT: u32 = 1;
 
@@ -38,35 +40,53 @@ pub const RUN_FORMAT: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingCall {
+    /// The call id the model gave.
     pub id: String,
+    /// The tool name.
     pub name: String,
+    /// The JSON arguments.
     pub arguments: Value,
 }
 
 /// Where a run stands. `CallModel`, `CallTools`, `Check` and `Repair` each
 /// do one step of work; `Done` and `Failed` are final; `Paused` waits for
-/// `resume` and then returns to the state in `resume`.
+/// [`AgentRun::resume`] and then returns to the state in `resume`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunState {
+    /// Calls the model next.
     CallModel,
+    /// Runs the tool batch the model asked for next.
     CallTools {
+        /// The tool calls not answered yet.
         calls: Vec<PendingCall>,
     },
+    /// Checks the answer against the output schema and evals next.
     Check {
+        /// The model's answer.
         answer: String,
     },
+    /// Asks the model for one corrected answer next.
     Repair {
+        /// The failed checks.
         errors: Vec<String>,
     },
+    /// Finished.
     Done {
+        /// The final output: the answer as a JSON string, or the typed
+        /// output when the persona has one.
         output: Value,
     },
+    /// Failed.
     Failed {
+        /// What went wrong.
         error: String,
     },
+    /// Waiting for [`AgentRun::resume`].
     Paused {
+        /// Why the run waits.
         reason: PauseReason,
+        /// The state to return to.
         resume: Box<RunState>,
     },
 }
@@ -91,13 +111,22 @@ impl RunState {
 /// owes reports `Retry` instead of them until its cost is recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepOutcome {
+    /// Step again.
     Continue,
+    /// A transient provider or ledger failure left the state unchanged;
+    /// step again later.
     Retry {
+        /// The failure.
         error: String,
+        /// The wait the provider asked for, in milliseconds, when it named
+        /// one.
         retry_after_ms: Option<u64>,
     },
+    /// The run paused; holds why.
     Paused(PauseReason),
+    /// The run finished; holds the output.
     Done(Value),
+    /// The run failed; holds the reason.
     Failed(String),
 }
 
@@ -326,7 +355,71 @@ impl From<Handed> for HandedSaved {
 
 /// One agent run as plain serializable data: the persona snapshot, the
 /// conversation, the state, counters, usage and the event sequence. The
-/// host calls `step` and saves `checkpoint()` after every step.
+/// host calls [`AgentRun::step`] and saves [`AgentRun::checkpoint`] after
+/// every step, or lets [`drive`] do both.
+///
+/// # Examples
+///
+/// A run restored from its checkpoint goes on where it was saved; the
+/// crate root shows a whole run with [`drive`].
+///
+/// ```
+/// # use async_trait::async_trait;
+/// # use std::sync::Arc;
+/// # use troupekit_core::error::ProviderError;
+/// # use troupekit_core::event::Usage;
+/// # use troupekit_core::message::{Message, Role};
+/// # use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason};
+/// # use troupekit_tools::ToolRegistry;
+/// use troupekit_agent::{AgentRun, Limits, Persona, SimpleIo, StepOutcome};
+/// # struct Hello;
+/// # #[async_trait]
+/// # impl Model for Hello {
+/// #     fn id(&self) -> &str {
+/// #         "fake/m"
+/// #     }
+/// #     async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+/// #         let usage = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 0 };
+/// #         Ok(CompletionResponse {
+/// #             message: Message::text(Role::Assistant, "hello"),
+/// #             usage,
+/// #             stop: StopReason::EndTurn,
+/// #         })
+/// #     }
+/// #     async fn stream(
+/// #         &self,
+/// #         req: &CompletionRequest,
+/// #         _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+/// #     ) -> Result<CompletionResponse, ProviderError> {
+/// #         self.complete(req).await
+/// #     }
+/// # }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), troupekit_agent::AgentError> {
+/// # let price = Price {
+/// #     input_usd_micros_per_mtok: 1_000_000,
+/// #     output_usd_micros_per_mtok: 2_000_000,
+/// #     verified: true,
+/// #     long_context: None,
+/// #     search_usd_micros: 0,
+/// # };
+/// # let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", Arc::new(Hello), price);
+/// let text = "name = 'helper'\ndisplay_name = 'Helper'\nrole = 'Greets.'\n\
+///             goal = 'Say hello.'\ninstructions = 'Be brief.'\nmodel = 'fake/m'\n";
+/// let persona = Persona::parse("helper.toml", text)?;
+/// let input = vec![Message::text(Role::User, "Hi")];
+/// let run = AgentRun::new(&persona, input, Limits::default(), &io).await?;
+/// let saved = run.checkpoint();
+/// assert_eq!(saved.step, 0);
+///
+/// let mut run = AgentRun::from_checkpoint(&saved)?;
+/// while run.step(&io).await == StepOutcome::Continue {}
+/// assert_eq!(run.step(&io).await, StepOutcome::Done("hello".into()));
+/// assert_eq!(run.usage().cost_usd_micros, 20);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRun {
@@ -438,13 +531,12 @@ fn is_zero_u64(n: &u64) -> bool {
 
 /// Tells serde to leave a zero retry count out of the checkpoint, so a
 /// run that never retried saves the same state as before the count.
-/// Input: the count. Output: whether it is zero.
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
 /// Ends hold `reservation` after its call's cost is recorded, tracing a
-/// failed store release; the store then expires the hold. Output: none.
+/// failed store release; the store then expires the hold.
 async fn release(io: &dyn AgentIo, reservation: budget::Reservation) {
     if let Err(e) = reservation.release(io.ledger()).await {
         trace!(
@@ -472,9 +564,8 @@ pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String
     })
 }
 
-/// The retry of a step that could not record a call's cost: the run waits
-/// with its state unchanged, so no paid call is made again.
-/// Output: the retry outcome.
+/// Returns the retry of a step that could not record a call's cost: the
+/// run waits with its state unchanged, so no paid call is made again.
 fn unrecorded_retry(error: &CoreError) -> StepOutcome {
     StepOutcome::Retry {
         error: format!("usage ledger: {error}"),
@@ -485,7 +576,13 @@ fn unrecorded_retry(error: &CoreError) -> StepOutcome {
 impl AgentRun {
     /// Starts a run of `persona` on `input` under `limits` tightened by the
     /// persona budget. Checks before any model call that every tool, eval and
-    /// model it names is available in `io`; returns `Setup` naming the file.
+    /// model it names is available in `io`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Setup`] naming the persona file when `input` is
+    /// empty, the instructions are not loaded, a tool or eval is not
+    /// registered, or `io` serves no model for the persona or a judge.
     pub async fn new(
         persona: &Persona,
         input: Vec<Message>,
@@ -769,9 +866,8 @@ impl AgentRun {
         Ok(run)
     }
 
-    /// Snapshots the run for a `CheckpointStore`: step 0 before the first
+    /// Snapshots the run for a [`CheckpointStore`]: step 0 before the first
     /// step, then one more after each step, whatever its outcome.
-    /// Returns the checkpoint.
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             run_id: self.run_id,
@@ -788,7 +884,7 @@ impl AgentRun {
     }
 
     /// Returns when the host may step again after a `Retry`, in Unix
-    /// milliseconds on the io clock, as set by `set_retry_at_ms`. `None`
+    /// milliseconds on the io clock, as set by [`AgentRun::set_retry_at_ms`]. `None`
     /// when no wait is pending. Saved in every checkpoint, so a wait
     /// holds across resumes; checkpoints from before the field load `None`.
     pub fn retry_at_ms(&self) -> Option<i64> {
@@ -796,14 +892,14 @@ impl AgentRun {
     }
 
     /// Records the retry wait the host chose after a `Retry` outcome, or
-    /// clears it with `None`. Input: Unix milliseconds on the io clock.
-    /// Output: none. The run never reads it; the host honors it.
+    /// clears it with `None`, in Unix milliseconds on the io clock. The run
+    /// never reads it; the host honors it.
     pub fn set_retry_at_ms(&mut self, at_ms: Option<i64>) {
         self.retry_at_ms = at_ms;
     }
 
-    /// Whether a host model failed this run in its own callback: its model
-    /// call ended in `ProviderErrorKind::Host`. Set from the error kind,
+    /// Reports whether a host model failed this run in its own callback: its
+    /// model call ended in [`ProviderErrorKind::Host`]. Set from the error kind,
     /// never from its text, and saved in every checkpoint.
     pub fn host_failed(&self) -> bool {
         self.host_failed
@@ -1232,7 +1328,7 @@ impl AgentRun {
 
     /// Returns the current state.
     /// Hosts read it to show progress or the final output.
-    /// It changes only in `step` and `resume`.
+    /// It changes only in [`AgentRun::step`] and [`AgentRun::resume`].
     pub fn state(&self) -> &RunState {
         &self.state
     }
@@ -1272,16 +1368,20 @@ impl AgentRun {
     }
 
     /// Tightens the run's limits with `limits`, each layer the stricter
-    /// of the two (see `Limits::stricter`). A period limit with a different
+    /// of the two (see [`Limits::stricter`]). A period limit with a different
     /// key replaces the saved one, moving the run to the host's current
-    /// ledger, and is not a tightening. Input: the limits. Output: none.
+    /// ledger, and is not a tightening.
     pub fn tighten(&mut self, limits: &Limits) {
         self.limits = self.limits.clone().stricter(limits);
     }
 
     /// Leaves a pause with new `limits` (for example after an owner raised
     /// a budget), back in the state that paused. The next step checks the
-    /// budget again. Returns `Setup` when the run is not paused.
+    /// budget again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Setup`] when the run is not paused.
     pub fn resume(&mut self, limits: Limits) -> Result<(), AgentError> {
         let RunState::Paused { resume, .. } = &self.state else {
             return Err(AgentError::Setup("run is not paused".into()));
@@ -1292,15 +1392,13 @@ impl AgentRun {
     }
 
     /// Traces this run with `spec` from its next step on; the spec is kept
-    /// in the checkpoint, so a resumed run keeps it. Input: the spec.
-    /// Output: none.
+    /// in the checkpoint, so a resumed run keeps it.
     pub fn set_trace(&mut self, spec: TraceSpec) {
         self.trace = Some(SavedTrace::from_spec(&spec));
         assert_eq!(self.trace(), Some(spec));
     }
 
-    /// Returns the trace spec set with `set_trace`, if any.
-    /// Input: none. Output: the spec.
+    /// Returns the trace spec set with [`AgentRun::set_trace`], if any.
     pub fn trace(&self) -> Option<TraceSpec> {
         self.trace
             .as_ref()
@@ -1451,8 +1549,8 @@ impl AgentRun {
         outcome
     }
 
-    /// The outcome a finished, failed or paused run repeats, else `None`.
-    /// Read only.
+    /// Returns the outcome a finished, failed or paused run repeats, else
+    /// `None`.
     fn finished_outcome(&self) -> Option<StepOutcome> {
         match &self.state {
             RunState::Done { output } => Some(StepOutcome::Done(output.clone())),
@@ -1464,7 +1562,7 @@ impl AgentRun {
 
     /// Emits the event that ends a step with `outcome`: run paused,
     /// finished or failed. A run that owes the ledger emits it on the step
-    /// that records the cost. Output: none.
+    /// that records the cost.
     fn emit_finish(&mut self, io: &dyn AgentIo, outcome: &StepOutcome) {
         assert!(
             self.unrecorded.is_empty(),
@@ -1680,7 +1778,7 @@ impl AgentRun {
                 return Err(StepOutcome::Retry {
                     error: format!("usage ledger: {e}"),
                     retry_after_ms: None,
-                })
+                });
             }
             Ok(Err(layer)) => {
                 let reason = PauseReason::Budget {
@@ -2236,7 +2334,7 @@ impl AgentRun {
     /// for that cost. A key the ledger fails to take stays in
     /// `unrecorded`, saved with the run, and its hold is kept; the next
     /// step records it before anything else, so the paid call is never
-    /// made again. Output: none.
+    /// made again.
     async fn bill(
         &mut self,
         io: &dyn AgentIo,
@@ -2635,9 +2733,8 @@ pub async fn drive(
     }
 }
 
-/// `usage` with its cost from `handle`'s price, or as the model set it
-/// when it routes or is metered at the handle price. Input: the handle
-/// and usage. Output: the usage to bill.
+/// Returns `usage` with its cost from `handle`'s price, or as the model set
+/// it when it routes or is metered at the handle price.
 fn priced(handle: &ModelHandle, mut usage: Usage) -> Usage {
     if repriced(handle) {
         usage.cost_usd_micros = handle.price.cost_usd_micros(&usage);
@@ -2645,9 +2742,9 @@ fn priced(handle: &ModelHandle, mut usage: Usage) -> Usage {
     usage
 }
 
-/// Whether the run prices `handle`'s calls itself: the model does not
-/// price its replies, or meters them at a price other than the handle's.
-/// Input: the handle. Output: true when the run sets the cost.
+/// Reports whether the run prices `handle`'s calls itself: the model does
+/// not price its replies, or meters them at a price other than the
+/// handle's.
 fn repriced(handle: &ModelHandle) -> bool {
     let metered_elsewhere = handle
         .model
@@ -2656,11 +2753,10 @@ fn repriced(handle: &ModelHandle) -> bool {
     !handle.model.prices_replies() || metered_elsewhere
 }
 
-/// A failed call's usage to bill: as `priced`, and when the run sets the
+/// Returns a failed call's usage to bill: as `priced`, and when the run sets the
 /// cost, plus the fee of every hosted web search `req` allows, since a
 /// call that reached the provider may have run them and no reply says how
-/// many. Input: the handle, the request and the reported usage.
-/// Output: the usage to bill.
+/// many.
 fn priced_failure(handle: &ModelHandle, req: &CompletionRequest, usage: Usage) -> Usage {
     let mut billed = priced(handle, usage);
     if repriced(handle) {
@@ -2672,10 +2768,9 @@ fn priced_failure(handle: &ModelHandle, req: &CompletionRequest, usage: Usage) -
     billed
 }
 
-/// A reply's usage to bill: as `priced`, and when the run sets the cost,
-/// at least the handle price of the whole reply, its tokens plus the fee
-/// of every hosted web search it ran. Input: the handle and the reply.
-/// Output: the usage to bill.
+/// Returns a reply's usage to bill: as `priced`, and when the run sets the
+/// cost, at least the handle price of the whole reply, its tokens plus the
+/// fee of every hosted web search it ran.
 fn priced_reply(handle: &ModelHandle, reply: &CompletionResponse) -> Usage {
     let mut usage = priced(handle, reply.usage);
     if repriced(handle) {

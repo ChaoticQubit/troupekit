@@ -1,3 +1,5 @@
+//! The embedder trait and a deterministic hashing embedder.
+
 use crate::error::ContextError;
 use crate::text::{stable_hash, terms};
 use async_trait::async_trait;
@@ -42,12 +44,22 @@ impl std::error::Error for EmbedFailure {
     }
 }
 
-/// Turns texts into fixed-length vectors for a `VectorStore`.
+/// Turns texts into fixed-length vectors for a
+/// [`VectorStore`](troupekit_core::store::VectorStore).
+///
 /// Object safe, so the model can be chosen at runtime as `Arc<dyn Embedder>`.
-/// `embed` returns one vector of `dims()` floats per input text, in order.
+/// [`HashingEmbedder`] is a deterministic one for tests and examples.
 #[async_trait]
 pub trait Embedder: Send + Sync {
+    /// Returns the length of every vector this embedder makes.
     fn dims(&self) -> usize;
+
+    /// Returns one vector of [`Embedder::dims`] floats per input text, in
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Embed`] when the model call fails.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError>;
 
     /// Names the model behind the vectors, such as `openai/text-embedding-3-small`,
@@ -243,8 +255,10 @@ pub struct HashingEmbedder {
 
 impl HashingEmbedder {
     /// Creates an embedder producing vectors of `dims` floats.
+    ///
+    /// # Panics
+    ///
     /// Panics when `dims` is zero, which no vector index accepts.
-    /// Returns the new embedder.
     pub fn new(dims: usize) -> Self {
         assert!(dims > 0, "embedding dimension must be positive");
         Self { dims }
@@ -252,7 +266,6 @@ impl HashingEmbedder {
 
     /// Hashes the terms of `text` into one normalised vector.
     /// Text without terms gives the zero vector.
-    /// Returns a vector of `dims` floats.
     fn vector(&self, text: &str) -> Vec<f32> {
         let mut v = vec![0.0f32; self.dims];
         for term in terms(text) {

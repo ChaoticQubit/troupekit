@@ -225,9 +225,8 @@ pub(crate) struct Header {
 
 /// Reads `application_id`, `user_version` and whether the file has tables
 /// in one statement, so one snapshot: another connection's migration that
-/// commits meanwhile is seen whole or not at all. Input: an open
-/// connection. Output: the header, or `CoreError::Store` when the file
-/// cannot be read, for example a wrong key.
+/// commits meanwhile is seen whole or not at all. A file that cannot be
+/// read, for example under a wrong key, is `CoreError::Store`.
 pub(crate) fn read_header(conn: &Connection) -> Result<Header, CoreError> {
     let (application_id, user_version, has_tables): (i32, i64, bool) = conn
         .query_row(
@@ -250,7 +249,6 @@ pub(crate) fn read_header(conn: &Connection) -> Result<Header, CoreError> {
 /// Refuses a header this troupekit must not touch: a foreign
 /// `application_id`, a versioned file without the troupekit id, an
 /// unversioned file that already has tables, or a version above `latest`.
-/// Output: `Ok` when migrating is safe.
 pub(crate) fn check_header(header: Header, latest: u32) -> Result<(), CoreError> {
     if header.application_id != 0 && header.application_id != APPLICATION_ID {
         return Err(CoreError::Store("not a troupekit store".into()));
@@ -273,8 +271,8 @@ pub(crate) fn check_header(header: Header, latest: u32) -> Result<(), CoreError>
 /// Applies the missing `steps` in one `BEGIN IMMEDIATE` transaction and
 /// sets `user_version` to `steps.len()`; a file already at that version
 /// is only read, so opening it never waits on another writer. Any error
-/// rolls back every step of this call. Input: the connection and the
-/// ordered steps. Output: the version the file is at afterwards.
+/// rolls back every step of this call. Returns the version the file is at
+/// afterwards.
 pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<u32, CoreError> {
     let latest = u32::try_from(steps.len()).expect("step list fits in u32");
     assert!(latest > 0, "migration step list is empty");

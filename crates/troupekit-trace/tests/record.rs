@@ -1,7 +1,7 @@
-use crate::support::{lock, num, Collect};
+use crate::support::{Collect, lock, num};
 use serde_json::Value as Json;
 use std::sync::Arc;
-use troupekit_trace::{trace, trace_span, Trace, TraceSet, Tracer};
+use troupekit_trace::{Trace, TraceSet, Tracer, trace, trace_span};
 
 fn tracer(sink: &Arc<Collect>) -> Tracer {
     Tracer::builder()
@@ -25,9 +25,11 @@ fn assert_keys(record: &Json, required: &[&str], optional: &[&str]) {
     assert_eq!(record["v"], 1);
     let trace = record["trace"].as_str().unwrap();
     assert_eq!(trace.len(), 16);
-    assert!(trace
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert!(
+        trace
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
 }
 
 #[test]

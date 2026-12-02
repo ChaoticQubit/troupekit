@@ -1,7 +1,7 @@
 use crate::built::{BuiltAgent, Discard, Input, RunOutcome};
 use crate::error::KitError;
 use crate::laws::Laws;
-use crate::model::{builtin_catalog, resolve, ModelChoice};
+use crate::model::{ModelChoice, builtin_catalog, resolve};
 use crate::storage::Storage;
 use crate::tool::AsTool;
 use std::fmt;
@@ -44,10 +44,32 @@ const DEFAULT_RETRIES: u32 = 3;
 const DEFAULT_ROLE: &str = "An assistant.";
 const DEFAULT_GOAL: &str = "Answer the user's request.";
 
-/// Builds one agent from a name to an answer: model, instructions, tools,
-/// evals, limits, storage and laws. Setters never fail; `build` checks
-/// everything, reports the first problem and makes no model call.
-/// `run` and `run_with` build and run in one call.
+/// Builder for one agent: model, instructions, tools, evals, limits,
+/// storage and laws.
+///
+/// Setters never fail; [`build`](Self::build) checks everything, reports
+/// the first problem and makes no model call. [`run`](Self::run) and
+/// [`run_with`](Self::run_with) build and run in one call; keep the
+/// [`BuiltAgent`] instead to run many times.
+///
+/// # Examples
+///
+/// ```no_run
+/// use troupekit_kit::{Agent, KitError};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), KitError> {
+/// let agent = Agent::new("explainer")
+///     .model("anthropic/claude-haiku-5-5")
+///     .instructions("Explain the user's topic in three short sentences.")
+///     .max_turns(2)
+///     .build()
+///     .await?;
+/// let outcome = agent.run_with("What is a checkpoint?").await?;
+/// println!("{} ({} model calls)", outcome.text(), outcome.model_calls());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Agent {
     name: String,
@@ -105,8 +127,9 @@ pub struct Agent {
 
 impl Agent {
     /// Starts a builder for the agent called `name`.
-    /// The name must be 1 to 64 of `[a-z0-9-]`; `build` checks it.
-    /// Every other setting starts at its documented default.
+    ///
+    /// The name must be 1 to 64 of `[a-z0-9-]`; [`build`](Self::build)
+    /// checks it. Every other setting starts at its documented default.
     pub fn new(name: impl Into<String>) -> Self {
         Agent {
             name: name.into(),
@@ -164,16 +187,14 @@ impl Agent {
     }
 
     /// Sets the model: `vendor/model` from the catalog, or an alias that
-    /// needs `.model_client(..)`. Required.
-    /// Returns the builder.
+    /// needs [`model_client`](Self::model_client). Required.
     pub fn model(mut self, selector: impl Into<String>) -> Self {
         self.model = Some(selector.into());
         self
     }
 
-    /// Sets the system instructions. Required; the macro uses the doc
-    /// comment. The text is kept exactly, never parsed as TOML.
-    /// Returns the builder.
+    /// Sets the system instructions. Required; the `#[agent]` macro uses
+    /// the doc comment. The text is kept exactly, never parsed as TOML.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {
         self.instructions = Some(text.into());
         self
@@ -181,7 +202,6 @@ impl Agent {
 
     /// Sets the display name shown in the system prompt.
     /// Defaults to the agent name.
-    /// Returns the builder.
     pub fn display_name(mut self, text: impl Into<String>) -> Self {
         self.display_name = Some(text.into());
         self
@@ -189,7 +209,6 @@ impl Agent {
 
     /// Sets the role line of the system prompt.
     /// Defaults to `"An assistant."`.
-    /// Returns the builder.
     pub fn role(mut self, text: impl Into<String>) -> Self {
         self.role = Some(text.into());
         self
@@ -197,63 +216,55 @@ impl Agent {
 
     /// Sets the goal line of the system prompt.
     /// Defaults to `"Answer the user's request."`.
-    /// Returns the builder.
     pub fn goal(mut self, text: impl Into<String>) -> Self {
         self.goal = Some(text.into());
         self
     }
 
-    /// Adds a tool: a `#[tool]` fn or a `tool(..)` value.
-    /// A second tool under a taken name fails at `build`.
-    /// Returns the builder.
+    /// Adds a tool: a `#[tool]` fn or a [`tool`](crate::tool()) value.
+    /// A second tool under a taken name fails at [`build`](Self::build).
     pub fn tool(mut self, tool: impl AsTool) -> Self {
         self.tools.push(tool.into_arc());
         self
     }
 
     /// Adds a tool already behind an `Arc<dyn Tool>`.
-    /// Same checks as `tool` at `build`.
-    /// Returns the builder.
+    /// Same checks as [`tool`](Self::tool) at [`build`](Self::build).
     pub fn tool_arc(mut self, tool: Arc<dyn Tool>) -> Self {
         self.tools.push(tool);
         self
     }
 
     /// Adds every tool of `tools`, in order.
-    /// Same checks as `tool` at `build`.
-    /// Returns the builder.
+    /// Same checks as [`tool`](Self::tool) at [`build`](Self::build).
     pub fn tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
         self.tools.extend(tools);
         self
     }
 
     /// Adds every tool of `toolkit`, in order.
-    /// Same checks as `tool` at `build`.
-    /// Returns the builder.
+    /// Same checks as [`tool`](Self::tool) at [`build`](Self::build).
     pub fn toolkit(mut self, toolkit: Toolkit) -> Self {
         self.tools.extend(toolkit.tools().iter().cloned());
         self
     }
 
     /// Adds one persona eval call, such as `min_items(items, 2)`.
-    /// Parsed and checked against registered evals at `build`.
-    /// Returns the builder.
+    /// Parsed and checked against registered evals at [`build`](Self::build).
     pub fn eval(mut self, call: impl Into<String>) -> Self {
         self.evals.push(call.into());
         self
     }
 
     /// Adds every eval call of `calls`, in order.
-    /// Same checks as `eval` at `build`.
-    /// Returns the builder.
+    /// Same checks as [`eval`](Self::eval) at [`build`](Self::build).
     pub fn evals<S: Into<String>>(mut self, calls: impl IntoIterator<Item = S>) -> Self {
         self.evals.extend(calls.into_iter().map(Into::into));
         self
     }
 
     /// Registers custom eval `name` running `f`, next to the built-ins.
-    /// An invalid, reserved or taken name fails at `build`.
-    /// Returns the builder.
+    /// An invalid, reserved or taken name fails at [`build`](Self::build).
     pub fn eval_fn(mut self, name: impl Into<String>, f: EvalFn) -> Self {
         self.eval_fns.push((name.into(), f));
         self
@@ -261,16 +272,18 @@ impl Agent {
 
     /// Gives the agent long-term memory for one user and session: the five
     /// memory tools, bound to them, and a preamble of facts and summary.
-    /// Needs `AgentMemory::sqlite(..)` or `.knowledge(..)` in 0.2.
+    /// Needs [`AgentMemory::sqlite`](crate::AgentMemory::sqlite) or
+    /// [`knowledge`](Self::knowledge).
     #[cfg(feature = "knowledge")]
     pub fn memory(mut self, memory: crate::memory::AgentMemory) -> Self {
         self.memory = Some(memory);
         self
     }
 
-    /// Lets the agent search a folder: ingested at `build` (unchanged files
-    /// skipped) and served by the `search_knowledge` tool, fenced as
-    /// untrusted text. Takes `Knowledge::dir(..)` or a path.
+    /// Lets the agent search a folder: ingested at [`build`](Self::build)
+    /// (unchanged files skipped) and served by the `search_knowledge` tool,
+    /// fenced as untrusted text. Takes
+    /// [`Knowledge::dir`](crate::Knowledge::dir) or a path.
     #[cfg(feature = "knowledge")]
     pub fn knowledge(mut self, knowledge: impl Into<crate::knowledge::Knowledge>) -> Self {
         self.knowledge = Some(knowledge.into());
@@ -278,24 +291,21 @@ impl Agent {
     }
 
     /// Sets the spend limits checked before every model call.
-    /// Defaults to `Limits::default()`, no limit.
-    /// Returns the builder.
+    /// Defaults to [`Limits::default`](troupekit_agent::Limits), no limit.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Caps model turns per run; 2 to 50, checked at `build`.
+    /// Caps model turns per run; 2 to 50, checked at [`build`](Self::build).
     /// Defaults to `DEFAULT_MAX_TURNS`.
-    /// Returns the builder.
     pub fn max_turns(mut self, turns: u32) -> Self {
         self.max_turns = Some(turns);
         self
     }
 
-    /// Caps output tokens per model call; 1 to 200000, checked at `build`.
-    /// Defaults to `DEFAULT_MAX_TOKENS`.
-    /// Returns the builder.
+    /// Caps output tokens per model call; 1 to 200000, checked at
+    /// [`build`](Self::build). Defaults to `DEFAULT_MAX_TOKENS`.
     pub fn max_tokens(mut self, tokens: u32) -> Self {
         self.max_tokens = Some(tokens);
         self
@@ -393,16 +403,14 @@ impl Agent {
     }
 
     /// Sets where run checkpoints live.
-    /// Defaults to `Storage::memory()`, fresh per run.
-    /// Returns the builder.
+    /// Defaults to [`Storage::memory`], fresh per run.
     pub fn checkpoints(mut self, storage: Storage) -> Self {
         self.storage = storage;
         self
     }
 
     /// Replaces the built-in provider catalog.
-    /// Model selectors and prices resolve against it at `build`.
-    /// Returns the builder.
+    /// Model selectors and prices resolve against it at [`build`](Self::build).
     pub fn catalog(mut self, catalog: Catalog) -> Self {
         self.catalog = Some(catalog);
         self
@@ -410,15 +418,13 @@ impl Agent {
 
     /// Sets the API key, beating any environment variable.
     /// The key never appears in `Debug` or an error.
-    /// Returns the builder.
     pub fn api_key(mut self, key: Secret) -> Self {
         self.api_key = Some(key);
         self
     }
 
-    /// Reads the API key from environment variable `name` at `build`.
-    /// Defaults to `<VENDOR>_API_KEY`.
-    /// Returns the builder.
+    /// Reads the API key from environment variable `name` at
+    /// [`build`](Self::build). Defaults to `<VENDOR>_API_KEY`.
     pub fn api_key_env(mut self, name: impl Into<String>) -> Self {
         self.api_key_env = Some(name.into());
         self
@@ -426,7 +432,6 @@ impl Agent {
 
     /// Sets the HTTP transport for catalog models.
     /// Defaults to a new reqwest transport (feature `reqwest`).
-    /// Returns the builder.
     pub fn transport(mut self, transport: Arc<dyn Transport>) -> Self {
         self.transport = Some(transport);
         self
@@ -434,7 +439,6 @@ impl Agent {
 
     /// Serves `model` for the selector instead of connecting one.
     /// For tests, aliases and custom hosts; needs no key or network.
-    /// Returns the builder.
     pub fn model_client(mut self, model: Arc<dyn Model>) -> Self {
         self.model_client = Some(model);
         self
@@ -442,7 +446,6 @@ impl Agent {
 
     /// Sets the price replies are charged at.
     /// Defaults to the catalog price, else free with a model client.
-    /// Returns the builder.
     pub fn price(mut self, price: Price) -> Self {
         self.price = Some(price);
         self
@@ -450,7 +453,6 @@ impl Agent {
 
     /// Sends every run event to `sink`.
     /// Defaults to a sink that drops events, so memory stays bounded.
-    /// Returns the builder.
     pub fn events(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.events = Some(sink);
         self
@@ -484,33 +486,50 @@ impl Agent {
         self
     }
 
-    /// Adds a `.bend` law file, checked at `build`.
-    /// 0.2 stores laws; no run proves them yet.
-    /// Returns the builder.
+    /// Adds a `.bend` law file, checked at [`build`](Self::build).
+    /// Laws are stored and validated; no run proves them yet.
     pub fn laws(mut self, path: impl AsRef<Path>) -> Self {
         self.law_paths.push(path.as_ref().to_path_buf());
         self
     }
 
-    /// Adds one inline law, checked at `build`.
-    /// 0.2 stores laws; no run proves them yet.
-    /// Returns the builder.
+    /// Adds one inline law, checked at [`build`](Self::build).
+    /// Laws are stored and validated; no run proves them yet.
     pub fn law(mut self, law: impl Into<String>) -> Self {
         self.inline_laws.push(law.into());
         self
     }
 
     /// Asks for laws derived from the code as well. Defaults to `true`.
-    /// 0.2 records the choice only.
-    /// Returns the builder.
+    /// Only the choice is recorded; nothing derives laws yet.
     pub fn auto_laws(mut self, on: bool) -> Self {
         self.auto_laws = on;
         self
     }
 
     /// Checks every setting and returns a ready, shareable agent.
-    /// Fails with the first problem: settings, tools, persona, laws,
-    /// evals, model, key or storage. Makes no model call.
+    ///
+    /// Makes no model call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem found, including:
+    ///
+    /// - [`KitError::Config`] for a bad setting: no instructions or no
+    ///   model, more than 32 retries, a model alias without
+    ///   [`model_client`](Self::model_client), a network tool on a private
+    ///   agent, or an invalid law.
+    /// - [`KitError::Persona`] when the persona built from the settings or
+    ///   the TOML is invalid, such as a bad name or a cap out of range.
+    /// - [`KitError::Tool`] when two tools share a name.
+    /// - [`KitError::Catalog`] when the model selector is not in the
+    ///   catalog, and [`KitError::MissingKey`] when its vendor needs an API
+    ///   key that is not set.
+    /// - [`KitError::Store`] when the checkpoint store cannot be opened.
+    /// - [`KitError::Route`] for a route policy that does not fit the
+    ///   agent; `KitError::Local` when an on-device model cannot be loaded
+    ///   (feature `local`); `KitError::Context` when memory or knowledge
+    ///   cannot be set up (feature `knowledge`).
     pub async fn build(self) -> Result<BuiltAgent, KitError> {
         let floor = troupekit_core::store::check_lease_ms(self.lease_ms);
         floor.map_err(|m| KitError::config(&self.name, m))?;
@@ -716,9 +735,9 @@ impl Agent {
         Ok(())
     }
 
-    /// Refuses a private agent any tool whose calls go over the network:
-    /// one that reports `uses_network` or names a hosted tool.
-    /// Output: `Ok`, or a `Config` error naming the first such tool.
+    /// Refuses a private agent any tool whose calls go over the network,
+    /// one that reports `uses_network` or names a hosted tool, with a
+    /// `Config` error naming the first such tool.
     fn check_private_tools(&self) -> Result<(), KitError> {
         if !self.route.private {
             return Ok(());
@@ -769,16 +788,16 @@ impl Agent {
             && self.same_local_settings(other)
     }
 
-    /// Whether `other` samples its on-device model as this agent does, so
-    /// two graph nodes sharing one loaded model never drop either node's
-    /// settings. Input: the other agent. Output: true when they match.
+    /// Reports whether `other` samples its on-device model as this agent
+    /// does, so two graph nodes sharing one loaded model never drop either
+    /// node's settings.
     #[cfg(feature = "local")]
     fn same_local_settings(&self, other: &Agent) -> bool {
         self.local_settings == other.local_settings
     }
 
-    /// Without the `local` feature no agent has on-device settings.
-    /// Input: the other agent. Output: always true.
+    /// Reports a match always: without the `local` feature no agent has
+    /// on-device settings.
     #[cfg(not(feature = "local"))]
     fn same_local_settings(&self, _other: &Agent) -> bool {
         true
@@ -828,15 +847,15 @@ impl Agent {
     }
 
     /// Returns the model selector: `.model(..)`, else a TOML persona's
-    /// `model`. Output: `None` when neither is set.
+    /// `model`, else `None`.
     pub(crate) fn selector(&self) -> Option<String> {
         self.model.clone().or_else(|| self.toml_selector())
     }
 
     /// Returns the catalog vendor the model selector names, from the
     /// builder's catalog or the built-in one, reading a TOML persona's
-    /// model when no `.model(..)` is set. Output: `None` for an alias or
-    /// a vendor the catalog does not list.
+    /// model when no `.model(..)` is set; `None` for an alias or a vendor
+    /// the catalog does not list.
     pub(crate) fn vendor_spec(&self) -> Option<VendorSpec> {
         let selector = self.selector()?;
         let (vendor, _) = selector.split_once('/')?;
@@ -943,16 +962,23 @@ impl Agent {
         })
     }
 
-    /// Builds the agent and runs it once on `input`.
-    /// Returns the final answer as text.
-    /// Fails like `build`, then like `BuiltAgent::run`.
+    /// Builds the agent and runs it once on `input`, returning the final
+    /// answer as text.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as [`BuiltAgent::run`].
     pub async fn run(self, input: impl Into<Input>) -> Result<String, KitError> {
         self.build().await?.run(input).await
     }
 
-    /// Builds the agent and runs it once on `input`.
-    /// Returns the full outcome: text, output, usage, calls, messages.
-    /// Fails like `build`, then like `BuiltAgent::run_with`.
+    /// Builds the agent and runs it once on `input`, returning the full
+    /// outcome: text, output, usage, calls and messages.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as
+    /// [`BuiltAgent::run_with`].
     pub async fn run_with(self, input: impl Into<Input>) -> Result<RunOutcome, KitError> {
         self.build().await?.run_with(input).await
     }

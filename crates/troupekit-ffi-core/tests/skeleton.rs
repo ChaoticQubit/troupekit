@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use troupekit_ffi_core::{
-    version, AgentBuilder, AgentHandle, ErrorCode, EventListener, FfiError, FfiEvent, GraphBuilder,
+    AgentBuilder, AgentHandle, ErrorCode, EventListener, FfiError, FfiEvent, GraphBuilder,
     GraphHandle, HostError, HostHttpRequest, HostModel, HostModelCaps, HostReply, HostRequest,
-    HostTool, HostTransport, HttpSink, RunStream, TokenSink,
+    HostTool, HostTransport, HttpSink, RunStream, TokenSink, version,
 };
 
 fn send_sync<T: Send + Sync + ?Sized>() {}

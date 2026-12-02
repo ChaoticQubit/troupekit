@@ -4,7 +4,7 @@ use crate::http::{receive, HttpRequest, Transport};
 use crate::registry::Toolkit;
 #[cfg(feature = "reqwest")]
 use crate::secrets::SecretSource;
-use crate::text::{fence_capped, html_to_text, MAX_TEXT_CHARS};
+use crate::text::{MAX_TEXT_CHARS, fence_capped, html_to_text};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
 use crate::JsonSchema;
@@ -21,7 +21,9 @@ const BRAVE_MAX_COUNT: usize = 20;
 const DEFAULT_LIMIT: u8 = 5;
 
 /// One web search result: page title, page URL and a short text snippet.
-/// All three are third-party text and must be fenced before a model sees them.
+///
+/// All three are third-party text and must be fenced before a model sees
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub title: String,
@@ -30,18 +32,26 @@ pub struct SearchHit {
 }
 
 /// A web search backend, such as one Brave key or one SearXNG server.
-/// `search` returns at most `limit` hits, best first; `limit` 0 is
-/// `InvalidArgs`. An empty list means the backend found nothing.
 #[async_trait]
 pub trait SearchProvider: Send + Sync {
     /// Returns the configured instance name.
     fn name(&self) -> &str;
 
-    /// Searches for `query` and returns up to `limit` hits.
+    /// Searches for `query` and returns at most `limit` hits, best first.
+    ///
+    /// An empty list means the backend found nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::InvalidArgs`] when `limit` is 0. The shipped
+    /// adapters also return [`ToolError::Http`] for a non-2xx status,
+    /// [`ToolError::Decode`] for a reply that is too large or not the
+    /// expected JSON, and the transport failure as a [`ToolError`].
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, ToolError>;
 }
 
 /// Brave Search web API adapter.
+///
 /// Sends `GET {base}/res/v1/web/search?q=..&count=..` with the key in
 /// `X-Subscription-Token` and maps `web.results` to hits.
 pub struct BraveSearch {
@@ -53,7 +63,11 @@ pub struct BraveSearch {
 
 impl BraveSearch {
     /// Builds an adapter called `name` for `base_url` using `key` and `http`.
-    /// Returns `Config` when the base URL is not a plain http or https URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Config`] when `base_url` is not a plain http or
+    /// https URL, one without a query or fragment.
     pub fn new(
         name: &str,
         base_url: &str,
@@ -119,6 +133,7 @@ impl SearchProvider for BraveSearch {
 }
 
 /// SearXNG JSON API adapter.
+///
 /// Sends `GET {base}/search?q=..&format=json` and maps `results`, skipping
 /// results without a URL. SearXNG has no count parameter, so the hit list
 /// is cut to `limit` here.
@@ -130,7 +145,11 @@ pub struct SearxngSearch {
 
 impl SearxngSearch {
     /// Builds an adapter called `name` for `base_url` using `http`.
-    /// Returns `Config` when the base URL is not a plain http or https URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Config`] when `base_url` is not a plain http or
+    /// https URL, one without a query or fragment.
     pub fn new(name: &str, base_url: &str, http: Arc<dyn Transport>) -> Result<Self, ToolError> {
         Ok(Self {
             name: name.into(),
@@ -268,9 +287,11 @@ enum Adapter {
 }
 
 /// Any number of search instances tried in order, exposed as one
-/// `web_search` tool. The next instance runs only when the current one
-/// fails; an empty hit list is a valid answer and ends the search.
-/// Instances skipped at load for a missing key are listed by `skipped`.
+/// `web_search` tool.
+///
+/// The next instance runs only when the current one fails; an empty hit
+/// list is a valid answer and ends the search. Instances skipped at load
+/// for a missing key are listed by [`skipped`](SearchToolkit::skipped).
 pub struct SearchToolkit {
     providers: Vec<Arc<dyn SearchProvider>>,
     skipped: Vec<String>,
@@ -278,7 +299,11 @@ pub struct SearchToolkit {
 
 impl SearchToolkit {
     /// Builds a toolkit over `providers`, first tried first.
-    /// Returns `Config` when the list is empty or names repeat.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Config`] when `providers` is empty or two of
+    /// them share a name.
     pub fn new(providers: Vec<Arc<dyn SearchProvider>>) -> Result<Self, ToolError> {
         if providers.is_empty() {
             return Err(ToolError::Config("no search instances configured".into()));
@@ -298,11 +323,42 @@ impl SearchToolkit {
     }
 
     #[cfg(feature = "reqwest")]
-    /// Builds a toolkit from search TOML (`[[instance]]` tables with `name`,
-    /// `adapter`, `base_url`, optional `key_env` and `allow_private`). Keys
-    /// come from `secrets`; an instance whose key is missing is skipped, and
-    /// `Config` is returned only when no instance is usable. Each instance
-    /// gets a `GuardedHttp` with `limits`, public-only unless `allow_private`.
+    /// Builds a toolkit from search TOML: `[[instance]]` tables with
+    /// `name`, `adapter` (`brave` or `searxng`), `base_url`, optional
+    /// `key_env` and `allow_private`.
+    ///
+    /// Keys come from `secrets`; an instance whose key is missing is
+    /// skipped. Each instance gets a `GuardedHttp` with `limits`,
+    /// public-only unless `allow_private` also lets it reach loopback and
+    /// private LAN addresses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Config`] when the TOML does not parse, a `brave`
+    /// instance has no `key_env`, a `searxng` instance has one, a base URL
+    /// is not a plain http or https URL, names repeat, no instance is
+    /// listed, or every instance was skipped for a missing key.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_tools::{EnvSecrets, HttpLimits, SearchToolkit, Tool};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = r#"
+    /// [[instance]]
+    /// name = "home"
+    /// adapter = "searxng"
+    /// base_url = "http://127.0.0.1:8080"
+    /// allow_private = true
+    /// "#;
+    /// let search = SearchToolkit::from_toml(config, &EnvSecrets, HttpLimits::default())?;
+    /// assert_eq!(search.names(), ["home"]);
+    /// let toolkit = search.into_toolkit();
+    /// assert_eq!(toolkit.tools()[0].spec().name, "web_search");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn from_toml(
         text: &str,
         secrets: &dyn SecretSource,
@@ -348,7 +404,7 @@ impl SearchToolkit {
                     return Err(ToolError::Config(format!(
                         "{}: brave needs key_env",
                         inst.name
-                    )))
+                    )));
                 }
                 (Adapter::Searxng, None) => Arc::new(SearxngSearch::new(
                     &inst.name,
@@ -359,7 +415,7 @@ impl SearchToolkit {
                     return Err(ToolError::Config(format!(
                         "{}: searxng takes no key_env",
                         inst.name
-                    )))
+                    )));
                 }
             };
             providers.push(provider);
@@ -386,9 +442,13 @@ impl SearchToolkit {
         &self.skipped
     }
 
-    /// Searches each instance in order until one answers.
-    /// Returns that instance's hits, or `Failed` listing every instance's
-    /// error when all of them fail.
+    /// Searches each instance in order until one answers and returns that
+    /// instance's hits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Failed`] listing every instance's error when all
+    /// of them fail.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, ToolError> {
         assert!(!self.providers.is_empty());
         let mut failures = Vec::with_capacity(self.providers.len());
@@ -404,7 +464,7 @@ impl SearchToolkit {
         )))
     }
 
-    /// Turns the toolkit into a `Toolkit` called `search` holding one
+    /// Turns the toolkit into a [`Toolkit`] called `search` holding one
     /// `web_search` tool, whose hits come back fenced as untrusted.
     pub fn into_toolkit(self) -> Toolkit {
         let kit = Arc::new(self);
@@ -414,8 +474,18 @@ impl SearchToolkit {
             move |args: SearchArgs, _ctx: ToolContext| {
                 let kit = kit.clone();
                 async move {
-                    let hits = kit.search(&args.query, usize::from(args.limit.unwrap_or(DEFAULT_LIMIT))).await?;
-                    Ok(ToolOutput::text(fence_capped("web_search", &render(&hits), MAX_TEXT_CHARS, false)))
+                    let hits = kit
+                        .search(
+                            &args.query,
+                            usize::from(args.limit.unwrap_or(DEFAULT_LIMIT)),
+                        )
+                        .await?;
+                    Ok(ToolOutput::text(fence_capped(
+                        "web_search",
+                        &render(&hits),
+                        MAX_TEXT_CHARS,
+                        false,
+                    )))
                 }
             },
         );
@@ -700,9 +770,11 @@ mod tests {
         assert_eq!(kit.skipped(), ["brave"]);
         assert!(format!("{kit:?}").contains("brave"));
         assert_eq!(kit.search("rust", 1).await.unwrap().len(), 1);
-        assert!(fake.requests()[0]
-            .url
-            .starts_with("http://127.0.0.1:8888/search"));
+        assert!(
+            fake.requests()[0]
+                .url
+                .starts_with("http://127.0.0.1:8888/search")
+        );
         assert!(SearchToolkit::from_toml(CATALOG, &secrets, HttpLimits::default()).is_ok());
     }
 
@@ -724,7 +796,13 @@ mod tests {
             "",
             "not toml [",
         ] {
-            assert!(matches!(SearchToolkit::from_toml(bad, &secrets, HttpLimits::default()), Err(ToolError::Config(_))), "{bad:?}");
+            assert!(
+                matches!(
+                    SearchToolkit::from_toml(bad, &secrets, HttpLimits::default()),
+                    Err(ToolError::Config(_))
+                ),
+                "{bad:?}"
+            );
         }
     }
 

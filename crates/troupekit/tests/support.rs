@@ -1,15 +1,15 @@
 #[path = "../examples/support/agent.rs"]
 pub mod agent;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use troupekit::context::embed::{Embedder, HashingEmbedder};
 use troupekit::core::secret::Secret;
+use troupekit_providers::Price;
 use troupekit_providers::model::{Endpoint, HttpModel};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
-use troupekit_providers::Price;
 
 const SELECTOR: &str = "fake/support";
 const USER: &str = "user-1";

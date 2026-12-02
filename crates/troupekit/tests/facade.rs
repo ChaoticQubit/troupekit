@@ -3,7 +3,7 @@ use std::sync::Arc;
 use troupekit::agent::Limits;
 use troupekit::core::event::Usage;
 use troupekit::core::message::{ContentPart, Message, Role};
-use troupekit::graph::testing::{text_reply, FnModel};
+use troupekit::graph::testing::{FnModel, text_reply};
 use troupekit::prelude::*;
 use troupekit::providers::{CompletionResponse, Model, StopReason};
 

@@ -9,7 +9,7 @@ use troupekit_core::message::{ContentPart, MediaSource};
 use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
 use troupekit_providers::request::{CacheMode, CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
-use troupekit_providers::wire::{anthropic, AuthStyle, Protocol, Quirks};
+use troupekit_providers::wire::{AuthStyle, Protocol, Quirks, anthropic};
 
 fn endpoint(protocol: Protocol, auth: AuthStyle) -> Endpoint {
     Endpoint {
@@ -109,14 +109,16 @@ fn rejects_unsafe_model_ids() {
         assert!(valid_model_id(good), "{good}");
     }
     let transport = Arc::new(ScriptedTransport::default());
-    assert!(HttpModel::new(
-        "v/x",
-        "a b",
-        endpoint(Protocol::OpenAi, AuthStyle::Bearer),
-        None,
-        transport
-    )
-    .is_err());
+    assert!(
+        HttpModel::new(
+            "v/x",
+            "a b",
+            endpoint(Protocol::OpenAi, AuthStyle::Bearer),
+            None,
+            transport
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -199,10 +201,19 @@ async fn maps_error_statuses_bodies_and_transport_failures() {
 
 #[tokio::test]
 async fn stream_maps_statuses_and_truncation() {
-    let (model, _) = scripted_model(Protocol::Anthropic, vec![
-        Scripted::body(401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#),
-        Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n", 4),
-    ]);
+    let (model, _) = scripted_model(
+        Protocol::Anthropic,
+        vec![
+            Scripted::body(
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            ),
+            Scripted::chunked(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+                4,
+            ),
+        ],
+    );
     let req = CompletionRequest::user("hi", 10);
     let mut sink = |_: &Delta| {};
     let err = model.stream(&req, &mut sink).await.unwrap_err();
@@ -266,10 +277,16 @@ async fn a_cut_off_stream_that_reported_no_cache_write_bills_none() {
 
 #[tokio::test]
 async fn a_failed_call_keeps_the_usage_it_reported() {
-    let (model, _) = scripted_model(Protocol::Anthropic, vec![
-        Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n", 4),
-        Scripted::body(503, "upstream down"),
-    ]);
+    let (model, _) = scripted_model(
+        Protocol::Anthropic,
+        vec![
+            Scripted::chunked(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+                4,
+            ),
+            Scripted::body(503, "upstream down"),
+        ],
+    );
     let req = CompletionRequest::user("hi", 10);
     let failed = model
         .stream_billed(&req, &mut |_: &Delta| {})

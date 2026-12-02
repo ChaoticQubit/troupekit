@@ -2,7 +2,7 @@
 
 use crate::common;
 
-use common::{graph_io, saved, start, tools, Hook};
+use common::{Hook, graph_io, saved, start, tools};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
