@@ -12,10 +12,11 @@ pub struct Unsettled {
 }
 
 /// Settles once each entry `run_id` owed when another holder took the run
-/// before its step was saved: a hold with `record_held`, an op with
-/// `record_once`, so the holder settling the same entry counts it once.
-/// An entry with neither is never recorded plainly. Each unsettled entry
-/// is traced once. Output: the unsettled entries, in order.
+/// before its step was saved: a hold with `record_held` on a ledger that
+/// records holds once, else an op with `record_once`, so the holder that
+/// settles the same entry counts it once. Any other entry is never
+/// recorded plainly. Each unsettled one is traced once. Output: the
+/// unsettled entries, in order.
 pub async fn settle_lost(
     run_id: RunId,
     ledger: &dyn UsageLedger,
@@ -23,13 +24,18 @@ pub async fn settle_lost(
 ) -> Vec<Unsettled> {
     let mut unsettled = Vec::new();
     for entry in entries {
+        let held_once = ledger.records_held_once();
         let recorded = match (entry.hold, entry.op.as_deref()) {
-            (Some(hold), _) => ledger.record_held(&entry.key, entry.usage, hold).await,
-            (None, Some(op)) => ledger.record_once(&entry.key, entry.usage, op).await,
-            (None, None) => {
+            (Some(hold), _) if held_once => ledger.record_held(&entry.key, entry.usage, hold).await,
+            (_, Some(op)) => ledger.record_once(&entry.key, entry.usage, op).await,
+            (hold, None) => {
+                let reason = match hold {
+                    Some(_) => "the ledger cannot record a held entry once",
+                    None => "it has no hold or op to record it once",
+                };
                 unsettled.push(Unsettled {
                     entry,
-                    reason: "it has no hold or op to record it once".into(),
+                    reason: reason.into(),
                 });
                 continue;
             }
