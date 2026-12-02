@@ -2082,7 +2082,23 @@ impl GraphRun {
         let marks = marks.filter(|m| m.step == self.steps);
         let mut seen = BTreeSet::new();
         self.child_ids(true, &mut seen);
-        let mut outcome = self.work(io, &em, store, marks, &mut seen).await?;
+        let mut carried = false;
+        let mut outcome = self
+            .work(io, &em, store, marks, &mut seen, &mut carried)
+            .await?;
+        if carried {
+            assert!(
+                self.marks
+                    .as_ref()
+                    .is_some_and(|m| m.step == self.steps + 1),
+                "a carried step's writes wait for the next step"
+            );
+            assert!(
+                !self.recovered.is_empty(),
+                "a carried step keeps its origins"
+            );
+            self.owed_taken = taken;
+        }
         let mut live = BTreeSet::new();
         self.child_ids(false, &mut live);
         self.gone = seen.difference(&live).copied().collect();
@@ -2274,6 +2290,11 @@ impl GraphRun {
             .expect("branches sit at workflow nodes")
     }
 
+    /// Runs the step's branches, applying the kept results in `marks`.
+    /// When a tool hold crosses before any branch runs, the kept results
+    /// move to the next step with their origins in `recovered` and
+    /// `carried` is set, so the resume applies them instead of paying
+    /// again. Output: the step's outcome, or a store or checkpoint error.
     async fn work(
         &mut self,
         io: &dyn GraphIo,
@@ -2281,6 +2302,7 @@ impl GraphRun {
         store: Option<&dyn CheckpointStore>,
         marks: Option<Marks>,
         seen: &mut BTreeSet<RunId>,
+        carried: &mut bool,
     ) -> Result<GraphOutcome, GraphError> {
         let held = self.steps <= u64::from(self.workflow.max_steps);
         trace!(
@@ -2341,6 +2363,7 @@ impl GraphRun {
         if let Err(e) = self.read_persona_caps(io).await {
             return Ok(GraphOutcome::Failed(e));
         }
+        let carry = marks.clone();
         let done = match marks {
             Some(m) => self.check_marks(m.done)?,
             None => BTreeMap::new(),
@@ -2348,7 +2371,18 @@ impl GraphRun {
         let period = troupekit_agent::budget::period_room(&self.limits, io.agent().ledger()).await?;
         let holds = match self.hold_tools(io, &done, period).await? {
             Ok(holds) => holds,
-            Err(reason) => return Ok(GraphOutcome::Waiting(reason)),
+            Err(reason) => {
+                if let Some(m) = carry.filter(|_| !done.is_empty()) {
+                    assert_eq!(m.step, self.steps, "the marks are this step's");
+                    self.recovered.clone_from(&m.origins);
+                    self.marks = Some(Marks {
+                        step: m.step + 1,
+                        ..m
+                    });
+                    *carried = true;
+                }
+                return Ok(GraphOutcome::Waiting(reason));
+            }
         };
         let (results, failed_save) = self.run_branches(io, em, store, done, period, holds).await;
         if let Some(e) = failed_save {
