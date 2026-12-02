@@ -14,14 +14,21 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read_tokens: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub local_cache_hits: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_1h_tokens: u64,
+}
+
+/// Leaves a zero cache count out of a serialized `Usage`, so usage with
+/// no cache traffic saves the same JSON as before the cache fields, and a
+/// saved checkpoint reserializes unchanged. Input: the count.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Add for Usage {

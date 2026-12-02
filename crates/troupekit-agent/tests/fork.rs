@@ -34,10 +34,10 @@ async fn fork_has_new_id_and_parent() {
     assert_eq!(back, fork);
 }
 
-#[test]
-fn v1_agent_checkpoint_reserializes_identically() {
-    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
-    let state = json!({
+/// A format 1 agent checkpoint state of run `run_id` after one model call
+/// that cost `usage`, written as a host saved it. Output: the state.
+fn v1_state(run_id: &str, usage: serde_json::Value) -> serde_json::Value {
+    json!({
         "format": 1,
         "run_id": run_id,
         "spec": {
@@ -58,10 +58,19 @@ fn v1_agent_checkpoint_reserializes_identically() {
         "state": {"state": "check", "answer": "Done."},
         "model_calls": 1,
         "repaired": false,
-        "usage": {"input_tokens": 10, "output_tokens": 5, "cost_usd_micros": 20},
+        "usage": usage,
         "seq": 6,
         "steps": 1
-    });
+    })
+}
+
+#[test]
+fn v1_agent_checkpoint_reserializes_identically() {
+    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let state = v1_state(
+        run_id,
+        json!({"input_tokens": 10, "output_tokens": 5, "cost_usd_micros": 20}),
+    );
     let cp = Checkpoint {
         run_id: serde_json::from_value::<RunId>(json!(run_id)).unwrap(),
         step: 1,
@@ -73,6 +82,42 @@ fn v1_agent_checkpoint_reserializes_identically() {
     assert_eq!(again.state, state);
     assert!(again.state.get("parent").is_none());
     assert_eq!(again.step, cp.step);
+}
+
+/// Usage with every cache count above zero is saved with each count and
+/// loads back equal, so leaving zero counts out never drops a nonzero one.
+#[test]
+fn nonzero_cache_counts_round_trip_through_a_checkpoint() {
+    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 20,
+        cache_read_tokens: 3,
+        cache_write_tokens: 4,
+        local_cache_hits: 1,
+        cache_write_1h_tokens: 2,
+    };
+    let state = v1_state(run_id, serde_json::to_value(usage).unwrap());
+    for field in [
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "local_cache_hits",
+        "cache_write_1h_tokens",
+    ] {
+        assert!(
+            state["usage"][field].as_u64().unwrap() > 0,
+            "{field} was dropped"
+        );
+    }
+    let cp = Checkpoint {
+        run_id: serde_json::from_value::<RunId>(json!(run_id)).unwrap(),
+        step: 1,
+        state: state.clone(),
+    };
+    let run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(run.usage(), usage);
+    assert_eq!(run.checkpoint().state, state);
 }
 
 async fn tool_turn_then_answer() -> (Checkpoint, crate::run::Setup) {
