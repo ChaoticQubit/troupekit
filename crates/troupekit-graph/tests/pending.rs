@@ -1507,6 +1507,95 @@ async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
     assert!(!run.owes());
 }
 
+/// A tool whose spend the ledger refuses, cut by a crash after its kept
+/// write and before the step's checkpoint, is not run again on restore:
+/// the kept write carries the refused spend, so the restored run owes it
+/// and records it once when the ledger is back.
+#[tokio::test]
+async fn a_kept_tool_write_carries_the_spend_its_ledger_refused() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("a", move |_| ToolOutput::text("a1").with_usage(spend)))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        Vec::<(String, String)>::new(),
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/fan.toml", FAN).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.down.store(true, Ordering::SeqCst);
+    gates.open("a");
+    let a_kept = async {
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("a's kept write", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = a_kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not run again"
+    );
+    assert!(run.owes(), "the kept write's refused spend is owed");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger.down.store(false, Ordering::SeqCst);
+    done(drive(&mut run, &io, &store).await);
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}
+
 struct Nested {
     inner: SimpleGraphIo,
 }
