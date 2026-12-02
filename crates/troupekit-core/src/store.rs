@@ -358,6 +358,17 @@ pub trait JobQueue: Send + Sync {
         run_id: RunId,
         lease_ms: i64,
     ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
+    /// Extends `lease` to end `lease_ms` from now, keeping its token, so
+    /// a step longer than one lease keeps the run. Returns `Conflict` for
+    /// a stale or ended lease. The default returns `Store` naming the
+    /// queue type: a queue that cannot renew, which hosts refuse to use.
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        let _ = (lease, lease_ms);
+        Err(CoreError::Store(format!(
+            "job queue {} does not renew leases",
+            std::any::type_name::<Self>()
+        )))
+    }
 }
 
 /// A spend limit for one period, such as a goal's or a user's month.
