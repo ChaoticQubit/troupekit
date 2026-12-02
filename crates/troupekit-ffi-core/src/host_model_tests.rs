@@ -585,6 +585,41 @@ async fn host_model_that_never_answers_is_stalled() {
     );
 }
 
+/// A priced host model that stalls may still have reached a provider
+/// that bills it, so the stalled call is billed the request bound, as a
+/// callback error is, and its price puts that bound above zero.
+#[tokio::test]
+async fn a_priced_host_model_that_stalls_bills_the_request_bound() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_STALL,
+        deltas: 0,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, true).unwrap();
+    let price = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 1_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let failed = tokio::time::timeout(crate::host::HOST_STALL / 2, model.complete_billed(&plain()))
+        .await
+        .expect("the run waited on the host model")
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Stalled
+    );
+    assert!(
+        failed.usage.input_tokens > troupekit_providers::request::REQUEST_OVERHEAD_TOKENS,
+        "a stalled priced host call was billed nothing: {:?}",
+        failed.usage
+    );
+    assert_eq!(failed.usage.output_tokens, 100);
+    assert!(
+        price.cost_usd_micros(&failed.usage) > 0,
+        "the stall was priced at 0"
+    );
+}
+
 #[tokio::test]
 async fn host_model_streaming_inside_the_idle_limit_answers() {
     let host = std::sync::Arc::new(Slow {
