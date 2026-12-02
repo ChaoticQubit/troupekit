@@ -20,8 +20,9 @@ const STORE_RETRY_MS: i64 = 1_000;
 const MAX_OWED_RETRY_MS: i64 = 300_000;
 
 /// The wait before the next try to record what a done, failed or waiting
-/// run owes, after `tries` failed tries in a row: `STORE_RETRY_MS` doubled per
-/// try, at most `MAX_OWED_RETRY_MS`. Output: the wait in milliseconds.
+/// run owes, after `tries` owing steps in a row, the step that ended it
+/// included: `STORE_RETRY_MS` doubled per step, at most `MAX_OWED_RETRY_MS`.
+/// Output: the wait in milliseconds.
 fn owed_retry_ms(tries: u32) -> i64 {
     let wait = STORE_RETRY_MS.saturating_mul(1i64 << tries.min(20));
     let wait = wait.min(MAX_OWED_RETRY_MS);
@@ -29,10 +30,10 @@ fn owed_retry_ms(tries: u32) -> i64 {
     wait
 }
 
-/// Failed tries in a row to record what a done, failed or waiting run
-/// owes, or paid tries past `PAID_STORE_FAILURES_MAX` that owe, before the
-/// job fails naming the debt: 295 tries on `owed_retry_ms`, 511 seconds for
-/// the first nine and 300 seconds each after, is about one day, so a
+/// Owing steps in a row of a done, failed or waiting run (the step that
+/// ended it included), or paid tries past `PAID_STORE_FAILURES_MAX` that
+/// owe, before the job fails naming the debt: 295 on `owed_retry_ms`, 511
+/// seconds for the first nine and 300 each after, is about one day, so a
 /// ledger outage of hours is still recorded. The debt stays in the run.
 const OWED_TRIES_MAX: u32 = 295;
 
@@ -317,8 +318,8 @@ impl Runner {
     /// `PAID_STORE_FAILURES_MAX` the job fails, unless the run's checkpoint
     /// owed a cost the ledger refused again in this try (`owing` is that
     /// run): that job keeps retrying on the owed backoff, since a failed job
-    /// never records it, until `OWED_TRIES_MAX` more tries, then fails
-    /// naming the debt. Returns the error.
+    /// never records it, until `OWED_TRIES_MAX` more paid tries that owe,
+    /// then fails naming the debt. Returns the error.
     async fn paid_store_failed(
         &self,
         lease: &Lease,
