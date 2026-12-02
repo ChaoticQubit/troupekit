@@ -375,7 +375,7 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
     #[test]
     fn step_6_is_the_record_once_step_the_0_5_line_landed() {
         assert_eq!(STEPS[5], LANDED_0_5_STEP_6);
-        assert_eq!(crate::SCHEMA_VERSION, 7);
+        assert_eq!(crate::SCHEMA_VERSION, 8);
     }
 
     /// A version 3 file that 0.4.3 gave the record-once table at open, with
@@ -388,7 +388,10 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
         conn.execute_batch(STEPS[5]).unwrap();
         assert_eq!(read_header(&conn).unwrap().user_version, 3);
         assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
-        assert_eq!(read_header(&conn).unwrap().user_version, 7);
+        assert_eq!(
+            read_header(&conn).unwrap().user_version,
+            crate::SCHEMA_VERSION
+        );
         let insert = |conn: &Connection, op: &str| {
             conn.execute(
                 "INSERT INTO usage_op (op, ledger_key, at_ms) VALUES (?1, 'user:1', 1)",
@@ -408,8 +411,9 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
     }
 
     /// Opens a version 6 file holding one record-once op through the
-    /// store. The file must reach version 7 with the cache tables, and the
-    /// kept op must still stop a repeated record from counting again.
+    /// store. The file must reach the newest version with the cache
+    /// tables, and the kept op must still stop a repeated record from
+    /// counting again.
     #[tokio::test]
     async fn a_version_6_file_gets_the_cache_tables_and_keeps_its_ops() {
         use troupekit_core::store::UsageLedger;
@@ -447,7 +451,10 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
         assert_eq!(store.period_total("user:1").await.unwrap(), 40);
         drop(store);
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(read_header(&conn).unwrap().user_version, 7);
+        assert_eq!(
+            read_header(&conn).unwrap().user_version,
+            crate::SCHEMA_VERSION
+        );
         let names = tables(&conn);
         for table in [
             "usage_op",
@@ -460,6 +467,43 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
                 "{table} missing: {names:?}"
             );
         }
+    }
+
+    /// A version 7 file with a pending and a leased job migrates to the
+    /// newest version with both jobs kept and neither private, so a worker
+    /// still takes a queued job and an expired worker lease. A private row
+    /// must be a lease with no enqueue during it.
+    #[test]
+    fn a_version_7_file_keeps_its_jobs_and_none_is_private() {
+        let mut conn = memory();
+        assert_eq!(migrate(&mut conn, &STEPS[..7]).unwrap(), 7);
+        conn.execute_batch(
+            "INSERT INTO job (run_id, state, claim_at_ms, attempts) VALUES ('p', 'pending', 5, 0);
+             INSERT INTO job (run_id, state, claim_at_ms, token, attempts) VALUES ('l', 'leased', 9, 3, 1);",
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let private: Vec<(String, i64)> = conn
+            .prepare("SELECT run_id, private FROM job ORDER BY run_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(private, [("l".to_string(), 0), ("p".to_string(), 0)]);
+        let insert = |sql: &str| conn.execute_batch(sql);
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, attempts, private) VALUES ('q', 'pending', 5, 0, 1)"
+        )
+        .is_err(), "a pending job was private");
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, next_due_ms, attempts, private) VALUES ('n', 'leased', 9, 4, 7, 0, 1)"
+        )
+        .is_err(), "a private lease had an enqueue");
+        insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private) VALUES ('k', 'leased', 9, 5, 0, 1)",
+        )
+        .unwrap();
     }
 
     #[test]
