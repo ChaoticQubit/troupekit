@@ -315,7 +315,7 @@ jobs:
     name: macos
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-latest
+    runs-on: xcode-27
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
     steps:
@@ -564,7 +564,8 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask build-aar --emulator
       - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 34
+          api-level: '37.0'
+          target: google_apis
           arch: x86_64
           working-directory: bindings/kotlin
           script: ./gradlew --no-daemon :troupekit:connectedDebugAndroidTest
@@ -578,7 +579,7 @@ jobs:
   swift:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: build the XCFramework and the Swift bindings
@@ -590,7 +591,7 @@ jobs:
 
   ffi-overhead:
     if: contains(github.event.pull_request.labels.*.name, 'bench')
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880

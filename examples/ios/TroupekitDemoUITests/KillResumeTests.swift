@@ -10,6 +10,7 @@ final class KillResumeTests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @MainActor
     private func launch(reset: Bool, extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["TROUPEKIT_SCRIPTED"] = "1"
@@ -18,6 +19,7 @@ final class KillResumeTests: XCTestCase {
         return app
     }
 
+    @MainActor
     private func ask(_ app: XCUIApplication, _ question: String) {
         let field = app.textFields["question"].exists ? app.textFields["question"] : app.textViews["question"]
         XCTAssertTrue(field.waitForExistence(timeout: timeout))
@@ -26,11 +28,13 @@ final class KillResumeTests: XCTestCase {
         app.buttons["send"].tap()
     }
 
+    @MainActor
     private func waitFor(_ element: XCUIElement, label predicate: String) {
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: predicate), object: element)
         XCTAssertEqual(XCTWaiter().wait(for: [expectation], timeout: timeout), .completed, "\(element) never matched \(predicate)")
     }
 
+    @MainActor
     func test_ios_kill_mid_run_resumes() {
         var app = launch(reset: true)
         ask(app, "How do I reset my password?")
@@ -48,6 +52,7 @@ final class KillResumeTests: XCTestCase {
         XCTAssertEqual(answers.count, 1)
     }
 
+    @MainActor
     func test_ios_key_changed_mid_run_rebuilds_next_call() {
         let app = launch(reset: true, extra: ["-scriptedHoldSeconds", "20"])
         ask(app, "How do I reset my password?")
@@ -70,6 +75,7 @@ final class KillResumeTests: XCTestCase {
         XCTAssertEqual(builds.label, "builds 2")
     }
 
+    @MainActor
     func test_ios_stream_shows_deltas() {
         let app = launch(reset: true)
         ask(app, "How do I reset my password?")
@@ -83,6 +89,7 @@ final class KillResumeTests: XCTestCase {
         XCTAssertLessThan(partial.count, answers.firstMatch.label.count)
     }
 
+    @MainActor
     func test_ios_resume_for_returns_pending_on_zero_budget() {
         let app = launch(reset: true, extra: ["-resumeForBudgetMs", "0"])
         ask(app, "How do I reset my password?")
