@@ -290,9 +290,17 @@ fn claim_one(tx: &Transaction<'_>, run: &str, now: i64, until_ms: i64) -> Result
 }
 
 impl SqliteStore {
-    /// Returns the state of `run_id`'s job, as `InMemQueue::job` does.
-    /// Input: the run. Output: `None` when the run was never enqueued, or
-    /// `CoreError::Store` for a row the file should not hold.
+    /// Returns the state of `run_id`'s job, or `None` when the run was
+    /// never enqueued, as `troupekit_host`'s `InMemQueue::job` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the read fails or the job row
+    /// holds a value the file should not hold.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn job(&self, run_id: RunId) -> Result<Option<JobState>, CoreError> {
         let run = run_id.to_string();
         self.call(move |conn| Ok(read_job(conn, &run)?.map(|(state, _)| state)))
@@ -419,7 +427,7 @@ impl JobQueue for SqliteStore {
                 _ => None,
             };
             let attempts = current.as_ref().map_or(0, |(_, a, _)| *a);
-            let private = current.as_ref().map_or(true, |(.., p)| *p);
+            let private = current.as_ref().is_none_or(|(.., p)| *p);
             let current = current
                 .filter(|(state, _, p)| !p || !matches!(state, JobState::Leased { .. }))
                 .map(|(state, attempts, _)| (state, attempts));

@@ -94,10 +94,10 @@ fn ios(out: &Path, udid: &str, test: &str, video: bool) -> Result<bool, String> 
         test,
         Some(&out.join(format!("{}.xcresult", slug(test)))),
     );
-    if let Ok(recorder) = recorder {
-        if let Err(e) = stop_with_sigint(recorder) {
-            eprintln!("{e}");
-        }
+    if let Ok(recorder) = recorder
+        && let Err(e) = stop_with_sigint(recorder)
+    {
+        eprintln!("{e}");
     }
     passed
 }

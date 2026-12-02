@@ -84,8 +84,10 @@ impl Storage {
     }
 
     /// Keeps checkpoints in the SQLite file at `path`, opened at `build`.
-    /// Enables `resume(run_id)`, also from a later process. A route's daily
-    /// cloud spend is kept there too. Needs the `sqlite` feature, on by default.
+    ///
+    /// Enables [`BuiltAgent::resume`](crate::BuiltAgent::resume), also from
+    /// a later process. A route's daily cloud spend is kept there too.
+    /// Needs the `sqlite` feature, on by default.
     #[cfg(feature = "sqlite")]
     pub fn sqlite(path: impl Into<PathBuf>) -> Self {
         Storage(Kind::Sqlite(Box::new(SqliteStore::builder(path.into()))))

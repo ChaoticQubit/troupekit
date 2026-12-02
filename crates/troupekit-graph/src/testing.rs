@@ -1,3 +1,5 @@
+//! A closure model and a closure tool for tests and examples.
+
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -14,8 +16,11 @@ use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, S
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput};
 
 /// Builds an assistant reply holding `text`, charged `input_tokens` input
-/// and 5 output tokens at the model's price, for `FnModel` closures.
-/// Returns the reply.
+/// and 5 output tokens at the model's price, for [`FnModel`] closures.
+///
+/// # Errors
+///
+/// Never returns an error; the `Result` matches the [`FnModel`] reply type.
 pub fn text_reply(text: &str, input_tokens: u64) -> Result<CompletionResponse, ProviderError> {
     Ok(CompletionResponse {
         message: Message::text(Role::Assistant, text),
@@ -32,7 +37,7 @@ pub fn text_reply(text: &str, input_tokens: u64) -> Result<CompletionResponse, P
 type CallFn =
     dyn Fn(Value, ToolContext) -> BoxFuture<'static, Result<ToolOutput, ToolError>> + Send + Sync;
 
-/// A `Tool` from an async closure over the arguments and context, for
+/// A [`Tool`] from an async closure over the arguments and context, for
 /// tests. Its schema accepts any object, so a tool node's reads always
 /// pass the registry check.
 pub struct FnTool {
@@ -41,8 +46,11 @@ pub struct FnTool {
 }
 
 impl FnTool {
-    /// Builds tool `name` that answers every call with `f(args, ctx)`.
-    /// Returns it ready for `ToolRegistry::register`.
+    /// Builds tool `name` that answers every call with `f(args, ctx)`, ready
+    /// for the tool registry's `register`.
+    ///
+    /// # Panics
+    ///
     /// Panics on an invalid tool name, as tests pass literals.
     #[expect(
         clippy::new_ret_no_self,
@@ -266,9 +274,11 @@ impl Drop for Live {
 type ReplyFn =
     dyn Fn(&CompletionRequest) -> Result<CompletionResponse, ProviderError> + Send + Sync;
 
-/// A `Model` whose reply is a pure function of the request, for tests: a
+/// A [`Model`] whose reply is a pure function of the request, for tests: a
 /// replayed call gets the same reply however often the model was called.
-/// `stream` sends the reply text as one delta; `calls` counts every call.
+///
+/// Streaming sends the reply text as one delta; [`FnModel::calls`] counts
+/// every call.
 pub struct FnModel {
     id: String,
     reply: Box<ReplyFn>,
@@ -278,7 +288,6 @@ pub struct FnModel {
 impl FnModel {
     /// Builds a model called `id` answering every request with `reply`.
     /// The closure must not depend on call order.
-    /// Returns the model.
     pub fn new(
         id: &str,
         reply: impl Fn(&CompletionRequest) -> Result<CompletionResponse, ProviderError>

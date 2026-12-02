@@ -377,7 +377,7 @@ final class ContractTests: XCTestCase {
     /// Whether `initialize` took the 16-event buffer. It answers
     /// `InvalidArgument` when another test in this process used the runtime
     /// first; only the full-buffer case depends on the buffer, so it skips.
-    static var bufferSet = false
+    nonisolated(unsafe) static var bufferSet = false
 
     override class func setUp() {
         super.setUp()

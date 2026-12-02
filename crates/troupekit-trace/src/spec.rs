@@ -3,9 +3,22 @@ use crate::error::TraceError;
 
 const NAMES_MAX: usize = 64;
 
-/// Plain trace settings as written in a persona or workflow file.
-/// Input: categories, content flag and an optional file path.
-/// Output: getters; the default is every category, no content, no file.
+/// Plain trace settings as written in a persona or workflow file: the
+/// categories, whether content is kept, and an optional file path.
+///
+/// The default is every category, no content and no file.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_trace::{Trace, TraceSpec};
+///
+/// let spec = TraceSpec::parse_value(["models", "tools"])?.with_content(true);
+/// assert!(spec.categories().contains(Trace::Models));
+/// assert!(!spec.categories().contains(Trace::Laws));
+/// assert!(spec.content());
+/// # Ok::<(), troupekit_trace::TraceError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TraceSpec {
@@ -22,7 +35,6 @@ impl Default for TraceSpec {
 
 impl TraceSpec {
     /// Returns a spec for `categories`, with content off and no file.
-    /// Input: the categories. Output: the spec.
     pub fn new(categories: TraceSet) -> TraceSpec {
         TraceSpec {
             categories,
@@ -31,39 +43,45 @@ impl TraceSpec {
         }
     }
 
-    /// Returns this spec with prompt and reply text kept or withheld.
-    /// Input: true to keep content. Output: the spec.
+    /// Returns this spec with prompt and reply text kept (`true`) or
+    /// withheld (`false`).
     pub fn with_content(mut self, content: bool) -> TraceSpec {
         self.content = content;
         self
     }
 
     /// Returns this spec writing to `file`. The path is not checked here.
-    /// Input: the file path. Output: the spec.
     pub fn with_file(mut self, file: impl Into<String>) -> TraceSpec {
         self.file = Some(file.into());
         self
     }
 
-    /// Returns the categories. Input: none. Output: the set.
+    /// Returns the categories.
     pub fn categories(&self) -> TraceSet {
         self.categories
     }
 
-    /// Returns whether content is kept. Input: none. Output: the flag.
+    /// Returns whether content is kept.
     pub fn content(&self) -> bool {
         self.content
     }
 
-    /// Returns the file path, if set. Input: none. Output: the path.
+    /// Returns the file path, if set.
     pub fn file(&self) -> Option<&str> {
         self.file.as_deref()
     }
 
     /// Parses a TOML `trace` value given as one string or a list of strings.
+    ///
     /// `"all"` or `"true"` is every category, `"false"` or `"none"` is none,
-    /// any other item is a category name. Input: at most 64 items.
-    /// Output: a spec with those categories, or the first bad item.
+    /// and any other item is a category name. The result holds the union of
+    /// the items, with content off and no file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TraceError::TooManyNames`] for more than 64 items, and
+    /// [`TraceError::UnknownTrace`] for the first item that names no
+    /// category.
     pub fn parse_value<I, S>(items: I) -> Result<TraceSpec, TraceError>
     where
         I: IntoIterator<Item = S>,

@@ -92,7 +92,7 @@ fn filtered_search_returns_only_allowed() {
     let mut index = hnsw(32);
     let mut oracle = brute(32);
     build(index.as_mut(), oracle.as_mut(), &data);
-    let allow = |id: u64| id % 5 == 0;
+    let allow = |id: u64| id.is_multiple_of(5);
     let mut found = 0usize;
     for q in data.iter().step_by(97) {
         let got = index.search(q, 10, Some(&allow)).unwrap();

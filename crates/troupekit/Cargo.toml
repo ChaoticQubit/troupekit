@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "agents", "ai-agents", "framework", "workflow"]
 categories = ["asynchronous", "development-tools"]
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [dependencies]
@@ -151,3 +151,6 @@ troupekit-store-shard = { path = "../troupekit-store-shard" }
 [package.metadata.docs.rs]
 features = ["knowledge", "local", "llama"]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

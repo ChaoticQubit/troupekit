@@ -786,34 +786,34 @@ impl Run<'_> {
                 }
             }};
         }
-        if let Some(types) = &n.types {
-            if !types.iter().any(|k| k.matches(value)) {
-                let names: Vec<&str> = types.iter().map(|k| k.name()).collect();
-                self.report(format!(
-                    "expected {}, got {}",
-                    names.join(" or "),
-                    kind_of(value)
-                ));
+        if let Some(types) = &n.types
+            && !types.iter().any(|k| k.matches(value))
+        {
+            let names: Vec<&str> = types.iter().map(|k| k.name()).collect();
+            self.report(format!(
+                "expected {}, got {}",
+                names.join(" or "),
+                kind_of(value)
+            ));
+            return false;
+        }
+        if let Some(target) = n.reference
+            && !self.check(target, value, depth + 1)
+        {
+            ok = false;
+            if self.stop() {
                 return false;
             }
         }
-        if let Some(target) = n.reference {
-            if !self.check(target, value, depth + 1) {
-                ok = false;
-                if self.stop() {
-                    return false;
-                }
-            }
+        if let Some(values) = &n.enumeration
+            && !values.iter().any(|v| self.same(v, value))
+        {
+            fail!("value is not one of the allowed values");
         }
-        if let Some(values) = &n.enumeration {
-            if !values.iter().any(|v| self.same(v, value)) {
-                fail!("value is not one of the allowed values");
-            }
-        }
-        if let Some(constant) = &n.constant {
-            if !self.same(constant, value) {
-                fail!("value is not the allowed constant");
-            }
+        if let Some(constant) = &n.constant
+            && !self.same(constant, value)
+        {
+            fail!("value is not the allowed constant");
         }
         match value {
             Value::String(s) => {
@@ -857,10 +857,10 @@ impl Run<'_> {
                     ),
                 ];
                 for (limit, allowed, what) in bounds {
-                    if let Some(limit) = limit {
-                        if !compare(x, limit).is_some_and(|o| allowed.contains(&o)) {
-                            fail!(format!("number is {what} {limit}"));
-                        }
+                    if let Some(limit) = limit
+                        && !compare(x, limit).is_some_and(|o| allowed.contains(&o))
+                    {
+                        fail!(format!("number is {what} {limit}"));
                     }
                 }
             }
@@ -894,12 +894,12 @@ impl Run<'_> {
                 }
                 for (i, item) in items.iter().enumerate() {
                     let sub = n.prefix.get(i).copied().or(n.items);
-                    if let Some(sub) = sub {
-                        if !self.child(i.to_string(), sub, item, depth) {
-                            ok = false;
-                            if self.stop() {
-                                return false;
-                            }
+                    if let Some(sub) = sub
+                        && !self.child(i.to_string(), sub, item, depth)
+                    {
+                        ok = false;
+                        if self.stop() {
+                            return false;
                         }
                     }
                 }
@@ -945,10 +945,10 @@ impl Run<'_> {
                 ));
             }
         }
-        if let Some(sub) = n.not {
-            if self.passes(sub, value, depth + 1) {
-                fail!("value matches the `not` schema");
-            }
+        if let Some(sub) = n.not
+            && self.passes(sub, value, depth + 1)
+        {
+            fail!("value matches the `not` schema");
         }
         if self.aborted.is_some() {
             return false;
@@ -991,13 +991,13 @@ impl Run<'_> {
             }
         }
         for (key, value) in map {
-            if let Some(names) = n.property_names {
-                if !self.passes(names, &Value::String(key.clone()), depth + 1) {
-                    ok = false;
-                    self.report(format!("property name `{key}` is not allowed"));
-                    if self.stop() {
-                        return false;
-                    }
+            if let Some(names) = n.property_names
+                && !self.passes(names, &Value::String(key.clone()), depth + 1)
+            {
+                ok = false;
+                self.report(format!("property name `{key}` is not allowed"));
+                if self.stop() {
+                    return false;
                 }
             }
             let declared = n.properties.get(key).copied();
@@ -1009,12 +1009,12 @@ impl Run<'_> {
                 }
                 continue;
             }
-            if let Some(sub) = declared.or(n.additional) {
-                if !self.child(escape(key), sub, value, depth) {
-                    ok = false;
-                    if self.stop() {
-                        return false;
-                    }
+            if let Some(sub) = declared.or(n.additional)
+                && !self.child(escape(key), sub, value, depth)
+            {
+                ok = false;
+                if self.stop() {
+                    return false;
                 }
             }
         }

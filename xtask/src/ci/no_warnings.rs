@@ -149,4 +149,26 @@ mod tests {
     fn no_command_is_a_usage_error() {
         assert_eq!(main(&[]), Ok(2));
     }
+
+    #[test]
+    fn the_clippy_job_checks_formatting_first() {
+        let text = std::fs::read_to_string(crate::ci::repo_root().join(".github/workflows/ci.yml"))
+            .unwrap();
+        let mut lines = text.lines().skip_while(|l| *l != "  clippy:");
+        assert_eq!(lines.next(), Some("  clippy:"), "no clippy job");
+        let job = lines
+            .take_while(|l| {
+                !(l.starts_with("  ") && l.as_bytes().get(2).is_some_and(u8::is_ascii_lowercase))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            job.contains("rustup component add clippy rustfmt"),
+            "the clippy job has no rustfmt"
+        );
+        let fmt = job.find("run: cargo fmt --all --check");
+        let clippy = job.find("cargo clippy");
+        assert!(fmt.is_some(), "the clippy job does not check formatting");
+        assert!(fmt < clippy, "formatting is checked after clippy");
+    }
 }

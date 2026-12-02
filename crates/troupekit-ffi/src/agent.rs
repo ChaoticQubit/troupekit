@@ -29,61 +29,93 @@ impl AgentBuilder {
 
 #[uniffi::export]
 impl AgentBuilder {
+    /// Starts a builder for an agent named `name`: 1 to 64 lowercase
+    /// letters, digits and `-`, not starting with `-`;
+    /// `build` checks it. The name keys the agent in graphs
+    /// and events.
     #[uniffi::constructor]
     pub fn new(name: String) -> Arc<Self> {
         Self::wrap(neutral::AgentBuilder::new(name))
     }
 
+    /// Starts a builder from persona TOML `text`, parsed at build.
+    /// Builder settings beat the TOML; at most 1 MiB.
     #[uniffi::constructor]
     pub fn from_toml(text: String) -> Arc<Self> {
         Self::wrap(neutral::AgentBuilder::from_toml(text))
     }
 
+    /// Starts a builder from the persona file at `path`, read at build.
+    /// The path must have no `..`, end in `.toml` and name a file of at
+    /// most 1 MiB.
     #[uniffi::constructor]
     pub fn from_toml_file(path: String) -> Arc<Self> {
         Self::wrap(neutral::AgentBuilder::from_toml_file(path))
     }
 
+    /// Sets the model as `vendor/model`, resolved in the catalog at build.
+    /// A host model set with `host_model` takes its place.
     pub fn model(&self, selector: String) -> Arc<Self> {
         Self::wrap(self.0.model(selector))
     }
 
+    /// Sets the instructions, the core of the system prompt.
+    /// Needed unless the persona TOML has them.
     pub fn instructions(&self, text: String) -> Arc<Self> {
         Self::wrap(self.0.instructions(text))
     }
 
+    /// Sets the name the agent introduces itself by.
+    /// Defaults to the builder name.
     pub fn display_name(&self, text: String) -> Arc<Self> {
         Self::wrap(self.0.display_name(text))
     }
 
+    /// Sets the one-line role in the system prompt.
+    /// Has a neutral default.
     pub fn role(&self, text: String) -> Arc<Self> {
         Self::wrap(self.0.role(text))
     }
 
+    /// Sets the goal line in the system prompt.
+    /// Has a neutral default.
     pub fn goal(&self, text: String) -> Arc<Self> {
         Self::wrap(self.0.goal(text))
     }
 
+    /// Adds a host tool the model may call.
+    /// Name and schema are checked at build; two tools may not share a name.
     pub fn tool(&self, tool: Arc<dyn HostTool>) -> Arc<Self> {
         Self::wrap(self.0.tool(Arc::new(ToolBridge(tool))))
     }
 
+    /// Adds an eval call such as `max_words(80)`, run on every answer.
+    /// A failed eval asks the model for one repair.
     pub fn eval(&self, call: String) -> Arc<Self> {
         Self::wrap(self.0.eval(call))
     }
 
+    /// Caps the model turns of one run.
+    /// Zero or a value over the engine bound is refused at build.
     pub fn max_turns(&self, turns: u32) -> Arc<Self> {
         Self::wrap(self.0.max_turns(turns))
     }
 
+    /// Caps the tokens of one model reply.
+    /// Zero is refused at build.
     pub fn max_tokens(&self, tokens: u32) -> Arc<Self> {
         Self::wrap(self.0.max_tokens(tokens))
     }
 
+    /// Sets how often a transient provider failure is retried per run.
+    /// At most 32; counted across resume windows.
     pub fn retries(&self, retries: u32) -> Arc<Self> {
         Self::wrap(self.0.retries(retries))
     }
 
+    /// Keeps checkpoints in the SQLite file at `path`, so runs survive
+    /// a restart. Without it checkpoints live in memory and `start` and
+    /// `resume_for` are refused.
     pub fn sqlite(&self, path: String) -> Arc<Self> {
         Self::wrap(self.0.sqlite(path))
     }
@@ -104,22 +136,32 @@ impl AgentBuilder {
         Self::wrap(self.0.sqlite_with(path, options, key))
     }
 
+    /// Sets the vendor API key. It is held as a secret and never appears
+    /// in a handle, record, debug text or error.
     pub fn api_key(&self, key: String) -> Arc<Self> {
         Self::wrap(self.0.api_key(key))
     }
 
+    /// Reads the vendor API key from environment variable `name` at build.
+    /// A missing variable fails with `MissingKey` naming the variable.
     pub fn api_key_env(&self, name: String) -> Arc<Self> {
         Self::wrap(self.0.api_key_env(name))
     }
 
+    /// Replaces the model catalog with the catalog TOML `text`.
+    /// Parsed at build; a bad catalog fails with `Catalog`.
     pub fn catalog_toml(&self, text: String) -> Arc<Self> {
         Self::wrap(self.0.catalog_toml(text))
     }
 
+    /// Runs the agent on a model the host provides, such as the phone's
+    /// built-in model. Free unless priced with `host_model_priced`.
     pub fn host_model(&self, model: Arc<dyn HostModel>) -> Arc<Self> {
         Self::wrap(self.0.host_model(Arc::new(ModelBridge(model))))
     }
 
+    /// Runs the agent on a host model with a price per million tokens,
+    /// in millionths of a US dollar, for input and output.
     pub fn host_model_priced(
         &self,
         model: Arc<dyn HostModel>,
@@ -133,38 +175,59 @@ impl AgentBuilder {
         )
     }
 
+    /// Sends model and embedding HTTP calls through the host's client.
+    /// Only the resolved vendor's origin is allowed; tools never use it.
     pub fn host_transport(&self, transport: Arc<dyn HostTransport>) -> Arc<Self> {
         Self::wrap(self.0.host_transport(Arc::new(TransportBridge(transport))))
     }
 
+    /// Turns tracing on with every category, or off. Default off.
+    /// Spans go to `trace_listener`, `trace_jsonl` or the default file.
     pub fn tracing(&self, on: bool) -> Arc<Self> {
         Self::wrap(self.0.tracing(on))
     }
 
+    /// Turns tracing on for the named categories only, such as `tools`
+    /// or `models`; an empty list turns it off. An unknown name fails
+    /// the build with `InvalidArgument`.
     pub fn trace(&self, categories: Vec<String>) -> Arc<Self> {
         Self::wrap(self.0.trace(categories))
     }
 
+    /// Keeps prompt, reply and tool text in spans. Default off: spans
+    /// then hold byte counts only. Keys are scrubbed either way.
     pub fn trace_content(&self, on: bool) -> Arc<Self> {
         Self::wrap(self.0.trace_content(on))
     }
 
+    /// Writes trace records to the new JSON Lines file `path`; an
+    /// existing file is refused at build. Replaces `trace_listener`.
     pub fn trace_jsonl(&self, path: String) -> Arc<Self> {
         Self::wrap(self.0.trace_jsonl(path))
     }
 
+    /// Sends each trace record to `listener` instead of a file.
+    /// Replaces `trace_jsonl`; takes effect only with tracing on.
     pub fn trace_listener(&self, listener: Arc<dyn TraceListener>) -> Arc<Self> {
         Self::wrap(self.0.trace_listener(Arc::new(TraceBridge(listener))))
     }
 
+    /// Refuses a law file: no run enforces explicit laws yet, so `build`
+    /// returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+    /// path with `..` is `Config`, both checked first.
     pub fn laws(&self, path: String) -> Arc<Self> {
         Self::wrap(self.0.laws(path))
     }
 
+    /// Refuses a law given as text: no run enforces explicit laws yet,
+    /// so `build` returns `Unsupported`. Over-cap text is
+    /// `InvalidArgument`, checked first.
     pub fn law(&self, text: String) -> Arc<Self> {
         Self::wrap(self.0.law(text))
     }
 
+    /// Turns the built-in laws on or off.
+    /// On by default.
     pub fn auto_laws(&self, on: bool) -> Arc<Self> {
         Self::wrap(self.0.auto_laws(on))
     }
@@ -189,6 +252,12 @@ impl AgentBuilder {
         Self::wrap(self.0.handoffs(inner(&agents)))
     }
 
+    /// Checks every setting, tool and model and returns a ready agent.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentBuilder.build`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn build(&self) -> Result<Arc<AgentHandle>, TroupekitError> {
         Ok(Arc::new(AgentHandle(self.0.build().await?)))
     }
@@ -197,6 +266,8 @@ impl AgentBuilder {
 #[cfg(feature = "knowledge")]
 #[uniffi::export]
 impl AgentBuilder {
+    /// Ingests the documents of `config` at build and gives the agent a
+    /// search tool. `embedder` replaces the default cloud embedder.
     pub fn knowledge(
         &self,
         config: KnowledgeConfig,
@@ -209,6 +280,8 @@ impl AgentBuilder {
         Self::wrap(self.0.knowledge(config.into(), embedder))
     }
 
+    /// Gives the agent fact memory for the user and session of `config`,
+    /// with the memory tools.
     pub fn memory(&self, config: MemoryConfig) -> Arc<Self> {
         Self::wrap(self.0.memory(config.into()))
     }
@@ -228,6 +301,12 @@ pub struct AgentHandle(Arc<neutral::AgentHandle>);
 
 #[uniffi::export]
 impl AgentHandle {
+    /// Runs the agent on `input` to the end and returns the answer text.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentHandle.run`, as a
+    /// `TroupekitError` failure with the code as a number.
     #[uniffi::method(default(cancel = None))]
     pub async fn run(
         &self,
@@ -237,6 +316,12 @@ impl AgentHandle {
         Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.run(input)).await?)
     }
 
+    /// Runs the agent on `input` to the end and returns the whole result.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentHandle.run_outcome`, as a
+    /// `TroupekitError` failure with the code as a number.
     #[uniffi::method(default(cancel = None))]
     pub async fn run_outcome(
         &self,
@@ -250,10 +335,22 @@ impl AgentHandle {
         )
     }
 
+    /// Starts a run on `input` with no model call and returns its run id.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentHandle.start`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn start(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.start(input).await?)
     }
 
+    /// Continues run `run_id` from its last checkpoint to the end.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentHandle.resume`, as a
+    /// `TroupekitError` failure with the code as a number.
     #[uniffi::method(default(cancel = None))]
     pub async fn resume(
         &self,
@@ -263,6 +360,12 @@ impl AgentHandle {
         Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.resume(run_id)).await?)
     }
 
+    /// Continues run `run_id` for about `budget_ms` milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentHandle.resume_for`, as a
+    /// `TroupekitError` failure with the code as a number.
     #[uniffi::method(default(cancel = None))]
     pub async fn resume_for(
         &self,
@@ -307,6 +410,12 @@ impl AgentHandle {
         .into())
     }
 
+    /// Starts a run on `input` and returns its event stream.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the neutral `AgentHandle.stream`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {
         Ok(Arc::new(RunStream(self.0.stream(input).await?)))
     }

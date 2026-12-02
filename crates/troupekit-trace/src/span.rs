@@ -9,8 +9,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// A span guard: writes a `start` record when opened and an `end` record
-/// when dropped. A span opened outside any scope, or for a category that
-/// is off, is disabled and every method on it does nothing.
+/// when dropped.
+///
+/// Open one with [`trace_span!`](crate::trace_span). A span opened outside
+/// any scope, or for a category that is off, is disabled and every method
+/// on it does nothing.
 #[must_use = "a span ends when it is dropped"]
 pub struct Span {
     open: Option<Open>,
@@ -47,23 +50,24 @@ impl Span {
         Span { open: Some(open) }
     }
 
-    /// Returns a disabled span. Input: none. Output: a span that records nothing.
+    /// Returns a disabled span that records nothing.
     pub fn none() -> Span {
         Span { open: None }
     }
 
-    /// Returns whether this span records. Input: none. Output: the flag.
+    /// Returns whether this span records.
     pub fn is_enabled(&self) -> bool {
         self.open.is_some()
     }
 
-    /// Returns the span id, or 0 when disabled. Input: none. Output: the id.
+    /// Returns the span id, or 0 when disabled.
     pub fn id(&self) -> u64 {
         self.open.as_ref().map_or(0, |open| open.ctx.span_id())
     }
 
     /// Adds a field written in the `end` record.
-    /// Input: the key and value. Output: none.
+    ///
+    /// Past 32 fields the field is dropped and counted in the trace footer.
     pub fn record(&mut self, key: &str, value: impl Into<Value>) {
         let Some(open) = self.open.as_mut() else {
             return;
@@ -81,15 +85,14 @@ impl Span {
     }
 
     /// Marks the span failed with `msg`; the `end` record has `ok: false`.
-    /// Input: the error text. Output: none.
     pub fn fail(&mut self, msg: impl Into<String>) {
         if let Some(open) = self.open.as_mut() {
             open.err = Some(msg.into());
         }
     }
 
-    /// Runs `f` with this span as the current parent on this thread.
-    /// Input: the closure. Output: its result.
+    /// Runs `f` with this span as the current parent on this thread and
+    /// returns its result.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         match &self.open {
             Some(open) => open.ctx.enter(f),
@@ -100,7 +103,7 @@ impl Span {
     /// Wraps `fut` so this span is the current parent on every poll.
     /// A disabled span leaves the caller's scope as it is. Nothing is
     /// boxed: the future is pinned inside the returned future.
-    pub fn instrument<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> {
+    pub fn instrument<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> + use<F> {
         let ctx = self.open.as_ref().map(|open| open.ctx.clone());
         async move {
             let mut fut = pin!(fut);

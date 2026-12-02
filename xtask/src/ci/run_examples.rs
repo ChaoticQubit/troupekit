@@ -281,10 +281,10 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         }
         return Ok(failed);
     }
-    if let [flag, one] = args {
-        if flag == "--one" {
-            return run_single(&root, one);
-        }
+    if let [flag, one] = args
+        && flag == "--one"
+    {
+        return run_single(&root, one);
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
     let record_dir = std::env::var_os("E2E_RECORD_DIR").map(std::path::PathBuf::from);

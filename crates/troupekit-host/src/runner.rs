@@ -64,9 +64,11 @@ pub enum Processed {
     Lost,
 }
 
-/// Limits for one `tick`: at most `max_jobs` processed, and no new claim
-/// once `budget_ms` has passed. The defaults (16 jobs, 250 s) fit a
-/// serverless request capped at 300 s.
+/// Limits for one [`Runner::tick`].
+///
+/// At most `max_jobs` are processed, and no new claim starts once
+/// `budget_ms` has passed. The defaults (16 jobs, 250 s) fit a serverless
+/// request capped at 300 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickOptions {
     pub max_jobs: usize,
@@ -82,9 +84,10 @@ impl Default for TickOptions {
     }
 }
 
-/// What one `tick` did: jobs processed, how many of them were lost to
-/// another worker, and the error text of each that failed.
-/// A quiet tick processes nothing.
+/// What one [`Runner::tick`] did.
+///
+/// Holds the jobs processed, how many of them were lost to another worker,
+/// and the error text of each that failed. A quiet tick processes nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub processed: usize,
@@ -92,9 +95,10 @@ pub struct TickReport {
     pub errors: Vec<String>,
 }
 
-/// Worker mode settings: the options of every tick and how long to sleep
-/// when a tick found nothing to do or its claim failed.
-/// The default sleeps one second.
+/// Worker mode settings for [`Runner::work`].
+///
+/// Holds the options of every tick and how long to sleep when a tick found
+/// nothing to do or its claim failed. The default sleeps one second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkOptions {
     pub tick: TickOptions,
@@ -110,9 +114,11 @@ impl Default for WorkOptions {
     }
 }
 
-/// Runs graph runs from a job queue: claims due jobs, loads each run's
-/// latest checkpoint, steps it once, saves it and reschedules, completes
-/// or fails the job. Time comes from the io's clock.
+/// Runs graph runs from a job queue.
+///
+/// Claims due jobs, loads each run's latest checkpoint, steps it once,
+/// saves it and reschedules, completes or fails the job. Time comes from
+/// the io's clock.
 pub struct Runner {
     queue: Arc<dyn JobQueue>,
     checkpoints: Arc<dyn CheckpointStore>,
@@ -124,8 +130,9 @@ pub struct Runner {
 
 impl Runner {
     /// Builds a runner over `queue`, `checkpoints` and `io` with a 300 s
-    /// lease. Several runners may share the same three.
-    /// Returns the runner.
+    /// lease.
+    ///
+    /// Several runners may share the same three.
     pub fn new(
         queue: Arc<dyn JobQueue>,
         checkpoints: Arc<dyn CheckpointStore>,
@@ -143,15 +150,16 @@ impl Runner {
 
     /// Sends the trace of every run with a trace spec (set in code or by
     /// the workflow's `trace` keys) to `sink` instead of its JSONL file.
-    /// Returns the runner.
     pub fn with_trace_sink(mut self, sink: Arc<dyn TraceSink>) -> Self {
         self.trace_sink = Some(sink);
         self
     }
 
-    /// Lets runs keep content in the trace sink when their spec also asks
-    /// for it; off by default, so a workflow file cannot turn content on
-    /// for the host's sink. Input: the flag. Returns the runner.
+    /// Lets runs keep content in the trace sink when `content` is true and
+    /// their spec also asks for it.
+    ///
+    /// Off by default, so a workflow file cannot turn content on for the
+    /// host's sink.
     pub fn with_trace_content(mut self, content: bool) -> Self {
         self.trace_content = content;
         self
@@ -198,8 +206,15 @@ impl Runner {
     }
 
     /// Saves `run` as step 0 when it has no checkpoint yet and enqueues
-    /// its job now. Returns the store or queue error.
+    /// its job now.
+    ///
     /// Call it once after `GraphRun::new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Store`] when the checkpoint store or the queue
+    /// fails, including a [`CoreError::Conflict`] when another worker saved
+    /// step 0 first.
     pub async fn enqueue(&self, run: &GraphRun) -> Result<(), HostError> {
         if self.checkpoints.latest(run.run_id()).await?.is_none() {
             self.checkpoints.save(run.checkpoint()).await?;

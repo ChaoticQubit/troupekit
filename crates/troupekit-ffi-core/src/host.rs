@@ -44,9 +44,8 @@ const MAX_EMBED_DIMS: u32 = 65_536;
 /// `troupekit-listener`, never the caller's; a slow listener only
 /// slows its own delivery, and the buffer drops text deltas meanwhile.
 pub trait EventListener: Send + Sync {
-    /// Handles one `event`, in `seq` order within its run id.
-    /// Input: the event. Output: none; a panic here is caught and
-    /// stops only this listener.
+    /// Handles one `event`, in `seq` order within its run id. A panic here
+    /// is caught and stops only this listener.
     fn on_event(&self, event: FfiEvent);
 }
 
@@ -54,23 +53,22 @@ pub trait EventListener: Send + Sync {
 /// callback form of `trace_jsonl`. Called on the thread that writes the
 /// record, so it should return fast; keys are scrubbed before the call.
 pub trait TraceListener: Send + Sync {
-    /// Handles one record: one JSON object on one line, no newline.
-    /// Input: the record. Output: none; a panic here is caught and
-    /// turns this listener off for the rest of the trace.
+    /// Handles one record: one JSON object on one line, no newline. A
+    /// panic here is caught and turns this listener off for the rest of
+    /// the trace.
     fn on_record(&self, line: String);
 }
 
-/// Wraps `listener` as a trace sink that catches its panics.
-/// Input: the host listener. Output: the sink for `trace_to`.
+/// Wraps `listener` as a trace sink for `trace_to` that catches its
+/// panics.
 pub(crate) fn trace_sink(listener: Arc<dyn TraceListener>) -> Arc<dyn TraceSink> {
     Arc::new(CallbackSink::new(move |line: &str| {
         listener.on_record(line.to_owned())
     }))
 }
 
-/// Parses trace category names as 0.3 spells them, such as `tools`.
-/// Input: the names. Output: the categories, or `InvalidArgument`
-/// naming the first unknown name and every known one.
+/// Parses trace category names, such as `tools`, or fails with
+/// `InvalidArgument` naming the first unknown name and every known one.
 pub(crate) fn trace_categories(names: &[String]) -> Result<Vec<Trace>, FfiError> {
     let mut found = Vec::with_capacity(names.len());
     for name in names {
@@ -98,13 +96,12 @@ pub(crate) fn trace_categories(names: &[String]) -> Result<Vec<Trace>, FfiError>
 /// troupekit checks name and schema when it is added.
 pub trait HostTool: Send + Sync {
     /// Returns the tool name: 1 to 64 bytes of `[a-z0-9_]`.
-    /// Called once when the tool is added.
-    /// Output: the name the model uses.
+    /// Called once when the tool is added. The model calls the tool by
+    /// this name.
     fn name(&self) -> String;
 
     /// Returns what the tool does, for the model, at most 16 KiB.
     /// Called once when the tool is added.
-    /// Output: the description text.
     fn description(&self) -> String;
 
     /// Returns the JSON Schema of the arguments as JSON object text
@@ -112,10 +109,15 @@ pub trait HostTool: Send + Sync {
     /// other text is refused with `InvalidArgument`.
     fn schema_json(&self) -> String;
 
-    /// Runs the tool on `args_json`, arguments that match the schema.
-    /// Output: the result text, at most 1 MiB, or a `HostError` the
-    /// model sees as an error result. Runs on a blocking worker thread;
-    /// after 300 s the run goes on with a timeout error result.
+    /// Runs the tool on `args_json`, arguments that match the schema, and
+    /// returns the result text, at most 1 MiB.
+    ///
+    /// Runs on a blocking worker thread; after 300 s the run goes on with
+    /// a timeout error result.
+    ///
+    /// # Errors
+    ///
+    /// A [`HostError`] is shown to the model as an error result.
     fn call(&self, args_json: String) -> Result<String, HostError>;
 }
 
@@ -124,19 +126,22 @@ pub trait HostTool: Send + Sync {
 /// parses tool calls out of plain text when it has no native tools.
 pub trait HostModel: Send + Sync {
     /// Returns the model id, for example `apple/foundation`.
-    /// Used in events, errors and the catalog key.
-    /// Output: a non-empty id.
+    /// Used in events, errors and the catalog key; must not be empty.
     fn id(&self) -> String;
 
     /// Returns what the model supports.
     /// Read once per request, so it may change when the device does.
-    /// Output: the capabilities record.
     fn capabilities(&self) -> HostModelCaps;
 
-    /// Answers `request`, pushing text deltas to `sink` when streaming.
-    /// Output: the whole reply with token counts, or a `HostError`.
-    /// Runs on a blocking worker thread; 300 s with no delta and no
-    /// reply fails the call as stalled.
+    /// Answers `request`, pushing text deltas to `sink` when streaming, and
+    /// returns the whole reply with token counts.
+    ///
+    /// Runs on a blocking worker thread; 300 s with no delta and no reply
+    /// fails the call as stalled.
+    ///
+    /// # Errors
+    ///
+    /// A [`HostError`] fails the model call.
     fn generate(&self, request: HostRequest, sink: Arc<TokenSink>) -> Result<HostReply, HostError>;
 }
 
@@ -146,13 +151,15 @@ pub trait HostModel: Send + Sync {
 #[cfg(feature = "knowledge")]
 pub trait HostEmbedder: Send + Sync {
     /// Returns the length of every vector `embed` returns.
-    /// Read once at build.
-    /// Output: a dimension count above zero.
+    /// Read once at build; must be above zero.
     fn dims(&self) -> u32;
 
     /// Embeds `texts`, one vector per text, in order.
-    /// Output: the vectors, or a `HostError`.
     /// Runs on a blocking worker thread; after 300 s the call fails.
+    ///
+    /// # Errors
+    ///
+    /// A [`HostError`] fails the embedding call.
     fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, HostError>;
 }
 
@@ -162,9 +169,14 @@ pub trait HostEmbedder: Send + Sync {
 /// it. The response goes through `HttpSink`: `head`, then `chunk`s.
 pub trait HostTransport: Send + Sync {
     /// Sends `request` and reports the response to `sink` before it
-    /// returns. Output: `Ok` once the body is done, or a `HostError`
-    /// for a network failure. Runs on a blocking worker thread; 300 s
-    /// without the head or between chunks fails the call as a timeout.
+    /// returns `Ok` once the body is done.
+    ///
+    /// Runs on a blocking worker thread; 300 s without the head or between
+    /// chunks fails the call as a timeout.
+    ///
+    /// # Errors
+    ///
+    /// A [`HostError`] reports a network failure.
     fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError>;
 }
 
@@ -187,8 +199,8 @@ struct SinkText {
 }
 
 impl TokenSink {
-    /// Pushes one text delta of the reply in progress. Never blocks.
-    /// Input: the new text only, not the text so far. Output: none.
+    /// Pushes one text delta of the reply in progress: the new text only,
+    /// not the text so far. Never blocks.
     /// Empty deltas and deltas past the reply cap are dropped; while the
     /// queue is full, deltas are joined and sent as one once it drains.
     pub fn delta(&self, text: String) {
@@ -215,8 +227,7 @@ impl TokenSink {
     }
 
     /// Takes the text still waiting because the queue was full, so the
-    /// run can send it after the host returns. Output: that text, or an
-    /// empty string.
+    /// run can send it after the host returns; empty when nothing waits.
     pub(crate) fn take_pending(&self) -> String {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut state.pending)
@@ -239,8 +250,8 @@ impl TokenSink {
     }
 
     /// Waits for the host's next `delta` call, forwarded or not, so the
-    /// run can tell a host that streams from one that stalled. Output:
-    /// none, once a delta came since the last wait.
+    /// run can tell a host that streams from one that stalled. Returns
+    /// once a delta came since the last wait.
     pub(crate) async fn active(&self) {
         self.active.notified().await;
     }
@@ -263,7 +274,6 @@ struct SinkState {
 impl std::fmt::Debug for HttpSink {
     /// Writes the byte cap and the bytes taken so far.
     /// The body is not shown.
-    /// Output: the debug text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let bytes = self
             .state
@@ -301,7 +311,7 @@ impl HttpSink {
 
     /// Reports the response head: `status`, the `url` it came from (the
     /// request URL, since redirects are never followed), and `headers`.
-    /// Call it once, before any chunk; a second is ignored. Output: none.
+    /// Call it once, before any chunk; a second is ignored.
     pub fn head(&self, status: u16, url: String, headers: Vec<HostHeader>) {
         let sender = self
             .state
@@ -321,7 +331,7 @@ impl HttpSink {
 
     /// Reports the next part of the response body. Call it from the
     /// host's own thread, after `head`. It blocks while the reader is
-    /// behind, and bytes past the reply cap end the body. Output: true
+    /// behind, and bytes past the reply cap end the body. Returns true
     /// while the core reads on; false once the sink is closed, the reply
     /// is over the cap or `head` was not sent, and the host must then stop
     /// reading and cancel the request.
@@ -357,7 +367,6 @@ impl HttpSink {
 
 /// Runs `call`, a read of host code, and turns a panic in it into a
 /// `Panic` error naming `what`, so no host panic crosses the boundary.
-/// Output: what `call` returns, or that error.
 pub(crate) fn guarded<T>(
     what: &str,
     call: impl FnOnce() -> Result<T, FfiError>,
@@ -381,8 +390,7 @@ static WRAPPED: LazyLock<Mutex<HashMap<usize, Weak<HostToolAdapter>>>> =
 /// bytes of `[a-z0-9_]`, description at most 16 KiB, schema a JSON
 /// object schema with `"type": "object"` that compiles. One host tool
 /// given to several agents yields the same kit tool, so a graph sees it
-/// as one shared tool. Output: the tool, or `InvalidArgument` naming the
-/// bad part.
+/// as one shared tool. Fails with `InvalidArgument` naming the bad part.
 pub(crate) fn wrap_tool(host: Arc<dyn HostTool>) -> Result<Arc<dyn Tool>, FfiError> {
     let key = Arc::as_ptr(&host).cast::<()>() as usize;
     let live = || {
@@ -412,8 +420,8 @@ pub(crate) fn wrap_tool(host: Arc<dyn HostTool>) -> Result<Arc<dyn Tool>, FfiErr
 }
 
 /// Checks host tool `host` as `wrap_tool` does and returns the adapter
-/// itself, for a graph step that takes a tool by value.
-/// Output: the adapter, or `InvalidArgument` naming the bad part.
+/// itself, for a graph step that takes a tool by value. Fails with
+/// `InvalidArgument` naming the bad part.
 pub(crate) fn host_tool(host: Arc<dyn HostTool>) -> Result<HostToolAdapter, FfiError> {
     let name = host.name();
     let name_ok = !name.is_empty()
@@ -507,8 +515,8 @@ impl Tool for HostToolAdapter {
 
 /// Checks host embedder `host` and wraps it as a kit embedder: `dims`
 /// read once, 1 to 65 536. Each call sends at most 256 texts to the host
-/// and checks every batch's count, length and finite values.
-/// Output: the embedder, or `InvalidArgument` for a bad `dims`.
+/// and checks every batch's count, length and finite values. Fails with
+/// `InvalidArgument` for a bad `dims`.
 #[cfg(feature = "knowledge")]
 pub(crate) fn wrap_embedder(
     host: Arc<dyn HostEmbedder>,

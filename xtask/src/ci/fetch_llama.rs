@@ -6,9 +6,9 @@ use std::process::Command;
 
 use super::{code, fail, repo_root, run, sha256};
 
-const TAG: &str = "v1.0.0";
-const COMMIT: &str = "b1b770d90d94cad9e9ea5b993bdbc383a522fb28";
-const SHA256: &str = "ae8556670b17c25931cd39eb7c95617650eaf6091bbcff206750583ddde1acb4";
+const TAG: &str = "v1.1.0";
+const COMMIT: &str = "171527522610996f5f0acf12334e185156ca8f44";
+const SHA256: &str = "00fe7d900aac2906edb7fee0a11c7255709f72c022ac1ba54a58984562eaf60c";
 
 /// Runs the command. Input: no arguments. Output: the exit code.
 pub fn main(_args: &[String]) -> Result<u8, String> {

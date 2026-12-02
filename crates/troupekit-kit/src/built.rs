@@ -330,15 +330,31 @@ impl BuiltAgent {
     }
 
     /// Runs the agent once on `input` and returns the answer as text.
-    /// Retries transient provider failures; fails with `Failed`,
-    /// `Paused` or `Retries` when the run ends without an answer.
+    ///
+    /// Transient provider failures are retried up to the agent's retry
+    /// budget. Dropping the future stops the run after the step in flight,
+    /// which is billed and saved first.
+    ///
+    /// # Errors
+    ///
+    /// - [`KitError::Agent`] when the run cannot start, such as on an empty
+    ///   conversation.
+    /// - [`KitError::Failed`] or [`KitError::HostFailed`] when the run
+    ///   failed, [`KitError::Paused`] when it paused, and
+    ///   [`KitError::Retries`] when the retry budget ran out.
+    /// - [`KitError::InRun`] when a step or a checkpoint save failed; it
+    ///   names the run so it can be resumed.
     pub async fn run(&self, input: impl Into<Input>) -> Result<String, KitError> {
         Ok(self.run_with(input).await?.text)
     }
 
     /// Runs the agent once on `input` and returns the full outcome.
-    /// Same failures as `run`.
-    /// The run id in the outcome works with `resume`.
+    ///
+    /// The run id in the outcome works with [`resume`](Self::resume).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run`](Self::run).
     pub async fn run_with(&self, input: impl Into<Input>) -> Result<RunOutcome, KitError> {
         let input = input.into();
         self.traced(None, self.run_untraced(input), RunOutcome::run_id)
@@ -394,11 +410,24 @@ impl BuiltAgent {
     }
 
     /// Continues run `run_id` from its latest checkpoint, after a crash
-    /// or restart, and returns the answer. A finished run returns its
-    /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
-    /// Refuses another agent's run; limits become the stricter of the
-    /// run's and this agent's, and the retry budget counts across resumes.
-    /// Waits while another call in this process steps the run.
+    /// or restart, and returns the answer.
+    ///
+    /// A finished run returns its answer again. Needs durable checkpoints:
+    /// [`Storage::custom`](crate::Storage::custom), or `Storage::sqlite`
+    /// with the `sqlite` feature. Limits become the stricter of the run's
+    /// and this agent's, and the retry budget counts across resumes. Waits
+    /// while another call in this process steps the run.
+    ///
+    /// # Errors
+    ///
+    /// - [`KitError::Config`] when the agent has in-memory checkpoints,
+    ///   when no checkpoint exists for `run_id`, or when another agent
+    ///   started the run.
+    /// - [`KitError::Store`] when the checkpoint cannot be read, and
+    ///   [`KitError::Agent`] when it cannot be restored.
+    /// - [`KitError::Retries`] when an earlier call already used up the
+    ///   retry budget; what the run owes is recorded first.
+    /// - Otherwise as [`run`](Self::run).
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -476,9 +505,8 @@ impl BuiltAgent {
         Ok(outcome.text)
     }
 
-    /// Returns the validated persona this agent runs.
-    /// Built from the builder settings by `Persona::parse`.
-    /// Read only.
+    /// Returns the validated persona this agent runs, built from the
+    /// builder settings by [`Persona::parse`].
     pub fn persona(&self) -> &Persona {
         &self.inner.persona
     }
@@ -579,9 +607,9 @@ impl BuiltAgent {
     }
 
     /// Records what a run past this agent's retry cap still owes, without
-    /// a step, and saves it: a resume of an exhausted run never makes a new
-    /// model or tool call. Input: the restored run and its store. Output:
-    /// the store's error; a ledger that still fails keeps the cost owed.
+    /// a step, and saves it to `store`: a resume of an exhausted run never
+    /// makes a new model or tool call. Returns the store's error; a ledger
+    /// that still fails keeps the cost owed.
     pub(crate) async fn settle_exhausted(
         &self,
         run: &mut AgentRun,
@@ -754,7 +782,7 @@ fn outcome(run: &AgentRun, output: Value, member_tools: &[String]) -> RunOutcome
 /// Steps `run`, saving after every step, until a step ends in something
 /// other than `Continue`, as `drive` does, but checks `cancel` around each
 /// step, so a step in flight always finishes, is billed and saved, then
-/// stops. Output: the outcome, `None` once a stop was asked for, or the
+/// stops. Returns the outcome, `None` once a stop was asked for, or the
 /// store error.
 async fn drive_until(
     run: &mut AgentRun,
@@ -881,7 +909,7 @@ pub(crate) fn retry_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration
 
 /// Records on `run` the wait after `step`, at `now_ms` on the io clock:
 /// the backoff of a `Retry`, cleared for any other outcome, so the next
-/// checkpoint carries it. Output: the wait of a `Retry`, else `None`.
+/// checkpoint carries it. Returns the wait of a `Retry`, else `None`.
 fn note_retry(run: &mut AgentRun, step: &StepOutcome, now_ms: i64) -> Option<Duration> {
     let StepOutcome::Retry { retry_after_ms, .. } = step else {
         run.set_retry_at_ms(None);
@@ -896,7 +924,7 @@ fn note_retry(run: &mut AgentRun, step: &StepOutcome, now_ms: i64) -> Option<Dur
 
 /// Returns how much of the retry wait saved on `run` is left at `now_ms`,
 /// capped at the longest retry wait so a skewed clock cannot stall a run.
-/// Output: zero when no wait is saved or it has passed.
+/// Zero when no wait is saved or it has passed.
 fn retry_left(run: &AgentRun, now_ms: i64) -> Duration {
     let left = run
         .retry_at_ms()

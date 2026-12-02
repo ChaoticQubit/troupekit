@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign};
 
 /// Token and cost totals for a step or a run.
+///
 /// Cost is in millionths of a US dollar. Totals combine with `+` and `+=`,
 /// which saturate at `u64::MAX` per field: a total never wraps below the
 /// real spend, so an overflowed cost still crosses every budget limit.
@@ -55,6 +56,7 @@ impl AddAssign for Usage {
 }
 
 /// Why a run stopped and waits.
+///
 /// A human approval at a node, a human answer at a node, or a budget limit.
 /// Serializes with a `kind` tag in snake case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,9 +68,10 @@ pub enum PauseReason {
 }
 
 /// What happened in a run.
-/// One enum feeds the UI stream, telemetry and checkpoints.
-/// Serializes with a `type` tag in snake case; `StepStarted` names the
-/// persona slug of an agent node's step, left out when there is none.
+///
+/// One enum feeds the UI stream, telemetry and checkpoints. Serializes with
+/// a `type` tag in snake case; `StepStarted` names the persona slug of an
+/// agent node's step, left out when there is none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventBody {
@@ -107,8 +110,9 @@ pub enum EventBody {
 }
 
 /// One numbered event of one run.
-/// `seq` increases by one per event within a run and `at_ms` is the
-/// Unix time in milliseconds when it happened.
+///
+/// `seq` increases by one per event within a run and `at_ms` is the Unix
+/// time in milliseconds when it happened.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub run_id: RunId,

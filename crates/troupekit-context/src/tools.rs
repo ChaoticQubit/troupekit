@@ -23,33 +23,36 @@ use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, Toolkit};
 use troupekit_trace::{Span, Trace, content, trace_span};
 
-/// Name of the toolkit `KnowledgeKit::toolkit` returns.
-/// Register it with `ToolRegistry::register_toolkit`.
-/// Fixed, so hosts and personas can name it.
+/// Name of the toolkit [`KnowledgeKit::toolkit`] returns.
+///
+/// Register it with the tool registry's `register_toolkit`. Fixed, so hosts
+/// and personas can name it.
 pub const TOOLKIT_NAME: &str = "knowledge";
 /// Tool name of the hybrid knowledge search.
-/// Arguments: `query`, optional `filters` and `limit`.
-/// Output: a bounded block that cites every source.
+///
+/// Takes `query`, optional `filters` and `limit`, and returns a bounded
+/// block that cites every source.
 pub const SEARCH_KNOWLEDGE: &str = "search_knowledge";
 /// Tool name that stores one fact about the bound subject.
-/// Arguments: `key`, `value`, optional `confidence`.
-/// Output: a one-line confirmation.
+///
+/// Takes `key`, `value`, optional `confidence`, and returns a one-line
+/// confirmation.
 pub const REMEMBER_FACT: &str = "remember_fact";
 /// Tool name that hides one fact of the bound subject.
-/// Arguments: `key`.
-/// Output: a one-line confirmation.
+///
+/// Takes `key` and returns a one-line confirmation.
 pub const FORGET_FACT: &str = "forget_fact";
 /// Tool name that lists the facts of the bound subject.
-/// Arguments: none.
-/// Output: a bounded, fenced list.
+///
+/// Takes no arguments and returns a bounded, fenced list.
 pub const RECALL_FACTS: &str = "recall_facts";
 /// Tool name that replaces the summary of the bound session.
-/// Arguments: `text`.
-/// Output: a one-line confirmation.
+///
+/// Takes `text` and returns a one-line confirmation.
 pub const UPDATE_SESSION_SUMMARY: &str = "update_session_summary";
 /// Tool name that reads the summary of the bound session.
-/// Arguments: none.
-/// Output: a bounded, fenced summary.
+///
+/// Takes no arguments and returns a bounded, fenced summary.
 pub const READ_SESSION_SUMMARY: &str = "read_session_summary";
 
 const ALL_TOOLS: [&str; 6] = [
@@ -112,10 +115,12 @@ impl Default for KitSettings {
     }
 }
 
-/// Builder of a `KnowledgeKit`. The subject and session are fixed when
-/// it starts; the log and blobs are required, the search stores and the
-/// embedder only with `search_knowledge`; every cap has a safe default.
-/// `build` checks the whole configuration.
+/// Builder of a [`KnowledgeKit`], made by [`KnowledgeKit::builder`].
+///
+/// The subject and session are fixed when it starts; the log and blobs are
+/// required, the search stores and the embedder only with
+/// [`SEARCH_KNOWLEDGE`]; every cap has a safe default.
+/// [`KnowledgeKitBuilder::build`] checks the whole configuration.
 pub struct KnowledgeKitBuilder {
     subject: String,
     session: String,
@@ -280,9 +285,14 @@ impl KnowledgeKitBuilder {
     }
 
     /// Checks the configuration and builds the kit.
-    /// Output: the kit, or `ContextError::Invalid` for a missing store,
-    /// a dimension mismatch, a blank identity or scope, a filter key that
-    /// could widen the base filter, an unknown tool or a zero cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a missing store, a dimension
+    /// mismatch, a blank or over-256-byte subject or session, no or a blank
+    /// scope, a base filter that sets the scope key, a filter key that could
+    /// widen the base filter, an unknown tool, a zero cap, a default result
+    /// count above its cap, or a result budget under 64 tokens.
     pub fn build(self) -> Result<KnowledgeKit, ContextError> {
         let missing = |what: &str| ContextError::Invalid(format!("knowledge kit needs {what}"));
         let searches = self.settings.tools.iter().any(|t| t == SEARCH_KNOWLEDGE);
@@ -306,14 +316,14 @@ impl KnowledgeKitBuilder {
         };
         let log = self.log.ok_or_else(|| missing("a memory log"))?;
         let blobs = self.blobs.ok_or_else(|| missing("a blob store"))?;
-        if let Some(search) = &search {
-            if search.embedder.dims() != search.vectors.dims() {
-                return Err(ContextError::Invalid(format!(
-                    "embedder has {} dimensions, store has {}",
-                    search.embedder.dims(),
-                    search.vectors.dims()
-                )));
-            }
+        if let Some(search) = &search
+            && search.embedder.dims() != search.vectors.dims()
+        {
+            return Err(ContextError::Invalid(format!(
+                "embedder has {} dimensions, store has {}",
+                search.embedder.dims(),
+                search.vectors.dims()
+            )));
         }
         assert!(
             search.is_some() || !searches,
@@ -407,8 +417,26 @@ struct Inner {
 }
 
 /// Knowledge search and memory tools bound to one subject and session.
-/// Cheap to clone. `toolkit` hands the tools to a registry and `preamble`
-/// renders facts and summary for the app to prepend to a run's input.
+///
+/// Cheap to clone. [`KnowledgeKit::toolkit`] hands the tools to a registry
+/// and [`KnowledgeKit::preamble`] renders facts and summary for the app to
+/// prepend to a run's input.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_context::tools::{KnowledgeKit, RECALL_FACTS, REMEMBER_FACT};
+/// use troupekit_core::inmem::{InMemBlobs, InMemMemory};
+///
+/// let kit = KnowledgeKit::builder("user:7", "session:1")
+///     .log(Arc::new(InMemMemory::default()))
+///     .blobs(Arc::new(InMemBlobs::default()))
+///     .tools([REMEMBER_FACT, RECALL_FACTS])
+///     .build()?;
+/// assert_eq!(kit.tools(), [REMEMBER_FACT, RECALL_FACTS]);
+/// # Ok::<(), troupekit_context::ContextError>(())
+/// ```
 #[derive(Clone)]
 pub struct KnowledgeKit {
     inner: Arc<Inner>,
@@ -424,8 +452,8 @@ impl std::fmt::Debug for KnowledgeKit {
 
 impl KnowledgeKit {
     /// Starts a builder bound to `subject`, whose facts the tools touch,
-    /// and `session`, whose summary they touch. Input: both, chosen by
-    /// the host. Output: the builder with every cap at its default.
+    /// and `session`, whose summary they touch, both chosen by the host.
+    /// Every cap starts at its default.
     pub fn builder(subject: impl Into<String>, session: impl Into<String>) -> KnowledgeKitBuilder {
         KnowledgeKitBuilder {
             subject: subject.into(),
@@ -443,8 +471,8 @@ impl KnowledgeKit {
     }
 
     /// Returns the toolkit `knowledge` with the enabled tools, in the
-    /// order of the tool name constants. Input: none. Output: the toolkit,
-    /// whose argument schemas the registry checks before every call.
+    /// order of the tool name constants. The registry checks each tool's
+    /// argument schema before every call.
     pub fn toolkit(&self) -> Toolkit {
         let mut kit = Toolkit::new(TOOLKIT_NAME);
         for name in ALL_TOOLS {
@@ -460,8 +488,13 @@ impl KnowledgeKit {
 
     /// Renders the subject's facts and the session summary as one fenced
     /// block within `preamble_budget_tokens`. Facts that do not fit are
-    /// left out and the summary is cut. Output: the block, or "" when
-    /// there is nothing to show.
+    /// left out and the summary is cut. The block is empty when there is
+    /// nothing to show.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Core`] when the fact log or the blob store
+    /// fails or holds a corrupt entry.
     pub async fn preamble(&self) -> Result<String, ContextError> {
         let facts = self.inner.facts.list(&self.inner.subject).await?;
         let summary = self.inner.summary.get(&self.inner.session).await?;
@@ -645,8 +678,8 @@ impl Tool for KitTool {
 }
 
 /// Opens the `memory.*` span for one memory tool call: subject and
-/// session are content. Input: the tool name and the kit. Output: the
-/// span, disabled for `search_knowledge` or when `memory` is off.
+/// session are content. The span is disabled for `search_knowledge` or
+/// when `memory` is off.
 fn memory_span(tool: &str, k: &Inner) -> Span {
     let name = match tool {
         REMEMBER_FACT => "memory.remember",
@@ -664,15 +697,14 @@ fn memory_span(tool: &str, k: &Inner) -> Span {
     )
 }
 
-/// Parses tool arguments into `A`. Input: the JSON arguments. Output:
-/// the arguments, or `ToolError::InvalidArgs` with serde's reason.
+/// Parses tool arguments into `A`, or gives `ToolError::InvalidArgs` with
+/// serde's reason.
 fn parse<A: for<'de> Deserialize<'de>>(args: Value) -> Result<A, ToolError> {
     serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))
 }
 
 /// Maps a context error to what the model sees: rejected input stays
-/// `InvalidArgs`, anything else is `Failed`. Input: the error. Output:
-/// the tool error.
+/// `InvalidArgs`, anything else is `Failed`.
 fn tool_err(e: ContextError) -> ToolError {
     match e {
         ContextError::Invalid(m) => ToolError::InvalidArgs(m),
@@ -752,8 +784,7 @@ async fn search(
 }
 
 /// Runs `remember_fact` for the bound subject after the byte, live-fact
-/// and log-entry caps. Input: the kit, arguments and call context.
-/// Output: a one-line confirmation.
+/// and log-entry caps, and gives a one-line confirmation.
 async fn remember(k: &Inner, args: RememberArgs, ctx: &ToolContext) -> Result<String, ToolError> {
     let s = &k.settings;
     let bytes = args.key.len() + args.value.len();
@@ -785,8 +816,7 @@ async fn remember(k: &Inner, args: RememberArgs, ctx: &ToolContext) -> Result<St
 }
 
 /// Runs `forget_fact` for the bound subject after the log-entry cap.
-/// Input: the kit and arguments. Output: a one-line confirmation, also
-/// when the key was not set.
+/// Gives a one-line confirmation, also when the key was not set.
 async fn forget(k: &Inner, args: ForgetArgs) -> Result<String, ToolError> {
     if args.key.len() > k.settings.max_fact_bytes {
         return Err(ToolError::InvalidArgs(format!(
@@ -803,8 +833,7 @@ async fn forget(k: &Inner, args: ForgetArgs) -> Result<String, ToolError> {
 }
 
 /// Runs `recall_facts`: the bound subject's facts as a fenced list
-/// within the result budget. Input: the kit. Output: the block, or a
-/// note when there are none.
+/// within the result budget, or a note when there are none.
 async fn recall(k: &Inner) -> Result<String, ToolError> {
     let facts = k.facts.list(&k.subject).await.map_err(tool_err)?;
     if facts.is_empty() {
@@ -816,7 +845,7 @@ async fn recall(k: &Inner) -> Result<String, ToolError> {
 }
 
 /// Runs `update_session_summary` for the bound session after the byte
-/// cap. Input: the kit and arguments. Output: a one-line confirmation.
+/// cap, and gives a one-line confirmation.
 async fn update_summary(k: &Inner, args: SummaryArgs) -> Result<String, ToolError> {
     if args.text.len() > k.settings.max_summary_bytes {
         return Err(ToolError::InvalidArgs(format!(
@@ -833,8 +862,7 @@ async fn update_summary(k: &Inner, args: SummaryArgs) -> Result<String, ToolErro
 }
 
 /// Runs `read_session_summary`: the bound session's summary, fenced and
-/// within the result budget. Input: the kit. Output: the block, or a
-/// note when no summary was set.
+/// within the result budget, or a note when no summary was set.
 async fn read_summary(k: &Inner) -> Result<String, ToolError> {
     match k.summary.get(&k.session).await.map_err(tool_err)? {
         Some(text) if !text.trim().is_empty() => Ok(fenced(
@@ -848,7 +876,7 @@ async fn read_summary(k: &Inner) -> Result<String, ToolError> {
 
 /// Renders one fact as a single `- key: value` line with newlines
 /// flattened and the fence tag neutralised, so a fact cannot forge a
-/// line or close a fence. Input: the fact. Output: the line.
+/// line or close a fence.
 fn fact_line(fact: &Fact) -> String {
     format!(
         "- {}: {}",
@@ -858,7 +886,7 @@ fn fact_line(fact: &Fact) -> String {
 }
 
 /// Flattens `text` to one line, neutralises the fence tag and cuts it to
-/// `max` chars. Input: the text and the char cap. Output: the line.
+/// `max` chars.
 fn one_line(text: &str, max: usize) -> String {
     neutralise(&text.replace(['\r', '\n'], " "))
         .chars()
@@ -869,8 +897,8 @@ fn one_line(text: &str, max: usize) -> String {
 /// Wraps `lines` in the memory note and one untrusted-content fence,
 /// within `budget` tokens: lines are kept while they fit. The first
 /// `whole` lines are never cut, one that does not fit is left out; the
-/// first later line that does not fit is cut to the room left. Input:
-/// lines, `whole` and budget. Output: the block, or "" when none fits.
+/// first later line that does not fit is cut to the room left. Empty when
+/// none fits.
 fn fenced(lines: &[String], whole: usize, budget: usize) -> String {
     let wrap = |body: &str| format!("{MEMORY_NOTE}\n{FENCE_OPEN}\n{body}\n{FENCE_CLOSE}\n");
     let mut body = String::new();
@@ -917,7 +945,7 @@ fn fenced(lines: &[String], whole: usize, budget: usize) -> String {
 
 /// Builds the spec of tool `name`: description and a JSON Schema with
 /// every bound of the kit, so the registry refuses bad arguments before
-/// the tool runs. Input: the name and the kit. Output: the spec.
+/// the tool runs.
 fn spec(name: &str, k: &Inner) -> ToolSpec {
     let s = &k.settings;
     let (description, schema) = match name {

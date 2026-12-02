@@ -90,8 +90,19 @@ struct Slots {
 }
 
 impl TroupeBuilder {
-    /// Keeps every store in one SQLite file at `path` with every store
-    /// setting at its default. Input: the file path. Output: the builder.
+    /// Keeps every store in one SQLite file at `path`, with every store
+    /// setting at its default.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let troupe = troupekit::Troupe::builder().sqlite("app.db").build().await?;
+    /// let checkpoints = troupe.checkpoints();
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "sqlite")]
     pub fn sqlite(self, path: impl AsRef<std::path::Path>) -> Self {
         self.sqlite_with(SqliteStore::builder(path))
@@ -99,7 +110,6 @@ impl TroupeBuilder {
 
     /// Keeps every store in one SQLite file opened from `store`, so any
     /// store setting (durability, caps, busy timeout, key) applies.
-    /// Input: the store builder. Output: the builder.
     #[cfg(feature = "sqlite")]
     pub fn sqlite_with(mut self, store: SqliteStoreBuilder) -> Self {
         self.store = Store::Sqlite(Box::new(store));
@@ -153,8 +163,12 @@ impl TroupeBuilder {
     }
 
     /// Opens the chosen stores. Needs a tokio runtime for SQLite.
-    /// Output: the troupe, or `CoreError::Store` when the file cannot be
-    /// created, is foreign or newer, or a setting is out of range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the SQLite file cannot be created,
+    /// is foreign or newer, or a store setting is out of range. The
+    /// in-memory stores never fail.
     pub async fn build(self) -> Result<Troupe, CoreError> {
         let slots = self.slots;
         let base = match self.store {
@@ -195,7 +209,21 @@ impl TroupeBuilder {
 }
 
 /// The five stores of one Troupekit host, shared by every runner built
-/// from it. Cheap to clone. Build it with `Troupe::builder()`.
+/// from it.
+///
+/// Cheap to clone. Build it with [`Troupe::builder`].
+///
+/// # Examples
+///
+/// ```
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let troupe = troupekit::Troupe::builder().build().await?;
+/// let queue = troupe.queue();
+/// let ledger = troupe.ledger();
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Troupe {
     checkpoints: Arc<dyn CheckpointStore>,
@@ -207,7 +235,8 @@ pub struct Troupe {
 
 impl Troupe {
     /// Starts a builder with in-memory stores and the system clock.
-    /// Output: the builder; nothing opens until `build`.
+    ///
+    /// Nothing opens until [`TroupeBuilder::build`].
     pub fn builder() -> TroupeBuilder {
         TroupeBuilder {
             store: Store::Memory,
@@ -243,9 +272,10 @@ impl Troupe {
         self.ledger.clone()
     }
 
-    /// Builds a runner over this troupe's queue and checkpoints with `io`.
+    /// Builds a runner with the default lease over this troupe's queue and
+    /// checkpoints, using `io`.
+    ///
     /// Call it again for another worker on the same stores.
-    /// Output: the runner with the default lease.
     pub fn runner(&self, io: Arc<dyn GraphIo>) -> Runner {
         Runner::new(self.queue.clone(), self.checkpoints.clone(), io)
     }

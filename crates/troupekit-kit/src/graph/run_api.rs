@@ -24,9 +24,15 @@ impl Graph {
         self
     }
 
-    /// Builds the graph and starts a streamed run on `input`.
-    /// Output: the stream once the run id is known, or the first build
-    /// or setup error. Keep a `BuiltGraph` to run many times.
+    /// Builds the graph and starts a streamed run on `input`, returning the
+    /// stream once the run id is known.
+    ///
+    /// Keep a [`BuiltGraph`] to run many times.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as
+    /// [`BuiltGraph::stream`].
     pub async fn stream(
         self,
         input: impl Into<String>,
@@ -37,8 +43,16 @@ impl Graph {
 
 impl BuiltGraph {
     /// Starts a graph run on `input`: saves the first checkpoint and
-    /// returns the run id, with no node run yet. Continue it with
-    /// `resume` or `resume_for`. Needs durable storage.
+    /// returns the run id, with no node run yet.
+    ///
+    /// Continue it with [`resume`](Self::resume) or
+    /// [`resume_for`](Self::resume_for).
+    ///
+    /// # Errors
+    ///
+    /// [`KitError::Config`] when the graph has in-memory checkpoints,
+    /// [`KitError::Graph`] when the run cannot start, and
+    /// [`KitError::Store`] when the first checkpoint cannot be saved.
     pub async fn start(&self, input: impl Into<String>) -> Result<RunId, KitError> {
         let inner = &self.inner;
         let store = self.durable("start")?;
@@ -58,11 +72,17 @@ impl BuiltGraph {
     }
 
     /// Continues graph run `run_id` for about `budget` on the io clock,
-    /// saving after every step. A node in flight finishes, so leave one
-    /// model call of slack. Returns the last node's output as text when
-    /// done, whatever the budget; a retry wait that would pass the budget
-    /// is `Pending`, as is a run another call in this process steps. Only
-    /// one process may resume a run at a time.
+    /// saving after every step.
+    ///
+    /// A node in flight finishes, so leave one model call of slack. Returns
+    /// the last node's output as text when done, whatever the budget; a
+    /// retry wait that would pass the budget is [`Progress::Pending`], as is
+    /// a run another call in this process steps. Only one process may
+    /// resume a run at a time.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`resume`](Self::resume).
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
         let deadline_ms = self
@@ -191,8 +211,15 @@ impl BuiltGraph {
     }
 
     /// Starts a graph run on `input` and returns the stream of its events
-    /// and its agent nodes' events, with the default buffer. Fails at the
-    /// call on a bad setup. Needs no durable storage.
+    /// and its agent nodes' events, with the default buffer. Needs no
+    /// durable storage.
+    ///
+    /// # Errors
+    ///
+    /// [`KitError::Graph`] when the run cannot start and
+    /// [`KitError::Store`] when the first checkpoint cannot be saved.
+    /// Errors of the run itself come from
+    /// [`RunStream::finish`](crate::RunStream::finish).
     pub async fn stream(
         &self,
         input: impl Into<String>,
@@ -201,8 +228,12 @@ impl BuiltGraph {
     }
 
     /// Starts a streamed graph run on `input` with `settings`. Events also
-    /// reach the graph's own `.events(..)` sink. Fails with `Config` when
-    /// the capacity is out of range, else as `stream`.
+    /// reach the graph's own [`events`](crate::Graph::events) sink.
+    ///
+    /// # Errors
+    ///
+    /// [`KitError::Config`] when the capacity is out of range, else as
+    /// [`stream`](Self::stream).
     pub async fn stream_with(
         &self,
         input: impl Into<String>,

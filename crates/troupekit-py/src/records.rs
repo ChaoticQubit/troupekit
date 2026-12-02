@@ -292,9 +292,8 @@ impl From<neutral::FfiPause> for Pause {
     }
 }
 
-/// The values `Event.kind` takes, one class attribute per neutral kind.
-/// Input: none. Output: string constants, for example `EventKind.TEXT_DELTA`
-/// is `"text_delta"`. Exported as `EventKind` (freeze open question Q3).
+/// The values `Event.kind` takes, one string class attribute per neutral
+/// kind: for example `EventKind.TEXT_DELTA` is `"text_delta"`.
 #[pyclass(frozen, module = "troupekit")]
 pub struct EventKind;
 
@@ -354,9 +353,8 @@ impl From<neutral::FfiEvent> for Event {
     }
 }
 
-/// Fills the kind and the kind's own fields of one flattened event.
-/// Input: the event with its common fields set, and the neutral kind.
-/// Output: the event with `kind` and that kind's fields set.
+/// Fills the kind and the kind's own fields of one flattened event whose
+/// common fields are already set.
 fn flatten(base: Event, kind: neutral::FfiEventKind) -> Event {
     use neutral::FfiEventKind as K;
     match kind {
@@ -570,14 +568,13 @@ impl HostHeader {
         }
     }
 
-    /// The neutral layer's redacting text of this header.
-    /// Input: none. Output: the text; a credential value is `[redacted]`.
+    /// The neutral layer's redacting text of this header; a credential
+    /// value is `[redacted]`.
     fn __repr__(&self) -> String {
         format!("{:?}", neutral::HostHeader::from(self.clone()))
     }
 
     /// Same text as `repr`, so `print(header)` never shows the key.
-    /// Input: none. Output: the redacted text.
     fn __str__(&self) -> String {
         self.__repr__()
     }
@@ -596,7 +593,6 @@ impl From<neutral::HostHeader> for HostHeader {
 impl From<HostHeader> for neutral::HostHeader {
     /// Builds the neutral header; a header the host marked sensitive stays
     /// sensitive, and the neutral layer also flags credential header names.
-    /// Input: the mirror. Output: the neutral header.
     fn from(value: HostHeader) -> Self {
         let mut header = neutral::HostHeader::new(value.name, value.value);
         header.sensitive = header.sensitive || value.sensitive;
@@ -630,9 +626,8 @@ impl From<neutral::HostHttpRequest> for HostHttpRequest {
 
 #[pymethods]
 impl HostHttpRequest {
-    /// The neutral layer's redacting text of this request.
-    /// Input: none. Output: the text; credential header values are
-    /// `[redacted]`.
+    /// The neutral layer's redacting text of this request; credential
+    /// header values are `[redacted]`.
     fn __repr__(&self) -> String {
         let mut request = neutral::HostHttpRequest::default();
         request.method = self.method.clone();
@@ -643,7 +638,6 @@ impl HostHttpRequest {
     }
 
     /// Same text as `repr`, so `print(request)` never shows the key.
-    /// Input: none. Output: the redacted text.
     fn __str__(&self) -> String {
         self.__repr__()
     }

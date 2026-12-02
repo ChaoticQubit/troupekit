@@ -5,10 +5,10 @@ A SwiftUI support agent built on troupekit: it answers from bundled support arti
 ## Run it
 
 1. Build the XCFramework once: `cargo xtask build-xcframework` from the repository root.
-2. Open `examples/ios/TroupekitDemo.xcodeproj` in Xcode 16 or newer.
+2. Open `examples/ios/TroupekitDemo.xcodeproj` in Xcode 26.4 or newer.
 3. Pick an iOS 16 or newer simulator or device and run the `TroupekitDemo` scheme. On a device, set your own team under Signing.
 
-UI tests: `xcodebuild test -project examples/ios/TroupekitDemo.xcodeproj -scheme TroupekitDemo -destination 'platform=iOS Simulator,name=iPhone 16'`. They use a scripted model, so they need no Apple Intelligence and no network.
+UI tests: `xcodebuild test -project examples/ios/TroupekitDemo.xcodeproj -scheme TroupekitDemo -destination 'platform=iOS Simulator,name=iPhone 17'`. They use a scripted model, so they need no Apple Intelligence and no network.
 
 The tests launch the app with `TROUPEKIT_SCRIPTED=1`. In Debug builds that swaps in a scripted model, which looks up the articles and then streams a fixed answer, and a word-hash embedder. Release builds do not contain either. `-resumeForBudgetMs <ms>` makes Send start the run and give it one `resumeFor` window of that length instead of streaming. `-scriptedHoldSeconds <s>` (0 to 120, default 4) sets how long the scripted model holds before it answers, so a test has time to act mid-run. `-scriptedDeltaGapSeconds <s>` (0 to 10, default 0.8) sets the pause between answer deltas, so a slow UI snapshot still sees a partial answer. A scripted launch also shows `builds N`, the number of agents built in the process, so a test can check that a key change mid-run rebuilds the agent for the next call.
 

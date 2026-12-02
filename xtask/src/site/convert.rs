@@ -44,10 +44,10 @@ pub fn outline(path: &Path) -> Result<Vec<(String, String)>, String> {
             section = Some(strip(rest).to_string());
             continue;
         }
-        if let (Some(m), Some(s)) = (ROW.captures(line), section.as_deref()) {
-            if SECTIONS.contains(&s) {
-                rows.push((s.to_string(), m["file"].to_string()));
-            }
+        if let (Some(m), Some(s)) = (ROW.captures(line), section.as_deref())
+            && SECTIONS.contains(&s)
+        {
+            rows.push((s.to_string(), m["file"].to_string()));
         }
     }
     if rows.is_empty() {

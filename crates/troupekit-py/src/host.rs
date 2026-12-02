@@ -8,38 +8,32 @@ use troupekit_ffi_core as neutral;
 
 /// Base class for a Python event listener: subclass it, or pass any object
 /// with an `on_event(event)` method to `RunStream.set_listener`.
-/// Input: none. Output: an empty, subclassable base.
 #[pyclass(subclass, module = "troupekit")]
 pub struct EventListener;
 
 /// Base class for a Python trace listener: subclass it, or pass any object
 /// with an `on_record(line)` method to `trace_listener`.
-/// Input: none. Output: an empty, subclassable base.
 #[pyclass(subclass, module = "troupekit")]
 pub struct TraceListener;
 
 /// Base class for a Python tool: subclass it, or pass any object with
 /// `name()`, `description()`, `schema_json()` and `call(args_json)`.
-/// Input: none. Output: an empty, subclassable base.
 #[pyclass(subclass, module = "troupekit")]
 pub struct HostTool;
 
 /// Base class for a Python model: subclass it, or pass any object with
 /// `id()`, `capabilities()` and `generate(request, sink)`.
-/// Input: none. Output: an empty, subclassable base.
 #[pyclass(subclass, module = "troupekit")]
 pub struct HostModel;
 
 /// Base class for a Python embedder: subclass it, or pass any object with
 /// `dims()` and `embed(texts)`.
-/// Input: none. Output: an empty, subclassable base.
 #[cfg(feature = "knowledge")]
 #[pyclass(subclass, module = "troupekit")]
 pub struct HostEmbedder;
 
 /// Base class for a Python HTTP stack: subclass it, or pass any object with
 /// `send(request, sink)`. Used for model calls only.
-/// Input: none. Output: an empty, subclassable base.
 #[pyclass(subclass, module = "troupekit")]
 pub struct HostTransport;
 
@@ -50,7 +44,6 @@ macro_rules! base_new {
             impl $ty {
                 /// Creates the empty base. It takes and ignores any arguments,
                 /// so a subclass `__init__` with its own parameters works.
-                /// Input: the subclass constructor arguments. Output: the base.
                 #[new]
                 #[pyo3(signature = (*_args, **_kwargs))]
                 fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
@@ -71,8 +64,8 @@ base_new!(
 #[cfg(feature = "knowledge")]
 base_new!(HostEmbedder);
 
-/// Where a Python host model pushes its text deltas, wrapping the neutral sink.
-/// Input: text pieces in order. Output: none; Rust caps the total bytes.
+/// Where a Python host model pushes its text deltas in order, wrapping the
+/// neutral sink; Rust caps the total bytes.
 /// Created by Rust and passed to `HostModel.generate`.
 #[pyclass(frozen, module = "troupekit")]
 pub struct TokenSink(Arc<neutral::TokenSink>);
@@ -84,9 +77,9 @@ impl TokenSink {
     }
 }
 
-/// Where a Python host transport pushes the reply, wrapping the neutral sink.
-/// Input: the head once, then body chunks as `bytes`. Output: `chunk`
-/// returns false once the core stops reading, and the host must then stop.
+/// Where a Python host transport pushes the reply, wrapping the neutral
+/// sink: the head once, then body chunks as `bytes`. `chunk` returns false
+/// once the core stops reading, and the host must then stop.
 /// Both release the GIL, since `chunk` blocks while the run is behind.
 /// Created by Rust and passed to `HostTransport.send`.
 #[pyclass(frozen, module = "troupekit")]
@@ -104,9 +97,8 @@ impl HttpSink {
     }
 }
 
-/// Presents a Python listener object as the neutral trait.
-/// Input: the object. Output: a neutral listener that takes the GIL per
-/// event; an exception goes to `sys.unraisablehook`, as Python does.
+/// Presents a Python listener object as the neutral trait, taking the GIL
+/// per event; an exception goes to `sys.unraisablehook`, as Python does.
 pub(crate) struct PyListener(pub(crate) Py<PyAny>);
 
 impl neutral::EventListener for PyListener {
@@ -120,9 +112,9 @@ impl neutral::EventListener for PyListener {
     }
 }
 
-/// Presents a Python trace listener object as the neutral trait.
-/// Input: the object. Output: a neutral listener that takes the GIL per
-/// record; an exception goes to `sys.unraisablehook`, as Python does.
+/// Presents a Python trace listener object as the neutral trait, taking
+/// the GIL per record; an exception goes to `sys.unraisablehook`, as
+/// Python does.
 pub(crate) struct PyTraceListener(pub(crate) Py<PyAny>);
 
 impl neutral::TraceListener for PyTraceListener {
@@ -153,9 +145,8 @@ static BRIDGES: LazyLock<Mutex<HashMap<usize, Weak<PyTool>>>> =
 
 impl PyTool {
     /// The bridge of a Python tool object, made once while it lives, so
-    /// one object given to several agents is one shared tool.
-    /// Input: the GIL token and the object. Output: the bridge, or the
-    /// error `new` raises.
+    /// one object given to several agents is one shared tool. Fails with
+    /// the error `new` raises.
     pub(crate) fn shared(py: Python<'_>, object: Py<PyAny>) -> PyResult<Arc<PyTool>> {
         let key = object.as_ptr() as usize;
         let live = || {
@@ -178,8 +169,7 @@ impl PyTool {
         }
     }
 
-    /// Reads the fixed fields of a Python tool object.
-    /// Input: the GIL token and the object. Output: the bridge, or the
+    /// Reads the fixed fields of a Python tool object. Fails with the
     /// Python error a method raised or a non-`str` result produced.
     pub(crate) fn new(py: Python<'_>, object: Py<PyAny>) -> PyResult<PyTool> {
         let name = object.call_method0(py, "name")?.extract::<String>(py)?;
@@ -231,8 +221,7 @@ pub(crate) struct PyModel {
 }
 
 impl PyModel {
-    /// Reads the fixed fields of a Python model object.
-    /// Input: the GIL token and the object. Output: the bridge, or the
+    /// Reads the fixed fields of a Python model object. Fails with the
     /// Python error a method raised or a wrong result type produced.
     pub(crate) fn new(py: Python<'_>, object: Py<PyAny>) -> PyResult<PyModel> {
         let id = object.call_method0(py, "id")?.extract::<String>(py)?;
@@ -283,8 +272,7 @@ pub(crate) struct PyEmbedder {
 
 #[cfg(feature = "knowledge")]
 impl PyEmbedder {
-    /// Reads the fixed fields of a Python embedder object.
-    /// Input: the GIL token and the object. Output: the bridge, or the
+    /// Reads the fixed fields of a Python embedder object. Fails with the
     /// Python error `dims()` raised or a non-`int` result produced.
     pub(crate) fn new(py: Python<'_>, object: Py<PyAny>) -> PyResult<PyEmbedder> {
         let dims = object.call_method0(py, "dims")?.extract::<u32>(py)?;
@@ -308,9 +296,8 @@ impl neutral::HostEmbedder for PyEmbedder {
     }
 }
 
-/// Presents a Python transport object as the neutral trait.
-/// Input: the object. Output: a neutral transport that takes the GIL per
-/// request and turns a Python exception into a `HostError`.
+/// Presents a Python transport object as the neutral trait, taking the
+/// GIL per request and turning a Python exception into a `HostError`.
 pub(crate) struct PyTransport(pub(crate) Py<PyAny>);
 
 impl neutral::HostTransport for PyTransport {

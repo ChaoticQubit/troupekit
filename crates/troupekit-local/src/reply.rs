@@ -6,20 +6,41 @@ use std::fmt;
 use troupekit_core::message::ContentPart;
 use troupekit_core::tool::ToolSpec;
 
-/// The largest local reply `parse_reply` reads, in bytes (1 MiB).
-/// Longer replies are refused before any JSON parsing.
-/// Bounds memory on a runaway generation.
+/// The largest local reply [`parse_reply`] reads, in bytes: 1 MiB.
+///
+/// Longer replies are refused before any JSON parsing, which bounds memory
+/// on a runaway generation.
 pub const REPLY_MAX_BYTES: usize = 1024 * 1024;
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
-/// Turns a local model's reply into message parts. One leading
-/// `<think>...</think>` block is dropped first; with tools, a reply
-/// that is exactly `{"tool":"<name>","arguments":{..}}` becomes one
-/// `ToolCall` with id `local-1`; anything else is one `Text` part.
-/// Errors: over 1 MiB, a reply that ends inside its `<think>` block,
-/// an unknown tool, or a malformed call object.
+/// Turns a local model's reply into message parts.
+///
+/// One leading `<think>...</think>` block is dropped first. With tools, a
+/// reply that is exactly `{"tool":"<name>","arguments":{..}}` becomes one
+/// `ContentPart::ToolCall` with id `local-1`; anything else is one
+/// `ContentPart::Text` part.
+///
+/// # Errors
+///
+/// Returns [`LocalError::Decode`] for a reply above [`REPLY_MAX_BYTES`], a
+/// reply that ends inside its `<think>` block, or a call object that
+/// repeats a member, names a tool that is not offered or not as a string,
+/// holds members other than `tool` and `arguments`, or has no `arguments`
+/// object.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_local::parse_reply;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let parts = parse_reply("<think>easy</think>Paris", &[])?;
+/// assert_eq!(parts.len(), 1);
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, LocalError> {
     if text.len() > REPLY_MAX_BYTES {
         return Err(LocalError::Decode(format!(
@@ -84,22 +105,22 @@ pub fn parse_reply(text: &str, tools: &[ToolSpec]) -> Result<Vec<ContentPart>, L
 
 /// The answer in a local reply: what follows one leading closed
 /// `<think>...</think>` block, start-trimmed and possibly empty, else
-/// the whole reply. Input: the reply. Output: a slice of it.
+/// the whole reply.
 pub(crate) fn answer_of(text: &str) -> &str {
     after_think(text).unwrap_or(text)
 }
 
 /// Tells whether a finished reply opens a `<think>` block it never
-/// closes, as when the output cap cuts the reasoning short. Input: the
-/// whole reply. Output: true when the reply holds no answer at all.
+/// closes, as when the output cap cuts the reasoning short, so it holds
+/// no answer at all.
 pub(crate) fn unclosed_think(text: &str) -> bool {
     text.trim_start().starts_with(THINK_OPEN) && after_think(text).is_none()
 }
 
 /// Splits one leading `<think>...</think>` block, the reasoning a
-/// thinking model such as Qwen3 writes first, off a reply. Input: the
-/// reply. Output: what follows the block, start-trimmed, or `None` when
-/// the reply does not open with a closed block.
+/// thinking model such as Qwen3 writes first, off a reply and returns
+/// what follows, start-trimmed; `None` when the reply does not open with a
+/// closed block.
 pub(crate) fn after_think(text: &str) -> Option<&str> {
     let body = text.trim_start().strip_prefix(THINK_OPEN)?;
     let end = body.find(THINK_CLOSE)?;
@@ -107,16 +128,15 @@ pub(crate) fn after_think(text: &str) -> Option<&str> {
 }
 
 /// Tells whether `head`, a start-trimmed reply so far, may still become
-/// or already opens an unclosed `<think>` block. Input: the reply so far.
-/// Output: true while a stream must wait to see the answer.
+/// or already opens an unclosed `<think>` block, so a stream must wait to
+/// see the answer.
 pub(crate) fn opens_think(head: &str) -> bool {
     THINK_OPEN.starts_with(head) || (head.starts_with(THINK_OPEN) && after_think(head).is_none())
 }
 
 /// The top-level members of one JSON object, in source order with
-/// repeated keys kept. Input: JSON text. Output: the pairs, or an error
-/// when the text is not an object. `Value` merges repeated keys, which
-/// would hide a malformed call.
+/// repeated keys kept; text that is not an object fails to deserialize.
+/// `Value` merges repeated keys, which would hide a malformed call.
 struct Members(Vec<(String, Value)>);
 
 impl<'de> Deserialize<'de> for Members {

@@ -81,16 +81,47 @@ impl Drop for Inner {
 }
 
 /// A live trace: categories, content flag, scrubbed secrets and one sink.
-/// Built with `Tracer::builder()`. While any clone is alive its categories
-/// are switched on, but points record only inside `enter` or `in_scope`.
+///
+/// Built with [`Tracer::builder`]. While any clone is alive its categories
+/// are switched on, but points record only inside [`Tracer::enter`] or
+/// [`Tracer::in_scope`]. When the last clone and scope drop, a `footer`
+/// record is written and the sink is flushed.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer, trace, trace_span};
+///
+/// let sink = Arc::new(MemorySink::default());
+/// let tracer = Tracer::builder()
+///     .categories(TraceSet::none().with(Trace::Tools))
+///     .name("demo")
+///     .sink(sink.clone())
+///     .build()?;
+/// tracer.enter(|| {
+///     let _span = trace_span!(Trace::Tools, "tool.call", tool = "search");
+///     trace!(Trace::Tools, "tool.result", ok = true);
+/// });
+/// drop(tracer);
+///
+/// let lines = sink.lines();
+/// assert!(lines[0].contains("\"t\":\"header\""));
+/// assert!(lines.iter().any(|line| line.contains("\"name\":\"tool.result\"")));
+/// assert!(lines.iter().any(|line| line.contains("\"t\":\"footer\"")));
+/// # Ok::<(), troupekit_trace::TraceError>(())
+/// ```
 #[derive(Clone)]
 pub struct Tracer {
     inner: Arc<Inner>,
 }
 
-/// Settings for a new `Tracer`. The trace id is chosen when the builder is
-/// made, so a caller can name a file after it before picking the sink.
-/// Defaults: every category, content withheld, name `trace`.
+/// Settings for a new [`Tracer`], made by [`Tracer::builder`].
+///
+/// The trace id is chosen when the builder is made, so a caller can name a
+/// file after it, for example with
+/// [`default_trace_path`](crate::default_trace_path), before picking the
+/// sink. Defaults: every category, content withheld, name `trace`.
 pub struct TracerBuilder {
     trace_id: u64,
     categories: TraceSet,
@@ -102,7 +133,8 @@ pub struct TracerBuilder {
 
 impl Tracer {
     /// Starts a tracer with the default settings and a fresh trace id.
-    /// Input: none. Output: a builder; `.sink(..)` is required.
+    ///
+    /// [`TracerBuilder::sink`] must be set before [`TracerBuilder::build`].
     pub fn builder() -> TracerBuilder {
         TracerBuilder {
             trace_id: new_trace_id(),
@@ -115,27 +147,24 @@ impl Tracer {
     }
 
     /// Returns the 64-bit trace id; records show it as 16 hex characters.
-    /// Input: none. Output: the id.
     pub fn trace_id(&self) -> u64 {
         self.inner.shared.trace_id
     }
 
     /// Returns the categories this tracer switches on.
-    /// Input: none. Output: the set.
     pub fn categories(&self) -> TraceSet {
         self.inner.categories
     }
 
     /// Runs `f` with this tracer as the current scope on this thread.
-    /// Inside an active scope of another tracer it nests (see `Ctx::nest`).
-    /// Input: the closure. Output: its result.
+    /// Returns the result of `f`. Inside an active scope of another tracer
+    /// it nests (see [`Ctx::nest`]).
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         self.scope_ctx().enter(f)
     }
 
     /// Wraps `fut` so this tracer is the current scope on every poll,
     /// on whatever thread polls it. The scope is fixed when this is called.
-    /// Input: the future. Output: the wrapped future.
     pub fn in_scope<F: Future>(&self, fut: F) -> Instrumented<F> {
         self.scope_ctx().in_scope(fut)
     }
@@ -153,29 +182,28 @@ impl Tracer {
 }
 
 impl TracerBuilder {
-    /// Sets the categories. Input: the set. Output: the builder.
+    /// Sets the categories.
     pub fn categories(mut self, categories: TraceSet) -> TracerBuilder {
         self.categories = categories;
         self
     }
 
-    /// Keeps (`true`) or withholds content values. Input: the flag.
-    /// Output: the builder. Unset means withheld, or the outer scope's value.
+    /// Keeps (`true`) or withholds content values. Unset means withheld, or
+    /// the outer scope's value.
     pub fn content(mut self, content: bool) -> TracerBuilder {
         self.content = Some(content);
         self
     }
 
     /// Sets the sink that receives every record line. Required.
-    /// Input: the sink. Output: the builder.
     pub fn sink(mut self, sink: Arc<dyn TraceSink>) -> TracerBuilder {
         self.sink = Some(sink);
         self
     }
 
     /// Adds a secret value, such as an API key, replaced by `[redacted]`
-    /// in every record. An empty value is ignored. At most 1024 secrets.
-    /// Input: the secret. Output: the builder.
+    /// in every record. An empty value is ignored. More than 1024 secrets
+    /// make [`TracerBuilder::build`] fail.
     pub fn scrub(mut self, secret: &str) -> TracerBuilder {
         if !secret.is_empty() {
             self.scrub.push(secret.to_owned());
@@ -183,23 +211,27 @@ impl TracerBuilder {
         self
     }
 
-    /// Sets the trace name written in the header. `build` scrubs it first
-    /// and then cuts it to 128 bytes, so a secret across the cut is removed.
-    /// Input: the name. Output: the builder.
+    /// Sets the trace name written in the header. [`TracerBuilder::build`]
+    /// scrubs it first and then cuts it to 128 bytes, so a secret across the
+    /// cut is removed.
     pub fn name(mut self, name: &str) -> TracerBuilder {
         self.name = name.to_owned();
         self
     }
 
-    /// Returns the trace id the tracer will have. Input: none. Output: the id.
+    /// Returns the trace id the tracer will have.
     pub fn trace_id(&self) -> u64 {
         self.trace_id
     }
 
     /// Builds the tracer and writes the header record to its sink.
-    /// Input: none. Output: the tracer, or `MissingSink`, `TooManySecrets`,
-    /// or `InsideSink` when called from a sink write or flush, where the
-    /// header could not be written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TraceError::MissingSink`] when no sink was set,
+    /// [`TraceError::TooManySecrets`] for more than 1024 secrets, and
+    /// [`TraceError::InsideSink`] when called from a sink write or flush,
+    /// where the header could not be written.
     pub fn build(self) -> Result<Tracer, TraceError> {
         let sink = self.sink.ok_or(TraceError::MissingSink)?;
         if self.scrub.len() > SECRETS_MAX {
@@ -231,8 +263,10 @@ impl TracerBuilder {
 }
 
 /// A captured trace scope: a tracer plus the current span id.
-/// Get one with `current()` and re-enter it in a spawned task or a
-/// blocking closure with `enter` or `in_scope`, so parents stay right.
+///
+/// Get one with [`current`] and re-enter it in a spawned task or a
+/// blocking closure with [`Ctx::enter`] or [`Ctx::in_scope`], so parents
+/// stay right.
 #[derive(Clone)]
 pub struct Ctx {
     pub(crate) inner: Arc<Inner>,
@@ -241,15 +275,14 @@ pub struct Ctx {
 
 impl Ctx {
     /// Runs `f` with this scope current on this thread, restoring the
-    /// previous scope afterwards, also when `f` panics.
-    /// Input: the closure. Output: its result.
+    /// previous scope afterwards, also when `f` panics. Returns the result
+    /// of `f`.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         let _guard = ScopeGuard::set(Some(self.clone()));
         f()
     }
 
     /// Wraps `fut` so this scope is current on every poll.
-    /// Input: the future. Output: the wrapped future.
     pub fn in_scope<F: Future>(&self, fut: F) -> Instrumented<F> {
         Instrumented {
             fut: Box::pin(fut),
@@ -259,7 +292,6 @@ impl Ctx {
 
     /// Returns a scope in the same trace and sink with `categories` added.
     /// `content` replaces this scope's content flag when given.
-    /// Input: extra categories and an optional flag. Output: the nested scope.
     pub fn nest(&self, categories: TraceSet, content: Option<bool>) -> Ctx {
         let inner = Inner::new(
             self.inner.shared.clone(),
@@ -293,22 +325,22 @@ impl Ctx {
         }
     }
 
-    /// Returns the trace id. Input: none. Output: the id.
+    /// Returns the trace id.
     pub fn trace_id(&self) -> u64 {
         self.inner.shared.trace_id
     }
 
-    /// Returns the current span id, 0 at the root. Input: none. Output: the id.
+    /// Returns the current span id, 0 at the root.
     pub fn span_id(&self) -> u64 {
         self.span
     }
 
-    /// Returns the categories of this scope. Input: none. Output: the set.
+    /// Returns the categories of this scope.
     pub fn categories(&self) -> TraceSet {
         self.inner.categories
     }
 
-    /// Returns whether this scope keeps content. Input: none. Output: the flag.
+    /// Returns whether this scope keeps content.
     pub fn content(&self) -> bool {
         self.inner.content
     }
@@ -335,9 +367,8 @@ impl Ctx {
     }
 }
 
-/// Returns the trace scope current on this thread, if any.
-/// Input: none. Output: a clone of the scope, to pass into a spawned task
-/// or a blocking closure and re-enter there.
+/// Returns a clone of the trace scope current on this thread, if any, to
+/// pass into a spawned task or a blocking closure and re-enter there.
 pub fn current() -> Option<Ctx> {
     CURRENT
         .try_with(|cell| cell.try_borrow().ok().and_then(|ctx| ctx.clone()))
@@ -377,7 +408,6 @@ fn write_line(sink: &dyn TraceSink, line: &str) {
 
 /// Flushes `sink` under the same guard as `write_line`, so a flush that
 /// traces cannot flush again and its trace points are suppressed.
-/// Input: the sink. Output: none.
 fn flush_sink(sink: &dyn TraceSink) {
     if EMITTING.try_with(|flag| flag.replace(true)).unwrap_or(true) {
         return;
@@ -422,7 +452,7 @@ impl Drop for ScopeGuard {
 
 /// A future that installs a trace scope on every poll and restores the
 /// previous one after, so the scope follows the task across threads.
-/// Made by `Tracer::in_scope` and `Ctx::in_scope`.
+/// Made by [`Tracer::in_scope`] and [`Ctx::in_scope`].
 pub struct Instrumented<F> {
     fut: Pin<Box<F>>,
     ctx: Ctx,

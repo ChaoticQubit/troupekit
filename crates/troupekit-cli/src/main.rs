@@ -1,5 +1,17 @@
-//! The `troupekit` binary: `ingest` a folder, or view a `trace` file.
+//! The `troupekit` binary: `ingest` a folder into a SQLite vector index,
+//! or view a `trace` file as a tree and timeline or an HTML page.
+//!
+//! Install it with `cargo install troupekit-cli`; programs use the
+//! `troupekit` crate instead. The binary has no features.
+//!
 //! Exit codes: 0 success, 1 a failed run or failed files, 2 bad usage.
+//!
+//! # Examples
+//!
+//! ```text
+//! troupekit ingest docs --embedder hashing:256
+//! troupekit trace run.jsonl --html
+//! ```
 
 mod args;
 mod trace;
@@ -77,9 +89,8 @@ fn trace_main(call: &args::TraceArgs) -> ExitCode {
     }
 }
 
-/// Formats the one summary line printed to stdout after an ingest.
-/// Input: the parsed call and the report. Output: the line, with every
-/// count in a fixed order so scripts and tests can match it.
+/// Formats the one summary line printed to stdout after an ingest, with
+/// every count in a fixed order so scripts and tests can match it.
 fn summary(call: &IngestArgs, r: &IngestReport) -> String {
     format!(
         "ingested {} into {} index {}: {} added, {} replaced, {} unchanged, {} failed, {} chunks, {} unsupported, {} symlinks skipped, {} removed",
@@ -99,7 +110,7 @@ fn summary(call: &IngestArgs, r: &IngestReport) -> String {
 
 /// Builds the embedder the call names. `hashing:<dims>` needs nothing;
 /// a `vendor/model` row reads its key from the variable named by
-/// `--key-env`. Output: the embedder, or a message that never holds the key.
+/// `--key-env`. An error message never holds the key.
 fn embedder(call: &IngestArgs) -> Result<Box<dyn Embedder>, String> {
     let selector = match &call.embedder {
         EmbedderChoice::Hashing(dims) => return Ok(Box::new(HashingEmbedder::new(*dims))),
@@ -132,8 +143,8 @@ fn embedder(call: &IngestArgs) -> Result<Box<dyn Embedder>, String> {
 
 /// Runs one ingest: builds the embedder and checks the chunk settings
 /// before touching the store, opens the store and the named index, then
-/// ingests the folder.
-/// Output: the report, or a message for a run that could not start.
+/// ingests the folder. Fails with a message for a run that could not
+/// start.
 async fn run(call: &IngestArgs) -> Result<IngestReport, String> {
     let embedder = embedder(call)?;
     let kind = match call.kind {

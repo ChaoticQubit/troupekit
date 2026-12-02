@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Who authored a message in a conversation.
-/// Serializes in snake case: `system`, `user`, `assistant`, `tool`.
-/// The role decides which content parts a message may hold.
+///
+/// Serializes in snake case: `system`, `user`, `assistant`, `tool`. The
+/// role decides which content parts a message may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -15,8 +16,9 @@ pub enum Role {
 }
 
 /// Where image or media bytes come from.
-/// Either a URL the provider fetches or inline base64 data.
-/// Serializes with a `kind` tag of `url` or `base64`.
+///
+/// Either a URL the provider fetches or inline base64 data. Serializes with
+/// a `kind` tag of `url` or `base64`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaSource {
@@ -63,8 +65,28 @@ pub enum ContentPart {
 }
 
 /// A provider-neutral chat message: a role and one or more content parts.
-/// Build it with `new` to validate part placement, or `text` for plain text.
-/// Providers translate it to and from their own wire format.
+///
+/// Build it with [`new`](Message::new) to validate part placement, or
+/// [`text`](Message::text) for plain text. Providers translate it to and
+/// from their own wire format.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::message::{ContentPart, Message, Role};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let call = ContentPart::ToolCall {
+///     id: "call-1".into(),
+///     name: "search".into(),
+///     arguments: serde_json::json!({ "query": "rust" }),
+/// };
+/// let reply = Message::new(Role::Assistant, vec![call])?;
+/// let names: Vec<&str> = reply.tool_calls().map(|(_, name, _)| name).collect();
+/// assert_eq!(names, ["search"]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -73,8 +95,12 @@ pub struct Message {
 
 impl Message {
     /// Builds a message from a `role` and its `parts`.
-    /// Returns `CoreError::InvalidMessage` for empty parts, a tool call outside
-    /// the assistant role or a tool result outside the tool role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidMessage`] for empty parts, a tool call or
+    /// a hosted block outside the assistant role, or a tool result outside
+    /// the tool role.
     pub fn new(role: Role, parts: Vec<ContentPart>) -> Result<Self, CoreError> {
         if parts.is_empty() {
             return Err(CoreError::InvalidMessage("message has no parts".into()));
@@ -108,8 +134,8 @@ impl Message {
     }
 
     /// Builds a message of `role` holding one text part with `text`.
+    ///
     /// Text is valid for every role, so this cannot fail.
-    /// Returns the new message.
     pub fn text(role: Role, text: impl Into<String>) -> Self {
         Self {
             role,
@@ -118,8 +144,9 @@ impl Message {
     }
 
     /// Joins the message's text parts with newlines.
-    /// Images, tool calls and tool results are skipped.
-    /// Returns an empty string when there is no text part.
+    ///
+    /// Every other part is skipped. Returns an empty string when there is no
+    /// text part.
     pub fn text_content(&self) -> String {
         self.parts
             .iter()
@@ -133,7 +160,8 @@ impl Message {
 
     /// Joins the text parts after the last hosted part with no separator:
     /// the answer a model wrote once its server-side tools were done.
-    /// Equals the joined text of a message without hosted parts.
+    ///
+    /// For a message without hosted parts this joins every text part.
     /// Returns an empty string when no text follows.
     pub fn final_text(&self) -> String {
         let from = self
@@ -150,8 +178,9 @@ impl Message {
             .collect()
     }
 
-    /// Counts the hosted calls of server-side tool `name` in the message,
+    /// Counts the hosted parts of server-side tool `name` in the message,
     /// such as the web searches one reply ran.
+    ///
     /// Returns 0 for a message without hosted parts.
     pub fn hosted_calls(&self, name: &str) -> u64 {
         let n = self
@@ -163,8 +192,9 @@ impl Message {
     }
 
     /// Iterates over the message's tool calls in part order.
-    /// Yields `(id, name, arguments)` borrowed from each call;
-    /// other parts are skipped.
+    ///
+    /// Yields `(id, name, arguments)` borrowed from each call; other parts
+    /// are skipped.
     pub fn tool_calls(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
         self.parts.iter().filter_map(|p| match p {
             ContentPart::ToolCall {

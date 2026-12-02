@@ -1,7 +1,7 @@
-/// Checks the embedding width of a model loaded with embeddings on.
+/// Returns the embedding width in floats of a model loaded with embeddings
+/// on, or a message naming both widths.
 /// Each output row is read as `n_embd_out` floats, so a model whose
 /// `n_embd` differs (an output projection) is refused, as is a width of 0.
-/// Output: the width in floats, or the message naming both widths.
 pub(crate) fn embedding_width(n_embd: i32, n_embd_out: i32) -> Result<usize, String> {
     if n_embd != n_embd_out || n_embd_out <= 0 {
         return Err(format!(

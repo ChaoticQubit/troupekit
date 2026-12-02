@@ -1,7 +1,48 @@
-//! Tools for Troupekit agents: one `Tool` trait, a registry that checks
+//! Tools for Troupekit agents.
+//!
+//! The crate holds one [`Tool`] trait, a [`ToolRegistry`] that checks
 //! arguments against each tool's JSON Schema, typed tools from serde
-//! structs, an SSRF-guarded HTTP client, web fetch, web search and
-//! declarative HTTP tools. Third-party text is always fenced as untrusted.
+//! structs ([`typed_tool`]), an SSRF-guarded HTTP client, web fetch
+//! ([`web_fetch`]), web search ([`SearchToolkit`]) and declarative HTTP
+//! tools ([`http_toolkit_from_toml`]). Third-party text is always fenced as
+//! untrusted.
+//!
+//! Depend on this crate directly when you write tools for an agent or
+//! another crate. The `troupekit` facade re-exports it as
+//! `troupekit::tools`; use the facade when you also build and run agents.
+//!
+//! # Features
+//!
+//! - `reqwest` (default): adds `GuardedHttp`, the SSRF-guarded
+//!   [`Transport`] built on reqwest, and `SearchToolkit::from_toml`, which
+//!   uses it. Without it, bring your own [`Transport`].
+//!
+//! # Examples
+//!
+//! ```
+//! use serde::Deserialize;
+//! use std::sync::Arc;
+//! use troupekit_tools::{JsonSchema, ToolContext, ToolOutput, ToolRegistry, typed_tool};
+//!
+//! #[derive(Deserialize, JsonSchema)]
+//! #[schema(crate = "::troupekit_tools")]
+//! struct Args {
+//!     city: String,
+//! }
+//!
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+//! let weather = typed_tool("weather", "Forecast for a city", |a: Args, _ctx: ToolContext| async move {
+//!     Ok(ToolOutput::text(format!("Sunny in {}", a.city)))
+//! });
+//! let mut tools = ToolRegistry::new();
+//! tools.register(Arc::new(weather))?;
+//! let out = tools
+//!     .call("weather", serde_json::json!({ "city": "Oslo" }), &ToolContext::default())
+//!     .await?;
+//! assert_eq!(out.content, "Sunny in Oslo");
+//! # Ok(())
+//! # }
+//! ```
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",

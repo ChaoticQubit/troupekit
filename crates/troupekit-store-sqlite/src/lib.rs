@@ -1,7 +1,42 @@
-//! SQLite storage for Troupekit. One `SqliteStore` over one file implements
-//! `CheckpointStore`, `MemoryLog`, `BlobStore`, `JobQueue` and `UsageLedger`,
-//! so a run survives a process kill and resumes from its last saved step.
-//! `SqliteStore::vectors` opens named vector indexes in the same file.
+//! SQLite storage for Troupekit: checkpoints, memory logs, blobs, a job
+//! queue, a usage ledger and named vector indexes in one file.
+//!
+//! One [`SqliteStore`] over one file implements
+//! [`CheckpointStore`](troupekit_core::store::CheckpointStore),
+//! [`MemoryLog`](troupekit_core::store::MemoryLog),
+//! [`BlobStore`](troupekit_core::store::BlobStore),
+//! [`JobQueue`](troupekit_core::store::JobQueue) and
+//! [`UsageLedger`](troupekit_core::store::UsageLedger), so a run survives a
+//! process kill and resumes from its last saved step.
+//! [`SqliteStore::vectors`] opens named vector indexes in the same file.
+//!
+//! The `troupekit` facade re-exports [`SqliteStore`], [`SqliteStoreBuilder`]
+//! and [`Durability`] behind its default `sqlite` feature, and the vector
+//! types behind `knowledge`; depend on this crate directly to use the
+//! store without the facade. Every call runs on Tokio's blocking pool, so
+//! the store needs a Tokio runtime.
+//!
+//! # Features
+//!
+//! - `sqlcipher`: encrypts the file with SQLCipher and vendored OpenSSL,
+//!   and adds `SqliteStoreBuilder::key`.
+//! - `sqlcipher-system`: the same with the system's crypto library.
+//!
+//! # Examples
+//!
+//! ```
+//! use troupekit_core::store::BlobStore;
+//! use troupekit_store_sqlite::SqliteStore;
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = tempfile::tempdir()?;
+//! let store = SqliteStore::open(dir.path().join("troupekit.db")).await?;
+//! store.put("notes/a.txt", b"hello".to_vec()).await?;
+//! assert_eq!(store.get("notes/a.txt").await?, b"hello");
+//! # Ok(())
+//! # }
+//! ```
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
@@ -28,8 +63,9 @@ pub use troupekit_index::{HnswParams, IndexKind, Quantization};
 pub use vectors::{OpenReport, SqliteVectors, VectorSettings};
 
 /// The schema version this troupekit writes and reads up to.
-/// It equals the number of migration steps. A file at a higher version is
-/// refused, a file at a lower one is migrated on open.
+///
+/// It equals the number of migration steps. On open a file at a higher
+/// version is refused and a file at a lower one is migrated.
 pub const SCHEMA_VERSION: u32 = schema::STEPS.len() as u32;
 
 const _: () = assert!(SCHEMA_VERSION > 0);
@@ -43,15 +79,19 @@ const BUSY_TIMEOUT_MS_DEFAULT: u32 = 5_000;
 const HOLD_MS_DEFAULT: u64 = 3_600_000;
 const OPEN_RETRY_PAUSE: Duration = Duration::from_millis(20);
 
-/// How hard a commit is pushed to disk, per connection. `Full` survives
-/// power loss: every commit uses `fullfsync`, which Apple platforms need.
-/// `Normal` is faster and can lose the last commits on power loss, never on
-/// a process kill; WAL checkpoints still use `fullfsync`, so no corruption.
+/// How hard a commit is pushed to disk, per connection.
+///
+/// The default is [`Durability::Full`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Durability {
+    /// Survives power loss: every commit uses `fullfsync`, which Apple
+    /// platforms need.
     #[default]
     Full,
+    /// Faster; can lose the last commits on power loss, never on a process
+    /// kill. WAL checkpoints still use `fullfsync`, so the file does not
+    /// corrupt.
     Normal,
 }
 
@@ -105,8 +145,8 @@ impl std::fmt::Debug for SqliteStoreBuilder {
 }
 
 impl SqliteStoreBuilder {
-    /// Sets how hard commits are pushed to disk.
-    /// Input: the level. Output: the builder. Default `Durability::Full`.
+    /// Sets how hard commits are pushed to disk, [`Durability::Full`] by
+    /// default.
     pub fn durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
         self
@@ -118,23 +158,28 @@ impl SqliteStoreBuilder {
         &self.path
     }
 
-    /// Sets the time source of the job queue. Share it with the runner's io
-    /// so leases and due times agree. Input: the clock. Output: the builder.
-    /// Default `SystemClock`.
+    /// Sets the time source of the job queue, [`SystemClock`] by default.
+    ///
+    /// Share it with the runner's io so leases and due times agree.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
     }
 
-    /// Sets the largest serialized checkpoint state `save` accepts, in bytes.
-    /// Input: 1 to 1 000 000 000. Output: the builder. Default 64 MiB.
+    /// Sets the largest serialized checkpoint state `save` accepts, in
+    /// bytes, 64 MiB by default.
+    ///
+    /// Valid from 1 to 1 000 000 000; [`open`](SqliteStoreBuilder::open)
+    /// refuses other values.
     pub fn max_state_bytes(mut self, bytes: u64) -> Self {
         self.limits.state_bytes_max = bytes;
         self
     }
 
-    /// Sets the largest blob `put` accepts, in bytes.
-    /// Input: 1 to 1 000 000 000. Output: the builder. Default 64 MiB.
+    /// Sets the largest blob `put` accepts, in bytes, 64 MiB by default.
+    ///
+    /// Valid from 1 to 1 000 000 000; [`open`](SqliteStoreBuilder::open)
+    /// refuses other values.
     pub fn max_blob_bytes(mut self, bytes: u64) -> Self {
         self.limits.blob_bytes_max = bytes;
         self
@@ -149,8 +194,10 @@ impl SqliteStoreBuilder {
     }
 
     /// Sets the most serialized state bytes `history` returns in total
-    /// before it errors, so one call's memory stays bounded.
-    /// Input: at least 1. Output: the builder. Default 1 GiB.
+    /// before it errors, 1 GiB by default, so one call's memory stays
+    /// bounded.
+    ///
+    /// [`open`](SqliteStoreBuilder::open) refuses 0.
     pub fn max_history_bytes(mut self, bytes: u64) -> Self {
         self.limits.history_bytes_max = bytes;
         self
@@ -172,42 +219,63 @@ impl SqliteStoreBuilder {
         self
     }
 
-    /// Sets whether deleted rows are overwritten: SQLite `secure_delete` on
-    /// the connection and FTS5 `secure-delete` on the keyword index. A delete
-    /// is appended to the WAL, so the old text and vector stay in the files
-    /// until a checkpoint copies it back and the WAL is reset, at the latest
-    /// when the last handle closes. Cost: zeros over freed space, slower
+    /// Sets whether deleted rows are overwritten, on by default.
+    ///
+    /// On sets SQLite `secure_delete` on the connection and FTS5
+    /// `secure-delete` on the keyword index. A delete is appended to the
+    /// WAL, so the old text and vector stay in the files until a checkpoint
+    /// copies it back and the WAL is reset, at the latest when the last
+    /// handle closes. The cost is zeros written over freed space and slower
     /// deletes. The FTS5 option lives in the file: off is refused at
-    /// `vectors` once any handle turned it on. Input: on or off. Output:
-    /// the builder. Default on.
+    /// [`SqliteStore::vectors`] once any handle turned it on.
     pub fn secure_delete(mut self, on: bool) -> Self {
         self.secure_delete = on;
         self
     }
 
-    /// Sets how long a spend hold lasts, in ms. A hold counts against its
-    /// caps from `hold` until `release` or until it expires, so a process
-    /// that dies mid-call frees the room after this long. A call that runs
-    /// longer than this loses its hold and other processes can admit into
-    /// its room. Input: 1 to `i64::MAX`. Output: the builder. Default one
-    /// hour.
+    /// Sets how long a spend hold lasts, in ms, one hour by default.
+    ///
+    /// A hold counts against its caps from `hold` until `release` or until
+    /// it expires, so a process that dies mid-call frees the room after
+    /// this long. A call that runs longer than this loses its hold, and
+    /// other processes can then admit into its room. Valid from 1 to
+    /// `i64::MAX`; [`open`](SqliteStoreBuilder::open) refuses other values.
     pub fn hold_ms(mut self, ms: u64) -> Self {
         self.hold_ms = ms;
         self
     }
 
-    /// Opens the file encrypted with SQLCipher under `key`. The key is sent
-    /// first on the connection and never appears in `Debug` or an error.
-    /// Input: the key. Output: the builder. Default: no key, plain file.
+    /// Opens the file encrypted with SQLCipher under `key`; without a key
+    /// the file is plain.
+    ///
+    /// The key is sent first on the connection and never appears in
+    /// `Debug` or an error. Needs the `sqlcipher` or `sqlcipher-system`
+    /// feature.
     #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
     pub fn key(mut self, key: Secret) -> Self {
         self.key = Some(key);
         self
     }
 
-    /// Validates the settings, creates the file when missing, refuses a
-    /// foreign or newer file and migrates an older one. Needs a tokio
-    /// runtime. Output: the store, or `CoreError::Store`.
+    /// Validates the settings and opens the store, creating the file when
+    /// missing and migrating an older one.
+    ///
+    /// On Unix a file this call creates gets mode 0600. While another
+    /// connection's first setup holds the file, the open retries until the
+    /// busy timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when a setting is outside its range,
+    /// the file cannot be created or opened, the key is wrong or the file
+    /// is not a database, the file is not a troupekit store (another
+    /// application id, a version without the troupekit id, or tables
+    /// without a version), its version is above
+    /// [`SCHEMA_VERSION`], WAL mode is unavailable, or a migration fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn open(self) -> Result<SqliteStore, CoreError> {
         validate(&self.limits, self.busy_timeout_ms, self.hold_ms)?;
         let settings = self.clone();
@@ -265,10 +333,8 @@ fn validate(limits: &Limits, busy_timeout_ms: u32, hold_ms: u64) -> Result<(), C
     Ok(())
 }
 
-/// Creates the store file when it does not exist yet, so the read-write
-/// open that follows finds it on every platform. On Unix the new file is
-/// 0600. Input: the path. Output: `Ok` when it created the file or found
-/// an entry there, `CoreError::Store` when it cannot be created.
+/// Creates the store file, 0600 on Unix, when nothing is at `path` yet, so
+/// the read-write open that follows finds it on every platform.
 fn create_private(path: &Path) -> Result<(), CoreError> {
     if path.exists() {
         return Ok(());
@@ -286,7 +352,7 @@ fn create_private(path: &Path) -> Result<(), CoreError> {
 /// Opens and sets up the connection, starting over while another
 /// connection's first setup holds the file. SQLite skips the busy handler
 /// when two connections race the switch to WAL and the migration lock, so
-/// the busy timeout bounds these retries instead. Output: the connection.
+/// the busy timeout bounds these retries instead.
 fn open_retrying(settings: &SqliteStoreBuilder) -> Result<Connection, CoreError> {
     let deadline = Instant::now() + Duration::from_millis(u64::from(settings.busy_timeout_ms));
     let mut attempts: u32 = 0;
@@ -303,7 +369,6 @@ fn open_retrying(settings: &SqliteStoreBuilder) -> Result<Connection, CoreError>
 }
 
 /// Tells whether `e` is SQLite's busy or locked result, by its fixed text.
-/// Input: a store error. Output: true when another connection held the file.
 fn is_busy(e: &CoreError) -> bool {
     matches!(e, CoreError::Store(m) if m.ends_with("database is locked") || m.ends_with("database is busy"))
 }
@@ -369,7 +434,6 @@ fn wrong_key() -> CoreError {
 
 /// Maps a rusqlite error to `CoreError::Store`. The text names what failed
 /// and never holds a bound value, so state, blob bytes and keys stay out.
-/// Input: the error. Output: the store error.
 pub(crate) fn db(e: rusqlite::Error) -> CoreError {
     CoreError::Store(format!("sqlite: {e}"))
 }
@@ -391,10 +455,13 @@ struct Inner {
     vectors: Mutex<HashMap<String, Arc<vectors::IndexState>>>,
 }
 
-/// Durable Troupekit store over one SQLite file in WAL mode. Cheap to
-/// clone; clones share one connection. Every call runs on tokio's blocking
-/// pool, so it needs a tokio runtime. A caller that stops waiting does not
-/// stop the call: it runs to its commit or rollback.
+/// Durable Troupekit store over one SQLite file in WAL mode.
+///
+/// Cheap to clone; clones share one connection. Every call runs on
+/// Tokio's blocking pool, so it needs a Tokio runtime and panics outside
+/// one. A caller that stops waiting does not stop the call: it runs to its
+/// commit or rollback. Open one with [`SqliteStore::open`] or
+/// [`SqliteStore::builder`].
 #[derive(Clone)]
 pub struct SqliteStore {
     inner: Arc<Inner>,
@@ -411,8 +478,9 @@ impl std::fmt::Debug for SqliteStore {
 
 impl SqliteStore {
     /// Starts a builder for the file at `path` with every setting at its
-    /// default. Input: the file path. Output: the builder; nothing is
-    /// opened until `open`.
+    /// default.
+    ///
+    /// Nothing is opened until [`SqliteStoreBuilder::open`].
     pub fn builder(path: impl AsRef<Path>) -> SqliteStoreBuilder {
         SqliteStoreBuilder {
             path: path.as_ref().to_path_buf(),
@@ -433,9 +501,17 @@ impl SqliteStore {
         }
     }
 
-    /// Opens the file at `path` with every setting at its default.
-    /// Same as `SqliteStore::builder(path).open()`.
-    /// Output: the store, or `CoreError::Store`.
+    /// Opens the file at `path` with every setting at its default, the same
+    /// as `SqliteStore::builder(path).open()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] in the cases listed on
+    /// [`SqliteStoreBuilder::open`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn open(path: impl AsRef<Path>) -> Result<SqliteStore, CoreError> {
         Self::builder(path).open().await
     }
@@ -447,7 +523,7 @@ impl SqliteStore {
     /// Runs `f` with the locked connection on the blocking pool. A panic in
     /// `f` reaches the caller; a transaction guard open in `f` rolls back as
     /// it unwinds. A poisoned lock is taken and any open transaction is
-    /// rolled back first. Output: what `f` returns.
+    /// rolled back first.
     pub(crate) async fn call<T, F>(&self, f: F) -> Result<T, CoreError>
     where
         T: Send + 'static,
@@ -459,7 +535,6 @@ impl SqliteStore {
     /// Starts `f` on the blocking pool with the locked connection, as
     /// `call` does, at once and without waiting: the job runs to its end
     /// whether or not the handle is awaited. Needs a tokio runtime.
-    /// Output: the job's handle.
     pub(crate) fn spawn<T, F>(&self, f: F) -> tokio::task::JoinHandle<Result<T, CoreError>>
     where
         T: Send + 'static,
@@ -476,7 +551,6 @@ impl SqliteStore {
 
 /// Runs `f` on the locked connection of `inner`, on the calling thread.
 /// A poisoned lock is taken and any open transaction is rolled back first.
-/// Input: the shared state and the work. Output: what `f` returns.
 fn run_locked<T, F>(inner: &Inner, f: F) -> Result<T, CoreError>
 where
     F: FnOnce(&mut Connection) -> Result<T, CoreError>,

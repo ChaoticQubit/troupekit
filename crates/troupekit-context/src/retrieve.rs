@@ -1,3 +1,5 @@
+//! Weighted retrieval: cosine, BM25 and recency over linked scopes.
+
 use crate::embed::{Embedder, embed_checked};
 use crate::error::ContextError;
 use crate::ingest::{META_AT, META_SCOPE};
@@ -10,17 +12,23 @@ const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
 const DAY_MS: i64 = 86_400_000;
 
-/// Tuning for `retrieve`.
-/// `candidates` hits are fetched per scope, `top_k` are returned, and the
-/// three weights mix cosine, normalised BM25 and recency, where recency halves
-/// every `half_life_ms`. The default is 20, 8, 0.6, 0.3, 0.1 and 30 days.
+/// Tuning for [`retrieve`].
+///
+/// The three weights mix cosine, normalised BM25 and recency. The default is
+/// 20 candidates, top 8, weights 0.6, 0.3 and 0.1, and a 30-day half-life.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetrievalConfig {
+    /// Hits fetched per scope; must be at least `top_k`.
     pub candidates: usize,
+    /// Hits returned; must be positive.
     pub top_k: usize,
+    /// Weight of the cosine similarity; finite and non-negative.
     pub vector_weight: f32,
+    /// Weight of the normalised BM25 score; finite and non-negative.
     pub keyword_weight: f32,
+    /// Weight of the recency score; finite and non-negative.
     pub recency_weight: f32,
+    /// Time in milliseconds over which recency halves; must be positive.
     pub half_life_ms: i64,
 }
 
@@ -63,20 +71,29 @@ impl RetrievalConfig {
 }
 
 /// One retrieved chunk with its scores.
-/// `record.score` is the cosine similarity, `keyword` the BM25 score divided by
-/// the best in the candidate set, `recency` in 0.0..=1.0, and `score` the mix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
+    /// The stored chunk; its `score` is the cosine similarity.
     pub record: Scored,
+    /// The weighted mix of the three scores.
     pub score: f32,
+    /// The BM25 score divided by the best in the candidate set.
     pub keyword: f32,
+    /// The recency score, in `0.0..=1.0`.
     pub recency: f32,
 }
 
 /// Searches each of `scopes` under `base` plus its scope key and ranks the merged
 /// candidates by vector, keyword and recency score, highest first, ties by id.
-/// Returns at most `cfg.top_k` hits, or `ContextError::Invalid` for a blank query,
-/// no or a blank scope, a `base` that sets the scope key, or a bad `cfg`.
+/// Returns at most `cfg.top_k` hits.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] for a blank query, no or a blank scope,
+/// a `base` that sets the scope key, or a bad `cfg` (see
+/// [`RetrievalConfig`]); the errors of
+/// [`embed_checked`]; and
+/// [`ContextError::Core`] when the vector search fails.
 pub async fn retrieve(
     vectors: &dyn VectorStore,
     embedder: &dyn Embedder,
@@ -149,7 +166,7 @@ pub async fn retrieve(
 
 /// Scores each of `texts` against `query` with Okapi BM25 (k1 1.2, b 0.75).
 /// Document frequencies come from `texts` alone, the candidate set.
-/// Returns one non-negative score per text, in order.
+/// Gives one non-negative score per text, in order.
 fn bm25(query: &str, texts: &[&str]) -> Vec<f32> {
     let docs: Vec<Vec<String>> = texts.iter().map(|t| terms(t)).collect();
     let n = docs.len() as f32;

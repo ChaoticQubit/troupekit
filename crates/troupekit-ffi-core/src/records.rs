@@ -32,7 +32,6 @@ pub struct RunResult {
 impl RunResult {
     /// Copies a kit run outcome into a plain record: the typed output
     /// becomes JSON text and the run id its text form.
-    /// Output: the record.
     pub(crate) fn from_outcome(outcome: &troupekit_kit::RunOutcome) -> RunResult {
         RunResult {
             text: outcome.text().to_string(),
@@ -193,9 +192,8 @@ pub enum Progress {
 }
 
 impl Progress {
-    /// Copies a kit `Progress` into the neutral one.
-    /// Output: `Done` or `Pending`, or `Internal` for a kit state added
-    /// later that has no neutral form yet.
+    /// Copies a kit `Progress` into the neutral one, or fails with
+    /// `Internal` for a kit state added later that has no neutral form yet.
     pub(crate) fn from_kit(progress: troupekit_kit::Progress) -> Result<Progress, crate::FfiError> {
         match progress {
             troupekit_kit::Progress::Done(text) => Ok(Progress::Done { text }),
@@ -358,7 +356,7 @@ pub struct HostHeader {
 impl HostHeader {
     /// Builds a header from `name` and `value`. `sensitive` is set for
     /// the credential headers `authorization`, `proxy-authorization`,
-    /// `x-api-key` and `x-goog-api-key`, in any case. Output: the header.
+    /// `x-api-key` and `x-goog-api-key`, in any case.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> HostHeader {
         let name = name.into();
         let sensitive = is_secret_name(&name);
@@ -422,9 +420,8 @@ pub struct HostError {
 }
 
 impl HostError {
-    /// Builds a host error from `message`.
-    /// Input: any text; it is shown to the developer and may reach the
-    /// model for a tool error. Output: the error.
+    /// Builds a host error from `message`, any text. It is shown to the
+    /// developer and may reach the model for a tool error.
     pub fn new(message: impl Into<String>) -> HostError {
         HostError {
             message: message.into(),

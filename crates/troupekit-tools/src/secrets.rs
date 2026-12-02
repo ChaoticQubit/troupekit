@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use troupekit_core::secret::Secret;
 
 /// Looks up secrets by name when a toolkit is built.
-/// Hosts back it with their own key store; `EnvSecrets` reads the process
-/// environment. Returns `None` when the name is unknown or blank.
+///
+/// Hosts back it with their own key store; [`EnvSecrets`] reads the process
+/// environment.
 pub trait SecretSource: Send + Sync {
-    /// Returns the secret stored under `name`, if any.
+    /// Returns the secret stored under `name`, or `None` when the name is
+    /// unknown or its value blank.
     fn get(&self, name: &str) -> Option<Secret>;
 }
 
 /// Reads secrets from environment variables of the same name.
+///
 /// A missing, non-UTF-8 or blank variable counts as absent.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EnvSecrets;

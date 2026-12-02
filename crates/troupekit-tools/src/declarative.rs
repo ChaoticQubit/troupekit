@@ -59,6 +59,7 @@ impl HeaderValue {
 }
 
 /// One HTTP endpoint described in TOML and called through a transport.
+///
 /// Path placeholders are filled from arguments, the rest go to the query
 /// or a JSON body; header secrets were resolved at load time.
 struct HttpTool {
@@ -80,11 +81,41 @@ impl std::fmt::Debug for HttpTool {
     }
 }
 
-/// Loads declarative HTTP tools from TOML into a toolkit called `toolkit`:
-/// each `[[tool]]` has `name`, `description`, `method`, `url` with `{arg}`
+/// Loads declarative HTTP tools from TOML into a toolkit called `toolkit`.
+///
+/// Each `[[tool]]` has `name`, `description`, `method`, `url` with `{arg}`
 /// path placeholders, optional `headers` (values may hold `${secret:NAME}`,
-/// read from `secrets` now) and a JSON `schema`. Returns `Config` for any
-/// malformed or unsafe definition. Pass a `GuardedHttp`, never an unguarded one.
+/// read from `secrets` now) and a JSON `schema`. Pass a `GuardedHttp`,
+/// never an unguarded transport. Names and schemas are checked when the
+/// toolkit is registered with
+/// [`ToolRegistry::register_toolkit`](crate::ToolRegistry::register_toolkit).
+///
+/// # Errors
+///
+/// Returns [`ToolError::Config`] for any malformed or unsafe definition:
+/// TOML that does not parse, a bad or unclosed placeholder, a placeholder
+/// before the path or not a required schema property, a URL that is not
+/// http or https with a host, or a header secret that is unclosed, not set
+/// or blank.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_tools::{EnvSecrets, ToolError, Toolkit, Transport, http_toolkit_from_toml};
+///
+/// fn issues(http: Arc<dyn Transport>) -> Result<Toolkit, ToolError> {
+///     let text = r#"
+///         [[tool]]
+///         name = "get_issue"
+///         description = "Read one issue by id"
+///         method = "GET"
+///         url = "https://api.example.com/issues/{id}"
+///         schema = { type = "object", properties = { id = { type = "string" } }, required = ["id"] }
+///     "#;
+///     http_toolkit_from_toml("issues", text, &EnvSecrets, http)
+/// }
+/// ```
 pub fn http_toolkit_from_toml(
     toolkit: &str,
     text: &str,

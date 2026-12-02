@@ -21,9 +21,12 @@ use troupekit_providers::Price;
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::wire::AuthStyle;
 
-/// Builds an agent in steps from the host language. Every setter
-/// returns the same builder, so calls chain; nothing is checked until
-/// `build`, which consumes the settings.
+/// Builder for an agent, driven step by step from the host language.
+///
+/// Every setter returns the same builder, so calls chain; nothing is
+/// checked until [`build`](Self::build), which consumes the settings. A
+/// setter whose own input is refused breaks the builder, and `build` then
+/// returns that error.
 pub struct AgentBuilder {
     state: Mutex<State>,
     transport: Mutex<Option<Arc<dyn HostTransport>>>,
@@ -32,7 +35,6 @@ pub struct AgentBuilder {
 impl std::fmt::Debug for AgentBuilder {
     /// Writes the builder state and whether a host transport is set.
     /// Agent settings and keys are not shown.
-    /// Output: the debug text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let transport = self
@@ -83,7 +85,7 @@ impl AgentBuilder {
 
     /// Reports whether the builder still takes settings, so host code
     /// runs only for a builder that is neither built nor broken. The
-    /// lock is released before the caller runs host code. Output: the flag.
+    /// lock is released before the caller runs host code.
     fn is_open(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(*state, State::Open(_))
@@ -110,29 +112,28 @@ impl AgentBuilder {
     }
 
     /// Starts a builder for an agent named `name`: 1 to 64 lowercase
-    /// letters, digits and `-`, not starting with `-`; `build` checks it.
-    /// Output: a new builder. The name keys the agent in graphs and events.
+    /// letters, digits and `-`, not starting with `-`;
+    /// [`build`](Self::build) checks it. The name keys the agent in graphs
+    /// and events.
     pub fn new(name: String) -> Arc<Self> {
         AgentBuilder::start("name", &name, || Agent::new(name.clone()))
     }
 
     /// Starts a builder from persona TOML `text`, parsed at build.
     /// Builder settings beat the TOML; at most 1 MiB.
-    /// Output: a new builder.
     pub fn from_toml(text: String) -> Arc<Self> {
         AgentBuilder::start("from_toml", &text, || Agent::from_toml(text.clone()))
     }
 
     /// Starts a builder from the persona file at `path`, read at build.
     /// The path must have no `..`, end in `.toml` and name a file of at
-    /// most 1 MiB. Output: a new builder.
+    /// most 1 MiB.
     pub fn from_toml_file(path: String) -> Arc<Self> {
         AgentBuilder::start("from_toml_file", &path, || Agent::from_toml_file(&path))
     }
 
     /// Sets the model as `vendor/model`, resolved in the catalog at build.
     /// A host model set with `host_model` takes its place.
-    /// Output: the same builder, for chaining.
     pub fn model(self: &Arc<Self>, selector: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("model", &selector)?;
@@ -142,7 +143,6 @@ impl AgentBuilder {
 
     /// Sets the instructions, the core of the system prompt.
     /// Needed unless the persona TOML has them.
-    /// Output: the same builder, for chaining.
     pub fn instructions(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("instructions", &text)?;
@@ -152,7 +152,6 @@ impl AgentBuilder {
 
     /// Sets the name the agent introduces itself by.
     /// Defaults to the builder name.
-    /// Output: the same builder, for chaining.
     pub fn display_name(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("display_name", &text)?;
@@ -162,7 +161,6 @@ impl AgentBuilder {
 
     /// Sets the one-line role in the system prompt.
     /// Has a neutral default.
-    /// Output: the same builder, for chaining.
     pub fn role(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("role", &text)?;
@@ -172,7 +170,6 @@ impl AgentBuilder {
 
     /// Sets the goal line in the system prompt.
     /// Has a neutral default.
-    /// Output: the same builder, for chaining.
     pub fn goal(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("goal", &text)?;
@@ -182,7 +179,6 @@ impl AgentBuilder {
 
     /// Adds a host tool the model may call.
     /// Name and schema are checked at build; two tools may not share a name.
-    /// Output: the same builder, for chaining.
     pub fn tool(self: &Arc<Self>, tool: Arc<dyn HostTool>) -> Arc<Self> {
         if !self.is_open() {
             return self.clone();
@@ -193,7 +189,6 @@ impl AgentBuilder {
 
     /// Adds an eval call such as `max_words(80)`, run on every answer.
     /// A failed eval asks the model for one repair.
-    /// Output: the same builder, for chaining.
     pub fn eval(self: &Arc<Self>, call: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("eval", &call)?;
@@ -203,28 +198,25 @@ impl AgentBuilder {
 
     /// Caps the model turns of one run.
     /// Zero or a value over the engine bound is refused at build.
-    /// Output: the same builder, for chaining.
     pub fn max_turns(self: &Arc<Self>, turns: u32) -> Arc<Self> {
         self.update(|agent| Ok(agent.max_turns(turns)))
     }
 
     /// Caps the tokens of one model reply.
     /// Zero is refused at build.
-    /// Output: the same builder, for chaining.
     pub fn max_tokens(self: &Arc<Self>, tokens: u32) -> Arc<Self> {
         self.update(|agent| Ok(agent.max_tokens(tokens)))
     }
 
     /// Sets how often a transient provider failure is retried per run.
     /// At most 32; counted across resume windows.
-    /// Output: the same builder, for chaining.
     pub fn retries(self: &Arc<Self>, retries: u32) -> Arc<Self> {
         self.update(|agent| Ok(agent.retries(retries)))
     }
 
     /// Keeps checkpoints in the SQLite file at `path`, so runs survive
     /// a restart. Without it checkpoints live in memory and `start` and
-    /// `resume_for` are refused. Output: the same builder, for chaining.
+    /// `resume_for` are refused.
     pub fn sqlite(self: &Arc<Self>, path: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("sqlite", &path)?;
@@ -259,7 +251,6 @@ impl AgentBuilder {
 
     /// Sets the vendor API key. It is held as a secret and never appears
     /// in a handle, record, debug text or error.
-    /// Output: the same builder, for chaining.
     pub fn api_key(self: &Arc<Self>, key: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("api_key", &key)?;
@@ -275,7 +266,6 @@ impl AgentBuilder {
 
     /// Reads the vendor API key from environment variable `name` at build.
     /// A missing variable fails with `MissingKey` naming the variable.
-    /// Output: the same builder, for chaining.
     pub fn api_key_env(self: &Arc<Self>, name: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("api_key_env", &name)?;
@@ -285,7 +275,6 @@ impl AgentBuilder {
 
     /// Replaces the model catalog with the catalog TOML `text`.
     /// Parsed at build; a bad catalog fails with `Catalog`.
-    /// Output: the same builder, for chaining.
     pub fn catalog_toml(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("catalog_toml", &text)?;
@@ -301,14 +290,12 @@ impl AgentBuilder {
 
     /// Runs the agent on a model the host provides, such as the phone's
     /// built-in model. Free unless priced with `host_model_priced`.
-    /// Output: the same builder, for chaining.
     pub fn host_model(self: &Arc<Self>, model: Arc<dyn HostModel>) -> Arc<Self> {
         self.with_host_model(model, Price::FREE)
     }
 
     /// Runs the agent on a host model with a price per million tokens,
     /// in millionths of a US dollar, for input and output.
-    /// Output: the same builder, for chaining.
     pub fn host_model_priced(
         self: &Arc<Self>,
         model: Arc<dyn HostModel>,
@@ -338,7 +325,6 @@ impl AgentBuilder {
 
     /// Sends model and embedding HTTP calls through the host's client.
     /// Only the resolved vendor's origin is allowed; tools never use it.
-    /// Output: the same builder, for chaining.
     pub fn host_transport(self: &Arc<Self>, transport: Arc<dyn HostTransport>) -> Arc<Self> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, State::Open(_)) {
@@ -354,7 +340,6 @@ impl AgentBuilder {
     /// Refuses a law file: no run enforces explicit laws yet, so `build`
     /// returns `Unsupported`. An over-cap path is `InvalidArgument` and a
     /// path with `..` is `Config`, both checked first.
-    /// Output: the same builder, for chaining.
     pub fn laws(self: &Arc<Self>, path: String) -> Arc<Self> {
         self.update(|_| Err(refuse_law("laws", &path, true)))
     }
@@ -362,42 +347,37 @@ impl AgentBuilder {
     /// Refuses a law given as text: no run enforces explicit laws yet,
     /// so `build` returns `Unsupported`. Over-cap text is
     /// `InvalidArgument`, checked first.
-    /// Output: the same builder, for chaining.
     pub fn law(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|_| Err(refuse_law("law", &text, false)))
     }
 
     /// Turns the built-in laws on or off.
     /// On by default.
-    /// Output: the same builder, for chaining.
     pub fn auto_laws(self: &Arc<Self>, on: bool) -> Arc<Self> {
         self.update(|agent| Ok(agent.auto_laws(on)))
     }
 
     /// Turns tracing on with every category, or off. Default off.
     /// Spans go to `trace_listener`, `trace_jsonl` or the default file.
-    /// Output: the same builder, for chaining.
     pub fn tracing(self: &Arc<Self>, on: bool) -> Arc<Self> {
         self.update(|agent| Ok(agent.tracing(on)))
     }
 
     /// Turns tracing on for the named categories only, such as `tools`
     /// or `models`; an empty list turns it off. An unknown name fails
-    /// the build with `InvalidArgument`. Output: the same builder.
+    /// the build with `InvalidArgument`.
     pub fn trace(self: &Arc<Self>, categories: Vec<String>) -> Arc<Self> {
         self.update(|agent| Ok(agent.trace(trace_categories(&categories)?)))
     }
 
     /// Keeps prompt, reply and tool text in spans. Default off: spans
     /// then hold byte counts only. Keys are scrubbed either way.
-    /// Output: the same builder, for chaining.
     pub fn trace_content(self: &Arc<Self>, on: bool) -> Arc<Self> {
         self.update(|agent| Ok(agent.trace_content(on)))
     }
 
     /// Writes trace records to the new JSON Lines file `path`; an
     /// existing file is refused at build. Replaces `trace_listener`.
-    /// Output: the same builder, for chaining.
     pub fn trace_jsonl(self: &Arc<Self>, path: String) -> Arc<Self> {
         self.update(|agent| {
             check_input("trace_jsonl", &path)?;
@@ -407,7 +387,6 @@ impl AgentBuilder {
 
     /// Sends each trace record to `listener` instead of a file.
     /// Replaces `trace_jsonl`; takes effect only with tracing on.
-    /// Output: the same builder, for chaining.
     pub fn trace_listener(self: &Arc<Self>, listener: Arc<dyn TraceListener>) -> Arc<Self> {
         self.update(|agent| Ok(agent.trace_to(trace_sink(listener))))
     }
@@ -415,7 +394,6 @@ impl AgentBuilder {
     #[cfg(feature = "knowledge")]
     /// Ingests the documents of `config` at build and gives the agent a
     /// search tool. `embedder` replaces the default cloud embedder.
-    /// Output: the same builder, for chaining.
     pub fn knowledge(
         self: &Arc<Self>,
         config: KnowledgeConfig,
@@ -449,7 +427,6 @@ impl AgentBuilder {
     #[cfg(feature = "knowledge")]
     /// Gives the agent fact memory for the user and session of `config`,
     /// with the memory tools.
-    /// Output: the same builder, for chaining.
     pub fn memory(self: &Arc<Self>, config: MemoryConfig) -> Arc<Self> {
         self.update(|agent| {
             check_input("memory user", &config.user)?;
@@ -465,8 +442,19 @@ impl AgentBuilder {
     }
 
     /// Checks every setting, tool and model and returns a ready agent.
-    /// Makes no model call. Output: the agent handle, or the first
-    /// problem found with its code.
+    /// Makes no model call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem found, with its [`ErrorCode`]:
+    ///
+    /// - `InvalidArgument` when the builder was already built or a setter's
+    ///   input was over the `max_input_bytes` cap, and any other error a
+    ///   setter recorded, such as `Unsupported` for a law.
+    /// - `Config` for a host transport without a catalog model, and
+    ///   `Config`, `Persona`, `Tool`, `Catalog`, `MissingKey` or `Store` as
+    ///   [`Agent::build`](troupekit_kit::Agent::build) reports them.
+    /// - `Panic` when the build task panicked.
     pub async fn build(self: &Arc<Self>) -> Result<Arc<AgentHandle>, FfiError> {
         let agent = self.take()?;
         let built = spawn(async move { agent.build().await.map_err(FfiError::from) }).await?;
@@ -505,18 +493,27 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    /// Runs the agent on `input` to the end.
-    /// Output: the answer text, or the error with its code and run id.
+    /// Runs the agent on `input` to the end and returns the answer text.
     /// Other runs on the same handle are not affected.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `input` is over the `max_input_bytes` cap.
+    /// Otherwise the run's error with its [`ErrorCode`] and, for a run
+    /// outcome, its run id: `Failed`, `HostCallback`, `Paused`, `Retries`,
+    /// `Agent` or `Store`. `Panic` when the run's task panicked.
     pub async fn run(&self, input: String) -> Result<String, FfiError> {
         check_input("input", &input)?;
         let agent = self.agent.clone();
         spawn(async move { agent.run(input).await.map_err(FfiError::from) }).await
     }
 
-    /// Runs the agent on `input` to the end.
-    /// Output: the whole result: text, typed output as JSON text,
-    /// usage, model calls and run id.
+    /// Runs the agent on `input` to the end and returns the whole result:
+    /// text, typed output as JSON text, usage, model calls and run id.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run`](Self::run).
     pub async fn run_outcome(&self, input: String) -> Result<RunResult, FfiError> {
         check_input("input", &input)?;
         let agent = self.agent.clone();
@@ -525,9 +522,15 @@ impl AgentHandle {
         Ok(RunResult::from_outcome(&outcome))
     }
 
-    /// Starts a run on `input` with no model call and saves its first
-    /// checkpoint. Needs `sqlite`. Output: the run id text, to continue
-    /// with `resume` or `resume_for`.
+    /// Starts a run on `input` with no model call, saves its first
+    /// checkpoint and returns the run id text, to continue with
+    /// [`resume`](Self::resume) or [`resume_for`](Self::resume_for).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `input` is over the cap, `Config` when the
+    /// agent has no `sqlite` checkpoints, `Agent` when the input cannot
+    /// start a run, and `Store` when the checkpoint cannot be saved.
     pub async fn start(&self, input: String) -> Result<String, FfiError> {
         check_input("input", &input)?;
         let agent = self.agent.clone();
@@ -535,9 +538,14 @@ impl AgentHandle {
         Ok(run_id.to_string())
     }
 
-    /// Continues run `run_id` from its last checkpoint to the end.
-    /// Output: the answer text, or the error with its code.
-    /// A finished run returns its stored answer.
+    /// Continues run `run_id` from its last checkpoint to the end and
+    /// returns the answer text. A finished run returns its stored answer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `run_id` is not a run id a handle returned.
+    /// `Config` without `sqlite` checkpoints, for a run with no checkpoint
+    /// or one another agent started. Otherwise as [`run`](Self::run).
     pub async fn resume(&self, run_id: String) -> Result<String, FfiError> {
         let run_id = parse_run_id(&run_id)?;
         let agent = self.agent.clone();
@@ -545,8 +553,14 @@ impl AgentHandle {
     }
 
     /// Continues run `run_id` for about `budget_ms` milliseconds, saving
-    /// after every step. Output: `Done` with the text, or `Pending` when
-    /// time ran out; a step in flight finishes first.
+    /// after every step.
+    ///
+    /// Returns [`Progress::Done`] with the text, or [`Progress::Pending`]
+    /// when time ran out; a step in flight finishes first.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`resume`](Self::resume).
     pub async fn resume_for(&self, run_id: String, budget_ms: u64) -> Result<Progress, FfiError> {
         let run_id = parse_run_id(&run_id)?;
         let agent = self.agent.clone();
@@ -562,8 +576,14 @@ impl AgentHandle {
     }
 
     /// Starts a run on `input` and returns its event stream once the
-    /// run id is known. Output: the stream, or the setup error (input,
-    /// tools, models) with its code, as `start` reports it.
+    /// run id is known.
+    ///
+    /// # Errors
+    ///
+    /// The setup error with its code: `InvalidArgument` when `input` is
+    /// over the cap, `Agent` when the input cannot start a run, and `Store`
+    /// when the first checkpoint cannot be saved. Errors of the run itself
+    /// come from [`RunStream::result`].
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, FfiError> {
         check_input("input", &input)?;
         let agent = self.agent.clone();
@@ -581,8 +601,8 @@ impl AgentHandle {
 }
 
 /// Parses run id `text`, the hyphenated UUID form a handle returned.
-/// Output: the id, or `InvalidArgument` that does not echo the text,
-/// since a caller may pass anything there.
+/// Fails with `InvalidArgument` that does not echo the text, since a
+/// caller may pass anything there.
 pub(crate) fn parse_run_id(text: &str) -> Result<RunId, FfiError> {
     check_input("run_id", text)?;
     match serde_json::from_value::<RunId>(serde_json::Value::String(text.to_string())) {
@@ -594,9 +614,9 @@ pub(crate) fn parse_run_id(text: &str) -> Result<RunId, FfiError> {
     }
 }
 
-/// Builds the error for an explicit law, which no run enforces yet.
-/// Input: the setter name, its text or path, and whether it is a path.
-/// Output: the input check error if one fails, else `Unsupported`.
+/// Builds the error for an explicit law given to setter `what`, which no
+/// run enforces yet: the input check error if one fails, `Config` for a
+/// path with `..`, else `Unsupported`.
 pub(crate) fn refuse_law(what: &str, text: &str, is_path: bool) -> FfiError {
     if let Err(err) = check_input(what, text) {
         return err;

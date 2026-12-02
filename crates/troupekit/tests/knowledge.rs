@@ -39,10 +39,10 @@ impl Embedder for Counting {
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(word) = self.poison {
-            if texts.iter().any(|t| t.contains(word)) {
-                return Err(ContextError::Embed("model refused the batch".into()));
-            }
+        if let Some(word) = self.poison
+            && texts.iter().any(|t| t.contains(word))
+        {
+            return Err(ContextError::Embed("model refused the batch".into()));
         }
         self.inner.embed(texts).await
     }

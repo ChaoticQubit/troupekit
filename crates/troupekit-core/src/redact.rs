@@ -154,7 +154,7 @@ fn luhn(found: &str) -> bool {
             }
         })
         .sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Whether `found` is an IBAN whose check digits pass mod 97.
@@ -367,11 +367,11 @@ impl Redactor {
         let mut changed = false;
         let field = Value::String(self.marker("field"));
         for p in &self.pointers {
-            if let Some(slot) = out.pointer_mut(p) {
-                if *slot != field {
-                    *slot = field.clone();
-                    changed = true;
-                }
+            if let Some(slot) = out.pointer_mut(p)
+                && *slot != field
+            {
+                *slot = field.clone();
+                changed = true;
             }
         }
         self.walk(&mut out, &field, &mut changed);

@@ -18,8 +18,10 @@ const JSON_BYTES_PER_ITEM: usize = 256;
 const JSON_BYTES_FIXED: usize = 4_096;
 
 /// An `Embedder` backed by a vendor's embeddings endpoint.
+///
 /// OpenAI and OpenAI-compatible vendors use `POST /embeddings`, Gemini
-/// `batchEmbedContents`. Build one with `Catalog::embedder_with`.
+/// `batchEmbedContents`. Build one with
+/// [`Catalog::embedder_with`](crate::Catalog::embedder_with).
 pub struct HttpEmbedder {
     selector: String,
     model: String,

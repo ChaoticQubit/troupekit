@@ -1,3 +1,5 @@
+//! Persona sources and the layered persona loader.
+
 use crate::error::{AgentError, PersonaError};
 use crate::persona::{Persona, valid_name, valid_relative_path};
 use async_trait::async_trait;
@@ -7,16 +9,24 @@ use std::sync::Arc;
 use troupekit_trace::TraceSpec;
 
 /// A place persona files live: a folder, a database-backed virtual folder
-/// or the built-in set. `read` takes a relative path (`<name>.toml` or an
-/// `instructions_file`) and returns `None` when there is no such file.
+/// or the built-in set.
 #[async_trait]
 pub trait PersonaSource: Send + Sync {
+    /// Returns the label used in error messages, such as a folder path.
     fn label(&self) -> &str;
+
+    /// Reads relative `path` (`<name>.toml` or an `instructions_file`), or
+    /// `None` when there is no such file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Source`] when the source fails to read or
+    /// refuses the path.
     async fn read(&self, path: &str) -> Result<Option<String>, AgentError>;
 }
 
 /// Persona files in a directory on disk.
-/// Paths are checked with `valid_relative_path` before the join, so a
+/// Paths are checked with [`valid_relative_path`] before the join, so a
 /// persona can never read outside its directory.
 #[derive(Debug, Clone)]
 pub struct DirSource {
@@ -27,7 +37,6 @@ pub struct DirSource {
 impl DirSource {
     /// Builds a source over `dir`, labelled with the directory path.
     /// The directory is read only on `read`, with blocking file I/O.
-    /// Returns the source.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         Self {
@@ -59,7 +68,7 @@ impl PersonaSource for DirSource {
 }
 
 /// Persona files held in memory, keyed by relative path.
-/// Hosts use it for files loaded from a database; `builtin` uses it for
+/// Hosts use it for files loaded from a database; [`builtin`] uses it for
 /// the personas shipped with this crate.
 #[derive(Debug, Clone, Default)]
 pub struct MemorySource {
@@ -70,7 +79,6 @@ pub struct MemorySource {
 impl MemorySource {
     /// Builds a source labelled `label` holding `files` as (path, text).
     /// Paths are matched exactly.
-    /// Returns the source.
     pub fn new(
         label: impl Into<String>,
         files: impl IntoIterator<Item = (String, String)>,
@@ -118,8 +126,23 @@ pub fn builtin() -> MemorySource {
 }
 
 /// Finds personas by name across sources in lookup order, for example the
-/// goal's scoped folder, then the user's library, then `builtin()`.
+/// goal's scoped folder, then the user's library, then [`builtin`].
 /// The first source holding `<name>.toml` wins.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_agent::{PersonaLoader, builtin};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), troupekit_agent::AgentError> {
+/// let loader = PersonaLoader::new(vec![Arc::new(builtin())]);
+/// let persona = loader.load("assistant").await?;
+/// assert_eq!(persona.name, "assistant");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct PersonaLoader {
     sources: Vec<Arc<dyn PersonaSource>>,
@@ -128,14 +151,19 @@ pub struct PersonaLoader {
 impl PersonaLoader {
     /// Builds a loader that tries `sources` first to last.
     /// Put the most specific source first.
-    /// Returns the loader.
     pub fn new(sources: Vec<Arc<dyn PersonaSource>>) -> Self {
         Self { sources }
     }
 
     /// Loads and validates persona `name` from the first source that has it,
-    /// reading its `instructions_file` from the same source. Returns
-    /// `NotFound` when no source has it, or the validation error.
+    /// reading its `instructions_file` from the same source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Persona`] for an invalid name, a file that
+    /// fails validation, a name that differs from the file name, or a
+    /// missing or blank `instructions_file`; [`AgentError::Source`] when a
+    /// source fails; and [`AgentError::NotFound`] when no source has it.
     pub async fn load(&self, name: &str) -> Result<Persona, AgentError> {
         if !valid_name(name) {
             return Err(PersonaError::new(
@@ -172,8 +200,14 @@ impl PersonaLoader {
     }
 
     /// Returns the trace settings of persona `name` from the first source
-    /// that has it, `None` when the file sets no tracing. Returns
-    /// `NotFound` when no source has it, or the trace key error.
+    /// that has it, `None` when the file sets no tracing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Persona`] for an invalid name, a file that is
+    /// not valid persona TOML, or invalid trace keys; [`AgentError::Source`]
+    /// when a source fails; and
+    /// [`AgentError::NotFound`] when no source has it.
     pub async fn trace_spec(&self, name: &str) -> Result<Option<TraceSpec>, AgentError> {
         if !valid_name(name) {
             return Err(PersonaError::new(

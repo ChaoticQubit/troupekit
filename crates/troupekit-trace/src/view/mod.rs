@@ -1,6 +1,30 @@
 //! Reads trace files back and renders them for people.
-//! `read_jsonl` builds a `SpanTree` from a possibly truncated, hostile or
-//! huge JSON lines file; `render_terminal` and `render_html` show it.
+//!
+//! [`read_jsonl`] builds a [`SpanTree`] from a possibly truncated, hostile
+//! or huge JSON lines file; [`render_terminal`] and [`render_html`] show it.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::sync::Arc;
+//! use troupekit_trace::view::{TermOptions, ViewLimits, read_jsonl, render_terminal};
+//! use troupekit_trace::{MemorySink, Trace, Tracer, trace_span};
+//!
+//! let sink = Arc::new(MemorySink::default());
+//! let tracer = Tracer::builder().sink(sink.clone()).build()?;
+//! tracer.enter(|| {
+//!     let _span = trace_span!(Trace::Models, "model.call");
+//! });
+//! drop(tracer);
+//!
+//! let text = sink.lines().join("\n");
+//! let tree = read_jsonl(text.as_bytes(), ViewLimits::default())?;
+//! assert_eq!(tree.count(Trace::Models), 1);
+//! assert_eq!(tree.node(tree.roots()[0]).name(), "model.call");
+//! let page = render_terminal(&tree, &TermOptions::default());
+//! assert!(page.contains("model.call"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod html;
 mod parse;
@@ -21,10 +45,11 @@ const RECORDS_MAX_DEFAULT: u64 = 1_000_000;
 const DEPTH_MAX_DEFAULT: usize = 32;
 const BYTES_MAX_DEFAULT: u64 = 256 * 1024 * 1024;
 
-/// Bounds for reading a trace file. Defaults: lines up to 1 MiB, at most
-/// 1 000 000 records, JSON nesting at most 32 levels deep, and about
-/// 256 MiB of kept tree data (names, fields and per-node overhead).
-/// Input: `with_*` setters. Output: passed to `read_jsonl`.
+/// Bounds for [`read_jsonl`].
+///
+/// Defaults: lines up to 1 MiB, at most 1 000 000 records, JSON nesting at
+/// most 32 levels deep, and about 256 MiB of kept tree data (names, fields
+/// and per-node overhead).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ViewLimits {
@@ -46,7 +71,7 @@ impl Default for ViewLimits {
 }
 
 impl ViewLimits {
-    /// Sets the longest accepted line in bytes, at least 1.
+    /// Sets the longest accepted line in bytes; 0 counts as 1.
     pub fn with_line_bytes_max(mut self, bytes: usize) -> ViewLimits {
         self.line_bytes_max = bytes.max(1);
         self
@@ -58,14 +83,14 @@ impl ViewLimits {
         self
     }
 
-    /// Sets the memory budget of the tree in bytes, at least 1; reading
-    /// stops once the kept data passes it (`SpanTree::bytes_limit_hit`).
+    /// Sets the memory budget of the tree in bytes; 0 counts as 1. Reading
+    /// stops once the kept data passes it ([`SpanTree::bytes_limit_hit`]).
     pub fn with_bytes_max(mut self, bytes: u64) -> ViewLimits {
         self.bytes_max = bytes.max(1);
         self
     }
 
-    /// Sets the deepest accepted JSON nesting, at least 1.
+    /// Sets the deepest accepted JSON nesting; 0 counts as 1.
     pub fn with_depth_max(mut self, depth: usize) -> ViewLimits {
         self.depth_max = depth.max(1);
         self
@@ -77,6 +102,7 @@ impl ViewLimits {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ViewError {
+    /// The reader failed.
     Io(io::Error),
 }
 
@@ -102,9 +128,16 @@ impl From<io::Error> for ViewError {
     }
 }
 
-/// Reads JSON trace lines into a `SpanTree`, within `limits`.
+/// Reads JSON trace lines into a [`SpanTree`], within `limits`.
+///
 /// A bad, oversized or too-deep line is skipped and counted; an `end`
 /// with no `start` is counted; a span with no `end` is marked open.
+/// Reading stops early at the record limit or the memory budget, and the
+/// tree says so.
+///
+/// # Errors
+///
+/// Returns [`ViewError::Io`] when `reader` fails.
 pub fn read_jsonl<R: BufRead>(mut reader: R, limits: ViewLimits) -> Result<SpanTree, ViewError> {
     let mut tree = SpanTree::default();
     let mut line = Vec::new();

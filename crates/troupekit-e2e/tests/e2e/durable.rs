@@ -79,11 +79,11 @@ fn log_key(step: &str, ctx: &ToolContext) {
 #[tool]
 async fn hold(draft: String, ctx: ToolContext) -> String {
     log_key("hold", &ctx);
-    if let Ok(marker) = std::env::var(MARKER) {
-        if std::env::var(GATE).is_ok() {
-            std::fs::write(marker, draft.as_bytes()).expect("write the marker");
-            std::future::pending::<()>().await;
-        }
+    if let Ok(marker) = std::env::var(MARKER)
+        && std::env::var(GATE).is_ok()
+    {
+        std::fs::write(marker, draft.as_bytes()).expect("write the marker");
+        std::future::pending::<()>().await;
     }
     draft
 }
