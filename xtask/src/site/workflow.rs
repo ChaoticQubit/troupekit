@@ -93,6 +93,7 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
         (conc.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"), "only pull_request runs cancel each other"),
         (!text.to_lowercase().contains("python"), "the docs workflow runs no Python"),
         (steps.contains("cargo test -p xtask --locked"), "the xtask tests run"),
+        (upload > -1 && build[upload as usize..].contains("include-hidden-files: true"), "the Pages artifact keeps .well-known/"),
     ]
 }
 
@@ -151,6 +152,11 @@ mod tests {
                 "the PDF gets its cover and contents page",
                 "cover, then PDF, then the PDF check"
             ]
+        );
+        let hidden = DOCS_YML.replacen("          include-hidden-files: true\n", "", 1);
+        assert_eq!(
+            failures(&hidden),
+            vec!["the Pages artifact keeps .well-known/"]
         );
         assert!(failures("").len() > 10);
     }
