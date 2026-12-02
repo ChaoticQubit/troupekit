@@ -227,16 +227,18 @@ async fn a_stored_member_is_saved_without_the_debt_it_hands_over() {
 }
 
 /// A ledger with store holds that refuses every record while `down` is set,
-/// and every record under a key in `refused`, and logs each hold it is
-/// asked to release, so a test sees which holds a run ends. Holds behave
-/// as the SQLite store's: `record_held` ends the key's hold and counts at
-/// most once per key, and a released hold keeps what it recorded.
+/// which taking hold number `down_at_hold` sets, and every record under a
+/// key in `refused`, and logs each hold it is asked to release, so a test
+/// sees which holds a run ends. Holds behave as the SQLite store's:
+/// `record_held` ends the key's hold and counts at most once per key, and
+/// a released hold keeps what it recorded.
 #[derive(Default)]
 struct Holding {
     inner: InMemoryLedger,
     down: std::sync::atomic::AtomicBool,
     refused: std::sync::Mutex<Vec<String>>,
     next: std::sync::atomic::AtomicU64,
+    down_at_hold: std::sync::atomic::AtomicU64,
     released: std::sync::Mutex<Vec<u64>>,
     holds: std::sync::Mutex<std::collections::HashMap<u64, HeldRow>>,
 }
@@ -291,6 +293,9 @@ impl UsageLedger for Holding {
         amount: u64,
     ) -> Result<troupekit_core::store::Hold, CoreError> {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        if id == self.down_at_hold.load(Ordering::SeqCst) {
+            self.down.store(true, Ordering::SeqCst);
+        }
         let keys = caps.iter().map(|(k, _)| k.to_string()).collect();
         let row = HeldRow {
             amount,
@@ -701,10 +706,13 @@ async fn a_caller_settle_retried_after_the_write_counts_a_handed_debt_once() {
     assert_eq!(ledger.held("user:1").await.unwrap(), 100);
 }
 
-/// Three levels: member M's record under its hold X is refused, so M hands
-/// the debt to C with X; C's record is refused too, so C keeps it as
-/// handed and then hands it on to P. No run releases X, C is saved owing
-/// nothing and listing no handed id, and P's `record_held(X)` counts once.
+/// Three levels: P and C record their own calls under holds 1 and 2, then
+/// the ledger goes down as M takes hold X, number 3. M hands its refused
+/// debt to C with X; C's record is refused too, so C hands it on to P.
+/// P lists X alone as handed: C settles first on every step, so it never
+/// owes its own call and M's debt at once. No run releases X, C is saved
+/// owing nothing and listing no handed id, and P's `record_held(X)` counts
+/// once.
 #[tokio::test]
 async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
     let ledger = Arc::new(Holding::default());
@@ -750,16 +758,12 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
     )
     .await
     .unwrap();
-    ledger.refused.lock().unwrap().push("goal:1".into());
-    run.step(&p.io).await;
+    ledger.down_at_hold.store(3, Ordering::SeqCst);
+    tool_turn(&mut run, &p.io).await;
     assert!(run.owes(), "the caller keeps the refused debt");
     let handed: Vec<u64> =
         serde_json::from_value(run.checkpoint().state["handed"].clone()).unwrap();
-    assert_eq!(
-        handed.len(),
-        2,
-        "P lists C's hold and M's hold X as handed: {handed:?}"
-    );
+    assert_eq!(handed, [3], "P lists M's hold X alone as handed");
     {
         let saved = store.latest.lock().unwrap();
         assert_eq!(saved.len(), 1, "only C is stored");
@@ -770,7 +774,7 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
             "C was saved listing a passed-on hold"
         );
     }
-    ledger.refused.lock().unwrap().clear();
+    ledger.down.store(false, Ordering::SeqCst);
     step_to_end(&mut run, &p.io).await;
     assert!(!run.owes());
     assert_eq!(
