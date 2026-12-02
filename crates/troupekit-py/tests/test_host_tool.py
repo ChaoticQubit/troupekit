@@ -327,3 +327,53 @@ def test_aio_graph_cancel_stops_run(tmp_path, name):
     handle = aio.GraphHandle(graph)
     asyncio.run(cancel_mid_call(lambda: graph_calls()[name](handle, graph), writer))
     assert editor.requests == 0
+
+
+def test_aio_continue_from_cancel_stops_run(tmp_path):
+    """Cancelling an awaited aio `continue_from` stops the new run after its call.
+
+    Input: a started run continued at message 1 through `troupekit.aio`,
+    cancelled while the new run's first model call waits. Output: passes
+    when no second model call is made.
+    """
+    model = GatedModel("done")
+    native = gated_agent(model, EchoTool(), tmp_path / "runs.db").build()
+    run_id = native.start("hi")
+    handle = aio.AgentHandle(native)
+    asyncio.run(cancel_mid_call(lambda: handle.continue_from(run_id, 1, ""), model))
+    assert model.requests == 1
+
+
+def test_aio_answer_cancel_stops_run(tmp_path):
+    """Cancelling an awaited aio `answer` stops the run before its next node.
+
+    Input: a graph `writer`, approval `ok`, `editor`, then `closer`, paused
+    at `ok` and answered through `troupekit.aio`, cancelled while the
+    editor's first model call waits. Output: passes when the closer's model
+    is never called.
+    """
+    writer = GatedModel("draft")
+    writer.release.set()
+    editor = GatedModel("edited")
+    closer = GatedModel("final")
+    closer.release.set()
+    echo = EchoTool()
+    graph = (
+        troupekit.GraphBuilder("gate")
+        .agent("writer", gated_agent(writer, echo, name="writer"))
+        .approval("ok", "Ship it?")
+        .agent("editor", gated_agent(editor, echo, name="editor"))
+        .agent("closer", gated_agent(closer, echo, name="closer"))
+        .edge("writer", "ok")
+        .edge("ok", "editor")
+        .edge("editor", "closer")
+        .sqlite(str(tmp_path / "graph.db"))
+        .build()
+    )
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        graph.run("go")
+    run_id = excinfo.value.run_id
+    assert run_id
+    handle = aio.GraphHandle(graph)
+    asyncio.run(cancel_mid_call(lambda: handle.answer(run_id, "ok", "true"), editor))
+    assert closer.requests == 0
