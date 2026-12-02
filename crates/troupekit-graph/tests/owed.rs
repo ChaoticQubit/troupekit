@@ -987,7 +987,7 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
         user: period("user:1"),
         ..Limits::default()
     };
-    let store = troupekit_core::inmem::InMemCheckpoints::default();
+    let store = troupekit_core::inmem::InMemCheckpoints::with_history();
     let flow = troupekit_graph::Flow::parse("test/race.toml", ANY_LOSER).unwrap();
     let mut run = GraphRun::start(flow, Map::new(), limits, &io)
         .await
