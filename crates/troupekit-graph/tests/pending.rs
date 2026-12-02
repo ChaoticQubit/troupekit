@@ -1976,7 +1976,14 @@ async fn a_kept_agent_write_that_owes_its_own_cost_is_settled_once() {
     let each = ledger.inner.period_total("user-1").await.unwrap();
     assert!(each > 0, "the cut step recorded X and had Y refused");
     let calls = model.calls();
-    assert_eq!(calls, 2);
+    assert_eq!(
+        calls,
+        2,
+        "the cut step made the agent's second call: user-1 recorded {each}, record attempts {}, refused {:?}, finished {:?}",
+        ledger.records.load(Ordering::SeqCst),
+        ledger.refuse.lock().unwrap(),
+        gates.finished()
+    );
     let mut run = GraphRun::restore(&store, id).await.unwrap();
     run.stop(Stop::Cancelled).unwrap();
     let mut run = restart(&store, &run).await;
@@ -2110,7 +2117,16 @@ async fn dropping_a_kept_agent_write_keeps_its_debt_and_never_records_the_restor
     let (store, gates, ledger, io, id) = crash_after_owing_kept_agent(model.clone()).await;
     let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
     assert!(dropped.contains(&"g".to_string()), "{dropped:?}");
-    assert!(run.owes(), "the dropped write's Y is owed");
+    assert!(
+        run.owes(),
+        "the dropped write's Y is owed: dropped {dropped:?}, debts {:?}, owed_tries {}, steps {}, user-1 recorded {}, record attempts {}, refused {:?}",
+        run.debts(),
+        run.owed_tries(),
+        run.steps(),
+        ledger.inner.period_total("user-1").await.unwrap(),
+        ledger.records.load(Ordering::SeqCst),
+        ledger.refuse.lock().unwrap()
+    );
     let mut run = restart(&store, &run).await;
     gates.open("a");
     gates.open("b");

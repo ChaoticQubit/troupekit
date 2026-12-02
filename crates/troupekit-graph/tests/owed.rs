@@ -799,7 +799,14 @@ async fn a_parallel_node_is_not_admitted_into_room_a_refused_handed_debt_still_n
     assert_eq!(
         fan.b_model.calls(),
         0,
-        "member B was admitted into room A's refused handed debt still needs"
+        "member B was admitted into room A's refused handed debt still needs: record attempts {}, user:1 cost {}, owes {}, debts {:?}, owed_tries {}, steps {}, status {:?}",
+        fan.ledger.seen.load(Ordering::SeqCst),
+        fan.ledger.cost("user:1"),
+        run.owes(),
+        run.debts(),
+        run.owed_tries(),
+        run.steps(),
+        run.status()
     );
     assert!(
         !run.owes(),
