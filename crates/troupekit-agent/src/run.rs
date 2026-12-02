@@ -156,6 +156,21 @@ impl Clone for KeptHolds {
     }
 }
 
+/// The in-process holds of calls whose cost a caller took over with
+/// `take_owed_with_holds`, kept by that caller until it records the cost,
+/// so a concurrent run in this process still sees the spend held. A clone
+/// starts empty, so only the original releases them; dropping releases.
+#[derive(Debug, Default)]
+pub struct OwedHolds {
+    _held: Vec<budget::Reservation>,
+}
+
+impl Clone for OwedHolds {
+    fn clone(&self) -> Self {
+        OwedHolds::default()
+    }
+}
+
 impl PartialEq for KeptHolds {
     fn eq(&self, _: &Self) -> bool {
         true
@@ -437,6 +452,13 @@ impl AgentRun {
         !self.unrecorded.is_empty()
     }
 
+    /// Returns what this run owes, per key with the id of the hold that
+    /// covers it, in the order owed, for a caller that reads a saved run's
+    /// debt without taking it. Read only.
+    pub fn owed(&self) -> &[(String, Usage, Option<u64>)] {
+        &self.unrecorded
+    }
+
     /// Records the cost this run still owes and nothing else: no model or
     /// tool call. For a caller holding a run it will not step again, such
     /// as a failed graph's agent node or a run past its retry cap. A run
@@ -460,6 +482,19 @@ impl AgentRun {
         self.handed_out.clear();
         assert!(!self.owes());
         taken
+    }
+
+    /// Removes and returns everything this run owes, as `take_owed` does,
+    /// together with the in-process holds of the calls behind it, so a
+    /// caller that drops the run keeps the spend held until it records it.
+    /// Output: the entries in the order owed, and the holds.
+    pub fn take_owed_with_holds(&mut self) -> (Vec<(String, Usage, Option<u64>)>, OwedHolds) {
+        let holds = OwedHolds {
+            _held: std::mem::take(&mut self.kept.0),
+        };
+        let owed = self.take_owed();
+        assert!(self.kept.0.is_empty());
+        (owed, holds)
     }
 
     /// Removes and returns what this run owes under `keys`, per key, for

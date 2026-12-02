@@ -249,11 +249,16 @@ enum Finished {
 /// The event `seq` range one restored attempt of a step emits from, kept
 /// as a branch write of node `SEQ_NODE` before the attempt emits anything.
 /// Each attempt owns `[from, from + SEQ_STRIDE)`, so a later restore starts
-/// past every number an earlier attempt may have sent.
+/// past every number an earlier attempt may have sent. `by` is new for
+/// each restore, so two hosts that restore one step at once write
+/// different bytes and the store refuses the second with a conflict; a
+/// write from before `by` reads as `None`. Only `from` sets the ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SeqRange {
     from: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<RunId>,
 }
 
 const SEQ_NODE: &str = "#seq";
@@ -489,6 +494,8 @@ pub struct GraphRun {
     owed_taken: Vec<Slot>,
     #[serde(skip)]
     rooms: Rooms,
+    #[serde(skip)]
+    owed_guards: OwedGuards,
 }
 
 /// In-process budget room a tool handed over with debt this run's ledger
@@ -504,10 +511,93 @@ impl PartialEq for Rooms {
     }
 }
 
+/// The in-process holds of agent runs whose debt moved into `owed`, kept
+/// until `owed` is recorded. Process memory only: a checkpoint leaves
+/// them out, a clone starts empty, and runs compare equal whatever they
+/// hold.
+#[derive(Debug, Default)]
+struct OwedGuards(Vec<troupekit_agent::run::OwedHolds>);
+
+impl Clone for OwedGuards {
+    fn clone(&self) -> Self {
+        OwedGuards::default()
+    }
+}
+
+impl PartialEq for OwedGuards {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// One cost the ledger has not taken: its key, the usage, and the id of
 /// the store hold that covers it, if any, so recording it ends that hold
 /// and a repeated record never counts twice.
-type Owed = (String, Usage, Option<u64>);
+/// The longest record-once op a SQL ledger keeps, matching its `CHECK`.
+const MAX_OP_LEN: usize = 512;
+
+/// One debt the ledger has not taken: the ledger key, the usage, the id
+/// of the hold that covers it and the record-once op that names it. A
+/// checkpoint keeps it as `[key, usage, hold]`, the 0.5 shape, or with the
+/// op as a fourth element.
+#[derive(Debug, Clone, PartialEq)]
+struct Owed {
+    key: String,
+    usage: Usage,
+    hold: Option<u64>,
+    op: Option<String>,
+}
+
+impl From<(String, Usage, Option<u64>)> for Owed {
+    fn from((key, usage, hold): (String, Usage, Option<u64>)) -> Owed {
+        Owed {
+            key,
+            usage,
+            hold,
+            op: None,
+        }
+    }
+}
+
+impl Serialize for Owed {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.op {
+            None => (&self.key, &self.usage, &self.hold).serialize(s),
+            Some(op) => (&self.key, &self.usage, &self.hold, op).serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Owed {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Owed, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            WithOp(String, Usage, Option<u64>, String),
+            Plain(String, Usage, Option<u64>),
+        }
+        Ok(match Shape::deserialize(d)? {
+            Shape::WithOp(_, _, _, op) if op.is_empty() || op.len() > MAX_OP_LEN => {
+                return Err(serde::de::Error::custom(format!(
+                    "a record-once op is 1 to {MAX_OP_LEN} bytes, got {}",
+                    op.len()
+                )));
+            }
+            Shape::WithOp(key, usage, hold, op) => Owed {
+                key,
+                usage,
+                hold,
+                op: Some(op),
+            },
+            Shape::Plain(key, usage, hold) => Owed {
+                key,
+                usage,
+                hold,
+                op: None,
+            },
+        })
+    }
+}
 
 /// Whether a count is zero, such as owed settle tries or goto moves, so
 /// a checkpoint without them keeps the 0.4.0 shape. Input: the count.
@@ -593,6 +683,7 @@ impl GraphRun {
             owed: Vec::new(),
             owed_taken: Vec::new(),
             rooms: Rooms::default(),
+            owed_guards: OwedGuards::default(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -936,33 +1027,37 @@ impl GraphRun {
     }
 
     /// Returns, per branch, whether the next step's kept writes hold a
-    /// finished agent run for it that owes nothing: that run's step already
-    /// recorded what the branch's restored run still lists as owed, so
-    /// settling it again would charge the cost twice. Read only.
+    /// finished agent run for it. Only a step whose leading settle recorded
+    /// what the restored run owed is kept, so that run's debt is settled,
+    /// and settling it again would charge the cost twice; the kept run's
+    /// own new debt is read by `pending_kept_owed`. Read only.
     fn kept_settled(&self) -> Vec<bool> {
         let next = self.marks.as_ref().filter(|m| m.step == self.steps + 1);
         let out: Vec<bool> = slots(&self.branches)
             .iter()
             .map(|slot| {
                 next.and_then(|m| m.done.get(slot))
-                    .is_some_and(|f| matches!(f, Finished::Agent { run, .. } if !run.owes()))
+                    .is_some_and(|f| matches!(f, Finished::Agent { .. }))
             })
             .collect();
         assert_eq!(out.len(), self.branches.len());
         out
     }
 
-    /// Returns the kept tool results of the next step, as loaded by
-    /// `restore`, that carry spend their ledger refused and have not given
-    /// it to `owed` yet: a stopped run never applies them, so `owes` and
-    /// `settle_owed` read them here. Read only.
-    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, &Vec<Owed>)> {
+    /// Returns the kept tool results and agent runs of the next step, as
+    /// loaded by `restore`, that carry spend their ledger refused and have
+    /// not given it to `owed` yet: a stopped run never applies them, so
+    /// `owes` and `settle_owed` read them here. Read only.
+    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, Vec<Owed>)> {
         self.marks
             .iter()
             .filter(|m| m.step == self.steps + 1)
             .flat_map(|m| m.done.iter())
             .filter_map(|(slot, f)| match f {
-                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed)),
+                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed.clone())),
+                Finished::Agent { run, .. } if run.owes() => {
+                    Some((slot, run.owed().iter().cloned().map(Owed::from).collect()))
+                }
                 _ => None,
             })
             .filter(|(slot, _)| !self.owed_taken.contains(slot))
@@ -1002,6 +1097,7 @@ impl GraphRun {
         self.owed_tries = 0;
         self.owed.clear();
         self.rooms.0.clear();
+        self.owed_guards.0.clear();
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -1617,7 +1713,10 @@ impl GraphRun {
         run.reserve = Some(Reserve {
             step,
             branch,
-            range: SeqRange { from },
+            range: SeqRange {
+                from,
+                by: Some(RunId::new()),
+            },
             base,
         });
         if !done.is_empty() {
@@ -1715,32 +1814,50 @@ impl GraphRun {
 
     /// Adds to the run total what each kept result in `done` spent, before
     /// `restore_dropping_kept` drops it, so the run cap still counts a
-    /// branch that pays again, and keeps owed what a dropped tool result's
-    /// ledger refused. A tool result, or a run no live branch
+    /// branch that pays again. A tool result, or a run no live branch
     /// holds, counts whole; a branch's own agent or child run counts only
-    /// the part past the usage the live branch already carries.
+    /// the part past the usage the live branch already carries. Keeps owed
+    /// everything a dropped result owes; a kept run is its live branch's
+    /// run after one step, so whatever the live run owed before that step
+    /// was recorded by it or is in the kept run's debt, and the live run's
+    /// debt is cleared rather than recorded again.
     fn keep_dropped_usage(&mut self, done: &BTreeMap<Slot, Finished>) {
         let before = self.usage();
         let live = slots(&self.branches);
         for (slot, finished) in done {
-            let at = live.iter().position(|s| s == slot).map(|i| &self.branches[i].at);
-            let spent = match (finished, at) {
-                (Finished::Tool { usage, owed, .. }, _) => {
-                    if !self.owed_taken.contains(slot) {
+            let i = live.iter().position(|s| s == slot);
+            let taken = self.owed_taken.contains(slot);
+            let spent = match finished {
+                Finished::Tool { usage, owed, .. } => {
+                    if !taken {
                         self.owed.extend(owed.iter().cloned());
                     }
                     *usage
                 }
-                (Finished::Agent { run: kept, .. }, Some(At::Agent { run: current, .. }))
-                    if kept.run_id() == current.run_id() =>
-                {
-                    usage_past(kept.usage(), current.usage())
+                Finished::Agent { run: kept, .. } => {
+                    if !taken {
+                        self.owed
+                            .extend(kept.owed().iter().cloned().map(Owed::from));
+                    }
+                    match i.map(|i| &mut self.branches[i].at) {
+                        Some(At::Agent { run: current, .. }) if kept.run_id() == current.run_id() => {
+                            let _settled = current.take_owed();
+                            usage_past(kept.usage(), current.usage())
+                        }
+                        _ => kept.usage(),
+                    }
                 }
-                (Finished::Agent { run, .. }, _) => run.usage(),
-                (Finished::Flow { run: kept, .. }, Some(At::Flow { run: current })) if kept.run_id == current.run_id => {
-                    usage_past(kept.usage(), current.usage())
+                Finished::Flow { run: kept, .. } => {
+                    let mut kept = kept.clone();
+                    self.owed.extend(kept.take_owed(&mut OwedGuards::default(), &mut Vec::new()));
+                    match i.map(|i| &mut self.branches[i].at) {
+                        Some(At::Flow { run: current }) if kept.run_id == current.run_id => {
+                            let _settled = current.take_owed(&mut OwedGuards::default(), &mut Vec::new());
+                            usage_past(kept.usage(), current.usage())
+                        }
+                        _ => kept.usage(),
+                    }
                 }
-                (Finished::Flow { run, .. }, _) => run.usage(),
             };
             self.usage += spent;
         }
@@ -1860,11 +1977,14 @@ impl GraphRun {
                         owed.clear();
                         continue;
                     }
-                    Some(Finished::Agent { .. }) => "agent",
+                    Some(Finished::Agent { run, .. }) => {
+                        let _moved = run.take_owed();
+                        continue;
+                    }
                     Some(Finished::Flow { .. }) => "flow",
                 };
                 return Err(GraphError::Checkpoint(format!(
-                    "run {}: owed slot {slot:?} holds a kept {kind} result, not a tool result",
+                    "run {}: owed slot {slot:?} holds a kept {kind} result, not a tool or agent result",
                     self.run_id
                 )));
             }
@@ -1894,6 +2014,7 @@ impl GraphRun {
             run_id: self.run_id,
             seq: &seq,
             io: io.agent(),
+            attempt: first_seq,
         };
         if self.seq == 0 {
             em.emit(EventBody::RunStarted {
@@ -2020,7 +2141,7 @@ impl GraphRun {
     fn take_pending_kept_owed(&mut self) {
         let pending: Vec<(Slot, Vec<Owed>)> = self
             .pending_kept_owed()
-            .map(|(slot, owed)| (slot.clone(), owed.clone()))
+            .map(|(slot, owed)| (slot.clone(), owed))
             .collect();
         for (slot, owed) in pending {
             self.owed.extend(owed);
@@ -2034,11 +2155,18 @@ impl GraphRun {
     /// key took it; agent and child branches settle on their own. Stops at
     /// the first ledger failure and keeps the rest owed. Output: none.
     async fn settle_own_owed(&mut self, io: &dyn GraphIo) {
-        while let Some((key, usage, hold)) = self.owed.first().cloned() {
+        while let Some(Owed {
+            key,
+            usage,
+            hold,
+            op,
+        }) = self.owed.first().cloned()
+        {
             let ledger = io.agent().ledger();
-            let recorded = match hold {
-                Some(id) => ledger.record_held(&key, usage, id).await,
-                None => ledger.record(&key, usage).await,
+            let recorded = match (hold, op) {
+                (Some(id), _) => ledger.record_held(&key, usage, id).await,
+                (None, Some(op)) => ledger.record_once(&key, usage, &op).await,
+                (None, None) => ledger.record(&key, usage).await,
             };
             if recorded.is_err() {
                 return;
@@ -2046,42 +2174,34 @@ impl GraphRun {
             self.owed.remove(0);
         }
         self.rooms.0.clear();
+        self.owed_guards.0.clear();
     }
 
     /// Removes and returns everything this run owes: its own refused tool
     /// spend, the refused spend of its pending kept tool results, and what
     /// its agent and child flow branches owe at any depth,
-    /// per key with its hold id, for a parent that drops this run, with
-    /// the in-process room held for it. The run then owes nothing.
-    /// Output: the entries and the rooms.
-    fn take_owed(&mut self) -> (Vec<Owed>, Vec<HeldRoom>) {
+    /// per key with its hold id, for a parent that drops this run. The
+    /// in-process holds and handed rooms behind them move to `guards` and
+    /// `rooms`. The run then owes nothing. Output: the entries.
+    fn take_owed(&mut self, guards: &mut OwedGuards, rooms: &mut Vec<HeldRoom>) -> Vec<Owed> {
         self.take_pending_kept_owed();
         let mut out = std::mem::take(&mut self.owed);
-        let mut rooms = std::mem::take(&mut self.rooms.0);
+        guards.0.append(&mut self.owed_guards.0);
+        rooms.append(&mut self.rooms.0);
         for b in &mut self.branches {
-            let (owed, room) = take_branch_owed(&mut b.at);
-            out.extend(owed);
-            rooms.extend(room);
+            out.extend(take_branch_owed(&mut b.at, guards, rooms));
         }
         assert!(!self.owes(), "a run that gave up its debt owes nothing");
-        assert!(self.rooms.0.is_empty());
-        (out, rooms)
-    }
-
-    /// Takes over debt `owed` a dropped branch owed and the in-process room
-    /// held for it, so the room stays held until this run records the debt.
-    /// Input: the entries and the rooms. Output: none.
-    fn take_over_owed(&mut self, (owed, rooms): (Vec<Owed>, Vec<HeldRoom>)) {
-        self.owed.extend(owed);
-        self.rooms.0.extend(rooms);
+        assert!(self.rooms.0.is_empty() && self.owed_guards.0.is_empty());
+        out
     }
 
     /// Ends branch `i` at its node: moves what its agent or child flow run
     /// owes into this run's `owed`, so dropping the run never drops a cost
     /// the ledger has not taken, then marks the branch left.
     fn leave(&mut self, i: usize) {
-        let debt = take_branch_owed(&mut self.branches[i].at);
-        self.take_over_owed(debt);
+        let debt = take_branch_owed(&mut self.branches[i].at, &mut self.owed_guards, &mut self.rooms.0);
+        self.owed.extend(debt);
         self.branches[i].at = At::Left;
     }
 
@@ -2617,8 +2737,8 @@ impl GraphRun {
                 At::Flow { run } => self.usage += run.usage(),
                 _ => {}
             }
-            let debt = take_branch_owed(&mut b.at);
-            self.take_over_owed(debt);
+            let debt = take_branch_owed(&mut b.at, &mut self.owed_guards, &mut self.rooms.0);
+            self.owed.extend(debt);
         }
         let at = first.expect("the join has a parked branch");
         kept.insert(
@@ -3657,14 +3777,18 @@ async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStor
 }
 
 /// Removes and returns what the agent or child flow run at `at` owes, per
-/// key with its hold id, and the in-process room a child flow holds for
-/// it; other branches owe nothing. Input: the branch's place.
-/// Output: the entries and rooms, empty when nothing is owed.
-fn take_branch_owed(at: &mut At) -> (Vec<Owed>, Vec<HeldRoom>) {
+/// key with its hold id, and moves the in-process holds and handed rooms
+/// behind it to `guards` and `rooms`; other branches owe nothing. Input:
+/// the branch's place, the guards and the rooms. Output: the entries.
+fn take_branch_owed(at: &mut At, guards: &mut OwedGuards, rooms: &mut Vec<HeldRoom>) -> Vec<Owed> {
     match at {
-        At::Agent { run, .. } => (run.take_owed(), Vec::new()),
-        At::Flow { run } => run.take_owed(),
-        _ => (Vec::new(), Vec::new()),
+        At::Agent { run, .. } => {
+            let (owed, holds) = run.take_owed_with_holds();
+            guards.0.push(holds);
+            owed.into_iter().map(Owed::from).collect()
+        }
+        At::Flow { run } => run.take_owed(guards, rooms),
+        _ => Vec::new(),
     }
 }
 
@@ -3861,6 +3985,7 @@ async fn call_tool(
     ctx: ToolContext,
 ) -> (Result<Value, ToolFailure>, Usage, Vec<Owed>, Option<HeldRoom>) {
     let ToolNode { node, tool, item } = target;
+    let idem = ctx.idempotency_key.clone();
     let args = match reads(workflow, state, &node.reads, item) {
         Ok(args) => args,
         Err(message) => {
@@ -3915,7 +4040,7 @@ async fn call_tool(
     let recorded = result.as_ref().map_or(&[][..], |o| o.recorded_keys.as_slice());
     let handed = result.as_ref().map_or(&[][..], |o| o.owed.as_slice());
     let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
-    let mut due: Vec<Owed> = unrecorded
+    let mut due: Vec<(String, Usage, Option<u64>)> = unrecorded
         .filter(|_| spent != Usage::default())
         .map(|k| (k.clone(), spent, None))
         .collect();
@@ -3926,14 +4051,23 @@ async fn call_tool(
             .cloned(),
     );
     let mut refused: Vec<Owed> = Vec::new();
-    for (k, usage, hold) in due {
+    for (n, (k, usage, hold)) in due.into_iter().enumerate() {
         let ledger = io.agent().ledger();
         let recorded = match hold {
             Some(id) => ledger.record_held(&k, usage, id).await,
             None => ledger.record(&k, usage).await,
         };
         if recorded.is_err() {
-            refused.push((k, usage, hold));
+            let op = idem
+                .as_ref()
+                .filter(|_| hold.is_none())
+                .map(|i| format!("{i}@{}#{n}", em.attempt));
+            refused.push(Owed {
+                key: k,
+                usage,
+                hold,
+                op,
+            });
         }
     }
     let room = result.as_ref().ok().and_then(|o| o.room.clone()).filter(|_| !refused.is_empty());
@@ -4231,6 +4365,29 @@ mod tests {
             check_grants(2, 1);
         }
 
+        #[test]
+        fn owed_reads_both_shapes_and_refuses_a_bad_op() {
+            let usage = Usage {
+                cost_usd_micros: 700,
+                ..Usage::default()
+            };
+            let plain =
+                serde_json::to_value(Owed::from(("k".to_string(), usage, Some(3)))).unwrap();
+            assert_eq!(plain.as_array().map(Vec::len), Some(3));
+            let with_op = Owed {
+                key: "k".into(),
+                usage,
+                hold: None,
+                op: Some("r:1:0@7#0".into()),
+            };
+            let value = serde_json::to_value(&with_op).unwrap();
+            assert_eq!(serde_json::from_value::<Owed>(value).unwrap(), with_op);
+            assert_eq!(serde_json::from_value::<Owed>(plain).unwrap().op, None);
+            for op in [String::new(), "x".repeat(MAX_OP_LEN + 1)] {
+                let bad = serde_json::json!(["k", usage, null, op]);
+                assert!(serde_json::from_value::<Owed>(bad).is_err());
+            }
+        }
         #[tokio::test]
         #[should_panic(expected = "a reserved attempt emits from its range")]
         async fn reservation_off_its_range_trips() {
@@ -4238,7 +4395,10 @@ mod tests {
             run.reserve = Some(Reserve {
                 step: run.steps + 1,
                 branch: 0,
-                range: SeqRange { from: run.seq + 5 },
+                range: SeqRange {
+                    from: run.seq + 5,
+                    by: None,
+                },
                 base: run.seq,
             });
             let store = InMemCheckpoints::default();
@@ -4334,6 +4494,7 @@ mod tests {
                 run_id: run.run_id,
                 seq: &seq,
                 io: io.agent(),
+                attempt: 0,
             };
             let mut done = BTreeMap::new();
             done.insert(

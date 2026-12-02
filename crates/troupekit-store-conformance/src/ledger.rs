@@ -1,5 +1,6 @@
-//! Usage ledger cases: totals per key, racing recorders, and store holds
-//! that a record ends at most once per key, live, expired or released.
+//! Usage ledger cases: totals per key, racing recorders, record-once
+//! ops, and store holds that a record ends at most once per key, live,
+//! expired or released.
 
 use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, HOLD_MS};
 use std::sync::Arc;
@@ -54,6 +55,16 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "ledger_keeps_a_released_hold_30_days_from_its_first_release",
             needs: &[Cap::Ledger, Cap::Holds],
             body: retained_hold,
+        },
+        Case {
+            name: "ledger_records_an_op_once_per_key",
+            needs: &[Cap::Ledger],
+            body: records_once,
+        },
+        Case {
+            name: "ledger_keeps_an_op_for_thirty_days",
+            needs: &[Cap::Ledger],
+            body: keeps_ops,
         },
     ]
 }
@@ -179,6 +190,9 @@ fn retained_hold(opened: &dyn Opened) -> CaseFuture<'_> {
     })
 }
 
+/// The shortest time a ledger keeps a record-once op: 30 days.
+const OP_HORIZON_MS: i64 = 30 * 24 * 3_600_000;
+
 fn spend(micros: u64) -> Usage {
     Usage {
         input_tokens: 10,
@@ -280,6 +294,70 @@ fn eight_recorders(opened: &dyn Opened) -> CaseFuture<'_> {
         ensure!(
             total == expected,
             "racing recorders total {total}, not {expected}"
+        );
+        Ok(())
+    })
+}
+
+fn records_once(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        ok(
+            l.record_once("user:ada", spend(700), "run:1:0@7").await,
+            "record_once",
+        )?;
+        ok(
+            l.record_once("user:ada", spend(700), "run:1:0@7").await,
+            "record_once",
+        )?;
+        ok(
+            l.record_once("scope:team", spend(700), "run:1:0@7").await,
+            "record_once",
+        )?;
+        ok(
+            l.record_once("user:ada", spend(50), "run:1:0@8").await,
+            "record_once",
+        )?;
+        ensure!(
+            ok(l.period_total("user:ada").await, "period_total")? == 750,
+            "a repeated op added again on user:ada"
+        );
+        ensure!(
+            ok(l.period_total("scope:team").await, "period_total")? == 700,
+            "one op on another key was not recorded"
+        );
+        let other = ledger(opened).await?;
+        ok(
+            other.record_once("user:ada", spend(700), "run:1:0@7").await,
+            "record_once",
+        )?;
+        ensure!(
+            ok(l.period_total("user:ada").await, "period_total")? == 750,
+            "another handle recorded a kept op again"
+        );
+        Ok(())
+    })
+}
+
+fn keeps_ops(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        ok(
+            l.record_once("user:ada", spend(700), "run:1:0@7").await,
+            "record_once",
+        )?;
+        opened.advance(OP_HORIZON_MS - 1);
+        ok(
+            l.record_once("user:bea", spend(1), "run:2:0@7").await,
+            "record_once",
+        )?;
+        ok(
+            l.record_once("user:ada", spend(700), "run:1:0@7").await,
+            "record_once",
+        )?;
+        ensure!(
+            ok(l.period_total("user:ada").await, "period_total")? == 700,
+            "an op younger than 30 days was dropped and recorded again"
         );
         Ok(())
     })

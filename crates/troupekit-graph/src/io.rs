@@ -109,11 +109,13 @@ impl GraphIo for SimpleGraphIo {
 
 /// Numbers and sends the events of one graph step under the graph run id.
 /// Branches emit concurrently, so the next `seq` is an atomic seeded from
-/// the run and read back when the step ends.
+/// the run and read back when the step ends. `attempt` is the seq the
+/// step's attempt starts from, which a restore makes new for each attempt.
 pub(crate) struct Emitter<'a> {
     pub run_id: RunId,
     pub seq: &'a AtomicU64,
     pub io: &'a dyn AgentIo,
+    pub attempt: u64,
 }
 
 impl Emitter<'_> {

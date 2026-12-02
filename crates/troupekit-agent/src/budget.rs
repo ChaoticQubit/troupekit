@@ -1,7 +1,7 @@
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
@@ -74,9 +74,13 @@ pub use troupekit_core::store::UsageLedger;
 
 /// In-memory `UsageLedger` for tests and examples.
 /// It has one period that never ends; `usage` reads a key's totals.
+/// `record_once` keeps every op it took for the ledger's life.
 /// Safe to share across threads.
 #[derive(Debug, Default)]
-pub struct InMemoryLedger(Mutex<HashMap<String, Usage>>);
+pub struct InMemoryLedger(
+    Mutex<HashMap<String, Usage>>,
+    Mutex<HashSet<(String, String)>>,
+);
 
 impl InMemoryLedger {
     /// Returns the usage recorded under `key`.
@@ -109,6 +113,25 @@ impl UsageLedger for InMemoryLedger {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.add(key, usage)
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let mut ops = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        let id = (op.to_string(), key.to_string());
+        if ops.contains(&id) {
+            return Ok(());
+        }
+        self.add(key, usage)?;
+        ops.insert(id);
+        Ok(())
+    }
+}
+
+impl InMemoryLedger {
+    /// Adds `usage` to `key`'s totals, refusing a total above `i64::MAX`.
+    /// Output: `Ok`, or `CoreError::Store` naming the counter.
+    fn add(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
         let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let total = totals.get(key).copied().unwrap_or_default();
         let sum = Usage {
@@ -325,6 +348,13 @@ fn reserved(id: usize, key: &str) -> u64 {
         .get(&(id, key.to_string()))
         .copied()
         .unwrap_or(0)
+}
+
+/// Returns the in-process reservations on `key` of `ledger`: the
+/// estimates of calls admitted in this process whose cost is not recorded
+/// yet, for a ledger that keeps no holds of its own. Read only.
+pub fn reserved_in_process(ledger: &dyn UsageLedger, key: &str) -> u64 {
+    reserved(ledger_id(ledger), key)
 }
 
 /// Checks a call costing up to `estimate` against every layer of `limits`,

@@ -314,9 +314,16 @@ async fn v3_file_of_0_4_1_gets_every_0_5_table_and_keeps_its_holds() {
     assert_eq!(store.history(run).await.unwrap().len(), 3);
     assert!(store.branch_writes(run, 3).await.unwrap().is_empty());
     assert!(store.forks(run).await.unwrap().is_empty());
+    once_twice(&store, "team").await;
     drop(store);
     let tables = table_names(&path);
-    for table in ["branch_write", "run_fork", "usage_hold", "usage_hold_key"] {
+    for table in [
+        "branch_write",
+        "run_fork",
+        "usage_hold",
+        "usage_hold_key",
+        "usage_op",
+    ] {
         assert!(tables.iter().any(|t| t == table), "{table} missing: {tables:?}");
     }
     let conn = Connection::open(&path).unwrap();
@@ -401,7 +408,7 @@ async fn file_reopens_at_the_same_version() {
     let tables = table_names(&path);
     drop(SqliteStore::open(&path).await.unwrap());
     assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     assert_eq!(table_names(&path), tables);
     assert_eq!(
         tables,
@@ -425,6 +432,7 @@ async fn file_reopens_at_the_same_version() {
             "sqlite_sequence",
             "usage_hold",
             "usage_hold_key",
+            "usage_op",
             "usage_total",
             "vector_index"
         ]
@@ -603,4 +611,50 @@ async fn run_ids_written_by_0_4_still_parse() {
     let mut expected = vec![RUN_0_4.to_string(), CHILD_0_4.to_string()];
     expected.sort();
     assert_eq!(claimed, expected);
+}
+
+/// Records 700 under `key` twice with one op and 50 once with another,
+/// and checks the repeat added nothing. Input: the store and a key.
+async fn once_twice(store: &SqliteStore, key: &str) {
+    use troupekit_core::event::Usage;
+    use troupekit_core::store::UsageLedger;
+    let spend = |micros| Usage {
+        cost_usd_micros: micros,
+        ..Usage::default()
+    };
+    let before = store.period_total(key).await.unwrap();
+    store
+        .record_once(key, spend(700), "run:1:0@7")
+        .await
+        .unwrap();
+    store
+        .record_once(key, spend(700), "run:1:0@7")
+        .await
+        .unwrap();
+    store
+        .record_once(key, spend(50), "run:1:0@8")
+        .await
+        .unwrap();
+    assert_eq!(store.period_total(key).await.unwrap(), before + 750);
+}
+
+#[tokio::test]
+async fn a_repeated_op_records_once_across_a_reopen() {
+    use troupekit_core::event::Usage;
+    use troupekit_core::store::UsageLedger;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = SqliteStore::open(&path).await.unwrap();
+    once_twice(&store, "user:ada").await;
+    drop(store);
+    let store = SqliteStore::open(&path).await.unwrap();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    store
+        .record_once("user:ada", spend, "run:1:0@7")
+        .await
+        .unwrap();
+    assert_eq!(store.period_total("user:ada").await.unwrap(), 750);
 }
