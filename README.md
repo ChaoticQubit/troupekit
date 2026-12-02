@@ -127,6 +127,8 @@ Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `
 
 The Swift package needs Xcode 27 or newer (Swift tools version 6.4) and runs on iOS 16 and macOS 13 or newer.
 
+The Kotlin bindings build with Gradle 9.9.3, Android Gradle plugin 9.5.3 and Kotlin 2.5.0 against Android API 37, need JDK 17 or newer, and run on Android 8.0 (API 26) or newer.
+
 ## Status and roadmap
 
 Troupekit is at 0.4, before 1.0: the API can change between minor versions.

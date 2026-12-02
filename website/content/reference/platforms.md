@@ -26,7 +26,7 @@ Two features get their own Linux jobs, because they pull in C code. The `llama` 
 
 ## Binding jobs
 
-The bindings have their own jobs. The Swift contract tests run on macOS with Xcode 27; the Swift package needs Xcode 27 or newer (Swift tools version 6.4) and runs on iOS 16 and macOS 13 or newer. The Kotlin contract tests run on the JVM on Linux and macOS, and again on an Android emulator. A Python wheel is built and tested with pytest for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64.
+The bindings have their own jobs. The Swift contract tests run on macOS with Xcode 27; the Swift package needs Xcode 27 or newer (Swift tools version 6.4) and runs on iOS 16 and macOS 13 or newer. The Kotlin contract tests run on the JVM on Linux and macOS, and again on an Android emulator; the Kotlin bindings build with Gradle 9.9.3, Android Gradle plugin 9.5.3 and Kotlin 2.5.0 against Android API 37, need JDK 17 or newer, and run on Android 8.0 (API 26) or newer. A Python wheel is built and tested with pytest for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64.
 
 > [!NOTE]
 > CI builds for iOS and Android, and since 0.4 an app can call troupekit from Swift or Kotlin, and a script from Python. The bindings are built from source; no SPM, Maven or PyPI package is published yet.

@@ -1,11 +1,10 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "dev.troupekit.android"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 26
@@ -18,9 +17,9 @@ android {
     }
 
     sourceSets {
-        getByName("main").java.srcDirs("src/main/kotlin")
-        getByName("test").java.srcDirs("src/test/kotlin")
-        getByName("androidTest").java.srcDirs("src/androidTest/kotlin")
+        getByName("main").kotlin.directories += "src/main/kotlin"
+        getByName("test").kotlin.directories += "src/test/kotlin"
+        getByName("androidTest").kotlin.directories += "src/androidTest/kotlin"
     }
 }
 
@@ -33,6 +32,6 @@ dependencies {
     api("com.google.ai.edge.litertlm:litertlm-android:0.20.0")
     testImplementation(kotlin("test"))
     androidTestImplementation(kotlin("test"))
-    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("junit:junit:4.13.2")
 }

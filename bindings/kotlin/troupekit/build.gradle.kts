@@ -1,13 +1,12 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 val repo: File = rootDir.resolve("../..").canonicalFile
 
 android {
     namespace = "dev.troupekit"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 26
@@ -21,13 +20,13 @@ android {
     }
 
     sourceSets {
-        getByName("main").java.srcDirs("src/main/kotlin")
-        getByName("test").java.srcDirs("src/test/kotlin", "src/sharedTest/kotlin")
+        getByName("main").kotlin.directories += "src/main/kotlin"
+        getByName("test").kotlin.directories += listOf("src/test/kotlin", "src/sharedTest/kotlin")
         getByName("androidTest") {
-            java.srcDirs("src/androidTest/kotlin", "src/sharedTest/kotlin")
-            assets.srcDirs(
-                repo.resolve("crates/troupekit-ffi-core/contract"),
-                repo.resolve("crates/troupekit-py/tests/fixtures"),
+            kotlin.directories += listOf("src/androidTest/kotlin", "src/sharedTest/kotlin")
+            assets.directories += listOf(
+                repo.resolve("crates/troupekit-ffi-core/contract").path,
+                repo.resolve("crates/troupekit-py/tests/fixtures").path,
             )
         }
     }
@@ -50,5 +49,5 @@ dependencies {
     testImplementation("net.java.dev.jna:jna:5.19.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("junit:junit:4.13.2")
-    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:runner:1.7.0")
 }
