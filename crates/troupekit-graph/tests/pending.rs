@@ -2021,3 +2021,205 @@ async fn a_re_run_after_dropping_kept_makes_a_new_agent_id() {
         "the re-run agent reuses the dropped agent's id: {first:?} {again:?}"
     );
 }
+/// A ledger that refuses the next `refuse` records and, while `taken` is
+/// set, crosses every hold, as when another run of the same user holds
+/// the room.
+#[derive(Default)]
+struct RoomTaker {
+    inner: troupekit_agent::InMemoryLedger,
+    refuse: AtomicUsize,
+    taken: AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for RoomTaker {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), CoreError> {
+        let refused = self
+            .refuse
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if refused {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
+        if self.taken.load(Ordering::SeqCst) {
+            return Ok(troupekit_core::store::Hold::Crossed(0));
+        }
+        self.inner.hold(caps, amount).await
+    }
+}
+
+/// Runs `FAN` with `a` paying 700 under `user-1`: step 2's `a` keeps its
+/// write with its record refused and the run crashes while `b` waits.
+/// The restored step then pauses on `b`'s crossed hold and is saved.
+/// Output: the store, the gates, the ledger, the io, the limits and the
+/// paused run.
+async fn pause_a_restored_step_on_a_crossed_hold() -> (
+    Store,
+    GatedTool,
+    Arc<RoomTaker>,
+    SimpleGraphIo,
+    Limits,
+    GraphRun,
+) {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(RoomTaker::default());
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("a", move |_| ToolOutput::text("a1").with_usage(spend)))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        Vec::<(String, String)>::new(),
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/fan.toml", FAN).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits.clone(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.refuse.store(1, Ordering::SeqCst);
+    gates.open("a");
+    let a_kept = async {
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("a's kept write", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = a_kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        0,
+        "a's record is refused"
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    ledger.taken.store(true, Ordering::SeqCst);
+    let out = run.step_durable(&io, &store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Waiting(_)), "{out:?}");
+    assert!(
+        matches!(
+            run.status(),
+            troupekit_graph::GraphStatus::WaitingBudget { .. }
+        ),
+        "{:?}",
+        run.status()
+    );
+    assert!(
+        run.kept_writes_from() <= 2,
+        "the host keeps a's write: {}",
+        run.kept_writes_from()
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "the pause records the refused spend of a's carried write"
+    );
+    ledger.taken.store(false, Ordering::SeqCst);
+    (store, gates, ledger, io, limits, run)
+}
+
+/// A restored step that pauses on a crossed tool hold carries its kept
+/// writes: resumed from a fresh restore of the paused checkpoint, `a` is
+/// not called again and its refused 700 is recorded once, also across a
+/// second restore, which must not move the taken debt again.
+#[tokio::test]
+async fn a_crossed_hold_pause_keeps_the_restored_step_s_writes_across_a_fresh_restore() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates, ledger, io, limits, paused) =
+        pause_a_restored_step_on_a_crossed_hold().await;
+    let id = paused.run_id();
+    drop(paused);
+    drop(GraphRun::restore(&store, id).await.unwrap());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.raise_budget(limits).unwrap();
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(state["y"], json!("b"));
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept write is applied, not paid again"
+    );
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}
+
+/// The same pause resumed in process with `raise_budget` applies the
+/// carried writes too.
+#[tokio::test]
+async fn a_crossed_hold_pause_keeps_the_restored_step_s_writes_in_process() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates, ledger, io, limits, mut run) =
+        pause_a_restored_step_on_a_crossed_hold().await;
+    run.raise_budget(limits).unwrap();
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("a1"));
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept write is applied, not paid again"
+    );
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}
