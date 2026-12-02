@@ -717,6 +717,8 @@ jobs:
             target
           key: ${{ runner.os }}-full-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-full-
+      - name: release-build assertions
+        run: cargo xtask check-asserts
       - name: full suite
         env:
           TROUPEKIT_E2E_RUNS: "100"
