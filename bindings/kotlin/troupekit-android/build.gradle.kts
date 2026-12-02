@@ -33,6 +33,6 @@ dependencies {
     api("com.google.ai.edge.litertlm:litertlm-android:0.20.0")
     testImplementation(kotlin("test"))
     androidTestImplementation(kotlin("test"))
-    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("junit:junit:4.13.2")
 }
