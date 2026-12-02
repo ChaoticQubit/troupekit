@@ -30,6 +30,6 @@ kotlin {
 }
 
 dependencies {
-    implementation("androidx.test:runner:1.6.2")
+    implementation("androidx.test:runner:1.7.0")
     implementation("junit:junit:4.13.2")
 }
