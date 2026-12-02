@@ -346,6 +346,18 @@ impl Embedder for Parked {
 struct FailsFirst {
     inner: troupekit_store_sqlite::SqliteStore,
     failing: std::sync::Mutex<usize>,
+    failing_releases: std::sync::Mutex<usize>,
+}
+
+impl FailsFirst {
+    fn fail(left: &std::sync::Mutex<usize>) -> Result<(), troupekit_core::error::CoreError> {
+        let mut left = left.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -355,14 +367,13 @@ impl troupekit_agent::UsageLedger for FailsFirst {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
-        {
-            let mut left = self.failing.lock().unwrap();
-            if *left > 0 {
-                *left -= 1;
-                return Err(troupekit_core::error::CoreError::Store("disk full".into()));
-            }
-        }
+        FailsFirst::fail(&self.failing)?;
         self.inner.record(key, usage).await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), troupekit_core::error::CoreError> {
+        FailsFirst::fail(&self.failing)?;
+        self.inner.record_held(key, usage, hold).await
     }
 
     async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
@@ -374,6 +385,7 @@ impl troupekit_agent::UsageLedger for FailsFirst {
     }
 
     async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        FailsFirst::fail(&self.failing_releases)?;
         self.inner.release(id).await
     }
 
@@ -529,6 +541,7 @@ async fn an_ingest_record_that_fails_twice_is_retried_and_counted_once() {
     let ledger = Arc::new(FailsFirst {
         inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db")).await.unwrap(),
         failing: std::sync::Mutex::new(2),
+        failing_releases: std::sync::Mutex::new(0),
     });
     let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
     ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).build().await.unwrap();
@@ -542,7 +555,11 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
     let store = troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db")).hold_ms(1).open().await.unwrap();
-    let ledger = Arc::new(FailsFirst { inner: store, failing: std::sync::Mutex::new(usize::MAX) });
+    let ledger = Arc::new(FailsFirst {
+        inner: store,
+        failing: std::sync::Mutex::new(usize::MAX),
+        failing_releases: std::sync::Mutex::new(0),
+    });
     let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
     let err = build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1)).await;
     let KitError::SpendNotRecorded { owed, debt_holds, .. } = err else {
@@ -552,14 +569,53 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
     assert_eq!(owed[0].0, "user:u");
     assert_eq!(owed[0].1.cost_usd_micros, spent, "the error names what the ingest paid");
     assert_eq!(debt_holds.len(), 1);
+    assert_eq!(debt_holds[0].0, "user:u", "the debt hold names the key it keeps counted");
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let counted = ledger.period_total("user:u").await.unwrap() + ledger.held("user:u").await.unwrap();
     assert!(counted >= spent, "the debt outlives hold_ms: {counted} < {spent}");
     *ledger.failing.lock().unwrap() = 0;
-    ledger.record("user:u", owed[0].1).await.unwrap();
-    ledger.release(debt_holds[0]).await.unwrap();
+    let (key, hold) = &debt_holds[0];
+    ledger.record_held(key, owed[0].1, *hold).await.unwrap();
+    ledger.release(*hold).await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
     assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the host settled the debt");
+}
+
+/// sec-PC4-4 / rev RC4-1: a host settles an ingest's debt, its release
+/// fails, and it retries the whole settle. Each debt is recorded with
+/// `record_held` under the hold the error names for its key, so the retry
+/// adds nothing: the total is what the ingest paid, once, and nothing is
+/// left held.
+#[tokio::test]
+async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(FailsFirst {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db")).await.unwrap(),
+        failing: std::sync::Mutex::new(usize::MAX),
+        failing_releases: std::sync::Mutex::new(1),
+    });
+    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
+    let err = build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1)).await;
+    let KitError::SpendNotRecorded { owed, debt_holds, .. } = err else {
+        panic!("expected SpendNotRecorded, got {err}");
+    };
+    *ledger.failing.lock().unwrap() = 0;
+    let settle = || async {
+        for (key, hold) in &debt_holds {
+            let usage = owed.iter().find(|(k, _)| k == key).expect("a debt hold names an owed key").1;
+            ledger.record_held(key, usage, *hold).await?;
+        }
+        for (_, hold) in &debt_holds {
+            ledger.release(*hold).await?;
+        }
+        Ok::<(), troupekit_core::error::CoreError>(())
+    };
+    assert!(settle().await.is_err(), "the first release fails");
+    settle().await.unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent, "the retried settle counted the debt twice");
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "a debt hold outlived its settle");
 }
 
 #[tokio::test]

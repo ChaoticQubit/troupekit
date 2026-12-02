@@ -406,7 +406,8 @@ pub trait UsageLedger: Send + Sync {
 
     /// Holds `amount`, above zero, once under each distinct key with no
     /// expiry and no cap check, for spend already paid that `record` could
-    /// not write, so the caps keep counting it until `release(id)`.
+    /// not write, so the caps keep counting it until `record_held(key,
+    /// usage, id)` records and ends it on each key, or `release(id)`.
     /// Output: the hold id, or `None` for a ledger with no durable holds
     /// (the default).
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {

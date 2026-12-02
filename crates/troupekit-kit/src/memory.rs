@@ -160,17 +160,17 @@ impl<'a> Recorder<'a> {
 }
 
 /// Holds each owed key's cost as a debt in `ledger`, each tried `retries`
-/// more times on the kit backoff. Output: the debt hold ids, one per owed
-/// key with a cost; fewer when the ledger keeps no durable holds or a
+/// more times on the kit backoff. Output: each owed key with a cost and
+/// its debt hold id; fewer when the ledger keeps no durable holds or a
 /// debt could not be written.
-pub(crate) async fn hold_debts(ledger: &dyn UsageLedger, owed: &[(String, Usage)], retries: u32) -> Vec<u64> {
+pub(crate) async fn hold_debts(ledger: &dyn UsageLedger, owed: &[(String, Usage)], retries: u32) -> Vec<(String, u64)> {
     let mut ids = Vec::with_capacity(owed.len());
     for (key, usage) in owed.iter().filter(|(_, u)| u.cost_usd_micros > 0) {
         let mut attempt = 0;
         loop {
             match ledger.hold_debt(&[key.as_str()], usage.cost_usd_micros).await {
                 Ok(Some(id)) => {
-                    ids.push(id);
+                    ids.push((key.clone(), id));
                     break;
                 }
                 Ok(None) => return ids,
