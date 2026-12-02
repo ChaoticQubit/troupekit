@@ -52,6 +52,14 @@ impl UsageLedger for FailsOnce {
     }
 }
 
+/// A model reply that calls member tool `name` with call id `id` and the
+/// `task` argument an `AgentTool` requires; `calls` sends only `q`, which
+/// an `AgentTool` refuses, so its member would never run.
+/// Input: the call id and tool name. Output: the reply.
+fn ask_member(id: &str, name: &str) -> crate::run::Reply {
+    crate::delegate::tool_call(id, name, json!({"task": "Go"}))
+}
+
 fn goal() -> Limits {
     Limits {
         scope: Some(PeriodLimit {
@@ -84,7 +92,7 @@ async fn tool_turn(run: &mut AgentRun, io: &dyn troupekit_agent::io::AgentIo) {
 #[tokio::test]
 async fn a_member_hands_over_only_what_it_owes_on_a_shared_key() {
     let ledger = FailsOnce::new(3);
-    let mut leader = setup(vec![calls(&[("c1", "helper")]), text("done")], PRICE);
+    let mut leader = setup(vec![ask_member("c1", "helper"), text("done")], PRICE);
     leader.io.ledger = ledger.clone();
     let member_model = FakeModel::new(vec![calls(&[("m1", "nope")]), text("member answer")]);
     let mut member_io =
@@ -770,7 +778,7 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
     .unwrap();
     let mut c_tools = ToolRegistry::new();
     c_tools.register(Arc::new(inner)).unwrap();
-    let c_model = FakeModel::new(vec![calls(&[("m1", "inner")]), text("middle answer")]);
+    let c_model = FakeModel::new(vec![ask_member("m1", "inner"), text("middle answer")]);
     let mut c_io = SimpleIo::new(c_tools).with_model("fake/m", c_model, PRICE);
     c_io.ledger = ledger.clone();
     let store = Arc::new(Saves::default());
@@ -788,7 +796,7 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
         DelegateSettings::default().with_store(store.clone()),
     )
     .unwrap();
-    let mut p = setup(vec![calls(&[("c1", "helper")]), text("done")], PRICE);
+    let mut p = setup(vec![ask_member("c1", "helper"), text("done")], PRICE);
     p.io.ledger = ledger.clone();
     p.io.tools.register(Arc::new(middle)).unwrap();
     let mut run = AgentRun::new(
@@ -1627,7 +1635,7 @@ async fn a_debt_handed_through_two_members_days_late_ages_from_the_spend() {
     });
     let mut c_tools = ToolRegistry::new();
     c_tools.register(loses.clone()).unwrap();
-    let c_model = FakeModel::new(vec![calls(&[("m1", "inner")]), text("middle answer")]);
+    let c_model = FakeModel::new(vec![ask_member("m1", "inner"), text("middle answer")]);
     let mut c_io = SimpleIo::new(c_tools).with_model("fake/m", c_model, PRICE);
     c_io.ledger = ledger.clone();
     c_io.clock = clock.clone();

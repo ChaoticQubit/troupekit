@@ -24,7 +24,7 @@ fn member(name: &str, model: &str, extra: &str) -> Persona {
     Persona::parse(&format!("test/{name}.toml"), &text).unwrap()
 }
 
-fn tool_call(id: &str, name: &str, arguments: Value) -> Reply {
+pub(crate) fn tool_call(id: &str, name: &str, arguments: Value) -> Reply {
     Ok(CompletionResponse {
         message: Message::new(
             Role::Assistant,
