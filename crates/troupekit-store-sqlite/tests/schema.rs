@@ -197,6 +197,23 @@ async fn a_newer_file_is_refused_before_usage_op_is_made() {
 }
 
 #[tokio::test]
+async fn a_current_file_opens_while_another_connection_holds_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    let holder = Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let opened = SqliteStore::builder(&path).busy_timeout_ms(50).open().await;
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        opened.is_ok(),
+        "open waited on the write lock: {:?}",
+        opened.err()
+    );
+    assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
+}
+
+#[tokio::test]
 async fn failing_step_2_leaves_version_1() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.db");
