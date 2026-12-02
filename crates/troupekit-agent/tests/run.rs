@@ -2663,14 +2663,15 @@ async fn a_step_that_only_retries_the_record_saves_as_the_next_step() {
 
 /// A ledger over `InMemoryLedger` whose writes can be refused: every write
 /// while `down` is set, plain `record` while `plain_down` is set, and the
-/// `fail_once_at`-th `record_once` call, counted from 1. `record_once`
-/// keeps the inner ledger's dedupe per op and key.
+/// `fail_once_at`-th `record_once` call, counted from 1; the `hang_at`-th
+/// writes and never returns. `record_once` keeps the inner dedupe.
 #[derive(Default)]
 struct OpLedger {
     inner: InMemoryLedger,
     down: std::sync::atomic::AtomicBool,
     plain_down: std::sync::atomic::AtomicBool,
     fail_once_at: AtomicUsize,
+    hang_at: AtomicUsize,
     once_calls: AtomicUsize,
 }
 
@@ -2711,7 +2712,11 @@ impl UsageLedger for OpLedger {
         if self.down.load(Ordering::SeqCst) || call == self.fail_once_at.load(Ordering::SeqCst) {
             return Err(Self::refused());
         }
-        self.inner.record_once(key, usage, op).await
+        self.inner.record_once(key, usage, op).await?;
+        if call == self.hang_at.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
     }
 }
 
@@ -2861,5 +2866,37 @@ async fn a_partial_settle_owed_then_a_step_records_each_owed_entry_once() {
         ledger.total("goal:4"),
         100,
         "an entry left by settle_owed was taken for one it recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_step_cut_inside_its_settle_records_the_rest_once() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(
+        &persona(""),
+        ask(),
+        period_caps("goal:5", Some("u5")),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    ledger.down.store(false, Ordering::SeqCst);
+    ledger.once_calls.store(0, Ordering::SeqCst);
+    ledger.hang_at.store(2, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(200), run.step(&s.io)).await;
+    assert!(cut.is_err(), "the step was cut inside the second record");
+    let cost = run.usage().cost_usd_micros;
+    assert_eq!(ledger.total("u5"), cost, "the cut record was written");
+    let out = step_to_end(&mut run, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(ledger.total("goal:5"), cost);
+    assert_eq!(
+        ledger.total("u5"),
+        cost,
+        "an entry left by a cut step was recorded under another entry's op"
     );
 }
