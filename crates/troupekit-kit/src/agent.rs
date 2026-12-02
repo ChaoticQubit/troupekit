@@ -588,7 +588,7 @@ impl Agent {
                     .count();
                 if debt_holds.len() == paid {
                     if let Some(hold) = hold {
-                        let _ = hold.release(ledger.as_ref()).await;
+                        crate::memory::release_room(ledger.as_ref(), hold, retries).await;
                     }
                 }
                 return Err(KitError::SpendNotRecorded {
@@ -598,7 +598,7 @@ impl Agent {
                 });
             }
             if let Some(hold) = hold {
-                let _ = hold.release(ledger.as_ref()).await;
+                crate::memory::release_room(ledger.as_ref(), hold, retries).await;
             }
             attached?
         };

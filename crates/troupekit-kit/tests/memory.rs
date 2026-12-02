@@ -785,6 +785,135 @@ async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
     );
 }
 
+/// A ledger that writes every record and fails the first `releases`
+/// store releases, on a fresh SQLite file in `dir`.
+/// Output: the ledger.
+async fn release_failing(dir: &Path, releases: usize) -> Arc<FailsFirst> {
+    Arc::new(FailsFirst {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.join("ledger.db"))
+            .await
+            .unwrap(),
+        failing: std::sync::Mutex::new(0),
+        failing_releases: std::sync::Mutex::new(releases),
+    })
+}
+
+/// R5-9: a build whose release of its admission hold fails once retries
+/// it, so the user's room is free once the build returns and only the
+/// ingest's spend is recorded.
+#[tokio::test]
+async fn a_build_whose_room_release_fails_once_frees_the_room() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = release_failing(dir.path(), 1).await;
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000))
+        .retries(1)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        *ledger.failing_releases.lock().unwrap(),
+        0,
+        "the build's release met the injected failure"
+    );
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "the build's room hold outlived the build"
+    );
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+/// R5-9: a build that ends SpendNotRecorded with every paid debt held
+/// retries a failed release of its admission hold, so only the debt holds
+/// stay held once it returns.
+#[tokio::test]
+async fn a_spend_not_recorded_build_whose_room_release_fails_once_frees_the_room() {
+    use troupekit_agent::UsageLedger;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = release_failing(dir.path(), 1).await;
+    *ledger.failing.lock().unwrap() = usize::MAX;
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let err =
+        build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
+            .await;
+    let KitError::SpendNotRecorded {
+        owed, debt_holds, ..
+    } = err
+    else {
+        panic!("expected SpendNotRecorded, got {err}");
+    };
+    let paid: Vec<&(String, Usage)> = owed.iter().filter(|(_, u)| u.cost_usd_micros > 0).collect();
+    assert!(!paid.is_empty(), "the ingest paid before its record failed");
+    assert_eq!(debt_holds.len(), paid.len(), "every paid debt is held");
+    let debts: u64 = paid
+        .iter()
+        .filter(|(k, _)| k == "user:u")
+        .map(|(_, u)| u.cost_usd_micros)
+        .sum();
+    assert_eq!(
+        *ledger.failing_releases.lock().unwrap(),
+        0,
+        "the build's release met the injected failure"
+    );
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        debts,
+        "the build's room hold outlived the build"
+    );
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), 0);
+}
+
+/// R5-9 guard: a release that fails more times than the build retries
+/// leaves the build's result as it was, records nothing, traces
+/// `budget.release` with ok false and leaves the room held for the store
+/// to expire.
+#[tokio::test]
+async fn a_build_whose_room_release_keeps_failing_returns_and_traces_it() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = release_failing(dir.path(), usize::MAX).await;
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000))
+        .retries(1)
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        1_000_000,
+        "the room stays held for the store to expire"
+    );
+    let released: Vec<Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["t"] == "event" && r["name"] == "budget.release")
+        .collect();
+    assert_eq!(
+        released.len(),
+        1,
+        "one trace after the last retry: {released:?}"
+    );
+    assert_eq!(released[0]["fields"]["ok"], json!(false));
+}
+
 #[tokio::test]
 async fn two_builds_never_both_spend_one_users_room() {
     use troupekit_agent::UsageLedger;
