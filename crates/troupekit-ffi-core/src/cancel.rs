@@ -21,11 +21,12 @@ impl CancelToken {
         Arc::new(CancelToken::default())
     }
 
-    /// Sets the token and wakes the call it guards. Input: none.
-    /// Output: none; setting it again changes nothing.
+    /// Sets the token and wakes every call it guards, also one whose wait
+    /// was made but not yet polled. Input: none. Output: none; setting it
+    /// again changes nothing.
     pub fn cancel(&self) {
         self.set.store(true, Ordering::SeqCst);
-        self.wake.notify_one();
+        self.wake.notify_waiters();
     }
 
     /// Tells whether `cancel` was called. Input: none. Output: the flag.
