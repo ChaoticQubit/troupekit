@@ -492,6 +492,48 @@ async fn a_live_member_hands_its_kept_hold_over_with_its_debt() {
     assert_eq!(r.ledger.cost("user:1"), out.usage.cost_usd_micros);
 }
 
+/// A member hands `user:1` over with its hold and its caller never records
+/// it. Called again, the restored member records the handed entry under
+/// that hold before it steps, so the hold stops taking the call's room
+/// share; the caller's later `record_held` and a rerun add nothing.
+#[tokio::test]
+async fn a_restored_member_records_what_it_handed_before_it_steps() {
+    let mut r = Restored::live();
+    r.ledger.refused.lock().unwrap().push("user:1".into());
+    let first = r.call(&["goal:1", "user:1"]).await;
+    r.member = member_of(&first);
+    assert_eq!(first.owed, [("user:1".to_string(), first.usage, Some(1))]);
+    let share = r.ledger.held("user:1").await.unwrap();
+    assert!(share > 0, "the handed debt lost its hold");
+    assert_eq!(r.ledger.cost("user:1"), 0);
+    r.ledger.refused.lock().unwrap().clear();
+    let again = r.call(&["goal:1", "user:1"]).await;
+    assert_eq!(
+        r.ledger.cost("user:1"),
+        first.usage.cost_usd_micros,
+        "the restored member did not record what it handed over"
+    );
+    assert_eq!(
+        r.ledger.held("user:1").await.unwrap(),
+        0,
+        "the handed hold still takes its room share of {share}"
+    );
+    assert_eq!(again.owed, [("user:1".to_string(), first.usage, Some(1))]);
+    for (key, usage, id) in &again.owed {
+        r.ledger
+            .record_held(key, *usage, id.unwrap())
+            .await
+            .unwrap();
+    }
+    r.call(&["goal:1", "user:1"]).await;
+    assert_eq!(
+        r.ledger.cost("user:1"),
+        first.usage.cost_usd_micros,
+        "the handed debt was counted twice"
+    );
+    assert!(r.ledger.released().is_empty());
+}
+
 /// A live member owes `goal:1` and `user:1` under its one hold and hands
 /// over `user:1` only. The hold is marked handed in the saved member, so
 /// neither this call nor the later one that hands `goal:1` over ends it.
