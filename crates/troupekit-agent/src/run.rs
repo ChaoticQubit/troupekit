@@ -170,8 +170,10 @@ const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
 
 /// One cost this run owes: the ledger key, the usage, the id of the hold
 /// that covers it, the clock time in ms it was spent (`None` for an entry
-/// a 0.4 checkpoint saved without one) and the record-once `op` that
-/// `stamp_ops` gives it at a step start. Saved as an array without `op`.
+/// a 0.4 checkpoint saved without one) and the `slot` that `stamp_ops`
+/// gives it at a step start: that step and the entry's index in the list
+/// saved there, which names a hold-less entry's record-once op. Saved as
+/// an array without `slot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "OwedSaved", into = "OwedSaved")]
 struct Owed {
@@ -179,7 +181,20 @@ struct Owed {
     usage: Usage,
     hold: Option<u64>,
     at_ms: Option<i64>,
-    op: Option<String>,
+    slot: Option<(u64, usize)>,
+}
+
+/// How many entries of the owed list saved at step `.0` this run has
+/// recorded since, in memory only: a step cut inside its settle leaves
+/// the run at that step, and the entries left keep their index in the
+/// saved list. Two runs compare equal whatever it holds.
+#[derive(Debug, Clone, Copy, Default)]
+struct Taken(Option<(u64, usize)>);
+
+impl PartialEq for Taken {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl PartialEq for Owed {
@@ -226,7 +241,7 @@ impl From<OwedSaved> for Owed {
             usage,
             hold,
             at_ms,
-            op: None,
+            slot: None,
         }
     }
 }
@@ -333,6 +348,8 @@ pub struct AgentRun {
     passed: Vec<u64>,
     #[serde(skip)]
     kept: KeptHolds,
+    #[serde(skip)]
+    taken: Taken,
     #[serde(skip)]
     last_embed: EmbedMemo,
 }
@@ -580,6 +597,7 @@ impl AgentRun {
             handed_out: Vec::new(),
             passed: Vec::new(),
             kept: KeptHolds::default(),
+            taken: Taken::default(),
             last_embed: EmbedMemo::default(),
         })
     }
@@ -608,6 +626,7 @@ impl AgentRun {
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
         child.unrecorded_rows.clear();
+        child.taken = Taken::default();
         child.replies = 0;
         child.handed.clear();
         child.handed_out.clear();
@@ -795,19 +814,29 @@ impl AgentRun {
         self.settle(io).await
     }
 
-    /// Gives each hold-less entry owed at this step start its op `op_at`
-    /// of the steps and list a resume of the step's checkpoint loads, so a
-    /// settle that a lost save repeats counts once. An entry billed later
-    /// in the step has none and records plainly. Output: none.
+    /// Gives each entry owed at this step start its slot: the steps and
+    /// its index in the list a resume of the step's checkpoint loads, so a
+    /// hold-less entry's op `op_at` counts once when a lost save repeats the
+    /// settle. Entries a settle cut at these same steps already took keep
+    /// their place, so the rest keep their index. An entry billed later in
+    /// the step has none and records plainly. Output: none.
     fn stamp_ops(&mut self) {
-        let (run_id, steps) = (self.run_id, self.steps);
+        let steps = self.steps;
+        let base = self.taken_at(steps);
         for (i, o) in self.unrecorded.iter_mut().enumerate() {
-            o.op = o.hold.is_none().then(|| op_at(run_id, steps, i));
+            o.slot = Some((steps, base + i));
         }
-        assert!(self
-            .unrecorded
-            .iter()
-            .all(|o| o.hold.is_some() != o.op.is_some()));
+        assert!(self.unrecorded.iter().all(|o| o.slot.is_some()));
+    }
+
+    /// Returns how many entries of the list saved at step `steps` this
+    /// run recorded since, 0 when it took none or the run moved past it.
+    /// Output: the count.
+    fn taken_at(&self, steps: u64) -> usize {
+        match self.taken.0 {
+            Some((at, taken)) if at == steps => taken,
+            _ => 0,
+        }
     }
 
     /// Returns what this run owes, as `owed` does, as entries carrying the
@@ -824,7 +853,11 @@ impl AgentRun {
                 let e = OwedEntry::new(o.key.clone(), o.usage, o.hold, o.at_ms);
                 match o.hold {
                     None => e
-                        .with_op(op_at(self.run_id, self.steps, i))
+                        .with_op(op_at(
+                            self.run_id,
+                            self.steps,
+                            self.taken_at(self.steps) + i,
+                        ))
                         .expect("an op built from a run id and step fits 512 characters"),
                     Some(_) => e,
                 }
@@ -948,7 +981,7 @@ impl AgentRun {
             usage: e.usage,
             hold: e.hold,
             at_ms: e.spent_at_ms,
-            op: None,
+            slot: None,
         });
         self.unrecorded.splice(0..0, back);
         self.handed.append(&mut self.passed);
@@ -1062,7 +1095,7 @@ impl AgentRun {
                 usage: e.usage,
                 hold: e.hold,
                 at_ms: Some(spent),
-                op: None,
+                slot: None,
             });
             if let Some(id) = e.hold.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
@@ -1649,12 +1682,18 @@ impl AgentRun {
         self.prune_handed();
         let turn = budget::settling(&self.kept.0).await;
         while let Some(o) = self.unrecorded.first().cloned() {
-            match (o.hold, &o.op) {
+            match (o.hold, o.slot) {
                 (Some(id), _) => io.ledger().record_held(&o.key, o.usage, id).await?,
-                (None, Some(op)) => io.ledger().record_once(&o.key, o.usage, op).await?,
+                (None, Some((at, index))) => {
+                    let op = op_at(self.run_id, at, index);
+                    io.ledger().record_once(&o.key, o.usage, &op).await?
+                }
                 (None, None) => io.ledger().record(&o.key, o.usage).await?,
             }
             self.unrecorded.remove(0);
+            if let Some((at, index)) = o.slot {
+                self.taken = Taken(Some((at, index + 1)));
+            }
             self.prune_handed();
         }
         assert!(self.unrecorded.is_empty() && self.handed.is_empty());
@@ -2164,7 +2203,7 @@ impl AgentRun {
                     usage,
                     hold,
                     at_ms,
-                    op: None,
+                    slot: None,
                 }),
         );
         self.kept.0.extend(held);
@@ -2269,7 +2308,7 @@ impl AgentRun {
                 usage: out.usage,
                 hold,
                 at_ms: Some(*done_ms),
-                op: None,
+                slot: None,
             }));
             self.take_room(out.room.as_ref());
             self.take_over(&out.owed, &keys, *done_ms);
