@@ -7,14 +7,18 @@ use tokio::sync::Notify;
 use troupekit::agent::{AgentRun, Limits, PeriodLimit};
 use troupekit::core::clock::FixedClock;
 use troupekit::core::error::{CoreError, ProviderError};
+use troupekit::core::event::Usage;
 use troupekit::core::ids::RunId;
 use troupekit::core::inmem::InMemCheckpoints;
+use troupekit::core::message::{ContentPart, Message, Role};
 use troupekit::core::store::{
     BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, UsageLedger,
 };
 use troupekit::graph::testing::text_reply;
 use troupekit::host::InMemQueue;
-use troupekit::providers::{CompletionRequest, CompletionResponse, Delta, Model, Price};
+use troupekit::providers::{
+    CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason,
+};
 use troupekit::{Agent, KitError, Progress, Storage};
 use troupekit_kit::TeamMode;
 
@@ -91,24 +95,33 @@ impl Model for Gated {
     }
 }
 
-/// An in-memory store that keeps the id of the first run saved, so a
-/// test learns a team run's id while it runs.
+/// An in-memory store that keeps the ids of the runs saved, in the order
+/// first saved, so a test learns a team run's and its members' ids.
 #[derive(Default)]
 struct Seen {
     inner: InMemCheckpoints,
-    first: Mutex<Option<RunId>>,
+    ids: Mutex<Vec<RunId>>,
 }
 
 impl Seen {
     fn first(&self) -> RunId {
-        self.first.lock().unwrap().expect("a run was saved")
+        self.nth(0).expect("a run was saved")
+    }
+
+    fn nth(&self, n: usize) -> Option<RunId> {
+        self.ids.lock().unwrap().get(n).copied()
     }
 }
 
 #[async_trait]
 impl CheckpointStore for Seen {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
-        self.first.lock().unwrap().get_or_insert(cp.run_id);
+        {
+            let mut ids = self.ids.lock().unwrap();
+            if !ids.contains(&cp.run_id) {
+                ids.push(cp.run_id);
+            }
+        }
         self.inner.save(cp).await
     }
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
@@ -192,6 +205,18 @@ impl Shared {
     /// Returns a route team over this store and queue: its leader `lead`
     /// sends every task to the one member `a`.
     fn team(&self, lead: Arc<Gated>, member: Arc<Gated>) -> Agent {
+        self.crew(lead, member, TeamMode::Route, self.queue.clone())
+    }
+
+    /// Returns a team over this store and `queue` in `mode`: its leader on
+    /// `lead` and the one member `a` on `member`.
+    fn crew(
+        &self,
+        lead: Arc<dyn Model>,
+        member: Arc<Gated>,
+        mode: TeamMode,
+        queue: Arc<dyn JobQueue>,
+    ) -> Agent {
         let a = Agent::new("a")
             .instructions("Answer the task.")
             .role("A researcher.")
@@ -199,8 +224,23 @@ impl Shared {
             .model("fake/m")
             .model_client(member)
             .price(PRICE);
-        self.agent("lead", lead, self.queue.clone())
-            .members([a], TeamMode::Route)
+        Agent::new("lead")
+            .instructions("Answer.")
+            .model("fake/m")
+            .model_client(lead)
+            .price(PRICE)
+            .retries(0)
+            .limits(Limits {
+                user: Some(PeriodLimit {
+                    key: "user-1".into(),
+                    max_usd_micros: 1_000_000,
+                }),
+                ..Default::default()
+            })
+            .ledger(self.ledger.clone())
+            .checkpoints(Storage::custom_with_queue(self.store.clone(), queue))
+            .lease_ms(LEASE_MS)
+            .members([a], mode)
     }
 
     /// Waits until run `id` has no job, as once its lease ended.
@@ -220,6 +260,60 @@ impl Shared {
 
     async fn spent(&self) -> u64 {
         self.ledger.period_total("user-1").await.unwrap()
+    }
+}
+
+/// A leader model that hands the task to member `a` with
+/// `delegate_work`, then answers with the member's reply. Counts calls.
+#[derive(Default)]
+struct Manager {
+    calls: AtomicUsize,
+}
+
+impl Manager {
+    fn calls(&self) -> u64 {
+        u64::try_from(self.calls.load(Ordering::SeqCst)).unwrap()
+    }
+}
+
+#[async_trait]
+impl Model for Manager {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("managed", 10);
+        }
+        let call = ContentPart::ToolCall {
+            id: "c1".into(),
+            name: "delegate_work".into(),
+            arguments: serde_json::json!({"coworker": "a", "task": "find it"}),
+        };
+        Ok(CompletionResponse {
+            message: Message::new(Role::Assistant, vec![call]).unwrap(),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            },
+            stop: StopReason::ToolUse,
+        })
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
     }
 }
 
@@ -458,4 +552,76 @@ async fn a_team_run_keeps_its_lease_past_its_length() {
     assert_eq!(outcome.usage().cost_usd_micros, CALL_COST * calls);
     assert_eq!(shared.spent().await, CALL_COST * calls);
     assert_eq!(shared.queue.job(id), None);
+}
+
+/// A team run whose lease is lost while a member's model call runs never
+/// saves the member's step: the member's save is refused as the team's
+/// is, the run ends as lost, and every call is in the ledger once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_step_of_a_lost_team_run_is_not_saved() {
+    let shared = Shared::new();
+    let (lead, member) = (Arc::new(Manager::default()), Gated::new("found", true));
+    let flaky = Arc::new(Flaky {
+        inner: shared.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let built = shared
+        .crew(
+            lead.clone(),
+            member.clone(),
+            TeamMode::Coordinate,
+            flaky.clone(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let kit = built.clone();
+    let running = tokio::spawn(async move { kit.run_with("find it").await });
+    member.entered().await;
+    let id = shared.store.first();
+    let member_run = shared.store.nth(1).expect("the member saved its start");
+    flaky.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(lease_wait()).await;
+    member.open.notify_one();
+    let ran = running.await.unwrap();
+    assert!(
+        matches!(&ran, Err(KitError::LeaseLost { run_id, .. }) if *run_id == id),
+        "{ran:?}"
+    );
+    let saved = shared.store.latest(member_run).await.unwrap().unwrap();
+    assert_eq!(saved.step, 0, "a lost team run saved its member's step");
+    assert_eq!(member.calls(), 1);
+    assert_eq!(
+        shared.spent().await,
+        CALL_COST * (lead.calls() + member.calls())
+    );
+}
+
+/// A team run another holder leases is refused to `resume`, naming the
+/// run and that another worker holds it, and runs no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_run_another_holder_leases_is_refused() {
+    let shared = Shared::new();
+    let (lead, member) = (route(), Gated::new("found", false));
+    let built = shared
+        .team(lead.clone(), member.clone())
+        .build()
+        .await
+        .unwrap();
+    built.run_with("research it").await.unwrap();
+    let id = shared.store.first();
+    let calls = lead.calls() + member.calls();
+    let (_other, _) = shared.queue.claim(id, LEASE_MS).await.unwrap().unwrap();
+    let refused = built.resume(id).await;
+    let Err(KitError::Config { message, .. }) = &refused else {
+        panic!("{refused:?}");
+    };
+    for part in [id.to_string().as_str(), "held by another worker"] {
+        assert!(message.contains(part), "{part} missing from: {message}");
+    }
+    assert_eq!(
+        lead.calls() + member.calls(),
+        calls,
+        "a held run was stepped"
+    );
 }

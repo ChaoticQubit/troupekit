@@ -838,3 +838,39 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
         self.base.io().cache_vectors()
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use troupekit_store_sqlite::SqliteStore;
+
+    /// A leased store whose lease another holder ended refuses to prune
+    /// the run or drop its branch writes, as it refuses to save, and does
+    /// both while the lease is held.
+    #[tokio::test]
+    async fn a_leased_store_that_lost_its_lease_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(SqliteStore::open(dir.path().join("runs.db")).await.unwrap());
+        let run_id = RunId::new();
+        let (lease, prior) = db.claim(run_id, 60_000).await.unwrap().unwrap();
+        assert_eq!(prior, None);
+        let queue: Arc<dyn JobQueue> = db.clone();
+        let keeper = LeaseKeeper::start(queue, lease.clone(), 60_000)
+            .await
+            .unwrap();
+        let store = kept_store(db.clone(), Some(keeper));
+        assert_eq!(store.prune(run_id, 1).await.unwrap(), 0);
+        assert_eq!(store.drop_branch_writes(run_id, 1).await.unwrap(), 0);
+        db.complete(&lease).await.unwrap();
+        let pruned = store.prune(run_id, 1).await;
+        assert!(
+            matches!(pruned, Err(CoreError::Conflict { .. })),
+            "{pruned:?}"
+        );
+        let dropped = store.drop_branch_writes(run_id, 1).await;
+        assert!(
+            matches!(dropped, Err(CoreError::Conflict { .. })),
+            "{dropped:?}"
+        );
+    }
+}
