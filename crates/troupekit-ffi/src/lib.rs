@@ -38,17 +38,20 @@ pub use records::{
 pub use records::{KnowledgeConfig, MemoryConfig};
 pub use stream::RunStream;
 
-/// Returns the troupekit version, exported to Swift and Kotlin.
-/// Input: none. Output: the value of `troupekit_ffi_core::version`,
-/// passed through unchanged.
+/// Returns the troupekit version, exported to Swift and Kotlin: the value
+/// of [`troupekit_ffi_core::version`], passed through unchanged.
 #[uniffi::export]
 pub fn version() -> String {
     troupekit_ffi_core::version()
 }
 
 /// Sets the process-wide runtime once, before the first agent is built.
-/// Exported as `initialize` (freeze open question Q2). Input: the settings.
-/// Output: the neutral layer's result, its error converted.
+/// Exported as `initialize`.
+///
+/// # Errors
+///
+/// The errors of [`troupekit_ffi_core::init`], as
+/// [`TroupekitError::Failure`] with the code as a number.
 #[uniffi::export(name = "initialize")]
 pub fn init(settings: RuntimeSettings) -> Result<(), TroupekitError> {
     Ok(troupekit_ffi_core::init(settings.into())?)

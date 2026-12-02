@@ -4,8 +4,8 @@ use std::sync::Arc;
 use troupekit_ffi_core as neutral;
 
 /// Receives every event of a run, implemented in Swift or Kotlin.
-/// Called on a Rust worker thread, never on the caller's thread.
-/// Input: one event. Output: none.
+/// Called on a Rust worker thread, never on the caller's thread, once per
+/// event.
 #[uniffi::export(with_foreign)]
 pub trait EventListener: Send + Sync {
     fn on_event(&self, event: Event);
@@ -50,34 +50,47 @@ pub trait HostTransport: Send + Sync {
     fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError>;
 }
 
-/// Where a host model pushes its text deltas, wrapping the neutral sink.
-/// Input: text pieces in order. Output: none; Rust caps the total bytes.
-/// Created by Rust and handed to `HostModel::generate`.
+/// Where a host model pushes its text deltas in order, wrapping the
+/// neutral sink; Rust caps the total bytes. Created by Rust and handed to
+/// `HostModel::generate`.
 #[derive(Debug, uniffi::Object)]
 pub struct TokenSink(Arc<neutral::TokenSink>);
 
 #[uniffi::export]
 impl TokenSink {
+    /// Pushes one text delta of the reply in progress: the new text only,
+    /// not the text so far. Never blocks.
+    /// Empty deltas and deltas past the reply cap are dropped; while the
+    /// queue is full, deltas are joined and sent as one once it drains.
     pub fn delta(&self, text: String) {
         self.0.delta(text)
     }
 }
 
-/// Where a host transport pushes the reply, wrapping the neutral sink.
-/// Input: the head once, then body chunks. Output: `chunk` returns false
-/// once Rust stops reading (closed, cancelled or over the cap), and the
-/// host must then stop reading and cancel the request.
+/// Where a host transport pushes the reply, wrapping the neutral sink:
+/// the head once, then body chunks. `chunk` returns false once Rust stops
+/// reading (closed, cancelled or over the cap), and the host must then
+/// stop reading and cancel the request.
 /// Created by Rust and handed to `HostTransport::send`.
 #[derive(Debug, uniffi::Object)]
 pub struct HttpSink(Arc<neutral::HttpSink>);
 
 #[uniffi::export]
 impl HttpSink {
+    /// Reports the response head: `status`, the `url` it came from (the
+    /// request URL, since redirects are never followed), and `headers`.
+    /// Call it once, before any chunk; a second is ignored.
     pub fn head(&self, status: u16, url: String, headers: Vec<HostHeader>) {
         self.0
             .head(status, url, headers.into_iter().map(Into::into).collect())
     }
 
+    /// Reports the next part of the response body. Call it from the
+    /// host's own thread, after `head`. It blocks while the reader is
+    /// behind, and bytes past the reply cap end the body. Returns true
+    /// while the core reads on; false once the sink is closed, the reply
+    /// is over the cap or `head` was not sent, and the host must then stop
+    /// reading and cancel the request.
     pub fn chunk(&self, bytes: Vec<u8>) -> bool {
         self.0.chunk(bytes)
     }
@@ -85,8 +98,8 @@ impl HttpSink {
 
 /// Receives every trace record of a traced build or run, implemented in
 /// Swift or Kotlin: the callback form of `trace_jsonl`. Called on the
-/// thread that writes the record; keys are scrubbed before the call.
-/// Input: one JSON object on one line, no newline. Output: none.
+/// thread that writes the record, with one JSON object on one line and no
+/// newline; keys are scrubbed before the call.
 #[uniffi::export(with_foreign)]
 pub trait TraceListener: Send + Sync {
     fn on_record(&self, line: String);

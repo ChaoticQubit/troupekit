@@ -12,26 +12,58 @@ pub struct RunStream(pub(crate) Arc<neutral::RunStream>);
 
 #[uniffi::export]
 impl RunStream {
+    /// Waits for the next event of the run; `None` once the run is over.
+    ///
+    /// Wraps [`neutral::RunStream::next`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`neutral::RunStream::next`], as
+    /// [`TroupekitError::Failure`] with the code as a number.
     pub async fn next(&self) -> Result<Option<Event>, TroupekitError> {
         Ok(self.0.next().await?.map(Into::into))
     }
 
+    /// Sends every remaining event to `listener` instead of `next`.
+    ///
+    /// Wraps [`neutral::RunStream::set_listener`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`neutral::RunStream::set_listener`], as
+    /// [`TroupekitError::Failure`] with the code as a number.
     pub fn set_listener(&self, listener: Arc<dyn EventListener>) -> Result<(), TroupekitError> {
         Ok(self.0.set_listener(Arc::new(ListenerBridge(listener)))?)
     }
 
+    /// Stops the run at its next await point, which may be inside a model
+    /// call. The last saved checkpoint stays, so the run can be resumed by
+    /// id. Calling it twice, or after the end, does nothing.
     pub fn cancel(&self) {
         self.0.cancel()
     }
 
+    /// Returns the run id text, known before the first event.
+    /// Store it to resume the run after the app restarts.
     pub fn run_id(&self) -> String {
         self.0.run_id()
     }
 
+    /// Returns how many text deltas were dropped because the buffer
+    /// was full. The final text in [`result`](Self::result) is complete
+    /// either way.
     pub fn dropped_deltas(&self) -> u64 {
         self.0.dropped_deltas()
     }
 
+    /// Waits for the run to end and returns its result, once.
+    ///
+    /// Wraps [`neutral::RunStream::result`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`neutral::RunStream::result`], as
+    /// [`TroupekitError::Failure`] with the code as a number.
     pub async fn result(&self) -> Result<RunResult, TroupekitError> {
         Ok(self.0.result().await?.into())
     }
