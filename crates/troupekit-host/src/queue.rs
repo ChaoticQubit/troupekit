@@ -7,10 +7,15 @@ use troupekit_core::ids::RunId;
 
 pub use troupekit_core::store::{JobQueue, JobState, Lease};
 
+/// One run's job. `private` marks a lease `claim` took on a run no
+/// worker queued: `claim_due` never takes it, and completing it removes
+/// the job, so a lease from a process that died is not stepped by a
+/// worker. Only a `Leased` job with no enqueue during the lease is private.
 #[derive(Debug)]
 struct Job {
     state: JobState,
     attempts: u32,
+    private: bool,
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +80,14 @@ impl InMemQueue {
                 actual: lease.token,
             });
         }
-        job.state = f(next_due_ms);
+        let state = f(next_due_ms);
+        if job.private && state == JobState::Done {
+            assert!(next_due_ms.is_none(), "a private lease has no enqueue");
+            jobs.map.remove(&lease.run_id);
+            return Ok(());
+        }
+        job.state = state;
+        job.private = false;
         if !keep_attempts {
             job.attempts = 0;
         }
@@ -94,7 +106,9 @@ impl JobQueue for InMemQueue {
         let job = jobs.map.entry(run_id).or_insert(Job {
             state: JobState::Done,
             attempts: 0,
+            private: false,
         });
+        job.private = false;
         job.state = match job.state.clone() {
             JobState::Pending { due_ms: d } => JobState::Pending {
                 due_ms: d.min(due_ms),
@@ -122,7 +136,9 @@ impl JobQueue for InMemQueue {
             .iter()
             .filter_map(|(id, j)| match j.state {
                 JobState::Pending { due_ms } if due_ms <= now => Some((due_ms, *id)),
-                JobState::Leased { until_ms, .. } if until_ms <= now => Some((until_ms, *id)),
+                JobState::Leased { until_ms, .. } if until_ms <= now && !j.private => {
+                    Some((until_ms, *id))
+                }
                 _ => None,
             })
             .collect();
@@ -188,18 +204,26 @@ impl JobQueue for InMemQueue {
             CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
         })?;
         let mut jobs = self.lock();
-        let prior = jobs.map.get(&run_id).map(|j| j.state.clone());
-        let next_due_ms = match &prior {
-            Some(JobState::Leased { until_ms: held, .. }) if *held > now => return Ok(None),
-            Some(JobState::Leased { next_due_ms, .. }) => *next_due_ms,
+        let found = jobs.map.get(&run_id).map(|j| (j.state.clone(), j.private));
+        let next_due_ms = match &found {
+            Some((JobState::Leased { until_ms: held, .. }, _)) if *held > now => return Ok(None),
+            Some((JobState::Leased { next_due_ms, .. }, _)) => *next_due_ms,
             _ => None,
         };
+        let private = found.as_ref().map_or(true, |(_, p)| *p);
+        let prior = found.filter(|(_, p)| !p).map(|(state, _)| state);
         jobs.next_token += 1;
         let token = jobs.next_token;
         let job = jobs.map.entry(run_id).or_insert(Job {
             state: JobState::Done,
             attempts: 0,
+            private,
         });
+        assert!(
+            !private || next_due_ms.is_none(),
+            "a private lease has no enqueue"
+        );
+        job.private = private;
         job.state = JobState::Leased {
             token,
             until_ms,
@@ -211,6 +235,35 @@ impl JobQueue for InMemQueue {
             attempts: job.attempts,
         };
         Ok(Some((lease, prior)))
+    }
+
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let now = self.clock.now_ms();
+        let until = now.checked_add(lease_ms).ok_or_else(|| {
+            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+        })?;
+        let mut jobs = self.lock();
+        let job = jobs
+            .map
+            .get_mut(&lease.run_id)
+            .ok_or_else(|| CoreError::NotFound(format!("job for run {}", lease.run_id)))?;
+        match &mut job.state {
+            JobState::Leased {
+                token, until_ms, ..
+            } if *token == lease.token => {
+                *until_ms = until;
+                Ok(())
+            }
+            JobState::Leased { token, .. } => Err(CoreError::Conflict {
+                expected: *token,
+                actual: lease.token,
+            }),
+            _ => Err(CoreError::Conflict {
+                expected: 0,
+                actual: lease.token,
+            }),
+        }
     }
 }
 
