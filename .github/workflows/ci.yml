@@ -718,7 +718,7 @@ jobs:
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: cargo xtask no-warnings cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
 
   publish-dry-run:
     name: publish dry run
