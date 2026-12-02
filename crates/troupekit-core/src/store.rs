@@ -246,4 +246,15 @@ pub trait UsageLedger: Send + Sync {
         let _ = hold;
         self.record(key, usage).await
     }
+
+    /// Records `usage` under `key` for the operation `op` names, at most
+    /// once per `(op, key)`: a repeat, such as a record retried after a
+    /// failed checkpoint save restored older state, adds nothing. A ledger
+    /// keeps an op for at least 30 days and at least its longest hold.
+    /// Default: falls back to `record`, so a ledger that does not override
+    /// it gets no record-once protection and a repeat adds again.
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let _ = op;
+        self.record(key, usage).await
+    }
 }
