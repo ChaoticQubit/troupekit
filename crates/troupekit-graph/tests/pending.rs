@@ -1792,6 +1792,53 @@ async fn a_stopped_run_records_the_spend_a_pending_kept_tool_write_owes_once() {
         "recorded once"
     );
 }
+/// A checkpoint whose taken owed slots name one with no kept write, as
+/// when the store lost that write, still steps: the missing slot is
+/// skipped, the taken tool result applies without its moved debt, and
+/// the spend is recorded once.
+#[tokio::test]
+async fn a_taken_owed_slot_with_no_kept_write_still_steps() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates, ledger, io, id) = crash_after_refused_a().await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.stop(Stop::Cancelled).unwrap();
+    let mut run = restart(&store, &run).await;
+    assert!(matches!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Failed(_)
+    ));
+    assert!(run.owes());
+    let mut cp = run.checkpoint();
+    let taken = cp.state["owed_taken"]
+        .as_array_mut()
+        .expect("a's slot is taken");
+    assert_eq!(taken.len(), 1);
+    taken.push(json!({"node": "b", "item": null, "nth": 0}));
+    store.save(cp).await.unwrap();
+    ledger.down.store(false, Ordering::SeqCst);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    assert!(matches!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    run.retry(None).unwrap();
+    let mut run = restart(&store, &run).await;
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not run again"
+    );
+    assert_eq!(state["x"], json!("a1"));
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}
 
 struct Nested {
     inner: SimpleGraphIo,
