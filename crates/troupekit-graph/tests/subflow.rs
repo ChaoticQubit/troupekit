@@ -179,7 +179,7 @@ async fn subflow_cycle_is_refused_at_start() {
 
 /// A child flow that waits at human node `h` for an approval, which no
 /// resume can reach yet, so setup refuses any flow that runs it.
-const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool?'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
+const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
 
 /// Human nodes in child flows are refused at setup, at any depth, naming
 /// the subflow node and the child's human node; a child flow without one
