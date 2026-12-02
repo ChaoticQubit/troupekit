@@ -13,7 +13,7 @@ use troupekit::core::inmem::InMemCheckpoints;
 use troupekit::core::message::{ContentPart, Message, Role};
 use troupekit::core::store::{BranchWrite, Checkpoint, CheckpointStore, UsageLedger};
 use troupekit::graph::testing::{text_reply, FnModel};
-use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
+use troupekit::graph::{Flow, GraphRun, GraphStatus, SimpleGraphIo};
 use troupekit::host::TickOptions;
 use troupekit::providers::{CompletionResponse, Price, StopReason};
 use troupekit::tools::ToolRegistry;
@@ -216,8 +216,8 @@ async fn a_replayed_store_less_member_call_counts_both_real_replies() {
         }),
         ..Limits::default()
     };
-    let workflow = Workflow::parse("test/ov.toml", FLOW).unwrap();
-    let run = GraphRun::new(workflow, Map::new(), limits, io.as_ref())
+    let flow = Flow::parse("test/ov.toml", FLOW).unwrap();
+    let run = GraphRun::start(flow, Map::new(), limits, io.as_ref())
         .await
         .unwrap();
     let id = run.run_id();
