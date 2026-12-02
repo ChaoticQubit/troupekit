@@ -565,7 +565,7 @@ impl UsageLedger for SqliteStore {
         match (&mut answer.answer).await {
             Ok(out) => out,
             Err(_) => {
-                job.await.unwrap_or_else(|e| crate::join_failed(e))?;
+                job.await.unwrap_or_else(crate::join_failed)?;
                 Err(CoreError::Store("the hold ended without an answer".into()))
             }
         }

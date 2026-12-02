@@ -425,7 +425,7 @@ impl SqliteStore {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, CoreError> + Send + 'static,
     {
-        self.spawn(f).await.unwrap_or_else(|e| join_failed(e))
+        self.spawn(f).await.unwrap_or_else(join_failed)
     }
 
     /// Starts `f` on the blocking pool with the locked connection, as
