@@ -2,11 +2,11 @@ use super::ffi;
 use crate::model::LocalMetrics;
 use std::ptr::NonNull;
 
-/// Builds the metrics of one call from the shim's performance counters.
-/// Inputs: the context, time to first token in ms and reused prefix
-/// tokens. Output: the metrics, peak RAM from `getrusage` when known.
+/// Builds the metrics of one call from the shim's performance counters,
+/// with peak RAM from `getrusage` when known.
 pub(crate) fn collect(ctx: NonNull<ffi::TkCtx>, ttft_ms: f64, reused: usize) -> LocalMetrics {
     let (mut prompt_ms, mut eval_ms, mut n_prompt, mut n_eval) = (0.0f64, 0.0f64, 0i32, 0i32);
+    // SAFETY: ctx is the live context the caller holds under its model's state lock, and the four out-pointers are distinct live locals.
     unsafe {
         ffi::tk_perf(
             ctx.as_ptr(),
@@ -59,6 +59,7 @@ pub(crate) fn peak_ram_bytes() -> Option<u64> {
         maxrss: 0,
         rest: [0; 13],
     };
+    // SAFETY: Rusage is repr(C) with the 64-bit Unix struct rusage layout (two timevals, then 14 longs), and usage is a live local getrusage may write.
     let rc = unsafe { rusage::getrusage(rusage::RUSAGE_SELF, &mut usage) };
     if rc != 0 || usage.maxrss < 0 {
         return None;

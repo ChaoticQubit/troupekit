@@ -18,26 +18,50 @@ const MAX_REDIRECTS: u32 = 5;
 use troupekit_core::http::{HttpRequest, Transport};
 
 /// A folder of downloaded model files, one `<id>-<sha256>.gguf` per row,
-/// so a row with another digest never reuses a file. A file is used only
-/// when its size and SHA-256 match, hashed once per process; `fetch`
-/// checks the SHA-256 before a file gets its final name. No call
-/// downloads alone.
+/// so a row with another digest never reuses a file.
+///
+/// A file is used only when its size and SHA-256 match, hashed once per
+/// process; [`fetch`](ModelCache::fetch) checks the SHA-256 before a file
+/// gets its final name. Nothing downloads unless `fetch` is called.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_local::{LocalSpec, ModelCache};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// let cache = ModelCache::new(dir.path());
+/// let spec = LocalSpec::new(
+///     "tiny-chat",
+///     "https://example.com/tiny-chat.gguf",
+///     &"0".repeat(64),
+///     1_000_000,
+/// )?;
+/// assert!(cache.path(&spec).is_none());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCache {
     dir: PathBuf,
 }
 
 impl ModelCache {
-    /// Uses `dir` as the model folder; it is created on the first fetch.
-    /// Mobile apps pass their own app folder here.
-    /// Output: the cache.
+    /// Uses `dir` as the model folder, created on the first fetch; mobile
+    /// apps pass their own app folder here.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
     /// Picks the default folder: `$TROUPEKIT_MODEL_DIR`, else
     /// `$HOME/.cache/troupekit/models`, else `%LOCALAPPDATA%\troupekit\models`.
-    /// Output: the cache, or `Cache` asking for `ModelCache::new(dir)`.
+    /// Empty variables count as unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::Cache`] when none of the three variables is
+    /// set; build the cache with [`ModelCache::new`] instead.
     pub fn default_dir() -> Result<Self, LocalError> {
         let non_empty = |name: &str| {
             std::env::var_os(name)
@@ -62,17 +86,17 @@ impl ModelCache {
     }
 
     /// Returns the model folder.
-    /// Input: none.
-    /// Output: the folder path.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// Returns the file of a row when it is a regular file of exactly the
-    /// declared size whose SHA-256 matches the row. The first call in a
-    /// process hashes the file; later calls skip it while the file keeps
-    /// its identity (device, inode, size, mtime). A partial or other file
-    /// gives `None`. Never touches the network.
+    /// declared size whose SHA-256 matches the row; a missing, partial or
+    /// other file gives `None`.
+    ///
+    /// The first call in a process hashes the file; later calls skip the
+    /// hash while the file keeps its identity (device, inode, size,
+    /// mtime). Never touches the network.
     pub fn path(&self, spec: &LocalSpec) -> Option<PathBuf> {
         let path = self.file_of(spec);
         let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -102,9 +126,21 @@ impl ModelCache {
         Some(path)
     }
 
-    /// Downloads a row through `transport` unless `path` already finds
-    /// it, following up to 5 redirects that stay on https: into a part file of its own (created exclusively, 0600), refused
-    /// past the declared size or on a hash mismatch, then renamed. Output: the path.
+    /// Downloads a row through `transport` unless [`path`](ModelCache::path)
+    /// already finds it, and returns the file's path.
+    ///
+    /// The download follows up to 5 redirects that stay on https, writes
+    /// into a part file of its own (created exclusively, mode 0600 on
+    /// Unix) and renames it to the final name only after the size and
+    /// SHA-256 match. A failed download removes its part file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalError::Cache`] for a non-https URL, a folder or part
+    /// file that cannot be created, a transport failure, more than 5
+    /// redirects or one that leaves https, a status other than 200, a body
+    /// over or under the declared size, a SHA-256 mismatch, or a failed
+    /// write, sync or rename.
     pub async fn fetch(
         &self,
         spec: &LocalSpec,
@@ -241,8 +277,8 @@ impl Identity {
     }
 }
 
-/// Hashes an open file from its current position to the end.
-/// Input: the file. Output: the lowercase hex SHA-256, or the read error.
+/// Hashes an open file from its current position to the end into a
+/// lowercase hex SHA-256.
 fn hash_file(file: &mut File) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK];
@@ -261,7 +297,6 @@ fn hash_file(file: &mut File) -> std::io::Result<String> {
 /// Resolves the `Location` of a redirect from `from`: an absolute https
 /// URL as is, a path starting with one `/` on the same origin. Anything
 /// else, plain http included, is refused so a download never leaves https.
-/// Input: the current URL and the header. Output: the next URL or why not.
 fn redirect_target(from: &str, location: Option<&str>) -> Result<String, String> {
     let Some(location) = location.map(str::trim).filter(|l| !l.is_empty()) else {
         return Err("redirect without a Location".into());
