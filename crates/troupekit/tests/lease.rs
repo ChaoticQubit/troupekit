@@ -1,0 +1,469 @@
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use troupekit::agent::{InMemoryLedger, Limits, PeriodLimit, PersonaLoader, SimpleIo};
+use troupekit::core::clock::{Clock, FixedClock};
+use troupekit::core::error::CoreError;
+use troupekit::core::event::Usage;
+use troupekit::core::ids::RunId;
+use troupekit::core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
+use troupekit::core::store::{CheckpointStore, JobQueue, JobState, Lease, UsageLedger};
+use troupekit::graph::testing::FnTool;
+use troupekit::graph::SimpleGraphIo;
+use troupekit::host::{HostError, InMemQueue, Runner, TickOptions};
+use troupekit::tools::{ToolOutput, ToolRegistry};
+use troupekit::{BuiltGraph, Graph, KitError, Progress, Storage};
+use troupekit_store_shard::{Router, Shard, ShardOpener, Sharded};
+
+const LEASE_MS: i64 = 600;
+
+const COST: u64 = 700;
+
+const START_MS: i64 = 1_000_000;
+
+/// Holds the graph's only step until `open` is notified, so a test acts
+/// while the step runs. `entered` is notified when the step starts, `run`
+/// keeps its run id and `calls` counts its calls; each call costs `COST`.
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    open: Notify,
+    calls: AtomicUsize,
+    run: Mutex<Option<RunId>>,
+}
+
+/// Lends a test tool to a kit graph step.
+struct Step(Arc<dyn troupekit::Tool>);
+
+#[async_trait]
+impl troupekit::Tool for Step {
+    fn spec(&self) -> &troupekit::tools::ToolSpec {
+        self.0.spec()
+    }
+
+    async fn call(
+        &self,
+        args: serde_json::Value,
+        ctx: &troupekit::ToolContext,
+    ) -> Result<ToolOutput, troupekit::tools::ToolError> {
+        self.0.call(args, ctx).await
+    }
+}
+
+/// Reports whether `result` is the refusal of a run another worker holds.
+fn held<T>(result: &Result<T, KitError>) -> bool {
+    matches!(result, Err(KitError::Config { message, .. }) if message.contains("held by another worker"))
+}
+
+/// One store, one queue on a fixed clock and one ledger shared by kit
+/// graphs and host workers, as one database serves both.
+struct Shared {
+    clock: Arc<FixedClock>,
+    store: Arc<InMemCheckpoints>,
+    queue: Arc<InMemQueue>,
+    ledger: Arc<InMemoryLedger>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        let clock = Arc::new(FixedClock::new(START_MS));
+        Shared {
+            queue: Arc::new(InMemQueue::new(clock.clone())),
+            clock,
+            store: Arc::new(InMemCheckpoints::with_history()),
+            ledger: Arc::new(InMemoryLedger::default()),
+        }
+    }
+
+    /// Builds the one-step graph `a` over this store and `queue`, its step
+    /// held by `gate`, recording spend under key `user-1`.
+    async fn graph(&self, gate: Arc<Gate>, queue: Arc<dyn JobQueue>) -> BuiltGraph {
+        let spend = Usage {
+            cost_usd_micros: COST,
+            ..Default::default()
+        };
+        let step = FnTool::new("a", move |_, ctx| {
+            let gate = gate.clone();
+            async move {
+                gate.calls.fetch_add(1, Ordering::SeqCst);
+                *gate.run.lock().unwrap() = ctx.run_id;
+                gate.entered.notify_one();
+                gate.open.notified().await;
+                Ok(ToolOutput::text("ok").with_usage(spend))
+            }
+        });
+        Graph::new("lease")
+            .step("a", Step(step))
+            .checkpoints(Storage::custom_with_queue(self.store.clone(), queue))
+            .lease_ms(LEASE_MS)
+            .ledger(self.ledger.clone())
+            .limits(Limits {
+                user: Some(PeriodLimit {
+                    key: "user-1".into(),
+                    max_usd_micros: 1_000_000,
+                }),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// Builds a host worker over this store and `queue` whose io has no
+    /// tools, so it can take and edit jobs but steps nothing here.
+    fn runner(&self, queue: Arc<dyn JobQueue>) -> Runner {
+        let mut agent = SimpleIo::new(ToolRegistry::new());
+        agent.ledger = self.ledger.clone();
+        agent.clock = self.clock.clone();
+        let io = SimpleGraphIo::new(Arc::new(agent), PersonaLoader::new(Vec::new()));
+        Runner::new(queue, self.store.clone(), Arc::new(io)).with_lease_ms(LEASE_MS)
+    }
+}
+
+/// Waits until `gate`'s step runs. Output: its run id.
+async fn entered(gate: &Gate) -> RunId {
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    gate.run.lock().unwrap().expect("the step ran in a run")
+}
+
+fn lease_wait() -> Duration {
+    Duration::from_millis(u64::try_from(LEASE_MS).unwrap())
+}
+
+/// Delegates to an in-memory queue; renew fails while `refuse` is set.
+struct Flaky {
+    inner: Arc<InMemQueue>,
+    refuse: AtomicBool,
+}
+
+#[async_trait]
+impl JobQueue for Flaky {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        self.inner.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        self.inner.claim_due(limit, lease_ms).await
+    }
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        self.inner.complete(lease).await
+    }
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        self.inner.fail(lease, error).await
+    }
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.inner.reschedule(lease, due_ms).await
+    }
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.inner.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        self.inner.claim(run_id, lease_ms).await
+    }
+    fn renews(&self) -> bool {
+        true
+    }
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("renew refused".into()));
+        }
+        self.inner.renew(lease, lease_ms).await
+    }
+}
+
+/// Delegates to an in-memory queue and keeps the default `renew`, as a
+/// third-party queue written before leases were renewed does.
+struct NoRenew(Arc<InMemQueue>);
+
+#[async_trait]
+impl JobQueue for NoRenew {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        self.0.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        self.0.claim_due(limit, lease_ms).await
+    }
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        self.0.complete(lease).await
+    }
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        self.0.fail(lease, error).await
+    }
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.0.reschedule(lease, due_ms).await
+    }
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.0.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        self.0.claim(run_id, lease_ms).await
+    }
+}
+
+/// A kit step that runs past its lease length keeps the run's job: while
+/// it runs with the queue clock past the first lease, no host worker or
+/// edit takes the run, and once it ends its spend is in the report's
+/// usage and in the ledger once, and the job is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kit_step_longer_than_its_lease_keeps_the_job_and_its_spend() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared.graph(gate.clone(), shared.queue.clone()).await;
+    let stepping = tokio::spawn(async move { built.run_with("in").await });
+    let id = entered(&gate).await;
+    for _ in 0..3 {
+        shared.clock.advance(LEASE_MS - 1);
+        tokio::time::sleep(lease_wait()).await;
+    }
+    assert!(
+        shared
+            .queue
+            .claim_due(10, LEASE_MS)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a worker took a run a kit step held"
+    );
+    assert!(
+        shared.queue.claim(id, LEASE_MS).await.unwrap().is_none(),
+        "an edit took a run whose kit step outlasted one lease"
+    );
+    gate.open.notify_one();
+    let report = stepping.await.unwrap().unwrap();
+    assert_eq!(
+        report.usage().cost_usd_micros,
+        COST,
+        "the run cap counts the step"
+    );
+    assert_eq!(shared.ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(shared.queue.job(id), None, "a kit run left a job behind");
+}
+
+/// A renew that fails while a kit step runs ends the run as a conflict
+/// before the step is saved: the run stays at its first checkpoint, and
+/// the step's spend is in the ledger once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_renew_mid_kit_step_saves_nothing_and_records_once() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let flaky = Arc::new(Flaky {
+        inner: shared.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let built = shared.graph(gate.clone(), flaky.clone()).await;
+    let stepping = tokio::spawn(async move { built.run_with("in").await });
+    let id = entered(&gate).await;
+    flaky.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(lease_wait()).await;
+    gate.open.notify_one();
+    let ran = stepping.await.unwrap();
+    assert!(
+        matches!(&ran, Err(e) if e.to_string().contains("conflict")),
+        "{ran:?}"
+    );
+    assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 0);
+    assert_eq!(shared.ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A kit graph on a queue that cannot renew leases is refused before its
+/// first step, with an error naming the queue type, and leaves no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kit_graph_on_a_queue_that_cannot_renew_is_refused() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared
+        .graph(gate.clone(), Arc::new(NoRenew(shared.queue.clone())))
+        .await;
+    let ran = built.run_with("in").await;
+    assert!(
+        matches!(&ran, Err(e) if e.to_string().contains("does not renew leases") && e.to_string().contains("NoRenew")),
+        "{ran:?}"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
+    assert!(shared
+        .queue
+        .claim_due(10, LEASE_MS)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// While a host worker holds a run's job, a kit graph on the same store
+/// and queue neither edits nor steps it; once the worker ends its lease,
+/// the edit lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kit_graph_is_refused_a_run_a_host_worker_holds() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared.graph(gate.clone(), shared.queue.clone()).await;
+    let id = built.start("in").await.unwrap();
+    shared.queue.enqueue(id, START_MS).await.unwrap();
+    let worker = shared
+        .queue
+        .claim_due(1, LEASE_MS)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(worker.run_id, id);
+    let edit = built.update_state(id, "a", json!("v")).await;
+    assert!(held(&edit), "{edit:?}");
+    let resumed = built.resume(id).await;
+    assert!(held(&resumed), "{resumed:?}");
+    let window = built.resume_for(id, Duration::from_secs(1)).await;
+    assert!(
+        matches!(window, Ok(Progress::Pending { run_id }) if run_id == id),
+        "{window:?}"
+    );
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        0,
+        "a held run was stepped"
+    );
+    assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 0);
+    shared.queue.complete(&worker).await.unwrap();
+    built.update_state(id, "a", json!("v")).await.unwrap();
+    assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 1);
+}
+
+/// While a kit graph steps a run, a host worker neither takes its job,
+/// also when the host queued it first, nor edits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_worker_is_refused_a_run_a_kit_graph_steps() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared.graph(gate.clone(), shared.queue.clone()).await;
+    let id = built.start("in").await.unwrap();
+    shared.queue.enqueue(id, START_MS).await.unwrap();
+    let kit = built.clone();
+    let stepping = tokio::spawn(async move { kit.resume(id).await });
+    assert_eq!(entered(&gate).await, id);
+    let runner = shared.runner(shared.queue.clone());
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(
+        report.processed, 0,
+        "a worker took a run a kit graph steps: {report:?}"
+    );
+    let edit = runner.update_state(id, "a", json!("v"), Some("a")).await;
+    assert!(
+        matches!(edit, Err(HostError::Busy(r)) if r == id),
+        "{edit:?}"
+    );
+    gate.open.notify_one();
+    stepping.await.unwrap().unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(shared.queue.job(id), Some(JobState::Pending { .. })),
+        "the host's queued job was not put back: {:?}",
+        shared.queue.job(id)
+    );
+}
+
+/// A kit lease left by a process that died, on a run no worker queued,
+/// is never taken by a host worker once it expires; the next kit call
+/// takes the run. On a run the host queued, the expired lease goes to a
+/// worker as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_kit_lease_is_adopted_only_on_a_run_the_host_queued() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared.graph(gate.clone(), shared.queue.clone()).await;
+    let kit_only = built.start("in").await.unwrap();
+    let queued = built.start("in").await.unwrap();
+    shared.queue.enqueue(queued, START_MS).await.unwrap();
+    let (_dead, prior) = shared
+        .queue
+        .claim(kit_only, LEASE_MS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior, None);
+    let (_dead, prior) = shared.queue.claim(queued, LEASE_MS).await.unwrap().unwrap();
+    assert!(matches!(prior, Some(JobState::Pending { .. })));
+    shared.clock.advance(LEASE_MS);
+    let adopted = shared.queue.claim_due(10, LEASE_MS).await.unwrap();
+    assert_eq!(
+        adopted.iter().map(|l| l.run_id).collect::<Vec<_>>(),
+        [queued],
+        "only the host's queued run is adopted"
+    );
+    let kit = built.clone();
+    let stepping = tokio::spawn(async move { kit.resume(kit_only).await });
+    assert_eq!(entered(&gate).await, kit_only);
+    gate.open.notify_one();
+    stepping.await.unwrap().unwrap();
+    assert_eq!(shared.queue.job(kit_only), None);
+}
+
+/// Opens each shard in memory with a queue that cannot renew leases.
+struct NoRenewShards(Arc<FixedClock>);
+
+#[async_trait]
+impl ShardOpener for NoRenewShards {
+    async fn open(&self, name: &str) -> Result<Shard, CoreError> {
+        Ok(Shard::from_parts(
+            name,
+            Arc::new(InMemCheckpoints::with_history()),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(NoRenew(Arc::new(InMemQueue::new(self.0.clone())))),
+        ))
+    }
+}
+
+/// A host worker on a lazy sharded store whose shard queues cannot renew
+/// fails the job once, naming the queue, instead of leaving it leased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lazy_store_over_queues_that_cannot_renew_fails_the_job_once() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let names = vec!["s0".to_string(), "s1".to_string()];
+    let store = Arc::new(
+        Sharded::open_lazy(
+            names,
+            Arc::new(NoRenewShards(clock.clone())),
+            2,
+            Router::Hash,
+        )
+        .await
+        .unwrap(),
+    );
+    let run = RunId::new();
+    store.enqueue(run, clock.now_ms()).await.unwrap();
+    let agent = SimpleIo::new(ToolRegistry::new());
+    let io = SimpleGraphIo::new(Arc::new(agent), PersonaLoader::new(Vec::new()));
+    let runner = Runner::new(store.clone(), store.clone(), Arc::new(io));
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("does not renew leases") && e.contains("NoRenew")),
+        "{report:?}"
+    );
+    clock.advance(10 * LEASE_MS);
+    let again = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(
+        again.processed, 0,
+        "a failed job was taken again: {again:?}"
+    );
+    assert!(
+        again.errors.is_empty(),
+        "the failure was reported again: {again:?}"
+    );
+    let (_, prior) = store.claim(run, LEASE_MS).await.unwrap().unwrap();
+    assert!(matches!(prior, Some(JobState::Failed { .. })), "{prior:?}");
+}
