@@ -133,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          image='system-images;android-34;google_apis;x86_64'
+          image='system-images;android-37.0;google_apis;x86_64'
           log="$RUNNER_TEMP/emulator.log"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
           mkdir -p "$ANDROID_AVD_HOME"

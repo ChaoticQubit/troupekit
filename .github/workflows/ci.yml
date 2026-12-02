@@ -561,7 +561,8 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask build-aar --emulator
       - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 34
+          api-level: '37.0'
+          target: google_apis
           arch: x86_64
           working-directory: bindings/kotlin
           script: ./gradlew --no-daemon :troupekit:connectedDebugAndroidTest
