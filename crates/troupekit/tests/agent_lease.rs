@@ -19,7 +19,7 @@ use troupekit::host::InMemQueue;
 use troupekit::providers::{
     CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason,
 };
-use troupekit::{Agent, KitError, Progress, Storage};
+use troupekit::{Agent, Crew, Graph, KitError, Progress, Storage, Task};
 use troupekit_kit::TeamMode;
 
 /// What one call costs at `PRICE`: 10 input tokens at 1 micro-USD and 5
@@ -110,6 +110,21 @@ impl Seen {
 
     fn nth(&self, n: usize) -> Option<RunId> {
         self.ids.lock().unwrap().get(n).copied()
+    }
+
+    /// Returns the latest checkpoint of the run agent `name` saved, if
+    /// one is an agent run of that persona.
+    async fn agent_run(&self, name: &str) -> Option<Checkpoint> {
+        let ids = self.ids.lock().unwrap().clone();
+        for id in ids {
+            let Some(saved) = self.inner.latest(id).await.unwrap() else {
+                continue;
+            };
+            if AgentRun::from_checkpoint(&saved).is_ok_and(|run| run.persona() == name) {
+                return Some(saved);
+            }
+        }
+        None
     }
 }
 
@@ -204,6 +219,17 @@ impl Shared {
             })
             .ledger(self.ledger.clone())
             .checkpoints(Storage::custom_with_queue(self.store.clone(), queue))
+    }
+
+    /// Returns member `a` on `member`, priced and on no storage of its own.
+    fn member(&self, member: Arc<Gated>) -> Agent {
+        Agent::new("a")
+            .instructions("Answer the task.")
+            .role("A researcher.")
+            .goal("Find facts.")
+            .model("fake/m")
+            .model_client(member)
+            .price(PRICE)
     }
 
     /// Returns a route team over this store and queue: its leader `lead`
@@ -647,4 +673,115 @@ async fn an_agent_leases_for_30_s_by_default() {
     assert_eq!(shared.queue.lease_left_ms(id).await.unwrap(), Some(30_000));
     model.open.notify_one();
     assert_eq!(stepping.await.unwrap().unwrap(), "done");
+}
+
+/// Starts `run`, then loses its lease while member `a`'s model call runs:
+/// the member's step is not saved, the run ends as lost, and every call
+/// is in the ledger once. Input: the shared store, the run's queue, the
+/// leader's and the member's models, and the run.
+async fn lose_mid_member_call<T: std::fmt::Debug + Send + 'static>(
+    shared: &Shared,
+    flaky: &Flaky,
+    lead: &Manager,
+    member: &Gated,
+    running: tokio::task::JoinHandle<Result<T, KitError>>,
+) {
+    member.entered().await;
+    let started = shared
+        .store
+        .agent_run("a")
+        .await
+        .expect("the member saved its start");
+    assert_eq!(started.step, 0);
+    flaky.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(lease_wait()).await;
+    member.open.notify_one();
+    let ran = running.await.unwrap();
+    assert!(matches!(&ran, Err(KitError::LeaseLost { .. })), "{ran:?}");
+    let saved = shared.store.agent_run("a").await.unwrap();
+    assert_eq!(saved.step, 0, "a lost run saved its member's step");
+    assert_eq!(member.calls(), 1);
+    assert_eq!(
+        shared.spent().await,
+        CALL_COST * (lead.calls() + member.calls())
+    );
+}
+
+/// A kit graph whose lease is lost while a crew member's model call runs
+/// never saves the member's step, and records every call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegate_step_of_a_lost_graph_run_is_not_saved() {
+    let shared = Shared::new();
+    let (lead, member) = (Arc::new(Manager::default()), Gated::new("found", true));
+    let flaky = Arc::new(Flaky {
+        inner: shared.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let manager = Agent::new("lead")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(lead.clone())
+        .price(PRICE);
+    let crew = Crew::hierarchical(manager).task(Task::new(
+        "find",
+        shared.member(member.clone()),
+        "Find it.",
+    ));
+    let built = Graph::new("crewed")
+        .crew("crew", crew)
+        .checkpoints(Storage::custom_with_queue(
+            shared.store.clone(),
+            flaky.clone(),
+        ))
+        .lease_ms(LEASE_MS)
+        .ledger(shared.ledger.clone())
+        .limits(Limits {
+            user: Some(PeriodLimit {
+                key: "user-1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let running = tokio::spawn(async move { built.run_with("find it").await });
+    lose_mid_member_call(&shared, &flaky, &lead, &member, running).await;
+}
+
+/// An agent whose lease is lost while a delegate member's model call runs
+/// never saves the member's step, and records every call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegate_step_of_a_lost_agent_run_is_not_saved() {
+    let shared = Shared::new();
+    let (lead, member) = (Arc::new(Manager::default()), Gated::new("found", true));
+    let flaky = Arc::new(Flaky {
+        inner: shared.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let built = Agent::new("lead")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(lead.clone())
+        .price(PRICE)
+        .retries(0)
+        .limits(Limits {
+            user: Some(PeriodLimit {
+                key: "user-1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Default::default()
+        })
+        .ledger(shared.ledger.clone())
+        .checkpoints(Storage::custom_with_queue(
+            shared.store.clone(),
+            flaky.clone(),
+        ))
+        .lease_ms(LEASE_MS)
+        .delegates([shared.member(member.clone())])
+        .build()
+        .await
+        .unwrap();
+    let running = tokio::spawn(async move { built.run_with("find it").await });
+    lose_mid_member_call(&shared, &flaky, &lead, &member, running).await;
 }
