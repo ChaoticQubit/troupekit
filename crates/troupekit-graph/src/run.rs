@@ -920,33 +920,35 @@ impl GraphRun {
     }
 
     /// Returns, per branch, whether the next step's kept writes hold a
-    /// finished agent run for it that owes nothing: that run's step already
-    /// recorded what the branch's restored run still lists as owed, so
-    /// settling it again would charge the cost twice. Read only.
+    /// finished agent run for it. Only a step whose leading settle recorded
+    /// what the restored run owed is kept, so that run's debt is settled,
+    /// and settling it again would charge the cost twice; the kept run's
+    /// own new debt is read by `pending_kept_owed`. Read only.
     fn kept_settled(&self) -> Vec<bool> {
         let next = self.marks.as_ref().filter(|m| m.step == self.steps + 1);
         let out: Vec<bool> = slots(&self.branches)
             .iter()
             .map(|slot| {
                 next.and_then(|m| m.done.get(slot))
-                    .is_some_and(|f| matches!(f, Finished::Agent { run, .. } if !run.owes()))
+                    .is_some_and(|f| matches!(f, Finished::Agent { .. }))
             })
             .collect();
         assert_eq!(out.len(), self.branches.len());
         out
     }
 
-    /// Returns the kept tool results of the next step, as loaded by
-    /// `restore`, that carry spend their ledger refused and have not given
-    /// it to `owed` yet: a stopped run never applies them, so `owes` and
-    /// `settle_owed` read them here. Read only.
-    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, &Vec<Owed>)> {
+    /// Returns the kept tool results and agent runs of the next step, as
+    /// loaded by `restore`, that carry spend their ledger refused and have
+    /// not given it to `owed` yet: a stopped run never applies them, so
+    /// `owes` and `settle_owed` read them here. Read only.
+    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, &[Owed])> {
         self.marks
             .iter()
             .filter(|m| m.step == self.steps + 1)
             .flat_map(|m| m.done.iter())
             .filter_map(|(slot, f)| match f {
-                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed)),
+                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed.as_slice())),
+                Finished::Agent { run, .. } if run.owes() => Some((slot, run.owed())),
                 _ => None,
             })
             .filter(|(slot, _)| !self.owed_taken.contains(slot))
@@ -1843,11 +1845,14 @@ impl GraphRun {
                         owed.clear();
                         continue;
                     }
-                    Some(Finished::Agent { .. }) => "agent",
+                    Some(Finished::Agent { run, .. }) => {
+                        let _moved = run.take_owed();
+                        continue;
+                    }
                     Some(Finished::Flow { .. }) => "flow",
                 };
                 return Err(GraphError::Checkpoint(format!(
-                    "run {}: owed slot {slot:?} holds a kept {kind} result, not a tool result",
+                    "run {}: owed slot {slot:?} holds a kept {kind} result, not a tool or agent result",
                     self.run_id
                 )));
             }
@@ -2003,7 +2008,7 @@ impl GraphRun {
     fn take_pending_kept_owed(&mut self) {
         let pending: Vec<(Slot, Vec<Owed>)> = self
             .pending_kept_owed()
-            .map(|(slot, owed)| (slot.clone(), owed.clone()))
+            .map(|(slot, owed)| (slot.clone(), owed.to_vec()))
             .collect();
         for (slot, owed) in pending {
             self.owed.extend(owed);

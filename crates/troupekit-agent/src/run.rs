@@ -426,6 +426,13 @@ impl AgentRun {
         !self.unrecorded.is_empty()
     }
 
+    /// Returns what this run owes, per key with the id of the hold that
+    /// covers it, in the order owed, for a caller that reads a saved run's
+    /// debt without taking it. Read only.
+    pub fn owed(&self) -> &[(String, Usage, Option<u64>)] {
+        &self.unrecorded
+    }
+
     /// Records the cost this run still owes and nothing else: no model or
     /// tool call. For a caller holding a run it will not step again, such
     /// as a failed graph's agent node or a run past its retry cap. A run

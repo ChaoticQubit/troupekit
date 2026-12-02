@@ -1406,6 +1406,8 @@ async fn kept_agent_write_survives_a_load_time_tighten() {
 struct Downable {
     inner: troupekit_agent::InMemoryLedger,
     down: AtomicBool,
+    records: AtomicUsize,
+    refuse: Mutex<Vec<usize>>,
 }
 
 #[async_trait]
@@ -1415,7 +1417,8 @@ impl troupekit_core::store::UsageLedger for Downable {
     }
 
     async fn record(&self, key: &str, usage: troupekit_core::event::Usage) -> Result<(), CoreError> {
-        if self.down.load(Ordering::SeqCst) {
+        let n = self.records.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.down.load(Ordering::SeqCst) || self.refuse.lock().unwrap().contains(&n) {
             return Err(CoreError::Store("database is locked".into()));
         }
         self.inner.record(key, usage).await
@@ -1700,6 +1703,175 @@ async fn a_settle_only_step_never_records_what_a_kept_agent_recorded() {
         paid
     );
     assert!(!run.owes());
+}
+/// A model that asks for tool `t` on its first two calls and answers on
+/// the third; every call reports the same tokens, so each costs the same.
+fn two_call_model() -> Arc<FnModel> {
+    use troupekit_core::message::{ContentPart, Message, Role};
+    Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter(|p| matches!(p, ContentPart::ToolResult { .. }))
+            .count();
+        let usage = troupekit_core::event::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros: 0,
+        };
+        let (parts, stop) = match answered {
+            0 | 1 => (
+                vec![ContentPart::ToolCall {
+                    id: format!("c{answered}"),
+                    name: "t".into(),
+                    arguments: json!({}),
+                }],
+                troupekit_providers::StopReason::ToolUse,
+            ),
+            _ => (
+                vec![ContentPart::Text {
+                    text: "written".into(),
+                }],
+                troupekit_providers::StopReason::EndTurn,
+            ),
+        };
+        Ok(troupekit_providers::CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts,
+            },
+            usage,
+            stop,
+        })
+    }))
+}
+
+/// An agent whose step N cost X is refused, and whose cut step N+1
+/// records X and has its own cost Y refused, keeps a write that owes Y.
+/// The stopped run's settle-only steps record Y, never X again, survive
+/// two down-ledger tries, and the retry applies the kept run: every model
+/// call is recorded once.
+#[tokio::test]
+async fn a_kept_agent_write_that_owes_its_own_cost_is_settled_once() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let model = two_call_model();
+    let mut tools = ToolRegistry::new();
+    for name in ["s", "a", "b", "t"] {
+        tools
+            .register(gates.tool(name, move |_| ToolOutput::text(name)))
+            .unwrap();
+    }
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "writer.toml".to_string(),
+            "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n".to_string(),
+        )],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/owing.toml", OWING_FAN).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    gates.open("t");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    let first = ledger.records.load(Ordering::SeqCst);
+    *ledger.refuse.lock().unwrap() = vec![first + 1, first + 3];
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    assert!(run.owes(), "X is refused");
+    assert_eq!(ledger.inner.period_total("user-1").await.unwrap(), 0);
+    let g_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((r, step, _), w)| *r == id && *step == 3 && w.node() == "g")
+    };
+    let kept = async {
+        while !g_kept() {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("g's kept write", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while bn and dn wait: {out:?}"),
+            () = kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    let each = ledger.inner.period_total("user-1").await.unwrap();
+    assert!(each > 0, "the cut step recorded X and had Y refused");
+    let calls = model.calls();
+    assert_eq!(calls, 2);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.stop(Stop::Cancelled).unwrap();
+    let mut run = restart(&store, &run).await;
+    assert!(run.owes(), "the kept run owes Y");
+    for down in [true, true, false] {
+        ledger.down.store(down, Ordering::SeqCst);
+        let before = run.steps();
+        assert!(matches!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Failed(_)
+        ));
+        if run.steps() != before {
+            store.save(run.checkpoint()).await.unwrap();
+            store
+                .drop_branch_writes(id, run.kept_writes_from())
+                .await
+                .unwrap();
+        }
+    }
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.inner.period_total("user-1").await.unwrap(),
+        2 * each,
+        "X and Y once each"
+    );
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.retry(None).unwrap();
+    let mut run = restart(&store, &run).await;
+    gates.open("a");
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert_eq!(
+        model.calls(),
+        calls + 1,
+        "g's kept run is applied; only its last call is new"
+    );
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.inner.period_total("user-1").await.unwrap(),
+        3 * each,
+        "each of the three calls is recorded once"
+    );
 }
 
 /// A tool whose spend the ledger refuses, cut by a crash after its kept
