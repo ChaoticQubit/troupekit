@@ -811,7 +811,8 @@ impl AgentRun {
     /// Returns what this run owes, as `owed` does, as entries carrying the
     /// record-once op each hold-less one takes at the next step start, so a
     /// caller that records them dedups against this run's own settle.
-    /// Returns an owned copy: the run is unchanged.
+    /// A call's debt is durable once its step is saved: a lost save loses it;
+    /// the rerun records its own. Returns an owned copy: the run is unchanged.
     pub fn owed_entries(&self) -> Vec<OwedEntry> {
         let entries: Vec<OwedEntry> = self
             .unrecorded

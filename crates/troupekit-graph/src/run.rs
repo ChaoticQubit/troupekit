@@ -1055,11 +1055,11 @@ impl GraphRun {
         self.worked
     }
 
-    /// True while an agent node at any depth of child flows, or tool node
-    /// spend the run keeps, holds a cost the ledger has not taken. The next
-    /// `step` records it first, even on a done, failed or waiting run, so a
-    /// host keeps the job queued; the step that ends the run tries only the
-    /// tool node spend, as 0.4.1 left agent debt to the next step.
+    /// True while an agent node at any depth, or kept tool node spend, holds
+    /// a cost the ledger has not taken; the next `step` records it first,
+    /// even on a done, failed or waiting run, so a host keeps the job queued.
+    /// The ending step tries only tool node spend. A call's debt is durable
+    /// once its step is saved: a lost save loses it; the rerun records its own.
     pub fn owes(&self) -> bool {
         let settled = self.kept_settled();
         !self.owed.is_empty()
