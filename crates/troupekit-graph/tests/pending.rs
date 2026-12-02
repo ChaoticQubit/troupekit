@@ -2941,3 +2941,155 @@ async fn a_crossed_hold_pause_keeps_the_restored_step_s_writes_in_process() {
     );
     assert_eq!(run.usage().cost_usd_micros, 700);
 }
+
+/// A ledger without store holds that refuses the record attempts numbered
+/// in `refuse`, counted from 1 over `record` and `record_once`, and takes
+/// each `record_once` op and key once, as the stores do.
+struct RefusesAt {
+    inner: troupekit_agent::InMemoryLedger,
+    refuse: Vec<usize>,
+    seen: AtomicUsize,
+}
+
+impl RefusesAt {
+    fn new(refuse: &[usize]) -> Arc<RefusesAt> {
+        Arc::new(RefusesAt {
+            inner: troupekit_agent::InMemoryLedger::default(),
+            refuse: refuse.to_vec(),
+            seen: AtomicUsize::new(0),
+        })
+    }
+
+    fn refused(&self) -> bool {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.refuse.contains(&n)
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for RefusesAt {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), CoreError> {
+        if self.refused() {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+        op: &str,
+    ) -> Result<(), CoreError> {
+        if self.refused() {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record_once(key, usage, op).await
+    }
+}
+
+/// Graph limits with one user cap, `user:1`, far above any row's spend.
+fn user_limits() -> Limits {
+    Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+/// An io whose `writer` persona calls tool `pay` once, which reports 30
+/// micro-dollars, then answers; each model call costs 20. Records on
+/// `ledger`. Output: the io.
+fn paying_io(ledger: Arc<RefusesAt>) -> SimpleGraphIo {
+    use troupekit_core::message::{ContentPart, Message, Role};
+    let model = Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("written", 10);
+        }
+        Ok(troupekit_providers::CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts: vec![ContentPart::ToolCall {
+                    id: "c1".into(),
+                    name: "pay".into(),
+                    arguments: json!({}),
+                }],
+            },
+            usage: troupekit_core::event::Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            },
+            stop: troupekit_providers::StopReason::ToolUse,
+        })
+    }));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("pay", |_, _| async {
+            let spend = troupekit_core::event::Usage {
+                cost_usd_micros: 30,
+                ..Default::default()
+            };
+            Ok(ToolOutput::text("paid").with_usage(spend))
+        }))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "writer.toml".to_string(),
+            "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\ntools = ['pay']\n".to_string(),
+        )],
+    ))]);
+    SimpleGraphIo::new(Arc::new(agent), personas)
+}
+
+/// An agent node whose model call the ledger refuses, then its retry and
+/// the failed run's try, ends the run Failed owing 20. A settle-only step
+/// records it and its save is lost; the step run again from the saved
+/// run takes the same op, so the 20 counts once.
+#[tokio::test]
+async fn a_graph_settle_whose_save_was_lost_counts_the_agent_debt_once() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = RefusesAt::new(&[1, 2, 3]);
+    let io = paying_io(ledger.clone());
+    let store = Store::default();
+    let flow = format!("max_retries = 0\n{AGENT_START}");
+    let workflow = Workflow::parse("test/solo.toml", &flow).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), user_limits(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let out = drive(&mut run, &io, &store).await;
+    assert!(matches!(out, GraphOutcome::Failed(_)), "{out:?}");
+    assert!(run.owes());
+    let _ = run.step_durable(&io, &store).await.unwrap();
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user:1").await.unwrap(), 20);
+    let mut again = GraphRun::restore(&store, id).await.unwrap();
+    assert!(again.owes());
+    let _ = again.step_durable(&io, &store).await.unwrap();
+    assert!(!again.owes());
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        20,
+        "the repeated settle counted the agent's debt again"
+    );
+}

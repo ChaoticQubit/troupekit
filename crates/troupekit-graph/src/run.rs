@@ -19,7 +19,7 @@ use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId};
-use troupekit_tools::{fence_untrusted, HeldRoom, ToolContext, ToolError, ToolRegistry};
+use troupekit_tools::{fence_untrusted, HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry};
 use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
 
 /// Version of the serialized graph run of a 0.1 workflow.
@@ -565,13 +565,18 @@ struct Owed {
     op: Option<String>,
 }
 
-impl From<(String, Usage, Option<u64>)> for Owed {
-    fn from((key, usage, hold): (String, Usage, Option<u64>)) -> Owed {
+impl From<OwedEntry> for Owed {
+    fn from(e: OwedEntry) -> Owed {
+        assert!(
+            e.op.as_ref()
+                .is_none_or(|op| !op.is_empty() && op.len() <= MAX_OP_LEN),
+            "an agent's record-once op fits the saved bound"
+        );
         Owed {
-            key,
-            usage,
-            hold,
-            op: None,
+            key: e.key,
+            usage: e.usage,
+            hold: e.hold,
+            op: e.op,
         }
     }
 }
@@ -1143,9 +1148,10 @@ impl GraphRun {
             .flat_map(|m| m.done.iter())
             .filter_map(|(slot, f)| match f {
                 Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed.clone())),
-                Finished::Agent { run, .. } if run.owes() => {
-                    Some((slot, run.owed().into_iter().map(Owed::from).collect()))
-                }
+                Finished::Agent { run, .. } if run.owes() => Some((
+                    slot,
+                    run.owed_entries().into_iter().map(Owed::from).collect(),
+                )),
                 _ => None,
             })
             .filter(|(slot, _)| !self.owed_taken.contains(slot))
@@ -2033,7 +2039,8 @@ impl GraphRun {
                 }
                 Finished::Agent { run: kept, .. } => {
                     if !taken {
-                        self.owed.extend(kept.owed().into_iter().map(Owed::from));
+                        self.owed
+                            .extend(kept.owed_entries().into_iter().map(Owed::from));
                     }
                     match i.map(|i| &mut self.branches[i].at) {
                         Some(At::Agent { run: current, .. })
@@ -4352,7 +4359,7 @@ async fn mark_child(
 fn take_branch_owed(at: &mut At, guards: &mut OwedGuards, rooms: &mut Vec<HeldRoom>) -> Vec<Owed> {
     match at {
         At::Agent { run, .. } => {
-            let (owed, holds) = run.take_owed_with_holds();
+            let (owed, holds) = run.take_owed_entries_with_holds();
             guards.0.push(holds);
             owed.into_iter().map(Owed::from).collect()
         }
@@ -5067,8 +5074,8 @@ mod tests {
                 cost_usd_micros: 700,
                 ..Usage::default()
             };
-            let plain =
-                serde_json::to_value(Owed::from(("k".to_string(), usage, Some(3)))).unwrap();
+            let plain = serde_json::to_value(Owed::from(OwedEntry::new("k", usage, Some(3), None)))
+                .unwrap();
             assert_eq!(plain.as_array().map(Vec::len), Some(3));
             let with_op = Owed {
                 key: "k".into(),

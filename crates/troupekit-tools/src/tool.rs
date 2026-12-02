@@ -110,10 +110,10 @@ pub struct ToolOutput {
 }
 
 /// One debt a tool hands its caller in `ToolOutput::owed`: the caller
-/// ledger key, the usage the ledger has not taken, the id of the store
-/// hold it was admitted under, and the io clock time in Unix ms it was
-/// spent, `None` when unknown. Fields are public and read-only by
-/// convention, as on `ToolOutput`; build one with `OwedEntry::new`.
+/// ledger key, the usage the ledger has not taken, the store hold id, the
+/// io clock time in Unix ms it was spent (`None` when unknown) and `op`.
+/// Fields are public and read-only by convention, as on `ToolOutput`;
+/// build one with `OwedEntry::new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OwedEntry {
@@ -121,6 +121,11 @@ pub struct OwedEntry {
     pub usage: Usage,
     pub hold: Option<u64>,
     pub spent_at_ms: Option<i64>,
+    /// The id a caller passes to `UsageLedger::record_once` when it records
+    /// this entry without a hold: `{run_id}@{step}#{index}` of the owing run
+    /// at rest, so a retry after a lost save counts it once. `None` records
+    /// it plainly. Set it with `with_op`.
+    pub op: Option<String>,
 }
 
 impl OwedEntry {
@@ -137,6 +142,22 @@ impl OwedEntry {
             usage,
             hold,
             spent_at_ms,
+            op: None,
+        }
+    }
+
+    /// Returns this entry with `op`, the id that makes a hold-less record of
+    /// it count once across retries (`UsageLedger::record_once`). Input: the
+    /// op, 1 to 512 bytes, unique per debt. Output: the entry.
+    pub fn with_op(self, op: impl Into<String>) -> Self {
+        let op = op.into();
+        assert!(
+            (1..=512).contains(&op.len()),
+            "a record-once op is 1 to 512 bytes"
+        );
+        OwedEntry {
+            op: Some(op),
+            ..self
         }
     }
 }

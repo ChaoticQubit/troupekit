@@ -1886,3 +1886,190 @@ async fn a_debt_from_a_member_clock_ahead_of_its_caller_counts_once() {
         .count();
     assert_eq!(reports, 1, "the swept entry is reported once");
 }
+
+/// A ledger that refuses the record attempts numbered in `refuse`,
+/// counted from 1 over `record` and `record_once`, and takes each
+/// `record_once` op and key once, as the stores do.
+struct Refuses {
+    inner: InMemoryLedger,
+    refuse: Vec<usize>,
+    seen: AtomicUsize,
+}
+
+impl Refuses {
+    fn new(refuse: &[usize]) -> Arc<Refuses> {
+        Arc::new(Refuses {
+            inner: InMemoryLedger::default(),
+            refuse: refuse.to_vec(),
+            seen: AtomicUsize::new(0),
+        })
+    }
+
+    fn cost(&self, key: &str) -> u64 {
+        self.inner.usage(key).cost_usd_micros
+    }
+
+    fn refused(&self) -> bool {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.refuse.contains(&n)
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Refuses {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.refused() {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        if self.refused() {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record_once(key, usage, op).await
+    }
+}
+
+/// A run with tool `spend`, which reports 30 micro-dollars, on `ledger`
+/// under the `goal:1` cap, answering with `replies`. Output: the setup
+/// and the run.
+async fn spending_run(
+    replies: Vec<crate::run::Reply>,
+    ledger: Arc<Refuses>,
+) -> (crate::run::Setup, AgentRun) {
+    let mut s = setup(replies, PRICE);
+    s.io.ledger = ledger;
+    let spend = Usage {
+        cost_usd_micros: 30,
+        ..Usage::default()
+    };
+    s.io.tools
+        .register(Arc::new(typed_tool(
+            "spend",
+            "test tool",
+            move |_: Q, _: ToolContext| async move { Ok(ToolOutput::text("ok").with_usage(spend)) },
+        )))
+        .unwrap();
+    let run = AgentRun::new(
+        &persona("tools = ['spend']"),
+        vec![Message::text(Role::User, "Go")],
+        goal(),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    (s, run)
+}
+
+/// The model call's 20 is refused and saved owed at step 1; the next
+/// step records it and its save is lost. Resumed from step 1, in the
+/// 0.5 shape or with each owed entry cut to the 0.4 three items, the
+/// settle takes the same op and the 20 counts once.
+async fn a_lost_save_after_a_settle_counts_once(as_0_4: bool) {
+    let ledger = Refuses::new(&[1]);
+    let (s, mut run) = spending_run(vec![text("done")], ledger.clone()).await;
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
+    assert!(run.owes());
+    let mut saved = run.checkpoint();
+    if as_0_4 {
+        for e in saved.state["unrecorded"].as_array_mut().unwrap() {
+            e.as_array_mut().unwrap().truncate(3);
+        }
+    }
+    let _ = run.step(&s.io).await;
+    assert!(!run.owes());
+    assert_eq!(ledger.cost("goal:1"), 20);
+    let mut again = AgentRun::from_checkpoint(&saved).unwrap();
+    assert!(again.owes());
+    let _ = again.step(&s.io).await;
+    assert!(!again.owes());
+    assert_eq!(
+        ledger.cost("goal:1"),
+        20,
+        "the resumed settle counted the cost again"
+    );
+}
+
+#[tokio::test]
+async fn a_settled_entry_whose_save_was_lost_counts_once_on_resume() {
+    a_lost_save_after_a_settle_counts_once(false).await;
+}
+
+#[tokio::test]
+async fn a_0_4_shaped_owed_entry_whose_save_was_lost_counts_once_on_0_5() {
+    a_lost_save_after_a_settle_counts_once(true).await;
+}
+
+/// The model call's 20 is owed at step 1 (index 0), recorded at step 2,
+/// and the tool's 30, billed mid-step 2 and refused, is saved owed at
+/// step 2, index 0 too. The two ops differ by step, so both count.
+#[tokio::test]
+async fn an_entry_owed_at_one_step_start_and_one_billed_mid_step_both_count() {
+    let ledger = Refuses::new(&[1, 3]);
+    let (s, mut run) = spending_run(
+        vec![calls(&[("c1", "spend")]), text("done")],
+        ledger.clone(),
+    )
+    .await;
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
+    assert!(run.owes());
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
+    assert_eq!(ledger.cost("goal:1"), 20, "the step 1 entry was recorded");
+    assert!(run.owes(), "the mid-step tool spend was refused");
+    let out = step_to_end(&mut run, &s.io).await;
+    assert_eq!(out, troupekit_agent::StepOutcome::Done(json!("done")));
+    assert_eq!(
+        ledger.cost("goal:1"),
+        20 + 30 + 20,
+        "an entry went uncounted"
+    );
+}
+
+/// Two tool spends of 30 on one key are owed at step 2. `settle_owed`
+/// records the first and the ledger refuses the second; that save is
+/// lost. Resumed from step 2 through `step`, the first takes the same op
+/// and counts once, the second counts once, and the step's model call adds 20.
+#[tokio::test]
+async fn a_partial_settle_owed_then_a_resume_through_step_counts_each_once() {
+    let ledger = Refuses::new(&[2, 4]);
+    let (s, mut run) = spending_run(
+        vec![calls(&[("c1", "spend"), ("c2", "spend")]), text("done")],
+        ledger.clone(),
+    )
+    .await;
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
+    assert_eq!(run.owed().len(), 2, "both tool spends are owed");
+    let saved = run.checkpoint();
+    assert!(run.settle_owed(&s.io).await.is_err());
+    assert_eq!(ledger.cost("goal:1"), 20 + 30);
+    let mut again = AgentRun::from_checkpoint(&saved).unwrap();
+    let _ = again.step(&s.io).await;
+    assert!(!again.owes());
+    assert_eq!(
+        ledger.cost("goal:1"),
+        20 + 30 + 30 + 20,
+        "each owed tool spend counts once, then the second model call"
+    );
+}

@@ -169,15 +169,32 @@ const SIMILAR_PREFIX: &str = "similar:";
 const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
 
 /// One cost this run owes: the ledger key, the usage, the id of the hold
-/// that covers it, and the clock time in ms it was spent, `None` for an
-/// entry a 0.4 checkpoint saved without one. Saved as an array.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// that covers it, the clock time in ms it was spent (`None` for an entry
+/// a 0.4 checkpoint saved without one) and the record-once `op` that
+/// `stamp_ops` gives it at a step start. Saved as an array without `op`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "OwedSaved", into = "OwedSaved")]
 struct Owed {
     key: String,
     usage: Usage,
     hold: Option<u64>,
     at_ms: Option<i64>,
+    op: Option<String>,
+}
+
+impl PartialEq for Owed {
+    fn eq(&self, other: &Owed) -> bool {
+        (&self.key, self.usage, self.hold, self.at_ms)
+            == (&other.key, other.usage, other.hold, other.at_ms)
+    }
+}
+
+/// The record-once op of the hold-less entry at `index` of the owed list
+/// of run `run_id` as it stands at the start of step `steps`: the id
+/// 0.4.3 derives too, so a checkpoint either line saved dedups the same.
+/// Output: the op.
+fn op_at(run_id: RunId, steps: u64, index: usize) -> String {
+    format!("{run_id}@{steps}#{index}")
 }
 
 impl Owed {
@@ -209,6 +226,7 @@ impl From<OwedSaved> for Owed {
             usage,
             hold,
             at_ms,
+            op: None,
         }
     }
 }
@@ -770,8 +788,56 @@ impl AgentRun {
         if !self.owes() {
             return Ok(());
         }
+        self.stamp_ops();
         self.steps += 1;
         self.settle(io).await
+    }
+
+    /// Gives each hold-less entry owed at this step start its op `op_at`
+    /// of the steps and list a resume of the step's checkpoint loads, so a
+    /// settle that a lost save repeats counts once. An entry billed later
+    /// in the step has none and records plainly. Output: none.
+    fn stamp_ops(&mut self) {
+        let (run_id, steps) = (self.run_id, self.steps);
+        for (i, o) in self.unrecorded.iter_mut().enumerate() {
+            o.op = o.hold.is_none().then(|| op_at(run_id, steps, i));
+        }
+        assert!(self
+            .unrecorded
+            .iter()
+            .all(|o| o.hold.is_some() != o.op.is_some()));
+    }
+
+    /// Returns what this run owes, as `owed` does, as entries carrying the
+    /// record-once op each hold-less one takes at the next step start, so a
+    /// caller that records them dedups against this run's own settle.
+    /// Returns an owned copy: the run is unchanged.
+    pub fn owed_entries(&self) -> Vec<OwedEntry> {
+        let entries: Vec<OwedEntry> = self
+            .unrecorded
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let e = OwedEntry::new(o.key.clone(), o.usage, o.hold, o.at_ms);
+                match o.hold {
+                    None => e.with_op(op_at(self.run_id, self.steps, i)),
+                    Some(_) => e,
+                }
+            })
+            .collect();
+        assert_eq!(entries.len(), self.unrecorded.len());
+        entries
+    }
+
+    /// Removes and returns everything this run owes, as
+    /// `take_owed_with_holds` does, as entries carrying the ops
+    /// `owed_entries` gives, with the in-process holds behind them.
+    /// Output: the entries in the order owed, and the holds.
+    pub fn take_owed_entries_with_holds(&mut self) -> (Vec<OwedEntry>, OwedHolds) {
+        let entries = self.owed_entries();
+        let (taken, holds) = self.take_owed_with_holds();
+        assert_eq!(taken.len(), entries.len(), "every owed entry is taken once");
+        (entries, holds)
     }
 
     /// Removes and returns everything this run owes, per key with the id
@@ -877,6 +943,7 @@ impl AgentRun {
             usage: e.usage,
             hold: e.hold,
             at_ms: e.spent_at_ms,
+            op: None,
         });
         self.unrecorded.splice(0..0, back);
         self.handed.append(&mut self.passed);
@@ -990,6 +1057,7 @@ impl AgentRun {
                 usage: e.usage,
                 hold: e.hold,
                 at_ms: Some(spent),
+                op: None,
             });
             if let Some(id) = e.hold.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
@@ -1189,6 +1257,7 @@ impl AgentRun {
     }
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
+        self.stamp_ops();
         if self.owes() || !self.unrecorded_rows.is_empty() {
             if let Err(e) = self.settle(io).await {
                 self.steps += 1;
@@ -1575,9 +1644,10 @@ impl AgentRun {
         let foreign = self.handed.clone();
         self.prune_handed();
         while let Some(o) = self.unrecorded.first().cloned() {
-            match o.hold {
-                Some(id) => io.ledger().record_held(&o.key, o.usage, id).await?,
-                None => io.ledger().record(&o.key, o.usage).await?,
+            match (o.hold, &o.op) {
+                (Some(id), _) => io.ledger().record_held(&o.key, o.usage, id).await?,
+                (None, Some(op)) => io.ledger().record_once(&o.key, o.usage, op).await?,
+                (None, None) => io.ledger().record(&o.key, o.usage).await?,
             }
             self.unrecorded.remove(0);
             self.prune_handed();
@@ -2076,6 +2146,7 @@ impl AgentRun {
                     usage,
                     hold,
                     at_ms,
+                    op: None,
                 }),
         );
         if let Err(e) = self.settle(io).await {
@@ -2179,6 +2250,7 @@ impl AgentRun {
                 usage: out.usage,
                 hold,
                 at_ms: Some(*done_ms),
+                op: None,
             }));
             self.take_room(out.room.as_ref());
             self.take_over(&out.owed, &keys, *done_ms);
