@@ -1,0 +1,456 @@
+//! `cargo xtask scan-secrets <path>...`: reads every file under the paths
+//! a job is about to upload or publish (terminal casts, logs, result
+//! files, the job summary) and fails when one holds the value of a secret
+//! the job holds or a key-shaped string. The secret names come from
+//! $E2E_SECRET_ENV, a comma-separated list; each set value is read from
+//! the environment and never printed. A cast is also read as its decoded
+//! output stream, so a secret split across events is found, and every
+//! text is read again with terminal escape codes removed. Video and image
+//! files are skipped: GIF and MP4 frames are rendered from casts this scan
+//! covers. Exits 1 on any finding, naming the file, the rule and the byte
+//! offset, never the matched text.
+
+use regex::Regex;
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The variable that lists the names of the secrets a job holds.
+pub const SECRET_ENV: &str = "E2E_SECRET_ENV";
+
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_FILES: usize = 200_000;
+const MIN_SECRET_CHARS: usize = 8;
+const MEDIA: [&str; 7] = ["gif", "mp4", "mov", "webm", "png", "jpg", "jpeg"];
+const CAST_ENV_ALLOWED: [&str; 2] = ["SHELL", "TERM"];
+const PATTERNS: [(&str, &str); 6] = [
+    ("sk- key", r"\bsk-[A-Za-z0-9_\-]{20,}"),
+    ("Google API key", r"AIza[0-9A-Za-z_\-]{35}"),
+    ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
+    ("GitHub token", r"\bgithub_pat_[A-Za-z0-9_]{22,}"),
+    ("Bearer token", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{12,}"),
+    ("password=", r#"(?i)password=[^\s&;,'"]+"#),
+];
+const ESCAPES: &str = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])";
+
+/// One match: the file, which reading of it, the byte offset in that
+/// reading and the rule that fired. Never holds the matched text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub file: PathBuf,
+    pub view: &'static str,
+    pub offset: usize,
+    pub rule: String,
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {} at byte {} of the {} text",
+            self.file.display(),
+            self.rule,
+            self.offset,
+            self.view
+        )
+    }
+}
+
+/// The secret values and key patterns a scan looks for.
+pub struct Rules {
+    secrets: Vec<(String, String)>,
+    patterns: Vec<(&'static str, Regex)>,
+    escapes: Regex,
+}
+
+impl Rules {
+    /// Builds the rules. Input: (name, value) pairs of the job's secrets.
+    /// Output: the rules, or an error naming a value too short to scan for.
+    pub fn new(secrets: Vec<(String, String)>) -> Result<Self, String> {
+        for (name, value) in &secrets {
+            if value.chars().count() < MIN_SECRET_CHARS {
+                return Err(format!(
+                    "scan-secrets: {name} holds a value under {MIN_SECRET_CHARS} characters, too short to scan for"
+                ));
+            }
+        }
+        let patterns = PATTERNS
+            .iter()
+            .map(|(rule, re)| {
+                Regex::new(re)
+                    .map(|r| (*rule, r))
+                    .map_err(|e| format!("scan-secrets: {rule}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(patterns.len(), PATTERNS.len(), "every pattern compiles");
+        let escapes = Regex::new(ESCAPES).map_err(|e| format!("scan-secrets: escapes: {e}"))?;
+        Ok(Self {
+            secrets,
+            patterns,
+            escapes,
+        })
+    }
+
+    /// The first hit of each rule in one text. Input: the text. Output:
+    /// (rule, byte offset) pairs.
+    fn hits(&self, text: &str) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for (name, value) in &self.secrets {
+            if let Some(at) = text.find(value.as_str()) {
+                out.push((format!("the value of {name}"), at));
+            }
+        }
+        for (rule, re) in &self.patterns {
+            if let Some(m) = re.find(text) {
+                out.push(((*rule).to_string(), m.start()));
+            }
+        }
+        out
+    }
+
+    /// Removes terminal escape sequences. Input: text. Output: the text
+    /// without CSI, OSC and two-byte escapes.
+    fn plain(&self, text: &str) -> String {
+        self.escapes.replace_all(text, "").into_owned()
+    }
+}
+
+/// Reads the secrets a list names. Input: the comma-separated names and a
+/// lookup. Output: (name, trimmed value) pairs for the set, non-empty ones.
+pub fn secrets_from(list: &str, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            let value = lookup(name)?.trim().to_string();
+            (!value.is_empty()).then(|| (name.to_string(), value))
+        })
+        .collect()
+}
+
+/// The rules for this process: the secrets $E2E_SECRET_ENV names plus
+/// every key pattern. Output: the rules, or the short-value error.
+pub fn rules_from_env() -> Result<Rules, String> {
+    let list = std::env::var(SECRET_ENV).unwrap_or_default();
+    Rules::new(secrets_from(&list, |name| std::env::var(name).ok()))
+}
+
+/// Splits a cast into the env names its header captured and its decoded
+/// event stream. Input: the cast text. Output: the names and every
+/// event's data joined in order.
+fn cast_parts(text: &str) -> (Vec<String>, String) {
+    let mut lines = text.lines();
+    let env = lines
+        .next()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|header| {
+            header
+                .get("env")
+                .and_then(|env| env.as_object())
+                .map(|env| env.keys().cloned().collect())
+        })
+        .unwrap_or_default();
+    let mut stream = String::new();
+    for line in lines {
+        if let Ok(serde_json::Value::Array(event)) = serde_json::from_str(line) {
+            if let Some(data) = event.get(2).and_then(|d| d.as_str()) {
+                stream.push_str(data);
+            }
+        }
+    }
+    (env, stream)
+}
+
+/// Scans one file's bytes. Input: the rules, the file path and its bytes.
+/// Output: one finding per rule, from the first reading that shows it.
+pub fn scan_bytes(rules: &Rules, file: &Path, bytes: &[u8]) -> Vec<Finding> {
+    let raw = String::from_utf8_lossy(bytes);
+    let plain = rules.plain(&raw);
+    let mut views: Vec<(&'static str, String)> =
+        vec![("raw", raw.into_owned()), ("escape-free", plain)];
+    let mut findings = Vec::new();
+    if file.extension().is_some_and(|e| e == "cast") {
+        let (env, stream) = cast_parts(&views[0].1);
+        for name in env
+            .iter()
+            .filter(|n| !CAST_ENV_ALLOWED.contains(&n.as_str()))
+        {
+            findings.push(Finding {
+                file: file.to_path_buf(),
+                view: "cast header",
+                offset: 0,
+                rule: format!("environment variable {name} captured in the cast header"),
+            });
+        }
+        let plain = rules.plain(&stream);
+        views.push(("cast output", stream));
+        views.push(("escape-free cast output", plain));
+    }
+    let mut seen = HashSet::new();
+    for (view, text) in &views {
+        for (rule, offset) in rules.hits(text) {
+            if seen.insert(rule.clone()) {
+                findings.push(Finding {
+                    file: file.to_path_buf(),
+                    view,
+                    offset,
+                    rule,
+                });
+            }
+        }
+    }
+    findings
+}
+
+/// Whether a file is a video or an image, which the scan cannot read as
+/// text. Input: the path. Output: true for the media extensions.
+fn media(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Scans every file under the paths, following links. Input: the rules
+/// and the paths. Output: files read, video or image files skipped, and
+/// the findings, or an error for a missing path or an unreadable file.
+pub fn scan_paths(
+    rules: &Rules,
+    paths: &[PathBuf],
+) -> Result<(usize, usize, Vec<Finding>), String> {
+    let mut read = 0usize;
+    let mut skipped = 0usize;
+    let mut findings = Vec::new();
+    for path in paths {
+        if !path.exists() {
+            return Err(format!("scan-secrets: {} does not exist", path.display()));
+        }
+        for entry in walkdir::WalkDir::new(path).follow_links(true) {
+            let entry = entry.map_err(|e| format!("scan-secrets: {e}"))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if read + skipped >= MAX_FILES {
+                return Err(format!("scan-secrets: over {MAX_FILES} files"));
+            }
+            let file = entry.path();
+            if media(file) {
+                skipped += 1;
+                continue;
+            }
+            let size = entry
+                .metadata()
+                .map_err(|e| format!("scan-secrets: {}: {e}", file.display()))?
+                .len();
+            if size > MAX_FILE_BYTES {
+                findings.push(Finding {
+                    file: file.to_path_buf(),
+                    view: "raw",
+                    offset: 0,
+                    rule: format!("over {} MiB, too large to scan", MAX_FILE_BYTES >> 20),
+                });
+                continue;
+            }
+            let bytes = std::fs::read(file)
+                .map_err(|e| format!("scan-secrets: {}: {e}", file.display()))?;
+            findings.extend(scan_bytes(rules, file, &bytes));
+            read += 1;
+        }
+    }
+    assert!(read + skipped <= MAX_FILES, "the walk is bounded");
+    Ok((read, skipped, findings))
+}
+
+/// Runs the command. Input: the paths. Output: 0 when clean, else 1
+/// after printing each finding as a workflow error.
+pub fn main(args: &[String]) -> Result<u8, String> {
+    if args.is_empty() {
+        return Err("usage: scan-secrets <path...>".into());
+    }
+    let rules = rules_from_env()?;
+    let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    let (read, skipped, findings) = scan_paths(&rules, &paths)?;
+    println!(
+        "scan-secrets: {read} files read, {skipped} video or image files skipped, {} secret values and {} key patterns checked",
+        rules.secrets.len(),
+        rules.patterns.len()
+    );
+    if findings.is_empty() {
+        return Ok(0);
+    }
+    for finding in &findings {
+        eprintln!("::error::{finding}");
+    }
+    eprintln!(
+        "scan-secrets: {} findings; nothing under these paths may be uploaded or published",
+        findings.len()
+    );
+    Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "sk-ant-api03-Zq7XwP2mR9tLk4VbN8cJ1hF6dS3aG0eY5uI";
+
+    fn rules() -> Rules {
+        Rules::new(vec![("ANTHROPIC_API_KEY".into(), KEY.into())]).expect("rules")
+    }
+
+    fn rules_of(findings: &[Finding]) -> Vec<String> {
+        findings.iter().map(|f| f.rule.clone()).collect()
+    }
+
+    #[test]
+    fn finds_a_secret_split_across_cast_events() {
+        let (a, b) = KEY.split_at(10);
+        let cast = format!(
+            "{{\"version\":3,\"term\":{{\"cols\":160,\"rows\":48}}}}\n[0.1,\"o\",\"key: {a}\"]\n[0.2,\"o\",\"{b}\\r\\n\"]\n"
+        );
+        let found = scan_bytes(&rules(), Path::new("r/t.cast"), cast.as_bytes());
+        let names = rules_of(&found);
+        assert!(
+            names.contains(&"the value of ANTHROPIC_API_KEY".to_string()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"sk- key".to_string()), "{names:?}");
+        assert!(found.iter().all(|f| f.view.contains("cast output")));
+    }
+
+    #[test]
+    fn finds_a_secret_with_escape_codes_inside() {
+        let (a, b) = KEY.split_at(12);
+        let log = format!("token \x1b[1;31m{a}\x1b[0m{b} sent");
+        let found = scan_bytes(&rules(), Path::new("r/run.log"), log.as_bytes());
+        assert!(
+            rules_of(&found).contains(&"the value of ANTHROPIC_API_KEY".to_string()),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|f| f.view == "escape-free"));
+    }
+
+    #[test]
+    fn every_key_pattern_fires() {
+        let none = Rules::new(Vec::new()).expect("rules");
+        let google = format!("key AIza{}", "x".repeat(35));
+        let github = format!("token ghp_{}", "A".repeat(36));
+        let samples = [
+            (
+                "sk- key",
+                "OPENAI sk-proj-AbCdEfGhIjKlMnOpQrStUv".to_string(),
+            ),
+            ("Google API key", google),
+            ("GitHub token", github),
+            (
+                "Bearer token",
+                "Authorization: Bearer abcdefghijklmnop12".to_string(),
+            ),
+            ("password=", "postgres?password=hunter22&ssl=1".to_string()),
+        ];
+        for (rule, text) in samples {
+            let found = scan_bytes(&none, Path::new("s.log"), text.as_bytes());
+            assert_eq!(rules_of(&found), [rule], "{text}");
+        }
+    }
+
+    #[test]
+    fn ordinary_test_output_is_clean() {
+        let text = "test features::wrong_api_key_is_a_clear_error_without_the_key ... ok\n\
+                    How do I reset my password?\nthe Bearer scheme\nrisk-free task-list sk-short AIza\n\
+                    disk-backed-store-and-more-words agent--ask--answers_from_the_real_model\n";
+        let found = scan_bytes(&rules(), Path::new("t.log"), text.as_bytes());
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_cast_header_env_names_the_variable_not_the_value() {
+        let cast = format!(
+            "{{\"version\":3,\"env\":{{\"SHELL\":\"/bin/bash\",\"ANTHROPIC_API_KEY\":\"{KEY}\"}}}}\n"
+        );
+        let found = scan_bytes(&rules(), Path::new("t.cast"), cast.as_bytes());
+        let names = rules_of(&found);
+        assert!(
+            names.contains(
+                &"environment variable ANTHROPIC_API_KEY captured in the cast header".to_string()
+            ),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|r| r.contains("SHELL")), "{names:?}");
+        assert!(found.iter().all(|f| !f.to_string().contains(KEY)));
+    }
+
+    #[test]
+    fn secrets_come_from_the_named_variables_and_short_ones_are_refused() {
+        let env = |n: &str| match n {
+            "A" => Some(format!("  {KEY}\n")),
+            "B" => Some(String::new()),
+            "C" => Some("abc".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            secrets_from("A, B,,D", env),
+            [("A".to_string(), KEY.to_string())]
+        );
+        assert!(Rules::new(secrets_from("C", env)).is_err());
+    }
+
+    #[test]
+    fn walks_paths_skips_video_and_refuses_a_missing_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("a.gif"), KEY).expect("gif");
+        std::fs::create_dir(dir.path().join("e2e")).expect("dir");
+        std::fs::write(
+            dir.path().join("e2e/index.md"),
+            format!("| t | pass | {KEY} |"),
+        )
+        .expect("index");
+        std::fs::write(
+            dir.path().join("e2e/clean.jsonl"),
+            "{\"status\":\"pass\"}\n",
+        )
+        .expect("rows");
+        let (read, skipped, found) =
+            scan_paths(&rules(), &[dir.path().to_path_buf()]).expect("scan");
+        assert_eq!((read, skipped), (2, 1));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|f| f.file.ends_with("e2e/index.md")));
+        assert!(scan_paths(&rules(), &[dir.path().join("missing")]).is_err());
+    }
+
+    #[test]
+    fn the_e2e_workflow_lists_every_secret_its_jobs_hold() {
+        let root = super::super::repo_root();
+        let e2e = std::fs::read_to_string(root.join(".github/workflows/e2e.yml")).expect("e2e.yml");
+        let listed: Vec<&str> = Regex::new(r"(?m)^\s*E2E_SECRET_ENV:\s*(\S+)\s*$")
+            .expect("regex")
+            .captures_iter(&e2e)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        assert_eq!(listed.len(), 1, "one E2E_SECRET_ENV, at the workflow level");
+        let names: Vec<&str> = listed[0].split(',').collect();
+        let held: Vec<&str> = Regex::new(
+            r"(?m)^\s*([A-Z][A-Z0-9_]*):\s*\$\{\{\s*(?:secrets\.[A-Za-z0-9_]+|github\.token)\s*\}\}",
+        )
+        .expect("regex")
+        .captures_iter(&e2e)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .collect();
+        assert!(!held.is_empty(), "e2e.yml holds the provider keys");
+        for name in held {
+            assert!(
+                names.contains(&name),
+                "{name} is held by a job in e2e.yml but missing from E2E_SECRET_ENV"
+            );
+        }
+        assert!(
+            !e2e.contains("secrets: inherit"),
+            "the device jobs get no secret"
+        );
+        let mobile =
+            std::fs::read_to_string(root.join(".github/workflows/mobile.yml")).expect("mobile.yml");
+        assert!(
+            !mobile.contains("secrets.") && !mobile.contains("github.token"),
+            "the recorded device jobs hold no secret, so their scan is patterns only"
+        );
+    }
+}

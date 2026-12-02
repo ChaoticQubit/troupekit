@@ -27,6 +27,7 @@ pub mod recordings_index;
 pub mod release_push;
 pub mod release_update;
 pub mod run_examples;
+pub mod scan_secrets;
 pub mod size_report;
 
 pub const USAGE: &str = "repository and CI commands:
@@ -50,6 +51,7 @@ pub const USAGE: &str = "repository and CI commands:
   record-each <out> cargo|pytest -- <args...>   each test in its own recording
   record-device <out> ios <udid>|android <adb> <test...>   each device test on screen video
   recordings-index <claims> <videos> <out.json> <results...>   video to test to claim index
+  scan-secrets <path...>            no secret value or key pattern in files to upload
   build-aar [--check] [--emulator]  Android AAR
   build-xcframework [--check]       Swift XCFramework
   build-wheel [out dir]             Python abi3 wheel
@@ -80,6 +82,7 @@ pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
         "record-device" => record_device::main(args),
         "exit-code" => record::exit_code(args),
         "recordings-index" => recordings_index::main(args),
+        "scan-secrets" => scan_secrets::main(args),
         "build-aar" => build_aar::main(args),
         "build-xcframework" => build_xcframework::main(args),
         "build-wheel" => build_wheel::main(args),
