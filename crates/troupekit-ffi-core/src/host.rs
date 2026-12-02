@@ -8,10 +8,28 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Duration;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput};
 use troupekit_trace::{CallbackSink, Trace, TraceSink};
+
+/// How long troupekit waits on a host callback before it gives up, the
+/// read timeout of the built-in reqwest transport. Transport and model
+/// waits restart on every chunk or delta; a tool or embedder call, a
+/// model's capabilities and a transport's head each get it once.
+#[cfg(not(test))]
+pub(crate) const HOST_IDLE: Duration = Duration::from_secs(300);
+
+/// `HOST_IDLE` in this crate's unit tests, so a stalled host test ends
+/// in well under a second instead of five minutes.
+#[cfg(test)]
+pub(crate) const HOST_IDLE: Duration = Duration::from_millis(200);
+
+/// How long the stalled hosts of the unit tests block: past `HOST_IDLE`,
+/// short enough that the test runtime's shutdown does not wait long.
+#[cfg(test)]
+pub(crate) const HOST_STALL: Duration = Duration::from_secs(2);
 
 pub(crate) const MAX_TOOL_NAME_BYTES: usize = 64;
 pub(crate) const MAX_TOOL_DESCRIPTION_BYTES: usize = 16 * 1024;
@@ -96,7 +114,8 @@ pub trait HostTool: Send + Sync {
 
     /// Runs the tool on `args_json`, arguments that match the schema.
     /// Output: the result text, at most 1 MiB, or a `HostError` the
-    /// model sees as an error result. Runs on a blocking worker thread.
+    /// model sees as an error result. Runs on a blocking worker thread;
+    /// after 300 s the run goes on with a timeout error result.
     fn call(&self, args_json: String) -> Result<String, HostError>;
 }
 
@@ -116,7 +135,8 @@ pub trait HostModel: Send + Sync {
 
     /// Answers `request`, pushing text deltas to `sink` when streaming.
     /// Output: the whole reply with token counts, or a `HostError`.
-    /// Runs on a blocking worker thread.
+    /// Runs on a blocking worker thread; 300 s with no delta and no
+    /// reply fails the call as stalled.
     fn generate(&self, request: HostRequest, sink: Arc<TokenSink>) -> Result<HostReply, HostError>;
 }
 
@@ -132,7 +152,7 @@ pub trait HostEmbedder: Send + Sync {
 
     /// Embeds `texts`, one vector per text, in order.
     /// Output: the vectors, or a `HostError`.
-    /// Runs on a blocking worker thread.
+    /// Runs on a blocking worker thread; after 300 s the call fails.
     fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, HostError>;
 }
 
@@ -143,7 +163,8 @@ pub trait HostEmbedder: Send + Sync {
 pub trait HostTransport: Send + Sync {
     /// Sends `request` and reports the response to `sink` before it
     /// returns. Output: `Ok` once the body is done, or a `HostError`
-    /// for a network failure. Runs on a blocking worker thread.
+    /// for a network failure. Runs on a blocking worker thread; 300 s
+    /// without the head or between chunks fails the call as a timeout.
     fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError>;
 }
 
@@ -156,6 +177,7 @@ pub struct TokenSink {
     deltas: Option<tokio::sync::mpsc::Sender<String>>,
     state: Mutex<SinkText>,
     cap: usize,
+    active: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +192,7 @@ impl TokenSink {
     /// Empty deltas and deltas past the reply cap are dropped; while the
     /// queue is full, deltas are joined and sent as one once it drains.
     pub fn delta(&self, text: String) {
+        self.active.notify_one();
         let Some(deltas) = &self.deltas else {
             return;
         };
@@ -210,8 +233,16 @@ impl TokenSink {
             deltas: forward.then_some(sender),
             state: Mutex::new(SinkText::default()),
             cap,
+            active: tokio::sync::Notify::new(),
         };
         (Arc::new(sink), receiver)
+    }
+
+    /// Waits for the host's next `delta` call, forwarded or not, so the
+    /// run can tell a host that streams from one that stalled. Output:
+    /// none, once a delta came since the last wait.
+    pub(crate) async fn active(&self) {
+        self.active.notified().await;
     }
 }
 
@@ -444,15 +475,23 @@ impl Tool for HostToolAdapter {
     async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let host = self.host.clone();
         let args_json = args.to_string();
-        let called = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.call(args_json)))
-        })
+        let called = tokio::time::timeout(
+            HOST_IDLE,
+            tokio::task::spawn_blocking(move || {
+                catch_unwind(AssertUnwindSafe(|| host.call(args_json)))
+            }),
+        )
         .await;
         let panicked = || ToolOutput::error(format!("host tool `{}` panicked", self.spec.name));
         let output = match called {
-            Ok(Ok(Ok(text))) => ToolOutput::text(text),
-            Ok(Ok(Err(error))) => ToolOutput::error(error.message),
-            Ok(Err(_)) | Err(_) => panicked(),
+            Ok(Ok(Ok(Ok(text)))) => ToolOutput::text(text),
+            Ok(Ok(Ok(Err(error)))) => ToolOutput::error(error.message),
+            Ok(Ok(Err(_)) | Err(_)) => panicked(),
+            Err(_) => ToolOutput::error(format!(
+                "host tool `{}` did not answer within {} s",
+                self.spec.name,
+                HOST_IDLE.as_secs()
+            )),
         };
         if output.content.len() > MAX_TOOL_OUTPUT_BYTES {
             return Ok(ToolOutput::error("tool output over 1 MiB"));
@@ -510,10 +549,19 @@ impl troupekit_context::embed::Embedder for HostEmbedderAdapter {
         for batch in texts.chunks(MAX_EMBED_BATCH) {
             let host = self.host.clone();
             let sent = batch.to_vec();
-            let called = tokio::task::spawn_blocking(move || {
-                catch_unwind(AssertUnwindSafe(|| host.embed(sent)))
-            })
+            let called = tokio::time::timeout(
+                HOST_IDLE,
+                tokio::task::spawn_blocking(move || {
+                    catch_unwind(AssertUnwindSafe(|| host.embed(sent)))
+                }),
+            )
             .await;
+            let Ok(called) = called else {
+                return Err(ContextError::Embed(format!(
+                    "host embedder did not answer within {} s",
+                    HOST_IDLE.as_secs()
+                )));
+            };
             let got = match called {
                 Ok(Ok(Ok(got))) => got,
                 Ok(Ok(Err(error))) => {

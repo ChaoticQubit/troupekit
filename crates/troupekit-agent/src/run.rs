@@ -1314,6 +1314,9 @@ impl AgentRun {
     /// both the scope and the spec keep it, or writes its trace file. After
     /// a failed save, drop the in-memory run and restore it from the store;
     /// stepping it on records its debt under ops a restore will not reproduce.
+    /// A ledger write that commits and then errors stays owed under its call
+    /// op or hold, so a ledger that overrides `record_once` and
+    /// `record_held` counts it once when the next step settles it.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -2599,7 +2602,9 @@ impl AgentRun {
 /// saving a checkpoint to `store` before the first step (when the store has
 /// none) and after every step. Returns the last outcome. After a failed
 /// save, drop the in-memory run and restore it from the store; stepping it
-/// on records its debt under ops a restore will not reproduce.
+/// on records its debt under ops a restore will not reproduce. A ledger
+/// write that commits and then errors stays owed under its call op or
+/// hold, and the next settle records it once as `AgentRun::step` says.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,

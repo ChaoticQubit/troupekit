@@ -1,4 +1,4 @@
-use crate::host::{HostTransport, HttpSink};
+use crate::host::{HostTransport, HttpSink, HOST_IDLE};
 use crate::records::{HostError, HostHeader, HostHttpRequest};
 use async_trait::async_trait;
 use std::any::Any;
@@ -97,6 +97,10 @@ impl Transport for HostTransportAdapter {
         let (head, finished) = tokio::select! {
             head = &mut head_rx => (head.ok(), None),
             sent = &mut job => (head_rx.try_recv().ok(), Some(sent)),
+            () = tokio::time::sleep(HOST_IDLE) => {
+                sink.close();
+                return Err(stalled("a response head"));
+            }
         };
         let Some(head) = head else {
             sink.close();
@@ -166,9 +170,29 @@ struct HostBody {
     sink: Arc<HttpSink>,
 }
 
+fn stalled(what: &str) -> HttpError {
+    HttpError::new(
+        HttpErrorKind::Timeout,
+        format!(
+            "host transport sent no {what} for {} s",
+            HOST_IDLE.as_secs()
+        ),
+    )
+}
+
 #[async_trait]
 impl Body for HostBody {
     async fn chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        if let Ok(next) = tokio::time::timeout(HOST_IDLE, self.next_chunk()).await {
+            return next;
+        }
+        self.sink.close();
+        Err(stalled("body chunk"))
+    }
+}
+
+impl HostBody {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
         if let Done::Running(job) = &mut self.job {
             tokio::select! {
                 got = self.chunks.recv() => {

@@ -419,6 +419,29 @@ async fn graph_nodes_share_one_local_agent() {
 }
 
 #[tokio::test]
+async fn graph_refuses_one_local_agent_with_two_settings() {
+    let agent = Agent::new("helper")
+        .instructions("Answer.")
+        .local(on_device("from the device", 0));
+    let greedy = troupekit_local::LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(42);
+    let err = Graph::new("pipe")
+        .agent("first", agent.clone())
+        .agent("second", agent.local_settings(greedy))
+        .edge("first", "second")
+        .build()
+        .await
+        .expect_err("two settings for one named local agent were accepted");
+    assert!(matches!(err, KitError::Config { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("two different agents are named `helper`"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn private_route_needs_no_cloud_key() {
     let both = RoutePolicy::parse(
         "office.toml",
