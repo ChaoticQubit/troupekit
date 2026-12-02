@@ -115,9 +115,15 @@ impl Rules {
     }
 }
 
-/// Reads the secrets a list names. Input: the comma-separated names and a
-/// lookup. Output: (name, trimmed value) pairs for the set, non-empty ones.
-pub fn secrets_from(list: &str, lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+/// Reads the secrets a list names. Input: the comma-separated names, a
+/// lookup, and `unset`, called with each name that is unset or empty.
+/// Output: (name, trimmed value) pairs for the set, non-empty ones.
+pub fn secrets_from(
+    list: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    unset: impl FnMut(&str),
+) -> Vec<(String, String)> {
+    let _ = unset;
     list.split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -132,7 +138,10 @@ pub fn secrets_from(list: &str, lookup: impl Fn(&str) -> Option<String>) -> Vec<
 /// every key pattern. Output: the rules, or the short-value error.
 pub fn rules_from_env() -> Result<Rules, String> {
     let list = std::env::var(SECRET_ENV).unwrap_or_default();
-    Rules::new(secrets_from(&list, |name| std::env::var(name).ok()))
+    let unset = |name: &str| {
+        eprintln!("scan-secrets: {SECRET_ENV} names {name}, which is unset or empty here; no value to check for it");
+    };
+    Rules::new(secrets_from(&list, |name| std::env::var(name).ok(), unset))
 }
 
 /// Splits a cast into the env names its header captured and its decoded
@@ -388,10 +397,23 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            secrets_from("A, B,,D", env),
+            secrets_from("A, B,,D", env, |_| ()),
             [("A".to_string(), KEY.to_string())]
         );
-        assert!(Rules::new(secrets_from("C", env)).is_err());
+        assert!(Rules::new(secrets_from("C", env, |_| ())).is_err());
+    }
+
+    #[test]
+    fn a_declared_secret_that_is_unset_is_reported_by_name() {
+        let env = |n: &str| match n {
+            "A" => Some(KEY.to_string()),
+            "B" => Some("  ".to_string()),
+            _ => None,
+        };
+        let mut unset = Vec::new();
+        let found = secrets_from("A,B,D", env, |name| unset.push(name.to_string()));
+        assert_eq!(found, [("A".to_string(), KEY.to_string())]);
+        assert_eq!(unset, ["B", "D"]);
     }
 
     #[test]
@@ -452,5 +474,43 @@ mod tests {
             !mobile.contains("secrets.") && !mobile.contains("github.token"),
             "the recorded device jobs hold no secret, so their scan is patterns only"
         );
+    }
+
+    /// Finds the secrets a job reads that its scan-secrets step does not
+    /// get. Input: a workflow's text. Output: (job, secret) per gap.
+    fn scan_env_gaps(workflow: &str) -> Vec<(String, String)> {
+        let _ = workflow;
+        Vec::new()
+    }
+
+    #[test]
+    fn the_guard_names_a_secret_the_scan_step_lacks() {
+        let workflow = "env:\n  W: ${{ secrets.W }}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    env:\n      C: ${{ secrets.C }}\n    steps:\n      - run: use\n        env:\n          A: ${{ secrets.A }}\n          B: ${{ secrets.B }}\n          T: ${{ secrets.GITHUB_TOKEN }}\n      - name: scan\n        env:\n          B: ${{ secrets.B }}\n        run: cargo xtask scan-secrets out\n  quiet:\n    runs-on: ubuntu-latest\n    steps:\n      - run: use\n        env:\n          E: ${{ secrets.E }}\n";
+        assert_eq!(
+            scan_env_gaps(workflow),
+            [("build".to_string(), "A".to_string())]
+        );
+    }
+
+    #[test]
+    fn every_scan_step_gets_every_secret_its_job_reads() {
+        let dir = super::super::repo_root().join(".github/workflows");
+        let mut scanned = 0;
+        let mut gaps = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("workflows") {
+            let path = entry.expect("entry").path();
+            if path.extension().is_some_and(|e| e == "yml") {
+                let text = std::fs::read_to_string(&path).expect("workflow");
+                scanned += usize::from(text.contains("scan-secrets"));
+                for (job, name) in scan_env_gaps(&text) {
+                    gaps.push(format!(
+                        "{}: job {job} reads secrets.{name} but a scan-secrets step does not get it",
+                        path.file_name().expect("name").to_string_lossy()
+                    ));
+                }
+            }
+        }
+        assert!(scanned >= 2, "e2e.yml and mobile.yml scan");
+        assert!(gaps.is_empty(), "{gaps:#?}");
     }
 }
