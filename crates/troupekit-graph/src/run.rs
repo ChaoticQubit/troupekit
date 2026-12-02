@@ -498,6 +498,7 @@ pub struct GraphRun {
     made: Vec<RunId>,
     #[serde(skip)]
     worked: bool,
+    #[serde(skip)]
     caps_read: bool,
     #[serde(default, skip_serializing_if = "no_tries")]
     owed_tries: u32,
