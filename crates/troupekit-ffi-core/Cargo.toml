@@ -20,6 +20,7 @@ troupekit-tools = { path = "../troupekit-tools", version = "0.4.1", default-feat
 troupekit-graph = { path = "../troupekit-graph", version = "0.4.1", default-features = false }
 troupekit-providers = { path = "../troupekit-providers", version = "0.4.1", default-features = false }
 troupekit-context = { path = "../troupekit-context", version = "0.4.1", optional = true }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.1", optional = true }
 troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
 async-trait.workspace = true
@@ -28,7 +29,8 @@ thiserror.workspace = true
 
 [features]
 default = ["sqlite", "reqwest", "knowledge"]
-sqlite = ["troupekit-kit/sqlite"]
+sqlite = ["troupekit-kit/sqlite", "dep:troupekit-store-sqlite"]
+sqlcipher = ["sqlite", "troupekit-store-sqlite/sqlcipher"]
 reqwest = ["troupekit-kit/reqwest"]
 knowledge = ["troupekit-kit/knowledge", "dep:troupekit-context"]
 

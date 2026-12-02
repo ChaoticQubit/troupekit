@@ -1289,6 +1289,41 @@ def test_update_state_edits_paused_run():
     assert "EDITED" in with_deadline(lambda: graph.answer(run_id, "ok", "true"))
 
 
+def test_store_key_needs_sqlcipher(tmp_path):
+    """A store key on a build without SQLCipher is refused, never stored plain.
+
+    Input: a host model agent with `sqlite_with` and a `StoreKey`. Output:
+    `TroupekitError` with code `Unsupported` naming #239 and not the key,
+    and no file at the path.
+    """
+    path = tmp_path / "locked.db"
+    key = troupekit.StoreKey("s3cret-store-key")
+    options = troupekit.SqliteOptions(durability=troupekit.StoreDurability.Normal)
+    agent = host_agent(ScriptedModel(["x"])).sqlite_with(str(path), options, key)
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        agent.build()
+    assert code_of(excinfo) == CODES["Unsupported"]
+    assert "#239" in excinfo.value.message
+    assert "s3cret" not in excinfo.value.message
+    assert not path.exists()
+
+
+def test_store_key_repr_hides_text():
+    """A store key prints redacted and no attribute returns its text.
+
+    Input: `StoreKey("s3cret")`. Output: `repr`, `str` and every public
+    attribute value lack the text; a blank key is a `Config` error.
+    """
+    key = troupekit.StoreKey("s3cret")
+    assert "s3cret" not in repr(key)
+    assert "s3cret" not in str(key)
+    values = [getattr(key, name) for name in dir(key) if not name.startswith("_")]
+    assert all("s3cret" not in str(value) for value in values)
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        troupekit.StoreKey("  ")
+    assert code_of(excinfo) == CODES["Config"]
+
+
 def test_every_case_is_implemented():
     """Every contract case name has a test in this runner.
 

@@ -27,6 +27,9 @@ import dev.troupekit.QuestionRoute
 import dev.troupekit.Reducer
 import dev.troupekit.RunStream
 import dev.troupekit.RuntimeSettings
+import dev.troupekit.SqliteOptions
+import dev.troupekit.StoreDurability
+import dev.troupekit.StoreKey
 import dev.troupekit.TeamMode
 import dev.troupekit.TokenSink
 import dev.troupekit.TroupekitException
@@ -1029,6 +1032,19 @@ abstract class ContractCases {
         graph.updateState(runId, "writer", "\"edited\"")
         val output = graph.answer(runId, "ok", "true")
         assertTrue(output, output.contains("EDITED"))
+    }
+
+    @Test
+    fun test_store_key_needs_sqlcipher() = runBlocking<Unit> {
+        val path = File(scratch(), "locked.db")
+        val key = StoreKey("s3cret-store-key")
+        val agent = hostAgent(ScriptedModel(listOf("x")))
+            .sqliteWith(path.path, SqliteOptions(StoreDurability.NORMAL), key)
+        val failure = expectFailure { agent.build() }
+        assertEquals(CODES["Unsupported"], failure.code)
+        assertTrue(failure.detail, failure.detail.contains("#239"))
+        assertFalse(failure.detail, failure.detail.contains("s3cret"))
+        assertFalse("no plain file is made", path.exists())
     }
 
     @Test

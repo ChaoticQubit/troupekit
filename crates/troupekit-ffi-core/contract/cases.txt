@@ -41,3 +41,4 @@ update_state_refuses_finished_run
 approval_pauses_then_answer_continues
 question_routes_on_answer
 update_state_edits_paused_run
+store_key_needs_sqlcipher

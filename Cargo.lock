@@ -2419,6 +2419,7 @@ dependencies = [
  "troupekit-graph",
  "troupekit-kit",
  "troupekit-providers",
+ "troupekit-store-sqlite",
  "troupekit-tools",
  "troupekit-trace",
 ]

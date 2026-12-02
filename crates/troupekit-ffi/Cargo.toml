@@ -27,6 +27,7 @@ uniffi = { version = "=0.33.0", default-features = false, features = ["macro-sca
 [features]
 default = ["sqlite", "reqwest", "knowledge"]
 sqlite = ["troupekit-ffi-core/sqlite"]
+sqlcipher = ["troupekit-ffi-core/sqlcipher"]
 reqwest = ["troupekit-ffi-core/reqwest"]
 knowledge = ["troupekit-ffi-core/knowledge"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]

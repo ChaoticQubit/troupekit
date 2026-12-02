@@ -1,6 +1,7 @@
 use crate::block::{flag, wait, wait_or_cancel, Cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
 use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
+use crate::records::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -77,6 +78,20 @@ impl AgentBuilder {
 
     fn sqlite(&self, path: String) -> Self {
         AgentBuilder(self.0.sqlite(path))
+    }
+
+    #[pyo3(signature = (path, options=None, key=None))]
+    fn sqlite_with(
+        &self,
+        path: String,
+        options: Option<SqliteOptions>,
+        key: Option<PyRef<'_, StoreKey>>,
+    ) -> Self {
+        let options = options.map_or_else(Default::default, Into::into);
+        AgentBuilder(
+            self.0
+                .sqlite_with(path, options, key.map(|key| key.0.clone())),
+        )
     }
 
     fn api_key(&self, key: String) -> Self {

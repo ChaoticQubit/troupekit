@@ -443,3 +443,61 @@ async fn cancel_token_stops_every_call_it_guards() {
         assert_eq!(ended.unwrap_err().code, ErrorCode::Cancelled);
     }
 }
+
+#[test]
+fn store_key_hides_its_text() {
+    let key = troupekit_ffi_core::StoreKey::new("s3cret-store-key".into()).unwrap();
+    assert!(!format!("{key:?}").contains("s3cret"), "{key:?}");
+    let err = troupekit_ffi_core::StoreKey::new("  ".into()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Config, "{err}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_with_defaults_reopens_a_sqlite_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.db").display().to_string();
+    let first = calc().sqlite(path.clone()).build().await.unwrap();
+    let run_id = first.start("1 + 2".into()).await.unwrap();
+    drop(first);
+    let options = troupekit_ffi_core::SqliteOptions::default();
+    let handle = calc()
+        .sqlite_with(path, options, None)
+        .build()
+        .await
+        .unwrap();
+    let progress = handle.resume_for(run_id.clone(), 0).await.unwrap();
+    assert_eq!(progress, Progress::Pending { run_id });
+}
+
+#[cfg(feature = "sqlcipher")]
+#[tokio::test]
+async fn store_key_locks_the_file() {
+    use troupekit_ffi_core::{SqliteOptions, StoreKey};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.db").display().to_string();
+    let key = || Some(StoreKey::new("s3cret-store-key".into()).unwrap());
+    let first = calc()
+        .sqlite_with(path.clone(), SqliteOptions::default(), key())
+        .build()
+        .await
+        .unwrap();
+    let run_id = first.start("1 + 2".into()).await.unwrap();
+    drop(first);
+    for other in [None, Some(StoreKey::new("wrong-store-key".into()).unwrap())] {
+        let err = calc()
+            .sqlite_with(path.clone(), SqliteOptions::default(), other)
+            .build()
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Store, "{err}");
+        assert!(!err.message.contains("store-key"), "{err}");
+    }
+    let handle = calc()
+        .sqlite_with(path, SqliteOptions::default(), key())
+        .build()
+        .await
+        .unwrap();
+    let progress = handle.resume_for(run_id.clone(), 0).await.unwrap();
+    assert_eq!(progress, Progress::Pending { run_id });
+}

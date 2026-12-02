@@ -723,3 +723,68 @@ impl From<MemoryConfig> for neutral::MemoryConfig {
         out
     }
 }
+
+/// How hard a store commit is pushed to disk, mirrored from
+/// `StoreDurability`. `Full` survives power loss; `Normal` is faster and
+/// can lose the last commits on power loss, never on a process kill.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreDurability {
+    Full,
+    Normal,
+}
+
+/// Settings of a SQLite checkpoint file, mirrored from `SqliteOptions`.
+/// The key is not a field; it comes as a `StoreKey`. Input to
+/// `sqlite_with`. Default durability: `StoreDurability.Full`.
+#[pyclass(frozen, get_all, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug)]
+pub struct SqliteOptions {
+    pub durability: StoreDurability,
+}
+
+#[pymethods]
+impl SqliteOptions {
+    #[new]
+    #[pyo3(signature = (durability=StoreDurability::Full))]
+    fn new(durability: StoreDurability) -> Self {
+        SqliteOptions { durability }
+    }
+}
+
+impl From<SqliteOptions> for neutral::SqliteOptions {
+    fn from(value: SqliteOptions) -> Self {
+        let durability = match value.durability {
+            StoreDurability::Full => neutral::StoreDurability::Full,
+            StoreDurability::Normal => neutral::StoreDurability::Normal,
+        };
+        neutral::SqliteOptions { durability }
+    }
+}
+
+/// The SQLCipher key of a checkpoint file, built from text. No attribute
+/// returns the text; `repr` and `str` print `StoreKey(<redacted>)`.
+/// Input to `sqlite_with`.
+#[pyclass(frozen, module = "troupekit")]
+pub struct StoreKey(pub(crate) std::sync::Arc<neutral::StoreKey>);
+
+#[pymethods]
+impl StoreKey {
+    #[new]
+    fn new(py: Python<'_>, text: String) -> PyResult<Self> {
+        neutral::StoreKey::new(text)
+            .map(StoreKey)
+            .map_err(|e| crate::error::raise(py, e))
+    }
+
+    /// Prints the key without its text. Input: none. Output: the text
+    /// `StoreKey(<redacted>)`.
+    fn __repr__(&self) -> String {
+        "StoreKey(<redacted>)".to_owned()
+    }
+
+    /// Same as `repr`. Input: none. Output: the redacted text.
+    fn __str__(&self) -> String {
+        self.__repr__()
+    }
+}

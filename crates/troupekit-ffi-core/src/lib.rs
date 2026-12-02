@@ -14,6 +14,7 @@ mod host_transport;
 mod host_transport_tests;
 mod records;
 mod runtime;
+mod store;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
@@ -36,6 +37,7 @@ pub use records::{
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
 pub use runtime::{init, RuntimeSettings};
+pub use store::{SqliteOptions, StoreDurability, StoreKey};
 pub use stream::RunStream;
 
 /// Returns the troupekit version this library was built from.

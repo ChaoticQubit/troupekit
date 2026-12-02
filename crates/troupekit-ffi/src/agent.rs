@@ -5,6 +5,7 @@ use crate::host::{
     TransportBridge,
 };
 use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -85,6 +86,18 @@ impl AgentBuilder {
 
     pub fn sqlite(&self, path: String) -> Arc<Self> {
         Self::wrap(self.0.sqlite(path))
+    }
+
+    #[uniffi::method(default(key = None))]
+    pub fn sqlite_with(
+        &self,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        let options = options.into();
+        let key = key.map(|key| key.0.clone());
+        Self::wrap(self.0.sqlite_with(path, options, key))
     }
 
     pub fn api_key(&self, key: String) -> Arc<Self> {

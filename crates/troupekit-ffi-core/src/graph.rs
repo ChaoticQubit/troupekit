@@ -3,6 +3,7 @@ use crate::error::{ErrorCode, FfiError};
 use crate::host::{guarded, host_tool, trace_categories, trace_sink, HostTool, TraceListener};
 use crate::records::{FfiQuestionRoute, FfiReducer, GraphResult, Progress};
 use crate::runtime::{check_input, spawn};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -178,6 +179,23 @@ impl GraphBuilder {
         self.update(|graph| {
             check_input("sqlite", &path)?;
             sqlite_storage(graph, path)
+        })
+    }
+
+    /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
+    /// `options`, and encrypted under `key` when one is given. A key on a
+    /// build without the `sqlcipher` feature fails `build` with
+    /// `Unsupported`; knowledge or memory on their own files stay plain.
+    /// Output: the same builder, for chaining.
+    pub fn sqlite_with(
+        self: &Arc<Self>,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("sqlite", &path)?;
+            crate::store::storage(&path, options, key.as_deref()).map(|s| graph.checkpoints(s))
         })
     }
 

@@ -125,3 +125,9 @@ GraphBuilder::approval
 GraphBuilder::question
 GraphHandle::answer
 FfiQuestionRoute
+StoreDurability
+SqliteOptions
+StoreKey
+StoreKey::new
+AgentBuilder::sqlite_with
+GraphBuilder::sqlite_with

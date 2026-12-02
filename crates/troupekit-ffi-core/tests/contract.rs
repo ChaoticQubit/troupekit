@@ -8,7 +8,7 @@ use troupekit_ffi_core::{
     HostReply, HostRequest, HostTool, HostTransport, HttpSink, TokenSink,
 };
 
-const CASES: [&str; 43] = [
+const CASES: [&str; 44] = [
     "version_matches_core",
     "missing_model_is_config_error",
     "missing_key_names_env_not_value",
@@ -52,6 +52,7 @@ const CASES: [&str; 43] = [
     "approval_pauses_then_answer_continues",
     "question_routes_on_answer",
     "update_state_edits_paused_run",
+    "store_key_needs_sqlcipher",
 ];
 
 #[test]
@@ -1490,4 +1491,32 @@ async fn update_state_edits_paused_run() {
         .await
         .unwrap();
     assert!(output.contains("EDITED"), "{output}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn store_key_needs_sqlcipher() {
+    use troupekit_ffi_core::{SqliteOptions, StoreDurability, StoreKey};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.db").display().to_string();
+    let key = StoreKey::new("s3cret-store-key".into()).unwrap();
+    let options = SqliteOptions {
+        durability: StoreDurability::Normal,
+    };
+    let built = agent(says("hello"))
+        .sqlite_with(path.clone(), options, Some(key))
+        .build()
+        .await;
+    if cfg!(feature = "sqlcipher") {
+        built.unwrap();
+        return;
+    }
+    let err = built.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported, "{err}");
+    assert!(err.message.contains("#239"), "{err}");
+    assert!(!err.message.contains("s3cret"), "{err}");
+    assert!(
+        !std::path::Path::new(&path).exists(),
+        "no plain file is made"
+    );
 }

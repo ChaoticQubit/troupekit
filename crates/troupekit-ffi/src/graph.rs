@@ -3,6 +3,7 @@ use crate::cancel::{neutral as neutral_token, CancelToken};
 use crate::error::TroupekitError;
 use crate::host::{HostTool, ToolBridge, TraceBridge, TraceListener};
 use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -67,6 +68,18 @@ impl GraphBuilder {
 
     pub fn sqlite(&self, path: String) -> Arc<Self> {
         Self::wrap(self.0.sqlite(path))
+    }
+
+    #[uniffi::method(default(key = None))]
+    pub fn sqlite_with(
+        &self,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        let options = options.into();
+        let key = key.map(|key| key.0.clone());
+        Self::wrap(self.0.sqlite_with(path, options, key))
     }
 
     pub fn max_steps(&self, steps: u32) -> Arc<Self> {

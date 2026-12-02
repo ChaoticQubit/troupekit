@@ -67,6 +67,9 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<records::HostReply>()?;
     module.add_class::<records::HostHeader>()?;
     module.add_class::<records::HostHttpRequest>()?;
+    module.add_class::<records::StoreDurability>()?;
+    module.add_class::<records::SqliteOptions>()?;
+    module.add_class::<records::StoreKey>()?;
     add_knowledge(module)
 }
 

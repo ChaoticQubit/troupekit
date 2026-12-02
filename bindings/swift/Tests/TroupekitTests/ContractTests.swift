@@ -902,6 +902,18 @@ final class ContractTests: XCTestCase {
         XCTAssertTrue(output.contains("EDITED"), output)
     }
 
+    func test_store_key_needs_sqlcipher() async throws {
+        let path = try scratch().appendingPathComponent("locked.db").path
+        let key = try StoreKey(text: "s3cret-store-key")
+        let agent = hostAgent(ScriptedModel(["x"]))
+            .sqliteWith(path: path, options: SqliteOptions(durability: .normal), key: key)
+        let (code, message) = await expectFailure { _ = try await agent.build() }
+        XCTAssertEqual(code, codes["Unsupported"], message)
+        XCTAssertTrue(message.contains("#239"), message)
+        XCTAssertFalse(message.contains("s3cret"), message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path), "no plain file is made")
+    }
+
     func testEveryCaseIsImplemented() throws {
         let text = try String(contentsOf: casesFile(), encoding: .utf8)
         let names = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }

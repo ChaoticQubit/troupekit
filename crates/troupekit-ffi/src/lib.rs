@@ -6,6 +6,7 @@ mod error;
 mod graph;
 mod host;
 mod records;
+mod store;
 mod stream;
 
 pub use agent::{AgentBuilder, AgentHandle};
@@ -23,6 +24,7 @@ pub use records::{
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
+pub use store::{SqliteOptions, StoreDurability, StoreKey};
 pub use stream::RunStream;
 
 /// Returns the troupekit version, exported to Swift and Kotlin.

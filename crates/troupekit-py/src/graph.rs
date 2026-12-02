@@ -2,6 +2,7 @@ use crate::agent::AgentBuilder;
 use crate::block::{flag, wait, wait_or_cancel, Cancel};
 use crate::host::{PyTool, PyTraceListener};
 use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
+use crate::records::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -62,6 +63,20 @@ impl GraphBuilder {
 
     fn sqlite(&self, path: String) -> Self {
         GraphBuilder(self.0.sqlite(path))
+    }
+
+    #[pyo3(signature = (path, options=None, key=None))]
+    fn sqlite_with(
+        &self,
+        path: String,
+        options: Option<SqliteOptions>,
+        key: Option<PyRef<'_, StoreKey>>,
+    ) -> Self {
+        let options = options.map_or_else(Default::default, Into::into);
+        GraphBuilder(
+            self.0
+                .sqlite_with(path, options, key.map(|key| key.0.clone())),
+        )
     }
 
     fn max_steps(&self, steps: u32) -> Self {
