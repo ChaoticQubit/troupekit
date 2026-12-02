@@ -8,8 +8,9 @@
 //! step; [`testing`] holds a closure model and tool for tests.
 //!
 //! Most applications reach this crate as `troupekit::graph` through the
-//! `troupekit` facade, whose runner steps, checkpoints and resumes graph
-//! runs; depend on it directly to drive a graph run from your own host.
+//! `troupekit` facade, whose runner drives graph runs over a troupe's queue
+//! and checkpoints; depend on it directly to drive a graph run from your
+//! own host.
 //!
 //! # Feature flags
 //!

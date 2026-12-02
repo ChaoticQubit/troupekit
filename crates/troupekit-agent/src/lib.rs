@@ -11,8 +11,8 @@
 //! steps a run and saves its checkpoints.
 //!
 //! Most applications reach this crate as `troupekit::agent` through the
-//! `troupekit` facade, whose runner steps, checkpoints and resumes agent
-//! runs; depend on it directly to run personas from your own host.
+//! `troupekit` facade; depend on it directly to run personas from your own
+//! host.
 //!
 //! # Feature flags
 //!

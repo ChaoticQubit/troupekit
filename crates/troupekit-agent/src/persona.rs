@@ -56,7 +56,9 @@ pub struct Budget {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Persona {
-    /// The persona name, 1 to 64 of `[a-z0-9-]`; equals its file name.
+    /// The persona name, 1 to 64 of `[a-z0-9-]`;
+    /// [`PersonaLoader::load`](crate::PersonaLoader::load) checks that it
+    /// equals the file name.
     pub name: String,
     /// The name shown to people and in the system prompt.
     pub display_name: String,
