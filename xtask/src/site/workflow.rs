@@ -73,26 +73,83 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
     .collect();
     let conc = block(text, "concurrency", 0);
     vec![
-        (!keys.contains(&"push"), "no push trigger: a push to main runs before the tag and the publish"),
-        (count("pull_request") == 1, "pull_request trigger kept for build and checks"),
-        (count("workflow_dispatch") == 1, "workflow_dispatch trigger kept"),
-        (RUN_WORKFLOWS.is_match(&run), "workflow_run on the release workflow"),
+        (
+            !keys.contains(&"push"),
+            "no push trigger: a push to main runs before the tag and the publish",
+        ),
+        (
+            count("pull_request") == 1,
+            "pull_request trigger kept for build and checks",
+        ),
+        (
+            count("workflow_dispatch") == 1,
+            "workflow_dispatch trigger kept",
+        ),
+        (
+            RUN_WORKFLOWS.is_match(&run),
+            "workflow_run on the release workflow",
+        ),
         (RUN_TYPES.is_match(&run), "workflow_run on completed runs"),
-        (cond.contains("github.ref == 'refs/heads/main'"), "deploy only from main"),
-        (cond.contains("github.event.workflow_run.conclusion == 'success'"), "deploy only after a successful release"),
-        (!cond.contains("pull_request"), "deploy names the events it accepts; pull_request is not one"),
-        (cond.contains("github.event_name == 'workflow_run'"), "deploy accepts workflow_run"),
-        (cond.contains("github.event_name == 'workflow_dispatch'"), "deploy accepts workflow_dispatch"),
-        (build.contains("ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}"), "build checks out main on workflow_run, not the tag"),
-        (build.contains("github.event.workflow_run.conclusion == 'success'"), "build skips a failed release"),
-        (-1 < links && links < seo && seo < seo_check && seo_check < upload, "sitemap and canonical step, then its check, after the link check and before the upload"),
-        (steps.contains("cargo xtask pdf-front ."), "the PDF gets its cover and contents page"),
-        (steps.contains("--generate-pdf-document-outline"), "the PDF gets bookmarks"),
-        (steps.contains("cargo xtask pdf-check ."), "the built PDF is checked"),
-        (!order.contains(&-1) && order.windows(2).all(|w| w[0] <= w[1]), "cover, then PDF, then the PDF check"),
-        (conc.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"), "only pull_request runs cancel each other"),
-        (!text.to_lowercase().contains("python"), "the docs workflow runs no Python"),
-        (steps.contains("cargo test -p xtask --locked"), "the xtask tests run"),
+        (
+            cond.contains("github.ref == 'refs/heads/main'"),
+            "deploy only from main",
+        ),
+        (
+            cond.contains("github.event.workflow_run.conclusion == 'success'"),
+            "deploy only after a successful release",
+        ),
+        (
+            !cond.contains("pull_request"),
+            "deploy names the events it accepts; pull_request is not one",
+        ),
+        (
+            cond.contains("github.event_name == 'workflow_run'"),
+            "deploy accepts workflow_run",
+        ),
+        (
+            cond.contains("github.event_name == 'workflow_dispatch'"),
+            "deploy accepts workflow_dispatch",
+        ),
+        (
+            build.contains("ref: ${{ github.event_name == 'workflow_run' && 'main' || '' }}"),
+            "build checks out main on workflow_run, not the tag",
+        ),
+        (
+            build.contains("github.event.workflow_run.conclusion == 'success'"),
+            "build skips a failed release",
+        ),
+        (
+            -1 < links && links < seo && seo < seo_check && seo_check < upload,
+            "sitemap and canonical step, then its check, after the link check and before the upload",
+        ),
+        (
+            steps.contains("cargo xtask pdf-front ."),
+            "the PDF gets its cover and contents page",
+        ),
+        (
+            steps.contains("--generate-pdf-document-outline"),
+            "the PDF gets bookmarks",
+        ),
+        (
+            steps.contains("cargo xtask pdf-check ."),
+            "the built PDF is checked",
+        ),
+        (
+            !order.contains(&-1) && order.windows(2).all(|w| w[0] <= w[1]),
+            "cover, then PDF, then the PDF check",
+        ),
+        (
+            conc.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+            "only pull_request runs cancel each other",
+        ),
+        (
+            !text.to_lowercase().contains("python"),
+            "the docs workflow runs no Python",
+        ),
+        (
+            steps.contains("cargo test -p xtask --locked"),
+            "the xtask tests run",
+        ),
     ]
 }
 

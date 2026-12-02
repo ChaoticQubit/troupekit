@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use troupekit_index::{new_index, HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex};
+use troupekit_index::{
+    HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex, new_index,
+};
 
-use crate::contract::{clustered, Rng};
+use crate::contract::{Rng, clustered};
 
 const DIMS: usize = 16;
 
@@ -68,7 +70,10 @@ fn built(n: usize, seed: u64) -> (Box<dyn VectorIndex>, Disk, Vec<Vec<f32>>) {
 
 fn assert_same_results(a: &dyn VectorIndex, b: &dyn VectorIndex, queries: &[Vec<f32>]) {
     for q in queries {
-        assert_eq!(a.search(q, 10, None).unwrap(), b.search(q, 10, None).unwrap());
+        assert_eq!(
+            a.search(q, 10, None).unwrap(),
+            b.search(q, 10, None).unwrap()
+        );
     }
 }
 
@@ -80,7 +85,14 @@ fn assert_corrupt(disk: &Disk) {
 }
 
 fn first_node_with_links(disk: &Disk) -> PageKey {
-    *disk.pages.iter().find(|(k, b)| matches!(k, PageKey::Node(_)) && b.len() > 5 && u16::from_le_bytes([b[3], b[4]]) > 0).expect("a node with links").0
+    *disk
+        .pages
+        .iter()
+        .find(|(k, b)| {
+            matches!(k, PageKey::Node(_)) && b.len() > 5 && u16::from_le_bytes([b[3], b[4]]) > 0
+        })
+        .expect("a node with links")
+        .0
 }
 
 #[test]
@@ -99,9 +111,23 @@ fn one_insert_touches_bounded_pages() {
     let mut rng = Rng::new(9);
     index.insert(20_000, &rng.vector(DIMS)).unwrap();
     let changes = index.take_changes();
-    assert!(changes.len() <= 2 * params().m() + 2, "{} pages", changes.len());
-    assert!(changes.iter().any(|c| matches!(c, PageChange::Put(PageKey::Node(20_000), _))), "new node page missing");
-    assert!(changes.iter().any(|c| matches!(c, PageChange::Put(PageKey::Header, _))), "header page missing");
+    assert!(
+        changes.len() <= 2 * params().m() + 2,
+        "{} pages",
+        changes.len()
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, PageChange::Put(PageKey::Node(20_000), _))),
+        "new node page missing"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, PageChange::Put(PageKey::Header, _))),
+        "header page missing"
+    );
 }
 
 #[test]
@@ -148,12 +174,18 @@ fn wrong_format_byte_is_corrupt() {
 #[test]
 fn params_mismatch_is_corrupt() {
     let (_, disk, _) = built(200, 78);
-    for p in [params().with_m(9), params().with_ef_search(65), params().with_seed(1), params().with_max_deleted_fraction(0.5)] {
+    for p in [
+        params().with_m(9),
+        params().with_ef_search(65),
+        params().with_seed(1),
+        params().with_max_deleted_fraction(0.5),
+    ] {
         let (index, r) = disk.restore(p);
         assert!(matches!(r, Err(IndexError::CorruptPage(_))), "{r:?}");
         assert_eq!(index.len(), 0);
     }
-    let mut wrong_dims = new_index(&IndexKind::Hnsw(params()), DIMS + 1, Quantization::F32).unwrap();
+    let mut wrong_dims =
+        new_index(&IndexKind::Hnsw(params()), DIMS + 1, Quantization::F32).unwrap();
     let r = wrong_dims.restore(&mut std::iter::empty(), &mut disk.pages.clone().into_iter());
     assert!(matches!(r, Err(IndexError::CorruptPage(_))), "{r:?}");
 }
@@ -218,7 +250,10 @@ fn tombstone_flag_is_corrupt() {
 #[test]
 fn live_page_with_vector_is_corrupt() {
     let (_, mut disk, _) = built(200, 84);
-    disk.pages.get_mut(&PageKey::Node(5)).unwrap().extend(std::iter::repeat_n(0u8, 4 * DIMS));
+    disk.pages
+        .get_mut(&PageKey::Node(5))
+        .unwrap()
+        .extend(std::iter::repeat_n(0u8, 4 * DIMS));
     assert_corrupt(&disk);
 }
 
@@ -241,8 +276,15 @@ fn remove_deletes_the_node_page_at_once() {
         assert!(index.remove(id));
         disk.vectors.remove(&id);
         let changes = index.take_changes();
-        assert!(changes.contains(&PageChange::Delete(PageKey::Node(id))), "id {id}: {changes:?}");
-        assert!(!changes.iter().any(|c| matches!(c, PageChange::Put(PageKey::Node(n), _) if *n == id)));
+        assert!(
+            changes.contains(&PageChange::Delete(PageKey::Node(id))),
+            "id {id}: {changes:?}"
+        );
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, PageChange::Put(PageKey::Node(n), _) if *n == id))
+        );
         disk.apply(changes);
         assert!(!disk.pages.contains_key(&PageKey::Node(id)));
     }
@@ -261,13 +303,25 @@ fn removed_vector_leaves_no_bytes_in_any_page() {
     disk.remove(index.as_mut(), 999);
     let needle: Vec<u8> = marker[..4].iter().flat_map(|x| x.to_le_bytes()).collect();
     for (key, bytes) in &disk.pages {
-        assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_slice()), "{key:?} holds the removed vector");
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "{key:?} holds the removed vector"
+        );
         if let PageKey::Node(n) = key {
             assert_ne!(*n, 999);
         }
-        assert!(!matches!(key, PageKey::Node(_)) || bytes.windows(8).all(|w| w != 999u64.to_le_bytes()), "{key:?} still links to the removed id");
+        assert!(
+            !matches!(key, PageKey::Node(_)) || bytes.windows(8).all(|w| w != 999u64.to_le_bytes()),
+            "{key:?} still links to the removed id"
+        );
     }
-    assert!(index.search(&marker, 300, None).unwrap().iter().all(|n| n.id != 999));
+    assert!(
+        index
+            .search(&marker, 300, None)
+            .unwrap()
+            .iter()
+            .all(|n| n.id != 999)
+    );
 }
 
 #[test]
@@ -281,8 +335,18 @@ fn reinsert_after_rebuild_clears_the_pending_delete() {
     assert!(index.remove(7));
     index.insert(7, &rng.vector(DIMS)).unwrap();
     let changes = index.take_changes();
-    assert!(changes.iter().any(|c| matches!(c, PageChange::Put(PageKey::Node(7), _))), "{changes:?}");
-    assert!(!changes.iter().any(|c| matches!(c, PageChange::Delete(PageKey::Node(7)))), "{changes:?}");
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, PageChange::Put(PageKey::Node(7), _))),
+        "{changes:?}"
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(|c| matches!(c, PageChange::Delete(PageKey::Node(7)))),
+        "{changes:?}"
+    );
     assert_eq!(index.len(), 3);
 }
 
@@ -303,8 +367,14 @@ fn removal_count_survives_restore_and_triggers_the_same_rebuild() {
         changes_restored = restored.take_changes();
         assert_eq!(changes_live, changes_restored, "removal of {id}");
     }
-    let node_puts = changes_live.iter().filter(|c| matches!(c, PageChange::Put(PageKey::Node(_), _))).count();
-    assert_eq!(node_puts, 79, "removal 21 must rebuild and rewrite every node page");
+    let node_puts = changes_live
+        .iter()
+        .filter(|c| matches!(c, PageChange::Put(PageKey::Node(_), _)))
+        .count();
+    assert_eq!(
+        node_puts, 79,
+        "removal 21 must rebuild and rewrite every node page"
+    );
     assert_eq!(changes_restored.len(), changes_live.len());
 }
 

@@ -2,8 +2,8 @@ use crate::error::{ErrorCode, FfiError};
 use crate::host::{HostModel, TokenSink};
 use crate::records::{HostMessage, HostModelCaps, HostReply, HostRequest};
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
@@ -11,7 +11,7 @@ use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::request::REQUEST_OVERHEAD_TOKENS;
 use troupekit_providers::{
-    CompletionRequest, CompletionResponse, Delta, FailedCall, Model, StopReason, RESEND_NOTE_BYTES,
+    CompletionRequest, CompletionResponse, Delta, FailedCall, Model, RESEND_NOTE_BYTES, StopReason,
 };
 
 /// Starts the message of every host model failure, for people reading it.
@@ -126,7 +126,7 @@ impl Model for HostModelAdapter {
                 return Err(lost(
                     decode("host model tool_calls_json is not a list of calls"),
                     usage,
-                ))
+                ));
             }
         };
         let called = parts
@@ -264,13 +264,13 @@ impl HostModelAdapter {
                 return Err(FailedCall {
                     error: failed(error.message),
                     usage: self.unreported(request),
-                })
+                });
             }
             Ok(Err(_)) | Err(_) => {
                 return Err(FailedCall {
                     error: failed(format!("`{}` panicked", self.id)),
                     usage: self.unreported(request),
-                })
+                });
             }
         };
         if reply_bytes(&reply) > MAX_REPLY_BYTES {
@@ -397,7 +397,7 @@ fn render_message(
                 return Err(ProviderError::new(
                     ProviderErrorKind::BadRequest,
                     "host models take text only",
-                ))
+                ));
             }
             ContentPart::ToolCall {
                 id,

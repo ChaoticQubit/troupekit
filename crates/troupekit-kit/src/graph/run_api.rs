@@ -1,5 +1,8 @@
-use super::{input_state, BuiltGraph, Graph, GraphReport};
-use crate::built::{detached, Cancel, Claim, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW};
+use super::{BuiltGraph, Graph, GraphReport, input_state};
+use crate::built::{
+    Cancel, Claim, MAX_STEPS_PER_WINDOW, Progress, Queue, RunStream, StreamIo, StreamSettings,
+    detached,
+};
 use crate::error::KitError;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -61,7 +64,13 @@ impl BuiltGraph {
     /// one process may resume a run at a time.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
-        let deadline_ms = self.inner.io.agent.clock().now_ms().saturating_add(budget_ms);
+        let deadline_ms = self
+            .inner
+            .io
+            .agent
+            .clock()
+            .now_ms()
+            .saturating_add(budget_ms);
         let store = self.durable("resume_for")?;
         let Some(claim) = Claim::try_take(run_id) else {
             return Ok(Progress::Pending { run_id });
@@ -122,7 +131,7 @@ impl BuiltGraph {
                 }
                 GraphOutcome::Waiting(reason) => return Err(KitError::Paused { run_id, reason }),
                 GraphOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run_id, reason, run.host_failed()))
+                    return Err(KitError::failed(run_id, reason, run.host_failed()));
                 }
                 GraphOutcome::Done(state) => {
                     let output = state

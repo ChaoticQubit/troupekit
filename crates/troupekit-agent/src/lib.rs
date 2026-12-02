@@ -19,12 +19,12 @@ pub mod run;
 pub mod schema;
 
 pub use io::{AgentIo, EventSink, ModelHandle, SimpleIo, VecSink};
-pub use run::{drive, AgentRun, PendingCall, RunState, StepOutcome, RUN_FORMAT};
+pub use run::{AgentRun, PendingCall, RUN_FORMAT, RunState, StepOutcome, drive};
 
 pub use budget::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
-pub use dsl::{parse_call, Call};
+pub use dsl::{Call, parse_call};
 pub use error::{AgentError, PersonaError};
 pub use eval::{EvalFn, EvalRegistry};
-pub use loader::{builtin, DirSource, MemorySource, PersonaLoader, PersonaSource};
-pub use persona::{Budget, Persona, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS};
+pub use loader::{DirSource, MemorySource, PersonaLoader, PersonaSource, builtin};
+pub use persona::{Budget, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, Persona};
 pub use schema::{compile_output, validate};

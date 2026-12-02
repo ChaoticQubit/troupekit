@@ -303,7 +303,7 @@ async fn fetch_refuses_a_redirect_off_https_or_without_end() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = ModelCache::new(dir.path());
     let plain = ScriptedTransport::new(vec![
-        Scripted::body(302, "").with_header("Location", "http://example.org/tiny.gguf")
+        Scripted::body(302, "").with_header("Location", "http://example.org/tiny.gguf"),
     ]);
     let err = cache
         .fetch(&spec_for(BODY), &plain)

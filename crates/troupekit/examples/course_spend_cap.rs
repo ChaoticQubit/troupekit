@@ -36,7 +36,9 @@ async fn main() -> Result<(), KitError> {
                 outcome.text()
             ),
             Err(KitError::Paused { run_id, reason }) => {
-                println!("max_tokens {max_tokens}: run {run_id} paused before any model call: {reason:?}")
+                println!(
+                    "max_tokens {max_tokens}: run {run_id} paused before any model call: {reason:?}"
+                )
             }
             Err(other) => return Err(other),
         }

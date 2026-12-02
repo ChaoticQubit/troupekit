@@ -1,7 +1,7 @@
 use crate::error::KitError;
 use crate::laws::Laws;
+use crate::trace::{Traced, path_of, root_span};
 use serde_json::Value;
-use crate::trace::{path_of, root_span, Traced};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use troupekit_trace::Trace;
 mod start;
 mod stream;
 
-pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{detached, Cancel, Claim, Queue, StreamIo};
+pub use start::{MAX_STEPS_PER_WINDOW, Progress};
+pub(crate) use stream::{Cancel, Claim, Queue, StreamIo, detached};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -194,7 +194,16 @@ impl BuiltAgent {
     ) -> Result<T, KitError> {
         let owner = self.inner.persona.name.as_str();
         let traced = self.inner.trace.as_ref();
-        root_span(traced, Trace::Agents, "agent.run", owner, run_id, work, id_of).await
+        root_span(
+            traced,
+            Trace::Agents,
+            "agent.run",
+            owner,
+            run_id,
+            work,
+            id_of,
+        )
+        .await
     }
 
     #[cfg(feature = "knowledge")]
@@ -239,8 +248,7 @@ impl BuiltAgent {
     async fn run_untraced(&self, input: Input) -> Result<RunOutcome, KitError> {
         let inner = &self.inner;
         let messages = self.messages(input).await?;
-        let run =
-            AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
+        let run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
@@ -249,7 +257,9 @@ impl BuiltAgent {
         let agent = self.clone();
         detached(claim, move |stop| async move {
             let mut run = run;
-            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+            agent
+                .finish(&agent.inner.io, &mut run, store.as_ref(), &stop)
+                .await
         })
         .await
     }
@@ -290,13 +300,19 @@ impl BuiltAgent {
                 ),
             ));
         }
-        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        let current = self
+            .inner
+            .limits
+            .clone()
+            .with_budget(&self.inner.persona.budget);
         run.tighten(&current);
         let agent = self.clone();
         let store = store.clone();
         let outcome = detached(claim, move |stop| async move {
             let mut run = run;
-            agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
+            agent
+                .finish(&agent.inner.io, &mut run, store.as_ref(), &stop)
+                .await
         })
         .await?;
         Ok(outcome.text)
@@ -360,17 +376,21 @@ impl BuiltAgent {
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
         self.settle_exhausted(run, store).await?;
-        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        let settled = if run.owes() {
+            None
+        } else {
+            Some(run.state().clone())
+        };
         match settled {
             Some(RunState::Done { output }) => return Ok(self.outcome(run, output)),
             Some(RunState::Failed { error }) => {
-                return Err(KitError::failed(run.run_id(), error, run.host_failed()))
+                return Err(KitError::failed(run.run_id(), error, run.host_failed()));
             }
             Some(RunState::Paused { reason, .. }) => {
                 return Err(KitError::Paused {
                     run_id: run.run_id(),
                     reason,
-                })
+                });
             }
             _ => {}
         }
@@ -414,10 +434,10 @@ impl BuiltAgent {
                     return Err(KitError::Paused {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 StepOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()));
                 }
                 StepOutcome::Continue => {
                     unreachable!("drive_until returns only a final, paused or retry outcome")

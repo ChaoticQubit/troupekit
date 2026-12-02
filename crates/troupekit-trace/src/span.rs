@@ -1,9 +1,9 @@
 use crate::category::Trace;
 use crate::record;
 use crate::redact::FIELDS_MAX;
-use crate::tracer::{current, Ctx};
+use crate::tracer::{Ctx, current};
 use crate::value::Value;
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::time::Instant;

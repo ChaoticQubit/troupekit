@@ -3,8 +3,8 @@ use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
 use crate::status::{bad_request, decode_error, redact_secret, redacted_status_error};
-use crate::transport::{read_body, HttpError, HttpErrorKind, HttpRequest, Transport};
-use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
+use crate::transport::{HttpError, HttpErrorKind, HttpRequest, Transport, read_body};
+use crate::wire::{self, AuthStyle, Decoder, Protocol, Quirks, anthropic};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
-use troupekit_trace::{trace_span, url_for_trace, Span, Trace};
+use troupekit_trace::{Span, Trace, trace_span, url_for_trace};
 
 /// Largest reply body or stream, in bytes, a model reads before failing
 /// with `Decode`. Bounds memory against a runaway or hostile server.
@@ -188,7 +188,7 @@ impl Endpoint {
                 return Err(ProviderError::new(
                     ProviderErrorKind::Auth,
                     "this endpoint needs an API key",
-                ))
+                ));
             }
             (AuthStyle::Bearer, Some(k)) => {
                 Some(("authorization", format!("Bearer {}", k.expose())))
@@ -256,7 +256,12 @@ impl HttpModel {
     /// replaced by `[redacted]` before the detail is cut, since error
     /// bodies can echo the request. Input: status, headers and body.
     /// Output: the error.
-    fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
+    fn status_error(
+        &self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> ProviderError {
         redacted_status_error(status, headers, body, self.exposed_key())
     }
 
@@ -297,7 +302,9 @@ impl Model for HttpModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -397,7 +404,9 @@ impl HttpModel {
         };
         stats.reply_bytes = body.len();
         if !accepted {
-            return Err(self.status_error(reply.status, &reply.headers, &body).into());
+            return Err(self
+                .status_error(reply.status, &reply.headers, &body)
+                .into());
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
@@ -444,7 +453,9 @@ impl HttpModel {
                 .await
                 .unwrap_or_default();
             stats.reply_bytes = body.len();
-            return Err(self.status_error(reply.status, &reply.headers, &body).into());
+            return Err(self
+                .status_error(reply.status, &reply.headers, &body)
+                .into());
         }
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
@@ -455,7 +466,9 @@ impl HttpModel {
                 received += chunk.len();
                 stats.reply_bytes = received;
                 if received > MAX_REPLY_BYTES {
-                    return Err(StreamError::local(decode_error("reply stream is too large")));
+                    return Err(StreamError::local(decode_error(
+                        "reply stream is too large",
+                    )));
                 }
                 let events = parser.push(&chunk).map_err(StreamError::local)?;
                 apply(events, &mut decoder, &mut fold, on_delta)?;

@@ -181,9 +181,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
     use async_trait::async_trait;
-    use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use serde_json::{Value, json};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use troupekit_core::tool::ToolSpec;
 

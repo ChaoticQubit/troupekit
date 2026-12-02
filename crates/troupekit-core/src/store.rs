@@ -40,7 +40,9 @@ pub trait CheckpointStore: Send + Sync {
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         let _ = run_id;
         if keep_last == 0 {
-            return Err(CoreError::Store("prune keep_last must be at least 1".into()));
+            return Err(CoreError::Store(
+                "prune keep_last must be at least 1".into(),
+            ));
         }
         Ok(0)
     }
@@ -51,7 +53,12 @@ pub trait CheckpointStore: Send + Sync {
 /// returns the new length; otherwise it returns `CoreError::Conflict`.
 #[async_trait]
 pub trait MemoryLog: Send + Sync {
-    async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError>;
+    async fn append(
+        &self,
+        log: &str,
+        expected_len: u64,
+        entries: Vec<Message>,
+    ) -> Result<u64, CoreError>;
     async fn read(&self, log: &str) -> Result<Vec<Message>, CoreError>;
 }
 
@@ -99,7 +106,12 @@ impl Filter {
 pub trait VectorStore: Send + Sync {
     fn dims(&self) -> usize;
     async fn upsert(&self, records: Vec<VectorRecord>) -> Result<(), CoreError>;
-    async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError>;
+    async fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError>;
 }
 
 /// Object-safe keyword search over stored text, so a store can be chosen
@@ -108,7 +120,12 @@ pub trait VectorStore: Send + Sync {
 /// hits. Query text is plain words, never a query language.
 #[async_trait]
 pub trait KeywordStore: Send + Sync {
-    async fn search_text(&self, query: &str, k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError>;
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError>;
 }
 
 /// Byte storage by path, for attached files and media.

@@ -2,7 +2,7 @@ use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -11,7 +11,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
-use troupekit_trace::{content, trace_span, Trace};
+use troupekit_trace::{Trace, content, trace_span};
 
 /// A spend limit for one period, such as a goal's or a user's month.
 /// `key` names the ledger total (for example `goal:42`); the ledger decides
@@ -459,7 +459,7 @@ async fn admit_in_turn(
                     slots: Vec::new(),
                     amount: estimate,
                     stored: Some(stored),
-                }))
+                }));
             }
             Hold::Crossed(at) => {
                 let &(name, held_name, l) = named
@@ -542,7 +542,12 @@ async fn crossed(
 
 /// The first crossed layer that needs no ledger: `unverified_price`,
 /// `call`, `run`. An empty set crosses nothing. Output: the layer, or None.
-fn flat_crossed(limits: &Limits, price: &Price, run_spent: u64, estimate: u64) -> Option<&'static str> {
+fn flat_crossed(
+    limits: &Limits,
+    price: &Price,
+    run_spent: u64,
+    estimate: u64,
+) -> Option<&'static str> {
     if limits.is_empty() {
         return None;
     }
@@ -700,14 +705,18 @@ mod tests {
             ..Usage::default()
         };
         assert!(ledger.record_once("user:7", paid, "").await.is_err());
-        assert!(ledger
-            .record_once("user:7", paid, &"a".repeat(513))
-            .await
-            .is_err());
-        assert!(ledger
-            .record_once("user:7", paid, &"é".repeat(513))
-            .await
-            .is_err());
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"a".repeat(513))
+                .await
+                .is_err()
+        );
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"é".repeat(513))
+                .await
+                .is_err()
+        );
         assert_eq!(
             ledger.period_total("user:7").await.unwrap(),
             0,
@@ -1038,7 +1047,10 @@ mod tests {
             }),
             ..Limits::default()
         };
-        let held = admit(&limits, &PRICE, 0, 100, &first).await.unwrap().unwrap();
+        let held = admit(&limits, &PRICE, 0, 100, &first)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             admit(&limits, &PRICE, 0, 100, &second).await.unwrap().err(),
             Some("user_held"),
@@ -1049,11 +1061,13 @@ mod tests {
             Some("user_held")
         );
         assert_eq!(check(&limits, &PRICE, 0, 50, &second).await.unwrap(), None);
-        assert!(RESERVED
-            .lock()
-            .unwrap()
-            .keys()
-            .all(|(_, key)| key != "user:7"));
+        assert!(
+            RESERVED
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(_, key)| key != "user:7")
+        );
         held.release(&first).await.unwrap();
         let again = admit(&limits, &PRICE, 0, 100, &second).await.unwrap();
         assert!(again.is_ok(), "the released hold freed the room");
@@ -1102,7 +1116,13 @@ mod tests {
     async fn a_store_refusal_names_the_cap_it_crossed() {
         let store = StoreHandle::default();
         store
-            .record("user:8", Usage { cost_usd_micros: 90, ..Usage::default() })
+            .record(
+                "user:8",
+                Usage {
+                    cost_usd_micros: 90,
+                    ..Usage::default()
+                },
+            )
             .await
             .unwrap();
         let limits = Limits {
@@ -1120,7 +1140,11 @@ mod tests {
             admit(&limits, &PRICE, 0, 20, &store).await.unwrap().err(),
             Some("user")
         );
-        assert_eq!(store.held("team:8").await.unwrap(), 0, "a refusal holds nothing");
+        assert_eq!(
+            store.held("team:8").await.unwrap(),
+            0,
+            "a refusal holds nothing"
+        );
     }
 
     #[tokio::test]

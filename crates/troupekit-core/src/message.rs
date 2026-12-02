@@ -32,11 +32,27 @@ pub enum MediaSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
-    Text { text: String },
-    Image { media_type: String, source: MediaSource },
-    ToolCall { id: String, name: String, arguments: Value },
-    ToolResult { call_id: String, content: String, is_error: bool },
-    Hosted { tool: Option<String>, block: Value },
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        source: MediaSource,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        call_id: String,
+        content: String,
+        is_error: bool,
+    },
+    Hosted {
+        tool: Option<String>,
+        block: Value,
+    },
 }
 
 /// A provider-neutral chat message: a role and one or more content parts.
@@ -59,13 +75,19 @@ impl Message {
         for part in &parts {
             match part {
                 ContentPart::ToolCall { .. } if role != Role::Assistant => {
-                    return Err(CoreError::InvalidMessage("tool call outside assistant message".into()))
+                    return Err(CoreError::InvalidMessage(
+                        "tool call outside assistant message".into(),
+                    ));
                 }
                 ContentPart::ToolResult { .. } if role != Role::Tool => {
-                    return Err(CoreError::InvalidMessage("tool result outside tool message".into()))
+                    return Err(CoreError::InvalidMessage(
+                        "tool result outside tool message".into(),
+                    ));
                 }
                 ContentPart::Hosted { .. } if role != Role::Assistant => {
-                    return Err(CoreError::InvalidMessage("hosted tool block outside assistant message".into()))
+                    return Err(CoreError::InvalidMessage(
+                        "hosted tool block outside assistant message".into(),
+                    ));
                 }
                 _ => {}
             }
@@ -77,7 +99,10 @@ impl Message {
     /// Text is valid for every role, so this cannot fail.
     /// Returns the new message.
     pub fn text(role: Role, text: impl Into<String>) -> Self {
-        Self { role, parts: vec![ContentPart::Text { text: text.into() }] }
+        Self {
+            role,
+            parts: vec![ContentPart::Text { text: text.into() }],
+        }
     }
 
     /// Joins the message's text parts with newlines.
@@ -99,7 +124,11 @@ impl Message {
     /// Equals the joined text of a message without hosted parts.
     /// Returns an empty string when no text follows.
     pub fn final_text(&self) -> String {
-        let from = self.parts.iter().rposition(|p| matches!(p, ContentPart::Hosted { .. })).map_or(0, |i| i + 1);
+        let from = self
+            .parts
+            .iter()
+            .rposition(|p| matches!(p, ContentPart::Hosted { .. }))
+            .map_or(0, |i| i + 1);
         self.parts[from..]
             .iter()
             .filter_map(|p| match p {
@@ -113,7 +142,11 @@ impl Message {
     /// such as the web searches one reply ran.
     /// Returns 0 for a message without hosted parts.
     pub fn hosted_calls(&self, name: &str) -> u64 {
-        let n = self.parts.iter().filter(|p| matches!(p, ContentPart::Hosted { tool: Some(t), .. } if t == name)).count();
+        let n = self
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ContentPart::Hosted { tool: Some(t), .. } if t == name))
+            .count();
         u64::try_from(n).expect("part count fits in u64")
     }
 
@@ -122,7 +155,11 @@ impl Message {
     /// other parts are skipped.
     pub fn tool_calls(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
         self.parts.iter().filter_map(|p| match p {
-            ContentPart::ToolCall { id, name, arguments } => Some((id.as_str(), name.as_str(), arguments)),
+            ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => Some((id.as_str(), name.as_str(), arguments)),
             _ => None,
         })
     }
@@ -135,24 +172,43 @@ mod tests {
 
     #[test]
     fn hosted_parts_are_assistant_only_and_counted() {
-        let call = |name: &str| ContentPart::Hosted { tool: Some(name.into()), block: json!({"type": "server_tool_use"}) };
-        let result = ContentPart::Hosted { tool: None, block: json!({"type": "web_search_tool_result"}) };
+        let call = |name: &str| ContentPart::Hosted {
+            tool: Some(name.into()),
+            block: json!({"type": "server_tool_use"}),
+        };
+        let result = ContentPart::Hosted {
+            tool: None,
+            block: json!({"type": "web_search_tool_result"}),
+        };
         assert!(Message::new(Role::User, vec![call("web_search")]).is_err());
-        let m = Message::new(Role::Assistant, vec![
-            ContentPart::Text { text: "Let me search.".into() },
-            call("web_search"),
-            result.clone(),
-            ContentPart::Text { text: "Found it.".into() },
-            call("web_search"),
-            call("web_fetch"),
-            result,
-            ContentPart::Text { text: "{\"a\":".into() },
-            ContentPart::Text { text: "1}".into() },
-        ]).unwrap();
+        let m = Message::new(
+            Role::Assistant,
+            vec![
+                ContentPart::Text {
+                    text: "Let me search.".into(),
+                },
+                call("web_search"),
+                result.clone(),
+                ContentPart::Text {
+                    text: "Found it.".into(),
+                },
+                call("web_search"),
+                call("web_fetch"),
+                result,
+                ContentPart::Text {
+                    text: "{\"a\":".into(),
+                },
+                ContentPart::Text { text: "1}".into() },
+            ],
+        )
+        .unwrap();
         assert_eq!(m.hosted_calls("web_search"), 2);
         assert_eq!(m.hosted_calls("web_fetch"), 1);
         assert_eq!(m.final_text(), "{\"a\":1}");
-        assert_eq!(Message::text(Role::Assistant, "plain").final_text(), "plain");
+        assert_eq!(
+            Message::text(Role::Assistant, "plain").final_text(),
+            "plain"
+        );
         let back: Message = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back, m);
     }
@@ -160,15 +216,28 @@ mod tests {
     #[test]
     fn json_shape_is_tagged() {
         let m = Message::text(Role::User, "hi");
-        assert_eq!(serde_json::to_value(&m).unwrap(), json!({"role":"user","parts":[{"type":"text","text":"hi"}]}));
+        assert_eq!(
+            serde_json::to_value(&m).unwrap(),
+            json!({"role":"user","parts":[{"type":"text","text":"hi"}]})
+        );
     }
 
     #[test]
     fn round_trips_every_part() {
-        let m = Message::new(Role::Assistant, vec![
-            ContentPart::Text { text: "checking".into() },
-            ContentPart::ToolCall { id: "c1".into(), name: "search".into(), arguments: json!({"q":"protein"}) },
-        ]).unwrap();
+        let m = Message::new(
+            Role::Assistant,
+            vec![
+                ContentPart::Text {
+                    text: "checking".into(),
+                },
+                ContentPart::ToolCall {
+                    id: "c1".into(),
+                    name: "search".into(),
+                    arguments: json!({"q":"protein"}),
+                },
+            ],
+        )
+        .unwrap();
         let back: Message = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back, m);
         let calls: Vec<_> = back.tool_calls().collect();
@@ -177,20 +246,37 @@ mod tests {
 
     #[test]
     fn text_content_joins_text_parts_only() {
-        let m = Message::new(Role::User, vec![
-            ContentPart::Text { text: "a".into() },
-            ContentPart::Image { media_type: "image/png".into(), source: MediaSource::Url { url: "https://x/y.png".into() } },
-            ContentPart::Text { text: "b".into() },
-        ]).unwrap();
+        let m = Message::new(
+            Role::User,
+            vec![
+                ContentPart::Text { text: "a".into() },
+                ContentPart::Image {
+                    media_type: "image/png".into(),
+                    source: MediaSource::Url {
+                        url: "https://x/y.png".into(),
+                    },
+                },
+                ContentPart::Text { text: "b".into() },
+            ],
+        )
+        .unwrap();
         assert_eq!(m.text_content(), "a\nb");
     }
 
     #[test]
     fn rejects_bad_part_placement() {
         assert!(Message::new(Role::User, vec![]).is_err());
-        let call = ContentPart::ToolCall { id: "c".into(), name: "n".into(), arguments: json!({}) };
+        let call = ContentPart::ToolCall {
+            id: "c".into(),
+            name: "n".into(),
+            arguments: json!({}),
+        };
         assert!(Message::new(Role::User, vec![call]).is_err());
-        let result = ContentPart::ToolResult { call_id: "c".into(), content: "ok".into(), is_error: false };
+        let result = ContentPart::ToolResult {
+            call_id: "c".into(),
+            content: "ok".into(),
+            is_error: false,
+        };
         assert!(Message::new(Role::Assistant, vec![result.clone()]).is_err());
         assert!(Message::new(Role::Tool, vec![result]).is_ok());
     }

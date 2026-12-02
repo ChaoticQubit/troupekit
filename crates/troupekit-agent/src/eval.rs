@@ -1,7 +1,7 @@
 use crate::dsl::is_ident;
 use crate::error::AgentError;
 use crate::schema::parse_json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use troupekit_core::message::{Message, Role};

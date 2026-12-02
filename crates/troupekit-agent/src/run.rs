@@ -3,7 +3,7 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::persona::{open_trace, Persona, SavedTrace};
+use crate::persona::{Persona, SavedTrace, open_trace};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::{Checkpoint, CheckpointStore};
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
-use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
+use troupekit_trace::{Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
 /// `from_checkpoint` refuses any other, so a deploy never resumes
@@ -723,7 +723,7 @@ impl AgentRun {
                 return Err(StepOutcome::Retry {
                     error: format!("usage ledger: {e}"),
                     retry_after_ms: None,
-                })
+                });
             }
             Ok(Err(layer)) => {
                 let reason = PauseReason::Budget {

@@ -19,7 +19,9 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        let d = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before 1970");
+        let d = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before 1970");
         i64::try_from(d.as_millis()).expect("time fits in i64")
     }
 }

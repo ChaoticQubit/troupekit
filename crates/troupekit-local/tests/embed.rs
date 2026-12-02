@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use troupekit_context::embed::{embed_checked, Embedder};
+use troupekit_context::embed::{Embedder, embed_checked};
 use troupekit_local::{
     ChatMessage, Flow, GenParams, Generation, LocalEmbedder, LocalError, LocalInfo, LocalModel,
 };

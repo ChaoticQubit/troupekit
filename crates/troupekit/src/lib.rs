@@ -18,31 +18,33 @@ pub use troupekit_agent as agent;
 pub use troupekit_core as core;
 pub use troupekit_graph as graph;
 pub use troupekit_host as host;
-pub use troupekit_providers as providers;
-pub use troupekit_tools as tools;
-pub use troupekit_trace as trace;
-#[cfg(feature = "local")]
-pub use troupekit_local as local;
 #[cfg(feature = "kit")]
 #[doc(hidden)]
 pub use troupekit_kit::__private;
-#[cfg(feature = "kit")]
-pub use troupekit_kit::{
-    agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Graph, GraphReport, Input,
-    IntoToolOutput, Json, KitError, Laws, Progress, RunOutcome, RunStream, Storage, StreamSettings,
-    Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES, MAX_STEPS_PER_WINDOW,
-};
 #[cfg(feature = "local")]
 pub use troupekit_kit::LocalChoice;
+#[cfg(feature = "kit")]
+pub use troupekit_kit::{
+    Agent, AsTool, BuiltAgent, BuiltGraph, Graph, GraphReport, Input, IntoToolOutput, Json,
+    KitError, Laws, MAX_PERSONA_BYTES, MAX_STEPS_PER_WINDOW, Progress, RunOutcome, RunStream,
+    Storage, StreamSettings, Tool, ToolContext, ToolOutput, agent, prelude, tool,
+};
 #[cfg(feature = "knowledge")]
-pub use troupekit_kit::{knowledge, AgentMemory, Knowledge};
+pub use troupekit_kit::{AgentMemory, Knowledge, knowledge};
+#[cfg(feature = "local")]
+pub use troupekit_local as local;
+pub use troupekit_providers as providers;
+pub use troupekit_tools as tools;
+pub use troupekit_trace as trace;
 
+#[cfg(feature = "knowledge")]
+pub use troupekit_context as context;
 #[cfg(feature = "sqlite")]
 pub use troupekit_store_sqlite::{Durability, SqliteStore, SqliteStoreBuilder};
 #[cfg(feature = "knowledge")]
-pub use troupekit_context as context;
-#[cfg(feature = "knowledge")]
-pub use troupekit_store_sqlite::{HnswParams, IndexKind, OpenReport, Quantization, SqliteVectors, VectorSettings};
+pub use troupekit_store_sqlite::{
+    HnswParams, IndexKind, OpenReport, Quantization, SqliteVectors, VectorSettings,
+};
 
 use std::sync::Arc;
 use troupekit_agent::InMemoryLedger;
@@ -181,4 +183,3 @@ impl Troupe {
         Runner::new(self.queue.clone(), self.checkpoints.clone(), io)
     }
 }
-

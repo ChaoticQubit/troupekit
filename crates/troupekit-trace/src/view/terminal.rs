@@ -86,9 +86,12 @@ pub fn render_terminal(tree: &SpanTree, options: &TermOptions) -> String {
     if tree.record_limit_hit() || tree.bytes_limit_hit() {
         out.push_str("partial: the reader stopped at its limit\n");
     }
-    push_capped(&mut out, rows.iter(), options.max_rows, |&(index, depth)| {
-        tree_row(tree.node(index), depth, options.color)
-    });
+    push_capped(
+        &mut out,
+        rows.iter(),
+        options.max_rows,
+        |&(index, depth)| tree_row(tree.node(index), depth, options.color),
+    );
     out.push('\n');
     let spans = rows
         .iter()

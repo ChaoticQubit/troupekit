@@ -24,7 +24,7 @@ pub mod __private;
 
 pub use agent::{Agent, MAX_PERSONA_BYTES};
 pub use built::{
-    BuiltAgent, Input, Progress, RunOutcome, RunStream, StreamSettings, MAX_STEPS_PER_WINDOW,
+    BuiltAgent, Input, MAX_STEPS_PER_WINDOW, Progress, RunOutcome, RunStream, StreamSettings,
 };
 pub use error::KitError;
 pub use graph::{BuiltGraph, Graph, GraphReport};
@@ -35,7 +35,7 @@ pub use laws::Laws;
 pub use memory::AgentMemory;
 pub use output::{IntoToolOutput, Json};
 pub use storage::Storage;
-pub use tool::{tool, AsTool};
+pub use tool::{AsTool, tool};
 pub use troupekit_macros::{agent, tool};
 pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
 
@@ -44,8 +44,8 @@ pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
 /// `AsTool`, `IntoToolOutput` and `Input` stay at the crate root.
 pub mod prelude {
     pub use crate::{
-        agent, tool, Agent, BuiltAgent, BuiltGraph, Graph, Json, KitError, Laws, RunOutcome,
-        Storage,
+        Agent, BuiltAgent, BuiltGraph, Graph, Json, KitError, Laws, RunOutcome, Storage, agent,
+        tool,
     };
     #[cfg(feature = "knowledge")]
     pub use crate::{AgentMemory, Knowledge};

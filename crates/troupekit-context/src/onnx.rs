@@ -24,12 +24,16 @@ impl OnnxEmbedder {
     /// cache) when it is not there yet. Returns `ContextError::Embed` when the
     /// download or the ONNX session fails, otherwise the ready embedder.
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Self, ContextError> {
-        let mut options = TextInitOptions::new(EmbeddingModel::MultilingualE5Small).with_show_download_progress(false);
+        let mut options = TextInitOptions::new(EmbeddingModel::MultilingualE5Small)
+            .with_show_download_progress(false);
         if let Some(dir) = cache_dir {
             options = options.with_cache_dir(dir);
         }
-        let model = TextEmbedding::try_new(options).map_err(|e| ContextError::Embed(e.to_string()))?;
-        Ok(Self { model: Arc::new(Mutex::new(model)) })
+        let model =
+            TextEmbedding::try_new(options).map_err(|e| ContextError::Embed(e.to_string()))?;
+        Ok(Self {
+            model: Arc::new(Mutex::new(model)),
+        })
     }
 }
 
@@ -47,8 +51,12 @@ impl Embedder for OnnxEmbedder {
         let inputs: Vec<String> = texts.iter().map(|t| format!("{E5_PREFIX}{t}")).collect();
         let model = self.model.clone();
         tokio::task::spawn_blocking(move || {
-            let mut model = model.lock().map_err(|_| ContextError::Embed("embedding model lock poisoned".into()))?;
-            model.embed(inputs, None).map_err(|e| ContextError::Embed(e.to_string()))
+            let mut model = model
+                .lock()
+                .map_err(|_| ContextError::Embed("embedding model lock poisoned".into()))?;
+            model
+                .embed(inputs, None)
+                .map_err(|e| ContextError::Embed(e.to_string()))
         })
         .await
         .map_err(|e| ContextError::Embed(e.to_string()))?
@@ -65,7 +73,12 @@ mod tests {
     #[ignore = "downloads the model; run by hand with --features onnx -- --ignored"]
     async fn embeds_multilingual_text() {
         let e = OnnxEmbedder::new(None).unwrap();
-        let texts = ["protein breakfast", "desayuno con proteína", "car insurance renewal"].map(String::from);
+        let texts = [
+            "protein breakfast",
+            "desayuno con proteína",
+            "car insurance renewal",
+        ]
+        .map(String::from);
         let v = embed_checked(&e, &texts).await.unwrap();
         assert_eq!(v[0].len(), ONNX_DIMS);
         assert!(cosine(&v[0], &v[1]) > cosine(&v[0], &v[2]));

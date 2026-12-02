@@ -1,6 +1,6 @@
 use crate::harness::Mode;
 use crate::row;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use troupekit::agent::{PersonaLoader, SimpleIo};
@@ -9,7 +9,7 @@ use troupekit::core::ids::RunId;
 use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit::host::{EventLog, TickOptions, WorkOptions};
 use troupekit::tools::ToolRegistry;
-use troupekit::{tool, AsTool, Json, Troupe};
+use troupekit::{AsTool, Json, Troupe, tool};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 

@@ -2,12 +2,12 @@
 //! with reciprocal-rank fusion. A new path next to `retrieve`, which
 //! keeps its weighted-sum behaviour unchanged.
 
-use crate::embed::{embed_checked, Embedder};
+use crate::embed::{Embedder, embed_checked};
 use crate::error::ContextError;
 use crate::ingest::META_SCOPE;
 use std::collections::BTreeMap;
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorStore};
-use troupekit_trace::{content, trace_span, Trace};
+use troupekit_trace::{Trace, content, trace_span};
 
 const K_RRF_DEFAULT: u32 = 60;
 const CANDIDATES_DEFAULT: usize = 50;
@@ -176,13 +176,22 @@ pub fn rrf(lists: &[Vec<String>], k_rrf: u32) -> Vec<(String, f32)> {
         .into_iter()
         .map(|(id, mut found)| {
             found.sort_unstable();
-            let score: f64 = found.iter().map(|rank| 1.0 / (f64::from(k_rrf) + *rank as f64)).sum();
+            let score: f64 = found
+                .iter()
+                .map(|rank| 1.0 / (f64::from(k_rrf) + *rank as f64))
+                .sum();
             (id.to_string(), score as f32)
         })
         .collect();
     fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    assert!(fused.windows(2).all(|w| w[0].0 != w[1].0), "rrf output has a duplicate id");
-    assert!(fused.windows(2).all(|w| w[0].1 >= w[1].1), "rrf output is not sorted");
+    assert!(
+        fused.windows(2).all(|w| w[0].0 != w[1].0),
+        "rrf output has a duplicate id"
+    );
+    assert!(
+        fused.windows(2).all(|w| w[0].1 >= w[1].1),
+        "rrf output is not sorted"
+    );
     fused
 }
 
@@ -209,7 +218,11 @@ pub async fn hybrid_search(
         scopes = scopes.len(),
         query = content(query),
     );
-    let result = span.instrument(search_scopes(vectors, keywords, embedder, query, scopes, base, cfg)).await;
+    let result = span
+        .instrument(search_scopes(
+            vectors, keywords, embedder, query, scopes, base, cfg,
+        ))
+        .await;
     match &result {
         Ok(hits) => span.record("hits", hits.len()),
         Err(e) => {
@@ -234,20 +247,39 @@ async fn search_scopes(
         return Err(ContextError::Invalid("query must not be empty".into()));
     }
     if query.chars().count() > cfg.max_query_chars {
-        return Err(ContextError::Invalid(format!("query is above max_query_chars {}", cfg.max_query_chars)));
+        return Err(ContextError::Invalid(format!(
+            "query is above max_query_chars {}",
+            cfg.max_query_chars
+        )));
     }
     if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
-        return Err(ContextError::Invalid("need at least one non-empty scope".into()));
+        return Err(ContextError::Invalid(
+            "need at least one non-empty scope".into(),
+        ));
     }
     if base.0.contains_key(META_SCOPE) {
-        return Err(ContextError::Invalid("base filter must not set the scope key".into()));
+        return Err(ContextError::Invalid(
+            "base filter must not set the scope key".into(),
+        ));
     }
     if base.0.len() + 1 > cfg.max_filter_pairs {
-        return Err(ContextError::Invalid(format!("base filter has {} pairs, above max_filter_pairs {} with the scope key", base.0.len(), cfg.max_filter_pairs)));
+        return Err(ContextError::Invalid(format!(
+            "base filter has {} pairs, above max_filter_pairs {} with the scope key",
+            base.0.len(),
+            cfg.max_filter_pairs
+        )));
     }
     let use_vector = cfg.mode != HybridMode::Keyword;
     let use_keyword = cfg.mode != HybridMode::Vector;
-    let query_vec = if use_vector { Some(embed_checked(embedder, &[query.to_string()]).await?.remove(0)) } else { None };
+    let query_vec = if use_vector {
+        Some(
+            embed_checked(embedder, &[query.to_string()])
+                .await?
+                .remove(0),
+        )
+    } else {
+        None
+    };
     let mut best: BTreeMap<String, HybridHit> = BTreeMap::new();
     for scope in scopes {
         let mut filter = base.clone();
@@ -256,25 +288,43 @@ async fn search_scopes(
             Some(v) => vectors.search(v, cfg.candidates, &filter).await?,
             None => Vec::new(),
         };
-        let keyword_hits = if use_keyword { keywords.search_text(query, cfg.candidates, &filter).await? } else { Vec::new() };
+        let keyword_hits = if use_keyword {
+            keywords.search_text(query, cfg.candidates, &filter).await?
+        } else {
+            Vec::new()
+        };
         for hit in fuse(vector_hits, keyword_hits, cfg.k_rrf)? {
-            let keep = best.get(&hit.record.id).is_none_or(|old| hit.score > old.score);
+            let keep = best
+                .get(&hit.record.id)
+                .is_none_or(|old| hit.score > old.score);
             if keep {
                 best.insert(hit.record.id.clone(), hit);
             }
         }
     }
     let mut hits: Vec<HybridHit> = best.into_values().collect();
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.record.id.cmp(&b.record.id)));
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.record.id.cmp(&b.record.id))
+    });
     hits.truncate(cfg.top_k);
-    assert!(hits.iter().all(|h| h.vector_rank.is_some() || h.keyword_rank.is_some()), "a fused hit came from no list");
+    assert!(
+        hits.iter()
+            .all(|h| h.vector_rank.is_some() || h.keyword_rank.is_some()),
+        "a fused hit came from no list"
+    );
     Ok(hits)
 }
 
 /// Fuses one scope's vector and keyword hits. Input: both lists in
 /// rank order and `k_rrf`. Output: one `HybridHit` per id with its RRF
 /// score and ranks, highest first, ties by id.
-fn fuse(vector_hits: Vec<Scored>, keyword_hits: Vec<Scored>, k_rrf: u32) -> Result<Vec<HybridHit>, ContextError> {
+fn fuse(
+    vector_hits: Vec<Scored>,
+    keyword_hits: Vec<Scored>,
+    k_rrf: u32,
+) -> Result<Vec<HybridHit>, ContextError> {
     let vector_ids: Vec<String> = vector_hits.iter().map(|h| h.id.clone()).collect();
     let keyword_ids: Vec<String> = keyword_hits.iter().map(|h| h.id.clone()).collect();
     let mut records: BTreeMap<String, Scored> = BTreeMap::new();
@@ -283,14 +333,21 @@ fn fuse(vector_hits: Vec<Scored>, keyword_hits: Vec<Scored>, k_rrf: u32) -> Resu
     }
     let rank_of = |ids: &[String], id: &str| -> Result<Option<u32>, ContextError> {
         match ids.iter().position(|x| x == id) {
-            Some(index) => u32::try_from(index + 1).map(Some).map_err(|_| ContextError::Invalid("rank out of range".into())),
+            Some(index) => u32::try_from(index + 1)
+                .map(Some)
+                .map_err(|_| ContextError::Invalid("rank out of range".into())),
             None => Ok(None),
         }
     };
     let mut out = Vec::new();
     for (id, score) in rrf(&[vector_ids.clone(), keyword_ids.clone()], k_rrf) {
         let record = records.remove(&id).expect("every fused id has a record");
-        out.push(HybridHit { score, vector_rank: rank_of(&vector_ids, &id)?, keyword_rank: rank_of(&keyword_ids, &id)?, record });
+        out.push(HybridHit {
+            score,
+            vector_rank: rank_of(&vector_ids, &id)?,
+            keyword_rank: rank_of(&keyword_ids, &id)?,
+            record,
+        });
     }
     Ok(out)
 }
@@ -303,10 +360,14 @@ fn validate(cfg: &HybridConfig) -> Result<(), ContextError> {
         return Err(ContextError::Invalid("need 0 < top_k <= candidates".into()));
     }
     if cfg.candidates > CANDIDATES_MAX {
-        return Err(ContextError::Invalid(format!("candidates must be at most {CANDIDATES_MAX}")));
+        return Err(ContextError::Invalid(format!(
+            "candidates must be at most {CANDIDATES_MAX}"
+        )));
     }
     if cfg.max_filter_pairs == 0 || cfg.max_query_chars == 0 {
-        return Err(ContextError::Invalid("max_filter_pairs and max_query_chars must be positive".into()));
+        return Err(ContextError::Invalid(
+            "max_filter_pairs and max_query_chars must be positive".into(),
+        ));
     }
     Ok(())
 }
@@ -330,7 +391,10 @@ mod tests {
         ];
         let mut want: Vec<(&str, f64)> = want.to_vec();
         want.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(y.0)));
-        assert_eq!(fused.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), want.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        assert_eq!(
+            fused.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            want.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
         for ((_, got), (_, w)) in fused.iter().zip(&want) {
             assert!((f64::from(*got) - w).abs() < 1e-7, "{got} vs {w}");
         }
@@ -340,7 +404,11 @@ mod tests {
 
     #[test]
     fn rrf_is_order_independent() {
-        let lists = [list(&["a", "b", "c", "a"]), list(&["c", "x"]), list(&["b", "c", "y", "z"])];
+        let lists = [
+            list(&["a", "b", "c", "a"]),
+            list(&["c", "x"]),
+            list(&["b", "c", "y", "z"]),
+        ];
         let forward = rrf(&lists, 60);
         let mut reversed = lists.to_vec();
         reversed.reverse();
@@ -353,7 +421,10 @@ mod tests {
     #[test]
     fn rrf_ties_by_id() {
         let fused = rrf(&[list(&["z", "m"]), list(&["a", "q"])], 60);
-        assert_eq!(fused.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "z", "m", "q"]);
+        assert_eq!(
+            fused.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["a", "z", "m", "q"]
+        );
         assert_eq!(fused[0].1, fused[1].1);
     }
 }

@@ -585,7 +585,7 @@ impl GbnfBuilder {
         let obj = match node {
             Value::Object(obj) => obj,
             Value::Bool(true) => {
-                return Err(fail("schema `true` allows any value; give it a `type`"))
+                return Err(fail("schema `true` allows any value; give it a `type`"));
             }
             Value::Bool(false) => return Err(fail("schema `false` allows no value")),
             _ => return Err(fail("a schema must be a JSON object")),
@@ -615,7 +615,7 @@ impl GbnfBuilder {
         }
         match (obj.get("anyOf"), obj.get("oneOf")) {
             (Some(_), Some(_)) => {
-                return Err(fail("a schema cannot hold both `anyOf` and `oneOf`"))
+                return Err(fail("a schema cannot hold both `anyOf` and `oneOf`"));
             }
             (Some(list), None) => {
                 only_with(obj, "anyOf", &[])?;
@@ -926,7 +926,7 @@ impl GbnfBuilder {
             Some(_) => {
                 return Err(fail(
                     "`additionalProperties` other than false is not supported",
-                ))
+                ));
             }
         }
         let empty = Map::new();

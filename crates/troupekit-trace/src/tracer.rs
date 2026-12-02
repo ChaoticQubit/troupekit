@@ -4,12 +4,12 @@ use crate::record;
 use crate::redact;
 use crate::sink::TraceSink;
 use crate::switch;
-use crate::value::{cut_to, Value};
+use crate::value::{Value, cut_to};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -445,11 +445,7 @@ fn new_trace_id() -> u64 {
         .map_or(0, |d| d.as_nanos());
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let id = splitmix64((nanos as u64) ^ count.rotate_left(32) ^ u64::from(std::process::id()));
-    if id == 0 {
-        1
-    } else {
-        id
-    }
+    if id == 0 { 1 } else { id }
 }
 
 fn splitmix64(seed: u64) -> u64 {

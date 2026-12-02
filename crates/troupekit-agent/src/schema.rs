@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Compiles a persona `[output]` table into a strict JSON Schema object.
 /// Each key is a top-level field and each value a type: `string`, `int`,
@@ -263,9 +263,11 @@ mod tests {
             json!({"a": 1})
         );
         assert_eq!(parse_json("```\n[1]\n```").unwrap(), json!([1]));
-        assert!(parse_json("Sure! {\"a\":1}")
-            .unwrap_err()
-            .starts_with("answer is not JSON"));
+        assert!(
+            parse_json("Sure! {\"a\":1}")
+                .unwrap_err()
+                .starts_with("answer is not JSON")
+        );
     }
 
     #[test]

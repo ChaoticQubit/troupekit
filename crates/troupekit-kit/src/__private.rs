@@ -1,6 +1,6 @@
 pub use crate::agent::Agent;
 pub use crate::output::IntoToolOutput;
-pub use crate::tool::{spec, AsTool};
+pub use crate::tool::{AsTool, spec};
 pub use async_trait::async_trait;
 pub use schemars;
 pub use serde;

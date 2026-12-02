@@ -1,5 +1,5 @@
 use crate::common::{calc_model, echo_model};
-use troupekit::{agent, Agent, Storage};
+use troupekit::{Agent, Storage, agent};
 use troupekit_agent::Limits;
 
 /// Use the add tool.
@@ -178,7 +178,10 @@ async fn macro_trace_keys_reach_builder() {
         .await
         .unwrap();
     assert_eq!(text, "Hello! You said: hi");
-    assert_eq!(header(&sink)["categories"], serde_json::json!(["agents", "models"]));
+    assert_eq!(
+        header(&sink)["categories"],
+        serde_json::json!(["agents", "models"])
+    );
     assert_eq!(header(&sink)["content"], false);
 
     let all = Arc::new(MemorySink::default());
