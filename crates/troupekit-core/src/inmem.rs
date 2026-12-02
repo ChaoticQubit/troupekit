@@ -7,9 +7,28 @@ use std::collections::HashMap;
 use tokio::sync::Mutex;
 use troupekit_trace::{Trace, trace_span};
 
-/// In-memory `CheckpointStore` for tests and examples.
-/// Keeps only the latest checkpoint per run and enforces the same
-/// next-step rule as durable stores.
+/// In-memory [`CheckpointStore`] for tests and examples.
+///
+/// Keeps only the latest checkpoint per run and enforces the same next-step
+/// rule as durable stores.
+///
+/// # Examples
+///
+/// ```no_run
+/// use troupekit_core::ids::RunId;
+/// use troupekit_core::inmem::InMemCheckpoints;
+/// use troupekit_core::store::{Checkpoint, CheckpointStore};
+///
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// let store = InMemCheckpoints::default();
+/// let run_id = RunId::new();
+/// let state = serde_json::json!({ "node": "start" });
+/// store.save(Checkpoint { run_id, step: 0, state: state.clone() }).await?;
+/// assert!(store.save(Checkpoint { run_id, step: 0, state }).await.is_err());
+/// assert_eq!(store.latest(run_id).await?.map(|cp| cp.step), Some(0));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Default)]
 pub struct InMemCheckpoints(Mutex<HashMap<RunId, Checkpoint>>);
 
@@ -47,9 +66,10 @@ impl CheckpointStore for InMemCheckpoints {
     }
 }
 
-/// In-memory `MemoryLog` for tests and examples.
-/// Applies the same conditional-append rule as durable stores;
-/// an unknown log reads as empty.
+/// In-memory [`MemoryLog`] for tests and examples.
+///
+/// Applies the same conditional-append rule as durable stores; an unknown
+/// log reads as empty.
 #[derive(Default)]
 pub struct InMemMemory(Mutex<HashMap<String, Vec<Message>>>);
 
@@ -79,7 +99,8 @@ impl MemoryLog for InMemMemory {
     }
 }
 
-/// In-memory `VectorStore` doing a full cosine scan.
+/// In-memory [`VectorStore`] doing a full cosine scan.
+///
 /// Fine for tests and small corpora; records with the same id are replaced.
 /// Ties in score are broken by id for a stable order.
 pub struct InMemVectors {
@@ -89,8 +110,10 @@ pub struct InMemVectors {
 
 impl InMemVectors {
     /// Creates an empty index for vectors of `dims` dimensions.
+    ///
+    /// # Panics
+    ///
     /// Panics when `dims` is zero, which no embedding model produces.
-    /// Returns the new index.
     pub fn new(dims: usize) -> Self {
         assert!(dims > 0, "vector dimension must be positive");
         Self {
@@ -100,8 +123,8 @@ impl InMemVectors {
     }
 
     /// Checks a vector length `len` against the index dimension.
-    /// Returns `CoreError::DimensionMismatch` when they differ,
-    /// otherwise `Ok(())`.
+    ///
+    /// Returns `CoreError::DimensionMismatch` when they differ.
     fn check(&self, len: usize) -> Result<(), CoreError> {
         if len == self.dims {
             Ok(())
@@ -155,9 +178,10 @@ impl VectorStore for InMemVectors {
     }
 }
 
-/// In-memory `BlobStore` for tests and examples.
-/// Holds every blob's bytes in a map keyed by path;
-/// `get` of an unknown path returns `CoreError::NotFound`.
+/// In-memory [`BlobStore`] for tests and examples.
+///
+/// Holds every blob's bytes in a map keyed by path; `get` of an unknown
+/// path returns [`CoreError::NotFound`].
 #[derive(Default)]
 pub struct InMemBlobs(Mutex<HashMap<String, Vec<u8>>>);
 

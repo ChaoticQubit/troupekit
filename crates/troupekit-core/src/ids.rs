@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Identifier of one workflow run.
+///
 /// A UUID v7, so ids sort by creation time as values and as strings.
 /// Serializes as the plain hyphenated UUID string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -10,8 +11,21 @@ pub struct RunId(pub Uuid);
 
 impl RunId {
     /// Creates a new run id from the current time.
+    ///
     /// Ids made later in the same process sort after earlier ones.
-    /// Returns the new id.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_core::ids::RunId;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let id = RunId::new();
+    /// let back: RunId = id.to_string().parse()?;
+    /// assert_eq!(back, id);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new() -> Self {
         Self(Uuid::now_v7())
     }
@@ -31,7 +45,8 @@ impl std::fmt::Display for RunId {
 
 /// Parses the hyphenated UUID text that `Display` writes, so a host can
 /// keep a run id as text (a URL, a file, a job row) and read it back.
-/// Returns the uuid parse error for any other text.
+///
+/// Any other text returns the [`uuid::Error`] of the parse.
 impl std::str::FromStr for RunId {
     type Err = uuid::Error;
 

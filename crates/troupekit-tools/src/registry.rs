@@ -8,8 +8,10 @@ const MAX_NAME_LEN: usize = 64;
 const MAX_REPORTED_ERRORS: usize = 5;
 
 /// A named group of tools built from one configuration, such as a search
-/// setup or a file of declarative HTTP tools. Register it with
-/// `ToolRegistry::register_toolkit`, which adds all tools or none.
+/// setup or a file of declarative HTTP tools.
+///
+/// Register it with [`ToolRegistry::register_toolkit`], which adds all
+/// tools or none.
 #[derive(Clone)]
 pub struct Toolkit {
     name: String,
@@ -17,8 +19,8 @@ pub struct Toolkit {
 }
 
 impl Toolkit {
-    /// Starts an empty toolkit called `name`.
-    /// Returns the toolkit; add tools with `with`.
+    /// Starts an empty toolkit called `name`; add tools with
+    /// [`with`](Toolkit::with).
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -27,6 +29,7 @@ impl Toolkit {
     }
 
     /// Adds `tool` and returns the toolkit, so calls chain.
+    ///
     /// Duplicate names are caught when the toolkit is registered.
     pub fn with(mut self, tool: Arc<dyn Tool>) -> Self {
         self.tools.push(tool);
@@ -50,8 +53,37 @@ struct Entry {
 }
 
 /// Tools by name, each with its argument schema compiled once.
-/// `call` rejects unknown names and schema-invalid arguments before the
-/// tool runs. Names are unique and listed in registration order.
+///
+/// [`call`](ToolRegistry::call) rejects unknown names and schema-invalid
+/// arguments before the tool runs. Names are unique and listed in
+/// registration order.
+///
+/// # Examples
+///
+/// ```
+/// use schemars::JsonSchema;
+/// use serde::Deserialize;
+/// use std::sync::Arc;
+/// use troupekit_tools::{ToolContext, ToolOutput, ToolRegistry, typed_tool};
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// struct Args {
+///     city: String,
+/// }
+///
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// let weather = typed_tool("weather", "Forecast for a city", |a: Args, _ctx: ToolContext| async move {
+///     Ok(ToolOutput::text(format!("Sunny in {}", a.city)))
+/// });
+/// let mut tools = ToolRegistry::new();
+/// tools.register(Arc::new(weather))?;
+/// let out = tools
+///     .call("weather", serde_json::json!({ "city": "Oslo" }), &ToolContext::default())
+///     .await?;
+/// assert_eq!(out.content, "Sunny in Oslo");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Default)]
 pub struct ToolRegistry {
     entries: Vec<Entry>,
@@ -65,15 +97,23 @@ impl ToolRegistry {
     }
 
     /// Adds one tool after checking its name and compiling its schema.
-    /// Returns `DuplicateTool` for a taken name and `InvalidSpec` for a bad
-    /// name or a schema that is not a compilable object schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::DuplicateTool`] for a taken name and
+    /// [`ToolError::InvalidSpec`] for a name [`valid_tool_name`] refuses or
+    /// a schema that is not a compilable object schema.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), ToolError> {
         self.register_toolkit(Toolkit::new("").with(tool))
     }
 
     /// Adds every tool of `toolkit`, or none of them when any check fails.
-    /// Applies the same checks as `register`, including duplicates inside
-    /// the toolkit itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`register`](ToolRegistry::register), including
+    /// [`ToolError::DuplicateTool`] for a name repeated inside the toolkit
+    /// itself.
     pub fn register_toolkit(&mut self, toolkit: Toolkit) -> Result<(), ToolError> {
         let mut checked = Vec::with_capacity(toolkit.tools.len());
         for tool in toolkit.tools {
@@ -108,8 +148,12 @@ impl ToolRegistry {
     }
 
     /// Calls the tool `name` with `args` after validating them.
-    /// Returns `UnknownTool`, `InvalidArgs` listing up to five schema
-    /// errors, or whatever the tool returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::UnknownTool`] for an unregistered name,
+    /// [`ToolError::InvalidArgs`] listing up to five schema errors, or the
+    /// error the tool returns.
     pub async fn call(
         &self,
         name: &str,
@@ -130,8 +174,19 @@ impl ToolRegistry {
 }
 
 /// Reports whether `name` is a valid tool name: 1 to 64 characters of
-/// `[A-Za-z0-9_-]`. The registry refuses any other name, and persona
-/// loaders check tool lists with it.
+/// `[A-Za-z0-9_-]`.
+///
+/// The registry refuses any other name, and persona loaders check tool
+/// lists with it.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_tools::valid_tool_name;
+///
+/// assert!(valid_tool_name("web_search"));
+/// assert!(!valid_tool_name("web search"));
+/// ```
 pub fn valid_tool_name(name: &str) -> bool {
     let ok_chars = name
         .chars()
@@ -150,6 +205,7 @@ fn check_name(name: &str) -> Result<(), ToolError> {
 
 /// Lists why `value` breaks the schema of `validator`, at most five
 /// messages, each prefixed with the JSON pointer of the bad value.
+///
 /// Returns an empty list when the value is valid.
 pub fn schema_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
     validator
@@ -167,8 +223,12 @@ pub fn schema_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<St
 }
 
 /// Compiles an object `schema` into a validator, with no remote or file
-/// `$ref` resolution. Returns an error message when the top level is not
-/// `"type": "object"` or the schema does not compile.
+/// `$ref` resolution.
+///
+/// # Errors
+///
+/// Returns an error message when the top level is not `"type": "object"`
+/// or the schema does not compile.
 pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, String> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err("schema must be an object schema with \"type\": \"object\"".into());
