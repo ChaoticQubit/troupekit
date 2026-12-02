@@ -39,7 +39,7 @@ async fn main() -> Result<(), KitError> {
 
 Rules:
 
-- `name`, `model` and `instructions` are required. A name is 1 to 64 of `[a-z0-9-]`.
+- `name`, `model` and `instructions` are required. A name is 1 to 64 of `[a-z0-9-]`, not starting with `-`.
 - Setters never fail. `build()` checks name, model, key, tools and storage and returns the first problem before any model call.
 - `run(input)` returns the answer as a `String`. `run_with(input)` returns a `RunOutcome`: `text()`, `output()`, `usage()`, `model_calls()`, `run_id()`.
 - To run an agent many times, call `build().await?` once and keep the `BuiltAgent`.
@@ -190,7 +190,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 - Resume needs the same graph on the same file; a graph with different steps is refused.
-- The step that was in flight runs again. For side effects (email, payment) take a `ctx: troupekit::ToolContext` argument and use `ctx.idempotency_key`, which is the same for a replayed call and new for every other.
+- The step that was in flight runs again. For side effects (email, payment) take a `ctx: troupekit::ToolContext` argument and use `ctx.idempotency_key`, an `Option<String>` that is the same for a replayed call and new for every other.
 - Only one process may resume a run at a time.
 - A single agent works the same way: `.checkpoints(Storage::sqlite(path))`, then `BuiltAgent::start(input)` and `resume(run_id)`.
 - `Storage::memory()` is the default and cannot resume.
