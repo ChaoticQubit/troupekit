@@ -637,6 +637,30 @@ async fn a_dropped_kit_edit_lands_and_ends_its_lease() {
     );
 }
 
+/// A run whose kit process died holding its lease is refused, naming the
+/// run and about how long until the lease ends, and taken once it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_a_dead_kit_process_held_is_refused_until_its_lease_ends() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared.graph(gate.clone(), shared.queue.clone()).await;
+    let id = built.start("in").await.unwrap();
+    let (_dead, prior) = shared.queue.claim(id, LEASE_MS).await.unwrap().unwrap();
+    assert_eq!(prior, None);
+    shared.clock.advance(LEASE_MS / 2);
+    let refused = built.update_state(id, "a", json!("v")).await;
+    let Err(KitError::Config { message, .. }) = &refused else {
+        panic!("{refused:?}");
+    };
+    for part in [id.to_string().as_str(), "ends in about", "wait and retry"] {
+        assert!(message.contains(part), "{part} missing from: {message}");
+    }
+    shared.clock.advance(LEASE_MS / 2);
+    built.update_state(id, "a", json!("v")).await.unwrap();
+    assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 1);
+    assert_eq!(shared.queue.job(id), None);
+}
+
 /// Opens each shard in memory with a queue that cannot renew leases.
 struct NoRenewShards(Arc<FixedClock>);
 

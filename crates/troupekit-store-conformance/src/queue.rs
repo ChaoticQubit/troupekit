@@ -1,7 +1,7 @@
 //! Job queue cases: one job per run, due order, lease expiry, stale
 //! tokens, enqueue during a lease, one lease per job across handles and
-//! claiming one run between steps, renewing a lease and leases on runs
-//! no worker queued.
+//! claiming one run between steps, renewing a lease, when a live lease
+//! ends and leases on runs no worker queued.
 
 use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
 use std::collections::BTreeSet;
@@ -71,6 +71,11 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "a_queue_that_renews_says_so",
             needs: &[Cap::Queue],
             body: renews_says_so,
+        },
+        Case {
+            name: "a_live_lease_reports_when_it_ends",
+            needs: &[Cap::Queue],
+            body: lease_ends,
         },
         Case {
             name: "renew_keeps_a_lease_past_its_length",
@@ -628,6 +633,45 @@ fn private_complete_removes(opened: &dyn Opened) -> CaseFuture<'_> {
                 .await?
                 .is_some_and(|(_, prior)| prior.is_none()),
             "a completed private lease on a failed job left a job"
+        );
+        Ok(())
+    })
+}
+
+fn lease_ends(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ensure!(
+            ok(q.lease_ends_ms(run).await, "lease_ends_ms")?.is_none(),
+            "a run with no job reports a lease"
+        );
+        let start = opened.now_ms();
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ensure!(
+            ok(q.lease_ends_ms(run).await, "lease_ends_ms")? == Some(start + LEASE_MS),
+            "a held lease does not report the end its claim gave"
+        );
+        opened.advance(LEASE_MS - 1);
+        ok(q.renew(&held, LEASE_MS).await, "renew")?;
+        ensure!(
+            ok(q.lease_ends_ms(run).await, "lease_ends_ms")? == Some(start + 2 * LEASE_MS - 1),
+            "a renewed lease does not report its new end"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            ok(q.lease_ends_ms(run).await, "lease_ends_ms")?.is_none(),
+            "an expired lease reports an end"
+        );
+        let (again, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("an expired lease was not claimed")?;
+        ok(q.complete(&again).await, "complete")?;
+        ensure!(
+            ok(q.lease_ends_ms(run).await, "lease_ends_ms")?.is_none(),
+            "an ended lease reports an end"
         );
         Ok(())
     })
