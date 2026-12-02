@@ -1176,7 +1176,7 @@ async fn a_failed_team_step_names_its_run() {
 #[tokio::test]
 async fn a_team_refuses_a_member_persona_that_turns_on_its_own_tracing() {
     let member = |trace: &str| {
-        Agent::from_toml(&format!(
+        Agent::from_toml(format!(
             "name = \"tech\"\ndisplay_name = \"Tech\"\nrole = \"Fixes.\"\ngoal = \"A fix.\"\n\
              instructions = \"Fix it.\"\nmodel = \"fake/m\"\n{trace}"
         ))
