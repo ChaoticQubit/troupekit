@@ -652,7 +652,11 @@ async fn a_run_a_dead_kit_process_held_is_refused_until_its_lease_ends() {
     let Err(KitError::Config { message, .. }) = &refused else {
         panic!("{refused:?}");
     };
-    for part in [id.to_string().as_str(), "ends in about", "wait and retry"] {
+    for part in [
+        id.to_string().as_str(),
+        "ends in about 1 s",
+        "wait and retry",
+    ] {
         assert!(message.contains(part), "{part} missing from: {message}");
     }
     shared.clock.advance(LEASE_MS / 2);

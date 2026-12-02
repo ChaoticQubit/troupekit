@@ -1,7 +1,7 @@
 //! Job queue cases: one job per run, due order, lease expiry, stale
 //! tokens, enqueue during a lease, one lease per job across handles and
-//! claiming one run between steps, renewing a lease, when a live lease
-//! ends and leases on runs no worker queued.
+//! claiming one run between steps, renewing a lease, the time a live
+//! lease has left and leases on runs no worker queued.
 
 use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
 use std::collections::BTreeSet;
@@ -73,9 +73,9 @@ pub(crate) fn cases() -> Vec<Case> {
             body: renews_says_so,
         },
         Case {
-            name: "a_live_lease_reports_when_it_ends",
+            name: "a_live_lease_reports_the_time_it_has_left",
             needs: &[Cap::Queue],
-            body: lease_ends,
+            body: lease_left,
         },
         Case {
             name: "renew_keeps_a_lease_past_its_length",
@@ -638,40 +638,45 @@ fn private_complete_removes(opened: &dyn Opened) -> CaseFuture<'_> {
     })
 }
 
-fn lease_ends(opened: &dyn Opened) -> CaseFuture<'_> {
+fn lease_left(opened: &dyn Opened) -> CaseFuture<'_> {
     Box::pin(async move {
         let q = queue(opened).await?;
         let run = RunId::new();
+        let left =
+            |q: Arc<dyn JobQueue>| async move { ok(q.lease_left_ms(run).await, "lease_left_ms") };
         ensure!(
-            ok(q.lease_ends_ms(run).await, "lease_ends_ms")?.is_none(),
+            left(q.clone()).await?.is_none(),
             "a run with no job reports a lease"
         );
-        let start = opened.now_ms();
         let (held, _) = claim_run(q.as_ref(), run)
             .await?
             .ok_or("a run never enqueued was not claimed")?;
         ensure!(
-            ok(q.lease_ends_ms(run).await, "lease_ends_ms")? == Some(start + LEASE_MS),
-            "a held lease does not report the end its claim gave"
+            left(q.clone()).await? == Some(LEASE_MS),
+            "a new lease does not report its whole length left"
         );
         opened.advance(LEASE_MS - 1);
+        ensure!(
+            left(q.clone()).await? == Some(1),
+            "a lease does not count down on the queue's clock"
+        );
         ok(q.renew(&held, LEASE_MS).await, "renew")?;
         ensure!(
-            ok(q.lease_ends_ms(run).await, "lease_ends_ms")? == Some(start + 2 * LEASE_MS - 1),
-            "a renewed lease does not report its new end"
+            left(q.clone()).await? == Some(LEASE_MS),
+            "a renewed lease does not report its new length left"
         );
         opened.advance(LEASE_MS);
         ensure!(
-            ok(q.lease_ends_ms(run).await, "lease_ends_ms")?.is_none(),
-            "an expired lease reports an end"
+            left(q.clone()).await?.is_none(),
+            "an expired lease reports time left"
         );
         let (again, _) = claim_run(q.as_ref(), run)
             .await?
             .ok_or("an expired lease was not claimed")?;
         ok(q.complete(&again).await, "complete")?;
         ensure!(
-            ok(q.lease_ends_ms(run).await, "lease_ends_ms")?.is_none(),
-            "an ended lease reports an end"
+            left(q.clone()).await?.is_none(),
+            "an ended lease reports time left"
         );
         Ok(())
     })
