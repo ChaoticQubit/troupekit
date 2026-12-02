@@ -286,8 +286,6 @@ mod tests {
         )
         .unwrap();
         fs::write(html.join(".nojekyll"), "").unwrap();
-        fs::create_dir_all(html.join(".well-known/agent-skills")).unwrap();
-        fs::write(html.join(".well-known/agent-skills/index.json"), "{}").unwrap();
         let r = root.display().to_string();
         assert_eq!(main(std::slice::from_ref(&r)).unwrap(), 0);
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
@@ -305,6 +303,37 @@ mod tests {
             assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         }
         fs::write(&built, good).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        let index = html.join(skill::INDEX);
+        let listed = fs::read_to_string(&index).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        let entry = &doc["skills"][0];
+        assert_eq!(
+            doc["$schema"],
+            "https://schemas.agentskills.io/discovery/0.2.0/schema.json"
+        );
+        assert_eq!(entry["name"], "troupekit");
+        assert_eq!(entry["type"], "skill-md");
+        assert_eq!(entry["description"], "d");
+        assert_eq!(entry["url"], "/.well-known/agent-skills/troupekit/SKILL.md");
+        let digest = entry["digest"].as_str().unwrap();
+        assert!(digest.starts_with("sha256:") && digest.len() == 71);
+        let source = root.join("website/agent-skills/troupekit/SKILL.md");
+        let edited = good.replace("0.4.3", "0.4.3 ");
+        fs::write(&source, edited.replace("0.4.3", skill::PLACEHOLDER)).unwrap();
+        fs::write(&built, &edited).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::write(&index, skill::index(&html).unwrap()).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        fs::write(&source, good.replace("0.4.3", skill::PLACEHOLDER)).unwrap();
+        fs::write(&built, good).unwrap();
+        fs::write(&index, &listed).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        fs::write(&index, listed.replace(&digest[7..], &"0".repeat(64))).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::remove_file(&index).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::write(&index, &listed).unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
         fs::write(
             html.join("robots.txt"),
