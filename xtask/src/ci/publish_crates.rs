@@ -288,4 +288,47 @@ mod tests {
             "{waits} min of waits, {timeout} min timeout"
         );
     }
+
+    /// The maven and swift publish jobs check, in their first step, that
+    /// every secret the job reads is set, so a missing environment or
+    /// secret fails before anything is signed, staged or pushed.
+    /// Input: release.yml. Output: passes when each secret is checked first.
+    #[test]
+    fn release_publish_jobs_refuse_a_missing_secret_first() {
+        let text =
+            std::fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
+        for name in ["maven", "swift"] {
+            let header = format!("  {name}:");
+            let job = text
+                .lines()
+                .skip_while(|l| *l != header)
+                .skip(1)
+                .take_while(|l| {
+                    !(l.starts_with("  ")
+                        && l.as_bytes().get(2).is_some_and(u8::is_ascii_lowercase))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!job.is_empty(), "no {name} job");
+            let mut steps = job.split("\n      - ").skip(1);
+            let first = steps.next().expect("job has steps");
+            let secrets: Vec<&str> = job
+                .split("secrets.")
+                .skip(1)
+                .map(|s| {
+                    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+            assert!(!secrets.is_empty(), "{name} reads no secret");
+            for secret in secrets {
+                assert!(
+                    first.contains(&format!("${{{{ secrets.{secret} }}}}"))
+                        && first.contains("exit 1"),
+                    "{name}: first step does not refuse a missing {secret}"
+                );
+            }
+        }
+    }
 }
