@@ -3084,3 +3084,72 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
         "an entry left by a cut step was recorded under another entry's op"
     );
 }
+
+/// A ledger over `InMemoryLedger` whose first `record` writes, signals
+/// `recorded` and waits for `resume` before it returns.
+#[derive(Default)]
+struct ParkedRecord {
+    inner: InMemoryLedger,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl UsageLedger for ParkedRecord {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_admission_runs_while_a_run_records_its_bill() {
+    let mut s = setup(vec![text("first"), text("second")], PRICE);
+    let ledger = Arc::new(ParkedRecord::default());
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:turn".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut first = AgentRun::new(&persona(""), ask(), limits.clone(), &s.io)
+        .await
+        .unwrap();
+    let mut second = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let io = &s.io;
+    let probe = async {
+        ledger.recorded.notified().await;
+        let early = tokio::time::timeout(Duration::from_millis(200), second.step(io)).await;
+        ledger.resume.notify_one();
+        early.is_err()
+    };
+    let (out, waited) = tokio::join!(first.step(io), probe);
+    assert!(
+        waited,
+        "another run was admitted while this run recorded its bill outside the admission turn"
+    );
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert!(!first.owes());
+    let out = second.step(io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    let cost = first.usage().cost_usd_micros + second.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.inner.period_total("goal:turn").await.unwrap(), cost);
+}
