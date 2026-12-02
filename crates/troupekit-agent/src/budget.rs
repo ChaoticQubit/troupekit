@@ -592,22 +592,14 @@ pub async fn record(
     Ok(())
 }
 
-/// Takes the admission turn of `ledger` when any of `held` reserves in
-/// this process, so a run records their cost and drops them as one step
-/// for every admission on that ledger. No timeout bounds the turn: a
-/// record cut short may still land, and a retry would record it twice.
-/// Input: the ledger and the reservations. Output: the turn, or `None`.
-pub(crate) async fn settling(ledger: &dyn UsageLedger, held: &[Reservation]) -> Option<Turn> {
-    let id = ledger_id(ledger);
-    let slots = held.iter().flat_map(|r| &r.slots);
-    assert!(
-        slots.clone().all(|(at, _)| *at == id),
-        "settled on the ledger it was admitted on"
-    );
-    if slots.count() == 0 {
-        return None;
-    }
-    Some(Turn::take(id).await)
+/// Takes the admission turn of the ledger `held` reserves on in this
+/// process, the one it was admitted on, so a run records their cost and
+/// drops them as one step for every admission there. No timeout bounds
+/// the turn: a record cut short may still land, and a retry would record
+/// it twice. Input: the reservations. Output: the turn, or `None`.
+pub(crate) async fn settling(held: &[Reservation]) -> Option<Turn> {
+    let (id, _) = held.iter().flat_map(|r| &r.slots).next()?;
+    Some(Turn::take(*id).await)
 }
 
 /// The distinct ledger keys of `limits`, scope first, then user: the keys
@@ -921,7 +913,7 @@ mod tests {
             }
         };
         let settle = async {
-            let turn = settling(&ledger, std::slice::from_ref(&first)).await;
+            let turn = settling(std::slice::from_ref(&first)).await;
             assert!(turn.is_some(), "an in-process hold takes the turn");
             let recorded = record(&limits, &ledger, cost).await;
             drop(first);

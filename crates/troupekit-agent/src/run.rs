@@ -720,7 +720,7 @@ impl AgentRun {
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
         let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
         ids.dedup();
-        let turn = budget::settling(io.ledger(), &self.kept.0).await;
+        let turn = budget::settling(&self.kept.0).await;
         while let Some((key, usage, hold)) = self.unrecorded.first().cloned() {
             match hold {
                 Some(id) => io.ledger().record_held(&key, usage, id).await?,
