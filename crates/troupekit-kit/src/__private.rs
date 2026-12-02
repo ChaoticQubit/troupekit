@@ -5,6 +5,7 @@ pub use crate::tool::{spec, AsTool};
 pub use async_trait::async_trait;
 pub use serde;
 pub use serde_json;
+pub use troupekit_providers::CacheMode;
 pub use troupekit_tools as tools;
 pub use troupekit_tools::JsonSchema;
 pub use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
