@@ -1,3 +1,5 @@
+//! Workflow files: parsing, validation and the node and edge types.
+
 use crate::error::WorkflowError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,31 +22,43 @@ const DEFAULT_MAX_RETRIES: u32 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ask {
+    /// A yes or no approval, written as a bool.
     Approval,
+    /// A free answer typed by the node's `writes` key.
     Question,
 }
 
-/// The work a node does. Agent nodes run a persona, tool nodes call one
-/// tool, human nodes wait for an answer, routers pick one out-edge by a
-/// condition, joins wait for every branch of a fan-out, end nodes finish.
+/// The work a node does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeKind {
+    /// Runs a persona.
     Agent {
+        /// The persona name.
         persona: String,
+        /// The prompt; an agent node needs a prompt or reads.
         prompt: Option<String>,
     },
+    /// Calls one tool.
     Tool {
+        /// The tool name.
         tool: String,
     },
+    /// Waits for a human answer.
     Human {
+        /// What the node asks for.
         ask: Ask,
+        /// The prompt shown to the human.
         prompt: Option<String>,
     },
+    /// Picks one out-edge by a condition.
     Router {
+        /// The condition call, as in `name(args)`.
         condition: Call,
     },
+    /// Waits for every branch of a fan-out.
     Join,
+    /// Finishes the run.
     End,
 }
 
@@ -54,9 +68,13 @@ pub enum NodeKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    /// The node id, unique in the workflow.
     pub id: String,
+    /// The work the node does.
     pub kind: NodeKind,
+    /// The state keys the node reads.
     pub reads: Vec<String>,
+    /// The state key the node writes, if any.
     pub writes: Option<String>,
 }
 
@@ -66,23 +84,68 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
+    /// The node the edge leaves.
     pub from: String,
+    /// The node the edge enters.
     pub to: String,
+    /// The router label that takes this edge; only router edges have one.
     pub when: Option<String>,
 }
 
-/// A validated workflow: name, start node, step and retry caps, the
-/// compiled JSON Schema of every state key, nodes and edges. Plain data,
-/// so a graph run keeps a snapshot of the workflow it started with.
+/// A validated workflow, parsed from TOML with [`Workflow::parse`].
+///
+/// Plain data, so a graph run keeps a snapshot of the workflow it started
+/// with.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_graph::Workflow;
+///
+/// let text = r#"
+/// name = "greet"
+/// start = "hello"
+///
+/// [state]
+/// reply = "string"
+///
+/// [[nodes]]
+/// id = "hello"
+/// kind = "agent"
+/// persona = "helper"
+/// prompt = "Say hello."
+/// writes = "reply"
+///
+/// [[nodes]]
+/// id = "done"
+/// kind = "end"
+///
+/// [[edges]]
+/// from = "hello"
+/// to = "done"
+/// "#;
+/// let workflow = Workflow::parse("greet.toml", text)?;
+/// assert_eq!(workflow.start, "hello");
+/// assert_eq!(workflow.max_steps, 200);
+/// assert_eq!(workflow.next("hello")[0].to, "done");
+/// # Ok::<(), troupekit_graph::WorkflowError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
+    /// The workflow name.
     pub name: String,
+    /// The id of the start node.
     pub start: String,
+    /// The step cap, 1 to 10 000; default 200.
     pub max_steps: u32,
+    /// The retry cap, 0 to 50; default 5.
     pub max_retries: u32,
+    /// The compiled JSON Schema of every state key.
     pub state: BTreeMap<String, Value>,
+    /// The nodes, in file order.
     pub nodes: Vec<Node>,
+    /// The edges, in file order.
     pub edges: Vec<Edge>,
 }
 
@@ -121,7 +184,12 @@ struct NodeFile {
 impl Workflow {
     /// Parses and validates workflow TOML `text` read from `file`: fields,
     /// node kinds, state keys, edges, reachability, router-free cycles and
-    /// fan-out joins. Returns the first problem found.
+    /// fan-out joins.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WorkflowError`] naming the file, the field and the first
+    /// problem found.
     pub fn parse(file: &str, text: &str) -> Result<Workflow, WorkflowError> {
         let raw: WorkflowFile = toml::from_str(text).map_err(|e| {
             let p = toml_error(file, text, &e);
@@ -413,7 +481,12 @@ impl Workflow {
 
 /// Returns the trace settings of workflow TOML `text` read from `file`:
 /// `None` without `trace` or with tracing off. Only the trace keys are
-/// validated here; `Workflow::parse` checks the whole file.
+/// validated here; [`Workflow::parse`] checks the whole file.
+///
+/// # Errors
+///
+/// Returns a [`WorkflowError`] when the TOML does not parse into a
+/// workflow file or a trace key is invalid.
 pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, WorkflowError> {
     let raw: WorkflowFile = toml::from_str(text).map_err(|e| {
         let p = toml_error(file, text, &e);
