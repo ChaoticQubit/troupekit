@@ -31,6 +31,9 @@ impl troupekit_host::JobQueue for NoQueue {
     async fn fail(&self, _lease: &troupekit_host::Lease, _error: &str) -> Result<(), CoreError> {
         Ok(())
     }
+    async fn retry(&self, _lease: &troupekit_host::Lease, _due_ms: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
     async fn reschedule(
         &self,
         _lease: &troupekit_host::Lease,

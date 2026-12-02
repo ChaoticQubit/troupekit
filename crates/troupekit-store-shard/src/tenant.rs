@@ -246,6 +246,11 @@ impl JobQueue for TenantView {
         self.store.fail(lease, error).await
     }
 
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.own(lease.run_id).await?;
+        self.store.retry(lease, due_ms).await
+    }
+
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
         self.own(lease.run_id).await?;
         self.store.reschedule(lease, due_ms).await

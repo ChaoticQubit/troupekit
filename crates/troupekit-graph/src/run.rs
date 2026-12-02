@@ -474,6 +474,8 @@ pub struct GraphRun {
     gone: Vec<RunId>,
     #[serde(skip)]
     made: Vec<RunId>,
+    #[serde(skip)]
+    worked: bool,
     #[serde(default, skip_serializing_if = "no_tries")]
     owed_tries: u32,
     #[serde(default, skip_serializing_if = "no_tries")]
@@ -577,6 +579,7 @@ impl GraphRun {
             scratch: Map::new(),
             gone: Vec::new(),
             made: Vec::new(),
+            worked: false,
             split: None,
             parent: None,
             recovered: Vec::new(),
@@ -871,6 +874,14 @@ impl GraphRun {
     /// on it. Saved in the checkpoint.
     pub fn owed_tries(&self) -> u32 {
         self.owed_tries
+    }
+
+    /// Whether the last step attempt started branch work (a model, tool or
+    /// child call) before it ended, even with an error, so a host can tell
+    /// a failed save that cost a paid try from one before any work ran.
+    /// Not saved: a restored run starts with false.
+    pub fn ran_work(&self) -> bool {
+        self.worked
     }
 
     /// Returns true while an agent node, at any depth of child flows,
@@ -1736,6 +1747,7 @@ impl GraphRun {
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
         }
         self.unread_kept = false;
+        self.worked = false;
         self.gone.clear();
         self.made.clear();
         let marks = self.marks.take();
@@ -2564,6 +2576,7 @@ impl GraphRun {
         mut done: BTreeMap<usize, Finished>,
     ) -> (Vec<Work>, Option<GraphError>) {
         let workers = self.workers();
+        self.worked |= workers.iter().any(|w| *w);
         let live = slots(&self.branches);
         let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
             .expect("a step has far fewer than 2^64 branches");

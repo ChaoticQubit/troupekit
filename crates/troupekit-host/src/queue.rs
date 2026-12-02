@@ -52,6 +52,7 @@ impl InMemQueue {
     fn end_lease(
         &self,
         lease: &Lease,
+        keep_attempts: bool,
         f: impl FnOnce(Option<i64>) -> JobState,
     ) -> Result<(), CoreError> {
         let mut jobs = self.lock();
@@ -75,7 +76,9 @@ impl InMemQueue {
             });
         }
         job.state = f(next_due_ms);
-        job.attempts = 0;
+        if !keep_attempts {
+            job.attempts = 0;
+        }
         Ok(())
     }
 }
@@ -150,20 +153,26 @@ impl JobQueue for InMemQueue {
     }
 
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| match next {
+        self.end_lease(lease, false, |next| match next {
             Some(due_ms) => JobState::Pending { due_ms },
             None => JobState::Done,
         })
     }
 
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
-        self.end_lease(lease, |_| JobState::Failed {
+        self.end_lease(lease, false, |_| JobState::Failed {
             error: error.to_string(),
         })
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| JobState::Pending {
+        self.end_lease(lease, false, |next| JobState::Pending {
+            due_ms: earlier(next, due_ms),
+        })
+    }
+
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.end_lease(lease, true, |next| JobState::Pending {
             due_ms: earlier(next, due_ms),
         })
     }
@@ -242,6 +251,25 @@ mod tests {
         let (lease, prior) = q.claim(fresh, 500).await.unwrap().unwrap();
         assert_eq!(prior, None);
         q.complete(&lease).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_the_attempt_count_and_reschedule_resets_it() {
+        let (_, q) = queue();
+        let run = RunId::new();
+        q.enqueue(run, 1_000).await.unwrap();
+        let first = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert_eq!(first.attempts, 1);
+        q.retry(&first, 1_000).await.unwrap();
+        let second = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert_eq!(second.attempts, 2, "a retry counts the try");
+        q.reschedule(&second, 1_000).await.unwrap();
+        let third = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert_eq!(third.attempts, 1, "a reschedule starts the count again");
+        assert!(matches!(
+            q.retry(&second, 1_000).await,
+            Err(CoreError::Conflict { .. })
+        ));
     }
 
     #[tokio::test]

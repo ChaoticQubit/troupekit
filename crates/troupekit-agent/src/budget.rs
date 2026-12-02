@@ -233,6 +233,12 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    /// Returns the id of the store's hold, `None` for an in-process one.
+    /// A checkpoint saves it, so a restored run can still end the hold.
+    pub(crate) fn stored(&self) -> Option<u64> {
+        self.stored
+    }
+
     /// Ends the hold: the store's hold when the ledger keeps it, else the
     /// in-process one, on drop. Call it after the call's cost is recorded,
     /// so the cost is counted twice for a moment and never zero times.

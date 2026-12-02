@@ -836,6 +836,11 @@ impl JobQueue for Sharded {
         self.shard(index).await?.queue.fail(&inner, error).await
     }
 
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index).await?.queue.retry(&inner, due_ms).await
+    }
+
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
         let (index, inner) = self.inner_lease(lease).await?;
         self.shard(index)

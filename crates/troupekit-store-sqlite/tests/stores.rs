@@ -824,6 +824,80 @@ impl troupekit_core::clock::Clock for ThreadClock {
 }
 
 #[tokio::test]
+async fn a_record_against_a_live_hold_counts_once() {
+    let t = temp();
+    let store = t.open().await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:3", 1_000), ("user:3", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:3", usage, id).await.unwrap();
+    assert_eq!(store.period_total("goal:3").await.unwrap(), 40);
+    assert_eq!(store.held("goal:3").await.unwrap(), 0, "the record ends the key's hold");
+    assert_eq!(store.held("user:3").await.unwrap(), 100, "the other key is still held");
+    store.record_held("goal:3", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:3").await.unwrap(),
+        40,
+        "a repeated record after a cancelled settle counts once"
+    );
+    store.record_held("user:3", usage, id).await.unwrap();
+    assert_eq!(store.period_total("user:3").await.unwrap(), 40);
+    store.release(id).await.unwrap();
+    store.record_held("goal:3", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:3").await.unwrap(),
+        80,
+        "a hold that is gone records as record does, never dropping a cost"
+    );
+}
+
+#[tokio::test]
+async fn a_record_retried_after_its_hold_expired_counts_once() {
+    let t = temp();
+    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let store = t
+        .with(|b| b.clock(clock.clone()).hold_ms(60_000))
+        .await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:5", 1_000), ("user:5", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:5", usage, id).await.unwrap();
+    clock.advance(60_001);
+    assert_eq!(store.held("user:5").await.unwrap(), 0, "an expired hold holds nothing");
+    assert!(matches!(store.hold(&[("other:5", 1_000)], 1).await.unwrap(), Hold::Held(_)));
+    store.record_held("goal:5", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:5").await.unwrap(),
+        40,
+        "a settle retried after its hold expired and another admission ran counts once"
+    );
+    store.record_held("user:5", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("user:5").await.unwrap(),
+        40,
+        "a key the expired hold still names records once"
+    );
+}
+
+#[tokio::test]
 async fn a_hold_expires_hold_ms_after_its_write_runs() {
     let t = temp();
     let clock = std::sync::Arc::new(ThreadClock(std::thread::current().id()));

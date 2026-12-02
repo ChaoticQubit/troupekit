@@ -250,6 +250,7 @@ impl SqliteStore {
     async fn end_lease(
         &self,
         lease: &Lease,
+        keep_attempts: bool,
         f: impl FnOnce(Option<i64>) -> JobState + Send + 'static,
     ) -> Result<(), CoreError> {
         let run_id = lease.run_id;
@@ -257,7 +258,7 @@ impl SqliteStore {
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let run = run_id.to_string();
-            let (state, _) = read_job(&tx, &run)?
+            let (state, attempts) = read_job(&tx, &run)?
                 .ok_or_else(|| CoreError::NotFound(format!("job for run {run_id}")))?;
             let JobState::Leased {
                 token, next_due_ms, ..
@@ -274,7 +275,8 @@ impl SqliteStore {
                     actual,
                 });
             }
-            write_job(&tx, &run, &f(next_due_ms), 0)?;
+            let attempts = if keep_attempts { attempts } else { 0 };
+            write_job(&tx, &run, &f(next_due_ms), attempts)?;
             tx.commit().map_err(db)
         })
         .await
@@ -320,7 +322,7 @@ impl JobQueue for SqliteStore {
     }
 
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| match next {
+        self.end_lease(lease, false, |next| match next {
             Some(due_ms) => JobState::Pending { due_ms },
             None => JobState::Done,
         })
@@ -329,12 +331,19 @@ impl JobQueue for SqliteStore {
 
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
         let error = error.to_string();
-        self.end_lease(lease, move |_| JobState::Failed { error })
+        self.end_lease(lease, false, move |_| JobState::Failed { error })
             .await
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
-        self.end_lease(lease, move |next| JobState::Pending {
+        self.end_lease(lease, false, move |next| JobState::Pending {
+            due_ms: earlier(next, due_ms),
+        })
+        .await
+    }
+
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.end_lease(lease, true, move |next| JobState::Pending {
             due_ms: earlier(next, due_ms),
         })
         .await
