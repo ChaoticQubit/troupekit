@@ -2509,6 +2509,7 @@ async fn a_taken_owed_slot_with_no_kept_write_still_steps() {
         GraphOutcome::Failed(_)
     ));
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    store.save(run.checkpoint()).await.unwrap();
     run.retry(None).unwrap();
     let mut run = restart(&store, &run).await;
     gates.open("b");
@@ -2895,6 +2896,7 @@ async fn a_crossed_hold_pause_keeps_the_restored_step_s_writes_across_a_fresh_re
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
     let mut run = GraphRun::restore(&store, id).await.unwrap();
     run.raise_budget(limits).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
     gates.open("b");
     let state = done(drive(&mut run, &io, &store).await);
     assert_eq!(state["x"], json!("a1"));
@@ -2920,6 +2922,7 @@ async fn a_crossed_hold_pause_keeps_the_restored_step_s_writes_in_process() {
     let (store, gates, ledger, io, limits, mut run) =
         pause_a_restored_step_on_a_crossed_hold().await;
     run.raise_budget(limits).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
     gates.open("b");
     let state = done(drive(&mut run, &io, &store).await);
     assert_eq!(state["x"], json!("a1"));
