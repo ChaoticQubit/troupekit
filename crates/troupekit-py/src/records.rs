@@ -61,8 +61,8 @@ impl From<neutral::FfiUsage> for Usage {
             input_tokens: value.input_tokens,
             output_tokens: value.output_tokens,
             cost_usd_micros: value.cost_usd_micros,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
+            cache_read_tokens: value.cache_read_tokens,
+            cache_write_tokens: value.cache_write_tokens,
         }
     }
 }
