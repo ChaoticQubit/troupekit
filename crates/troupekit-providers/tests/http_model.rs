@@ -7,7 +7,7 @@ use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, MediaSource};
 use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
-use troupekit_providers::request::{CompletionRequest, Delta};
+use troupekit_providers::request::{CacheMode, CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
 use troupekit_providers::wire::{anthropic, AuthStyle, Protocol, Quirks};
 
@@ -535,20 +535,35 @@ async fn billed_send_failure(kind: HttpErrorKind, req: &CompletionRequest) -> (U
 
 /// A request that left and then got no response head, a read timeout or
 /// a reset after the send, may have been billed by the provider, so it
-/// bills the request bound on both paths, as a body cut off does.
+/// bills the request bound on both paths, as a body cut off does: with the
+/// whole input as a cold cache write when the request is cache-marked, as
+/// one is by default, and the plain bound when its cache is off.
 #[tokio::test]
 async fn a_request_sent_that_gets_no_head_bills_the_request_bound() {
-    let req = CompletionRequest::user("hi", 10);
+    let marked = CompletionRequest::user("hi", 10);
+    assert!(marked.cache.unwrap_or_default().uses_provider());
+    let mut off = marked.clone();
+    off.cache = Some(CacheMode::Off);
     let bound = Usage {
-        input_tokens: req.max_input_tokens(),
+        input_tokens: marked.max_input_tokens(),
         output_tokens: 10,
         ..Usage::default()
     };
+    let cold = Usage {
+        cache_write_tokens: bound.input_tokens,
+        cache_write_1h_tokens: bound.input_tokens,
+        ..bound
+    };
     for kind in [HttpErrorKind::Timeout, HttpErrorKind::Network] {
         assert_eq!(
-            billed_send_failure(kind, &req).await,
+            billed_send_failure(kind, &marked).await,
+            (cold, cold),
+            "{kind:?} after the send of a cache-marked request"
+        );
+        assert_eq!(
+            billed_send_failure(kind, &off).await,
             (bound, bound),
-            "{kind:?} after the send was billed nothing"
+            "{kind:?} after the send of a request with its cache off"
         );
     }
 }
