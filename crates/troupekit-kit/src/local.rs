@@ -332,3 +332,69 @@ pub(crate) fn embedder_of(
         Err(other) => Err(other.into()),
     }
 }
+
+#[cfg(all(test, feature = "knowledge"))]
+mod tests {
+    use super::*;
+    use troupekit_local::{ChatMessage, Flow, GenParams, Generation, LocalError, LocalInfo};
+
+    struct Embeds(LocalInfo);
+
+    impl LocalModel for Embeds {
+        fn info(&self) -> &LocalInfo {
+            &self.0
+        }
+
+        fn tokenize(&self, text: &str, _special: bool) -> Result<Vec<u32>, LocalError> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+
+        fn detokenize(&self, tokens: &[u32]) -> Result<String, LocalError> {
+            Ok(tokens.iter().map(|t| char::from(*t as u8)).collect())
+        }
+
+        fn render_chat(&self, msgs: &[ChatMessage], _add: bool) -> Result<String, LocalError> {
+            Ok(msgs.iter().map(|m| m.content().to_string()).collect())
+        }
+
+        fn generate(
+            &self,
+            _prompt: &[u32],
+            _params: &GenParams,
+            _on_token: &mut dyn FnMut(&str) -> Flow,
+        ) -> Result<Generation, LocalError> {
+            Err(LocalError::Unsupported("generation"))
+        }
+
+        fn score(&self, _tokens: &[u32]) -> Result<f64, LocalError> {
+            Ok(0.0)
+        }
+
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LocalError> {
+            Ok(texts.iter().map(|_| vec![1.0; 8]).collect())
+        }
+
+        fn reset(&self) {}
+    }
+
+    async fn file_embedder_id(path: &str) -> Option<String> {
+        let model: Arc<dyn LocalModel> = Arc::new(Embeds(LocalInfo::new(4_096, 256, 8, true)));
+        let mut loads = Loads::new();
+        loads.insert(format!("file:{path}"), model);
+        let agent = Agent::new("solo")
+            .local(PathBuf::from(path))
+            .load_local(&mut loads)
+            .await
+            .unwrap();
+        agent.default_embedder().unwrap().id()
+    }
+
+    #[tokio::test]
+    async fn two_model_files_with_one_stem_embed_under_different_ids() {
+        let a = file_embedder_id("/models/a/embed.gguf").await;
+        let b = file_embedder_id("/models/b/embed.gguf").await;
+        assert_eq!(a.as_deref(), Some("file:/models/a/embed.gguf"));
+        assert_ne!(a, b, "two model files shared one embedder id");
+        assert_eq!(file_embedder_id("/models/a/embed.gguf").await, a);
+    }
+}
