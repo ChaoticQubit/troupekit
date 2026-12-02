@@ -84,14 +84,13 @@ fn redacted_detail(body: &[u8], secret: Option<&str>) -> String {
         Some(s) => cut(&redact_secret(text, s)),
         None => cut(text),
     };
-    if let Ok(v) = serde_json::from_slice::<Value>(body) {
-        if let Some(m) = v
+    if let Ok(v) = serde_json::from_slice::<Value>(body)
+        && let Some(m) = v
             .pointer("/error/message")
             .or_else(|| v.get("message"))
             .and_then(Value::as_str)
-        {
-            return clean(m);
-        }
+    {
+        return clean(m);
     }
     let text = String::from_utf8_lossy(body);
     let text = text.trim();

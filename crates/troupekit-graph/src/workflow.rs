@@ -365,13 +365,13 @@ impl Workflow {
                             ),
                         ));
                     }
-                    if let Some(w) = &n.writes {
-                        if writes.insert(w.as_str(), b).is_some_and(|other| other != b) {
-                            return Err(nf(
-                                &f.id,
-                                format!("two branches of the fan-out write `{w}`"),
-                            ));
-                        }
+                    if let Some(w) = &n.writes
+                        && writes.insert(w.as_str(), b).is_some_and(|other| other != b)
+                    {
+                        return Err(nf(
+                            &f.id,
+                            format!("two branches of the fan-out write `{w}`"),
+                        ));
                     }
                     prev = cur;
                     cur = self.next(cur)[0].to.as_str();

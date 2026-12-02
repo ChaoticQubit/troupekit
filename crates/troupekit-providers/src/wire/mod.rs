@@ -192,13 +192,12 @@ pub(crate) fn push_turn(turns: &mut Vec<Value>, role: &str, key: &str, items: Ve
     if items.is_empty() {
         return;
     }
-    if let Some(last) = turns.last_mut() {
-        if last["role"] == role {
-            if let Some(existing) = last[key].as_array_mut() {
-                existing.extend(items);
-                return;
-            }
-        }
+    if let Some(last) = turns.last_mut()
+        && last["role"] == role
+        && let Some(existing) = last[key].as_array_mut()
+    {
+        existing.extend(items);
+        return;
     }
     let mut turn = Map::new();
     turn.insert("role".into(), Value::from(role));

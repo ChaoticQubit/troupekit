@@ -117,22 +117,21 @@ impl CompletionRequest {
         if self.max_tokens == 0 {
             return Err(bad_request("max_tokens must be above zero"));
         }
-        if let Some(t) = self.temperature {
-            if !(0.0..=2.0).contains(&t) {
-                return Err(bad_request("temperature must be between 0 and 2"));
-            }
+        if let Some(t) = self.temperature
+            && !(0.0..=2.0).contains(&t)
+        {
+            return Err(bad_request("temperature must be between 0 and 2"));
         }
         for part in self.messages.iter().flat_map(|m| &m.parts) {
             if let ContentPart::Image {
                 media_type,
                 source: MediaSource::Url { .. },
             } = part
+                && !is_image_type(media_type)
             {
-                if !is_image_type(media_type) {
-                    return Err(bad_request(format!(
-                        "media type {media_type:?} sent by URL is not an image"
-                    )));
-                }
+                return Err(bad_request(format!(
+                    "media type {media_type:?} sent by URL is not an image"
+                )));
             }
         }
         let mut names = HashSet::new();

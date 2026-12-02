@@ -129,20 +129,20 @@ impl Drop for Reservation<'_> {
     /// spawned on the current runtime, best effort. Without a runtime, or
     /// when that release fails, the store expires the hold. Output: none.
     fn drop(&mut self) {
-        if let Some((id, _)) = self.stored.take() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let ledger = Arc::clone(&self.shared.ledger);
-                runtime.spawn(async move {
-                    if ledger.release(id).await.is_err() {
-                        trace!(
-                            Trace::Laws,
-                            "law.check",
-                            law = "route_hold_released",
-                            held = false,
-                        );
-                    }
-                });
-            }
+        if let Some((id, _)) = self.stored.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let ledger = Arc::clone(&self.shared.ledger);
+            runtime.spawn(async move {
+                if ledger.release(id).await.is_err() {
+                    trace!(
+                        Trace::Laws,
+                        "law.check",
+                        law = "route_hold_released",
+                        held = false,
+                    );
+                }
+            });
         }
         let mut reserved = self
             .shared
@@ -566,10 +566,10 @@ impl RoutedModel {
         if waits {
             return;
         }
-        if let Err(e) = write.await {
-            if e.is_panic() {
-                std::panic::resume_unwind(e.into_panic());
-            }
+        if let Err(e) = write.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
         }
     }
 }

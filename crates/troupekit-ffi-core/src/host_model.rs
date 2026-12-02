@@ -514,12 +514,12 @@ fn rebase_refs(schema: &mut Value) {
             if map.contains_key("$id") {
                 return;
             }
-            if let Some(Value::String(target)) = map.get_mut("$ref") {
-                if target == "#" || target.starts_with("#/") {
-                    let rest = &target[1..];
-                    *target = format!("{ANSWER_POINTER}{rest}");
-                    assert!(target.starts_with(ANSWER_POINTER));
-                }
+            if let Some(Value::String(target)) = map.get_mut("$ref")
+                && (target == "#" || target.starts_with("#/"))
+            {
+                let rest = &target[1..];
+                *target = format!("{ANSWER_POINTER}{rest}");
+                assert!(target.starts_with(ANSWER_POINTER));
             }
             for (key, value) in map.iter_mut() {
                 let key = key.as_str();

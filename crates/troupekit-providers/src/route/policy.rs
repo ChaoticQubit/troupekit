@@ -377,10 +377,10 @@ impl RoutePolicy {
                 context_tokens,
             });
         }
-        if let Some(d) = &raw.default {
-            if !ids.contains(d) {
-                return Err(invalid("default", format!("names no target: {d}")));
-            }
+        if let Some(d) = &raw.default
+            && !ids.contains(d)
+        {
+            return Err(invalid("default", format!("names no target: {d}")));
         }
         let mut order = Vec::with_capacity(targets.len());
         for id in raw.order {
