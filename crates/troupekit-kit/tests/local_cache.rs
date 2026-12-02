@@ -20,7 +20,7 @@ async fn agent_build_refuses_a_planted_cache_file() {
         .expect("plant a same-size file");
     let agent = Agent::new("solo")
         .instructions("Answer.")
-        .model(&format!("local/{ID}"));
+        .model(format!("local/{ID}"));
     let text = match agent.build().await {
         Err(err @ KitError::Config { .. }) => err.to_string(),
         Err(other) => panic!("expected the not-in-cache Config error, got {other}"),
