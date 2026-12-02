@@ -1,9 +1,9 @@
-use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, nonce};
 use crate::row;
 use std::sync::Arc;
+use troupekit::SqliteStore;
 use troupekit::core::secret::Secret;
 use troupekit::prelude::*;
-use troupekit::SqliteStore;
 
 const KEY: &str = "e2e-cipher-key-4f1b9c2d7a";
 

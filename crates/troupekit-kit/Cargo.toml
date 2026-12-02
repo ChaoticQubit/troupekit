@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "agents", "ai-agents", "builder", "tools"]
 categories = ["asynchronous", "development-tools"]
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [dependencies]
@@ -53,6 +53,23 @@ name = "local_cache"
 path = "tests/local_cache.rs"
 required-features = ["local"]
 
+[[test]]
+name = "local_model_dir"
+path = "tests/local_model_dir.rs"
+required-features = ["local"]
+
+[[test]]
+name = "local_toml_cache"
+path = "tests/local_toml_cache.rs"
+required-features = ["local", "knowledge"]
+
+[[test]]
+name = "trace_env_key"
+path = "tests/trace_env_key.rs"
+
 [package.metadata.docs.rs]
 features = ["knowledge", "local", "llama"]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

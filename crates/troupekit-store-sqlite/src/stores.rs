@@ -1,38 +1,35 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, Hold, MemoryLog, UsageLedger};
-use troupekit_trace::{trace, trace_span, Trace};
+use troupekit_trace::{Trace, trace, trace_span};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.
-/// Input: the connection. Output: the transaction guard.
 pub(crate) fn immediate(conn: &mut Connection) -> Result<Transaction<'_>, CoreError> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db)
 }
 
-/// Converts a caller's `u64` to a SQLite integer.
-/// Input: the value and its name for the message.
-/// Output: the `i64`, or `CoreError::Store` when it does not fit.
+/// Converts a caller's `u64` named `name` to a SQLite integer, refusing a
+/// value above `i64::MAX` with `CoreError::Store`.
 pub(crate) fn to_sql_int(name: &str, value: u64) -> Result<i64, CoreError> {
     i64::try_from(value).map_err(|_| CoreError::Store(format!("{name} {value} is above i64::MAX")))
 }
 
-/// Converts a stored SQLite integer back to `u64`.
-/// Input: the value and its name. Output: the `u64`, or
-/// `CoreError::Store("corrupt store: ...")` for a negative value.
+/// Converts a stored SQLite integer back to `u64`, refusing a negative
+/// value as a corrupt store.
 pub(crate) fn from_sql_int(name: &str, value: i64) -> Result<u64, CoreError> {
     u64::try_from(value).map_err(|_| corrupt(format!("negative {name} {value}")))
 }
 
-/// Builds the error for a value read from the file that cannot be right.
-/// Input: what was wrong. Output: `CoreError::Store("corrupt store: ...")`.
+/// Builds the `CoreError::Store("corrupt store: ...")` error for a value
+/// read from the file that cannot be right.
 pub(crate) fn corrupt(what: String) -> CoreError {
     CoreError::Store(format!("corrupt store: {what}"))
 }
@@ -40,9 +37,8 @@ pub(crate) fn corrupt(what: String) -> CoreError {
 const STATE_DEPTH_MAX: usize = 127;
 
 /// Tells whether `value` nests arrays and objects at most `levels_left`
-/// deep. Recursion stops one level past the limit, so it is bounded.
-/// Input: the value and the levels it may still use. Output: true when
-/// the value fits, which is what `decode_state` can read back.
+/// deep, which is what `decode_state` can read back. Recursion stops one
+/// level past the limit, so it is bounded.
 fn fits_depth(value: &Value, levels_left: usize) -> bool {
     assert!(
         levels_left <= STATE_DEPTH_MAX,
@@ -59,9 +55,8 @@ fn fits_depth(value: &Value, levels_left: usize) -> bool {
     }
 }
 
-/// Refuses JSON the read path could not decode because it nests too
-/// deep. Input: the value and what it is, for the message. Output: `Ok`
-/// when it fits, `CoreError::Store` naming the limit otherwise.
+/// Refuses with `CoreError::Store` naming the limit JSON the read path
+/// could not decode because it nests too deep.
 fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
     if fits_depth(value, STATE_DEPTH_MAX) {
         return Ok(());
@@ -255,10 +250,9 @@ impl CheckpointStore for SqliteStore {
     }
 }
 
-/// Returns the length of `log` as its last index plus one, one primary
-/// key seek instead of a count over the whole log. `append` keeps the
-/// indexes gapless and `read` refuses a gap. Input: the transaction and
-/// the log name. Output: the length, 0 for an empty log.
+/// Returns the length of `log` as its last index plus one, 0 for an empty
+/// log, with one primary key seek instead of a count over the whole log.
+/// `append` keeps the indexes gapless and `read` refuses a gap.
 fn log_len(tx: &Transaction<'_>, log: &str) -> Result<u64, CoreError> {
     let last: Option<i64> = tx
         .query_row(
@@ -395,8 +389,8 @@ impl BlobStore for SqliteStore {
     }
 }
 
-/// Adds `usage` to the total of `key` inside `tx`, refusing a counter
-/// that would pass `i64::MAX`. Input: the open write. Output: the error.
+/// Adds `usage` to the total of `key` inside the open write `tx`, refusing
+/// with `CoreError::Store` a counter that would pass `i64::MAX`.
 fn add_usage(tx: &Transaction<'_>, key: &str, usage: Usage) -> Result<(), CoreError> {
     let total = read_usage(tx, key)?;
     let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
@@ -449,8 +443,7 @@ fn add_counter(name: &str, total: u64, more: u64) -> Result<i64, CoreError> {
     to_sql_int(name, sum)
 }
 
-/// The sum of the holds on `key` that expire after `now_ms`.
-/// Input: the connection, the key and the time. Output: the sum, or
+/// Returns the sum of the holds on `key` that expire after `now_ms`, or
 /// `CoreError::Store` when it does not fit in `u64`.
 fn read_held(conn: &Connection, key: &str, now_ms: i64) -> Result<u64, CoreError> {
     let sum: i64 = conn
@@ -475,8 +468,7 @@ const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
 /// Deletes every hold that expired, or was released, at or before
 /// `now_ms` minus `HOLD_RETENTION_MS`, with its keys, so a settle retried
 /// after its hold ended still finds the hold and never records a key
-/// twice. Input: the open transaction and the time. Output: `Ok` or the
-/// error.
+/// twice.
 fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
     let cutoff = now_ms.saturating_sub(HOLD_RETENTION_MS);
     assert!(cutoff <= now_ms);
@@ -496,7 +488,7 @@ fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
 
 /// Deletes the record-once ops older than `horizon_ms` before `now_ms`, in
 /// the caller's transaction, so a repeated record within the horizon still
-/// finds its op. Output: `Ok` or the database error.
+/// finds its op.
 fn drop_old_ops(tx: &Transaction<'_>, now_ms: i64, horizon_ms: i64) -> Result<(), CoreError> {
     assert!(
         horizon_ms >= HOLD_RETENTION_MS,
@@ -590,7 +582,10 @@ impl UsageLedger for SqliteStore {
             return Err(CoreError::Store("a hold amount must be above zero".into()));
         }
         let held_amount = to_sql_int("hold amount", amount)?;
-        let caps: Vec<(String, u64)> = caps.iter().map(|(k, max)| ((*k).to_owned(), *max)).collect();
+        let caps: Vec<(String, u64)> = caps
+            .iter()
+            .map(|(k, max)| ((*k).to_owned(), *max))
+            .collect();
         let clock = std::sync::Arc::clone(&self.inner.clock);
         let hold_ms = self.inner.hold_ms;
         let (sent, answer) = tokio::sync::oneshot::channel();
@@ -651,7 +646,7 @@ struct Answer {
 impl Drop for Answer {
     /// Closes the channel and releases an unread `Hold::Held` on the
     /// blocking pool, in the scope of the `hold` call. Without a tokio
-    /// runtime it is traced and left to expire. Output: none.
+    /// runtime it is traced and left to expire.
     fn drop(&mut self) {
         self.answer.close();
         let Ok(Ok(Hold::Held(id))) = self.answer.try_recv() else {
@@ -683,8 +678,7 @@ impl Drop for Answer {
 
 /// Ends hold `id`, taken for a caller that stopped waiting, as `end_hold`
 /// does, and traces a failure, since no caller reads the result. The
-/// hold then counts until it expires. Input: the connection, the time
-/// and the id. Output: `end_hold`'s result.
+/// hold then counts until it expires. Returns `end_hold`'s result.
 fn end_abandoned(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError> {
     let ended = end_hold(conn, now_ms, id);
     if let Err(e) = &ended {
@@ -703,7 +697,8 @@ fn end_abandoned(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), Core
 /// writes one hold expiring `hold_ms` from now under each distinct key,
 /// in one transaction. When `gone` says the caller stopped waiting, just
 /// before the commit, the transaction rolls back and nothing is held.
-/// Output: `Held(id)`, `Crossed(at)` or the error.
+/// Returns `Held(id)`, or `Crossed(at)` with `at` the index of the first
+/// cap crossed.
 fn take_hold(
     conn: &mut Connection,
     clock: &dyn troupekit_core::clock::Clock,
@@ -755,8 +750,7 @@ fn take_hold(
 
 /// Ends hold `id` at `now_ms`: stores the negated time in `expires_at_ms`,
 /// so it no longer counts whatever any process's clock reads. An unknown,
-/// expired or already released id is a no-op. Input: the connection, the
-/// time and the id. Output: `Ok` or the error.
+/// expired or already released id is a no-op.
 fn end_hold(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError> {
     let Ok(id) = i64::try_from(id) else {
         return Ok(());

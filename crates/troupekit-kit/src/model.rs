@@ -4,9 +4,8 @@ use troupekit_agent::ModelHandle;
 use troupekit_core::secret::Secret;
 use troupekit_providers::wire::AuthStyle;
 use troupekit_providers::{
-    Catalog, CatalogError, MeteredModel, Model, Price, Transport, BUILTIN_CATALOG,
+    BUILTIN_CATALOG, Catalog, CatalogError, MeteredModel, Model, Price, Transport,
 };
-
 
 pub(crate) fn builtin_catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();

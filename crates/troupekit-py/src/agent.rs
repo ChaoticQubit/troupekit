@@ -1,4 +1,4 @@
-use crate::block::{flag, wait, wait_or_cancel, Cancel};
+use crate::block::{Cancel, flag, wait, wait_or_cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
 use crate::records::{Progress, RunResult};
 use crate::stream::RunStream;

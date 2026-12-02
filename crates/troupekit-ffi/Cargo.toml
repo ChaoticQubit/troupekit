@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [lib]
@@ -34,3 +34,6 @@ bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[lints]
+workspace = true

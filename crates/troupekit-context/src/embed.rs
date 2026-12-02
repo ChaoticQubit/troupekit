@@ -1,34 +1,61 @@
+//! The embedder trait and a deterministic hashing embedder.
+
 use crate::error::ContextError;
 use crate::text::{stable_hash, terms};
 use async_trait::async_trait;
 
-/// Turns texts into fixed-length vectors for a `VectorStore`.
+/// Turns texts into fixed-length vectors for a
+/// [`VectorStore`](troupekit_core::store::VectorStore).
+///
 /// Object safe, so the model can be chosen at runtime as `Arc<dyn Embedder>`.
-/// `embed` returns one vector of `dims()` floats per input text, in order.
+/// [`HashingEmbedder`] is a deterministic one for tests and examples.
 #[async_trait]
 pub trait Embedder: Send + Sync {
+    /// Returns the length of every vector this embedder makes.
     fn dims(&self) -> usize;
+
+    /// Returns one vector of [`Embedder::dims`] floats per input text, in
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Embed`] when the model call fails.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError>;
 
     /// Names the model and settings that shape the vectors, such as
     /// `openai/text-embedding-4-small`, so an ingest does not keep vectors
-    /// another embedder made. Output: the id, or `None` when unknown, in
-    /// which case a switch to another embedder is not detected.
+    /// another embedder made. `None` means unknown, in which case a switch
+    /// to another embedder is not detected.
     fn id(&self) -> Option<String> {
         None
     }
 }
 
 /// Calls `embedder` on `texts` and checks the shape of what comes back.
-/// Returns `ContextError::Embed` when the vector count differs from the text
-/// count or any vector is not `dims()` long; otherwise the vectors.
-pub async fn embed_checked(embedder: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+///
+/// # Errors
+///
+/// Returns the embedder's error, and [`ContextError::Embed`] when the vector
+/// count differs from the text count or any vector is not
+/// [`Embedder::dims`] long.
+pub async fn embed_checked(
+    embedder: &dyn Embedder,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, ContextError> {
     let vectors = embedder.embed(texts).await?;
     if vectors.len() != texts.len() {
-        return Err(ContextError::Embed(format!("expected {} vectors, got {}", texts.len(), vectors.len())));
+        return Err(ContextError::Embed(format!(
+            "expected {} vectors, got {}",
+            texts.len(),
+            vectors.len()
+        )));
     }
     if let Some(v) = vectors.iter().find(|v| v.len() != embedder.dims()) {
-        return Err(ContextError::Embed(format!("expected {} dimensions, got {}", embedder.dims(), v.len())));
+        return Err(ContextError::Embed(format!(
+            "expected {} dimensions, got {}",
+            embedder.dims(),
+            v.len()
+        )));
     }
     Ok(vectors)
 }
@@ -43,8 +70,10 @@ pub struct HashingEmbedder {
 
 impl HashingEmbedder {
     /// Creates an embedder producing vectors of `dims` floats.
+    ///
+    /// # Panics
+    ///
     /// Panics when `dims` is zero, which no vector index accepts.
-    /// Returns the new embedder.
     pub fn new(dims: usize) -> Self {
         assert!(dims > 0, "embedding dimension must be positive");
         Self { dims }
@@ -52,7 +81,6 @@ impl HashingEmbedder {
 
     /// Hashes the terms of `text` into one normalised vector.
     /// Text without terms gives the zero vector.
-    /// Returns a vector of `dims` floats.
     fn vector(&self, text: &str) -> Vec<f32> {
         let mut v = vec![0.0f32; self.dims];
         for term in terms(text) {
@@ -106,11 +134,16 @@ mod tests {
     }
 
     fn one(e: &HashingEmbedder, text: &str) -> Vec<f32> {
-        tokio_test_block(e.embed(&[text.to_string()])).unwrap().remove(0)
+        tokio_test_block(e.embed(&[text.to_string()]))
+            .unwrap()
+            .remove(0)
     }
 
     fn tokio_test_block<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
     }
 
     #[test]
@@ -133,15 +166,29 @@ mod tests {
     #[tokio::test]
     async fn checked_rejects_wrong_shape() {
         let texts = vec!["a".to_string(), "b".to_string()];
-        assert!(matches!(embed_checked(&Bad { count: 1, len: 4 }, &texts).await, Err(ContextError::Embed(_))));
-        assert!(matches!(embed_checked(&Bad { count: 2, len: 3 }, &texts).await, Err(ContextError::Embed(_))));
-        assert_eq!(embed_checked(&Bad { count: 2, len: 4 }, &texts).await.unwrap().len(), 2);
+        assert!(matches!(
+            embed_checked(&Bad { count: 1, len: 4 }, &texts).await,
+            Err(ContextError::Embed(_))
+        ));
+        assert!(matches!(
+            embed_checked(&Bad { count: 2, len: 3 }, &texts).await,
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(
+            embed_checked(&Bad { count: 2, len: 4 }, &texts)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
     async fn trait_is_object_safe() {
         let e: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(8));
-        let out = embed_checked(e.as_ref(), &["hello world".to_string()]).await.unwrap();
+        let out = embed_checked(e.as_ref(), &["hello world".to_string()])
+            .await
+            .unwrap();
         assert_eq!(out[0].len(), 8);
     }
 }

@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role, nonce};
 use crate::row;
 use troupekit::agent::{Limits, PeriodLimit};
 use troupekit::core::event::{PauseReason, Usage};
@@ -143,7 +143,11 @@ async fn a_hold_in_another_process_stops_a_run() {
         budget_stop(&result),
         "a hold taken by another process must stop the run: {result:?}"
     );
-    assert_eq!(spend.ledger.period_total(&key).await.expect("read"), 0, "no call was charged");
+    assert_eq!(
+        spend.ledger.period_total(&key).await.expect("read"),
+        0,
+        "no call was charged"
+    );
     assert_eq!(
         spend.ledger.held(&key).await.expect("read"),
         HOLD_USD_MICROS,
@@ -165,7 +169,10 @@ async fn spend_hold_worker() {
         .hold(&[(key.as_str(), HOLD_USD_MICROS)], HOLD_USD_MICROS)
         .await
         .expect("hold");
-    assert!(matches!(held, troupekit::core::store::Hold::Held(_)), "{held:?}");
+    assert!(
+        matches!(held, troupekit::core::store::Hold::Held(_)),
+        "{held:?}"
+    );
     std::fs::write(&marker, "held").expect("write the marker");
     tokio::time::sleep(std::time::Duration::from_secs(600)).await;
 }

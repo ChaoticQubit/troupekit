@@ -1,4 +1,4 @@
-use super::{detached, note_retry, outcome, retry_left, BuiltAgent, Cancel, Claim, Input};
+use super::{BuiltAgent, Cancel, Claim, Input, detached, note_retry, outcome, retry_left};
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,8 +23,19 @@ pub enum Progress {
 
 impl BuiltAgent {
     /// Starts a run on `input`: checks it, saves the first checkpoint and
-    /// returns the run id, with no model call. Continue it with `resume`
-    /// or `resume_for`. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
+    /// returns the run id, with no model call.
+    ///
+    /// Continue it with [`resume`](Self::resume) or
+    /// [`resume_for`](Self::resume_for).
+    ///
+    /// # Errors
+    ///
+    /// - [`KitError::Config`] when the agent has in-memory checkpoints;
+    ///   `start` needs [`Storage::custom`](crate::Storage::custom) or
+    ///   `Storage::sqlite`.
+    /// - [`KitError::Agent`] when the input cannot start a run, such as an
+    ///   empty conversation.
+    /// - [`KitError::Store`] when the first checkpoint cannot be saved.
     pub async fn start(&self, input: impl Into<Input>) -> Result<RunId, KitError> {
         let store = self.durable("start")?;
         let messages = self.messages(input.into()).await?;
@@ -35,12 +46,19 @@ impl BuiltAgent {
     }
 
     /// Continues run `run_id` for about `budget`, saving after every step.
+    ///
     /// A step in flight finishes, so leave one model call of slack in a
-    /// background window. Fails with `Failed`, `Paused` or `Retries` as
-    /// `resume` does; a retry wait that would pass the budget is `Pending`
-    /// and is saved, so the next window waits out what is left of it.
-    /// While another call in this process steps the run, it returns
-    /// `Pending` at once. Only one process may resume a run at a time.
+    /// background window. A retry wait that would pass the budget returns
+    /// [`Progress::Pending`] and is saved, so the next window waits out
+    /// what is left of it. While another call in this process steps the
+    /// run, it returns `Pending` at once. Only one process may resume a run
+    /// at a time.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`resume`](Self::resume): `Config` without durable
+    /// checkpoints, a missing checkpoint or another agent's run, and
+    /// `Failed`, `Paused` or `Retries` when the run ends without an answer.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let store = self.durable("resume_for")?;
         let Some(claim) = Claim::try_take(run_id) else {
@@ -64,19 +82,27 @@ impl BuiltAgent {
                 ),
             ));
         }
-        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        let current = self
+            .inner
+            .limits
+            .clone()
+            .with_budget(&self.inner.persona.budget);
         run.tighten(&current);
         self.settle_exhausted(&mut run, store.as_ref()).await?;
-        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        let settled = if run.owes() {
+            None
+        } else {
+            Some(run.state().clone())
+        };
         match settled {
             Some(RunState::Done { output }) => {
-                return Ok(Progress::Done(outcome(&run, output).text))
+                return Ok(Progress::Done(outcome(&run, output).text));
             }
             Some(RunState::Failed { error }) => {
-                return Err(KitError::failed(run_id, error, run.host_failed()))
+                return Err(KitError::failed(run_id, error, run.host_failed()));
             }
             Some(RunState::Paused { reason, .. }) => {
-                return Err(KitError::Paused { run_id, reason })
+                return Err(KitError::Paused { run_id, reason });
             }
             _ => {}
         }
@@ -89,9 +115,8 @@ impl BuiltAgent {
     }
 
     /// Steps `run` until it ends, `deadline` passes, `MAX_STEPS_PER_WINDOW`
-    /// steps ran or `cancel` is set after a step, saving after each step.
-    /// Input: the restored run, its store, the deadline and the stop flag.
-    /// Output: the window's progress, or the run's error.
+    /// steps ran or `cancel` is set after a step, saving after each step
+    /// to `store`. Returns the window's progress, or the run's error.
     async fn window(
         &self,
         mut run: AgentRun,
@@ -152,7 +177,7 @@ impl BuiltAgent {
                 }
                 StepOutcome::Paused(reason) => return Err(KitError::Paused { run_id, reason }),
                 StepOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run_id, reason, run.host_failed()))
+                    return Err(KitError::failed(run_id, reason, run.host_failed()));
                 }
             }
             assert!(run.retries() <= self.inner.retries);

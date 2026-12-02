@@ -24,8 +24,8 @@ fn scope_enabled(t: Trace) -> bool {
     crate::tracer::scope_contains(t)
 }
 
-/// Returns the union of the categories of every live tracer.
-/// Input: none. Output: the set; empty when no tracer is alive.
+/// Returns the union of the categories of every live tracer, empty when no
+/// tracer is alive.
 pub fn live_categories() -> TraceSet {
     TraceSet::from_bits(MASK.load(Ordering::Relaxed))
 }

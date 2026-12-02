@@ -2,13 +2,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use troupekit_context::embed::Embedder;
+use serde_json::{Value, json};
 use troupekit_context::ContextError;
+use troupekit_context::embed::Embedder;
 use troupekit_core::secret::Secret;
 
 use crate::model::{Endpoint, MAX_REPLY_BYTES};
-use crate::transport::{read_body, HttpRequest, Transport};
+use crate::transport::{HttpRequest, Transport, read_body};
 use crate::wire::{AuthStyle, Protocol};
 
 const ERROR_SNIPPET_CHARS: usize = 200;
@@ -17,8 +17,10 @@ const JSON_BYTES_PER_ITEM: usize = 256;
 const JSON_BYTES_FIXED: usize = 4_096;
 
 /// An `Embedder` backed by a vendor's embeddings endpoint.
+///
 /// OpenAI and OpenAI-compatible vendors use `POST /embeddings`, Gemini
-/// `batchEmbedContents`. Build one with `Catalog::embedder_with`.
+/// `batchEmbedContents`. Build one with
+/// [`Catalog::embedder_with`](crate::Catalog::embedder_with).
 pub struct HttpEmbedder {
     selector: String,
     model: String,
@@ -40,9 +42,9 @@ impl fmt::Debug for HttpEmbedder {
 }
 
 impl HttpEmbedder {
-    /// Builds an embedder from a resolved catalog row.
-    /// Input: selector, wire model id, endpoint, key, transport, dims and
-    /// batch size, all checked by the catalog. Output: the embedder.
+    /// Builds an embedder from a resolved catalog row: selector, wire model
+    /// id, endpoint, key, transport, dims and batch size, all checked by the
+    /// catalog.
     pub(crate) fn new(
         selector: String,
         model: String,

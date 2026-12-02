@@ -53,7 +53,7 @@ pub fn main(args: &[String]) -> Result<u8, String> {
             return code(Err(fail(
                 1,
                 "fetch-test-model: set TROUPEKIT_MODEL_DIR or HOME",
-            )))
+            )));
         }
     };
     code(fetch(model, &dir, &curl, &sha256).map(|path| println!("{}", path.display())))

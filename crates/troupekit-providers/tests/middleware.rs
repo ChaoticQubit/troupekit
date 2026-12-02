@@ -186,10 +186,12 @@ async fn stream_retries_only_before_the_first_delta() {
     );
     let (model, _) = retrying(inner, policy());
     let mut seen = 0;
-    assert!(model
-        .stream(&req(), &mut |_: &Delta| seen += 1)
-        .await
-        .is_ok());
+    assert!(
+        model
+            .stream(&req(), &mut |_: &Delta| seen += 1)
+            .await
+            .is_ok()
+    );
     assert_eq!((calls.load(Ordering::SeqCst), seen), (2, 1));
 
     let (inner, calls) = fake(
@@ -407,7 +409,10 @@ async fn retries_bill_every_failed_try() {
     let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
     assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
     let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
-    let streamed = model.stream_billed(&req(), &mut |_: &Delta| {}).await.unwrap();
+    let streamed = model
+        .stream_billed(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
     assert_eq!(streamed.usage, want);
     let (model, _) = retrying(
         billed(vec![Err(spent(5)), Err(spent(5)), Err(spent(5))]),
@@ -438,7 +443,10 @@ async fn fallback_bills_every_failed_model() {
     let mut want = reply().usage;
     want += spent(5).usage;
     assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
-    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Err(spent(2))])]);
+    let model = FallbackModel::new(
+        billed(vec![Err(spent(5))]),
+        vec![billed(vec![Err(spent(2))])],
+    );
     let failed = model
         .stream_billed(&req(), &mut |_: &Delta| {})
         .await
@@ -460,7 +468,10 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&req()).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
-    assert_eq!(model.complete(&req()).await.unwrap_err(), err(ProviderErrorKind::Server));
+    assert_eq!(
+        model.complete(&req()).await.unwrap_err(),
+        err(ProviderErrorKind::Server)
+    );
 }
 
 #[test]
@@ -525,7 +536,11 @@ async fn a_model_that_reports_no_usage_bills_a_failure_at_the_request_bound() {
             .stream_billed(&r, &mut |_: &Delta| {})
             .await
             .unwrap_err();
-        assert_eq!(streamed.usage, bound(&r), "{kind:?} stream was billed nothing");
+        assert_eq!(
+            streamed.usage,
+            bound(&r),
+            "{kind:?} stream was billed nothing"
+        );
     }
     for kind in [
         ProviderErrorKind::RateLimited,
@@ -534,7 +549,11 @@ async fn a_model_that_reports_no_usage_bills_a_failure_at_the_request_bound() {
     ] {
         let (model, _) = fake("a", vec![Step::Fail(err(kind))]);
         let failed = model.complete_billed(&r).await.unwrap_err();
-        assert_eq!(failed.usage, Usage::default(), "a refused {kind:?} is never billed");
+        assert_eq!(
+            failed.usage,
+            Usage::default(),
+            "a refused {kind:?} is never billed"
+        );
     }
     let (inner, _) = fake(
         "a",
@@ -579,7 +598,10 @@ async fn meter_bills_every_allowed_search_on_a_failed_call() {
         price,
     );
     let failed = refused.complete_billed(&r).await.unwrap_err();
-    assert_eq!(failed.usage.cost_usd_micros, 0, "a refused call runs no search");
+    assert_eq!(
+        failed.usage.cost_usd_micros, 0,
+        "a refused call runs no search"
+    );
 }
 
 #[tokio::test]
@@ -594,7 +616,11 @@ async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vend
     let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
     let model = MeteredModel::new(billed(script), price);
     let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
-    assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "tokens plus 2 searches");
+    assert_eq!(
+        failed.usage.cost_usd_micros,
+        30 + 20_000,
+        "tokens plus 2 searches"
+    );
     let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
 }

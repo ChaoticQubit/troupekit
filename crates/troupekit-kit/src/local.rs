@@ -94,7 +94,6 @@ pub(crate) struct Fetch<'a> {
 /// Loads `choice` for agent `fetch.owner`, reusing a model in `loads`;
 /// a file or catalog row loads with embeddings on when `embeddings` is
 /// set. A catalog row is downloaded only when `fetch.download` is set.
-/// Output: the model, or `KitError`.
 pub(crate) async fn load(
     choice: &LocalChoice,
     fetch: &Fetch<'_>,
@@ -218,7 +217,7 @@ impl Agent {
     /// Loads the on-device model named by `.local(..)` or a
     /// `local/<id>` selector, from `.model(..)` or a TOML persona, into
     /// the route's on-device slot; without a cloud model the agent becomes
-    /// local only. Output: the agent.
+    /// local only.
     pub(crate) async fn load_local(mut self, loads: &mut Loads) -> Result<Self, KitError> {
         if self.route.local_model.is_some() {
             return Ok(self);
@@ -234,7 +233,7 @@ impl Agent {
                 return Err(KitError::config(
                     self.name(),
                     "name the on-device model once: .model(\"local/<id>\") or .local(..)",
-                ))
+                ));
             }
             (Some(id), None) => LocalChoice::Catalog(id),
             (None, Some(choice)) => choice,
@@ -260,9 +259,8 @@ impl Agent {
         Ok(self)
     }
 
-    /// Loads `choice` and wraps it as an on-device knowledge embedder.
-    /// Output: the embedder, or a `Config` error when the model cannot
-    /// embed.
+    /// Loads `choice` and wraps it as an on-device knowledge embedder, or
+    /// fails with a `Config` error when the model cannot embed.
     #[cfg(feature = "knowledge")]
     pub(crate) async fn local_embedder(
         &self,
@@ -315,9 +313,9 @@ impl troupekit_context::embed::Embedder for NamedEmbedder {
 }
 
 /// Wraps `model` as an on-device embedder for agent `owner` that reports
-/// `id`, the name of the model it was loaded from.
-/// Output: the embedder, or a `Config` error naming
-/// `Knowledge::local_embedder(..)` when the model cannot embed.
+/// `id`, the name of the model it was loaded from. Fails with a `Config`
+/// error naming `Knowledge::local_embedder(..)` when the model cannot
+/// embed.
 #[cfg(feature = "knowledge")]
 pub(crate) fn embedder_of(
     owner: &str,

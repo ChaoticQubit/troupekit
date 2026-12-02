@@ -1,3 +1,41 @@
+//! The language-neutral API that the Swift, Kotlin and Python bindings
+//! wrap. [`AgentBuilder`], [`GraphBuilder`] and their handles take and
+//! return plain strings, numbers and records; every failure is one
+//! [`FfiError`] with a stable [`ErrorCode`]; every async call runs on one
+//! shared runtime, tuned once with [`init`].
+//!
+//! Rust programs use the `troupekit` crate instead. This crate exists so
+//! the `troupekit-ffi` (UniFFI) and `troupekit-py` (PyO3) adapters stay
+//! thin and behave the same.
+//!
+//! # Features
+//!
+//! - `sqlite` (default): [`AgentBuilder::sqlite`] and
+//!   [`GraphBuilder::sqlite`] checkpoints; without it those setters make
+//!   `build` fail with `Unsupported`.
+//! - `reqwest` (default): the HTTP transport for cloud models.
+//! - `knowledge` (default): the `knowledge` and `memory` setters,
+//!   `HostEmbedder`, `KnowledgeConfig` and `MemoryConfig`.
+//!
+//! # Examples
+//!
+//! ```no_run
+//! use troupekit_ffi_core::{AgentBuilder, FfiError};
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), FfiError> {
+//! let agent = AgentBuilder::new("helper".into())
+//!     .model("anthropic/claude-haiku-5-5".into())
+//!     .instructions("Answer briefly.".into())
+//!     .sqlite("runs.db".into())
+//!     .build()
+//!     .await?;
+//! let run_id = agent.start("What is a checkpoint?".into()).await?;
+//! println!("{}", agent.resume(run_id).await?);
+//! # Ok(())
+//! # }
+//! ```
+
 mod agent;
 mod error;
 mod graph;
@@ -30,12 +68,13 @@ pub use records::{
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
-pub use runtime::{init, RuntimeSettings};
+pub use runtime::{RuntimeSettings, init};
 pub use stream::RunStream;
 
 /// Returns the troupekit version this library was built from.
-/// Input: none. Output: the workspace package version, for example `0.1.0`,
-/// which every troupekit crate shares, so it matches `troupekit-core`.
+///
+/// This is the workspace package version, for example `0.1.0`, which
+/// every troupekit crate shares, so it matches `troupekit-core`.
 pub fn version() -> String {
     let value = env!("CARGO_PKG_VERSION");
     assert!(!value.is_empty());

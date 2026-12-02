@@ -1,8 +1,10 @@
+//! Spend limits, cost estimates, and admission and recording against the usage ledger.
+
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -11,7 +13,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
-use troupekit_trace::{content, trace_span, Trace};
+use troupekit_trace::{Trace, content, trace_span};
 
 /// A spend limit for one period, such as a goal's or a user's month.
 /// `key` names the ledger total (for example `goal:42`); the ledger decides
@@ -19,26 +21,50 @@ use troupekit_trace::{content, trace_span, Trace};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeriodLimit {
+    /// The ledger total the limit reads, such as `goal:42`.
     pub key: String,
+    /// The cap for the period, in millionths of a US dollar.
     pub max_usd_micros: u64,
 }
 
 /// The layered limits a run checks before every model call: one call,
 /// the whole run, the scope's period and the user's period. `None` is no
 /// limit. Amounts are millionths of a US dollar.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_agent::{Budget, Limits, PeriodLimit};
+///
+/// let host = Limits {
+///     call: Some(100_000),
+///     run: None,
+///     scope: Some(PeriodLimit { key: "goal:42".into(), max_usd_micros: 5_000_000 }),
+///     user: None,
+/// };
+/// let persona = Budget { call_usd_micros: Some(50_000), run_usd_micros: Some(500_000) };
+/// let limits = host.with_budget(&persona);
+/// assert_eq!(limits.call, Some(50_000));
+/// assert_eq!(limits.run, Some(500_000));
+/// assert!(Limits::default().is_empty());
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    /// The cap on one call: a call whose estimate is above it is refused.
     pub call: Option<u64>,
+    /// The cap on the run: a call is refused when the run's spend plus its
+    /// estimate is above it.
     pub run: Option<u64>,
+    /// The period limit of the run's scope, such as a goal.
     pub scope: Option<PeriodLimit>,
+    /// The period limit of the user.
     pub user: Option<PeriodLimit>,
 }
 
 impl Limits {
     /// Applies a persona `budget` on top: each of `call` and `run` becomes
     /// the stricter of the two, so neither side can loosen the other.
-    /// Returns the combined limits.
     pub fn with_budget(mut self, budget: &Budget) -> Self {
         let stricter = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),
@@ -53,7 +79,7 @@ impl Limits {
     /// and `run`, and per period the lower amount when both name the same
     /// key. A period whose key differs is replaced by `other`'s, the host's
     /// current ledger (for example a new day): a replacement, not a
-    /// tightening. Input: the other set. Output: the combined limits.
+    /// tightening. Returns the combined limits.
     pub fn stricter(self, other: &Limits) -> Limits {
         let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),
@@ -134,8 +160,7 @@ impl UsageLedger for InMemoryLedger {
 }
 
 impl InMemoryLedger {
-    /// Adds `usage` to `key`'s totals. Input: the key and the usage.
-    /// Output: none.
+    /// Adds `usage` to `key`'s totals.
     fn add(&self, key: &str, usage: Usage) {
         *self
             .0
@@ -146,7 +171,7 @@ impl InMemoryLedger {
     }
 }
 
-/// Cost bound of sending `req` at `price`: `max_input_tokens` input
+/// Returns the cost bound of sending `req` at `price`: `max_input_tokens` input
 /// tokens, one per request byte plus the provider overhead, `max_tokens`
 /// output tokens and every web search the hosted tools allow. It does not
 /// count the search results a hosted search adds to the input.
@@ -154,10 +179,10 @@ pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
     priced_with(req, price, 0)
 }
 
-/// Cost of `req` at `price` with `extra_input` more input tokens:
+/// Returns the cost of `req` at `price` with `extra_input` more input tokens:
 /// `max_input_tokens` plus `extra_input` in, `max_tokens` out, priced
 /// together so a long-context rate applies to the whole call, plus every
-/// web search the hosted tools allow. Output: the cost bound.
+/// web search the hosted tools allow.
 fn priced_with(req: &CompletionRequest, price: &Price, extra_input: u64) -> u64 {
     let searches = req.max_web_searches();
     price
@@ -169,7 +194,7 @@ fn priced_with(req: &CompletionRequest, price: &Price, extra_input: u64) -> u64 
         .saturating_add(searches.saturating_mul(price.search_usd_micros))
 }
 
-/// Cost bound of one call with `req` at `price` that makes `extra` more
+/// Returns the cost bound of one call with `req` at `price` that makes `extra` more
 /// provider calls: `estimate` for the first, and for each extra one the
 /// same request with the previous reply (`max_tokens`) and
 /// `RESEND_NOTE_BYTES` of note added to its input, one token per byte.
@@ -200,7 +225,8 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
-    /// Waits for the admission lock of the ledger `id`. Output: the held turn.
+    /// Waits for the admission lock of the ledger `id` and returns the held
+    /// turn.
     async fn take(id: usize) -> Turn {
         let lock = TURNS
             .lock()
@@ -220,7 +246,7 @@ impl Turn {
 
 impl Drop for Turn {
     /// Releases the lock and drops the table entry when this turn was its
-    /// last user. Output: none.
+    /// last user.
     fn drop(&mut self) {
         drop(self.guard.take());
         let mut turns = TURNS.lock().unwrap_or_else(|p| p.into_inner());
@@ -262,8 +288,8 @@ impl Reservation {
     /// Ends the hold: the store's hold when the ledger keeps it, else the
     /// in-process one, on drop. Call it once the call's cost is recorded;
     /// an in-process hold is dropped inside `settling`'s turn, so no
-    /// admission sees its cost both recorded and held. Input: the ledger
-    /// it was admitted on. Output: the store's error.
+    /// admission sees its cost both recorded and held. Pass the ledger it
+    /// was admitted on; a store failure is returned.
     pub(crate) async fn release(mut self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
         match self.stored.take() {
             Some(id) => ledger.release(id).await,
@@ -274,7 +300,7 @@ impl Reservation {
 
 impl Drop for Reservation {
     /// Subtracts the amount from every key it holds and removes a key
-    /// whose reservations reach zero. Output: none.
+    /// whose reservations reach zero.
     fn drop(&mut self) {
         let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
         for slot in &self.slots {
@@ -291,13 +317,14 @@ impl Drop for Reservation {
     }
 }
 
-/// The table identity of `ledger`: its address, stable while any run
-/// holds it. Input: the ledger. Output: the address.
+/// Returns the table identity of `ledger`: its address, stable while any
+/// run holds it.
 fn ledger_id(ledger: &dyn UsageLedger) -> usize {
     std::ptr::from_ref(ledger).cast::<()>() as usize
 }
 
-/// The in-flight reservations on `key` of the ledger `id`. Output: the sum.
+/// Returns the sum of the in-flight reservations on `key` of the ledger
+/// `id`.
 fn reserved(id: usize, key: &str) -> u64 {
     RESERVED
         .lock()
@@ -313,7 +340,12 @@ fn reserved(id: usize, key: &str) -> u64 {
 /// and the reads are bounded by the ledger's `admission_timeout`. Returns
 /// the first crossed layer: `unverified_price`, `call`, `run`, `scope`,
 /// `user`, or `scope_held`, `user_held` when only other calls' holds cross
-/// that cap.
+/// that cap; `None` when the call fits.
+///
+/// # Errors
+///
+/// Returns a [`CoreError`] when a ledger read fails, or when the turn and
+/// the reads take longer than the ledger's `admission_timeout`.
 pub async fn check(
     limits: &Limits,
     price: &Price,
@@ -341,7 +373,6 @@ pub async fn check(
 }
 
 /// Records on `span` the layer a check crossed, or the ledger's failure.
-/// Input: the span and the result. Output: none.
 fn traced<T>(span: &mut troupekit_trace::Span, result: &Result<Option<&'static str>, T>)
 where
     T: std::fmt::Display,
@@ -365,7 +396,7 @@ where
 /// the ledger calls is bounded by the ledger's `admission_timeout`; past
 /// it the admission fails with a ledger error and reserves nothing. Keep
 /// the reservation until the call's cost is recorded, then `release` it.
-/// Output: the reservation, or the first crossed layer.
+/// Returns the reservation, or the first crossed layer.
 pub(crate) async fn admit(
     limits: &Limits,
     price: &Price,
@@ -395,9 +426,8 @@ pub(crate) async fn admit(
 
 /// Runs `work` while holding the ledger's turn when `limits` has a period
 /// layer, and bounds the wait for the turn plus `work` by the ledger's
-/// `admission_timeout`. The turn is released when `work` ends. Input: the
-/// limits, the ledger, its table id and the work. Output: the work's
-/// result, or a ledger error past the timeout.
+/// `admission_timeout`. The turn is released when `work` ends. Returns the
+/// work's result, or a ledger error past the timeout.
 async fn in_turn<T>(
     limits: &Limits,
     ledger: &dyn UsageLedger,
@@ -429,7 +459,7 @@ async fn in_turn<T>(
 /// and reservation. A store refusal is the named cap when its recorded
 /// spend crosses it on its own, else the layer `period_crossed` reads over
 /// every cap, else the named cap's held layer; it never admits.
-/// Output: the reservation, or the first crossed layer.
+/// Returns the reservation, or the first crossed layer.
 async fn admit_in_turn(
     limits: &Limits,
     price: &Price,
@@ -459,7 +489,7 @@ async fn admit_in_turn(
                     slots: Vec::new(),
                     amount: estimate,
                     stored: Some(stored),
-                }))
+                }));
             }
             Hold::Crossed(at) => {
                 let &(name, held_name, l) = named
@@ -484,7 +514,7 @@ async fn admit_in_turn(
 /// Runs `work` until it ends or `limit` passes. The timer starts only
 /// once `work` pends, so work that ends on its first poll, such as an
 /// in-memory ledger read, needs no timer driver. Dropping `work` at the
-/// limit releases what it holds. Output: its result, or None past `limit`.
+/// limit releases what it holds. Returns its result, or None past `limit`.
 async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
     let mut work = pin!(work);
     if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
@@ -496,7 +526,7 @@ async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> 
 /// Adds `estimate` under each distinct period key of `limits` for the
 /// ledger `id`. A zero estimate holds nothing and takes no slot, so its
 /// release never looks for a key another release already removed.
-/// Output: the reservation that gives it back.
+/// Returns the reservation that gives it back.
 fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
     if estimate == 0 {
         return Reservation {
@@ -523,9 +553,8 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
     }
 }
 
-/// The first crossed layer for a call costing up to `estimate`: the flat
-/// layers, then the period layers. Output: the layer, or None when the
-/// call fits.
+/// Returns the first crossed layer for a call costing up to `estimate`:
+/// the flat layers, then the period layers; None when the call fits.
 async fn crossed(
     limits: &Limits,
     price: &Price,
@@ -540,9 +569,15 @@ async fn crossed(
     period_crossed(limits, estimate, ledger, id).await
 }
 
-/// The first crossed layer that needs no ledger: `unverified_price`,
-/// `call`, `run`. An empty set crosses nothing. Output: the layer, or None.
-fn flat_crossed(limits: &Limits, price: &Price, run_spent: u64, estimate: u64) -> Option<&'static str> {
+/// Returns the first crossed layer that needs no ledger:
+/// `unverified_price`, `call`, `run`, or None. An empty set crosses
+/// nothing.
+fn flat_crossed(
+    limits: &Limits,
+    price: &Price,
+    run_spent: u64,
+    estimate: u64,
+) -> Option<&'static str> {
     if limits.is_empty() {
         return None;
     }
@@ -561,14 +596,14 @@ fn flat_crossed(limits: &Limits, price: &Price, run_spent: u64, estimate: u64) -
     None
 }
 
-/// The first crossed period layer, `scope` then `user`. Each key's holds,
+/// Returns the first crossed period layer, `scope` then `user`. Each key's holds,
 /// in this process and in the store, are read before its ledger total, so
 /// a call recorded and released between the reads counts twice, never zero
 /// times. A key whose holds plus `estimate` would overflow is crossed. A
 /// cap crossed only with other calls' holds counted is `scope_held` or
 /// `user_held`, room that may come back once those calls are billed; a cap
-/// the recorded spend crosses on its own wins over a held one. Output: the
-/// layer, or None when the call fits.
+/// the recorded spend crosses on its own wins over a held one. None when
+/// the call fits.
 async fn period_crossed(
     limits: &Limits,
     estimate: u64,
@@ -604,7 +639,12 @@ async fn period_crossed(
 
 /// Adds one call's `usage` to the ledger under the scope and user keys of
 /// `limits`, when they are set, once per distinct key, so scope and user
-/// caps on one key charge it once. Returns the first ledger failure.
+/// caps on one key charge it once.
+///
+/// # Errors
+///
+/// Returns the first ledger failure; keys recorded before it stay
+/// recorded.
 pub async fn record(
     limits: &Limits,
     ledger: &dyn UsageLedger,
@@ -620,7 +660,8 @@ pub async fn record(
 /// process, the one it was admitted on, so a run records their cost and
 /// drops them as one step for every admission there. No timeout bounds
 /// the turn: a record cut short may still land, and a retry would record
-/// it twice. Input: the reservations. Output: the turn, or `None`.
+/// it twice. Returns the turn, or `None` when `held` holds no in-process
+/// slot.
 pub(crate) async fn settling(held: &[Reservation]) -> Option<Turn> {
     let mut slots = held.iter().flat_map(|r| &r.slots);
     let (id, _) = slots.next()?;
@@ -631,8 +672,8 @@ pub(crate) async fn settling(held: &[Reservation]) -> Option<Turn> {
     Some(Turn::take(*id).await)
 }
 
-/// The distinct ledger keys of `limits`, scope first, then user: the keys
-/// one call's cost is recorded under. Output: zero to two keys.
+/// Returns the distinct ledger keys of `limits`, scope first, then user:
+/// the zero to two keys one call's cost is recorded under.
 pub(crate) fn ledger_keys(limits: &Limits) -> Vec<String> {
     let mut keys: Vec<String> = [&limits.scope, &limits.user]
         .into_iter()
@@ -700,14 +741,18 @@ mod tests {
             ..Usage::default()
         };
         assert!(ledger.record_once("user:7", paid, "").await.is_err());
-        assert!(ledger
-            .record_once("user:7", paid, &"a".repeat(513))
-            .await
-            .is_err());
-        assert!(ledger
-            .record_once("user:7", paid, &"é".repeat(513))
-            .await
-            .is_err());
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"a".repeat(513))
+                .await
+                .is_err()
+        );
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"é".repeat(513))
+                .await
+                .is_err()
+        );
         assert_eq!(
             ledger.period_total("user:7").await.unwrap(),
             0,
@@ -1038,7 +1083,10 @@ mod tests {
             }),
             ..Limits::default()
         };
-        let held = admit(&limits, &PRICE, 0, 100, &first).await.unwrap().unwrap();
+        let held = admit(&limits, &PRICE, 0, 100, &first)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             admit(&limits, &PRICE, 0, 100, &second).await.unwrap().err(),
             Some("user_held"),
@@ -1049,11 +1097,13 @@ mod tests {
             Some("user_held")
         );
         assert_eq!(check(&limits, &PRICE, 0, 50, &second).await.unwrap(), None);
-        assert!(RESERVED
-            .lock()
-            .unwrap()
-            .keys()
-            .all(|(_, key)| key != "user:7"));
+        assert!(
+            RESERVED
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(_, key)| key != "user:7")
+        );
         held.release(&first).await.unwrap();
         let again = admit(&limits, &PRICE, 0, 100, &second).await.unwrap();
         assert!(again.is_ok(), "the released hold freed the room");
@@ -1102,7 +1152,13 @@ mod tests {
     async fn a_store_refusal_names_the_cap_it_crossed() {
         let store = StoreHandle::default();
         store
-            .record("user:8", Usage { cost_usd_micros: 90, ..Usage::default() })
+            .record(
+                "user:8",
+                Usage {
+                    cost_usd_micros: 90,
+                    ..Usage::default()
+                },
+            )
             .await
             .unwrap();
         let limits = Limits {
@@ -1120,7 +1176,11 @@ mod tests {
             admit(&limits, &PRICE, 0, 20, &store).await.unwrap().err(),
             Some("user")
         );
-        assert_eq!(store.held("team:8").await.unwrap(), 0, "a refusal holds nothing");
+        assert_eq!(
+            store.held("team:8").await.unwrap(),
+            0,
+            "a refusal holds nothing"
+        );
     }
 
     #[tokio::test]

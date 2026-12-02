@@ -15,7 +15,7 @@ struct tk_model {
 
 struct tk_ctx {
     struct llama_context *ctx;
-    struct llama_batch batch;
+    struct llama_batch_ext *batch;
     int32_t n_batch;
 };
 
@@ -136,8 +136,13 @@ tk_ctx *tk_ctx_new(tk_model *model, uint32_t n_ctx, uint32_t n_batch, int32_t th
         return NULL;
     }
     out->ctx = ctx;
-    out->batch = llama_batch_init((int32_t)n_batch, 0, 1);
-    out->n_batch = (int32_t)n_batch;
+    out->batch = llama_batch_ext_init(ctx);
+    if (out->batch == NULL) {
+        llama_free(ctx);
+        free(out);
+        return NULL;
+    }
+    out->n_batch = (int32_t)llama_n_batch(ctx);
     return out;
 }
 
@@ -145,7 +150,7 @@ void tk_ctx_free(tk_ctx *ctx) {
     if (ctx == NULL) {
         return;
     }
-    llama_batch_free(ctx->batch);
+    llama_batch_ext_free(ctx->batch);
     llama_free(ctx->ctx);
     free(ctx);
 }
@@ -201,15 +206,20 @@ int32_t tk_decode_batch(tk_ctx *ctx, const int32_t *tokens, int32_t n_tokens, in
     if (n_tokens < 1 || n_tokens > ctx->n_batch || pos0 < 0) {
         return -1;
     }
+    llama_batch_ext_clear(ctx->batch);
     for (int32_t i = 0; i < n_tokens; i++) {
-        ctx->batch.token[i] = tokens[i];
-        ctx->batch.pos[i] = pos0 + i;
-        ctx->batch.n_seq_id[i] = 1;
-        ctx->batch.seq_id[i][0] = 0;
-        ctx->batch.logits[i] = (int8_t)((all_logits != 0 || i == n_tokens - 1) ? 1 : 0);
+        int32_t idx = llama_batch_ext_add_token(ctx->batch, 0, tokens[i]);
+        if (idx < 0) {
+            return -1;
+        }
+        llama_pos pos = pos0 + i;
+        bool output = all_logits != 0 || i == n_tokens - 1;
+        if (!llama_batch_ext_set_pos(ctx->batch, idx, &pos) ||
+            !llama_batch_ext_set_output_logits(ctx->batch, idx, output)) {
+            return -1;
+        }
     }
-    ctx->batch.n_tokens = n_tokens;
-    return llama_decode(ctx->ctx, ctx->batch);
+    return llama_process(ctx->ctx, LLAMA_PROCESS_TYPE_DECODE, ctx->batch);
 }
 
 tk_sampler *tk_sampler_new(const tk_model *model, float temp, float top_p, uint32_t seed, int32_t ban_eos,

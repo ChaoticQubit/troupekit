@@ -7,7 +7,7 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
-    default_trace_path, trace_span, JsonlSink, Trace, TraceSet, TraceSink, Tracer,
+    JsonlSink, Trace, TraceSet, TraceSink, Tracer, default_trace_path, trace_span,
 };
 
 #[derive(Clone, Default)]
@@ -77,7 +77,7 @@ impl TraceConfig {
 
 /// Runs `work` as one root span `span_name` in `traced`, or untraced when
 /// tracing is off. `run_id` is known for a resume; otherwise it is read
-/// from the result. Output: the result of `work`, unchanged.
+/// from the result. Returns the result of `work` unchanged.
 pub(crate) async fn root_span<T>(
     traced: Option<&Traced>,
     cat: Trace,

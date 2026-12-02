@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::hnsw::Hnsw;
-use crate::rng::{Rng, MAX_LEVEL};
-use crate::{check_vector, IndexError, PageChange, PageKey};
+use crate::rng::{MAX_LEVEL, Rng};
+use crate::{IndexError, PageChange, PageKey, check_vector};
 
 const FORMAT: u8 = 1;
 const HEADER_LEN: usize = 1 + 1 + 8 + 1 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 8;
@@ -94,7 +94,11 @@ fn encode_header(index: &Hnsw) -> Vec<u8> {
     out.extend_from_slice(&p.max_deleted_fraction().to_bits().to_le_bytes());
     out.extend_from_slice(&(index.dims as u32).to_le_bytes());
     out.extend_from_slice(&index.rng.state().to_le_bytes());
-    assert_eq!(out.len(), HEADER_LEN, "header length drifted from HEADER_LEN");
+    assert_eq!(
+        out.len(),
+        HEADER_LEN,
+        "header length drifted from HEADER_LEN"
+    );
     out
 }
 
@@ -118,7 +122,11 @@ fn decode_header(index: &Hnsw, bytes: &[u8]) -> Result<Header, IndexError> {
     let nodes = r.u64()?;
     let removed_since_build = r.u64()?;
     let p = &index.params;
-    let params_match = r.u64()? == p.m() as u64 && r.u64()? == p.ef_construction() as u64 && r.u64()? == p.ef_search() as u64 && r.u64()? == p.seed() && r.u32()? == p.max_deleted_fraction().to_bits();
+    let params_match = r.u64()? == p.m() as u64
+        && r.u64()? == p.ef_construction() as u64
+        && r.u64()? == p.ef_search() as u64
+        && r.u64()? == p.seed()
+        && r.u32()? == p.max_deleted_fraction().to_bits();
     if !params_match {
         return Err(corrupt(&what, "params differ from the index params"));
     }
@@ -133,13 +141,23 @@ fn decode_header(index: &Hnsw, bytes: &[u8]) -> Result<Header, IndexError> {
     if removed_since_build as f64 > f64::from(p.max_deleted_fraction()) * nodes as f64 {
         return Err(corrupt(&what, "removal count past the rebuild limit"));
     }
-    Ok(Header { entry, top, nodes, removed_since_build, rng })
+    Ok(Header {
+        entry,
+        top,
+        nodes,
+        removed_since_build,
+        rng,
+    })
 }
 
 fn encode_node(index: &Hnsw, slot: usize) -> Vec<u8> {
     let level = index.levels[slot];
     let mut out = vec![FORMAT, level, 0u8];
-    assert_eq!(index.links[slot].len(), level as usize + 1, "layer count out of step with level");
+    assert_eq!(
+        index.links[slot].len(),
+        level as usize + 1,
+        "layer count out of step with level"
+    );
     for layer in &index.links[slot] {
         let count = u16::try_from(layer.len()).expect("link count bounded by 2m <= 256");
         out.extend_from_slice(&count.to_le_bytes());
@@ -169,7 +187,10 @@ fn decode_node(index: &Hnsw, id: u64, top: u8, bytes: &[u8]) -> Result<NodePage,
         return Err(corrupt(&what, "level above the header top level"));
     }
     if r.u8()? != 0 {
-        return Err(corrupt(&what, "tombstone flag set; removed nodes have no page"));
+        return Err(corrupt(
+            &what,
+            "tombstone flag set; removed nodes have no page",
+        ));
     }
     let mut layers = Vec::with_capacity(level as usize + 1);
     for layer in 0..=level as usize {
@@ -196,9 +217,9 @@ fn decode_node(index: &Hnsw, id: u64, top: u8, bytes: &[u8]) -> Result<NodePage,
     Ok(NodePage { level, layers })
 }
 
-/// Drains the change sets of an HNSW index into pages.
-/// Input: the index. Output: the header first when it changed, then
-/// `Put` per changed node and `Delete` per dropped node, by id order.
+/// Drains the change sets of an HNSW index into pages: the header first
+/// when it changed, then `Put` per changed node and `Delete` per dropped
+/// node, by id order.
 pub(crate) fn take_changes(index: &mut Hnsw) -> Vec<PageChange> {
     let mut out = Vec::new();
     if index.header_dirty {
@@ -207,22 +228,31 @@ pub(crate) fn take_changes(index: &mut Hnsw) -> Vec<PageChange> {
     let dirty = std::mem::take(&mut index.dirty);
     for id in dirty {
         if let Some(&slot) = index.slot_of.get(&id) {
-            out.push(PageChange::Put(PageKey::Node(id), encode_node(index, slot as usize)));
+            out.push(PageChange::Put(
+                PageKey::Node(id),
+                encode_node(index, slot as usize),
+            ));
         }
     }
     let dropped = std::mem::take(&mut index.dropped);
     for id in dropped {
-        assert!(!index.slot_of.contains_key(&id), "dropped id is still a node");
+        assert!(
+            !index.slot_of.contains_key(&id),
+            "dropped id is still a node"
+        );
         out.push(PageChange::Delete(PageKey::Node(id)));
     }
     index.header_dirty = false;
     out
 }
 
-/// Restores an HNSW index from live vectors and persisted pages.
-/// Input: an empty index, the store's live vectors and its pages.
-/// Output: `Ok`, or `CorruptPage` with the index left empty.
-pub(crate) fn restore(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>, pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>) -> Result<(), IndexError> {
+/// Restores an empty HNSW index from live vectors and persisted pages,
+/// leaving it empty on any error.
+pub(crate) fn restore(
+    index: &mut Hnsw,
+    vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>,
+    pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>,
+) -> Result<(), IndexError> {
     if !index.ids.is_empty() {
         return Err(IndexError::Invalid("restore needs an empty index".into()));
     }
@@ -233,7 +263,11 @@ pub(crate) fn restore(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, 
     result
 }
 
-fn restore_into(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>, pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>) -> Result<(), IndexError> {
+fn restore_into(
+    index: &mut Hnsw,
+    vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>,
+    pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>,
+) -> Result<(), IndexError> {
     let mut header_bytes: Option<Vec<u8>> = None;
     let mut node_bytes: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for (key, bytes) in pages {
@@ -266,7 +300,10 @@ fn restore_into(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f3
     };
     let header = decode_header(index, &header_bytes)?;
     if node_bytes.len() as u64 != header.nodes || live.len() as u64 != header.nodes {
-        return Err(corrupt("header", "node or live count differs from the pages"));
+        return Err(corrupt(
+            "header",
+            "node or live count differs from the pages",
+        ));
     }
     if header.nodes > u64::from(u32::MAX) {
         return Err(corrupt("header", "node count above u32::MAX"));
@@ -275,7 +312,10 @@ fn restore_into(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f3
     for (&id, bytes) in &node_bytes {
         let page = decode_node(index, id, header.top, bytes)?;
         if !live.contains_key(&id) {
-            return Err(corrupt(&format!("node {id}"), "node page without a live vector"));
+            return Err(corrupt(
+                &format!("node {id}"),
+                "node page without a live vector",
+            ));
         }
         decoded.insert(id, page);
     }
@@ -284,7 +324,12 @@ fn restore_into(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f3
             for n in links {
                 match decoded.get(n) {
                     Some(other) if other.level as usize >= layer => {}
-                    _ => return Err(corrupt(&format!("node {id}"), "link to an unknown node or a node below the layer")),
+                    _ => {
+                        return Err(corrupt(
+                            &format!("node {id}"),
+                            "link to an unknown node or a node below the layer",
+                        ));
+                    }
                 }
             }
         }
@@ -292,20 +337,41 @@ fn restore_into(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f3
     let entry_slot = match header.entry {
         Some(e) => match decoded.get(&e) {
             Some(p) if p.level == header.top => decoded.keys().position(|&k| k == e),
-            _ => return Err(corrupt("header", "entry point is not a node at the top level")),
+            _ => {
+                return Err(corrupt(
+                    "header",
+                    "entry point is not a node at the top level",
+                ));
+            }
         },
         None => None,
     };
     if let Some(id) = live.keys().find(|id| !decoded.contains_key(id)) {
-        return Err(corrupt(&format!("vector {id}"), "live vector without a node page"));
+        return Err(corrupt(
+            &format!("vector {id}"),
+            "live vector without a node page",
+        ));
     }
-    let slot_of: HashMap<u64, u32> = decoded.keys().enumerate().map(|(i, &id)| (id, i as u32)).collect();
+    let slot_of: HashMap<u64, u32> = decoded
+        .keys()
+        .enumerate()
+        .map(|(i, &id)| (id, i as u32))
+        .collect();
     for (id, page) in decoded {
-        let v = live.remove(&id).expect("node page checked against the live map");
+        let v = live
+            .remove(&id)
+            .expect("node page checked against the live map");
         index.ids.push(id);
         index.levels.push(page.level);
-        index.links.push(page.layers.iter().map(|l| l.iter().map(|n| slot_of[n]).collect()).collect());
-        index.inbound.push(vec![Vec::new(); page.level as usize + 1]);
+        index.links.push(
+            page.layers
+                .iter()
+                .map(|l| l.iter().map(|n| slot_of[n]).collect())
+                .collect(),
+        );
+        index
+            .inbound
+            .push(vec![Vec::new(); page.level as usize + 1]);
         index.data.push(&v);
     }
     for p in 0..index.links.len() {
@@ -316,12 +382,16 @@ fn restore_into(index: &mut Hnsw, vectors: &mut dyn Iterator<Item = (u64, Vec<f3
             }
         }
     }
-    assert!(live.is_empty(), "every live vector was checked to have a node page");
+    assert!(
+        live.is_empty(),
+        "every live vector was checked to have a node page"
+    );
     index.slot_of = slot_of;
     index.entry = entry_slot.map(|s| s as u32);
     index.top = header.top;
     index.rng = header.rng;
-    index.removed_since_build = usize::try_from(header.removed_since_build).expect("bounded by the node count");
+    index.removed_since_build =
+        usize::try_from(header.removed_since_build).expect("bounded by the node count");
     index.dirty.clear();
     index.dropped.clear();
     index.header_dirty = false;

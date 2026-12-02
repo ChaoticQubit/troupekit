@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_kit::Agent;
 use troupekit_providers::Model;
 

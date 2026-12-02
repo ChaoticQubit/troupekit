@@ -1,4 +1,6 @@
-use crate::dsl::{parse_call, Call};
+//! Persona files: parsing, validation, budgets and trace settings.
+
+use crate::dsl::{Call, parse_call};
 use crate::error::PersonaError;
 use crate::schema::compile_output;
 use serde::{Deserialize, Serialize};
@@ -7,7 +9,7 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_providers::model::valid_model_id;
 use troupekit_tools::valid_tool_name;
-use troupekit_trace::{default_trace_path, JsonlOptions, JsonlSink, TraceSpec, Tracer};
+use troupekit_trace::{JsonlOptions, JsonlSink, TraceSpec, Tracer, default_trace_path};
 
 /// Model calls a run may make when the persona sets no `max_turns`.
 /// Counts every agent model call, the repair call included;
@@ -24,34 +26,72 @@ const MAX_TOKENS_RANGE: std::ops::RangeInclusive<i64> = 1..=200_000;
 const MAX_BUDGET_USD: f64 = 1_000_000.0;
 
 /// Spend limits a persona sets for itself, in millionths of a US dollar.
-/// `call` caps one model call and `run` the whole run; `None` is no limit.
-/// Read from `budget = { call_usd = 0.05, run_usd = 0.5 }`.
+///
+/// Read from `budget = { call_usd = 0.05, run_usd = 0.5 }`, each dollar
+/// amount from 0 to 1 000 000 and rounded to the nearest micro-dollar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Budget {
+    /// The cap on one model call; `None` is no limit.
     pub call_usd_micros: Option<u64>,
+    /// The cap on the whole run; `None` is no limit.
     pub run_usd_micros: Option<u64>,
 }
 
 /// A validated persona: who the agent is, which model and tools it uses,
 /// its guardrails, evals, typed output schema, turn cap and budget.
-/// `source` names the file it came from, for error messages.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_agent::Persona;
+///
+/// let text = "name = 'helper'\ndisplay_name = 'Helper'\nrole = 'Greets.'\n\
+///             goal = 'Say hello.'\ninstructions = 'Be brief.'\nmodel = 'openai/gpt-4o'\n\
+///             budget = { run_usd = 0.5 }\n";
+/// let persona = Persona::parse("helper.toml", text)?;
+/// assert_eq!(persona.max_turns, 8);
+/// assert_eq!(persona.budget.run_usd_micros, Some(500_000));
+/// assert!(persona.system_prompt().starts_with("You are Helper. Greets."));
+/// # Ok::<(), troupekit_agent::PersonaError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Persona {
+    /// The persona name, 1 to 64 of `[a-z0-9-]`;
+    /// [`PersonaLoader::load`](crate::PersonaLoader::load) checks that it
+    /// equals the file name.
     pub name: String,
+    /// The name shown to people and in the system prompt.
     pub display_name: String,
+    /// Who the agent is.
     pub role: String,
+    /// What the agent works toward.
     pub goal: String,
+    /// The instructions; empty until [`Persona::with_instructions`] when
+    /// `instructions_file` is set.
     pub instructions: String,
+    /// A relative path to read the instructions from, if set.
     pub instructions_file: Option<String>,
+    /// Extra context for the system prompt.
     pub context: String,
+    /// The model selector: `vendor/model` or a role alias.
     pub model: String,
+    /// The tool names the agent may call.
     pub tools: Vec<String>,
+    /// Rules added to the system prompt.
     pub guardrails: Vec<String>,
+    /// The evals run on the final output.
     pub evals: Vec<Call>,
+    /// The compiled JSON Schema of the typed output, if any.
     pub output: Option<Value>,
+    /// The most agent model calls per run, 2 to 50; default
+    /// [`DEFAULT_MAX_TURNS`].
     pub max_turns: u32,
+    /// The most output tokens per model call, 1 to 200 000; default
+    /// [`DEFAULT_MAX_TOKENS`].
     pub max_tokens: u32,
+    /// The persona's own spend limits.
     pub budget: Budget,
+    /// The file the persona came from, for error messages.
     pub source: String,
 }
 
@@ -92,7 +132,12 @@ struct BudgetFile {
 impl Persona {
     /// Parses and validates persona TOML `text` read from `file`.
     /// With `instructions_file` set, `instructions` stays empty until
-    /// `with_instructions` fills it. Returns the first problem found.
+    /// [`Persona::with_instructions`] fills it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PersonaError`] naming the file, the field and the first
+    /// problem found.
     pub fn parse(file: &str, text: &str) -> Result<Persona, PersonaError> {
         let raw: PersonaFile = toml::from_str(text).map_err(|e| toml_error(file, text, &e))?;
         let err = |field: &str, msg: String| PersonaError::new(file, field, msg);
@@ -116,23 +161,23 @@ impl Persona {
                 return Err(err(
                     "instructions",
                     "set instructions or instructions_file, not both".into(),
-                ))
+                ));
             }
             (None, None) => {
                 return Err(err(
                     "instructions",
                     "set instructions or instructions_file".into(),
-                ))
+                ));
             }
             (Some(text), None) if text.trim().is_empty() => {
-                return Err(err("instructions", "must not be blank".into()))
+                return Err(err("instructions", "must not be blank".into()));
             }
             (Some(text), None) => text,
             (None, Some(path)) if !valid_relative_path(path) => {
                 return Err(err(
                     "instructions_file",
                     format!("`{path}` must be a relative path of [A-Za-z0-9_./-] without `..`"),
-                ))
+                ));
             }
             (None, Some(_)) => String::new(),
         };
@@ -216,8 +261,11 @@ impl Persona {
     }
 
     /// Fills `instructions` with `text` read from `instructions_file`.
-    /// Returns the persona, or an error naming `instructions_file` when the
-    /// text is blank.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PersonaError`] naming `instructions_file` when the text
+    /// is blank.
     pub fn with_instructions(mut self, text: String) -> Result<Persona, PersonaError> {
         if text.trim().is_empty() {
             return Err(PersonaError::new(
@@ -233,6 +281,12 @@ impl Persona {
     /// Builds the system prompt in a fixed order: identity and role, goal,
     /// instructions, context, guardrail rules, then the output contract
     /// with the JSON Schema when the persona has typed output.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the instructions are blank, as they are after
+    /// [`Persona::parse`] of a file with `instructions_file` until
+    /// [`Persona::with_instructions`] fills them.
     pub fn system_prompt(&self) -> String {
         assert!(
             !self.instructions.trim().is_empty(),
@@ -265,7 +319,12 @@ impl Persona {
 
 /// Returns the trace settings of persona TOML `text` read from `file`:
 /// `None` without `trace` or with tracing off. Only the trace keys are
-/// validated here; `Persona::parse` checks the whole file.
+/// validated here; [`Persona::parse`] checks the whole file.
+///
+/// # Errors
+///
+/// Returns a [`PersonaError`] when the TOML does not parse into a persona
+/// file or a trace key is invalid.
 pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, PersonaError> {
     let raw: PersonaFile = toml::from_str(text).map_err(|e| toml_error(file, text, &e))?;
     trace_keys(
@@ -277,8 +336,14 @@ pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, PersonaEr
 }
 
 /// Validates the `trace`, `trace_content` and `trace_file` keys shared by
-/// persona and workflow files. Input: the raw values. Output: the spec,
-/// `None` when tracing is off, or the bad key and the reason.
+/// persona and workflow files, and returns the spec, or `None` when
+/// tracing is off.
+///
+/// # Errors
+///
+/// Returns the bad key and the reason: `trace_content` or `trace_file`
+/// without `trace`, a `trace` value of the wrong type or naming no
+/// category, or a `trace_file` that is not a safe relative `.jsonl` path.
 pub fn trace_keys(
     trace: Option<&toml::Value>,
     content: Option<bool>,
@@ -308,7 +373,7 @@ pub fn trace_keys(
             return Err((
                 "trace",
                 "must be true, false, a category name or a list of names".into(),
-            ))
+            ));
         }
     };
     let mut spec = TraceSpec::parse_value(names).map_err(|e| ("trace", e.to_string()))?;
@@ -329,9 +394,10 @@ pub fn trace_keys(
     Ok((!spec.categories().is_empty()).then_some(spec))
 }
 
-/// A `TraceSpec` as plain data, kept in a run's checkpoint so a resumed
-/// run traces the same way. Input: `from_spec`. Output: `spec`, which
-/// fails on a category name this build does not know.
+/// A [`TraceSpec`] as plain data, kept in a run's checkpoint so a resumed
+/// run traces the same way.
+///
+/// Made by [`SavedTrace::from_spec`] and read back by [`SavedTrace::spec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedTrace {
@@ -343,7 +409,7 @@ pub struct SavedTrace {
 
 /// Writes the trace file of a checkpoint: only a path `valid_relative_path`
 /// accepts, so a path set in code outside the working folder is never
-/// stored. Input: the file and the serializer. Output: the serializer result.
+/// stored.
 fn persisted_file<S: serde::Serializer>(file: &Option<String>, out: S) -> Result<S::Ok, S::Error> {
     file.as_deref()
         .filter(|path| valid_relative_path(path))
@@ -351,7 +417,7 @@ fn persisted_file<S: serde::Serializer>(file: &Option<String>, out: S) -> Result
 }
 
 impl SavedTrace {
-    /// Captures `spec` as data. Input: the spec. Output: the saved form.
+    /// Captures `spec` as data.
     pub fn from_spec(spec: &TraceSpec) -> SavedTrace {
         let categories: Vec<String> = spec
             .categories()
@@ -367,23 +433,30 @@ impl SavedTrace {
     }
 
     /// Checks a saved trace read back from a checkpoint: known categories
-    /// and a file path `valid_relative_path` accepts, since checkpoint data
+    /// and a file path [`valid_relative_path`] accepts, since checkpoint data
     /// must not name a file outside the working folder.
-    /// Input: none. Output: `Ok`, or the reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason for an unknown category or an unsafe file path.
     pub fn check_loaded(&self) -> Result<(), String> {
         self.spec()?;
         match &self.file {
-            Some(path) if !valid_relative_path(path) => {
-                Err(format!("trace file `{path}` must be a relative path without `..`"))
-            }
+            Some(path) if !valid_relative_path(path) => Err(format!(
+                "trace file `{path}` must be a relative path without `..`"
+            )),
             _ => Ok(()),
         }
     }
 
     /// Rebuilds the spec. The file path is kept as set: a path from TOML
-    /// was checked by `trace_keys`, one set in code may be absolute and is
-    /// kept in memory only. Input: none. Output: the spec, or the unknown
-    /// category name.
+    /// was checked by [`trace_keys`], one set in code may be absolute and is
+    /// kept in memory only.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when a category name is one this build does not
+    /// know.
     pub fn spec(&self) -> Result<TraceSpec, String> {
         let mut spec = TraceSpec::parse_value(&self.categories).map_err(|e| e.to_string())?;
         if let Some(path) = &self.file {
@@ -394,9 +467,13 @@ impl SavedTrace {
 }
 
 /// Opens a tracer for a run that steps outside any trace scope: a JSONL
-/// file at the spec's `trace_file`, else `default_trace_path` named after
-/// `name` and `run_id`, appended to on every step. Output: the tracer or
-/// the I/O reason; callers step untraced on an error.
+/// file at the spec's `trace_file`, else [`default_trace_path`] named after
+/// `name` and `run_id`, appended to on every step.
+///
+/// # Errors
+///
+/// Returns the reason when the file cannot be opened for appending or the
+/// tracer cannot be built; callers step untraced on an error.
 pub fn open_trace(spec: &TraceSpec, name: &str, run_id: RunId) -> Result<Tracer, String> {
     let path = spec.file().map_or_else(
         || default_trace_path(name, run_id.0.as_u128() as u64),
@@ -486,7 +563,7 @@ fn usd_micros(usd: Option<f64>) -> Result<Option<u64>, String> {
 }
 
 /// Turns a TOML decode error `e` on `text` read from `file` into a
-/// `PersonaError` naming the field: the missing or unknown key, else the
+/// [`PersonaError`] naming the field: the missing or unknown key, else the
 /// key on the failing line, else `toml`. Workflow files reuse it.
 pub fn toml_error(file: &str, text: &str, e: &toml::de::Error) -> PersonaError {
     let message = e.message().to_string();
@@ -702,7 +779,9 @@ actions = "list<{name, minutes: int}>"
     }
 
     fn traced(keys: &str) -> String {
-        format!("name = 'coach'\ndisplay_name = 'C'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fast'\n{keys}")
+        format!(
+            "name = 'coach'\ndisplay_name = 'C'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fast'\n{keys}"
+        )
     }
 
     #[test]
@@ -774,7 +853,13 @@ actions = "list<{name, minutes: int}>"
 
     #[test]
     fn trace_file_must_be_a_jsonl_file() {
-        for path in [".env", "agent.db", ".git/config", "Cargo.toml", "traces/run.json"] {
+        for path in [
+            ".env",
+            "agent.db",
+            ".git/config",
+            "Cargo.toml",
+            "traces/run.json",
+        ] {
             let keys = format!("trace = true\ntrace_file = '{path}'\n");
             let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
             assert_eq!(err.field, "trace_file", "{path}");

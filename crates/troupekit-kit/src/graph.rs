@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Claim, Discard};
+use crate::built::{Cancel, Claim, Discard, detached};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::storage::Storage;
@@ -42,10 +42,35 @@ enum Node {
     Step(Arc<dyn Tool>),
 }
 
-/// Builds a pipeline of agents and tool fns that run one after another.
+/// Builder for a pipeline of agents and tool fns that run one after
+/// another.
+///
 /// Each node reads the output of the node before it, the first reads the
-/// input; the last node's output is the answer. Fan-out, routers and
-/// human nodes stay in workflow TOML.
+/// input; the last node's output is the answer. Fan-out, routers and human
+/// nodes stay in workflow TOML.
+///
+/// # Examples
+///
+/// ```no_run
+/// use troupekit_kit::{Agent, Graph, KitError};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), KitError> {
+/// let writer = Agent::new("writer")
+///     .model("anthropic/claude-haiku-5-5")
+///     .instructions("Write a short paragraph on the topic.");
+/// let editor = Agent::new("editor")
+///     .model("anthropic/claude-haiku-5-5")
+///     .instructions("Tighten the paragraph you are given.");
+/// let answer = Graph::new("draft")
+///     .agent("write", writer)
+///     .agent("edit", editor)
+///     .run("Why checkpoints matter")
+///     .await?;
+/// println!("{answer}");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Graph {
     name: String,
@@ -66,7 +91,8 @@ pub struct Graph {
 
 impl Graph {
     /// Starts a graph builder called `name`, 1 to 64 of `[a-z0-9-]`.
-    /// `build` checks the name with the workflow rules.
+    ///
+    /// [`build`](Self::build) checks the name with the workflow rules.
     /// Every setting starts at its documented default.
     pub fn new(name: impl Into<String>) -> Self {
         Graph {
@@ -88,18 +114,21 @@ impl Graph {
     }
 
     /// Adds agent node `id` running `agent` on the previous node's output.
+    ///
     /// The agent keeps its own model binding; its tools and evals join the
     /// graph, and its storage, retries and events are the graph's. An agent
-    /// with its own limits, laws or ledger fails `build`: set them on the
-    /// graph, so no spend cap or counter is dropped.
+    /// with its own limits, laws or ledger fails [`build`](Self::build): set
+    /// them on the graph, so no spend cap or counter is dropped.
     pub fn agent(mut self, id: impl Into<String>, agent: Agent) -> Self {
         self.nodes.push((id.into(), Node::Agent(Box::new(agent))));
         self
     }
 
-    /// Adds fn node `id` calling `step`, a `#[tool]` fn or `tool(..)`.
+    /// Adds fn node `id` calling `step`, a `#[tool]` fn or a
+    /// [`tool`](crate::tool()) value.
+    ///
     /// Its argument names must equal the ids of the nodes that feed it
-    /// (`input` for the first node); `build` checks this.
+    /// (`input` for the first node); [`build`](Self::build) checks this.
     pub fn step(mut self, id: impl Into<String>, step: impl AsTool) -> Self {
         self.nodes.push((id.into(), Node::Step(step.into_arc())));
         self
@@ -114,65 +143,59 @@ impl Graph {
     }
 
     /// Sets where graph checkpoints live.
-    /// Defaults to `Storage::memory()`, fresh per run.
-    /// Returns the builder.
+    /// Defaults to [`Storage::memory`], fresh per run.
     pub fn checkpoints(mut self, storage: Storage) -> Self {
         self.storage = storage;
         self
     }
 
     /// Sets the spend limits for the whole graph run.
-    /// Defaults to `Limits::default()`, no limit.
-    /// Returns the builder.
+    /// Defaults to [`Limits::default`](troupekit_agent::Limits), no limit.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
 
     /// Sets the usage ledger that period limits (`scope`, `user`) and the
-    /// agent nodes' route daily cloud spend count in. Default: limits count
-    /// in memory per build; route spend goes to the `Storage::sqlite` file,
-    /// else in memory per build.
+    /// agent nodes' route daily cloud spend count in.
+    ///
+    /// By default limits count in memory per build, and route spend goes to
+    /// the `Storage::sqlite` file, else in memory per build.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
-    /// Caps graph steps per run; 1 to 10000, checked at `build`.
-    /// Defaults to the workflow default.
-    /// Returns the builder.
+    /// Caps graph steps per run; 1 to 10000, checked at
+    /// [`build`](Self::build). Defaults to the workflow default.
     pub fn max_steps(mut self, steps: u32) -> Self {
         self.max_steps = Some(steps);
         self
     }
 
     /// Sets how often a transient failure is retried per run.
-    /// At most 50, checked at `build`; defaults to 3.
-    /// Returns the builder.
+    /// At most 50, checked at [`build`](Self::build); defaults to 3.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
     }
 
-    /// Adds a `.bend` law file, checked at `build`.
-    /// 0.2 stores laws; no run proves them yet.
-    /// Returns the builder.
+    /// Adds a `.bend` law file, checked at [`build`](Self::build).
+    /// Laws are stored and validated; no run proves them yet.
     pub fn laws(mut self, path: impl AsRef<Path>) -> Self {
         self.law_paths.push(path.as_ref().to_path_buf());
         self
     }
 
-    /// Adds one inline law, checked at `build`.
-    /// 0.2 stores laws; no run proves them yet.
-    /// Returns the builder.
+    /// Adds one inline law, checked at [`build`](Self::build).
+    /// Laws are stored and validated; no run proves them yet.
     pub fn law(mut self, law: impl Into<String>) -> Self {
         self.inline_laws.push(law.into());
         self
     }
 
     /// Asks for laws derived from the code as well. Defaults to `true`.
-    /// 0.2 records the choice only.
-    /// Returns the builder.
+    /// Only the choice is recorded; nothing derives laws yet.
     pub fn auto_laws(mut self, on: bool) -> Self {
         self.auto_laws = on;
         self
@@ -180,7 +203,23 @@ impl Graph {
 
     /// Checks the nodes, edges, workflow, every agent and tool, and the
     /// storage, then returns a ready graph. Makes no model call.
-    /// Fails with the first problem found.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem found, including:
+    ///
+    /// - [`KitError::Config`] for a bad graph: no nodes or too many, a
+    ///   reserved or duplicate node id, edges that do not form one chain,
+    ///   more than 50 retries, an agent node with its own limits, laws,
+    ///   ledger, tracing, memory or knowledge, two different agents under
+    ///   one name, a step whose arguments do not match the nodes that feed
+    ///   it, or an invalid law.
+    /// - [`KitError::Workflow`] when the generated workflow is invalid,
+    ///   such as a bad graph name or step cap.
+    /// - Any error [`Agent::build`](crate::Agent::build) returns for an
+    ///   agent node, such as [`KitError::Persona`], [`KitError::Catalog`] or
+    ///   [`KitError::MissingKey`].
+    /// - [`KitError::Store`] when the checkpoint store cannot be opened.
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
         let secrets: Vec<Secret> = self
@@ -367,16 +406,23 @@ impl Graph {
         })
     }
 
-    /// Builds the graph and runs it once on `input`.
-    /// Returns the last node's output.
-    /// Fails like `build`, then like `BuiltGraph::run`.
+    /// Builds the graph and runs it once on `input`, returning the last
+    /// node's output.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as [`BuiltGraph::run`].
     pub async fn run(self, input: impl Into<String>) -> Result<Value, KitError> {
         self.build().await?.run(input).await
     }
 
-    /// Builds the graph and runs it once on `input`.
-    /// Returns the full report.
-    /// Fails like `build`, then like `BuiltGraph::run_with`.
+    /// Builds the graph and runs it once on `input`, returning the full
+    /// report.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as
+    /// [`BuiltGraph::run_with`].
     pub async fn run_with(self, input: impl Into<String>) -> Result<GraphReport, KitError> {
         self.build().await?.run_with(input).await
     }
@@ -650,15 +696,29 @@ impl BuiltGraph {
     }
 
     /// Runs the graph once on `input` and returns the last node's output.
-    /// Fails with `Failed` or `Paused` when the run ends without one.
-    /// Transient failures are retried by the graph engine.
+    ///
+    /// Transient failures are retried by the graph engine. Dropping the
+    /// future stops the run after the node in flight.
+    ///
+    /// # Errors
+    ///
+    /// - [`KitError::Graph`] when the run cannot start.
+    /// - [`KitError::Failed`] or [`KitError::HostFailed`] when the run
+    ///   failed or did not finish within its step cap, and
+    ///   [`KitError::Paused`] when it waits on something.
+    /// - [`KitError::InRun`] when a checkpoint save failed; it names the
+    ///   run so it can be resumed.
     pub async fn run(&self, input: impl Into<String>) -> Result<Value, KitError> {
         Ok(self.run_with(input).await?.output)
     }
 
     /// Runs the graph once on `input` and returns the full report.
-    /// Same failures as `run`.
-    /// The run id in the report works with `resume`.
+    ///
+    /// The run id in the report works with [`resume`](Self::resume).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run`](Self::run).
     pub async fn run_with(&self, input: impl Into<String>) -> Result<GraphReport, KitError> {
         let input = input.into();
         self.traced(None, self.run_untraced(input), GraphReport::run_id)
@@ -682,16 +742,26 @@ impl BuiltGraph {
         let graph = self.clone();
         detached(claim, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+            graph
+                .finish(&graph.inner.io, &mut run, store.as_ref(), &stop)
+                .await
         })
         .await
     }
 
     /// Continues graph run `run_id` from its latest checkpoint and returns
-    /// the last node's output; a finished run returns it again. Needs
-    /// durable storage and a run this same workflow started. Limits become
-    /// the stricter of the run's and this graph's. Waits while another
-    /// call in this process steps the run.
+    /// the last node's output; a finished run returns it again.
+    ///
+    /// Limits become the stricter of the run's and this graph's. Waits
+    /// while another call in this process steps the run.
+    ///
+    /// # Errors
+    ///
+    /// - [`KitError::Config`] when the graph has in-memory checkpoints,
+    ///   when no checkpoint exists for `run_id`, or when a different
+    ///   workflow started the run.
+    /// - [`KitError::Store`] when the checkpoint cannot be read.
+    /// - Otherwise as [`run`](Self::run).
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -726,22 +796,22 @@ impl BuiltGraph {
         let store = store.clone();
         let report = detached(claim, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+            graph
+                .finish(&graph.inner.io, &mut run, store.as_ref(), &stop)
+                .await
         })
         .await?;
         Ok(report.output)
     }
 
-    /// Returns the validated workflow this graph runs.
-    /// Built from the builder by `Workflow::parse`.
-    /// Read only.
+    /// Returns the validated workflow this graph runs, built from the
+    /// builder by [`Workflow::parse`].
     pub fn workflow(&self) -> &Workflow {
         &self.inner.workflow
     }
 
-    /// Returns the laws checked at `build`.
-    /// 0.2 stores them; runs do not prove them yet.
-    /// Read only.
+    /// Returns the laws checked at [`Graph::build`].
+    /// Runs do not prove them yet.
     pub fn laws(&self) -> &Laws {
         &self.inner.laws
     }
@@ -784,10 +854,10 @@ impl BuiltGraph {
                     return Err(KitError::Paused {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 GraphOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()));
                 }
                 GraphOutcome::Done(state) => {
                     let output = state
@@ -876,11 +946,7 @@ fn step_name(id: &str) -> String {
 }
 
 fn feeder(order: &[String], i: usize) -> &str {
-    if i == 0 {
-        INPUT
-    } else {
-        &order[i - 1]
-    }
+    if i == 0 { INPUT } else { &order[i - 1] }
 }
 
 fn input_state(text: &str) -> Map<String, Value> {

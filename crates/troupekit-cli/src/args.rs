@@ -9,7 +9,8 @@ pub const USAGE: &str = "usage: troupekit ingest <dir> [--db FILE] [--index NAME
 
 /// Usage line of `troupekit trace`, printed after `USAGE` for a bad call.
 /// `--html` without a value writes `<file>.html` next to the trace.
-pub const TRACE_USAGE: &str = "usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]";
+pub const TRACE_USAGE: &str =
+    "usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]";
 
 const MAX_DIMS: usize = 65_536;
 const MAX_TOKENS: usize = 1_000_000;
@@ -66,7 +67,9 @@ pub struct IngestArgs {
 fn number(flag: &str, value: &str, max: usize) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(n) if n <= max => Ok(n),
-        _ => Err(format!("{flag} needs a whole number up to {max}, got {value:?}")),
+        _ => Err(format!(
+            "{flag} needs a whole number up to {max}, got {value:?}"
+        )),
     }
 }
 
@@ -79,14 +82,18 @@ fn embedder(value: &str) -> Result<EmbedderChoice, String> {
         return Ok(EmbedderChoice::Hashing(d));
     }
     match value.split_once('/') {
-        Some((v, m)) if !v.is_empty() && !m.is_empty() => Ok(EmbedderChoice::Catalog(value.to_owned())),
-        _ => Err(format!("--embedder must be vendor/model or hashing:<dims>, got {value:?}")),
+        Some((v, m)) if !v.is_empty() && !m.is_empty() => {
+            Ok(EmbedderChoice::Catalog(value.to_owned()))
+        }
+        _ => Err(format!(
+            "--embedder must be vendor/model or hashing:<dims>, got {value:?}"
+        )),
     }
 }
 
-/// Parses the arguments after the program name.
-/// Input: e.g. `["ingest", "docs", "--embedder", "hashing:256"]`.
-/// Output: the call with defaults, or a message for exit code 2.
+/// Parses the arguments after the program name, such as
+/// `["ingest", "docs", "--embedder", "hashing:256"]`, into the call with
+/// defaults, or a message for exit code 2.
 pub fn parse(args: &[String]) -> Result<IngestArgs, String> {
     let mut it = args.iter();
     match it.next().map(String::as_str) {
@@ -136,7 +143,9 @@ pub fn parse(args: &[String]) -> Result<IngestArgs, String> {
                 }
                 chunk_tokens.replace(n).is_some()
             }
-            "--overlap-tokens" => overlap_tokens.replace(number(arg, value, MAX_TOKENS)?).is_some(),
+            "--overlap-tokens" => overlap_tokens
+                .replace(number(arg, value, MAX_TOKENS)?)
+                .is_some(),
             "--max-remove-share" => {
                 let percent = u8::try_from(number(arg, value, 100)?).expect("at most 100");
                 max_remove_share.replace(percent).is_some()
@@ -201,9 +210,9 @@ pub enum Command {
     Trace(TraceArgs),
 }
 
-/// Parses the arguments after the program name into a command.
-/// Input: e.g. `["trace", "run.jsonl", "--html"]`. Output: the command,
-/// or a message for exit code 2. Anything but `trace` goes to `parse`.
+/// Parses the arguments after the program name, such as
+/// `["trace", "run.jsonl", "--html"]`, into a command, or a message for
+/// exit code 2. Anything but `trace` goes to `parse`.
 pub fn command(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         Some("trace") => trace(&args[1..]).map(Command::Trace),
@@ -227,7 +236,7 @@ fn categories(value: &str) -> Result<TraceSet, String> {
 /// Reports whether an input operand follows `from`: an argument that is
 /// not a flag and not the value of `--only`. Lets `--html` know whether
 /// the next path is its output or the input file.
-/// Input: the trace arguments and a start index. Output: true when one does.
+/// Scans the trace arguments from index `from`.
 fn operand_after(args: &[String], from: usize) -> bool {
     let mut i = from;
     while i < args.len() {
@@ -251,7 +260,10 @@ fn trace(args: &[String]) -> Result<TraceArgs, String> {
         i += 1;
         let repeated = match arg {
             "--html" => {
-                let out = args.get(i).filter(|next| !next.starts_with("--")).map(PathBuf::from);
+                let out = args
+                    .get(i)
+                    .filter(|next| !next.starts_with("--"))
+                    .map(PathBuf::from);
                 let takes_value = out.is_some() && (file.is_some() || operand_after(args, i + 1));
                 if takes_value {
                     i += 1;
@@ -275,7 +287,12 @@ fn trace(args: &[String]) -> Result<TraceArgs, String> {
     }
     let file: PathBuf = file.ok_or("missing <file>")?;
     let html = html.map(|out| out.unwrap_or_else(|| file.with_extension("html")));
-    Ok(TraceArgs { file, html, only: only.unwrap_or(TraceSet::all()), color })
+    Ok(TraceArgs {
+        file,
+        html,
+        only: only.unwrap_or(TraceSet::all()),
+        color,
+    })
 }
 
 #[cfg(test)]
@@ -308,13 +325,43 @@ mod tests {
             }
         );
         let a = parse(&args(&[
-            "ingest", "--db", "x.db", "--index", "kb", "--scope", "s", "--embedder", "openai/text-embedding-3-small", "--catalog", "c.toml", "--key-env", "MY_KEY", "--chunk-tokens", "300", "--overlap-tokens", "0", "--kind", "hnsw", "--quant", "i8", "--max-remove-share", "80", "--allow-remove-all", "folder",
+            "ingest",
+            "--db",
+            "x.db",
+            "--index",
+            "kb",
+            "--scope",
+            "s",
+            "--embedder",
+            "openai/text-embedding-3-small",
+            "--catalog",
+            "c.toml",
+            "--key-env",
+            "MY_KEY",
+            "--chunk-tokens",
+            "300",
+            "--overlap-tokens",
+            "0",
+            "--kind",
+            "hnsw",
+            "--quant",
+            "i8",
+            "--max-remove-share",
+            "80",
+            "--allow-remove-all",
+            "folder",
         ]))
         .unwrap();
         assert_eq!(a.dir, PathBuf::from("folder"));
         assert_eq!(a.db, PathBuf::from("x.db"));
-        assert_eq!((a.index.as_str(), a.scope.as_str(), a.key_env.as_str()), ("kb", "s", "MY_KEY"));
-        assert_eq!(a.embedder, EmbedderChoice::Catalog("openai/text-embedding-3-small".into()));
+        assert_eq!(
+            (a.index.as_str(), a.scope.as_str(), a.key_env.as_str()),
+            ("kb", "s", "MY_KEY")
+        );
+        assert_eq!(
+            a.embedder,
+            EmbedderChoice::Catalog("openai/text-embedding-3-small".into())
+        );
         assert_eq!(a.catalog, Some(PathBuf::from("c.toml")));
         assert_eq!((a.chunk_tokens, a.overlap_tokens), (Some(300), Some(0)));
         assert_eq!((a.kind, a.quant), (Kind::Hnsw, Quant::I8));
@@ -335,17 +382,74 @@ mod tests {
             vec!["ingest", "d", "--embedder", "hashing:65537"],
             vec!["ingest", "d", "--embedder", "hashing:x"],
             vec!["ingest", "d", "--embedder", "nomodel"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--chunk-tokens", "0"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--chunk-tokens", "-5"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--overlap-tokens", "1.5"],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--chunk-tokens",
+                "0",
+            ],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--chunk-tokens",
+                "-5",
+            ],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--overlap-tokens",
+                "1.5",
+            ],
             vec!["ingest", "d", "--embedder", "hashing:8", "--kind", "flat"],
             vec!["ingest", "d", "--embedder", "hashing:8", "--quant", "f64"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--db", "a", "--db", "b"],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--db",
+                "a",
+                "--db",
+                "b",
+            ],
             vec!["ingest", "d", "--embedder", "hashing:8", "--key-env", ""],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--max-remove-share", "101"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--max-remove-share", "-1"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--max-remove-share"],
-            vec!["ingest", "d", "--embedder", "hashing:8", "--allow-remove-all", "--allow-remove-all"],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--max-remove-share",
+                "101",
+            ],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--max-remove-share",
+                "-1",
+            ],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--max-remove-share",
+            ],
+            vec![
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                "--allow-remove-all",
+                "--allow-remove-all",
+            ],
         ] {
             assert!(parse(&args(&bad)).is_err(), "{bad:?}");
         }
@@ -360,7 +464,10 @@ mod tests {
         assert_eq!((a.chunk_tokens, a.overlap_tokens), (None, None));
         assert_eq!(a.db, PathBuf::from("./troupekit.db"));
         assert_eq!((a.max_remove_share, a.allow_remove_all), (None, false));
-        assert!(parse(&args(&["ingest", "d"])).is_err(), "no default embedder: a run must name one");
+        assert!(
+            parse(&args(&["ingest", "d"])).is_err(),
+            "no default embedder: a run must name one"
+        );
     }
 
     #[test]
@@ -371,33 +478,76 @@ mod tests {
         assert!(command(&args(&["trace", "a.jsonl", "--colour"])).is_err());
         let only = TraceSet::none().with(Trace::Tools).with(Trace::Laws);
         assert_eq!(
-            command(&args(&["trace", "t.jsonl", "--only", "tools,laws", "--no-color"])).unwrap(),
-            Command::Trace(TraceArgs { file: "t.jsonl".into(), html: None, only, color: false })
+            command(&args(&[
+                "trace",
+                "t.jsonl",
+                "--only",
+                "tools,laws",
+                "--no-color"
+            ]))
+            .unwrap(),
+            Command::Trace(TraceArgs {
+                file: "t.jsonl".into(),
+                html: None,
+                only,
+                color: false
+            })
         );
         let html = command(&args(&["trace", "dir/t.jsonl", "--html"])).unwrap();
         assert_eq!(
             html,
-            Command::Trace(TraceArgs { file: "dir/t.jsonl".into(), html: Some("dir/t.html".into()), only: TraceSet::all(), color: true })
+            Command::Trace(TraceArgs {
+                file: "dir/t.jsonl".into(),
+                html: Some("dir/t.html".into()),
+                only: TraceSet::all(),
+                color: true
+            })
         );
         for list in [
             &["trace", "--html", "run.jsonl", "--no-color"][..],
             &["trace", "--html", "run.jsonl", "--only", "tools"][..],
         ] {
-            let Command::Trace(t) = command(&args(list)).unwrap() else { panic!("{list:?}") };
-            assert_eq!((t.file, t.html), ("run.jsonl".into(), Some("run.html".into())), "{list:?}");
+            let Command::Trace(t) = command(&args(list)).unwrap() else {
+                panic!("{list:?}")
+            };
+            assert_eq!(
+                (t.file, t.html),
+                ("run.jsonl".into(), Some("run.html".into())),
+                "{list:?}"
+            );
         }
-        let Command::Trace(named) = command(&args(&["trace", "--html", "o.html", "--no-color", "run.jsonl"])).unwrap() else {
+        let Command::Trace(named) = command(&args(&[
+            "trace",
+            "--html",
+            "o.html",
+            "--no-color",
+            "run.jsonl",
+        ]))
+        .unwrap() else {
             panic!("trace")
         };
-        assert_eq!((named.file, named.html), ("run.jsonl".into(), Some("o.html".into())));
+        assert_eq!(
+            (named.file, named.html),
+            ("run.jsonl".into(), Some("o.html".into()))
+        );
         let ingest = command(&args(&["ingest", "d", "--embedder", "hashing:8"])).unwrap();
-        assert_eq!(ingest, Command::Ingest(parse(&args(&["ingest", "d", "--embedder", "hashing:8"])).unwrap()));
+        assert_eq!(
+            ingest,
+            Command::Ingest(parse(&args(&["ingest", "d", "--embedder", "hashing:8"])).unwrap())
+        );
     }
 
     #[test]
     fn key_flag_does_not_exist() {
         for flag in ["--key", "--api-key", "--token"] {
-            let r = parse(&args(&["ingest", "d", "--embedder", "hashing:8", flag, "sk-abc"]));
+            let r = parse(&args(&[
+                "ingest",
+                "d",
+                "--embedder",
+                "hashing:8",
+                flag,
+                "sk-abc",
+            ]));
             let err = r.unwrap_err();
             assert!(err.contains("unknown flag"), "{err}");
             assert!(!err.contains("sk-abc"), "{err}");

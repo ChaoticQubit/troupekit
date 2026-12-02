@@ -1,7 +1,7 @@
 use crate::common::*;
 use std::sync::Arc;
 use std::time::Duration;
-use troupekit::{tool, Agent, Graph, Progress, Storage};
+use troupekit::{Agent, Graph, Progress, Storage, tool};
 use troupekit_agent::VecSink;
 use troupekit_core::event::EventBody;
 use troupekit_core::inmem::InMemCheckpoints;
@@ -44,9 +44,11 @@ async fn graph_events_reach_sink() {
         .filter(|e| matches!(e.body, EventBody::TextDelta { .. }))
         .count();
     assert!(deltas >= 1, "{events:?}");
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.body, EventBody::RunFinished { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::RunFinished { .. }))
+    );
 }
 
 #[tokio::test]
@@ -202,9 +204,11 @@ async fn full_buffer_drops_deltas_not_lifecycle() {
         events.last().unwrap().body,
         EventBody::RunFinished { .. }
     ));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.body, EventBody::RunStarted { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::RunStarted { .. }))
+    );
 }
 
 #[tokio::test]
@@ -301,9 +305,11 @@ async fn graph_stream_yields_node_events_then_finished() {
         matches!(&first.body, EventBody::RunStarted { workflow } if workflow == "pipeline"),
         "{events:?}"
     );
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.body, EventBody::TextDelta { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::TextDelta { .. }))
+    );
     let last = events.last().unwrap();
     assert_eq!(last.run_id, run_id);
     assert!(
@@ -586,7 +592,10 @@ async fn a_dropped_run_future_bills_its_call_and_stops() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(billed, 10, "the call in flight is billed after its caller left");
+    assert_eq!(
+        billed, 10,
+        "the call in flight is billed after its caller left"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(gated.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
