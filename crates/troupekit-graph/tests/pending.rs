@@ -1863,28 +1863,34 @@ async fn a_settle_only_step_never_records_what_a_kept_agent_recorded() {
     );
     assert!(!run.owes());
 }
-/// A model that asks for tool `t` on its first two calls and answers on
-/// the third. Call `n`, counted from 0, reports `grow * n` more output
-/// tokens than the first, so with `grow` 0 every call costs the same.
-fn two_call_model(grow: u64) -> Arc<FnModel> {
+/// A model whose first call pauses its turn, so the agent's next step is
+/// a model call again, whose second call asks for tool `t` and whose third
+/// answers. Call `n` is the request's count of assistant messages and
+/// reports `grow * n` more output tokens than the first.
+fn paused_then_tool_model(grow: u64) -> Arc<FnModel> {
     use troupekit_core::message::{ContentPart, Message, Role};
     Arc::new(FnModel::new("fake/m", move |req| {
-        let answered = req
+        let n = req
             .messages
             .iter()
-            .flat_map(|m| &m.parts)
-            .filter(|p| matches!(p, ContentPart::ToolResult { .. }))
+            .filter(|m| m.role == Role::Assistant)
             .count();
         let usage = troupekit_core::event::Usage {
             input_tokens: 10,
-            output_tokens: 5 + grow * answered as u64,
+            output_tokens: 5 + grow * n as u64,
             cost_usd_micros: 0,
             ..troupekit_core::event::Usage::default()
         };
-        let (parts, stop) = match answered {
-            0 | 1 => (
+        let (parts, stop) = match n {
+            0 => (
+                vec![ContentPart::Text {
+                    text: "Searching.".into(),
+                }],
+                troupekit_providers::StopReason::PauseTurn,
+            ),
+            1 => (
                 vec![ContentPart::ToolCall {
-                    id: format!("c{answered}"),
+                    id: "c1".into(),
                     name: "t".into(),
                     arguments: json!({}),
                 }],
@@ -1908,17 +1914,17 @@ fn two_call_model(grow: u64) -> Arc<FnModel> {
     }))
 }
 
-/// An agent whose step N cost X is refused, and whose cut step N+1
-/// records X and has its own cost Y refused, keeps a write that owes Y.
-/// The stopped run's settle-only steps record Y, never X again, survive
-/// two down-ledger tries, and the retry applies the kept run: every model
-/// call is recorded once.
+/// An agent whose paused-turn step N cost X is refused, and whose cut
+/// step N+1 records X and makes a call whose cost Y is refused, keeps a
+/// write that owes Y. The stopped run's settle-only steps record Y, never
+/// X again, survive two down-ledger tries, and the retry applies the kept
+/// run: every model call is recorded once.
 #[tokio::test]
 async fn a_kept_agent_write_that_owes_its_own_cost_is_settled_once() {
     use troupekit_core::store::UsageLedger;
     let (store, gates) = (Store::default(), GatedTool::new());
     let ledger = Arc::new(Downable::default());
-    let model = two_call_model(0);
+    let model = paused_then_tool_model(0);
     let mut tools = ToolRegistry::new();
     for name in ["s", "a", "b", "t"] {
         tools
@@ -2041,10 +2047,10 @@ async fn a_kept_agent_write_that_owes_its_own_cost_is_settled_once() {
         "each of the three calls is recorded once"
     );
 }
-/// Runs `OWING_FAN` with `model` until the cut step: step 2's agent cost
-/// X is refused, step 3 records X and has its own cost Y refused, keeps
-/// `g`'s write and crashes while `bn` and `dn` wait. Output: the store,
-/// the gates, the ledger, the io and the run id.
+/// Runs `OWING_FAN` with a model whose first call pauses its turn until
+/// the cut step: step 2's agent cost X is refused, step 3 records X and
+/// has its own call's cost Y refused, keeps `g`'s write and crashes while
+/// `bn` and `dn` wait. Output: the store, gates, ledger, io and run id.
 async fn crash_after_owing_kept_agent(
     model: Arc<FnModel>,
 ) -> (Store, GatedTool, Arc<Downable>, SimpleGraphIo, RunId) {
@@ -2126,7 +2132,7 @@ async fn crash_after_owing_kept_agent(
 #[tokio::test]
 async fn dropping_a_kept_agent_write_keeps_its_debt_and_never_records_the_restored_debt_again() {
     use troupekit_core::store::UsageLedger;
-    let model = two_call_model(1_000);
+    let model = paused_then_tool_model(1_000);
     let (store, gates, ledger, io, id) = crash_after_owing_kept_agent(model.clone()).await;
     let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
     assert!(dropped.contains(&"g".to_string()), "{dropped:?}");

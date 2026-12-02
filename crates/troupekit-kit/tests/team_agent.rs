@@ -821,6 +821,12 @@ const PAID: troupekit_providers::Price = troupekit_providers::Price {
     cache_write_usd_micros_per_mtok: None,
 };
 
+/// The cap of the managed-member rows. At `PAID` a manager call is bound
+/// at 10_240 plus twice its request bytes (1024 overhead tokens and the
+/// bytes in at twice the input rate, 4096 tokens out), under this cap up
+/// to 2_870 bytes; a member's 8192 output tokens alone bound it at 16_384.
+const MANAGED_CAP: u64 = 16_000;
+
 #[tokio::test]
 async fn team_members_stay_within_the_leader_run_cap() {
     let tech = Arc::new(AtomicUsize::new(0));
@@ -831,7 +837,7 @@ async fn team_members_stay_within_the_leader_run_cap() {
     let built = team_agent("manager", counted_manager(manager.clone()))
         .price(PAID)
         .limits(Limits {
-            run: Some(12_000),
+            run: Some(MANAGED_CAP),
             ..Limits::default()
         })
         .manages([member])
@@ -854,7 +860,7 @@ async fn team_members_stay_within_the_leader_run_cap() {
         "the member estimate is above what the manager has left"
     );
     assert!(out.text().contains("paused"), "{}", out.text());
-    assert!(out.usage().cost_usd_micros <= 12_000);
+    assert!(out.usage().cost_usd_micros <= MANAGED_CAP);
 }
 
 #[tokio::test]
@@ -924,7 +930,7 @@ async fn a_managed_member_stays_within_the_manager_user_cap() {
     let manager = Arc::new(AtomicUsize::new(0));
     let built = team_agent("manager", counted_manager(manager.clone()))
         .price(PAID)
-        .limits(user_cap(12_000))
+        .limits(user_cap(MANAGED_CAP))
         .manages([costly_member(tech.clone())])
         .build()
         .await
@@ -945,7 +951,7 @@ async fn a_managed_member_stays_within_the_manager_user_cap() {
         "the member estimate is above what the user has left"
     );
     assert!(out.text().contains("paused"), "{}", out.text());
-    assert!(out.usage().cost_usd_micros <= 12_000);
+    assert!(out.usage().cost_usd_micros <= MANAGED_CAP);
 }
 
 #[tokio::test]
