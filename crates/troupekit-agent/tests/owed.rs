@@ -654,3 +654,80 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
         "a handed hold was released: {released:?}"
     );
 }
+
+/// Returns a delegate tool named `name` around a member on `ledger` whose
+/// one reply costs 20 micros and whose worst case is above 20,000, so it
+/// fits a 30,000 user cap alone but not next to another member's hold.
+fn big_member(name: &str, ledger: Arc<FailsOnce>, model: Arc<FakeModel>) -> Arc<AgentTool> {
+    let text = "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+                instructions = 'Answer it.'\nmodel = 'fake/m'\nmax_tokens = 10000\n";
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    io.ledger = ledger;
+    let persona = Persona::parse("test/big.toml", text).unwrap();
+    Arc::new(AgentTool::new(name, "Asks a helper.", persona, Arc::new(io), DelegateSettings::default()).unwrap())
+}
+
+/// Two members run in one caller turn on a ledger without store holds,
+/// under the caller's 30,000 user cap. A's record is refused, so A hands
+/// its debt over; B starts only after A returned and before the caller
+/// records. A's in-process room must stay held until the caller records,
+/// so B, whose worst case fits only alone, pauses with no model call.
+#[tokio::test]
+async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs() {
+    let ledger = FailsOnce::new(2);
+    let a_model = FakeModel::new(vec![text("member answer")]);
+    let b_model = FakeModel::new(vec![text("member answer")]);
+    let a = big_member("inner_a", ledger.clone(), a_model.clone());
+    let b = big_member("inner_b", ledger.clone(), b_model.clone());
+    let a_done = Arc::new(tokio::sync::Notify::new());
+    let mut s = setup(vec![calls(&[("c1", "a"), ("c2", "b")]), text("done")], PRICE);
+    s.io.ledger = ledger.clone();
+    let signal = a_done.clone();
+    s.io.tools
+        .register(Arc::new(typed_tool("a", "member a", move |_: Q, ctx: ToolContext| {
+            let (a, signal) = (a.clone(), signal.clone());
+            async move {
+                let out = troupekit_tools::Tool::call(a.as_ref(), json!({"task": "Go"}), &ctx).await;
+                signal.notify_one();
+                out
+            }
+        })))
+        .unwrap();
+    s.io.tools
+        .register(Arc::new(typed_tool("b", "member b", move |_: Q, ctx: ToolContext| {
+            let (b, wait) = (b.clone(), a_done.clone());
+            async move {
+                wait.notified().await;
+                troupekit_tools::Tool::call(b.as_ref(), json!({"task": "Go"}), &ctx).await
+            }
+        })))
+        .unwrap();
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user:1".into(),
+            max_usd_micros: 30_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(
+        &persona("tools = ['a', 'b']"),
+        vec![Message::text(Role::User, "Go")],
+        limits,
+        &s.io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.step(&s.io).await, troupekit_agent::StepOutcome::Continue);
+    assert_eq!(a_model.seen().len(), 1, "member A ran");
+    assert!(
+        b_model.seen().is_empty(),
+        "member B was admitted into room A's handed debt still needs"
+    );
+    assert!(!run.owes(), "the caller recorded A's handed debt");
+    step_to_end(&mut run, &s.io).await;
+    assert_eq!(
+        ledger.cost("user:1"),
+        run.usage().cost_usd_micros,
+        "A's handed debt was not counted exactly once"
+    );
+}

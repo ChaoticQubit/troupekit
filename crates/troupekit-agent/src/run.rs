@@ -521,6 +521,31 @@ impl AgentRun {
         }
     }
 
+    /// Moves out the in-process room this run's kept holds take under
+    /// `keys`, for a caller that takes the keys' debt over and must keep it
+    /// held until it records. Store holds travel by id instead.
+    /// Output: the moved holds.
+    pub(crate) fn hand_room(&mut self, keys: &[String]) -> Vec<budget::Reservation> {
+        let room: Vec<budget::Reservation> = self
+            .kept
+            .0
+            .iter_mut()
+            .filter_map(|r| r.split_off(keys))
+            .collect();
+        assert!(room.iter().all(|r| r.stored().is_none()));
+        room
+    }
+
+    /// Takes the room a tool call handed over with its debt into this
+    /// run's kept holds, so `settle` frees it only after recording.
+    /// Input: the output's room. Output: none.
+    fn take_room(&mut self, room: Option<&troupekit_tools::HeldRoom>) {
+        let handed = room.and_then(|r| r.0.downcast_ref::<budget::HandedRoom>());
+        if let Some(handed) = handed {
+            self.kept.0.extend(handed.take());
+        }
+    }
+
     /// Hands the store holds of the debt in `handed` over with it: this run
     /// forgets each one without ending it, so the hold keeps the debt's
     /// room until whoever records a key ends it there with `record_held`,
@@ -1151,6 +1176,7 @@ impl AgentRun {
             let spent = unrecorded.filter(|_| out.usage != Usage::default());
             self.unrecorded
                 .extend(spent.map(|k| (k.clone(), out.usage, None)));
+            self.take_room(out.room.as_ref());
             self.take_over(&out.owed, &keys);
         }
         if let Err(e) = self.settle(io).await {

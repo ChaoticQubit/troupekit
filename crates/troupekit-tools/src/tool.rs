@@ -86,7 +86,31 @@ pub struct ToolOutput {
     pub usage: Usage,
     pub recorded_keys: Vec<String>,
     pub owed: Vec<(String, Usage, Option<u64>)>,
+    #[doc(hidden)]
+    pub room: Option<HeldRoom>,
 }
+
+/// Budget room a member run hands its caller with the debt in `owed`, so
+/// the caller's in-process caps still count that debt until the caller
+/// records it. Opaque here: only the agent crate fills and reads it.
+/// Clones share one handle, and the room is freed when the last drops.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct HeldRoom(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for HeldRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldRoom")
+    }
+}
+
+impl PartialEq for HeldRoom {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HeldRoom {}
 
 impl ToolOutput {
     /// Builds a successful output holding `content`.
@@ -98,6 +122,7 @@ impl ToolOutput {
             usage: Usage::default(),
             recorded_keys: Vec::new(),
             owed: Vec::new(),
+            room: None,
         }
     }
 
@@ -110,6 +135,7 @@ impl ToolOutput {
             usage: Usage::default(),
             recorded_keys: Vec::new(),
             owed: Vec::new(),
+            room: None,
         }
     }
 
@@ -136,6 +162,15 @@ impl ToolOutput {
     /// counted once and never dropped, and never releases that hold.
     pub fn with_owed(mut self, owed: Vec<(String, Usage, Option<u64>)>) -> Self {
         self.owed = owed;
+        self
+    }
+
+    /// Attaches the budget room a member hands over with `owed`, which
+    /// the calling run holds until it records that debt.
+    /// Returns the output.
+    #[doc(hidden)]
+    pub fn with_room(mut self, room: HeldRoom) -> Self {
+        self.room = Some(room);
         self
     }
 
