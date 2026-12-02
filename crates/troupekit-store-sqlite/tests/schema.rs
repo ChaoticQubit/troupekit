@@ -148,12 +148,52 @@ async fn v1_file_migrates_to_v3_and_keeps_rows() {
         "chunk_fts",
         "index_page",
         "ingest_source",
+        "usage_op",
     ] {
         assert!(
             tables.iter().any(|t| t == table),
             "{table} missing: {tables:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_version_3_file_gets_usage_op_and_stays_version_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE IF EXISTS usage_op")
+        .unwrap();
+    assert!(!table_names(&path).iter().any(|t| t == "usage_op"));
+    drop(SqliteStore::open(&path).await.unwrap());
+    assert!(table_names(&path).iter().any(|t| t == "usage_op"));
+    assert_eq!(pragma_i64(&path, "user_version"), 3);
+    let index: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'usage_op_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1);
+}
+
+#[tokio::test]
+async fn a_newer_file_is_refused_before_usage_op_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer-op.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS usage_op").unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+    }
+    assert!(SqliteStore::open(&path).await.is_err());
+    assert!(!table_names(&path).iter().any(|t| t == "usage_op"));
+    assert_eq!(pragma_i64(&path, "user_version"), 9);
 }
 
 #[tokio::test]
@@ -241,6 +281,7 @@ async fn file_reopens_at_the_same_version() {
             "sqlite_sequence",
             "usage_hold",
             "usage_hold_key",
+            "usage_op",
             "usage_total",
             "vector_index"
         ]

@@ -553,7 +553,7 @@ async fn hostile_names_are_stored_as_plain_data() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 19);
+    assert_eq!(tables, 20);
 }
 
 fn nested(depth: usize) -> serde_json::Value {
@@ -1112,4 +1112,59 @@ async fn hold_ms_of_zero_is_refused() {
     let t = temp();
     let err = SqliteStore::builder(&t.path).hold_ms(0).open().await.unwrap_err();
     assert!(err.to_string().contains("hold_ms"), "{err}");
+}
+
+#[tokio::test]
+async fn record_once_adds_each_op_and_key_once() {
+    let t = temp();
+    let store = t.open().await;
+    store
+        .record_once("user:1", paid(10), "r@0#0")
+        .await
+        .unwrap();
+    store
+        .record_once("user:1", paid(10), "r@0#0")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.period_total("user:1").await.unwrap(),
+        10,
+        "a repeated op and key added again"
+    );
+    store
+        .record_once("team:1", paid(10), "r@0#0")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.period_total("team:1").await.unwrap(),
+        10,
+        "the same op under another key is its own record"
+    );
+    store.record_once("user:1", paid(7), "r@0#1").await.unwrap();
+    assert_eq!(store.period_total("user:1").await.unwrap(), 17);
+}
+
+#[tokio::test]
+async fn record_once_keeps_an_op_for_the_longer_of_30_days_and_the_hold() {
+    const DAY_MS: i64 = 86_400_000;
+    let t = temp();
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let store = t
+        .with(|b| b.clock(clock.clone()).hold_ms(40 * DAY_MS as u64))
+        .await;
+    store.record_once("user:4", paid(5), "r@1#0").await.unwrap();
+    clock.advance(40 * DAY_MS);
+    store.record_once("user:4", paid(5), "r@1#0").await.unwrap();
+    assert_eq!(
+        store.period_total("user:4").await.unwrap(),
+        5,
+        "an op within the hold length was forgotten"
+    );
+    clock.advance(1);
+    store.record_once("user:4", paid(5), "r@1#0").await.unwrap();
+    assert_eq!(
+        store.period_total("user:4").await.unwrap(),
+        10,
+        "an op past the horizon was kept"
+    );
 }

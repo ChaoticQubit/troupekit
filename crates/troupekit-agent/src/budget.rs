@@ -648,6 +648,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn in_memory_record_once_adds_each_op_and_key_once() {
+        let ledger = InMemoryLedger::default();
+        let paid = Usage {
+            cost_usd_micros: 10,
+            ..Usage::default()
+        };
+        ledger.record_once("user:1", paid, "r@0#0").await.unwrap();
+        ledger.record_once("user:1", paid, "r@0#0").await.unwrap();
+        assert_eq!(
+            ledger.period_total("user:1").await.unwrap(),
+            10,
+            "a repeated op and key added again"
+        );
+        ledger.record_once("team:1", paid, "r@0#0").await.unwrap();
+        assert_eq!(ledger.period_total("team:1").await.unwrap(), 10);
+        ledger.record_once("user:1", paid, "r@0#1").await.unwrap();
+        assert_eq!(ledger.period_total("user:1").await.unwrap(), 20);
+    }
+
     fn capped(key: &str, max_usd_micros: u64) -> Limits {
         Limits {
             scope: Some(PeriodLimit {
