@@ -44,6 +44,11 @@ const MARKER_LOG: &str = "troupekit:shard";
 /// The prefix of the log holding the tenant of one run.
 const TENANT_LOG: &str = "troupekit:tenant:";
 
+/// The owner a run's first untenanted write claims in its tenant log under
+/// `Router::Directory`: the default shard. It holds `:`, which no tenant id
+/// does, so it never names a tenant, and `assign` finding it refuses.
+const DEFAULT_OWNER: &str = ":default";
+
 /// The prefix that routes a log name or blob path to a tenant's shard.
 const TENANT_PREFIX: &str = "tenant:";
 
@@ -519,6 +524,11 @@ impl Sharded {
         let log = format!("{TENANT_LOG}{run_id}");
         if let Some(found) = write_once(home.memory.as_ref(), &log, tenant).await? {
             assert_ne!(found, tenant, "write_once returns only another value");
+            if found == DEFAULT_OWNER {
+                return Err(CoreError::Store(format!(
+                    "run {run_id} already has data on the default shard; assign a tenant before the first save"
+                )));
+            }
             return Err(CoreError::Store(format!(
                 "run {run_id} is not a run of tenant `{tenant}`"
             )));
@@ -537,9 +547,19 @@ impl Sharded {
     }
 
     /// The tenant run `run_id` was assigned to, or `None` when it has
-    /// none or the router is `Hash`. A found tenant is cached; a miss is
-    /// read again next time.
+    /// none, its first write claimed the default shard, or the router is
+    /// `Hash`. Output: that, or the store's error.
     pub(crate) async fn tenant_of(&self, run_id: RunId) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .owner_of(run_id)
+            .await?
+            .filter(|owner| owner != DEFAULT_OWNER))
+    }
+
+    /// The owner in run `run_id`'s tenant log: a tenant, `DEFAULT_OWNER`,
+    /// or `None` when nothing claimed it or the router is `Hash`. A found
+    /// owner is cached; a miss is read again next time.
+    async fn owner_of(&self, run_id: RunId) -> Result<Option<String>, CoreError> {
         let Route::Directory { default, .. } = &self.inner.route else {
             return Ok(None);
         };
@@ -574,20 +594,70 @@ impl Sharded {
             .ok_or_else(|| CoreError::Store(format!("tenant `{tenant}` is not in the directory")))
     }
 
-    /// The shard index of run `run_id`. A run with no tenant goes to the
-    /// default shard, or is refused by a strict directory; the miss is not
+    /// The shard index of owner `owner` of run `run_id`: the default
+    /// shard for `DEFAULT_OWNER`, else the tenant's. Output: the index, or
+    /// `CoreError::Store` for a tenant not in the directory.
+    fn owner_index(&self, run_id: RunId, owner: &str) -> Result<usize, CoreError> {
+        match &self.inner.route {
+            Route::Directory { default, .. } if owner == DEFAULT_OWNER => Ok(*default),
+            _ => self.tenant_index(owner).map_err(|_| {
+                CoreError::Store(format!(
+                    "run {run_id} belongs to tenant `{owner}`, which is not in the directory"
+                ))
+            }),
+        }
+    }
+
+    /// The shard index of run `run_id` for a write. Under a non-strict
+    /// `Router::Directory` a run with no owner claims `DEFAULT_OWNER` in
+    /// one length-0 append, so a racing `assign` either wins first and the
+    /// write follows its tenant, or finds the claim and refuses. Every
+    /// other case routes as `route_run`. Output: the index, or the error.
+    async fn claim_run(&self, run_id: RunId) -> Result<usize, CoreError> {
+        let Route::Directory {
+            default,
+            strict: false,
+            ..
+        } = &self.inner.route
+        else {
+            return self.route_run(run_id).await;
+        };
+        if let Some(owner) = self.owner_of(run_id).await? {
+            return self.owner_index(run_id, &owner);
+        }
+        let owner = self.take_owner(run_id, DEFAULT_OWNER).await?;
+        let index = self.owner_index(run_id, &owner)?;
+        assert!(owner != DEFAULT_OWNER || index == *default);
+        Ok(index)
+    }
+
+    /// Writes `owner` as run `run_id`'s owner once on the default shard
+    /// and caches the owner that holds. Output: `owner` when the append
+    /// won or matched, else the owner found, or the store's error.
+    async fn take_owner(&self, run_id: RunId, owner: &str) -> Result<String, CoreError> {
+        let Route::Directory { default, .. } = &self.inner.route else {
+            unreachable!("only a directory keeps owners");
+        };
+        let log = format!("{TENANT_LOG}{run_id}");
+        let home = self.shard(*default).await?;
+        let held = write_once(home.memory.as_ref(), &log, owner)
+            .await?
+            .unwrap_or_else(|| owner.to_string());
+        self.remember(run_id, &held);
+        Ok(held)
+    }
+
+    /// The shard index of run `run_id`. A run with no tenant, or whose
+    /// first write claimed the default shard, goes to the default shard;
+    /// one with no owner is refused by a strict directory; the miss is not
     /// cached, so a later `assign` takes effect.
     async fn route_run(&self, run_id: RunId) -> Result<usize, CoreError> {
         let index = match &self.inner.route {
             Route::Hash => hash_index(run_id.to_string().as_bytes(), self.n()),
             Route::Directory {
                 default, strict, ..
-            } => match self.tenant_of(run_id).await? {
-                Some(tenant) => self.tenant_index(&tenant).map_err(|_| {
-                    CoreError::Store(format!(
-                        "run {run_id} belongs to tenant `{tenant}`, which is not in the directory"
-                    ))
-                })?,
+            } => match self.owner_of(run_id).await? {
+                Some(owner) => self.owner_index(run_id, &owner)?,
                 None if *strict => {
                     return Err(CoreError::Store(format!(
                         "run {run_id} has no tenant and the directory is strict"
@@ -682,7 +752,7 @@ impl Sharded {
 #[async_trait]
 impl CheckpointStore for Sharded {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
-        let index = self.route_run(cp.run_id).await?;
+        let index = self.claim_run(cp.run_id).await?;
         self.shard(index).await?.checkpoints.save(cp).await
     }
 
@@ -716,7 +786,7 @@ impl CheckpointStore for Sharded {
         step: u64,
         write: BranchWrite,
     ) -> Result<bool, CoreError> {
-        let index = self.route_run(run_id).await?;
+        let index = self.claim_run(run_id).await?;
         self.shard(index)
             .await?
             .checkpoints
@@ -743,9 +813,19 @@ impl CheckpointStore for Sharded {
     }
 
     async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
-        let index = self.route_run(link.parent()).await?;
+        let index = self.claim_run(link.parent()).await?;
         if matches!(self.inner.route, Route::Directory { .. }) {
-            let child = self.route_run(link.child()).await?;
+            let child = match (
+                self.owner_of(link.child()).await?,
+                self.owner_of(link.parent()).await?,
+            ) {
+                (Some(owner), _) => self.owner_index(link.child(), &owner)?,
+                (None, Some(parent)) => {
+                    let owner = self.take_owner(link.child(), &parent).await?;
+                    self.owner_index(link.child(), &owner)?
+                }
+                (None, None) => self.route_run(link.child()).await?,
+            };
             if child != index {
                 return Err(CoreError::Store(format!(
                     "fork {} lives on shard `{}` but its parent on `{}`: assign the child the parent's tenant before its first save",
@@ -802,7 +882,7 @@ impl BlobStore for Sharded {
 #[async_trait]
 impl JobQueue for Sharded {
     async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
-        let index = self.route_run(run_id).await?;
+        let index = self.claim_run(run_id).await?;
         self.shard(index).await?.queue.enqueue(run_id, due_ms).await
     }
 
@@ -880,7 +960,13 @@ impl JobQueue for Sharded {
         lease_ms: i64,
     ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
         let index = self.route_run(run_id).await?;
-        match self.shard(index).await?.queue.claim(run_id, lease_ms).await? {
+        match self
+            .shard(index)
+            .await?
+            .queue
+            .claim(run_id, lease_ms)
+            .await?
+        {
             Some((lease, prior)) => Ok(Some((self.outer_lease(lease, index)?, prior))),
             None => Ok(None),
         }
