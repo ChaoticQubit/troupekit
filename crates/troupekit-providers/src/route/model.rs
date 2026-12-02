@@ -307,7 +307,10 @@ impl RoutedModelBuilder {
 /// `FallbackModel`, a plain `complete` or `stream` returns the billed sum:
 /// the reply's usage plus every failed try and target before it, the same
 /// usage `complete_billed` returns and the ledger records, since a target's
-/// reply already carries its retries.
+/// reply already carries its retries. With `[fallback] on_error`,
+/// `extra_calls` counts a call to every reachable target that is priced or
+/// prices its own replies, each with its own extra calls, so a run reserves
+/// every target a failure can move the call to.
 ///
 /// # Examples
 ///
@@ -1153,10 +1156,18 @@ impl Model for RoutedModel {
     }
 
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
-        self.reachable()
-            .map(|b| b.model.extra_calls(req))
-            .max()
-            .unwrap_or(0)
+        let extra = |b: &Bound| b.model.extra_calls(req);
+        let most = self.reachable().map(extra).max().unwrap_or(0);
+        if !self.shared.policy.fallback().on_error() {
+            return most;
+        }
+        let calls = self
+            .reachable()
+            .filter(|b| b.price != Price::FREE || b.model.prices_replies())
+            .fold(0u32, |sum, b| {
+                sum.saturating_add(extra(b).saturating_add(1))
+            });
+        calls.saturating_sub(1).max(most)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

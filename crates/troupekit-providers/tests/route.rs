@@ -1300,6 +1300,37 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
     );
 }
 
+#[tokio::test]
+async fn a_routed_call_that_falls_back_reports_every_target_it_bills() {
+    let two_clouds = |extra: &str| {
+        let policy = RoutePolicy::parse(
+            "two.toml",
+            &format!("name = \"two\"\n[[target]]\nid = \"a\"\n[[target]]\nid = \"b\"\n{extra}"),
+        )
+        .unwrap();
+        let (a, _) = scripted("a", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let (b, _) = scripted("b", vec![Step::Fail(ProviderErrorKind::Server)]);
+        RoutedModel::builder(policy)
+            .remote("a", a, price(1, 2))
+            .remote("b", b, price(1, 2))
+            .build()
+            .unwrap()
+    };
+    let model = two_clouds("");
+    let request = req();
+    let failed = model.complete_billed(&request).await.unwrap_err();
+    let extra = model.extra_calls(&request);
+    assert_eq!(extra, 1, "a fallback to the second cloud is one more call");
+    let bound = u64::from(request.max_tokens);
+    assert_eq!(failed.usage.output_tokens, 2 * bound);
+    assert!(
+        failed.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the route billed more calls than it reported"
+    );
+    let stops = two_clouds("[fallback]\non_error = false\n");
+    assert_eq!(stops.extra_calls(&request), 0, "no fallback, one call");
+}
+
 const LOCAL_FIRST: &str = r#"
 name = "office"
 default = "local"
