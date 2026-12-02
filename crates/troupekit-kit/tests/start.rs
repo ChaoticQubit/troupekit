@@ -582,6 +582,41 @@ async fn owing_agent(store: Arc<InMemCheckpoints>, ledger: Arc<Downable>) -> tro
         .unwrap()
 }
 
+/// An agent on `Storage::sqlite_store` leases its run on the file's job
+/// queue while a step is in flight, as on `Storage::sqlite`: another store
+/// of the same file sees the lease, so a second worker is refused.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_sqlite_store_builder_run_holds_the_queue_lease() {
+    use troupekit_core::store::JobQueue;
+    use troupekit_store_sqlite::SqliteStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leased.db");
+    let model = Arc::new(FirstCallGated::default());
+    let built = Agent::new("gated")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .checkpoints(Storage::sqlite_store(SqliteStore::builder(&path)))
+        .build()
+        .await
+        .unwrap();
+    let run_id = built.start("hello").await.unwrap();
+    let running = tokio::spawn({
+        let built = built.clone();
+        async move { built.resume(run_id).await }
+    });
+    model.entered.notified().await;
+    let other = SqliteStore::open(&path).await.unwrap();
+    let left = other.lease_left_ms(run_id).await.unwrap();
+    assert!(
+        left.is_some_and(|ms| ms > 0),
+        "the run holds no lease on the file's queue: {left:?}"
+    );
+    model.release.notify_one();
+    assert_eq!(running.await.unwrap().unwrap(), "answered");
+}
+
 #[tokio::test]
 async fn a_second_resume_for_on_a_run_in_flight_is_pending() {
     let model = Arc::new(FirstCallGated::default());
