@@ -1,3 +1,5 @@
+//! The function-call syntax personas use for evals.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

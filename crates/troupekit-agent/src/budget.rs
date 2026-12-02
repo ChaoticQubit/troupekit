@@ -1,3 +1,5 @@
+//! Spend limits, cost estimates, and admission and recording against the usage ledger.
+
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

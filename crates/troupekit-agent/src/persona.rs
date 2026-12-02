@@ -1,3 +1,5 @@
+//! Persona files: parsing, validation, budgets and trace settings.
+
 use crate::dsl::{Call, parse_call};
 use crate::error::PersonaError;
 use crate::schema::compile_output;

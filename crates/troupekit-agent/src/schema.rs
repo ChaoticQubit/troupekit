@@ -1,3 +1,5 @@
+//! Typed output: the output table compiler, validation and JSON answer parsing.
+
 use serde_json::{Map, Value, json};
 
 /// Compiles a persona `[output]` table into a strict JSON Schema object.

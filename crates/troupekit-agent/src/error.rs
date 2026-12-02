@@ -1,3 +1,5 @@
+//! The error types of this crate.
+
 use troupekit_core::error::CoreError;
 
 /// A persona file that failed validation.

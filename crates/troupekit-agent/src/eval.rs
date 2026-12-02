@@ -1,3 +1,5 @@
+//! Deterministic evals, the LLM judge and the repair prompt.
+
 use crate::dsl::is_ident;
 use crate::error::AgentError;
 use crate::schema::parse_json;

@@ -1,3 +1,5 @@
+//! Persona sources and the layered persona loader.
+
 use crate::error::{AgentError, PersonaError};
 use crate::persona::{Persona, valid_name, valid_relative_path};
 use async_trait::async_trait;

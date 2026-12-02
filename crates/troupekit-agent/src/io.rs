@@ -1,3 +1,5 @@
+//! What the host supplies to a run on every step.
+
 use crate::budget::{InMemoryLedger, UsageLedger};
 use crate::error::AgentError;
 use crate::eval::EvalRegistry;
