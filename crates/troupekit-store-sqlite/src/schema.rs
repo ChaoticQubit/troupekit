@@ -263,12 +263,18 @@ pub(crate) fn check_header(header: Header, latest: u32) -> Result<(), CoreError>
 }
 
 /// Applies the missing `steps` in one `BEGIN IMMEDIATE` transaction and
-/// sets `user_version` to `steps.len()`. Any error rolls back every step of
-/// this call. Input: the connection and the ordered steps. Output: the
-/// version the file is at afterwards.
+/// sets `user_version` to `steps.len()`; a file already at that version
+/// is only read, so opening it never waits on another writer. Any error
+/// rolls back every step of this call. Input: the connection and the
+/// ordered steps. Output: the version the file is at afterwards.
 pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<u32, CoreError> {
     let latest = u32::try_from(steps.len()).expect("step list fits in u32");
     assert!(latest > 0, "migration step list is empty");
+    let current = read_header(conn)?;
+    check_header(current, latest)?;
+    if current.user_version == latest {
+        return Ok(latest);
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db)?;
@@ -348,6 +354,23 @@ CREATE TABLE IF NOT EXISTS usage_op (
 
 CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
 ";
+
+    /// An up-to-date file opens while another connection holds the write
+    /// lock: migrate only reads its version and takes no write lock.
+    #[test]
+    fn an_up_to_date_file_migrates_while_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let mut first = Connection::open(&path).unwrap();
+        assert_eq!(migrate(&mut first, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
 
     #[test]
     fn step_6_is_the_record_once_step_the_0_5_line_landed() {
