@@ -1,3 +1,4 @@
+use crate::built::Held;
 use crate::error::KitError;
 use crate::graph::BuiltGraph;
 use serde_json::Value;
@@ -74,19 +75,33 @@ impl BuiltGraph {
     /// to `value` (text for a step or agent) and keeps it as one step;
     /// `resume` continues from it. A finished run is forked first.
     /// Returns the graph error for a refused edit, or `Config` while any
-    /// graph built in this process steps or edits the run.
+    /// graph built in this process, another process or a host worker on
+    /// this storage's job queue steps or edits the run.
     pub async fn update_state(
         &self,
         run_id: RunId,
         node: &str,
         value: Value,
     ) -> Result<(), KitError> {
-        let _held = self.hold_for_edit(run_id)?;
-        let mut run = self.load(run_id).await?;
-        let before = run.steps();
-        run.update_state(node, value, Some(node))?;
-        assert_eq!(run.steps(), before + 1, "an edit is one step");
-        self.keep(&run).await
+        let (busy, claim) = self.hold_for_edit(run_id)?;
+        let held = self.hold(run_id).await?;
+        let keeper = held.as_ref().map(Held::keeper);
+        let edited = async {
+            let mut run = self.load(run_id).await?;
+            let before = run.steps();
+            run.update_state(node, value, Some(node))?;
+            assert_eq!(run.steps(), before + 1, "an edit is one step");
+            self.keep_held(&run, keeper.as_ref()).await
+        }
+        .await;
+        let released = match held {
+            Some(held) => held.release().await,
+            None => Ok(()),
+        };
+        drop(busy);
+        drop(claim);
+        edited?;
+        released.map_err(|e| KitError::in_run(run_id, e.into()))
     }
 
     /// Forks run `run_id` at the last checkpoint before node `node` first

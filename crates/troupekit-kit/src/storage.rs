@@ -104,10 +104,11 @@ impl Storage {
 
     /// Opens the checkpoint store and, for `sqlite`, the same file as the
     /// durable default ledger for a route's daily cloud spend and as the
-    /// interaction record and the local response cache. Output: the store,
-    /// the ledger, the record store, the response cache and the job queue;
-    /// `postgres` gives the store, ledger and queue, `custom` the store and
-    /// its queue if given, `memory` nothing.
+    /// interaction record, the local response cache and the job queue.
+    /// Output: the store, the ledger, the record store, the response cache
+    /// and the job queue: all five for `sqlite`; the store, ledger and queue
+    /// for `postgres`; the store and its queue if given for `custom`;
+    /// nothing for `memory`.
     pub(crate) async fn open(&self) -> Result<Opened, KitError> {
         match &self.0 {
             Kind::Memory => Ok((None, None, None, None, None)),

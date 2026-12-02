@@ -1,6 +1,6 @@
 use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
-    detached, Cancel, Claim, Progress, Queue, RunStream, StreamIo, StreamSettings,
+    detached, under, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo, StreamSettings,
     MAX_STEPS_PER_WINDOW,
 };
 use crate::error::KitError;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
 use troupekit_core::ids::RunId;
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LeaseKeeper};
 use troupekit_graph::{Conditions, Flow, GraphError, GraphIo};
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
 use troupekit_trace::TraceSpec;
@@ -78,10 +78,16 @@ impl BuiltGraph {
             return Ok(Progress::Pending { run_id });
         };
         let busy = self.busy(run_id)?;
-        let run = self.load(run_id).await?;
+        let Some(held) = self.try_hold(run_id).await? else {
+            return Ok(Progress::Pending { run_id });
+        };
+        let keeper = held.as_ref().map(Held::keeper);
         let graph = self.clone();
-        detached(claim, move |stop| async move {
-            graph.window(run, store, deadline_ms, &stop, busy).await
+        detached(claim, held, move |stop| async move {
+            let run = graph.load(run_id).await?;
+            graph
+                .window(run, store, deadline_ms, &stop, busy, keeper)
+                .await
         })
         .await
     }
@@ -98,9 +104,11 @@ impl BuiltGraph {
         deadline_ms: i64,
         cancel: &Cancel,
         busy: Busy,
+        keeper: Option<LeaseKeeper>,
     ) -> Result<Progress, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
+        let keeper = keeper.as_ref();
         assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
         let clock = inner.io.base.agent.clock();
         let settled = !matches!(
@@ -119,7 +127,7 @@ impl BuiltGraph {
                 .map_err(|e| KitError::in_run(run_id, e.into()))?;
             if run.steps() != before {
                 assert_eq!(run.steps(), before + 1);
-                self.keep(&run)
+                self.keep_held(&run, keeper)
                     .await
                     .map_err(|e| KitError::in_run(run_id, e))?;
             }
@@ -211,14 +219,20 @@ impl BuiltGraph {
         let run_id = run.run_id();
         let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
-        self.keep(&run).await?;
+        let held = self.hold(run_id).await?;
+        let keeper = held.as_ref().map(Held::keeper);
+        if let Err(e) = self.keep_held(&run, keeper.as_ref()).await {
+            if let Some(held) = held {
+                let _released = held.release().await;
+            }
+            return Err(e);
+        }
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move {
-            let _claim = claim;
-            graph.finish(&io, &mut run, &stop, busy).await
-        };
+        let task = under(claim, held, async move {
+            graph.finish(&io, &mut run, &stop, busy, keeper).await
+        });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

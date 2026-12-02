@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Claim, Discard};
+use crate::built::{detached, Cancel, Claim, Discard, Held};
 use crate::error::KitError;
 use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
 use crate::laws::Laws;
@@ -24,7 +24,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::{CheckpointStore, JobQueue};
+use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };
@@ -1100,10 +1100,14 @@ impl BuiltGraph {
         .await?;
         let claim = Claim::wait(run.run_id()).await;
         let busy = self.busy(run.run_id())?;
+        let held = self.hold(run.run_id()).await?;
+        let keeper = held.as_ref().map(Held::keeper);
         let graph = self.clone();
-        detached(claim, move |stop| async move {
+        detached(claim, held, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, &stop, busy).await
+            graph
+                .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+                .await
         })
         .await
     }
@@ -1122,11 +1126,14 @@ impl BuiltGraph {
     async fn resume_untraced(&self, run_id: RunId) -> Result<Value, KitError> {
         let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
-        let run = self.load(run_id).await?;
+        let held = self.hold(run_id).await?;
+        let keeper = held.as_ref().map(Held::keeper);
         let graph = self.clone();
-        let report = detached(claim, move |stop| async move {
-            let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, &stop, busy).await
+        let report = detached(claim, held, move |stop| async move {
+            let mut run = graph.load(run_id).await?;
+            graph
+                .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+                .await
         })
         .await?;
         Ok(report.output)
@@ -1153,13 +1160,17 @@ impl BuiltGraph {
     ) -> Result<Value, KitError> {
         let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
-        let mut run = self.load(run_id).await?;
-        run.resume(node, value)?;
-        self.keep(&run).await?;
+        let held = self.hold(run_id).await?;
+        let keeper = held.as_ref().map(Held::keeper);
+        let node = node.to_string();
         let graph = self.clone();
-        let report = detached(claim, move |stop| async move {
-            let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, &stop, busy).await
+        let report = detached(claim, held, move |stop| async move {
+            let mut run = graph.load(run_id).await?;
+            run.resume(&node, value)?;
+            graph.keep_held(&run, keeper.as_ref()).await?;
+            graph
+                .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+                .await
         })
         .await?;
         Ok(report.output)
@@ -1206,6 +1217,50 @@ impl BuiltGraph {
         keep_run(self.inner.store.as_ref(), run).await
     }
 
+    /// Keeps `run` as `keep` does once `keeper`, its job lease if any, is
+    /// renewed, so a step is never saved after the lease was lost. Output:
+    /// the store error, or `Conflict` for a lost lease.
+    pub(crate) async fn keep_held(
+        &self,
+        run: &GraphRun,
+        keeper: Option<&LeaseKeeper>,
+    ) -> Result<(), KitError> {
+        if let Some(keeper) = keeper {
+            keeper.check().await?;
+        }
+        self.keep(run).await
+    }
+
+    /// Leases run `run_id`'s job when this graph's storage has a job queue.
+    /// Output: the lease, `None` without a queue, or `Config` while another
+    /// process or host worker holds it or for a queue that cannot renew.
+    pub(crate) async fn hold(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
+        self.try_hold(run_id).await?.ok_or_else(|| {
+            KitError::config(
+                &self.inner.owner,
+                format!("run {run_id} is held by another worker; wait for it or cancel it first"),
+            )
+        })
+    }
+
+    /// Leases run `run_id`'s job as `hold` does. Output: `Some` lease, or
+    /// `Some(None)` without a queue, or `None` while another holder's lease
+    /// is live.
+    pub(crate) async fn try_hold(&self, run_id: RunId) -> Result<Option<Option<Held>>, KitError> {
+        let inner = &self.inner;
+        let Some(queue) = &inner.queue else {
+            return Ok(Some(None));
+        };
+        let io = inner.io.base.agent.clone();
+        match Held::take(queue.clone(), run_id, inner.lease_ms, io).await {
+            Ok(held) => Ok(held.map(Some)),
+            Err(e) => Err(KitError::config(
+                &inner.owner,
+                format!("run {run_id} cannot be leased: {e}"),
+            )),
+        }
+    }
+
     /// Returns the validated workflow this graph runs: for a chain, built
     /// by `Workflow::parse`; with parts, the outline of its flow.
     /// Read only.
@@ -1222,18 +1277,21 @@ impl BuiltGraph {
 
     /// Steps `run` until it ends, saving after each step, under `busy`:
     /// the guard its caller took before loading or starting the run, so no
-    /// edit saves a step between that load and these steps. Output: the
-    /// report, or the run's pause, failure or cancel error.
+    /// edit saves a step between that load and these steps, and `keeper`,
+    /// its job lease, checked before each save. Output: the report, or the
+    /// run's pause, failure, cancel or lost-lease error.
     pub(crate) async fn finish(
         &self,
         io: &dyn GraphIo,
         run: &mut GraphRun,
         cancel: &Cancel,
         busy: Busy,
+        keeper: Option<LeaseKeeper>,
     ) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
         let in_run = |e: KitError| KitError::in_run(run_id, e);
+        let keeper = keeper.as_ref();
         assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
         if inner
             .store
@@ -1242,7 +1300,7 @@ impl BuiltGraph {
             .map_err(|e| in_run(e.into()))?
             .is_none()
         {
-            self.keep(run).await.map_err(in_run)?;
+            self.keep_held(run, keeper).await.map_err(in_run)?;
         }
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
@@ -1256,7 +1314,7 @@ impl BuiltGraph {
                 .await
                 .map_err(|e| in_run(e.into()))?;
             if run.steps() != before {
-                self.keep(run).await.map_err(in_run)?;
+                self.keep_held(run, keeper).await.map_err(in_run)?;
             }
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });

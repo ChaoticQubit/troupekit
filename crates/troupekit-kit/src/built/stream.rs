@@ -11,10 +11,13 @@ use troupekit_agent::{
     AgentError, AgentIo, AgentRun, Embedder, EvalRegistry, EventSink, ModelHandle, UsageLedger,
 };
 use troupekit_core::clock::Clock;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::{Event, EventBody};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache, VectorStore};
+use troupekit_core::store::{
+    CheckpointStore, InteractionStore, JobQueue, JobState, LeaseKeeper, ResponseCache, VectorStore,
+};
 use troupekit_tools::ToolRegistry;
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
@@ -169,13 +172,136 @@ impl Drop for Claim {
     }
 }
 
+/// A run's job lease, held while a kit graph steps or edits the run so
+/// host workers and other processes on the queue never step it meanwhile.
+/// `release` ends it as `prior` left the job. A private lease, on a run no
+/// worker queued, reports `prior` as `None` or a failure, so it ends only
+/// with `complete` or `fail`, never `reschedule`, and never becomes a job.
+pub(crate) struct Held {
+    queue: Arc<dyn JobQueue>,
+    keeper: LeaseKeeper,
+    prior: Option<JobState>,
+    io: Arc<dyn AgentIo>,
+}
+
+impl Held {
+    /// Leases `run_id`'s job on `queue` for `lease_ms` and keeps renewing
+    /// it. Output: the held lease, `None` while another holder's lease is
+    /// live, or the queue's error, the lease ended, for a queue that
+    /// cannot renew it.
+    pub(crate) async fn take(
+        queue: Arc<dyn JobQueue>,
+        run_id: RunId,
+        lease_ms: i64,
+        io: Arc<dyn AgentIo>,
+    ) -> Result<Option<Held>, CoreError> {
+        let Some((lease, prior)) = queue.claim(run_id, lease_ms).await? else {
+            return Ok(None);
+        };
+        assert_eq!(lease.run_id, run_id, "a claim leases the run asked for");
+        let kept = match queue.renews() {
+            true => LeaseKeeper::start(queue.clone(), lease.clone(), lease_ms).await,
+            false => Err(match queue.renew(&lease, lease_ms).await {
+                Err(e) => e,
+                Ok(()) => CoreError::Store("the job queue does not renew leases".into()),
+            }),
+        };
+        match kept {
+            Ok(keeper) => Ok(Some(Held {
+                queue,
+                keeper,
+                prior,
+                io,
+            })),
+            Err(e) => {
+                let now_ms = io.clock().now_ms();
+                let _ended = end_lease(queue.as_ref(), &lease, prior, now_ms).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns the keeper the holder checks before each save. Read only.
+    pub(crate) fn keeper(&self) -> LeaseKeeper {
+        self.keeper.clone()
+    }
+
+    /// Stops renewing and ends the lease as `prior` left the job. Output:
+    /// `Ok`, also for a lease already lost, or the queue error.
+    pub(crate) async fn release(self) -> Result<(), CoreError> {
+        self.keeper.stop();
+        let lease = self.keeper.lease();
+        let now_ms = self.io.clock().now_ms();
+        match end_lease(self.queue.as_ref(), lease, self.prior, now_ms).await {
+            Err(CoreError::Conflict { .. } | CoreError::NotFound(_)) => Ok(()),
+            ended => ended,
+        }
+    }
+}
+
+/// Ends `lease` with its job as `prior` left it: ended or failed as it
+/// was, due when it was, due at `now_ms` for an expired lease it took
+/// over. Output: the queue error.
+async fn end_lease(
+    queue: &dyn JobQueue,
+    lease: &troupekit_core::store::Lease,
+    prior: Option<JobState>,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    match prior {
+        None | Some(JobState::Done) => queue.complete(lease).await,
+        Some(JobState::Failed { error }) => queue.fail(lease, &error).await,
+        Some(JobState::Pending { due_ms }) => queue.reschedule(lease, due_ms).await,
+        Some(JobState::Leased { .. }) => queue.reschedule(lease, now_ms).await,
+    }
+}
+
+/// Spawns `work` in the current trace scope. Output: its handle.
+fn spawn_scoped<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> JoinHandle<T> {
+    match troupekit_trace::current() {
+        Some(scope) => tokio::spawn(scope.in_scope(work)),
+        None => tokio::spawn(work),
+    }
+}
+
+/// Runs `work` under `claim` and `held`: with a lease, on a task of its
+/// own that is never aborted, then ends the lease once `work` ended, a
+/// panic included, before the claim drops. Output: `work`'s result, or
+/// the lease's end error after a `work` that succeeded.
+pub(crate) async fn under<T: Send + 'static>(
+    claim: Claim,
+    held: Option<Held>,
+    work: impl std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+) -> Result<T, KitError> {
+    let run_id = claim.run_id;
+    let _claim = claim;
+    let Some(held) = held else {
+        return work.await;
+    };
+    let ran = spawn_scoped(work).await;
+    let released = held.release().await;
+    let result = match ran {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => Err(KitError::Cancelled { run_id }),
+    };
+    match (result, released) {
+        (Ok(_), Err(e)) => Err(KitError::in_run(run_id, e.into())),
+        (result, _) => result,
+    }
+}
+
 /// Runs `work` on its own task and waits for it. Dropping the returned
 /// future sets `work`'s stop flag instead of dropping `work`, so a model
 /// call in flight finishes and is billed before the run ends Cancelled.
-/// The task holds `claim` until `work` ends, also after the caller drops.
-/// Input: the run's claim and the work given its flag. Output: its result.
+/// The task holds `claim` and `held` until `work` ends, also after the
+/// caller drops. Input: the run's claim, its lease if any, and the work
+/// given its flag. Output: its result.
 pub(crate) async fn detached<T, F>(
     claim: Claim,
+    held: Option<Held>,
     work: impl FnOnce(Cancel) -> F,
 ) -> Result<T, KitError>
 where
@@ -184,15 +310,8 @@ where
 {
     let run_id = claim.run_id;
     let cancel = Cancel::default();
-    let work = work(cancel.clone());
-    let work = async move {
-        let _claim = claim;
-        work.await
-    };
-    let task = match troupekit_trace::current() {
-        Some(scope) => tokio::spawn(scope.in_scope(work)),
-        None => tokio::spawn(work),
-    };
+    let work = under(claim, held, work(cancel.clone()));
+    let task = spawn_scoped(work);
     let _cancel = CancelOnDrop(&cancel);
     match task.await {
         Ok(result) => result,
