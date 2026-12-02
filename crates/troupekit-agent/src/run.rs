@@ -166,8 +166,9 @@ const SIMILAR_PREFIX: &str = "similar:";
 const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
 
 /// One debt this run handed its caller: the key, the usage, the id of the
-/// hold that covers it, and the clock time in ms it was handed, `None` for
-/// an entry an earlier 0.5 build saved without one. Saved as an array.
+/// hold that covers it, and the clock time in ms it was spent, or handed
+/// when that is unknown; `None` for an entry an earlier 0.5 build saved
+/// without one. Saved as an array.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "HandedSaved", into = "HandedSaved")]
 struct Handed {
@@ -249,12 +250,16 @@ pub struct AgentRun {
     record_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unrecorded: Vec<(String, Usage, Option<u64>)>,
+    #[serde(default, skip_serializing_if = "all_unknown")]
+    unrecorded_at: Vec<Option<i64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handed: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handed_out: Vec<Handed>,
     #[serde(skip)]
     passed: Vec<u64>,
+    #[serde(skip)]
+    taken_at: Vec<Option<i64>>,
     #[serde(skip)]
     kept: KeptHolds,
     #[serde(skip)]
@@ -316,6 +321,13 @@ impl PartialEq for KeptHolds {
 enum Unrecorded {
     Call(InteractionRow),
     Tool(ToolRow),
+}
+
+/// Leaves the spend times of owed entries out of the checkpoint while none
+/// is known, so a run restored from a 0.4 checkpoint saves it unchanged.
+/// Input: the times. Output: whether every one is unknown.
+fn all_unknown(times: &[Option<i64>]) -> bool {
+    times.iter().all(Option::is_none)
 }
 
 /// Leaves a zero reply count out of the checkpoint, so a run without the
@@ -500,9 +512,11 @@ impl AgentRun {
             unrecorded_rows: Vec::new(),
             record_error: None,
             unrecorded: Vec::new(),
+            unrecorded_at: Vec::new(),
             handed: Vec::new(),
             handed_out: Vec::new(),
             passed: Vec::new(),
+            taken_at: Vec::new(),
             kept: KeptHolds::default(),
             last_embed: EmbedMemo::default(),
         })
@@ -531,6 +545,7 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
+        child.unrecorded_at.clear();
         child.unrecorded_rows.clear();
         child.replies = 0;
         child.handed.clear();
@@ -646,6 +661,11 @@ impl AgentRun {
         if let Some(saved) = &run.trace {
             saved.check_loaded().map_err(AgentError::Checkpoint)?;
         }
+        if run.unrecorded_at.len() > run.unrecorded.len() {
+            return Err(AgentError::Checkpoint(
+                "more spend times than owed entries".into(),
+            ));
+        }
         Ok(run)
     }
 
@@ -722,6 +742,7 @@ impl AgentRun {
     /// owes nothing. Output: the entries in the order owed.
     pub fn take_owed(&mut self) -> Vec<(String, Usage, Option<u64>)> {
         let taken = std::mem::take(&mut self.unrecorded);
+        self.unrecorded_at.clear();
         self.handed.clear();
         self.handed_out.clear();
         assert!(!self.owes());
@@ -748,20 +769,25 @@ impl AgentRun {
     /// With `kept_at`, a hold a taken entry shares with one left here is
     /// marked handed, so this run never releases it while the caller may
     /// record under it, and a taken entry with a hold id is kept in
-    /// `handed_out` with that time, so a rerun after a caller crash can hand
-    /// it again. A handed id no entry left here names is passed on.
+    /// `handed_out` with its spend time, or that time when unknown, so a
+    /// rerun after a caller crash can hand it again. A handed id no entry
+    /// left here names is passed on.
     /// Output: the entries taken, with hold ids.
     pub(crate) fn hand_over_owed(
         &mut self,
         keys: &[String],
         kept_at: Option<i64>,
     ) -> Vec<(String, Usage, Option<u64>)> {
+        self.align_owed_at();
         let before = self.unrecorded.len();
-        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
+        let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
             .into_iter()
-            .partition(|(k, _, _)| keys.contains(k));
-        self.unrecorded = kept;
-        for (k, u, h) in taken.iter().filter(|_| kept_at.is_some()) {
+            .zip(std::mem::take(&mut self.unrecorded_at))
+            .partition(|((k, _, _), _)| keys.contains(k));
+        (self.unrecorded, self.unrecorded_at) = left.into_iter().unzip();
+        let (taken, taken_at): (Vec<_>, Vec<_>) = taken.into_iter().unzip();
+        let stamped = taken.iter().zip(&taken_at);
+        for ((k, u, h), at) in stamped.filter(|_| kept_at.is_some()) {
             let shared = h.filter(|id| self.unrecorded.iter().any(|(_, _, o)| *o == Some(*id)));
             if let Some(id) = shared.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
@@ -771,7 +797,7 @@ impl AgentRun {
                     key: k.clone(),
                     usage: *u,
                     hold: *id,
-                    at_ms: kept_at,
+                    at_ms: at.or(kept_at),
                 });
             }
         }
@@ -782,6 +808,7 @@ impl AgentRun {
             .filter(|id| !self.handed.contains(id))
             .collect();
         assert_eq!(taken.len() + self.unrecorded.len(), before);
+        self.taken_at = taken_at;
         if !taken.is_empty() {
             self.steps += 1;
         }
@@ -804,6 +831,14 @@ impl AgentRun {
                 self.handed_out.remove(at);
             }
         }
+        self.align_owed_at();
+        let taken_at = std::mem::take(&mut self.taken_at);
+        assert_eq!(
+            taken_at.len(),
+            owed.len(),
+            "one spend time per entry taken back"
+        );
+        self.unrecorded_at.splice(0..0, taken_at);
         self.unrecorded.splice(0..0, owed);
         self.handed.append(&mut self.passed);
     }
@@ -826,10 +861,10 @@ impl AgentRun {
             .collect()
     }
 
-    /// Records each entry this run handed over earlier with `record_held`
-    /// and drops it once recorded, so a restored run frees the room share a
-    /// crashed caller never ended and never records it again. Stale entries
-    /// are dropped first; the first refusal leaves the rest to the caller.
+    /// Records each entry handed over earlier with `record_held`, dropping
+    /// it once recorded, so a restored run frees a crashed caller's room
+    /// and never records it twice. A stale entry is only traced: its caller
+    /// normally recorded it, so a debt report would invite a double count.
     /// Output: true when the entries changed, so the run is saved.
     pub(crate) async fn record_handed(&mut self, io: &dyn AgentIo) -> bool {
         let before = self.handed_out.clone();
@@ -854,7 +889,7 @@ impl AgentRun {
     }
 
     /// Gives an entry an earlier 0.5 build saved without a time `now_ms`,
-    /// then drops each entry handed `HANDED_MAX_AGE_MS` or more ago, whose
+    /// then drops each entry spent `HANDED_MAX_AGE_MS` or more ago, whose
     /// hold the store may have swept, so a record could count it twice.
     /// Each dropped entry is reported as a failed `budget.handed` trace.
     /// Output: none.
@@ -894,6 +929,17 @@ impl AgentRun {
         }
     }
 
+    /// Pads `unrecorded_at` with unknown times to one per owed entry, as a
+    /// run restored from a checkpoint saved before spend times has none.
+    /// Input: none. Output: none.
+    fn align_owed_at(&mut self) {
+        assert!(
+            self.unrecorded_at.len() <= self.unrecorded.len(),
+            "at most one spend time per owed entry"
+        );
+        self.unrecorded_at.resize(self.unrecorded.len(), None);
+    }
+
     /// Keeps in `handed` only the hold ids an entry still owed here names,
     /// so the list never outlives the debt that brought each id in.
     /// Input: none. Output: none.
@@ -908,10 +954,13 @@ impl AgentRun {
     /// key in `keys`, with the hold id each entry was admitted under. The
     /// id lets `settle` record it with `record_held`, so a retried settle
     /// counts it once; the hold belongs to the run that took it, so this
-    /// run never releases it. Output: none.
-    fn take_over(&mut self, owed: &[(String, Usage, Option<u64>)], keys: &[String]) {
+    /// run never releases it. Each entry is stamped `at_ms`, the take-over
+    /// time, as `ToolOutput` carries no spend time. Output: none.
+    fn take_over(&mut self, owed: &[(String, Usage, Option<u64>)], keys: &[String], at_ms: i64) {
+        self.align_owed_at();
         for (k, u, h) in owed.iter().filter(|(k, _, _)| keys.contains(k)) {
             self.unrecorded.push((k.clone(), *u, *h));
+            self.unrecorded_at.push(Some(at_ms));
             if let Some(id) = h.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
             }
@@ -1497,6 +1546,7 @@ impl AgentRun {
     /// tool call handed over stays with the run that took it.
     /// Output: the first ledger failure, with the rest kept.
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+        self.align_owed_at();
         let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1509,6 +1559,7 @@ impl AgentRun {
                 None => io.ledger().record(&key, usage).await?,
             }
             self.unrecorded.remove(0);
+            self.unrecorded_at.remove(0);
             self.prune_handed();
         }
         assert!(self.unrecorded.is_empty() && self.handed.is_empty());
@@ -1996,11 +2047,12 @@ impl AgentRun {
     async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage, hold: Option<u64>) {
         self.usage += usage;
         *used += usage;
-        self.unrecorded.extend(
-            budget::period_keys(&self.limits)
-                .into_iter()
-                .map(|k| (k, usage, hold)),
-        );
+        let keys = budget::period_keys(&self.limits);
+        let now_ms = io.clock().now_ms();
+        self.align_owed_at();
+        self.unrecorded_at.extend(keys.iter().map(|_| Some(now_ms)));
+        self.unrecorded
+            .extend(keys.into_iter().map(|k| (k, usage, hold)));
         if let Err(e) = self.settle(io).await {
             trace!(
                 Trace::Budget,
@@ -2093,14 +2145,17 @@ impl AgentRun {
         let before = self.usage.cost_usd_micros;
         self.usage += spent;
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
-        for (out, held) in outputs.iter().zip(&holds) {
+        for ((out, held), done_ms) in outputs.iter().zip(&holds).zip(&finished) {
             let hold = held.as_ref().and_then(budget::Reservation::stored);
             let unrecorded = keys.iter().filter(|k| !out.recorded_keys.contains(k));
             let spent = unrecorded.filter(|_| out.usage != Usage::default());
-            self.unrecorded
-                .extend(spent.map(|k| (k.clone(), out.usage, hold)));
+            let spent: Vec<_> = spent.map(|k| (k.clone(), out.usage, hold)).collect();
+            self.align_owed_at();
+            self.unrecorded_at
+                .extend(spent.iter().map(|_| Some(*done_ms)));
+            self.unrecorded.extend(spent);
             self.take_room(out.room.as_ref());
-            self.take_over(&out.owed, &keys);
+            self.take_over(&out.owed, &keys, *done_ms);
         }
         if let Err(e) = self.settle(io).await {
             trace!(

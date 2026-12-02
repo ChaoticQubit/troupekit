@@ -1436,3 +1436,109 @@ async fn a_member_on_a_ledger_without_held_once_leaves_its_handed_debt_to_the_ca
         "the handed debt was counted twice"
     );
 }
+
+/// Residual-1 on SQLite: a member spends while `user:1` is down and hands
+/// the debt over two days later. Its caller records it; past the hold's
+/// expiry, the store's retention and a sweep, two restores drop the entry
+/// by its spend time, report it once and never record it again.
+#[tokio::test]
+async fn a_debt_handed_days_after_its_spend_ages_from_the_spend() {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_700_000_000_000));
+    let ledger = Arc::new(RefusingSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db"))
+            .clock(clock.clone())
+            .hold_ms(60_000)
+            .open()
+            .await
+            .unwrap(),
+        refused: std::sync::Mutex::new(vec!["user:1".into()]),
+    });
+    let model = FakeModel::new(vec![text("member answer")]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    member_io.clock = clock.clone();
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default().with_store(Arc::new(Saves::default())),
+    )
+    .unwrap();
+    let caller = troupekit_core::ids::RunId::new();
+    let ctx = |shared: &[&str]| {
+        ToolContext::for_call(caller, 3, 0)
+            .with_ledger(
+                troupekit_core::store::LedgerId::of(ledger.as_ref()),
+                shared.iter().map(|k| k.to_string()).collect(),
+            )
+            .with_periods(
+                None,
+                Some(PeriodLimit {
+                    key: "user:1".into(),
+                    max_usd_micros: 1_000_000,
+                }),
+            )
+    };
+    let kept = troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx(&[]))
+        .await
+        .unwrap();
+    assert!(
+        kept.owed.is_empty(),
+        "nothing is handed without a shared key"
+    );
+    clock.advance(2 * DAY_MS);
+    let first = troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx(&["user:1"]))
+        .await
+        .unwrap();
+    let [(key, usage, Some(hold))] = first.owed.as_slice() else {
+        panic!("the member hands one entry with its hold: {:?}", first.owed);
+    };
+    let spend = usage.cost_usd_micros;
+    assert!(spend > 0);
+    ledger.refused.lock().unwrap().clear();
+    ledger.record_held(key, *usage, *hold).await.unwrap();
+    assert_eq!(ledger.period_total("user:1").await.unwrap(), spend);
+    clock.advance(28 * DAY_MS + 120_000);
+    let troupekit_core::store::Hold::Held(sweep) =
+        ledger.hold(&[("user:1", 1_000_000)], 1).await.unwrap()
+    else {
+        panic!("the sweeping hold fits");
+    };
+    ledger.release(sweep).await.unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let shared = ctx(&["user:1"]);
+        let call = troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &shared);
+        let out = tracer.in_scope(call).await.unwrap();
+        for (k, u, h) in &out.owed {
+            ledger.record_held(k, *u, h.unwrap()).await.unwrap();
+        }
+    }
+    drop(tracer);
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        spend,
+        "an entry aged from its hand-over outlived its swept hold"
+    );
+    let reports: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["name"] == "budget.handed")
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "the stale entry is reported once: {reports:?}"
+    );
+    assert_eq!(reports[0]["fields"]["hold"], *hold);
+    assert!(reports[0]["fields"]["age_ms"].as_i64().unwrap() >= 30 * DAY_MS);
+}
