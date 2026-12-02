@@ -325,11 +325,11 @@ tokio::task_local! {
     static HELD: LeaseKeeper;
 }
 
-/// A checkpoint store whose saves, prunes and branch-write drops first
-/// renew a run's lease: `keeper`, or without one the lease of the run
-/// whose task calls it, so a holder that lost the run never saves a step
-/// or deletes data the next holder reads. Branch writes and reads pass
-/// through: a finished branch stays kept for the next holder.
+/// A checkpoint store that renews a run's lease, `keeper` or else that of
+/// the run whose task calls it, before a save, which a lost lease refuses,
+/// and before a prune or branch-write drop, which a lost lease skips: a
+/// lost holder never saves or deletes what the next holder reads. Branch
+/// writes and reads pass through, kept for the next holder.
 pub(crate) struct LeasedStore {
     inner: Arc<dyn CheckpointStore>,
     keeper: Option<LeaseKeeper>,
@@ -395,7 +395,9 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
-        self.check().await?;
+        if self.check().await.is_err() {
+            return Ok(0);
+        }
         self.inner.prune(run_id, keep_last).await
     }
 
@@ -413,7 +415,9 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
-        self.check().await?;
+        if self.check().await.is_err() {
+            return Ok(0);
+        }
         self.inner.drop_branch_writes(run_id, below).await
     }
 
