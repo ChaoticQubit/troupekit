@@ -1507,6 +1507,72 @@ async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
     assert!(!run.owes());
 }
 
+/// Runs `FAN` with a ledger that refuses tool `a`'s 700 micros, keeps
+/// `a`'s result and crashes the step while `b` waits, before the step's
+/// checkpoint. Output: the store, the gates, the ledger, the io and the
+/// run id, ready for `restore`.
+async fn crash_after_refused_a() -> (Store, GatedTool, Arc<Downable>, SimpleGraphIo, RunId) {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("a", move |_| ToolOutput::text("a1").with_usage(spend)))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        Vec::<(String, String)>::new(),
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/fan.toml", FAN).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.down.store(true, Ordering::SeqCst);
+    gates.open("a");
+    let a_kept = async {
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("a's kept write", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b waits: {out:?}"),
+            () = a_kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    (store, gates, ledger, io, id)
+}
+
 /// An agent that settles its refused cost and finishes in a step cut by a
 /// crash has a kept write that recorded the cost. The stopped run's
 /// settle-only steps leave that cost alone: the ledger total does not
@@ -1634,6 +1700,97 @@ async fn a_settle_only_step_never_records_what_a_kept_agent_recorded() {
         paid
     );
     assert!(!run.owes());
+}
+
+/// A tool whose spend the ledger refuses, cut by a crash after its kept
+/// write and before the step's checkpoint, is not run again on restore:
+/// the kept write carries the refused spend, so the restored run owes it
+/// and records it once when the ledger is back.
+#[tokio::test]
+async fn a_kept_tool_write_carries_the_spend_its_ledger_refused() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates, ledger, io, id) = crash_after_refused_a().await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not run again"
+    );
+    assert!(run.owes(), "the kept write's refused spend is owed");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger.down.store(false, Ordering::SeqCst);
+    done(drive(&mut run, &io, &store).await);
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}
+/// A run restored with a refused tool spend in its next step's kept write
+/// and then stopped owes that spend: the settle-only step moves it out of
+/// the kept write once, a run loaded without `restore` keeps that move
+/// across its step, and the retried step applies the kept result without
+/// recording the spend again.
+#[tokio::test]
+async fn a_stopped_run_records_the_spend_a_pending_kept_tool_write_owes_once() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates, ledger, io, id) = crash_after_refused_a().await;
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.stop(Stop::Cancelled).unwrap();
+    let mut run = restart(&store, &run).await;
+    assert!(
+        run.owes(),
+        "the stopped run owes the kept write's refused spend"
+    );
+    assert!(matches!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Failed(_)
+    ));
+    assert!(run.owes(), "the ledger is still down");
+    store.save(run.checkpoint()).await.unwrap();
+    let mut loaded = GraphRun::from_checkpoint(&store.latest(id).await.unwrap().unwrap()).unwrap();
+    assert!(loaded.owes(), "the moved spend is in the checkpoint");
+    assert!(matches!(
+        loaded.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Failed(_)
+    ));
+    store.save(loaded.checkpoint()).await.unwrap();
+    drop(loaded);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    assert!(run.owes());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger.down.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Failed(_)
+    ));
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    let mut run = restart(&store, &run).await;
+    assert!(!run.owes(), "the kept write's spend was taken");
+    run.retry(None).unwrap();
+    let mut run = restart(&store, &run).await;
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not run again"
+    );
+    assert_eq!(state["x"], json!("a1"));
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
 }
 
 struct Nested {

@@ -439,6 +439,16 @@ impl AgentRun {
         self.settle(io).await
     }
 
+    /// Removes and returns everything this run owes, per key with the id
+    /// of the hold that covers it, for a caller that drops the run and
+    /// takes the debt over, such as a graph leaving a node. The run then
+    /// owes nothing. Output: the entries in the order owed.
+    pub fn take_owed(&mut self) -> Vec<(String, Usage, Option<u64>)> {
+        let taken = std::mem::take(&mut self.unrecorded);
+        assert!(!self.owes());
+        taken
+    }
+
     /// Removes and returns what this run owes under `keys`, per key, for
     /// a caller that takes the debt over, such as the caller of a member
     /// run on its ledger. Entries under other keys stay owed here. Taking
