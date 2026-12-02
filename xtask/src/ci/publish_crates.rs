@@ -289,44 +289,106 @@ mod tests {
         );
     }
 
-    /// The maven and swift publish jobs check, in their first step, that
-    /// every secret the job reads is set, so a missing environment or
-    /// secret fails before anything is signed, staged or pushed.
-    /// Input: release.yml. Output: passes when each secret is checked first.
+    /// Returns the body of job `name` in workflow `text`: the lines after
+    /// its `  name:` header up to the next job. Input: the workflow text
+    /// and the job name. Output: the body, empty when there is no such job.
+    fn job_body(text: &str, name: &str) -> String {
+        let header = format!("  {name}:");
+        text.lines()
+            .skip_while(|l| *l != header)
+            .skip(1)
+            .take_while(|l| {
+                !(l.starts_with("  ") && l.as_bytes().get(2).is_some_and(u8::is_ascii_lowercase))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Returns the job-level value of `key` in job body `job`, or the
+    /// `name:` under it when the value is a block, as for `environment`.
+    /// Input: the body and the key. Output: the value, or None.
+    fn job_value(job: &str, key: &str) -> Option<String> {
+        let prefix = format!("    {key}:");
+        let mut lines = job.lines().skip_while(|l| !l.starts_with(&prefix));
+        let value = lines.next()?[prefix.len()..].trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+        lines
+            .next()
+            .and_then(|l| l.trim().strip_prefix("name: "))
+            .map(str::to_string)
+    }
+
+    /// Returns the jobs `job` lists under `needs`. Input: a job body.
+    /// Output: the job names, empty when it needs none.
+    fn job_needs(job: &str) -> Vec<String> {
+        job_value(job, "needs")
+            .unwrap_or_default()
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+
+    /// Every publish job has a preflight that crates and the job itself
+    /// need, so a missing setup fails before crates.io: maven and swift on
+    /// the publish job's environment refusing a missing secret, pypi with
+    /// no environment (one would be auto-created) reading its settings.
+    /// Input: release.yml. Output: passes when every gate is in place.
     #[test]
-    fn release_publish_jobs_refuse_a_missing_secret_first() {
+    fn release_preflights_gate_crates_and_every_publish_job() {
         let text =
             std::fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
-        for name in ["maven", "swift"] {
-            let header = format!("  {name}:");
-            let job = text
-                .lines()
-                .skip_while(|l| *l != header)
-                .skip(1)
-                .take_while(|l| {
-                    !(l.starts_with("  ")
-                        && l.as_bytes().get(2).is_some_and(u8::is_ascii_lowercase))
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(!job.is_empty(), "no {name} job");
-            let mut steps = job.split("\n      - ").skip(1);
-            let first = steps.next().expect("job has steps");
-            let secrets: Vec<&str> = job
-                .split("secrets.")
-                .skip(1)
-                .map(|s| {
-                    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .next()
-                        .unwrap()
-                })
-                .collect();
-            assert!(!secrets.is_empty(), "{name} reads no secret");
-            for secret in secrets {
+        let crates = job_needs(&job_body(&text, "crates"));
+        for publish in ["pypi", "maven", "swift"] {
+            let preflight = format!("preflight-{publish}");
+            let pre = job_body(&text, &preflight);
+            let job = job_body(&text, publish);
+            assert!(!pre.is_empty(), "no {preflight} job");
+            assert!(!job.is_empty(), "no {publish} job");
+            let environment = job_value(&pre, "environment");
+            if publish == "pypi" {
+                assert_eq!(
+                    environment, None,
+                    "{preflight} would create its environment"
+                );
                 assert!(
-                    first.contains(&format!("${{{{ secrets.{secret} }}}}"))
-                        && first.contains("exit 1"),
-                    "{name}: first step does not refuse a missing {secret}"
+                    pre.contains("/environments/pypi")
+                        && pre.contains("deployment_branch_policy")
+                        && pre.contains("exit 1"),
+                    "{preflight} does not refuse a missing pypi environment"
+                );
+            } else {
+                assert!(environment.is_some(), "{preflight} names no environment");
+                assert_eq!(environment, job_value(&job, "environment"), "{preflight}");
+                assert!(
+                    !environment.unwrap().contains("release"),
+                    "{preflight} would ask for the release approval"
+                );
+            }
+            assert!(job_needs(&pre).is_empty(), "{preflight} waits on a job");
+            assert_eq!(job_value(&pre, "runs-on").as_deref(), Some("ubuntu-latest"));
+            assert!(crates.contains(&preflight), "crates skips {preflight}");
+            assert!(
+                job_needs(&job).contains(&preflight),
+                "{publish} skips {preflight}"
+            );
+            if let Some(condition) = job_value(&job, "if") {
+                assert!(
+                    condition.contains(&format!("needs.{preflight}.result == 'success'")),
+                    "{publish} can start without {preflight}"
+                );
+            }
+            for secret in job.split("secrets.").skip(1).map(|s| {
+                s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap()
+            }) {
+                assert!(
+                    pre.contains(&format!("${{{{ secrets.{secret} }}}}")) && pre.contains("exit 1"),
+                    "{preflight} does not refuse a missing {secret}"
                 );
             }
         }
