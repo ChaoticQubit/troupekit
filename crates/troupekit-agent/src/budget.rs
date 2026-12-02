@@ -252,6 +252,47 @@ impl Reservation {
             None => Ok(()),
         }
     }
+
+    /// Moves this in-process hold's slots for `keys` into a new hold of
+    /// the same amount, so a caller can keep that room after this run
+    /// hands the keys' debt over. A store hold has no slots to move.
+    /// Output: the moved part, or None when no slot names a key.
+    pub(crate) fn split_off(&mut self, keys: &[String]) -> Option<Reservation> {
+        let before = self.slots.len();
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slots)
+            .into_iter()
+            .partition(|(_, k)| keys.contains(k));
+        self.slots = kept;
+        assert_eq!(moved.len() + self.slots.len(), before, "a split loses no slot");
+        if moved.is_empty() {
+            return None;
+        }
+        assert!(self.stored.is_none(), "a store hold has no slots");
+        Some(Reservation {
+            slots: moved,
+            amount: self.amount,
+            stored: None,
+        })
+    }
+}
+
+/// In-process holds a member hands its caller with its debt, carried in
+/// `ToolOutput::room`. The caller takes them once into its own kept
+/// holds; any still here are freed when the last handle drops, so each
+/// slot is freed exactly once.
+pub(crate) struct HandedRoom(Mutex<Vec<Reservation>>);
+
+impl HandedRoom {
+    /// Wraps `room` for the hand-over. Output: the wrapper.
+    pub(crate) fn new(room: Vec<Reservation>) -> HandedRoom {
+        HandedRoom(Mutex::new(room))
+    }
+
+    /// Removes and returns the holds, leaving none for a clone of the
+    /// handle to take or free again. Output: the holds.
+    pub(crate) fn take(&self) -> Vec<Reservation> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
 }
 
 impl Drop for Reservation {
@@ -1305,5 +1346,44 @@ mod tests {
         assert_eq!(ledger.usage("goal:1"), u + u);
         assert_eq!(ledger.period_total("user:1").await.unwrap(), 14);
         assert_eq!(ledger.usage("other"), Usage::default());
+    }
+
+    #[test]
+    fn a_split_hold_frees_each_slot_once_wherever_it_ends() {
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "split:scope".into(),
+                max_usd_micros: 100,
+            }),
+            user: Some(PeriodLimit {
+                key: "split:user".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        let id = 0x5911_7001;
+        let mut r = reserve(&limits, id, 7);
+        assert_eq!(reserved(id, "split:scope"), 7);
+        assert_eq!(reserved(id, "split:user"), 7);
+        let part = r.split_off(&["split:user".into()]).unwrap();
+        assert!(r.split_off(&["split:user".into()]).is_none());
+        drop(r);
+        assert_eq!(reserved(id, "split:scope"), 0);
+        assert_eq!(reserved(id, "split:user"), 7, "the split part still holds");
+        let room = Arc::new(HandedRoom::new(vec![part]));
+        let copy = room.clone();
+        let taken = copy.take();
+        assert!(room.take().is_empty(), "a hold was taken twice");
+        drop((room, copy));
+        assert_eq!(reserved(id, "split:user"), 7, "the taker's hold was freed early");
+        drop(taken);
+        assert_eq!(reserved(id, "split:user"), 0);
+        let mut r = reserve(&limits, id, 5);
+        let part = r.split_off(&["split:scope".into()]).unwrap();
+        drop(Arc::new(HandedRoom::new(vec![part])));
+        assert_eq!(reserved(id, "split:scope"), 0, "a dropped hand-over leaked its room");
+        assert_eq!(reserved(id, "split:user"), 5);
+        drop(r);
+        assert_eq!(reserved(id, "split:user"), 0);
     }
 }

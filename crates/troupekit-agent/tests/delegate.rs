@@ -838,7 +838,7 @@ async fn a_member_hands_what_it_still_owes_to_the_caller() {
     assert_eq!(out.recorded_keys, ["goal:1"]);
     assert_eq!(
         out.owed,
-        [("goal:1".to_string(), out.usage)],
+        [("goal:1".to_string(), out.usage, None)],
         "the owed call is the caller's to record"
     );
 }

@@ -301,7 +301,7 @@ async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
             Ok(ToolOutput::text("ok")
                 .with_usage(spend)
                 .with_recorded_keys(vec!["goal:1".into()])
-                .with_owed(vec![("goal:1".into(), owed)]))
+                .with_owed(vec![("goal:1".into(), owed, None)]))
         }))
         .unwrap();
     let io = io(calls_then_answers(), tools, ledger.clone(), "");
@@ -318,4 +318,404 @@ async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
         "the tool recorded the rest itself"
     );
     assert_eq!(run.usage().cost_usd_micros, 700);
+}
+
+/// A ledger with store holds, refusing every record while `down` is set.
+/// Holds behave as the SQLite store's: `record_held` ends the key's hold
+/// and counts at most once per key, and a released hold keeps what it
+/// recorded.
+#[derive(Default)]
+struct Holding {
+    inner: InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+    next: std::sync::atomic::AtomicU64,
+    holds: std::sync::Mutex<std::collections::HashMap<u64, (u64, Vec<String>, bool)>>,
+}
+
+impl Holding {
+    fn usage_of(&self, key: &str) -> u64 {
+        self.inner.usage(key).cost_usd_micros
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Holding {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let keys = caps.iter().map(|(k, _)| k.to_string()).collect();
+        self.holds.lock().unwrap().insert(id, (amount, keys, false));
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        let holds = self.holds.lock().unwrap();
+        let live = holds
+            .values()
+            .filter(|(_, keys, ended)| !ended && keys.iter().any(|k| k == key));
+        Ok(live.map(|(amount, _, _)| amount).sum())
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        if let Some(h) = self.holds.lock().unwrap().get_mut(&id) {
+            h.2 = true;
+        }
+        Ok(())
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        if let Some((_, keys, _)) = self.holds.lock().unwrap().get_mut(&hold) {
+            let Some(at) = keys.iter().position(|k| k == key) else {
+                return Ok(());
+            };
+            keys.remove(at);
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A tool hands the graph a debt on `goal:1` under its store hold on
+/// `goal:1` and `user:1`, and the ledger refuses it. The graph keeps the
+/// hold id with the debt, so a settle retried from a checkpoint taken
+/// before the write counts it once and the tool's hold on `user:1` stays.
+#[tokio::test]
+async fn a_graph_settle_retried_after_the_write_counts_a_handed_debt_once() {
+    let ledger = Arc::new(Holding::default());
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    let l = ledger.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            let l = l.clone();
+            async move {
+                let caps = [("goal:1", 1_000_000), ("user:1", 1_000_000)];
+                let troupekit_core::store::Hold::Held(id) = l.hold(&caps, 100).await.unwrap() else {
+                    panic!("the hold fits");
+                };
+                l.down.store(true, Ordering::SeqCst);
+                Ok(ToolOutput::text("ok")
+                    .with_usage(owed)
+                    .with_recorded_keys(vec!["goal:1".into()])
+                    .with_owed(vec![("goal:1".into(), owed, Some(id))]))
+            }
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    for _ in 0..10 {
+        if run.owes() {
+            break;
+        }
+        run.step(&io).await;
+    }
+    assert!(run.owes(), "the refused handed debt stays owed");
+    let cut = run.checkpoint();
+    ledger.down.store(false, Ordering::SeqCst);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.usage_of("goal:1"), 300);
+    assert_eq!(ledger.held("user:1").await.unwrap(), 100, "the graph released the tool's hold");
+    let mut retried = GraphRun::from_checkpoint(&cut).unwrap();
+    assert!(matches!(drive(&mut retried, &io).await, GraphOutcome::Done(_)));
+    assert!(!retried.owes());
+    assert_eq!(
+        ledger.usage_of("goal:1"),
+        300,
+        "a settle retried after the ledger wrote counted the handed debt twice"
+    );
+}
+
+impl Holding {
+    /// Ends every hold as its expiry would: the rows stay, holding
+    /// nothing, and still remember the keys they recorded.
+    fn expire_all(&self) {
+        for h in self.holds.lock().unwrap().values_mut() {
+            h.2 = true;
+        }
+    }
+}
+
+/// A graph whose tool node asks a stored member on a holding ledger. The
+/// member's own record is refused, so it hands its 20 micros to the node
+/// with its hold id and saves. `keep_down` leaves the ledger refusing
+/// after the member returns, so the node's own record fails too.
+struct GraphRerun {
+    ledger: Arc<Holding>,
+    io: SimpleGraphIo,
+    keep_down: Arc<std::sync::atomic::AtomicBool>,
+    start: troupekit_core::store::Checkpoint,
+}
+
+impl GraphRerun {
+    async fn new() -> GraphRerun {
+        let ledger = Arc::new(Holding::default());
+        let model = Arc::new(FnModel::new("fake/m", |_| text_reply("member answer", 10)));
+        let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        member_io.ledger = ledger.clone();
+        let persona = troupekit_agent::Persona::parse(
+            "test/helper.toml",
+            "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+             instructions = 'Answer it.'\nmodel = 'fake/m'\n",
+        )
+        .unwrap();
+        let store = Arc::new(troupekit_core::inmem::InMemCheckpoints::default());
+        let member = Arc::new(
+            troupekit_agent::AgentTool::new(
+                "inner",
+                "Asks the helper.",
+                persona,
+                Arc::new(member_io),
+                troupekit_agent::DelegateSettings::default().with_store(store),
+            )
+            .unwrap(),
+        );
+        let keep_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (l, keep) = (ledger.clone(), keep_down.clone());
+        let mut tools = ToolRegistry::new();
+        tools
+            .register(FnTool::new("t", move |_, ctx| {
+                let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                async move {
+                    l.down.store(true, Ordering::SeqCst);
+                    let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
+                    l.down.store(keep.load(Ordering::SeqCst), Ordering::SeqCst);
+                    out
+                }
+            }))
+            .unwrap();
+        let io = io(calls_then_answers(), tools, ledger.clone(), "");
+        let limits = Limits {
+            scope: period("goal:1"),
+            ..Limits::default()
+        };
+        let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+        let run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+        let start = run.checkpoint();
+        GraphRerun {
+            ledger,
+            io,
+            keep_down,
+            start,
+        }
+    }
+
+    /// Drives the graph from its saved start and drops it unsaved, as a
+    /// crash before its step's save does. Output: none.
+    async fn crash_after_run(&self) {
+        let mut run = GraphRun::from_checkpoint(&self.start).unwrap();
+        let _ = drive(&mut run, &self.io).await;
+    }
+}
+
+/// The tool node records the member's handed debt and the graph crashes
+/// before saving. Its rerun restores the same done member, which hands
+/// the debt again with its hold id, and it counts once, before and after
+/// the hold ends.
+#[tokio::test]
+async fn a_graph_rerun_after_its_node_recorded_counts_a_handed_debt_once() {
+    let r = GraphRerun::new().await;
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20);
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "the rerun counted the debt twice");
+    r.ledger.expire_all();
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "a rerun after the hold ended counted it twice");
+}
+
+/// The tool node's record of the member's handed debt is refused and the
+/// graph crashes before saving. The rerun restores the done member, which
+/// must hand the debt again or it is lost; it counts once though the hold
+/// already ended.
+#[tokio::test]
+async fn a_graph_rerun_after_its_node_was_refused_counts_a_handed_debt_once() {
+    let r = GraphRerun::new().await;
+    r.keep_down.store(true, Ordering::SeqCst);
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 0);
+    r.keep_down.store(false, Ordering::SeqCst);
+    r.ledger.down.store(false, Ordering::SeqCst);
+    r.ledger.expire_all();
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "the handed debt was lost with the graph's step");
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "a second rerun counted the debt twice");
+}
+
+const FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// The user cap of the fan rows: one member's worst case fits under it
+/// alone, two do not.
+const FAN_CAP: u64 = 30_000;
+
+/// A delegate tool around a member on `ledger` whose one reply costs 20
+/// micros and whose worst case is above 20,000. Output: the tool and the
+/// member's model, which counts its calls.
+fn big_member(ledger: Arc<FailsOnce>) -> (Arc<troupekit_agent::AgentTool>, Arc<FnModel>) {
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("member answer", 10)));
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model.clone(), PRICE);
+    io.ledger = ledger;
+    let persona = troupekit_agent::Persona::parse(
+        "test/big.toml",
+        "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+         instructions = 'Answer it.'\nmodel = 'fake/m'\nmax_tokens = 10000\n",
+    )
+    .unwrap();
+    let tool = troupekit_agent::AgentTool::new(
+        "inner",
+        "Asks a helper.",
+        persona,
+        Arc::new(io),
+        troupekit_agent::DelegateSettings::default(),
+    )
+    .unwrap();
+    (Arc::new(tool), model)
+}
+
+/// Asks `member` on behalf of the calling node. Output: the member's reply.
+async fn ask(member: &troupekit_agent::AgentTool, ctx: &troupekit_tools::ToolContext) -> Result<ToolOutput, troupekit_tools::ToolError> {
+    troupekit_tools::Tool::call(member, json!({"task": "Go"}), ctx).await
+}
+
+/// A fan graph on a ledger without store holds, under a 30,000 user cap:
+/// tool nodes `a` and `b` each ask a big member in one step, and `b` starts
+/// only after `a`'s member returned. The ledger refuses records `1..=last`,
+/// so with `last` 1 only member A's own record is refused.
+struct Fan {
+    ledger: Arc<FailsOnce>,
+    io: SimpleGraphIo,
+    b_model: Arc<FnModel>,
+}
+
+impl Fan {
+    fn new(last: usize) -> Fan {
+        let ledger = FailsOnce::span(1, last);
+        let (a, _) = big_member(ledger.clone());
+        let (b, b_model) = big_member(ledger.clone());
+        let a_done = Arc::new(tokio::sync::Notify::new());
+        let signal = a_done.clone();
+        let mut tools = ToolRegistry::new();
+        tools
+            .register(FnTool::new("s", |_, _| async { Ok(ToolOutput::text("seed")) }))
+            .unwrap();
+        tools
+            .register(FnTool::new("a", move |_, ctx| {
+                let (a, signal) = (a.clone(), signal.clone());
+                async move {
+                    let out = ask(&a, &ctx).await;
+                    signal.notify_one();
+                    out
+                }
+            }))
+            .unwrap();
+        tools
+            .register(FnTool::new("b", move |_, ctx| {
+                let (b, wait) = (b.clone(), a_done.clone());
+                async move {
+                    wait.notified().await;
+                    tokio::task::yield_now().await;
+                    ask(&b, &ctx).await
+                }
+            }))
+            .unwrap();
+        let io = io(calls_then_answers(), tools, ledger.clone(), "");
+        Fan { ledger, io, b_model }
+    }
+
+    async fn run(&self) -> GraphRun {
+        let limits = Limits {
+            user: Some(PeriodLimit {
+                key: "user:1".into(),
+                max_usd_micros: FAN_CAP,
+            }),
+            ..Limits::default()
+        };
+        let flow = Workflow::parse("test/fan.toml", FAN).unwrap();
+        let mut run = GraphRun::new(flow, Map::new(), limits, &self.io).await.unwrap();
+        let _ = drive(&mut run, &self.io).await;
+        run
+    }
+}
+
+/// Member A hands its 20 micros and in-process room to node `a`, and the
+/// graph's record of it is refused too. The room must stay held while the
+/// graph owes, so member B, whose worst case fits only alone, pauses with
+/// no model call; the graph records A's cost once when it settles.
+#[tokio::test]
+async fn a_parallel_node_is_not_admitted_into_room_a_refused_handed_debt_still_needs() {
+    let fan = Fan::new(2);
+    let run = fan.run().await;
+    assert_eq!(
+        fan.b_model.calls(),
+        0,
+        "member B was admitted into room A's refused handed debt still needs"
+    );
+    assert!(!run.owes(), "the graph settled A's debt when its step ended");
+    assert_eq!(fan.ledger.cost("user:1"), 20, "A's handed debt was not counted exactly once");
+}
+
+/// The graph records member A's handed debt at once, so the room A handed
+/// over is freed right after that record and member B is admitted.
+#[tokio::test]
+async fn a_handed_room_is_freed_once_the_graph_records_the_debt() {
+    let fan = Fan::new(1);
+    let run = fan.run().await;
+    assert_eq!(fan.b_model.calls(), 1, "a recorded debt's room lingered and kept B out");
+    assert!(!run.owes());
+    assert_eq!(fan.ledger.cost("user:1"), 40);
+}
+
+/// Every record is refused, so the graph ends owing A's debt and holds its
+/// room. A probe member is kept out while the run lives and fits once the
+/// run is dropped, so the room is freed on drop.
+#[tokio::test]
+async fn a_dropped_graph_frees_the_room_of_the_debt_it_still_owed() {
+    let fan = Fan::new(1_000);
+    let run = fan.run().await;
+    assert!(run.owes(), "the refusing ledger took the debt");
+    let (probe, probe_model) = big_member(fan.ledger.clone());
+    let probe_ctx = |index: usize| {
+        troupekit_tools::ToolContext::for_call(troupekit_core::ids::RunId::new(), 0, index)
+            .with_ledger(
+                troupekit_core::store::LedgerId::of(fan.ledger.as_ref()),
+                vec!["user:1".into()],
+            )
+            .with_periods(
+                None,
+                Some(PeriodLimit {
+                    key: "user:1".into(),
+                    max_usd_micros: FAN_CAP,
+                }),
+            )
+    };
+    let _ = ask(&probe, &probe_ctx(0)).await;
+    assert_eq!(probe_model.calls(), 0, "the owing run's room was not held");
+    drop(run);
+    let _ = ask(&probe, &probe_ctx(1)).await;
+    assert_eq!(probe_model.calls(), 1, "the dropped run's room was never freed");
 }

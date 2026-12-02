@@ -172,6 +172,7 @@ impl StoreFactory for Postgres {
             Cap::BlobCap,
             Cap::Queue,
             Cap::Ledger,
+            Cap::Holds,
             Cap::Vectors,
             Cap::Keyword,
             Cap::Processes,
