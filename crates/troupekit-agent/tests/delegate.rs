@@ -691,7 +691,10 @@ async fn a_member_without_limits_pauses_on_the_leaders_user_cap() {
         "the member estimate is above what the user has left"
     );
     let error = tool_results(&run)[0].clone();
-    assert!(error.contains(r#""limit":"user""#), "{error}");
+    assert!(
+        error.contains(r#""limit":"run""#),
+        "the member's run cap is its share of the leader's user room: {error}"
+    );
     assert_eq!(
         shared.usage("user:u").cost_usd_micros,
         run.usage().cost_usd_micros,

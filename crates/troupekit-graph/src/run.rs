@@ -1923,7 +1923,8 @@ impl GraphRun {
             Some(m) => self.check_marks(m.done)?,
             None => BTreeMap::new(),
         };
-        let (results, failed_save) = self.run_branches(io, em, store, done).await;
+        let period = troupekit_agent::budget::period_room(&self.limits, io.agent().ledger()).await?;
+        let (results, failed_save) = self.run_branches(io, em, store, done, period).await;
         if let Some(e) = failed_save {
             return Err(e);
         }
@@ -2535,6 +2536,7 @@ impl GraphRun {
         em: &Emitter<'_>,
         store: Option<&dyn CheckpointStore>,
         mut done: BTreeMap<usize, Finished>,
+        period: Option<u64>,
     ) -> (Vec<Work>, Option<GraphError>) {
         let workers = self.workers();
         let live = slots(&self.branches);
@@ -2548,6 +2550,7 @@ impl GraphRun {
             };
             left / working
         });
+        let tool_cap = [tool_cap, period.map(|room| room / working)].into_iter().flatten().min();
         assert!(!even || tool_cap.is_some_and(|c| c <= self.free(false)));
         let ledger = LedgerId::of(io.agent().ledger());
         let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
@@ -3993,7 +3996,7 @@ mod tests {
                     usage: Usage::default(),
                 },
             );
-            let _ = run.run_branches(&io, &em, None, done).await;
+            let _ = run.run_branches(&io, &em, None, done, None).await;
         }
 
         #[tokio::test]

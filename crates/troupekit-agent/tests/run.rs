@@ -619,6 +619,40 @@ async fn non_json_is_a_validation_failure() {
 }
 
 #[tokio::test]
+async fn a_tool_under_period_caps_only_is_capped_at_the_period_room() {
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let mut s = setup(vec![calls(&[("c1", "cap")]), text("done")], PRICE);
+    let seen = caps.clone();
+    s.io.tools
+        .register(Arc::new(typed_tool("cap", "records its cap", move |_: Q, ctx: ToolContext| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(ctx.max_usd_micros);
+                Ok(ToolOutput::text("ok"))
+            }
+        })))
+        .unwrap();
+    s.ledger.record("team", Usage { cost_usd_micros: 400_000, ..Default::default() }).await.unwrap();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['cap']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert!(matches!(run_to_end(&mut run, &s.io).await, StepOutcome::Done(_)));
+    let caps = caps.lock().unwrap().clone();
+    assert_eq!(caps.len(), 1);
+    assert!(
+        matches!(caps[0], Some(cap) if cap > 0 && cap <= 600_000),
+        "a tool spends within what the period has left: {caps:?}"
+    );
+}
+
+#[tokio::test]
 async fn judge_eval_runs_and_counts_usage() {
     let judge = Ok(CompletionResponse {
         message: Message::text(Role::Assistant, "{\"score\": 8, \"reason\": \"short\"}"),

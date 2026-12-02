@@ -1471,16 +1471,22 @@ impl AgentRun {
     }
 
     /// Runs the step's tool `calls` at once, each allowed an even part of
-    /// the remaining run budget, then adds the spend they report to the run
-    /// and to each ledger key the tool did not record already. Returns
-    /// `Continue`, or `Failed` when the ledger refuses the spend.
+    /// the smaller of the run's and the periods' remaining room, then adds
+    /// the spend they report to the run and to each ledger key the tool did
+    /// not record already. Returns `Continue`, `Retry` when the ledger
+    /// cannot be read, or `Failed` when the ledger refuses the spend.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
         let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
-        let each = self
+        let period = match budget::period_room(&self.limits, io.ledger()).await {
+            Ok(room) => room,
+            Err(e) => return unrecorded_retry(&e),
+        };
+        let run = self
             .limits
             .run
-            .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
+            .map(|max| max.saturating_sub(self.usage.cost_usd_micros));
+        let each = [run, period].into_iter().flatten().min().map(|room| room / count);
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
         let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());

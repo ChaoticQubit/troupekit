@@ -223,6 +223,88 @@ async fn knowledge_refuses_an_index_built_by_another_embedder() {
     reader("onnx/e5-small").build().await.unwrap();
 }
 
+/// A hashing embedder billed at one micro per byte embedded, with its
+/// price confirmed or not.
+struct PerByte {
+    inner: HashingEmbedder,
+    verified: bool,
+}
+
+#[async_trait::async_trait]
+impl Embedder for PerByte {
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.inner.embed(texts).await
+    }
+
+    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        let bytes: u64 = texts.iter().map(|t| t.len() as u64).sum();
+        let usage = Usage { input_tokens: bytes, cost_usd_micros: bytes, ..Default::default() };
+        Ok(troupekit_context::embed::Embedded { vectors: self.inner.embed(texts).await?, usage })
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        1_000_000
+    }
+
+    fn price_verified(&self) -> bool {
+        self.verified
+    }
+}
+
+const QUERY: &str = "how many days do refunds take";
+
+async fn search_under_a_user_cap(verified: bool, spent_before: u64) -> (String, u64) {
+    use troupekit_agent::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
+    let dir = tempfile::tempdir().unwrap();
+    let docs = docs(dir.path());
+    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified });
+    let reader = || {
+        Agent::new("reader")
+            .instructions("Read.")
+            .model("fake/m")
+            .model_client(calling("search_knowledge", json!({ "query": QUERY })))
+            .price(troupekit_providers::Price::FREE)
+            .checkpoints(Storage::sqlite(dir.path().join("kb.db")))
+            .knowledge(Knowledge::dir(&docs).embedder(embedder.clone()))
+    };
+    reader().build().await.unwrap();
+    let ledger = Arc::new(InMemoryLedger::default());
+    ledger
+        .record("user:u", Usage { cost_usd_micros: spent_before, ..Default::default() })
+        .await
+        .unwrap();
+    let built = reader()
+        .ledger(ledger.clone())
+        .limits(Limits {
+            user: Some(PeriodLimit { key: "user:u".into(), max_usd_micros: 1_000_000 }),
+            ..Limits::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let out = built.run_with("Refunds?").await.unwrap();
+    (out.text().to_string(), ledger.usage("user:u").cost_usd_micros)
+}
+
+#[tokio::test]
+async fn a_knowledge_search_past_the_user_room_is_refused_and_never_billed() {
+    let room = 10;
+    let (text, total) = search_under_a_user_cap(true, 1_000_000 - room).await;
+    assert!(text.contains("spend cap"), "{text}");
+    assert_eq!(total, 1_000_000 - room, "the query embed of {} bytes never ran", QUERY.len());
+}
+
+#[tokio::test]
+async fn a_knowledge_search_at_an_unconfirmed_price_is_refused_under_a_user_cap() {
+    let (text, total) = search_under_a_user_cap(false, 0).await;
+    assert!(text.contains("not confirmed"), "{text}");
+    assert_eq!(total, 0, "no embed was billed");
+}
+
 #[tokio::test]
 async fn knowledge_dir_ingests_once_then_skips() {
     let dir = tempfile::tempdir().unwrap();

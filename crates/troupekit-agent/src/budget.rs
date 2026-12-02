@@ -500,6 +500,24 @@ async fn period_crossed(
     Ok(None)
 }
 
+/// The room left under the scope and user caps of `limits`: each cap
+/// minus its ledger total and its holds, in this process and in the
+/// store, and the smaller of the two. Read only, so a caller that spends
+/// it must still record what it spent. Output: the room, or `None` when
+/// no period cap is set.
+pub async fn period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<u64>, CoreError> {
+    let id = ledger_id(ledger);
+    let mut room: Option<u64> = None;
+    for cap in [&limits.scope, &limits.user].into_iter().flatten() {
+        let held = reserved(id, &cap.key).saturating_add(ledger.held(&cap.key).await?);
+        let used = ledger.period_total(&cap.key).await?.saturating_add(held);
+        let left = cap.max_usd_micros.saturating_sub(used);
+        room = Some(room.map_or(left, |r| r.min(left)));
+    }
+    assert!(room.is_some() == (limits.scope.is_some() || limits.user.is_some()));
+    Ok(room)
+}
+
 /// Adds one call's `usage` to the ledger under the scope and user keys of
 /// `limits`, when they are set, once per distinct key, so scope and user
 /// caps on one key charge it once. Returns the first ledger failure.
