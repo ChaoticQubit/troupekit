@@ -2914,6 +2914,17 @@ impl UsageLedger for OpLedger {
     }
 }
 
+/// `run` restored from its checkpoint with each owed entry cut to the four
+/// items an earlier 0.5 build saved, so its hold-less entries carry no
+/// call op and settle under the op of their slot. Output: the copy.
+fn without_ops(run: &AgentRun) -> AgentRun {
+    let mut saved = run.checkpoint();
+    for e in saved.state["unrecorded"].as_array_mut().unwrap() {
+        e.as_array_mut().unwrap().truncate(4);
+    }
+    AgentRun::from_checkpoint(&saved).unwrap()
+}
+
 /// Limits with a scope cap on `scope` and, when given, a user cap on
 /// `user`, both far above any test call. Output: the limits.
 fn period_caps(scope: &str, user: Option<&str>) -> Limits {
@@ -3076,6 +3087,7 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
     .await
     .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let mut run = without_ops(&run);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
@@ -3184,6 +3196,7 @@ async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
     .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     assert!(run.owes());
+    let mut run = without_ops(&run);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
