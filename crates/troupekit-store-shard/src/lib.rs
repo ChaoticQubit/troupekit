@@ -972,6 +972,16 @@ impl JobQueue for Sharded {
         }
     }
 
+    /// Reports whether every shard's queue renews. A lazy store opens
+    /// shards on demand, so it reports true and a shard queue that cannot
+    /// renew fails each renew with its own error.
+    fn renews(&self) -> bool {
+        match &self.inner.source {
+            Source::Fixed(shards) => shards.iter().all(|s| s.queue.renews()),
+            Source::Lazy { .. } => true,
+        }
+    }
+
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         let (index, inner) = self.inner_lease(lease).await?;
         self.shard(index).await?.queue.renew(&inner, lease_ms).await

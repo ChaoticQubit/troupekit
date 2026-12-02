@@ -200,8 +200,8 @@ impl Runner {
         Ok(())
     }
 
-    /// Processes one claimed `lease`: renew it, refusing a queue that cannot
-    /// renew, and keep renewing it while it runs; restore with its kept
+    /// Processes one claimed `lease`: fail its job on a queue that cannot
+    /// renew, else renew the lease and keep renewing it while it runs; restore with its kept
     /// branch writes, step durably (timed as active work, or stopped once
     /// over its time limit), save when it moved and the lease is still
     /// held, then queue the outcome. A conflict or a lost lease returns
@@ -221,6 +221,14 @@ impl Runner {
     }
 
     async fn process_leased(&self, lease: &Lease) -> Result<Processed, HostError> {
+        if !self.queue.renews() {
+            let error = match self.queue.renew(lease, self.lease_ms).await {
+                Err(e) => e,
+                Ok(()) => CoreError::Store("the job queue does not renew leases".into()),
+            };
+            self.queue.fail(lease, &error.to_string()).await?;
+            return Err(error.into());
+        }
         let keeper = match LeaseKeeper::start(self.queue.clone(), lease.clone(), self.lease_ms)
             .await
         {

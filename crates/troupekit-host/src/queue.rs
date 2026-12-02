@@ -240,6 +240,10 @@ impl JobQueue for InMemQueue {
         Ok(Some((lease, prior)))
     }
 
+    fn renews(&self) -> bool {
+        true
+    }
+
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         assert!(lease_ms > 0, "a lease lasts some time");
         let now = self.clock.now_ms();
