@@ -2101,6 +2101,10 @@ impl GraphRun {
             if let Some(m) = child.marks.take() {
                 let next = child.steps + 1;
                 assert_eq!(m.step, next, "a child's marks are for its next step");
+                let id = child.run_id;
+                child.agents = child.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
+                    GraphError::Checkpoint(format!("run {id} made too many agent runs"))
+                })?;
                 child.keep_dropped_usage(&m.done)?;
                 dropped.extend(m.done.into_keys().map(|slot| slot.node));
                 let makes_children = child
@@ -2115,10 +2119,6 @@ impl GraphRun {
                     })?;
                     child.gone = std::mem::take(&mut child.made);
                 }
-                let id = child.run_id;
-                child.agents = child.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
-                    GraphError::Checkpoint(format!("run {id} made too many agent runs"))
-                })?;
                 if let Some(r) = child.reserve.as_mut().filter(|r| r.step == next) {
                     r.step += 1;
                 }
