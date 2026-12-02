@@ -823,13 +823,26 @@ mod tests {
                 })
             })
             .filter(|(_, parts)| {
-                parts[1..]
+                let steps = &parts[1..];
+                let suite = steps
                     .iter()
-                    .any(|s| s.contains("cargo xtask check-asserts"))
+                    .position(|s| s.contains("cargo test --workspace"));
+                let asserts = steps
+                    .iter()
+                    .position(|s| s.contains("cargo xtask check-asserts"));
+                match (suite, asserts) {
+                    (Some(suite), Some(asserts)) => {
+                        asserts > suite && steps[asserts].contains("if: ${{ !cancelled() }}")
+                    }
+                    _ => false,
+                }
             })
             .map(|(job, _)| job)
             .collect();
-        assert!(!release.is_empty(), "no release PR job runs check-asserts");
+        assert!(
+            !release.is_empty(),
+            "no release PR job runs check-asserts after its full suite, under if: !cancelled()"
+        );
     }
 
     #[test]
