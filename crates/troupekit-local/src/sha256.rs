@@ -69,10 +69,14 @@ impl Sha256 {
             compress(&mut self.state, &block);
             self.buf_len = 0;
         }
-        let (blocks, rest) = data.as_chunks::<BLOCK>();
-        for block in blocks {
-            compress(&mut self.state, block);
+        let mut blocks = data.chunks_exact(BLOCK);
+        for block in &mut blocks {
+            compress(
+                &mut self.state,
+                block.try_into().expect("chunks_exact gives 64 bytes"),
+            );
         }
+        let rest = blocks.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
         assert!(self.buf_len < BLOCK, "a full block is always compressed");
@@ -97,8 +101,8 @@ impl Sha256 {
         assert_eq!(self.buf_len, 0, "padding ends on a block boundary");
         assert_eq!(self.total, total + pad_len as u64);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
-            *chunk = word.to_be_bytes();
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
     }
@@ -129,8 +133,8 @@ pub fn to_hex(digest: &[u8; 32]) -> String {
 
 fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
     let mut w = [0u32; 64];
-    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-        w[i] = u32::from_be_bytes(*word);
+    for (i, word) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes(word.try_into().expect("chunks_exact gives 4 bytes"));
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
