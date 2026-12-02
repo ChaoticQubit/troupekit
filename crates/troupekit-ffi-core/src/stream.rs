@@ -272,7 +272,7 @@ pub(crate) fn usage_of(usage: Usage) -> FfiUsage {
         cost_usd_micros: usage.cost_usd_micros,
         cache_read_tokens: usage.cache_read_tokens,
         cache_write_tokens: usage.cache_write_tokens,
-        cache_write_1h_tokens: 0,
-        local_cache_hits: 0,
+        cache_write_1h_tokens: usage.cache_write_1h_tokens,
+        local_cache_hits: usage.local_cache_hits,
     }
 }

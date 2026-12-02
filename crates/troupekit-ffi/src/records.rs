@@ -25,7 +25,8 @@ impl From<RuntimeSettings> for neutral::RuntimeSettings {
 
 /// Token counts and cost of a step or a run, mirrored from `FfiUsage`.
 /// Output only: built from the neutral value, never read back.
-/// Cost is in millionths of a US dollar.
+/// Cost is in millionths of a US dollar. The cache counts mean what
+/// they mean on `FfiUsage`; `cache_write_1h_tokens` is part of `cache_write_tokens`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -49,8 +50,8 @@ impl From<neutral::FfiUsage> for Usage {
             cost_usd_micros: value.cost_usd_micros,
             cache_read_tokens: value.cache_read_tokens,
             cache_write_tokens: value.cache_write_tokens,
-            cache_write_1h_tokens: 0,
-            local_cache_hits: 0,
+            cache_write_1h_tokens: value.cache_write_1h_tokens,
+            local_cache_hits: value.local_cache_hits,
         }
     }
 }

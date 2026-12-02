@@ -44,7 +44,8 @@ impl From<RuntimeSettings> for neutral::RuntimeSettings {
 
 /// Token counts and cost of a step or a run, mirrored from `FfiUsage`.
 /// Output only. Cost is in millionths of a US dollar.
-/// Exported as `Usage` (freeze open question Q3).
+/// Exported as `Usage` (freeze open question Q3). Cache counts as on
+/// `FfiUsage`; `cache_write_1h_tokens` is part of `cache_write_tokens`.
 #[pyclass(frozen, get_all, module = "troupekit")]
 #[derive(Clone, Copy, Debug)]
 pub struct Usage {
@@ -53,6 +54,8 @@ pub struct Usage {
     pub cost_usd_micros: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub local_cache_hits: u64,
 }
 
 impl From<neutral::FfiUsage> for Usage {
@@ -63,6 +66,8 @@ impl From<neutral::FfiUsage> for Usage {
             cost_usd_micros: value.cost_usd_micros,
             cache_read_tokens: value.cache_read_tokens,
             cache_write_tokens: value.cache_write_tokens,
+            cache_write_1h_tokens: value.cache_write_1h_tokens,
+            local_cache_hits: value.local_cache_hits,
         }
     }
 }
