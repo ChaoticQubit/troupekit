@@ -1523,13 +1523,28 @@ async fn store_key_needs_sqlcipher() {
 
 const CACHED: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":9}}}"#;
 
+const CACHED_SSE: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":7,\"cache_write_tokens\":9}}}\n\n\
+data: [DONE]\n\n";
+
 struct CachedReply;
 
 impl HostTransport for CachedReply {
     fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError> {
-        let headers = vec![HostHeader::new("content-type", "application/json")];
-        sink.head(200, request.url, headers);
-        sink.chunk(CACHED.as_bytes().to_vec());
+        let streamed = String::from_utf8_lossy(&request.body)
+            .replace(' ', "")
+            .contains("\"stream\":true");
+        let (kind, body) = if streamed {
+            ("text/event-stream", CACHED_SSE)
+        } else {
+            ("application/json", CACHED)
+        };
+        sink.head(
+            200,
+            request.url,
+            vec![HostHeader::new("content-type", kind)],
+        );
+        sink.chunk(body.as_bytes().to_vec());
         Ok(())
     }
 }

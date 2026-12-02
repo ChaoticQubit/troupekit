@@ -172,6 +172,8 @@ fn mirror_covers_every_event_body() {
         cost_usd_micros: 5,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_1h_tokens: 0,
+        local_cache_hits: 0,
     };
     let cases = vec![
         (
@@ -322,4 +324,21 @@ async fn failed_listener_setup_leaves_the_stream_usable() {
     assert!(stream.next().await.unwrap().is_some());
     let err = stream.listen_with(|| Ok(())).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn usage_mirror_keeps_every_cache_count() {
+    let usage = Usage {
+        input_tokens: 20,
+        cache_read_tokens: 7,
+        cache_write_tokens: 9,
+        cache_write_1h_tokens: 5,
+        local_cache_hits: 2,
+        ..Default::default()
+    };
+    let mirrored = crate::stream::usage_of(usage);
+    assert_eq!(mirrored.cache_read_tokens, 7, "{mirrored:?}");
+    assert_eq!(mirrored.cache_write_tokens, 9, "{mirrored:?}");
+    assert_eq!(mirrored.cache_write_1h_tokens, 5, "{mirrored:?}");
+    assert_eq!(mirrored.local_cache_hits, 2, "{mirrored:?}");
 }

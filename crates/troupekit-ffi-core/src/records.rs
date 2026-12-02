@@ -2,7 +2,10 @@
 /// `cost_usd_micros` is millionths of a US dollar from the model price;
 /// host models are free unless priced with `host_model_priced`.
 /// `cache_read_tokens` and `cache_write_tokens` are the parts of
-/// `input_tokens` a provider cache served or stored.
+/// `input_tokens` a provider cache served or stored; `cache_write_1h_tokens`
+/// is the part of the writes kept one hour (Anthropic, twice the input
+/// price), all writes when a reply gives no split; `local_cache_hits`
+/// counts replies the local cache served, not tokens.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FfiUsage {
@@ -11,6 +14,8 @@ pub struct FfiUsage {
     pub cost_usd_micros: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub local_cache_hits: u64,
 }
 
 /// Result of one finished agent run: the answer `text`, the typed

@@ -1339,6 +1339,8 @@ def test_usage_reports_provider_cache_tokens():
     assert result.usage.input_tokens == 3
     assert result.usage.cache_read_tokens == 2
     assert result.usage.cache_write_tokens == 1
+    assert result.usage.cache_write_1h_tokens == 0
+    assert result.usage.local_cache_hits == 0
 
 
 def test_every_case_is_implemented():

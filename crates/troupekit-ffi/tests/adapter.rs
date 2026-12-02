@@ -233,3 +233,17 @@ fn usage_keeps_cache_tokens() {
     assert_eq!(usage.cache_read_tokens, 7);
     assert_eq!(usage.cache_write_tokens, 9);
 }
+
+/// The binding usage keeps the one-hour cache writes and local cache hits.
+/// Input: a neutral usage with 5 one-hour write tokens and 2 local hits.
+/// Output: passes when the UniFFI `Usage` reports both.
+#[test]
+fn usage_keeps_hour_writes_and_local_hits() {
+    let mut usage = neutral::FfiUsage::default();
+    usage.cache_write_tokens = 9;
+    usage.cache_write_1h_tokens = 5;
+    usage.local_cache_hits = 2;
+    let usage = troupekit_ffi::Usage::from(usage);
+    assert_eq!(usage.cache_write_1h_tokens, 5);
+    assert_eq!(usage.local_cache_hits, 2);
+}

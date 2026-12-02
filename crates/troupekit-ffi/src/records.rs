@@ -35,6 +35,10 @@ pub struct Usage {
     pub cache_read_tokens: u64,
     #[uniffi(default = 0)]
     pub cache_write_tokens: u64,
+    #[uniffi(default = 0)]
+    pub cache_write_1h_tokens: u64,
+    #[uniffi(default = 0)]
+    pub local_cache_hits: u64,
 }
 
 impl From<neutral::FfiUsage> for Usage {
@@ -45,6 +49,8 @@ impl From<neutral::FfiUsage> for Usage {
             cost_usd_micros: value.cost_usd_micros,
             cache_read_tokens: value.cache_read_tokens,
             cache_write_tokens: value.cache_write_tokens,
+            cache_write_1h_tokens: 0,
+            local_cache_hits: 0,
         }
     }
 }
