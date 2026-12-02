@@ -688,7 +688,7 @@ async fn a_join_over_owing_child_flows_keeps_both_debts() {
         "each once"
     );
 }
-const SPEND_THEN_TOOL: &str = "name = 'slow_spender'\nstart = 's'\n[state]\ntopic = 'string'\nmid = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'spend'\nreads = ['topic']\nwrites = 'mid'\n[[nodes]]\nid = 'm'\nkind = 'tool'\ntool = 't'\nreads = ['mid']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'm'\n[[edges]]\nfrom = 'm'\nto = 'e'\n";
+const SPEND_THEN_TOOL: &str = "name = 'slow-spender'\nstart = 's'\n[state]\ntopic = 'string'\nmid = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'spend'\nreads = ['topic']\nwrites = 'mid'\n[[nodes]]\nid = 'm'\nkind = 'tool'\ntool = 't'\nreads = ['mid']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'm'\n[[edges]]\nfrom = 'm'\nto = 'e'\n";
 
 /// A live child flow holding tool spend the ledger refused makes the
 /// running parent owe it, and the child records it once when the ledger
@@ -701,8 +701,8 @@ async fn a_running_parent_owes_what_its_live_child_flow_owes() {
         ledger.clone(),
         model(),
         &[
-            ("parent", parent("slow_spender")),
-            ("slow_spender", SPEND_THEN_TOOL.into()),
+            ("parent", parent("slow-spender")),
+            ("slow-spender", SPEND_THEN_TOOL.into()),
         ],
     );
     let flow = io.flow("parent").await.unwrap();
