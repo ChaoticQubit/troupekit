@@ -463,6 +463,33 @@ fn conditional_task_compiles_to_switch() {
 }
 
 #[test]
+fn a_skippable_last_task_shares_the_answer_key_with_the_last_task_without_when() {
+    let state = "[crew.state]\ngo = 'bool'\nmore = 'bool'\n[[crew.tasks]]";
+    let text = crew(&[
+        &task("a", ""),
+        &task("b", ""),
+        &task("c", "when = 'go'\ncontext = ['b']"),
+        &task("d", "when = 'more'\ncontext = ['a', 'b']"),
+    ])
+    .replacen("[[crew.tasks]]", state, 1);
+    let table = compile(FILE, &text).unwrap();
+    assert_eq!(node(&table, "a")["writes"].as_str(), Some("a"));
+    assert_eq!(node(&table, "b")["writes"].as_str(), Some("output"));
+    assert_eq!(node(&table, "c")["writes"].as_str(), Some("c"));
+    assert_eq!(node(&table, "d")["writes"].as_str(), Some("output"));
+    assert_eq!(strs(&node(&table, "c")["reads"]), ["input", "output"]);
+    assert_eq!(strs(&node(&table, "d")["reads"]), ["input", "a", "output"]);
+    assert!(table["state"].get("b").is_none());
+    assert!(edge_list(&table).contains(&("when_d", "end", Some("false"))));
+    let all_skippable = crew(&[&task("a", "when = 'go'"), &task("b", "when = 'more'")]).replacen(
+        "[[crew.tasks]]",
+        state,
+        1,
+    );
+    refused(&all_skippable, "crew.tasks[1].when", "can skip every task");
+}
+
+#[test]
 fn human_input_task_keeps_an_approval_node() {
     let text = crew(&[&task("a", "human_input = true"), &task("b", "")]);
     let table = compile(FILE, &text).unwrap();
@@ -625,6 +652,26 @@ fn when_on_a_step_compiles_to_switch() {
         "steps[1].when",
         "not declared in [state]",
     );
+}
+
+#[test]
+fn when_on_a_key_that_is_not_bool_is_refused_at_compile() {
+    let steps = "name = 'p'\n[state]\ngo = 'string'\n\
+                 [[steps]]\nid = 'a'\nagent = 'x'\n\
+                 [[steps]]\nid = 'b'\nagent = 'y'\nwhen = 'go'\n";
+    refused(steps, "steps[1].when", "needs a `bool` key");
+    refused(
+        &steps.replace("'string'", "'bool?'"),
+        "steps[1].when",
+        "needs a `bool` key",
+    );
+    let crew_text = crew(&[&task("a", ""), &task("b", "when = 'go'"), &task("c", "")]).replacen(
+        "[[crew.tasks]]",
+        "[crew.state]\ngo = 'string'\n[[crew.tasks]]",
+        1,
+    );
+    refused(&crew_text, "crew.tasks[1].when", "needs a `bool` key");
+    assert!(compile(FILE, &steps.replace("'string'", "'bool'")).is_ok());
 }
 
 #[test]

@@ -287,8 +287,11 @@ impl AgentRun {
     /// Forks the run saved in `cp`, keeps its first `index` messages, adds
     /// the user message `input` and leaves the fork ready for a model call.
     /// The cut follows a user or tool message with every earlier tool call
-    /// answered, so it never splits a tool exchange. Returns the fork, or
-    /// `Setup` for a bad cut or input and `Checkpoint` for a bad checkpoint.
+    /// answered, so it never splits a tool exchange. The fork's turn count is
+    /// the assistant turns kept, its retries and host failure are cleared,
+    /// and its usage stays the source's, so spend caps count the whole
+    /// history. Returns the fork, or `Setup` for a bad cut or input and
+    /// `Checkpoint` for a bad checkpoint.
     pub fn fork_at_message(
         cp: &Checkpoint,
         index: usize,
@@ -326,6 +329,11 @@ impl AgentRun {
         child.messages.extend(input);
         child.state = RunState::CallModel;
         child.repaired = false;
+        let turns = child.messages.iter().filter(|m| m.role == Role::Assistant).count();
+        child.model_calls = u32::try_from(turns).unwrap_or(u32::MAX).min(source.model_calls);
+        child.retries = 0;
+        child.retry_at_ms = None;
+        child.host_failed = false;
         assert!(child.messages.len() >= index, "the fork keeps the cut");
         assert!(
             child.messages.len() <= index + 1,
