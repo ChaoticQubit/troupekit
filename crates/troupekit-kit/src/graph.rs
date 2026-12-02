@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, leased, Cancel, Claim, Discard, Held};
+use crate::built::{detached, held_elsewhere, leased, Cancel, Claim, Discard, Held};
 use crate::error::KitError;
 use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
 use crate::laws::Laws;
@@ -40,7 +40,7 @@ const MAX_GRAPH_RETRIES: u32 = 50;
 const DEFAULT_GRAPH_RETRIES: u32 = 3;
 
 /// How long a graph's lease on a run's job lasts by default, in ms.
-const DEFAULT_LEASE_MS: i64 = 300_000;
+pub(crate) const DEFAULT_LEASE_MS: i64 = 300_000;
 const RETRY_WAIT_CHUNK_MS: i64 = 300_000;
 pub(crate) const INPUT: &str = "input";
 pub(crate) const END: &str = "end";
@@ -140,9 +140,10 @@ impl Graph {
     }
 
     /// Sets how long this graph's lease on a run's job lasts, in ms, on
-    /// storage with a job queue. It is renewed every third of `lease_ms`
-    /// while the graph holds the run, so a step may take longer. Defaults
-    /// to 300_000. Panics when `lease_ms` is not positive.
+    /// storage with a job queue; it is renewed every third of `lease_ms`
+    /// while the graph holds the run. A process killed while holding a run
+    /// holds it until the lease ends, and other calls wait until then.
+    /// Defaults to 300_000. Panics when `lease_ms` is not positive.
     pub fn lease_ms(mut self, lease_ms: i64) -> Self {
         assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;
@@ -1264,12 +1265,16 @@ impl BuiltGraph {
     /// Output: the lease, `None` without a queue, or `Config` while another
     /// process or host worker holds it or for a queue that cannot renew.
     pub(crate) async fn hold(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
-        self.try_hold(run_id).await?.ok_or_else(|| {
-            KitError::config(
-                &self.inner.owner,
-                format!("run {run_id} is held by another worker; wait for it or cancel it first"),
-            )
-        })
+        if let Some(held) = self.try_hold(run_id).await? {
+            return Ok(held);
+        }
+        let inner = &self.inner;
+        let queue = inner
+            .queue
+            .as_ref()
+            .expect("only a job queue refuses a lease");
+        let now_ms = inner.io.base.agent.clock().now_ms();
+        Err(held_elsewhere(&inner.owner, queue.as_ref(), run_id, now_ms).await)
     }
 
     /// Leases run `run_id` as `hold` does and runs `work`, given the

@@ -24,7 +24,7 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{detached, leased, Cancel, Claim, Held, Queue, StreamIo};
+pub(crate) use stream::{detached, held_elsewhere, leased, Cancel, Claim, Held, Queue, StreamIo};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;

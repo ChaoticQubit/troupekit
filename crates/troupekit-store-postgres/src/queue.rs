@@ -455,6 +455,22 @@ impl JobQueue for PgStore {
         tx.commit().await.map_err(pg)
     }
 
+    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let s = self.schema();
+        let run = run_id.to_string();
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        let now = self.now_in(&tx).await?;
+        let ends = match lock_job(&tx, s, &run).await? {
+            Some((JobState::Leased { until_ms, .. }, _, _)) if until_ms > now => Some(until_ms),
+            _ => None,
+        };
+        tx.commit().await.map_err(pg)?;
+        Ok(ends)
+    }
+
     async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
         self.end_lease(lease, true, move |next| JobState::Pending {
             due_ms: earlier(next, due_ms),

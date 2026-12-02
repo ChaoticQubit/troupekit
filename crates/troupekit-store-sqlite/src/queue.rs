@@ -445,6 +445,18 @@ impl JobQueue for SqliteStore {
         true
     }
 
+    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let clock = self.inner.clock.clone();
+        self.call(move |conn| {
+            let now = clock.now_ms();
+            Ok(match read_held(conn, &run_id.to_string())? {
+                Some((JobState::Leased { until_ms, .. }, _, _)) if until_ms > now => Some(until_ms),
+                _ => None,
+            })
+        })
+        .await
+    }
+
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         assert!(lease_ms > 0, "a lease lasts some time");
         let clock = self.inner.clock.clone();

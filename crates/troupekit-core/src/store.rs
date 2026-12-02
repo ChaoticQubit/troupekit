@@ -358,11 +358,6 @@ pub trait JobQueue: Send + Sync {
         run_id: RunId,
         lease_ms: i64,
     ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
-    /// Extends `lease` to end `lease_ms` from now, keeping its token, so
-    /// a step longer than one lease keeps the run. Returns `Conflict` for
-    /// a stale or ended lease, or `NotFound` once a private lease ended.
-    /// The default returns `Store` naming the queue type, which hosts and
-    /// kit graphs refuse at start.
     /// Reports whether `renew` works on this queue. A host fails a job it
     /// cannot keep leased instead of stepping it. Override it to return
     /// true together with `renew`. Read only.
@@ -370,12 +365,26 @@ pub trait JobQueue: Send + Sync {
         false
     }
 
+    /// Extends `lease` to end `lease_ms` from now, keeping its token, so
+    /// a step longer than one lease keeps the run. Returns `Conflict` for
+    /// a stale or ended lease, or `NotFound` once a private lease ended.
+    /// The default returns `Store` naming the queue type, which hosts and
+    /// kit graphs refuse at start.
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         let _ = (lease, lease_ms);
         Err(CoreError::Store(format!(
             "job queue {} does not renew leases",
             std::any::type_name::<Self>()
         )))
+    }
+
+    /// Returns when the live lease on run `run_id`'s job ends, in ms, for
+    /// a caller that `claim` refused; a renew moves it later. `None` when
+    /// no lease is live. The default `None` is for a queue that cannot
+    /// tell. Read only.
+    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let _ = run_id;
+        Ok(None)
     }
 }
 

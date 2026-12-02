@@ -244,6 +244,14 @@ impl JobQueue for InMemQueue {
         true
     }
 
+    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let now = self.clock.now_ms();
+        Ok(match self.job(run_id) {
+            Some(JobState::Leased { until_ms, .. }) if until_ms > now => Some(until_ms),
+            _ => None,
+        })
+    }
+
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         assert!(lease_ms > 0, "a lease lasts some time");
         let now = self.clock.now_ms();
