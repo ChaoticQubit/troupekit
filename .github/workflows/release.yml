@@ -466,6 +466,22 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: the maven environment holds every secret
+        shell: bash
+        env:
+          CENTRAL_TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          missing=""
+          for name in CENTRAL_TOKEN_USER CENTRAL_TOKEN_PASSWORD MAVEN_GPG_KEY MAVEN_GPG_PASSPHRASE; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::environment maven lacks secrets:$missing; see docs/tasks/0.5/owner-setup.md C4"
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: maven-staging
@@ -575,6 +591,16 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: the swift environment holds its deploy key
+        shell: bash
+        env:
+          SWIFT_DEPLOY_KEY: ${{ secrets.SWIFT_DEPLOY_KEY }}
+          ENVIRONMENT: ${{ github.event_name == 'workflow_dispatch' && 'swift-dryrun' || 'swift' }}
+        run: |
+          if [ -z "$SWIFT_DEPLOY_KEY" ]; then
+            echo "::error::environment $ENVIRONMENT lacks secret SWIFT_DEPLOY_KEY; see docs/tasks/0.5/owner-setup.md D3 and D5"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: main
