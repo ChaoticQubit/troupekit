@@ -1215,10 +1215,17 @@ impl BuiltGraph {
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
+            let clock = io.agent().clock();
+            if let Some(at_ms) = owed_retry_at(run, &outcome, inner.workflow.max_retries, clock)? {
+                if wait_until(clock, at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                    return Err(KitError::Cancelled { run_id });
+                }
+                continue;
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    if wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                    if wait_until(clock, at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
                         return Err(KitError::Cancelled { run_id });
                     }
                 }
@@ -1338,6 +1345,42 @@ impl Tool for StepTool {
         }
         Ok(ToolOutput::text(Value::String(out.content).to_string()))
     }
+}
+
+/// Returns when to step `run` again because `outcome` ended it while it
+/// still owes a cost the ledger refused: the next step records it first.
+/// `None` when the run goes on or owes nothing, so no call reports an
+/// ended run while its cost is outside the ledger. Fails with `Retries`
+/// once more than `max_retries` tries in a row were refused; the
+/// checkpoint keeps the debt for a later resume.
+fn owed_retry_at(
+    run: &GraphRun,
+    outcome: &GraphOutcome,
+    max_retries: u32,
+    clock: &dyn Clock,
+) -> Result<Option<i64>, KitError> {
+    let ended = !matches!(
+        outcome,
+        GraphOutcome::Continue | GraphOutcome::RetryAt { .. }
+    );
+    if !ended || !run.owes() {
+        return Ok(None);
+    }
+    let tries = run.owed_tries();
+    assert!(
+        tries > 0,
+        "an ended run that owes tried the ledger in its step"
+    );
+    if tries > max_retries {
+        return Err(KitError::Retries {
+            run_id: run.run_id(),
+            attempts: tries,
+            last_error: "usage ledger: the run's cost is not recorded yet".into(),
+        });
+    }
+    let wait = crate::built::retry_delay(tries - 1, None);
+    let wait_ms = i64::try_from(wait.as_millis()).expect("a retry wait is capped");
+    Ok(Some(clock.now_ms().saturating_add(wait_ms)))
 }
 
 async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cancel) -> bool {

@@ -119,6 +119,16 @@ impl BuiltGraph {
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
+            let max_retries = inner.workflow.max_retries;
+            if let Some(at_ms) = super::owed_retry_at(&run, &outcome, max_retries, clock)? {
+                if at_ms >= deadline_ms {
+                    return Ok(Progress::Pending { run_id });
+                }
+                if super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS, cancel).await {
+                    return Err(KitError::Cancelled { run_id });
+                }
+                continue;
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } if at_ms >= deadline_ms => {
