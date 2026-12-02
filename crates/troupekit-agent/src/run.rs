@@ -768,6 +768,8 @@ impl AgentRun {
     /// Returns true while a call's cost is not yet in the ledger: the
     /// next `step` records it before anything else, even on a run that is
     /// done, failed or paused. A restored checkpoint keeps it.
+    /// A call's debt is durable once its step is saved: a lost save loses it;
+    /// the rerun records its own.
     pub fn owes(&self) -> bool {
         !self.unrecorded.is_empty()
     }
@@ -1238,7 +1240,9 @@ impl AgentRun {
     /// one repair prompt, emitting its events through `io`. Final and paused
     /// runs return their outcome again and change nothing. With a trace
     /// spec the step nests in the active scope, keeping content only when
-    /// both the scope and the spec keep it, or writes its trace file.
+    /// both the scope and the spec keep it, or writes its trace file. After
+    /// a failed save, drop the in-memory run and restore it from the store;
+    /// stepping it on records its debt under ops a restore will not reproduce.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -1605,19 +1609,13 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
+        let mut held = Some(reservation);
         let result = self
-            .call_admitted(
-                io,
-                handle,
-                req,
-                stream,
-                used,
-                local,
-                started_ms,
-                reservation.stored(),
-            )
+            .call_admitted(io, handle, req, stream, used, local, started_ms, &mut held)
             .await;
-        self.end_hold(io, reservation).await;
+        if let Some(unbilled) = held {
+            self.end_hold(io, unbilled).await;
+        }
         result
     }
 
@@ -1638,6 +1636,9 @@ impl AgentRun {
     /// that cost, and the store holds this run took that the owed entries
     /// name, which a restored or cancelled run only knows by id; a hold a
     /// tool call handed over stays with the run that took it.
+    /// Records and in-process releases run inside the admission turn of the
+    /// ledger the kept holds were admitted on, so no admission there sees a
+    /// cost both recorded and held, or neither.
     /// Output: the first ledger failure, with the rest kept.
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
         let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|o| o.hold).collect();
@@ -1646,6 +1647,7 @@ impl AgentRun {
         ids.retain(|id| !self.handed.contains(id));
         let foreign = self.handed.clone();
         self.prune_handed();
+        let turn = budget::settling(&self.kept.0).await;
         while let Some(o) = self.unrecorded.first().cloned() {
             match (o.hold, &o.op) {
                 (Some(id), _) => io.ledger().record_held(&o.key, o.usage, id).await?,
@@ -1662,6 +1664,7 @@ impl AgentRun {
                 release(io, reservation).await;
             }
         }
+        drop(turn);
         for id in ids {
             if let Err(e) = io.ledger().release(id).await {
                 trace!(
@@ -1677,10 +1680,10 @@ impl AgentRun {
     }
 
     /// Makes one admitted model call and bills it, on success and on a
-    /// failed call that reported usage, before the caller releases the
-    /// call's reservation, whose store hold id is `hold`; a fresh reply is
-    /// stored under the missed `local` key. Output: the reply, or the step
-    /// outcome.
+    /// failed call that reported usage, moving `held` into the run's kept
+    /// holds with the bill; `held` is left for the caller when nothing was
+    /// billed. A fresh reply is stored under the missed `local` key.
+    /// Output: the reply, or the step outcome.
     #[allow(clippy::too_many_arguments)]
     async fn call_admitted(
         &mut self,
@@ -1691,7 +1694,7 @@ impl AgentRun {
         used: &mut Usage,
         local: Option<LocalKey>,
         started_ms: i64,
-        hold: Option<u64>,
+        held: &mut Option<budget::Reservation>,
     ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
@@ -1742,7 +1745,7 @@ impl AgentRun {
                 drop(span);
                 if usage != Usage::default() {
                     let billed = priced_failure(handle, req, usage);
-                    self.bill(io, billed, used, hold).await;
+                    self.bill(io, billed, used, held.take()).await;
                     let error = e.to_string();
                     self.record_call(
                         io,
@@ -1774,7 +1777,7 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, reply.usage, used, hold).await;
+        self.bill(io, reply.usage, used, held.take()).await;
         self.record_call(
             io,
             handle,
@@ -1958,10 +1961,13 @@ impl AgentRun {
             Meter::new(embedder, &spent).with_cap((!self.limits.is_empty()).then_some(estimate));
         let embedded = embed_checked(&meter, &texts).await;
         let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
+        let mut held = Some(reservation);
         if spent != Usage::default() {
-            self.bill(io, spent, used, reservation.stored()).await;
+            self.bill(io, spent, used, held.take()).await;
         }
-        self.end_hold(io, reservation).await;
+        if let Some(unbilled) = held {
+            self.end_hold(io, unbilled).await;
+        }
         match embedded {
             Ok(mut v) => Some(v.pop().expect("one vector per text")),
             Err(e) => {
@@ -2134,13 +2140,22 @@ impl AgentRun {
 
     /// Adds `usage`, a reply's or a failed call's, already priced by
     /// `priced_reply` or `priced`, to the run, to `used` and to the
-    /// ledger. A key the ledger fails to take stays in `unrecorded`, saved
-    /// with the run, and its hold is kept; the next step records it before
-    /// anything else, so the paid call is never made again. Output: none.
-    async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage, hold: Option<u64>) {
+    /// ledger, and moves the call's reservation `held` to the holds kept
+    /// for that cost. A key the ledger fails to take stays in
+    /// `unrecorded`, saved with the run, and its hold is kept; the next
+    /// step records it before anything else, so the paid call is never
+    /// made again. Output: none.
+    async fn bill(
+        &mut self,
+        io: &dyn AgentIo,
+        usage: Usage,
+        used: &mut Usage,
+        held: Option<budget::Reservation>,
+    ) {
         self.usage += usage;
         *used += usage;
         let at_ms = Some(io.clock().now_ms());
+        let hold = held.as_ref().and_then(budget::Reservation::stored);
         self.unrecorded.extend(
             budget::period_keys(&self.limits)
                 .into_iter()
@@ -2152,6 +2167,7 @@ impl AgentRun {
                     op: None,
                 }),
         );
+        self.kept.0.extend(held);
         if let Err(e) = self.settle(io).await {
             trace!(
                 Trace::Budget,
@@ -2258,6 +2274,7 @@ impl AgentRun {
             self.take_room(out.room.as_ref());
             self.take_over(&out.owed, &keys, *done_ms);
         }
+        self.kept.0.extend(holds.into_iter().flatten());
         if let Err(e) = self.settle(io).await {
             trace!(
                 Trace::Budget,
@@ -2265,9 +2282,6 @@ impl AgentRun {
                 ok = false,
                 error = content(e.to_string()),
             );
-        }
-        for reservation in holds.into_iter().flatten() {
-            self.end_hold(io, reservation).await;
         }
         if let Err(outcome) = self
             .record_tools(io, calls, &outputs, started_ms, &finished)
@@ -2501,7 +2515,9 @@ impl AgentRun {
 
 /// Drives `run` until it is done, failed, paused or asks for a retry,
 /// saving a checkpoint to `store` before the first step (when the store has
-/// none) and after every step. Returns the last outcome.
+/// none) and after every step. Returns the last outcome. After a failed
+/// save, drop the in-memory run and restore it from the store; stepping it
+/// on records its debt under ops a restore will not reproduce.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,

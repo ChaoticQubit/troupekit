@@ -1,7 +1,7 @@
 use super::{BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
 use async_trait::async_trait;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -108,20 +108,87 @@ impl Cancel {
     }
 }
 
+static CLAIMS: Mutex<BTreeMap<RunId, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// The right to step one run in this process. Every path that steps a
+/// run holds its claim from before it loads the checkpoint until its
+/// work task ends, so two callers never make the same step's model and
+/// tool calls. Other processes on one store are not covered. Dropping it,
+/// also while still waiting, removes the run's entry once unused.
+pub(crate) struct Claim {
+    run_id: RunId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Claim {
+    fn entry(run_id: RunId) -> Claim {
+        let lock = CLAIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(run_id)
+            .or_default()
+            .clone();
+        Claim {
+            run_id,
+            lock,
+            guard: None,
+        }
+    }
+
+    /// Waits until no other caller steps `run_id`, then claims it.
+    /// Input: the run id. Output: the held claim.
+    pub(crate) async fn wait(run_id: RunId) -> Claim {
+        let mut claim = Claim::entry(run_id);
+        claim.guard = Some(Arc::clone(&claim.lock).lock_owned().await);
+        claim
+    }
+
+    /// Claims `run_id` when no other caller steps it. Input: the run id.
+    /// Output: the held claim, or None while another caller holds it.
+    pub(crate) fn try_take(run_id: RunId) -> Option<Claim> {
+        let mut claim = Claim::entry(run_id);
+        claim.guard = Some(Arc::clone(&claim.lock).try_lock_owned().ok()?);
+        Some(claim)
+    }
+}
+
+impl Drop for Claim {
+    /// Releases the claim and drops the table entry when this was its last
+    /// user. Output: none.
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            Arc::strong_count(&self.lock) >= 2,
+            "the table and this claim hold the lock"
+        );
+        if Arc::strong_count(&self.lock) == 2 {
+            claims.remove(&self.run_id);
+        }
+    }
+}
+
 /// Runs `work` on its own task and waits for it. Dropping the returned
 /// future sets `work`'s stop flag instead of dropping `work`, so a model
 /// call in flight finishes and is billed before the run ends Cancelled.
-/// Input: the run id and the work given its flag. Output: its result.
+/// The task holds `claim` until `work` ends, also after the caller drops.
+/// Input: the run's claim and the work given its flag. Output: its result.
 pub(crate) async fn detached<T, F>(
-    run_id: RunId,
+    claim: Claim,
     work: impl FnOnce(Cancel) -> F,
 ) -> Result<T, KitError>
 where
     F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
     T: Send + 'static,
 {
+    let run_id = claim.run_id;
     let cancel = Cancel::default();
     let work = work(cancel.clone());
+    let work = async move {
+        let _claim = claim;
+        work.await
+    };
     let task = match troupekit_trace::current() {
         Some(scope) => tokio::spawn(scope.in_scope(work)),
         None => tokio::spawn(work),
@@ -288,6 +355,7 @@ impl BuiltAgent {
         };
         let mut run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &io).await?;
         let run_id = run.run_id();
+        let claim = Claim::wait(run_id).await;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
@@ -296,7 +364,10 @@ impl BuiltAgent {
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { agent.finish(&io, &mut run, store.as_ref(), &stop).await };
+        let task = async move {
+            let _claim = claim;
+            agent.finish(&io, &mut run, store.as_ref(), &stop).await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

@@ -1,6 +1,7 @@
 use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
-    detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW,
+    detached, Cancel, Claim, Progress, Queue, RunStream, StreamIo, StreamSettings,
+    MAX_STEPS_PER_WINDOW,
 };
 use crate::error::KitError;
 use async_trait::async_trait;
@@ -60,7 +61,8 @@ impl BuiltGraph {
     /// saving after every step. A node in flight finishes, so leave one
     /// model call of slack. Returns the last node's output as text when
     /// done, whatever the budget; a retry wait that would pass the budget
-    /// is `Pending`.
+    /// is `Pending`, as is a run another call in this process steps. Only
+    /// one process may resume a run at a time.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
         let deadline_ms = self
@@ -72,10 +74,13 @@ impl BuiltGraph {
             .now_ms()
             .saturating_add(budget_ms);
         let store = self.durable("resume_for")?;
+        let Some(claim) = Claim::try_take(run_id) else {
+            return Ok(Progress::Pending { run_id });
+        };
         let busy = self.busy(run_id)?;
         let run = self.load(run_id).await?;
         let graph = self.clone();
-        detached(run_id, move |stop| async move {
+        detached(claim, move |stop| async move {
             graph.window(run, store, deadline_ms, &stop, busy).await
         })
         .await
@@ -204,12 +209,16 @@ impl BuiltGraph {
         )
         .await?;
         let run_id = run.run_id();
+        let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
         self.keep(&run).await?;
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { graph.finish(&io, &mut run, &stop, busy).await };
+        let task = async move {
+            let _claim = claim;
+            graph.finish(&io, &mut run, &stop, busy).await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

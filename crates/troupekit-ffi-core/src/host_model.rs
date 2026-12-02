@@ -9,6 +9,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::model::MAX_REPLY_BYTES;
+use troupekit_providers::request::REQUEST_OVERHEAD_TOKENS;
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Model, StopReason, RESEND_NOTE_BYTES,
 };
@@ -174,6 +175,24 @@ impl HostModelAdapter {
         usage
     }
 
+    /// The usage of a `generate` call that failed with no reply: zero for
+    /// an unpriced model, else one input token per byte of `request` plus
+    /// `REQUEST_OVERHEAD_TOKENS`, and its whole `max_tokens` out, since
+    /// the host may have reached a provider that billed it.
+    /// Input: the request sent. Output: the usage, unpriced.
+    fn unreported(&self, request: &HostRequest) -> Usage {
+        if !self.priced {
+            return Usage::default();
+        }
+        let bytes = u64::try_from(request_bytes(request)).expect("byte count fits in u64");
+        Usage {
+            input_tokens: bytes.saturating_add(REQUEST_OVERHEAD_TOKENS),
+            output_tokens: u64::from(request.max_tokens),
+            cost_usd_micros: 0,
+            ..Default::default()
+        }
+    }
+
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
         let read = tokio::task::spawn_blocking(move || {
@@ -221,8 +240,18 @@ impl HostModelAdapter {
         }
         let reply = match joined {
             Ok(Ok(Ok(reply))) => reply,
-            Ok(Ok(Err(error))) => return Err(failed(error.message).into()),
-            Ok(Err(_)) | Err(_) => return Err(failed(format!("`{}` panicked", self.id)).into()),
+            Ok(Ok(Err(error))) => {
+                return Err(FailedCall {
+                    error: failed(error.message),
+                    usage: self.unreported(request),
+                })
+            }
+            Ok(Err(_)) | Err(_) => {
+                return Err(FailedCall {
+                    error: failed(format!("`{}` panicked", self.id)),
+                    usage: self.unreported(request),
+                })
+            }
         };
         if reply_bytes(&reply) > MAX_REPLY_BYTES {
             return Err(FailedCall {

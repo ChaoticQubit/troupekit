@@ -1,4 +1,4 @@
-use crate::built::{detached, BuiltAgent, Input, RunOutcome};
+use crate::built::{detached, BuiltAgent, Claim, Input, RunOutcome};
 use crate::error::KitError;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -148,7 +148,8 @@ impl BuiltAgent {
             .link_fork(ForkLink::new(child.run_id(), run_id, cp.step))
             .await?;
         let agent = self.clone();
-        detached(child.run_id(), move |stop| async move {
+        let claim = Claim::wait(child.run_id()).await;
+        detached(claim, move |stop| async move {
             let mut run = child;
             agent
                 .finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop)

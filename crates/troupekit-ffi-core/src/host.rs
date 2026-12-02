@@ -5,8 +5,9 @@ use crate::records::{
 use crate::runtime::check_input;
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput};
@@ -339,12 +340,43 @@ pub(crate) fn guarded<T>(
     }
 }
 
+/// The live kit tool of each wrapped host tool, keyed by the host tool's
+/// address. An adapter holds its host tool, so an address is not reused
+/// while its entry still upgrades.
+static WRAPPED: LazyLock<Mutex<HashMap<usize, Weak<HostToolAdapter>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Checks host tool `host` and wraps it as a kit tool: name 1 to 64
 /// bytes of `[a-z0-9_]`, description at most 16 KiB, schema a JSON
-/// object schema with `"type": "object"` that compiles. Output: the
-/// tool, or `InvalidArgument` naming the bad part.
+/// object schema with `"type": "object"` that compiles. One host tool
+/// given to several agents yields the same kit tool, so a graph sees it
+/// as one shared tool. Output: the tool, or `InvalidArgument` naming the
+/// bad part.
 pub(crate) fn wrap_tool(host: Arc<dyn HostTool>) -> Result<Arc<dyn Tool>, FfiError> {
-    let tool: Arc<dyn Tool> = Arc::new(host_tool(host)?);
+    let key = Arc::as_ptr(&host).cast::<()>() as usize;
+    let live = || {
+        let wrapped = WRAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+        wrapped.get(&key).and_then(Weak::upgrade)
+    };
+    if let Some(live) = live() {
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(&live.host),
+            Arc::as_ptr(&host)
+        ));
+        let tool: Arc<dyn Tool> = live;
+        return Ok(tool);
+    }
+    let made = Arc::new(host_tool(host)?);
+    let mut wrapped = WRAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let adapter = match wrapped.get(&key).and_then(Weak::upgrade) {
+        Some(raced) => raced,
+        None => {
+            wrapped.retain(|_, weak| weak.strong_count() > 0);
+            wrapped.insert(key, Arc::downgrade(&made));
+            made
+        }
+    };
+    let tool: Arc<dyn Tool> = adapter;
     Ok(tool)
 }
 

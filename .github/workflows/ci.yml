@@ -220,6 +220,9 @@ jobs:
       - name: release push test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::release_push
+      - name: publish crates test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p xtask --locked ci::publish_crates
       - name: warnings check test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::no_warnings
@@ -729,11 +732,11 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-publish-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-publish-
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-publish-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-publish-v2-
       - name: stable toolchain with workspace publish
         run: rustup update stable --no-self-update && rustup default stable
       - name: dry run

@@ -24,7 +24,7 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{detached, Cancel, Queue, StreamIo};
+pub(crate) use stream::{detached, Cancel, Claim, Queue, StreamIo};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -309,8 +309,9 @@ impl BuiltAgent {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
+        let claim = Claim::wait(run.run_id()).await;
         let agent = self.clone();
-        detached(run.run_id(), move |stop| async move {
+        detached(claim, move |stop| async move {
             let mut run = run;
             agent
                 .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
@@ -324,6 +325,7 @@ impl BuiltAgent {
     /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
     /// Refuses another agent's run; limits become the stricter of the
     /// run's and this agent's, and the retry budget counts across resumes.
+    /// Waits while another call in this process steps the run.
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -337,6 +339,7 @@ impl BuiltAgent {
                 "resume needs Storage::sqlite(..) or Storage::custom(..) checkpoints",
             ));
         };
+        let claim = Claim::wait(run_id).await;
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 name,
@@ -364,7 +367,7 @@ impl BuiltAgent {
         run.tighten(&current);
         let agent = self.clone();
         let store = store.clone();
-        let outcome = detached(run_id, move |stop| async move {
+        let outcome = detached(claim, move |stop| async move {
             let mut run = run;
             agent
                 .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)

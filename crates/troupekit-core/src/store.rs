@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Saved state of a run after one step.
 /// Steps start at 0 and rise by one per saved checkpoint.
@@ -403,17 +404,30 @@ pub fn check_record_op(op: &str) -> Result<(), CoreError> {
 /// of a US dollar spent so far; `record` adds one call's usage. A record
 /// that would take any total of a key above `i64::MAX` returns
 /// `CoreError::Store` and changes nothing: spend is never clamped. A
-/// ledger shared by several processes overrides `hold`, `held` and
-/// `release`, so a call's worst case is held where every process sees it.
+/// ledger shared by several processes overrides `hold`, `held`, `release`
+/// and `record_held`, so a call's worst case is held where every process
+/// sees it and its cost replaces the hold on each key in one write.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 
+    /// How long one capped admission may wait on this ledger: its turn
+    /// behind other admissions on it plus its `hold`, `held` and
+    /// `period_total` calls. Past it the admission fails as a ledger error,
+    /// holds nothing and no model call is made. Defaults to 30 seconds; a
+    /// slow remote ledger may return more. A read that awaits needs a Tokio
+    /// runtime with timers (`enable_time`).
+    fn admission_timeout(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+
     /// Checks `amount`, above zero, against each `(key, max)` cap: the
     /// period total plus the live holds on the key plus `amount` must not
     /// pass `max`. When every cap fits, holds `amount` once under each
-    /// distinct key, in the same step. Default: `Hold::Unsupported`.
+    /// distinct key, in the same step. A call dropped before it returns,
+    /// as past `admission_timeout`, must leave no hold behind. Default:
+    /// `Hold::Unsupported`.
     async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
         let _ = (caps, amount);
         Ok(Hold::Unsupported)

@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Discard};
+use crate::built::{detached, Cancel, Claim, Discard};
 use crate::error::KitError;
 use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
 use crate::laws::Laws;
@@ -1064,9 +1064,10 @@ impl BuiltGraph {
             &inner.io,
         )
         .await?;
+        let claim = Claim::wait(run.run_id()).await;
         let busy = self.busy(run.run_id())?;
         let graph = self.clone();
-        detached(run.run_id(), move |stop| async move {
+        detached(claim, move |stop| async move {
             let mut run = run;
             graph.finish(&graph.inner.io, &mut run, &stop, busy).await
         })
@@ -1077,17 +1078,19 @@ impl BuiltGraph {
     /// branch writes, and returns the last node's output; a finished run
     /// returns it again. Needs a run this graph's storage kept and this
     /// same workflow started; memory storage keeps runs of this graph only.
-    /// Limits become the stricter of the run's and this graph's.
+    /// Limits become the stricter of the run's and this graph's. Waits while
+    /// another call in this process steps the run.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
     }
 
     async fn resume_untraced(&self, run_id: RunId) -> Result<Value, KitError> {
+        let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
         let run = self.load(run_id).await?;
         let graph = self.clone();
-        let report = detached(run_id, move |stop| async move {
+        let report = detached(claim, move |stop| async move {
             let mut run = run;
             graph.finish(&graph.inner.io, &mut run, &stop, busy).await
         })
@@ -1114,12 +1117,13 @@ impl BuiltGraph {
         node: &str,
         value: Value,
     ) -> Result<Value, KitError> {
+        let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
         let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
         self.keep(&run).await?;
         let graph = self.clone();
-        let report = detached(run_id, move |stop| async move {
+        let report = detached(claim, move |stop| async move {
             let mut run = run;
             graph.finish(&graph.inner.io, &mut run, &stop, busy).await
         })

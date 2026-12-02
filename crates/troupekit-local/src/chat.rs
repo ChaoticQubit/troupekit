@@ -9,7 +9,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, CompletionResponse, Delta, StopReason};
-use troupekit_providers::Model;
+use troupekit_providers::{FailedCall, Model};
 
 const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 
@@ -577,5 +577,25 @@ impl Model for LocalChat {
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
         self.run(req, on_delta).await
+    }
+
+    /// Runs `complete`; a failure is billed nothing, since the model runs
+    /// on the device and no provider charges for it. Output: the reply or
+    /// the failed call with zero usage.
+    async fn complete_billed(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.complete(req).await.map_err(FailedCall::from)
+    }
+
+    /// Runs `stream`; a failure is billed nothing, as for
+    /// `complete_billed`. Output: the reply or the failed call.
+    async fn stream_billed(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.stream(req, on_delta).await.map_err(FailedCall::from)
     }
 }

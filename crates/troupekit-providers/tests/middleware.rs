@@ -535,6 +535,102 @@ fn search_req(max_uses: u32) -> CompletionRequest {
     req
 }
 
+fn bound(req: &CompletionRequest) -> Usage {
+    Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: u64::from(req.max_tokens),
+        cost_usd_micros: 0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_reports_no_usage_bills_a_failure_at_the_request_bound() {
+    let r = req();
+    for kind in [
+        ProviderErrorKind::Server,
+        ProviderErrorKind::Network,
+        ProviderErrorKind::Stalled,
+        ProviderErrorKind::Decode,
+        ProviderErrorKind::Host,
+    ] {
+        let (model, _) = fake("a", vec![Step::Fail(err(kind)), Step::Fail(err(kind))]);
+        let failed = model.complete_billed(&r).await.unwrap_err();
+        assert_eq!(failed.usage, bound(&r), "{kind:?} was billed nothing");
+        let streamed = model
+            .stream_billed(&r, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            streamed.usage,
+            bound(&r),
+            "{kind:?} stream was billed nothing"
+        );
+    }
+    for kind in [
+        ProviderErrorKind::RateLimited,
+        ProviderErrorKind::Auth,
+        ProviderErrorKind::BadRequest,
+    ] {
+        let (model, _) = fake("a", vec![Step::Fail(err(kind))]);
+        let failed = model.complete_billed(&r).await.unwrap_err();
+        assert_eq!(
+            failed.usage,
+            Usage::default(),
+            "a refused {kind:?} is never billed"
+        );
+    }
+    let (inner, _) = fake(
+        "a",
+        vec![
+            Step::Fail(err(ProviderErrorKind::Server)),
+            Step::Fail(err(ProviderErrorKind::Server)),
+            Step::Fail(err(ProviderErrorKind::Server)),
+        ],
+    );
+    let (model, _) = retrying(inner, policy());
+    let failed = model.complete_billed(&r).await.unwrap_err();
+    let mut want = bound(&r);
+    want += bound(&r);
+    want += bound(&r);
+    assert_eq!(failed.usage, want, "each retried try is billed");
+}
+
+#[tokio::test]
+async fn meter_bills_every_allowed_search_on_a_failed_call() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let r = search_req(3);
+    let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
+    let failed = model.complete_billed(&r).await.unwrap_err();
+    assert_eq!(
+        failed.usage.cost_usd_micros,
+        30 + 3 * 10_000,
+        "a failed call that reached the provider dropped its search fees"
+    );
+    let streamed = model
+        .stream_billed(&r, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(streamed.usage.cost_usd_micros, 30 + 3 * 10_000);
+    let refused = MeteredModel::new(
+        billed(vec![Err(FailedCall::from(err(ProviderErrorKind::Auth)))]),
+        price,
+    );
+    let failed = refused.complete_billed(&r).await.unwrap_err();
+    assert_eq!(
+        failed.usage.cost_usd_micros, 0,
+        "a refused call runs no search"
+    );
+}
+
 #[tokio::test]
 async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vendor() {
     let price = Price {

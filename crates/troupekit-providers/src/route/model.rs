@@ -3,7 +3,7 @@ use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
 use super::RouteError;
 use crate::catalog::Price;
-use crate::model::{FailedCall, Model};
+use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -117,23 +117,47 @@ struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
-    /// Releases the ledger hold now, awaited. A failed release leaves the
-    /// hold to expire, which only blocks spend. Output: none.
+    /// Releases the ledger hold now, awaited. A failed release is traced
+    /// and leaves the hold to expire, which only blocks spend. Output: none.
     async fn release_ledger_hold(&mut self) {
         if let Some((id, _)) = self.ledger_hold.take() {
-            let _ = self.shared.ledger.release(id).await;
+            release_hold(self.shared, id).await;
         }
         assert!(self.ledger_hold.is_none());
     }
 }
 
+/// Ends the store hold `id`, tracing a failure; the hold then expires in
+/// the store, which refuses more than it must until then. Output: none.
+async fn release_hold(shared: &Shared, id: u64) {
+    if shared.ledger.release(id).await.is_err() {
+        trace!(
+            Trace::Laws,
+            "law.check",
+            law = "route_hold_released",
+            held = false,
+        );
+    }
+}
+
 impl Drop for Reservation<'_> {
+    /// Releases the in-process amount, and a store hold that `charge` or
+    /// `release` did not take, such as a cancelled call's: the release is
+    /// spawned on the current runtime, best effort. Without a runtime, or
+    /// when that release fails, the store expires the hold. Output: none.
     fn drop(&mut self) {
         if let Some((id, _)) = self.ledger_hold.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let ledger = Arc::clone(&self.shared.ledger);
                 runtime.spawn(async move {
-                    let _ = ledger.release(id).await;
+                    if ledger.release(id).await.is_err() {
+                        trace!(
+                            Trace::Laws,
+                            "law.check",
+                            law = "route_hold_released",
+                            held = false,
+                        );
+                    }
                 });
             }
         }
@@ -324,6 +348,27 @@ fn estimate_prompt_tokens(req: &CompletionRequest) -> u64 {
     u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
+/// Usage of one call with `req` that makes `extra` more provider calls:
+/// `max_input_tokens` in for the first, and for each extra one the same
+/// input plus the previous reply (`max_tokens`) and `RESEND_NOTE_BYTES` of
+/// note, one token per note byte. Output: the summed input and output
+/// tokens, so its cost never prices fewer calls or a smaller prompt.
+fn worst_usage(req: &CompletionRequest, extra: u32) -> Usage {
+    let prompt = req.max_input_tokens();
+    let reply = u64::from(req.max_tokens);
+    let note = u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
+    let calls = u64::from(extra).saturating_add(1);
+    let resent = prompt.saturating_add(reply).saturating_add(note);
+    let usage = Usage {
+        input_tokens: prompt.saturating_add(resent.saturating_mul(u64::from(extra))),
+        output_tokens: reply.saturating_mul(calls),
+        cost_usd_micros: 0,
+        ..Default::default()
+    };
+    assert!(usage.input_tokens >= prompt && usage.output_tokens >= reply);
+    usage
+}
+
 impl RoutedModel {
     /// Starts a builder for `policy`. Every policy target must be bound
     /// with `on_device` or `remote` before `build`.
@@ -412,8 +457,15 @@ impl RoutedModel {
     /// only when private, only targets serving the tier when one is set.
     /// Budgets charge it, so they never under-count.
     pub fn price(&self) -> Price {
+        max_price(self.reachable().map(|b| b.price))
+    }
+
+    /// The bound targets this view can plan: on-device only when private,
+    /// only targets serving the tier when one is set, as `decide` drops
+    /// the rest. Output: those targets in binding order.
+    fn reachable(&self) -> impl Iterator<Item = &Bound> {
         let shared = &self.shared;
-        let reaches = |b: &&Bound| {
+        shared.bound.iter().filter(move |b| {
             let serves = self.tags.tier.as_ref().is_none_or(|tier| {
                 shared
                     .policy
@@ -421,8 +473,7 @@ impl RoutedModel {
                     .is_some_and(|t| t.tiers().contains(tier))
             });
             serves && (!self.tags.private || b.target.is_on_device())
-        };
-        max_price(shared.bound.iter().filter(reaches).map(|b| b.price))
+        })
     }
 
     fn day_key(&self) -> String {
@@ -610,7 +661,7 @@ async fn write_parked(shared: &Shared) {
             );
             owed.check();
         }
-        let _ = shared.ledger.release(id).await;
+        release_hold(shared, id).await;
     }
     for (key, usage) in loose {
         if shared.ledger.record(&key, usage).await.is_err() {
@@ -643,13 +694,17 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost, the token bound plus the fee of every
-    /// hosted web search the request allows: in the ledger when it keeps
-    /// holds, so processes sharing it see each other's in-flight calls,
-    /// else in this process. A failed ledger hold refuses the target. The spend is read under the admission
-    /// lock `charge` holds and the ledger lock, and parked spend is read
-    /// after the reservations are locked: a charge parks before it releases
-    /// its reservation, so a cancelled charge is seen as one or the other.
+    /// reserves its worst-case cost: the token bound of the call and of each
+    /// of the target's extra calls, plus the fee of every hosted web search
+    /// the request allows on each of those calls. A ledger that keeps holds
+    /// checks and holds that cost in one store step, with the limit set so
+    /// the call starts while written, parked and held spend stay under the
+    /// cap, so a request in another process on the store sees it; any other
+    /// ledger reserves it in this process. A failed ledger hold refuses the
+    /// target. The spend is read under the admission lock `charge` holds and
+    /// the ledger lock, and parked spend is read after the reservations are
+    /// locked: a charge parks before it releases its reservation, so a
+    /// cancelled charge is seen as one or the other.
     /// Emits `route.fallback` after a failure.
     /// Output: the reservation to hold until the reply is charged, or the
     /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
@@ -675,22 +730,20 @@ impl RoutedModel {
         ) {
             let _admit = shared.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
-            let worst = Usage {
-                input_tokens: req.max_input_tokens(),
-                output_tokens: u64::from(req.max_tokens),
-                cost_usd_micros: 0,
-                ..Default::default()
-            };
-            let Some(spent) = spent else {
+            let extra = b.model.extra_calls(req);
+            let worst = worst_usage(req, extra);
+            let Some(written) = spent else {
                 return Err(unread_cap());
             };
-            let spent = spent.saturating_add(self.unrecorded(&key).cost_usd_micros);
+            let parked = self.unrecorded(&key).cost_usd_micros;
+            let spent = written.saturating_add(parked);
             if spent >= cap {
                 return Err(over_cap());
             }
             let fees = req
                 .max_web_searches()
-                .saturating_mul(b.price.search_usd_micros);
+                .saturating_mul(b.price.search_usd_micros)
+                .saturating_mul(u64::from(extra).saturating_add(1));
             let worst = b
                 .price
                 .worst_case_cost_usd_micros(&worst)
@@ -717,11 +770,17 @@ impl RoutedModel {
                 Hold::Held(id) => ledger_hold = Some((id, key)),
                 Hold::Crossed(_) => return Err(held_cap()),
                 Hold::Unsupported => {
+                    let Ok(stored) = shared.ledger.held(&key).await else {
+                        return Err(unread_cap());
+                    };
                     let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
-                    assert!(
-                        spent.saturating_add(*reserved) < cap,
-                        "the admission lock keeps the check"
-                    );
+                    let spent = written.saturating_add(self.unrecorded(&key).cost_usd_micros);
+                    if spent >= cap {
+                        return Err(over_cap());
+                    }
+                    if spent.saturating_add(stored).saturating_add(*reserved) >= cap {
+                        return Err(held_cap());
+                    }
                     amount = worst;
                     *reserved = reserved.saturating_add(amount);
                 }
@@ -940,11 +999,12 @@ impl RoutedModel {
     /// charges remote spend and tells the probes. A
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
-    /// target is never billed below its declared price. `held` is released
-    /// with the charge. A reply comes with `spent`, its target's failed
-    /// tries: the sum is priced and charged as one billed reply, then split
-    /// back into the reply at its own usage and price and the rest as
-    /// spent. Output: `result` with the cost set.
+    /// target is never billed below its declared price. A failed call that
+    /// carries usage also bills the fee of every hosted web search `req`
+    /// allows. `held` is released with the charge. A reply comes with
+    /// `spent`, its target's failed tries: the sum is priced and charged as
+    /// one billed reply, then split back into the reply at its own usage and
+    /// price and the rest as spent. Output: `result` with the cost set.
     async fn settle(
         &self,
         b: &Bound,
@@ -1115,6 +1175,13 @@ impl Model for RoutedModel {
 
     fn prices_replies(&self) -> bool {
         true
+    }
+
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.reachable()
+            .map(|b| b.model.extra_calls(req))
+            .max()
+            .unwrap_or(0)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

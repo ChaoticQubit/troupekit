@@ -151,6 +151,7 @@ async fn v1_file_migrates_to_v3_and_keeps_rows() {
         "chunk_fts",
         "index_page",
         "ingest_source",
+        "usage_op",
     ] {
         assert!(
             tables.iter().any(|t| t == table),
@@ -353,6 +354,38 @@ async fn v3_file_of_0_4_1_gets_every_0_5_table_and_keeps_its_holds() {
         )
         .unwrap();
     assert_eq!(held, (500, "team".to_string()));
+}
+
+#[tokio::test]
+async fn a_newer_file_is_refused_before_usage_op_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer-op.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS usage_op").unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+    }
+    assert!(SqliteStore::open(&path).await.is_err());
+    assert!(!table_names(&path).iter().any(|t| t == "usage_op"));
+    assert_eq!(pragma_i64(&path, "user_version"), 9);
+}
+
+#[tokio::test]
+async fn a_current_file_opens_while_another_connection_holds_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    let holder = Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let opened = SqliteStore::builder(&path).busy_timeout_ms(50).open().await;
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        opened.is_ok(),
+        "open waited on the write lock: {:?}",
+        opened.err()
+    );
+    assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
 }
 
 #[tokio::test]

@@ -477,6 +477,10 @@ impl MeteredModel {
         reply
     }
 
+    /// Prices a failed call at this price with
+    /// `Price::failure_cost_usd_micros`: its tokens plus the fee of every
+    /// web search `req` allows, or 0 when it reported no usage.
+    /// Input: the request and the failed call. Output: the priced call.
     fn priced_failure(&self, req: &CompletionRequest, mut failed: FailedCall) -> FailedCall {
         failed.usage.cost_usd_micros = self.price.failure_cost_usd_micros(req, &failed.usage);
         failed
