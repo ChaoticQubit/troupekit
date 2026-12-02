@@ -8,9 +8,10 @@ use troupekit_core::ids::RunId;
 pub use troupekit_core::store::{JobQueue, JobState, Lease};
 
 /// One run's job. `private` marks a lease `claim` took on a run no
-/// worker queued: `claim_due` never takes it, and completing it removes
-/// the job, so a lease from a process that died is not stepped by a
-/// worker. Only a `Leased` job with no enqueue during the lease is private.
+/// worker queued, and that lease's failure: `claim_due` never takes it,
+/// completing it removes the job, and only an enqueue, reschedule or
+/// retry makes it a job a worker takes, so a dead process's run is not
+/// stepped by a worker. Private jobs are leases with no enqueue or failed.
 #[derive(Debug)]
 struct Job {
     state: JobState,
@@ -86,8 +87,8 @@ impl InMemQueue {
             jobs.map.remove(&lease.run_id);
             return Ok(());
         }
+        job.private = job.private && matches!(state, JobState::Failed { .. });
         job.state = state;
-        job.private = false;
         if !keep_attempts {
             job.attempts = 0;
         }
@@ -211,7 +212,9 @@ impl JobQueue for InMemQueue {
             _ => None,
         };
         let private = found.as_ref().map_or(true, |(_, p)| *p);
-        let prior = found.filter(|(_, p)| !p).map(|(state, _)| state);
+        let prior = found
+            .filter(|(state, p)| !p || !matches!(state, JobState::Leased { .. }))
+            .map(|(state, _)| state);
         jobs.next_token += 1;
         let token = jobs.next_token;
         let job = jobs.map.entry(run_id).or_insert(Job {
