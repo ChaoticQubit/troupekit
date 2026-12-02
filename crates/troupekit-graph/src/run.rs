@@ -1700,32 +1700,49 @@ impl GraphRun {
 
     /// Adds to the run total what each kept result in `done` spent, before
     /// `restore_dropping_kept` drops it, so the run cap still counts a
-    /// branch that pays again, and keeps owed what a dropped tool result's
-    /// ledger refused. A tool result, or a run no live branch
+    /// branch that pays again. A tool result, or a run no live branch
     /// holds, counts whole; a branch's own agent or child run counts only
-    /// the part past the usage the live branch already carries.
+    /// the part past the usage the live branch already carries. Keeps owed
+    /// everything a dropped result owes; a kept run is its live branch's
+    /// run after one step, so whatever the live run owed before that step
+    /// was recorded by it or is in the kept run's debt, and the live run's
+    /// debt is cleared rather than recorded again.
     fn keep_dropped_usage(&mut self, done: &BTreeMap<Slot, Finished>) {
         let before = self.usage();
         let live = slots(&self.branches);
         for (slot, finished) in done {
-            let at = live.iter().position(|s| s == slot).map(|i| &self.branches[i].at);
-            let spent = match (finished, at) {
-                (Finished::Tool { usage, owed, .. }, _) => {
-                    if !self.owed_taken.contains(slot) {
+            let i = live.iter().position(|s| s == slot);
+            let taken = self.owed_taken.contains(slot);
+            let spent = match finished {
+                Finished::Tool { usage, owed, .. } => {
+                    if !taken {
                         self.owed.extend(owed.iter().cloned());
                     }
                     *usage
                 }
-                (Finished::Agent { run: kept, .. }, Some(At::Agent { run: current, .. }))
-                    if kept.run_id() == current.run_id() =>
-                {
-                    usage_past(kept.usage(), current.usage())
+                Finished::Agent { run: kept, .. } => {
+                    if !taken {
+                        self.owed.extend(kept.owed().iter().cloned());
+                    }
+                    match i.map(|i| &mut self.branches[i].at) {
+                        Some(At::Agent { run: current, .. }) if kept.run_id() == current.run_id() => {
+                            let _settled = current.take_owed();
+                            usage_past(kept.usage(), current.usage())
+                        }
+                        _ => kept.usage(),
+                    }
                 }
-                (Finished::Agent { run, .. }, _) => run.usage(),
-                (Finished::Flow { run: kept, .. }, Some(At::Flow { run: current })) if kept.run_id == current.run_id => {
-                    usage_past(kept.usage(), current.usage())
+                Finished::Flow { run: kept, .. } => {
+                    let mut kept = kept.clone();
+                    self.owed.extend(kept.take_owed());
+                    match i.map(|i| &mut self.branches[i].at) {
+                        Some(At::Flow { run: current }) if kept.run_id == current.run_id => {
+                            let _settled = current.take_owed();
+                            usage_past(kept.usage(), current.usage())
+                        }
+                        _ => kept.usage(),
+                    }
                 }
-                (Finished::Flow { run, .. }, _) => run.usage(),
             };
             self.usage += spent;
         }
