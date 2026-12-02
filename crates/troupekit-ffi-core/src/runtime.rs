@@ -172,6 +172,20 @@ fn panic_text(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+/// Checks a lease length from a binding before the kit, which panics on a
+/// length that is not positive. Input: the length in ms. Output: it as
+/// `i64`, or `Config` "lease_ms must be 1 to i64::MAX" for 0 or a larger
+/// value, so a bad length fails `build` and never panics across the FFI.
+pub(crate) fn lease_ms(lease_ms: u64) -> Result<i64, FfiError> {
+    match i64::try_from(lease_ms) {
+        Ok(ms) if ms > 0 => Ok(ms),
+        _ => Err(FfiError::new(
+            ErrorCode::Config,
+            "lease_ms must be 1 to i64::MAX",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

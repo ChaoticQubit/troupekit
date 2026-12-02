@@ -187,10 +187,7 @@ impl GraphBuilder {
     /// until the lease ends. 1 to `i64::MAX`; another value fails `build`
     /// with `Config`. Default: the kit's. Output: the same builder.
     pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
-        self.update(|graph| {
-            let _ = lease_ms;
-            Ok(graph)
-        })
+        self.update(|graph| Ok(graph.lease_ms(crate::runtime::lease_ms(lease_ms)?)))
     }
 
     /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
