@@ -87,7 +87,9 @@ uint32_t tk_ctx_n_ctx(const tk_ctx *ctx);
 
 /// Returns the most tokens one tk_decode_batch call accepts.
 /// Input: a context. Output: tokens.
-/// The context's n_batch: the n_batch given to tk_ctx_new, capped at the context length.
+/// The context's n_batch (llama_n_batch): the n_batch given to tk_ctx_new,
+/// capped at the context length when the model uses causal attention and
+/// not capped otherwise.
 uint32_t tk_ctx_n_batch(const tk_ctx *ctx);
 
 /// Turns text into token ids.
