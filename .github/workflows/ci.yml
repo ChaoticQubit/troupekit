@@ -305,7 +305,7 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
       - name: check every troupekit example
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
 
@@ -393,7 +393,7 @@ jobs:
       - name: store test on Windows
         if: env.CODE != 'false' && (matrix.target == 'x86_64-pc-windows-msvc')
         shell: bash
-        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
+        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --no-fail-fast --test main -- smoke::"
 
   llama:
     name: llama embed
