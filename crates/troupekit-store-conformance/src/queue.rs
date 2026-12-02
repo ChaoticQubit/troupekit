@@ -601,7 +601,29 @@ fn private_complete_removes(opened: &dyn Opened) -> CaseFuture<'_> {
             matches!(prior, Some(JobState::Failed { .. })),
             "a failed private lease left no failed job: {prior:?}"
         );
-        ok(q.complete(&last).await, "complete")?;
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker adopted an expired lease on a run whose private lease failed"
+        );
+        let (retried, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("an expired lease on a failed private job was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Failed { .. })),
+            "a failed private job lost its failure: {prior:?}"
+        );
+        ensure!(
+            is_conflict(&q.complete(&last).await),
+            "the expired lease still ended the job"
+        );
+        ok(q.complete(&retried).await, "complete")?;
+        ensure!(
+            claim_run(q.as_ref(), run)
+                .await?
+                .is_some_and(|(_, prior)| prior.is_none()),
+            "a completed private lease on a failed job left a job"
+        );
         Ok(())
     })
 }
