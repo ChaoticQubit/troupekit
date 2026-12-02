@@ -504,22 +504,44 @@ async fn store_key_locks_the_file() {
 
 #[tokio::test]
 async fn lease_ms_out_of_range_is_config_at_build() {
-    for lease_ms in [0, i64::MAX as u64 + 1, u64::MAX] {
+    for lease_ms in [0, troupekit_kit::MIN_LEASE_MS - 1] {
+        let err = calc().lease_ms(lease_ms).build().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Config, "{lease_ms}: {err}");
+        assert!(err.message.contains("MIN_LEASE_MS"), "{lease_ms}: {err}");
+    }
+    for lease_ms in [i64::MAX as u64 + 1, u64::MAX] {
         let err = calc().lease_ms(lease_ms).build().await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Config, "{lease_ms}: {err}");
         assert!(err.message.contains("lease_ms"), "{err}");
     }
-    calc().lease_ms(1_000).build().await.unwrap();
+    calc()
+        .lease_ms(troupekit_kit::MIN_LEASE_MS)
+        .build()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn graph_lease_ms_out_of_range_is_config_at_build() {
+    for lease_ms in [0, troupekit_kit::MIN_LEASE_MS - 1] {
+        let graph = GraphBuilder::new("g".into())
+            .agent("a".into(), calc())
+            .lease_ms(lease_ms);
+        let err = graph.build().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Config, "{lease_ms}: {err}");
+        assert!(err.message.contains("MIN_LEASE_MS"), "{lease_ms}: {err}");
+    }
     let graph = GraphBuilder::new("g".into())
         .agent("a".into(), calc())
-        .lease_ms(0);
+        .lease_ms(u64::MAX);
     let err = graph.build().await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Config, "{err}");
-    assert!(err.message.contains("lease_ms"), "{err}");
+    GraphBuilder::new("g".into())
+        .agent("a".into(), calc())
+        .lease_ms(troupekit_kit::MIN_LEASE_MS)
+        .build()
+        .await
+        .unwrap();
 }
 
 #[cfg(feature = "sqlite")]
