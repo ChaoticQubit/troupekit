@@ -184,8 +184,8 @@ impl GraphBuilder {
 
     /// Sets how long this graph's lease on a run lasts, in ms, on storage
     /// with a job queue, such as `sqlite`. A killed process holds its run
-    /// until the lease ends. 1 to `i64::MAX`; another value fails `build`
-    /// with `Config`. Default: the kit's. Output: the same builder.
+    /// until the lease ends. `MIN_LEASE_MS` (1_000) to `i64::MAX`; another
+    /// value fails `build` with `Config`. Default: the kit's. Output: the builder.
     pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
         self.update(|graph| Ok(graph.lease_ms(crate::runtime::lease_ms(lease_ms)?)))
     }
