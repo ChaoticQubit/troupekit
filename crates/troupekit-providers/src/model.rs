@@ -3,7 +3,7 @@ use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
 use crate::status::{bad_request, decode_error, redact_secret, redacted_status_error};
-use crate::transport::{read_body, HttpRequest, Transport};
+use crate::transport::{read_body, HttpError, HttpErrorKind, HttpRequest, Transport};
 use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -432,7 +432,7 @@ impl HttpModel {
             .transport
             .send(request)
             .await
-            .map_err(ProviderError::from)?;
+            .map_err(|error| self.unsent(req, error))?;
         stats.status = Some(reply.status);
         let accepted = (200..300).contains(&reply.status);
         let cut = |error: ProviderError| FailedCall {
@@ -488,7 +488,7 @@ impl HttpModel {
             .transport
             .send(request)
             .await
-            .map_err(ProviderError::from)?;
+            .map_err(|error| self.unsent(req, error))?;
         stats.status = Some(reply.status);
         if !(200..300).contains(&reply.status) {
             let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES)
@@ -568,6 +568,24 @@ fn declared(error: &ProviderError) -> bool {
 }
 
 impl HttpModel {
+    /// The failed call of a request whose transport `send` failed with
+    /// `error`: zero usage when it never left or the head that came back is
+    /// no model reply (Invalid, Blocked, Rejected), else `cut_off(req, 0)`,
+    /// the bound. A refused connection is billed too: Network and Timeout
+    /// cannot tell it from a request that left and then got no head.
+    fn unsent(&self, req: &CompletionRequest, error: HttpError) -> FailedCall {
+        let usage = match error.kind {
+            HttpErrorKind::Invalid | HttpErrorKind::Blocked | HttpErrorKind::Rejected => {
+                Usage::default()
+            }
+            HttpErrorKind::Network | HttpErrorKind::Timeout => self.cut_off(req, Usage::default()),
+        };
+        FailedCall {
+            error: error.into(),
+            usage,
+        }
+    }
+
     /// The usage to bill for an accepted reply that was cut off before it
     /// ended: `reported` with its input raised to `max_input_tokens` and its
     /// output to `max_tokens`, since the provider counts what it generated,
