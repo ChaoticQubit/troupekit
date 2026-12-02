@@ -16,12 +16,12 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
 use std::collections::BTreeMap;
-use troupekit_context::embed::{embed_checked, Meter};
+use troupekit_context::embed::{embed_checked, worst_cost_usd_micros, Embedder, Meter};
 use troupekit_core::store::{
     CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ResponseCache, ToolRow,
     VectorRecord, VectorStore,
 };
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
@@ -978,6 +978,13 @@ impl AgentRun {
         used: &mut Usage,
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
+        let started_ms = io.clock().now_ms();
+        let mut local = self.local_key(handle, req)?;
+        if let Some(k) = &mut local {
+            if let Some(hit) = self.cached_reply(io, k, used).await {
+                return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
+            }
+        }
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
         let reservation = match budget::admit(
             &self.limits,
@@ -1006,13 +1013,22 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
-        let result = self.call_admitted(io, handle, req, stream, used).await;
+        let result = self
+            .call_admitted(io, handle, req, stream, used, local, started_ms)
+            .await;
+        self.end_hold(io, reservation).await;
+        result
+    }
+
+    /// Ends the hold `reservation` once its cost is in the ledger, or
+    /// keeps it with the run until `settle` records what is still owed.
+    /// Output: none.
+    async fn end_hold(&mut self, io: &dyn AgentIo, reservation: budget::Reservation) {
         if self.unrecorded.is_empty() {
             release(io, reservation).await;
         } else {
             self.kept.0.push(reservation);
         }
-        result
     }
 
     /// Records the cost the ledger has not taken yet, key by key, dropping
@@ -1033,7 +1049,9 @@ impl AgentRun {
 
     /// Makes one admitted model call and bills it, on success and on a
     /// failed call that reported usage, before the caller releases the
-    /// call's reservation. Output: the reply, or the step outcome.
+    /// call's reservation; a fresh reply is stored under the missed
+    /// `local` key. Output: the reply, or the step outcome.
+    #[allow(clippy::too_many_arguments)]
     async fn call_admitted(
         &mut self,
         io: &dyn AgentIo,
@@ -1041,18 +1059,9 @@ impl AgentRun {
         req: &CompletionRequest,
         stream: bool,
         used: &mut Usage,
+        local: Option<LocalKey>,
+        started_ms: i64,
     ) -> Result<CompletionResponse, StepOutcome> {
-        let started_ms = io.clock().now_ms();
-        let mut local = self.local_key(handle, req)?;
-        if let Some(k) = &mut local {
-            let (hit, embedded) = self.cached_reply(io, k).await;
-            if embedded != Usage::default() {
-                self.bill(io, embedded, used).await;
-            }
-            if let Some(hit) = hit {
-                return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
-            }
-        }
         let mut span = trace_span!(
             Trace::Models,
             "model.call",
@@ -1190,49 +1199,84 @@ impl AgentRun {
         }))
     }
 
-    /// Looks `k` up in the host's response cache. Matching by meaning
-    /// embeds the text, keeps the vector in `k` for storing, and takes the
-    /// first live entry among the nearest with a score at or above the
-    /// threshold. With limits set, the embed is capped at the run's
-    /// remaining budget and refused at an unconfirmed price. A failed or
-    /// refused embed, a store error or a stored reply that no longer
-    /// decodes is a miss. Output: the reply, and what embedding cost,
-    /// which the caller bills hit or miss.
-    async fn cached_reply(&self, io: &dyn AgentIo, k: &mut LocalKey) -> (Option<CompletionResponse>, Usage) {
-        let Some(store) = io.response_cache() else {
-            return (None, Usage::default());
-        };
+    /// Looks `k` up in the host's response cache, before the model call
+    /// is admitted. Matching by meaning embeds the text through
+    /// `embed_admitted`, keeps the vector in `k` for storing, and takes the
+    /// first live entry among the nearest at or above the threshold. A
+    /// refused or failed embed, a store error or a stored reply that no
+    /// longer decodes is a miss. Output: the reply, or `None`.
+    async fn cached_reply(&mut self, io: &dyn AgentIo, k: &mut LocalKey, used: &mut Usage) -> Option<CompletionResponse> {
+        let store = io.response_cache()?;
         let now = io.clock().now_ms();
         let Some(similar) = &mut k.similar else {
             let found = store.cached(&k.scope, k.hash, &k.key, now).await.ok().flatten();
-            return (found.and_then(|v| serde_json::from_value(v).ok()), Usage::default());
+            return found.and_then(|v| serde_json::from_value(v).ok());
         };
         let (Some(embedder), Some(vectors)) = (io.cache_embedder(), io.cache_vectors()) else {
-            return (None, Usage::default());
+            return None;
         };
         similar
             .filter
             .0
             .insert("cache_embedder".to_string(), embedder.id().unwrap_or_default());
-        let cap = (!self.limits.is_empty()).then(|| {
-            self.limits
-                .run
-                .map_or(u64::MAX, |max| max.saturating_sub(self.usage.cost_usd_micros))
-        });
-        let spent = std::sync::Mutex::new(Usage::default());
-        let meter = Meter::new(embedder, &spent).with_cap(cap);
-        let embedded = embed_checked(&meter, std::slice::from_ref(&similar.text)).await;
-        let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
-        let vector = match embedded {
-            Ok(mut v) => v.pop().expect("one vector per text"),
-            Err(e) => {
-                trace!(Trace::Agents, "cache.embed_failed", error = e.to_string());
-                return (None, spent);
-            }
-        };
+        let vector = self.embed_admitted(io, embedder, &similar.text, used).await?;
         let found = similar_hit(store, vectors, &k.scope, &vector, similar, now).await;
         similar.vector = Some(vector);
-        (found, spent)
+        found
+    }
+
+    /// Embeds `text` for a lookup by meaning as its own admitted spend:
+    /// its worst cost, one token per byte at the embedder's price, is
+    /// admitted against every layer of the run's limits and held under
+    /// the period keys, so the embed and the model call after it never
+    /// pass a cap together. What it costs is billed to the run, `used` and
+    /// the ledger. Output: the vector, or `None` when refused or failed.
+    async fn embed_admitted(
+        &mut self,
+        io: &dyn AgentIo,
+        embedder: &dyn Embedder,
+        text: &str,
+        used: &mut Usage,
+    ) -> Option<Vec<f32>> {
+        let texts = [text.to_string()];
+        let rate = embedder.price_usd_micros_per_mtok();
+        let estimate = worst_cost_usd_micros(&texts, rate);
+        let price = Price {
+            input_usd_micros_per_mtok: rate,
+            output_usd_micros_per_mtok: 0,
+            verified: embedder.price_verified(),
+            long_context: None,
+            search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
+        };
+        let admitted = budget::admit(&self.limits, &price, self.usage.cost_usd_micros, estimate, io.ledger()).await;
+        let reservation = match admitted {
+            Ok(Ok(reservation)) => reservation,
+            Ok(Err(layer)) => {
+                trace!(Trace::Agents, "cache.embed_refused", layer = layer);
+                return None;
+            }
+            Err(e) => {
+                trace!(Trace::Agents, "cache.embed_refused", error = e.to_string());
+                return None;
+            }
+        };
+        let spent = std::sync::Mutex::new(Usage::default());
+        let meter = Meter::new(embedder, &spent).with_cap((!self.limits.is_empty()).then_some(estimate));
+        let embedded = embed_checked(&meter, &texts).await;
+        let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
+        if spent != Usage::default() {
+            self.bill(io, spent, used).await;
+        }
+        self.end_hold(io, reservation).await;
+        match embedded {
+            Ok(mut v) => Some(v.pop().expect("one vector per text")),
+            Err(e) => {
+                trace!(Trace::Agents, "cache.embed_failed", error = e.to_string());
+                None
+            }
+        }
     }
 
     /// Answers from the local cache without a model call: replays the

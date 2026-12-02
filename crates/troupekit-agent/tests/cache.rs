@@ -372,6 +372,54 @@ async fn every_lookup_by_meaning_bills_its_embed_to_the_run_and_ledger() {
     );
 }
 
+struct WholeCap;
+
+#[async_trait::async_trait]
+impl Embedder for WholeCap {
+    fn dims(&self) -> usize {
+        256
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        HashingEmbedder::new(256).embed(texts).await
+    }
+
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        let usage = troupekit_core::event::Usage {
+            input_tokens: 12,
+            cost_usd_micros: 1_000_000,
+            ..Default::default()
+        };
+        Ok(troupekit_context::embed::Embedded {
+            vectors: self.embed(texts).await?,
+            usage,
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_cache_embed_and_the_model_call_never_pass_the_run_cap_together() {
+    let c = similar(vec![text("done")], Arc::new(WholeCap));
+    let limits = Limits {
+        run: Some(1_000_000),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(SIMILAR), crate::run::ask(), limits, &c.s.io)
+        .await
+        .unwrap();
+    let outcome = run_to_end(&mut run, &c.s.io).await;
+    assert!(
+        run.usage().cost_usd_micros <= 1_000_000,
+        "spent {} past the run cap, outcome {outcome:?}",
+        run.usage().cost_usd_micros
+    );
+    assert!(matches!(outcome, StepOutcome::Paused(_)), "{outcome:?}");
+    assert!(c.s.model.seen().is_empty(), "the call the embed left no room for is never made");
+}
+
 struct Unconfirmed;
 
 #[async_trait::async_trait]
