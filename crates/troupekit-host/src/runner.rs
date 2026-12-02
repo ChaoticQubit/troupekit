@@ -216,6 +216,9 @@ impl Runner {
     /// `Lost`; backend store errors reschedule after one second,
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
+    /// Steps inline on the caller's task: dropping this future mid-step
+    /// loses the in-flight call's spend, as the "Cancel safety" section of
+    /// `troupekit_agent::AgentRun::step` says.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
@@ -418,6 +421,9 @@ impl Runner {
     /// Step mode: claims due jobs and processes each batch concurrently,
     /// until nothing is due, `max_jobs` were processed or `budget_ms` has
     /// passed (checked before each claim). Returns the report or the claim error.
+    /// Steps inline on the caller's task: dropping this future mid-step
+    /// loses the in-flight call's spend, as the "Cancel safety" section of
+    /// `troupekit_agent::AgentRun::step` says.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         self.check_lease()?;
         let start = self.now();
@@ -446,6 +452,9 @@ impl Runner {
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
     /// processed nothing or failed to claim. Returns once `shutdown` is
     /// true (or its sender is gone), after the tick in progress.
+    /// Steps inline on the caller's task: dropping this future mid-step
+    /// loses the in-flight call's spend, as the "Cancel safety" section of
+    /// `troupekit_agent::AgentRun::step` says.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         while !*shutdown.borrow() {
             let idle = self

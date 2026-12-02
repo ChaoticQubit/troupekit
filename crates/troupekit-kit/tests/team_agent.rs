@@ -1167,3 +1167,33 @@ async fn a_failed_team_step_names_its_run() {
         "a failed resumed team step did not name its run: {resumed:?}"
     );
 }
+
+/// A team whose member persona TOML turns on its own tracing is refused
+/// at build with an error naming the member, as a graph node is; the same
+/// member without the trace keys builds.
+#[tokio::test]
+async fn a_team_refuses_a_member_persona_that_turns_on_its_own_tracing() {
+    let member = |trace: &str| {
+        Agent::from_toml(&format!(
+            "name = \"tech\"\ndisplay_name = \"Tech\"\nrole = \"Fixes.\"\ngoal = \"A fix.\"\n\
+             instructions = \"Fix it.\"\nmodel = \"fake/m\"\n{trace}"
+        ))
+        .model_client(echo_model())
+    };
+    let traced = "trace = true\ntrace_content = true\ntrace_file = \"x.jsonl\"\n";
+    let err = team_agent("manager", delegate_then_answer())
+        .manages([member(traced)])
+        .build()
+        .await
+        .expect_err("a team took a member persona that turns on its own tracing");
+    let message = config_message(err);
+    assert!(
+        message.contains("turns on tracing in its persona") && message.contains("`tech`"),
+        "{message}"
+    );
+    team_agent("manager", delegate_then_answer())
+        .manages([member("")])
+        .build()
+        .await
+        .expect("a member persona without trace keys builds");
+}

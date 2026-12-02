@@ -74,8 +74,8 @@ jobs:
             exit 1
           fi
           if [ -z "$url" ]; then
-            echo "no homepage set; nothing to check"
-            exit 0
+            echo "no published crate sets homepage"
+            exit 1
           fi
           curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null "$url"
       - name: release PR checks passed

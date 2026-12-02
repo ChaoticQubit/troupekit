@@ -27,7 +27,7 @@ const STORE: &str = "TROUPEKIT_E2E_STORE";
 const LOG_A: &str = "e2e/calls/a";
 const LOG_B: &str = "e2e/calls/b";
 const DEADLINE: Duration = Duration::from_secs(10);
-const LEASE_MS: i64 = 200;
+const LEASE_MS: i64 = troupekit::MIN_LEASE_MS as i64;
 
 const PARALLEL: &str = r#"
 name = "parallel"

@@ -150,7 +150,7 @@ async fn start(path: &Path, gate: &Path) -> RunId {
 
 async fn work(path: &Path, id: RunId, gate: &Path) {
     let troupe = open(path).await;
-    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(200);
+    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(1_000);
     let store = SqliteStore::open(path).await.expect("open");
     let start = Instant::now();
     while store.job(id).await.expect("job") != Some(JobState::Done) {

@@ -778,7 +778,7 @@ impl Run<'_> {
         }
         let mut ok = true;
         macro_rules! fail {
-            ($msg:expr) => {{
+            ($msg:expr_2021) => {{
                 ok = false;
                 self.report($msg);
                 if self.stop() {

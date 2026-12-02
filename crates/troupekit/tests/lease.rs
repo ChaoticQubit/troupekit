@@ -20,7 +20,7 @@ use troupekit::tools::{ToolOutput, ToolRegistry};
 use troupekit::{BuiltGraph, Graph, GraphReport, KitError, Progress, Storage};
 use troupekit_store_shard::{Router, Shard, ShardOpener, Sharded};
 
-pub(crate) const LEASE_MS: i64 = 600;
+pub(crate) const LEASE_MS: i64 = troupekit::MIN_LEASE_MS as i64;
 
 const COST: u64 = 700;
 

@@ -1246,3 +1246,113 @@ async fn knowledge_ingest_stops_at_the_period_cap() {
         "the refused embed was never sent"
     );
 }
+
+/// A sqlite ledger whose first write of either kind lands and then
+/// returns a store error, as a commit whose reply was lost does.
+struct LandsThenFails {
+    inner: troupekit_store_sqlite::SqliteStore,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl LandsThenFails {
+    fn reply(&self) -> Result<(), troupekit_core::error::CoreError> {
+        if self.lost.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store(
+                "connection reset".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl troupekit_agent::UsageLedger for LandsThenFails {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        self.reply()
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: Usage,
+        op: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record_once(key, usage, op).await?;
+        self.reply()
+    }
+
+    async fn record_held(
+        &self,
+        key: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record_held(key, usage, hold).await?;
+        self.reply()
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.inner.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.release(id).await
+    }
+
+    async fn hold_debt(
+        &self,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, troupekit_core::error::CoreError> {
+        self.inner.hold_debt(keys, amount).await
+    }
+}
+
+/// An ingest batch whose record lands but whose reply is lost is retried
+/// under the same op, so the ledger counts the ingest once, never twice.
+#[tokio::test]
+async fn an_ingest_record_that_lands_then_errors_is_counted_once() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(LandsThenFails {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
+        lost: std::sync::atomic::AtomicBool::new(true),
+    });
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000))
+        .build()
+        .await
+        .unwrap();
+    assert!(
+        !ledger.lost.load(std::sync::atomic::Ordering::SeqCst),
+        "the lost reply happened"
+    );
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        spent,
+        "the landed batch was recorded again"
+    );
+}

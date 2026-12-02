@@ -309,3 +309,22 @@ async fn graph_answer_is_traced() {
         "the steps after the answer are traced"
     );
 }
+
+#[tokio::test]
+async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
+    let traced = Agent::from_toml(
+        "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
+         instructions = \"Echo the user.\"\nmodel = \"fake/m\"\n\
+         trace = true\ntrace_content = true\ntrace_file = \"x.jsonl\"\n",
+    )
+    .model_client(echo_model());
+    let err = Graph::new("pipe")
+        .agent("first", traced)
+        .build()
+        .await
+        .expect_err("a graph took a persona that turns on its own tracing");
+    assert!(
+        err.to_string().contains("turns on tracing in its persona"),
+        "{err}"
+    );
+}

@@ -1,6 +1,7 @@
 use crate::error::GraphError;
 use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, GRAPH_FORMAT_FLOW};
 use crate::io::{Emitter, GraphIo, NodeIo, ToolsIo};
+use crate::settle::record_owed;
 use crate::workflow::{Ask, Node, NodeKind, Workflow};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -2457,11 +2458,7 @@ impl GraphRun {
                 continue;
             }
             let ledger = io.agent().ledger();
-            let recorded = match (hold, op) {
-                (Some(id), _) => ledger.record_held(&key, usage, id).await,
-                (None, Some(op)) => ledger.record_once(&key, usage, &op).await,
-                (None, None) => ledger.record(&key, usage).await,
-            };
+            let (_, recorded) = record_owed(ledger, &key, usage, hold, op.as_deref()).await;
             if recorded.is_err() {
                 return;
             }
@@ -4712,12 +4709,10 @@ struct ToolNode<'a> {
 }
 
 /// Calls `target`'s tool on its node's reads with `ctx`, capped at the
-/// branch's part of the run budget, and records the spend it reports under
-/// each of `ctx.ledger_keys` it did not record, plus what it hands over as
-/// owed, with `record_held` under the hold id an entry carries. Returns
-/// the output or the failure, the spend, the refused entries with their
-/// ids, which the run keeps owed and the step's kept write carries, and,
-/// when any was refused, the in-process room the tool handed over.
+/// branch's part of the run budget, and records its unrecorded spend and
+/// handed debt as `record_owed` picks, so a landed write counts once.
+/// Returns the output or failure, the spend, the refused entries, which
+/// keep their op, and the room the tool handed over when any was refused.
 async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
@@ -4793,28 +4788,26 @@ async fn call_tool(
         .map_or(&[][..], |o| o.recorded_keys.as_slice());
     let handed = result.as_ref().map_or(&[][..], |o| o.owed.as_slice());
     let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
-    let mut due: Vec<(String, Usage, Option<u64>)> = unrecorded
+    let mut due: Vec<(String, Usage, Option<u64>, Option<String>)> = unrecorded
         .filter(|_| spent != Usage::default())
-        .map(|k| (k.clone(), spent, hold))
+        .map(|k| (k.clone(), spent, hold, None))
         .collect();
     due.extend(
         handed
             .iter()
             .filter(|e| ctx.ledger_keys.contains(&e.key))
-            .map(|e| (e.key.clone(), e.usage, e.hold)),
+            .map(|e| (e.key.clone(), e.usage, e.hold, e.op.clone())),
     );
     let mut refused: Vec<Owed> = Vec::new();
-    for (n, (k, usage, hold)) in due.into_iter().enumerate() {
+    for (n, (k, usage, hold, op)) in due.into_iter().enumerate() {
         let ledger = io.agent().ledger();
-        let recorded = match hold {
-            Some(id) => ledger.record_held(&k, usage, id).await,
-            None => ledger.record(&k, usage).await,
-        };
+        let (_, recorded) = record_owed(ledger, &k, usage, hold, op.as_deref()).await;
         if recorded.is_err() {
-            let op = idem
-                .as_ref()
-                .filter(|_| hold.is_none())
-                .map(|i| format!("{i}@{}#{n}", em.attempt));
+            let op = op.or_else(|| {
+                idem.as_ref()
+                    .filter(|_| hold.is_none())
+                    .map(|i| format!("{i}@{}#{n}", em.attempt))
+            });
             refused.push(Owed {
                 key: k,
                 usage,

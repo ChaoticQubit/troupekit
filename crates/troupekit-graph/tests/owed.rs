@@ -1151,3 +1151,180 @@ async fn an_any_join_losers_tool_step_replays_under_its_key_after_a_lost_whole_s
     assert!(keys[0].is_some(), "the tool call has a key: {keys:?}");
     assert_eq!(keys[0], keys[1], "the replay keeps the lost call's key");
 }
+
+/// A ledger whose `fail_at`-th write of either kind, counted from 1, lands
+/// and then returns a store error, as a commit whose reply was lost does;
+/// `record_once` keeps the inner dedupe per op and key.
+struct LandsThenFails {
+    inner: InMemoryLedger,
+    fail_at: usize,
+    seen: AtomicUsize,
+}
+
+impl LandsThenFails {
+    fn lost(&self) -> Result<(), CoreError> {
+        if self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+            return Err(CoreError::Store("connection reset".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UsageLedger for LandsThenFails {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.inner.record(key, usage).await?;
+        self.lost()
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.inner.record_once(key, usage, op).await?;
+        self.lost()
+    }
+}
+
+/// A graph tool node asks a member whose second call is recorded but the
+/// ledger's reply is lost, so the member hands that call over as owed
+/// under its call op. The node records it under that op, so the ledger
+/// counts it once, never twice.
+#[tokio::test]
+async fn a_graph_tool_step_counts_a_landed_member_write_once() {
+    let ledger = Arc::new(LandsThenFails {
+        inner: InMemoryLedger::default(),
+        fail_at: 2,
+        seen: AtomicUsize::new(0),
+    });
+    let model = Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("member answer", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    id: "m1".into(),
+                    name: "nope".into(),
+                    arguments: json!({}),
+                }],
+            )
+            .unwrap(),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let persona = troupekit_agent::Persona::parse(
+        "test/helper.toml",
+        "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+         instructions = 'Answer it.'\nmodel = 'fake/m'\n",
+    )
+    .unwrap();
+    let member = Arc::new(
+        troupekit_agent::AgentTool::new(
+            "inner",
+            "Asks the helper.",
+            persona,
+            Arc::new(member_io),
+            troupekit_agent::DelegateSettings::default(),
+        )
+        .unwrap(),
+    );
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            let member = member.clone();
+            async move { ask(&member, &ctx).await }
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert!(
+        ledger.seen.load(Ordering::SeqCst) >= 2,
+        "the lost write happened"
+    );
+    assert_eq!(
+        ledger.inner.usage("goal:1").cost_usd_micros,
+        run.usage().cost_usd_micros,
+        "the member's landed call was recorded again by the graph"
+    );
+}
+
+/// A tool hands the graph a hold-less debt under its call op and the
+/// ledger refuses the graph's record of it: the debt stays owed under
+/// that same op, not a fresh one, and is recorded once when the ledger
+/// is back.
+#[tokio::test]
+async fn a_refused_handed_debt_stays_owed_under_its_own_op() {
+    let ledger = Arc::new(Holding::default());
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    let l = ledger.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            let l = l.clone();
+            async move {
+                l.down.store(true, Ordering::SeqCst);
+                let debt = OwedEntry::new("goal:1", owed, None, None)
+                    .with_op("member-call-1")
+                    .unwrap();
+                Ok(ToolOutput::text("ok")
+                    .with_usage(owed)
+                    .with_recorded_keys(vec!["goal:1".into()])
+                    .with_owed(vec![debt]))
+            }
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    for _ in 0..10 {
+        if run.owes() {
+            break;
+        }
+        run.step(&io).await;
+    }
+    assert!(run.owes(), "the refused handed debt stays owed");
+    let ops: Vec<Option<String>> = run
+        .owed_entries()
+        .into_iter()
+        .filter(|e| e.key == "goal:1")
+        .map(|e| e.op)
+        .collect();
+    assert_eq!(
+        ops,
+        vec![Some("member-call-1".to_string())],
+        "the refused handed debt lost its own op"
+    );
+    ledger.down.store(false, Ordering::SeqCst);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.usage_of("goal:1"), 300, "recorded once");
+}

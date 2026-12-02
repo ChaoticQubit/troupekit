@@ -766,6 +766,22 @@ impl Agent {
             && self.catalog == other.catalog
             && self.persona_source == other.persona_source
             && self.route.same(&other.route)
+            && self.same_local_settings(other)
+    }
+
+    /// Whether `other` samples its on-device model as this agent does, so
+    /// two graph nodes sharing one loaded model never drop either node's
+    /// settings. Input: the other agent. Output: true when they match.
+    #[cfg(feature = "local")]
+    fn same_local_settings(&self, other: &Agent) -> bool {
+        self.local_settings == other.local_settings
+    }
+
+    /// Without the `local` feature no agent has on-device settings.
+    /// Input: the other agent. Output: always true.
+    #[cfg(not(feature = "local"))]
+    fn same_local_settings(&self, _other: &Agent) -> bool {
+        true
     }
 
     #[cfg(all(feature = "knowledge", feature = "local"))]
