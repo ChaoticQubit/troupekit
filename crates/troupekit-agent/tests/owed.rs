@@ -2110,8 +2110,13 @@ async fn a_partial_settle_owed_then_a_resume_through_step_counts_each_once() {
     let saved = run.checkpoint();
     assert!(run.settle_owed(&s.io).await.is_err());
     assert_eq!(ledger.cost("goal:1"), 20 + 30);
+    drop(run);
     let mut again = AgentRun::from_checkpoint(&saved).unwrap();
-    let _ = again.step(&s.io).await;
+    assert_eq!(
+        again.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue,
+        "the resumed step records both debts and makes the second model call"
+    );
     assert!(!again.owes());
     assert_eq!(
         ledger.cost("goal:1"),

@@ -29,13 +29,15 @@ struct Clean {
 }
 
 /// Counts the calls of each branch tool and records the run id the
-/// engine passes to them. `slow` hangs on its first call, so the step
-/// is cut after `fast`'s write while `slow` still runs.
+/// engine passes to them. `slow` hangs on its first call until `release`
+/// is notified, so the step is cut after `fast`'s write while `slow`
+/// still runs.
 #[derive(Default)]
 struct Calls {
     fast: AtomicUsize,
     slow: AtomicUsize,
     run: Mutex<Option<RunId>>,
+    release: tokio::sync::Notify,
 }
 
 /// Builds the fan-out graph `clean -> (fast, slow) -> both -> glue` on
@@ -55,7 +57,7 @@ fn fan(storage: Storage, calls: Arc<Calls>) -> Graph {
         let calls = calls.clone();
         async move {
             if calls.slow.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::future::pending::<()>().await;
+                calls.release.notified().await;
             }
             Ok(ToolOutput::text(args.clean.len().to_string()))
         }
@@ -342,7 +344,8 @@ async fn replay_from_node() {
 
 /// An edit of a run this graph is stepping in the same process is
 /// refused, so it never saves a step over the step in flight and never
-/// drops that step's kept branch writes.
+/// drops that step's kept branch writes. A cut caller's step in flight
+/// keeps the run until it ends; then the edit lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_state_of_a_run_in_flight_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -387,15 +390,37 @@ async fn update_state_of_a_run_in_flight_is_refused() {
     );
     cut.abort();
     assert!(cut.await.unwrap_err().is_cancelled());
-    built
+    let held = built
         .update_state(id, "clean", serde_json::json!("edited"))
-        .await
-        .unwrap();
+        .await;
+    assert!(
+        matches!(&held, Err(troupekit::KitError::Config { message, .. }) if message.contains("in flight")),
+        "a cut caller's step still in flight keeps the run: {held:?}"
+    );
+    calls.release.notify_one();
+    let begin = Instant::now();
+    loop {
+        match built
+            .update_state(id, "clean", serde_json::json!("edited"))
+            .await
+        {
+            Ok(_) => break,
+            Err(troupekit::KitError::Config { message, .. }) if message.contains("in flight") => {
+                assert!(
+                    begin.elapsed() < WAIT,
+                    "the stopped step never let go of the run"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(other) => panic!("the edit after the stopped step ended failed: {other:?}"),
+        }
+    }
 }
 
 /// Delegates to an in-memory store; while `armed`, the next `latest`
-/// signals `entered` and waits on `gate`, so a test holds a resume
-/// between taking the run and stepping it.
+/// signals `entered` and takes one `gate` permit for good, so a test
+/// holds a resume between taking the run and stepping it, and each
+/// permit it adds opens exactly one held read.
 struct Gated {
     inner: troupekit_core::inmem::InMemCheckpoints,
     armed: std::sync::atomic::AtomicBool,
@@ -412,7 +437,7 @@ impl CheckpointStore for Gated {
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         if self.armed.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
-            let _open = self.gate.acquire().await.unwrap();
+            self.gate.acquire().await.unwrap().forget();
         }
         self.inner.latest(run_id).await
     }

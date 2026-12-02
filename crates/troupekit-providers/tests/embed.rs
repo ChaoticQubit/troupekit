@@ -352,8 +352,13 @@ async fn an_unconfirmed_embed_price_bills_the_highest_confirmed_one() {
         "text-embedding-3-large is the highest confirmed price"
     );
     assert!(!gemini.price_verified(), "a cap still refuses it");
+    let sourced = SMALL.replace(
+        "auth = \"bearer\"\n",
+        "auth = \"bearer\"\nprice_source = \"https://v.test/prices\"\n",
+    );
+    assert_ne!(sourced, SMALL, "the test vendor took a price_source");
     let both = format!(
-        "{SMALL}\n[[embedding]]\nvendor = \"v\"\nid = \"known\"\ndims = 2\ninput_usd_micros_per_mtok = 50000\nprice_verified = true\n"
+        "{sourced}\n[[embedding]]\nvendor = \"v\"\nid = \"known\"\ndims = 2\ninput_usd_micros_per_mtok = 50000\nprice_verified = true\n"
     );
     let transport = Arc::new(ScriptedTransport::new(vec![Scripted::body(
         200,

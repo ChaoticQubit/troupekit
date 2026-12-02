@@ -438,6 +438,7 @@ impl Catalog {
     /// highest confirmed embedding price in the catalog, so an unconfirmed
     /// price never bills less than any known one. The row stays
     /// unconfirmed, so a spend cap still refuses it.
+    #[cfg(feature = "embeddings")]
     fn embedding_price(&self, spec: &EmbeddingSpec) -> u64 {
         if spec.price_verified {
             return spec.input_usd_micros_per_mtok;

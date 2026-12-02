@@ -65,7 +65,7 @@ fn unary_and_stream_fold_to_the_same_reply() {
         fold_all(&decode_body(Protocol::Anthropic, &golden("anthropic_reply.json")).unwrap());
     let (deltas, streamed) =
         stream_deltas(Protocol::Anthropic, &golden_text("anthropic_stream.sse"));
-    assert_eq!(unary, expected_reply("toolu_1"));
+    assert_eq!(unary, expected_reply(Protocol::Anthropic, "toolu_1"));
     assert_eq!(streamed, unary);
     assert!(deltas.contains(&Delta::TextDelta {
         text: "Mon: run ".into()

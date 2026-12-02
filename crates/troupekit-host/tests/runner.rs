@@ -754,8 +754,10 @@ async fn a_linear_graph_whose_saves_fail_fails_after_five_paid_tries() {
 }
 
 /// A failed graph that owes a cost the ledger keeps refusing is picked up
-/// again after a wait that doubles per failed try, from one second, so a
-/// ledger that stays down costs one lease per backoff, not per second.
+/// again after a wait that doubles per owing step. The step that ended it
+/// counts as one, so the pickup after it is due in two seconds and each
+/// pickup that still owes waits 4, 8, 16 seconds: a ledger that stays down
+/// costs one lease per backoff, not per second.
 #[tokio::test]
 async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
     let ledger = Arc::new(Downable::default());
@@ -810,8 +812,8 @@ async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
     }
     assert_eq!(
         waits,
-        [2_000, 4_000, 8_000, 16_000],
-        "each failed try doubles the wait"
+        [4_000, 8_000, 16_000, 32_000],
+        "each owing step doubles the wait, the ending step counted as the first"
     );
     assert!(s.saved(id).await.owes());
 }

@@ -740,7 +740,7 @@ async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
             .await
             .unwrap(),
         failing: std::sync::Mutex::new(usize::MAX),
-        failing_releases: std::sync::Mutex::new(1),
+        failing_releases: std::sync::Mutex::new(0),
     });
     let embedder = Arc::new(PerByte {
         inner: HashingEmbedder::new(32),
@@ -749,6 +749,7 @@ async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
     let err =
         build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
             .await;
+    *ledger.failing_releases.lock().unwrap() = 1;
     let KitError::SpendNotRecorded {
         owed, debt_holds, ..
     } = err
