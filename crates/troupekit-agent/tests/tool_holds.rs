@@ -333,12 +333,18 @@ async fn a_failed_tool_record_keeps_the_paid_tool_spend() {
 
 /// As above, but the ledger refuses the record. The spend must stay owed
 /// under the tool's store hold, and the hold must keep counting it; before,
-/// the step released the hold and owed nothing, so no cap counted it.
+/// the step released the hold and owed nothing, so no cap counted it. The
+/// failed run reports `Retry` while it owes, then `Failed` on the step that
+/// records the spend once.
 #[tokio::test]
 async fn a_failed_tool_record_keeps_refused_spend_owed_under_its_hold() {
     let (mut run, ledger, s, _) = restored_with_a_bad_record(true).await;
     let total = ledger.period_total("user:u").await.unwrap();
-    assert!(matches!(run.step(&s.io).await, StepOutcome::Failed(_)));
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert!(matches!(
+        run.state(),
+        troupekit_agent::run::RunState::Failed { .. }
+    ));
     let owed = run.owed();
     assert_eq!(owed.len(), 1, "{owed:?}");
     let (key, usage, hold) = &owed[0];
@@ -350,4 +356,17 @@ async fn a_failed_tool_record_keeps_refused_spend_owed_under_its_hold() {
         "no hold counts the owed spend"
     );
     assert_eq!(ledger.period_total("user:u").await.unwrap(), total);
+    ledger.refuse.store(false, Ordering::SeqCst);
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Failed(_)));
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        total + 30,
+        "the owed tool spend was not counted exactly once"
+    );
+    assert_eq!(
+        ledger.held_now("user:u"),
+        0,
+        "the recorded spend is still held"
+    );
 }
