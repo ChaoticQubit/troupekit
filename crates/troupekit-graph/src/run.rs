@@ -513,6 +513,9 @@ impl PartialEq for OwedGuards {
 /// One cost the ledger has not taken: its key, the usage, and the id of
 /// the store hold that covers it, if any, so recording it ends that hold
 /// and a repeated record never counts twice.
+/// The longest record-once op a SQL ledger keeps, matching its `CHECK`.
+const MAX_OP_LEN: usize = 512;
+
 /// One debt the ledger has not taken: the ledger key, the usage, the id
 /// of the hold that covers it and the record-once op that names it. A
 /// checkpoint keeps it as `[key, usage, hold]`, the 0.5 shape, or with the
@@ -554,6 +557,12 @@ impl<'de> Deserialize<'de> for Owed {
             Plain(String, Usage, Option<u64>),
         }
         Ok(match Shape::deserialize(d)? {
+            Shape::WithOp(_, _, _, op) if op.is_empty() || op.len() > MAX_OP_LEN => {
+                return Err(serde::de::Error::custom(format!(
+                    "a record-once op is 1 to {MAX_OP_LEN} bytes, got {}",
+                    op.len()
+                )));
+            }
             Shape::WithOp(key, usage, hold, op) => Owed {
                 key,
                 usage,
@@ -4311,6 +4320,29 @@ mod tests {
             check_grants(2, 1);
         }
 
+        #[test]
+        fn owed_reads_both_shapes_and_refuses_a_bad_op() {
+            let usage = Usage {
+                cost_usd_micros: 700,
+                ..Usage::default()
+            };
+            let plain =
+                serde_json::to_value(Owed::from(("k".to_string(), usage, Some(3)))).unwrap();
+            assert_eq!(plain.as_array().map(Vec::len), Some(3));
+            let with_op = Owed {
+                key: "k".into(),
+                usage,
+                hold: None,
+                op: Some("r:1:0@7#0".into()),
+            };
+            let value = serde_json::to_value(&with_op).unwrap();
+            assert_eq!(serde_json::from_value::<Owed>(value).unwrap(), with_op);
+            assert_eq!(serde_json::from_value::<Owed>(plain).unwrap().op, None);
+            for op in [String::new(), "x".repeat(MAX_OP_LEN + 1)] {
+                let bad = serde_json::json!(["k", usage, null, op]);
+                assert!(serde_json::from_value::<Owed>(bad).is_err());
+            }
+        }
         #[tokio::test]
         #[should_panic(expected = "a reserved attempt emits from its range")]
         async fn reservation_off_its_range_trips() {
