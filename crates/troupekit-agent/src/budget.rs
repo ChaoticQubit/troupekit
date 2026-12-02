@@ -598,7 +598,12 @@ pub async fn record(
 /// the turn: a record cut short may still land, and a retry would record
 /// it twice. Input: the reservations. Output: the turn, or `None`.
 pub(crate) async fn settling(held: &[Reservation]) -> Option<Turn> {
-    let (id, _) = held.iter().flat_map(|r| &r.slots).next()?;
+    let mut slots = held.iter().flat_map(|r| &r.slots);
+    let (id, _) = slots.next()?;
+    assert!(
+        slots.all(|(at, _)| at == id),
+        "a run's kept holds share the ledger they were admitted on"
+    );
     Some(Turn::take(*id).await)
 }
 
