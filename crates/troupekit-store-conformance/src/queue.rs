@@ -68,6 +68,11 @@ pub(crate) fn cases() -> Vec<Case> {
             body: claim_one_run,
         },
         Case {
+            name: "a_queue_that_renews_says_so",
+            needs: &[Cap::Queue],
+            body: renews_says_so,
+        },
+        Case {
             name: "renew_keeps_a_lease_past_its_length",
             needs: &[Cap::Queue],
             body: renew_keeps_lease,
@@ -624,6 +629,23 @@ fn private_complete_removes(opened: &dyn Opened) -> CaseFuture<'_> {
                 .is_some_and(|(_, prior)| prior.is_none()),
             "a completed private lease on a failed job left a job"
         );
+        Ok(())
+    })
+}
+
+fn renews_says_so(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ok(q.renew(&held, LEASE_MS).await, "renew")?;
+        ensure!(
+            q.renews(),
+            "a queue whose renew works says it does not renew, so hosts fail its jobs"
+        );
+        ok(q.complete(&held).await, "complete")?;
         Ok(())
     })
 }
