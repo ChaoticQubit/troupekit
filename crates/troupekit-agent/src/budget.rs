@@ -704,6 +704,10 @@ mod tests {
             .record_once("user:7", paid, &"a".repeat(513))
             .await
             .is_err());
+        assert!(ledger
+            .record_once("user:7", paid, &"é".repeat(513))
+            .await
+            .is_err());
         assert_eq!(
             ledger.period_total("user:7").await.unwrap(),
             0,

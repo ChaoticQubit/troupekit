@@ -1178,6 +1178,10 @@ async fn record_once_refuses_an_op_outside_1_to_512_chars() {
         .record_once("user:7", paid(10), &"a".repeat(513))
         .await
         .is_err());
+    assert!(store
+        .record_once("user:7", paid(10), &"é".repeat(513))
+        .await
+        .is_err());
     assert_eq!(
         store.period_total("user:7").await.unwrap(),
         0,
