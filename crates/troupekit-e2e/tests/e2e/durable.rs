@@ -32,6 +32,10 @@ fn local_draft(_agent: Agent, _path: PathBuf) -> Agent {
 }
 const DEADLINE: Duration = Duration::from_secs(180);
 
+/// How long the durable rows' graphs lease a run, in ms: short, so a
+/// second worker waits out a killed worker's lease in seconds.
+const LEASE_MS: i64 = 8_000;
+
 /// Appends one line to the stamp file and passes the input on, so the
 /// test can count how often the first step ran across both processes.
 #[tool]
@@ -111,8 +115,59 @@ fn pipeline(db: &Path, spend: &Spend) -> Graph {
         .edge("draft", "keep")
         .edge("keep", "seal")
         .checkpoints(Storage::sqlite(db))
+        .lease_ms(LEASE_MS)
         .ledger(spend.ledger.clone())
         .limits(spend.limits.clone())
+}
+
+/// Returns `refused`'s lease refusal text, panicking when it is not one.
+/// Input: a resume's result. Output: the text naming the holder's wait.
+fn refusal(refused: &Result<serde_json::Value, troupekit::KitError>) -> &str {
+    match refused {
+        Err(troupekit::KitError::Config { message, .. })
+            if message.contains("is held by another worker") =>
+        {
+            message
+        }
+        other => panic!("a killed worker's lease did not refuse the resume: {other:?}"),
+    }
+}
+
+/// Returns the seconds a lease refusal says the holder's lease has left.
+/// Input: the refusal text. Output: the seconds, at most the lease
+/// length; panics naming the text when it states none.
+fn seconds_left(message: &str) -> u64 {
+    let secs: u64 = message
+        .split("ends in about ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the refusal states no time left: {message}"));
+    assert!(
+        secs <= u64::try_from(LEASE_MS / 1_000).unwrap(),
+        "a killed worker's lease outgrew its length: {message}"
+    );
+    secs
+}
+
+/// Resumes run `run_id` on `built`, waiting out the time left of each
+/// lease refusal, as a killed worker holds the run until its lease ends.
+/// Output: the resume's result once no lease refuses it.
+async fn resume_after_holder(
+    built: &BuiltGraph,
+    run_id: RunId,
+) -> Result<serde_json::Value, troupekit::KitError> {
+    for _ in 0..4 {
+        let resumed = built.resume(run_id).await;
+        let Err(troupekit::KitError::Config { message, .. }) = &resumed else {
+            return resumed;
+        };
+        if !message.contains("is held by another worker") {
+            return resumed;
+        }
+        tokio::time::sleep(Duration::from_secs(seconds_left(message) + 1)).await;
+    }
+    built.resume(run_id).await
 }
 
 /// Waits until `path` exists or the deadline passes.
@@ -262,7 +317,16 @@ async fn durable_worker() {
         .expect("run id")
         .parse()
         .expect("a run id");
-    let answer = built.resume(run_id).await.expect("resume finishes the run");
+    let refused = built.resume(run_id).await;
+    let message = refusal(&refused);
+    assert!(
+        message.contains(&format!("run {run_id} is held by another worker")),
+        "{message}"
+    );
+    tokio::time::sleep(Duration::from_secs(seconds_left(message) + 1)).await;
+    let answer = resume_after_holder(&built, run_id)
+        .await
+        .expect("resume finishes the run");
     std::fs::write(&out, answer.as_str().expect("a text answer")).expect("write the answer");
 }
 
@@ -321,6 +385,7 @@ fn asserting(db: &Path) -> Graph {
         .edge("before", "check")
         .edge("check", "after")
         .checkpoints(Storage::sqlite(db))
+        .lease_ms(LEASE_MS)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -437,6 +502,8 @@ async fn panic_worker() {
         .expect("run id")
         .parse()
         .expect("a run id");
-    let answer = built.resume(run_id).await.expect("resume finishes the run");
+    let answer = resume_after_holder(&built, run_id)
+        .await
+        .expect("resume finishes the run");
     std::fs::write(&out, answer.as_str().expect("a text answer")).expect("write the answer");
 }

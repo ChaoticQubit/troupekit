@@ -182,8 +182,13 @@ impl Shared {
     }
 
     /// Returns an agent on `model` over this store and `queue`, recording
-    /// spend under `user-1`, with no retries.
+    /// spend under `user-1`, with no retries and the test lease length.
     fn agent(&self, name: &str, model: Arc<Gated>, queue: Arc<dyn JobQueue>) -> Agent {
+        self.plain(name, model, queue).lease_ms(LEASE_MS)
+    }
+
+    /// Returns the agent `agent` returns with the default lease length.
+    fn plain(&self, name: &str, model: Arc<Gated>, queue: Arc<dyn JobQueue>) -> Agent {
         Agent::new(name)
             .instructions("Answer.")
             .model("fake/m")
@@ -199,7 +204,6 @@ impl Shared {
             })
             .ledger(self.ledger.clone())
             .checkpoints(Storage::custom_with_queue(self.store.clone(), queue))
-            .lease_ms(LEASE_MS)
     }
 
     /// Returns a route team over this store and queue: its leader `lead`
@@ -624,4 +628,23 @@ async fn a_team_run_another_holder_leases_is_refused() {
         calls,
         "a held run was stepped"
     );
+}
+
+/// An agent leases its run for 30 s unless it sets `lease_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_leases_for_30_s_by_default() {
+    let shared = Shared::new();
+    let model = Gated::new("done", true);
+    let built = shared
+        .plain("solo", model.clone(), shared.queue.clone())
+        .build()
+        .await
+        .unwrap();
+    let id = built.start("hi").await.unwrap();
+    let kit = built.clone();
+    let stepping = tokio::spawn(async move { kit.resume(id).await });
+    model.entered().await;
+    assert_eq!(shared.queue.lease_left_ms(id).await.unwrap(), Some(30_000));
+    model.open.notify_one();
+    assert_eq!(stepping.await.unwrap().unwrap(), "done");
 }
