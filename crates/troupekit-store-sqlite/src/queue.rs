@@ -427,7 +427,7 @@ impl JobQueue for SqliteStore {
                 _ => None,
             };
             let attempts = current.as_ref().map_or(0, |(_, a, _)| *a);
-            let private = current.as_ref().map_or(true, |(.., p)| *p);
+            let private = current.as_ref().is_none_or(|(.., p)| *p);
             let current = current
                 .filter(|(state, _, p)| !p || !matches!(state, JobState::Leased { .. }))
                 .map(|(state, attempts, _)| (state, attempts));

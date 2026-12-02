@@ -211,12 +211,12 @@ fn check_settings(s: &PgVectorSettings) -> Result<(), CoreError> {
             return Err(CoreError::Store(format!("{field} must be at least 1")));
         }
     }
-    if let Some(id) = &s.embedder {
-        if id.is_empty() || id.len() > EMBEDDER_BYTES_MAX || id.contains('\0') {
-            return Err(CoreError::Store(format!(
-                "embedder id must be 1 to {EMBEDDER_BYTES_MAX} bytes without NUL"
-            )));
-        }
+    if let Some(id) = &s.embedder
+        && (id.is_empty() || id.len() > EMBEDDER_BYTES_MAX || id.contains('\0'))
+    {
+        return Err(CoreError::Store(format!(
+            "embedder id must be 1 to {EMBEDDER_BYTES_MAX} bytes without NUL"
+        )));
     }
     Ok(())
 }
@@ -369,8 +369,10 @@ fn decode(bytes: &[u8], dims: usize) -> Result<Vec<f32>, CoreError> {
         )));
     }
     Ok(bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
         .collect())
 }
 

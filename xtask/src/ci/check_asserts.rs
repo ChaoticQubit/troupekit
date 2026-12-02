@@ -95,11 +95,9 @@ fn test_modules(path: &Path, text: &str) -> Vec<PathBuf> {
         if gated && t.starts_with("#[") {
             continue;
         }
-        if gated {
-            if let Some(name) = declared_module(t) {
-                out.push(base.join(format!("{name}.rs")));
-                out.push(base.join(name).join("mod.rs"));
-            }
+        if gated && let Some(name) = declared_module(t) {
+            out.push(base.join(format!("{name}.rs")));
+            out.push(base.join(name).join("mod.rs"));
         }
         gated = false;
     }

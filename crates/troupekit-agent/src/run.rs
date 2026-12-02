@@ -1536,10 +1536,10 @@ impl AgentRun {
                 usage: used,
             },
         );
-        if !matches!(outcome, StepOutcome::Retry { .. }) {
-            if let Some(retry) = self.record_retry() {
-                return retry;
-            }
+        if !matches!(outcome, StepOutcome::Retry { .. })
+            && let Some(retry) = self.record_retry()
+        {
+            return retry;
         }
         match &outcome {
             StepOutcome::Retry { .. } => self.retries = self.retries.saturating_add(1),
@@ -1757,12 +1757,12 @@ impl AgentRun {
     ) -> Result<CompletionResponse, StepOutcome> {
         let started_ms = io.clock().now_ms();
         let mut local = self.local_key(handle, req)?;
-        if let Some(k) = &mut local {
-            if let Some(hit) = self.cached_reply(io, k, used).await {
-                return self
-                    .serve_hit(io, handle, req, hit, stream, used, started_ms)
-                    .await;
-            }
+        if let Some(k) = &mut local
+            && let Some(hit) = self.cached_reply(io, k, used).await
+        {
+            return self
+                .serve_hit(io, handle, req, hit, stream, used, started_ms)
+                .await;
         }
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
         let reservation = match budget::admit(

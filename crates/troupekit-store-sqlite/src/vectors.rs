@@ -1682,13 +1682,13 @@ fn check_settings(settings: &VectorSettings) -> Result<(), CoreError> {
             return Err(CoreError::Store(format!("{field} must be at least 1")));
         }
     }
-    if let Some(id) = &settings.embedder {
-        if id.is_empty() || id.len() > MAX_EMBEDDER_BYTES {
-            return Err(CoreError::Store(format!(
-                "embedder id must be 1 to {MAX_EMBEDDER_BYTES} bytes, got {}",
-                id.len()
-            )));
-        }
+    if let Some(id) = &settings.embedder
+        && (id.is_empty() || id.len() > MAX_EMBEDDER_BYTES)
+    {
+        return Err(CoreError::Store(format!(
+            "embedder id must be 1 to {MAX_EMBEDDER_BYTES} bytes, got {}",
+            id.len()
+        )));
     }
     Ok(())
 }

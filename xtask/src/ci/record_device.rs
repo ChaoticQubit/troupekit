@@ -90,10 +90,10 @@ fn ios(out: &Path, udid: &str, test: &str) -> Result<bool, String> {
         .status()
         .map_err(|e| format!("record-device: xcodebuild: {e}"))?
         .success();
-    if let Ok(recorder) = recorder {
-        if let Err(e) = stop_with_sigint(recorder) {
-            eprintln!("{e}");
-        }
+    if let Ok(recorder) = recorder
+        && let Err(e) = stop_with_sigint(recorder)
+    {
+        eprintln!("{e}");
     }
     Ok(passed)
 }

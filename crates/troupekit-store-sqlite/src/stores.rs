@@ -326,16 +326,16 @@ impl CheckpointStore for SqliteStore {
         let node = write.node().to_string();
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            if let Some(latest) = max_step(&tx, &run)? {
-                if step <= latest {
-                    let expected = latest
-                        .checked_add(1)
-                        .ok_or_else(|| corrupt("step at u64::MAX".into()))?;
-                    return Err(CoreError::Conflict {
-                        expected,
-                        actual: step,
-                    });
-                }
+            if let Some(latest) = max_step(&tx, &run)?
+                && step <= latest
+            {
+                let expected = latest
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("step at u64::MAX".into()))?;
+                return Err(CoreError::Conflict {
+                    expected,
+                    actual: step,
+                });
             }
             let kept: Option<(String, Vec<u8>)> = tx
                 .query_row(

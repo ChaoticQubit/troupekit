@@ -619,10 +619,10 @@ impl Agent {
                     .iter()
                     .filter(|(_, u)| u.cost_usd_micros > 0)
                     .count();
-                if debt_holds.len() == paid {
-                    if let Some(hold) = hold {
-                        crate::memory::release_room(ledger.as_ref(), hold, retries).await;
-                    }
+                if debt_holds.len() == paid
+                    && let Some(hold) = hold
+                {
+                    crate::memory::release_room(ledger.as_ref(), hold, retries).await;
                 }
                 return Err(KitError::SpendNotRecorded {
                     owed: owed.owed,

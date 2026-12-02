@@ -750,10 +750,10 @@ impl LocalModel for LlamaModel {
 
     fn reset(&self) {
         self.reset_pending.store(true, Ordering::SeqCst);
-        if let Ok(mut state) = self.state.try_lock() {
-            if self.reset_pending.swap(false, Ordering::SeqCst) {
-                clear(&mut state);
-            }
+        if let Ok(mut state) = self.state.try_lock()
+            && self.reset_pending.swap(false, Ordering::SeqCst)
+        {
+            clear(&mut state);
         }
     }
 }

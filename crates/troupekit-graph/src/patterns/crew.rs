@@ -117,10 +117,10 @@ fn check_task(
             Some(_) => {}
         }
     }
-    if let Some(w) = &t.when {
-        if let Err(m) = when_bool(state, w, "crew.state") {
-            return err("when", m);
-        }
+    if let Some(w) = &t.when
+        && let Err(m) = when_bool(state, w, "crew.state")
+    {
+        return err("when", m);
     }
     if t.when.is_some() && t.human_input && i + 1 < tasks.len() {
         let m = "the next task reads this feedback, but `when` can skip it".to_string();

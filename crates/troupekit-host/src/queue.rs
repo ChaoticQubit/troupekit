@@ -218,7 +218,7 @@ impl JobQueue for InMemQueue {
             Some((JobState::Leased { next_due_ms, .. }, _)) => *next_due_ms,
             _ => None,
         };
-        let private = found.as_ref().map_or(true, |(_, p)| *p);
+        let private = found.as_ref().is_none_or(|(_, p)| *p);
         let prior = found
             .filter(|(state, p)| !p || !matches!(state, JobState::Leased { .. }))
             .map(|(state, _)| state);

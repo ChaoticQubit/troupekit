@@ -419,10 +419,11 @@ impl AgentTool {
             Some(mut run) => {
                 run.tighten(&limits);
                 let once = self.io.ledger().records_held_once();
-                if once && run.record_handed(self.io.as_ref()).await {
-                    if let Some(store) = &self.settings.store {
-                        run.save_next(store.as_ref()).await;
-                    }
+                if once
+                    && run.record_handed(self.io.as_ref()).await
+                    && let Some(store) = &self.settings.store
+                {
+                    run.save_next(store.as_ref()).await;
                 }
                 run
             }
@@ -502,18 +503,17 @@ impl AgentTool {
             return (shared, again, Vec::new());
         }
         let keys: Vec<String> = owed.iter().map(|e| e.key.clone()).collect();
-        if let Some(store) = &self.settings.store {
-            if store.save(run.checkpoint()).await.is_err() {
-                run.take_back_owed(owed, kept_at.is_some());
-                let room = run.hand_room(&keys);
-                let recorded: Vec<String> =
-                    shared.into_iter().filter(|k| !keys.contains(k)).collect();
-                let again = again
-                    .into_iter()
-                    .filter(|e| recorded.contains(&e.key))
-                    .collect();
-                return (recorded, again, room);
-            }
+        if let Some(store) = &self.settings.store
+            && store.save(run.checkpoint()).await.is_err()
+        {
+            run.take_back_owed(owed, kept_at.is_some());
+            let room = run.hand_room(&keys);
+            let recorded: Vec<String> = shared.into_iter().filter(|k| !keys.contains(k)).collect();
+            let again = again
+                .into_iter()
+                .filter(|e| recorded.contains(&e.key))
+                .collect();
+            return (recorded, again, room);
         }
         let room = run.hand_room(&keys);
         if kept_at.is_some() {

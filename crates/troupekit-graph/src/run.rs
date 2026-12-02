@@ -993,10 +993,10 @@ impl GraphRun {
         );
         if self.stopped.is_none() && self.failure == Some(Failure::Child) {
             for b in &mut self.branches {
-                if let At::Flow { run } = &mut b.at {
-                    if run.retryable() {
-                        run.retry(time_limit_ms)?;
-                    }
+                if let At::Flow { run } = &mut b.at
+                    && run.retryable()
+                {
+                    run.retry(time_limit_ms)?;
                 }
             }
         }
@@ -1603,10 +1603,10 @@ impl GraphRun {
     fn with_bodies(&self, mut nodes: BTreeSet<String>) -> BTreeSet<String> {
         let mut todo: Vec<String> = nodes.iter().cloned().collect();
         while let Some(id) = todo.pop() {
-            if let Some(FlowKind::Map { body, .. }) = self.flow_kind(&id) {
-                if nodes.insert(body.clone()) {
-                    todo.push(body.clone());
-                }
+            if let Some(FlowKind::Map { body, .. }) = self.flow_kind(&id)
+                && nodes.insert(body.clone())
+            {
+                todo.push(body.clone());
             }
         }
         nodes
@@ -2917,7 +2917,8 @@ impl GraphRun {
                         Some(targets) => match goto_choice(&output, targets) {
                             Ok(t) => Some(t),
                             Err(e) => {
-                                return self.fail_after(reduced, format!("node `{}`: {e}", node.id));
+                                return self
+                                    .fail_after(reduced, format!("node `{}`: {e}", node.id));
                             }
                         },
                     };
@@ -4519,10 +4520,10 @@ async fn mark_child(
             ))
         };
         let (slot, finished, flow) = decode_kept(&w).map_err(bad)?;
-        if let (Some(now), Some(then)) = (&print, &flow) {
-            if now != then {
-                return Err(changed_flow(child.run_id, node));
-            }
+        if let (Some(now), Some(then)) = (&print, &flow)
+            && now != then
+        {
+            return Err(changed_flow(child.run_id, node));
         }
         if kept.insert(w.branch(), (slot, finished)).is_some() {
             return Err(bad("the branch has two writes".into()));
@@ -4630,13 +4631,13 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
                 n.id
             ));
         }
-        if let Some(FlowKind::Map { over, .. }) = kind {
-            if secret(over) || n.writes.as_deref().is_some_and(secret) {
-                return Some(format!(
-                    "map node `{}` cannot run over or write an untracked key",
-                    n.id
-                ));
-            }
+        if let Some(FlowKind::Map { over, .. }) = kind
+            && (secret(over) || n.writes.as_deref().is_some_and(secret))
+        {
+            return Some(format!(
+                "map node `{}` cannot run over or write an untracked key",
+                n.id
+            ));
         }
         if matches!(kind, Some(FlowKind::Human { .. })) && n.writes.as_deref().is_some_and(secret) {
             return Some(format!(
@@ -4644,13 +4645,13 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
                 n.id
             ));
         }
-        if let Some(FlowKind::Agent { sets, .. }) = kind {
-            if let Some(k) = n.writes.iter().chain(sets.values()).find(|k| secret(k)) {
-                return Some(format!(
-                    "agent node `{}` cannot write or set untracked key `{k}`: its replies stay in the agent run, which is checkpointed",
-                    n.id
-                ));
-            }
+        if let Some(FlowKind::Agent { sets, .. }) = kind
+            && let Some(k) = n.writes.iter().chain(sets.values()).find(|k| secret(k))
+        {
+            return Some(format!(
+                "agent node `{}` cannot write or set untracked key `{k}`: its replies stay in the agent run, which is checkpointed",
+                n.id
+            ));
         }
     }
     None

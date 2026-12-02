@@ -1509,10 +1509,10 @@ impl StepTool {
     fn renamed(name: String, inner: Arc<dyn Tool>, arg: &str, outer: &str) -> Self {
         let mut step = StepTool::new(name, inner);
         let schema = &mut step.spec.schema;
-        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-            if let Some(p) = props.remove(arg) {
-                props.insert(outer.to_string(), p);
-            }
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+            && let Some(p) = props.remove(arg)
+        {
+            props.insert(outer.to_string(), p);
         }
         if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
             for r in required.iter_mut().filter(|r| r.as_str() == Some(arg)) {
@@ -1531,10 +1531,10 @@ impl Tool for StepTool {
     }
 
     async fn call(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        if let (Some((outer, inner)), Some(map)) = (&self.rename, args.as_object_mut()) {
-            if let Some(v) = map.remove(outer) {
-                map.insert(inner.clone(), v);
-            }
+        if let (Some((outer, inner)), Some(map)) = (&self.rename, args.as_object_mut())
+            && let Some(v) = map.remove(outer)
+        {
+            map.insert(inner.clone(), v);
         }
         let mut out = self.inner.call(args, ctx).await?;
         if out.is_error {
