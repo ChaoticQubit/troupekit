@@ -333,6 +333,7 @@ fn open_connection(settings: &SqliteStoreBuilder) -> Result<Connection, CoreErro
     let version = schema::migrate(&mut conn, schema::STEPS)?;
     assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(schema::read_header(&conn)?.user_version, SCHEMA_VERSION);
+    schema::make_usage_op(&mut conn, SCHEMA_VERSION)?;
     Ok(conn)
 }
 

@@ -135,6 +135,45 @@ CREATE TABLE usage_hold_key (
 CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
 ";
 
+/// The record-once table, text for text 0.5's step 6, made on a version 3
+/// file after `migrate` without a version change. 0.5's step 6 then finds
+/// it in place and leaves it, since both statements say `IF NOT EXISTS`.
+/// Never edited.
+pub(crate) const USAGE_OP: &str = "
+CREATE TABLE IF NOT EXISTS usage_op (
+  op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
+  ledger_key TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY (op, ledger_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
+";
+
+/// Makes `usage_op` with `USAGE_OP` in one `BEGIN IMMEDIATE` transaction
+/// on a file at version `latest`, left at that version. A file at any
+/// other version, such as one a newer troupekit migrated meanwhile, is
+/// refused untouched. Input: the connection and the latest version.
+/// Output: `Ok` or `CoreError::Store`.
+pub(crate) fn make_usage_op(conn: &mut Connection, latest: u32) -> Result<(), CoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
+    let version = read_header(&tx)?.user_version;
+    if version != latest {
+        return Err(CoreError::Store(format!(
+            "store is version {version}, this troupekit reads up to {latest}"
+        )));
+    }
+    tx.execute_batch(USAGE_OP).map_err(db)?;
+    assert_eq!(
+        read_header(&tx)?.user_version,
+        latest,
+        "usage_op keeps the version"
+    );
+    tx.commit().map_err(db)
+}
+
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
 /// appended at the end.

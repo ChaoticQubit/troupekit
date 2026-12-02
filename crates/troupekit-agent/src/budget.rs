@@ -1,7 +1,7 @@
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -87,9 +87,13 @@ pub use troupekit_core::store::UsageLedger;
 
 /// In-memory `UsageLedger` for tests and examples.
 /// It has one period that never ends; `usage` reads a key's totals.
+/// `record_once` keeps every op it took for the ledger's life.
 /// Safe to share across threads.
 #[derive(Debug, Default)]
-pub struct InMemoryLedger(Mutex<HashMap<String, Usage>>);
+pub struct InMemoryLedger(
+    Mutex<HashMap<String, Usage>>,
+    Mutex<HashSet<(String, String)>>,
+);
 
 impl InMemoryLedger {
     /// Returns the usage recorded under `key`.
@@ -112,13 +116,32 @@ impl UsageLedger for InMemoryLedger {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.add(key, usage);
+        Ok(())
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let mut ops = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        let id = (op.to_string(), key.to_string());
+        if ops.contains(&id) {
+            return Ok(());
+        }
+        self.add(key, usage);
+        ops.insert(id);
+        Ok(())
+    }
+}
+
+impl InMemoryLedger {
+    /// Adds `usage` to `key`'s totals. Input: the key and the usage.
+    /// Output: none.
+    fn add(&self, key: &str, usage: Usage) {
         *self
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(key.to_string())
             .or_default() += usage;
-        Ok(())
     }
 }
 
