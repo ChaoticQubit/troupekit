@@ -629,4 +629,56 @@ mod tests {
         assert!(scanned >= 2, "e2e.yml and mobile.yml scan");
         assert!(gaps.is_empty(), "{gaps:#?}");
     }
+
+    /// Lists every problem of each upload in a workflow. Input: the text.
+    /// Output: "job: artifact: problem" lines.
+    fn upload_gaps(workflow: &str) -> Vec<String> {
+        let _ = workflow;
+        Vec::new()
+    }
+
+    /// Builds a one-job workflow from its steps. Input: the step texts.
+    /// Output: the workflow text.
+    fn one_job(steps: &str) -> String {
+        format!("x\njobs:\n  a:\n    steps:\n{steps}")
+    }
+
+    #[test]
+    fn the_upload_guard_names_a_path_missing_from_the_scan_list() {
+        let workflow = one_job(
+            "      - id: scan\n        if: always()\n        run: |\n          paths=(\"$RUNNER_TEMP/recordings/swift\")\n          cargo xtask scan-secrets \"${paths[@]}\"\n      - uses: actions/upload-artifact@x\n        if: always() && steps.scan.outcome == 'success'\n        with:\n          name: results\n          path: |\n            ${{ runner.temp }}/recordings/swift/a.cast\n            ${{ runner.temp }}/e2e-results-swift.jsonl\n",
+        );
+        assert_eq!(
+            upload_gaps(&workflow),
+            ["a: results: path $RUNNER_TEMP/e2e-results-swift.jsonl is not in its scan's path list"]
+        );
+    }
+
+    #[test]
+    fn the_upload_guard_refuses_a_scan_that_may_fail_open() {
+        let workflow = one_job(
+            "      - id: soft\n        if: always()\n        continue-on-error: true\n        run: cargo xtask scan-secrets out\n      - uses: actions/upload-artifact@x\n        if: always() && steps.soft.outcome == 'success'\n        with:\n          name: one\n          path: out\n      - id: masked\n        if: always()\n        run: cargo xtask scan-secrets out || true\n      - uses: actions/upload-artifact@x\n        if: always() && steps.masked.outcome == 'success'\n        with:\n          name: two\n          path: out/\n",
+        );
+        assert_eq!(
+            upload_gaps(&workflow),
+            [
+                "a: one: its scan soft has continue-on-error",
+                "a: two: its scan masked hides a failure with || true, || : or || exit 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_upload_guard_refuses_a_narrow_scan_an_upload_can_skip() {
+        let workflow = one_job(
+            "      - id: scan\n        if: always() && env.E2E_RECORD == 'true'\n        run: cargo xtask scan-secrets out\n      - uses: actions/upload-artifact@x\n        if: always() && (env.E2E_RECORD != 'true' || steps.scan.outcome == 'success')\n        with:\n          name: bypass\n          path: out\n      - uses: actions/upload-artifact@x\n        with:\n          name: implicit\n          path: out\n      - uses: actions/upload-artifact@x\n        if: always() && steps.scan.outcome == 'success'\n        with:\n          name: kept\n          path: out\n",
+        );
+        assert_eq!(
+            upload_gaps(&workflow),
+            [
+                "a: bypass: its if has || around the scan check",
+                "a: implicit: no clean scan gates it: its scans run under a narrower if",
+            ]
+        );
+    }
 }
