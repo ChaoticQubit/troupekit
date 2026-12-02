@@ -482,8 +482,13 @@ pub struct GraphRun {
     #[serde(default, skip_serializing_if = "no_tries")]
     gotos: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    owed: Vec<(String, Usage)>,
+    owed: Vec<Owed>,
 }
+
+/// One cost the ledger has not taken: its key, the usage, and the id of
+/// the store hold that covers it, if any, so recording it ends that hold
+/// and a repeated record never counts twice.
+type Owed = (String, Usage, Option<u64>);
 
 /// Whether a count is zero, such as owed settle tries or goto moves, so
 /// a checkpoint without them keeps the 0.4.0 shape. Input: the count.
@@ -1894,8 +1899,13 @@ impl GraphRun {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let mut tried = !self.owed.is_empty();
-            while let Some((key, usage)) = self.owed.first().cloned() {
-                if io.agent().ledger().record(&key, usage).await.is_err() {
+            while let Some((key, usage, hold)) = self.owed.first().cloned() {
+                let ledger = io.agent().ledger();
+                let recorded = match hold {
+                    Some(id) => ledger.record_held(&key, usage, id).await,
+                    None => ledger.record(&key, usage).await,
+                };
+                if recorded.is_err() {
                     break;
                 }
                 self.owed.remove(0);
@@ -1919,6 +1929,28 @@ impl GraphRun {
             };
             tried
         })
+    }
+
+    /// Removes and returns everything this run owes: its own refused tool
+    /// spend and what its agent and child flow branches owe at any depth,
+    /// per key with its hold id, for a parent that drops this run. The run
+    /// then owes nothing. Output: the entries.
+    fn take_owed(&mut self) -> Vec<Owed> {
+        let mut out = std::mem::take(&mut self.owed);
+        for b in &mut self.branches {
+            out.extend(take_branch_owed(&mut b.at));
+        }
+        assert!(!self.owes(), "a run that gave up its debt owes nothing");
+        out
+    }
+
+    /// Ends branch `i` at its node: moves what its agent or child flow run
+    /// owes into this run's `owed`, so dropping the run never drops a cost
+    /// the ledger has not taken, then marks the branch left.
+    fn leave(&mut self, i: usize) {
+        let debt = take_branch_owed(&mut self.branches[i].at);
+        self.owed.extend(debt);
+        self.branches[i].at = At::Left;
     }
 
     fn queue(&mut self) {
@@ -2133,7 +2165,7 @@ impl GraphRun {
                         unreachable!("flow branches sit at flow nodes");
                     };
                     let value = child.get(returns).cloned().unwrap_or(Value::Null);
-                    self.branches[i].at = At::Left;
+                    self.leave(i);
                     if let Err(e) = self.write(&node, i, value, &mut reduced) {
                         return GraphOutcome::Failed(e);
                     }
@@ -2164,7 +2196,7 @@ impl GraphRun {
                         unreachable!("agent work comes from agent branches");
                     };
                     self.usage += run.usage();
-                    self.branches[i].at = At::Left;
+                    self.leave(i);
                     let target = match self.goto(&node.id) {
                         None => None,
                         Some(targets) => match goto_choice(&output, targets) {
@@ -2442,7 +2474,7 @@ impl GraphRun {
         let before = self.usage();
         let mut first = None;
         let mut kept = Vec::with_capacity(self.branches.len());
-        for b in std::mem::take(&mut self.branches) {
+        for mut b in std::mem::take(&mut self.branches) {
             if !region.contains(&b.node) {
                 kept.push(b);
                 continue;
@@ -2453,6 +2485,7 @@ impl GraphRun {
                 At::Flow { run } => self.usage += run.usage(),
                 _ => {}
             }
+            self.owed.extend(take_branch_owed(&mut b.at));
         }
         let at = first.expect("the join has a parked branch");
         kept.insert(
@@ -3476,6 +3509,17 @@ async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStor
     Ok(())
 }
 
+/// Removes and returns what the agent or child flow run at `at` owes, per
+/// key with its hold id; other branches owe nothing. Input: the branch's
+/// place. Output: the entries, empty when nothing is owed.
+fn take_branch_owed(at: &mut At) -> Vec<Owed> {
+    match at {
+        At::Agent { run, .. } => run.take_owed(),
+        At::Flow { run } => run.take_owed(),
+        _ => Vec::new(),
+    }
+}
+
 /// Reads one kept branch write `w`: the slot of the branch it belongs to
 /// and its finished unit. Returns the decode error as text.
 fn decode_kept(w: &BranchWrite) -> Result<(Slot, Finished, Option<String>), String> {
@@ -3666,7 +3710,7 @@ async fn call_tool(
     target: ToolNode<'_>,
     state: &Map<String, Value>,
     ctx: ToolContext,
-    owed: &std::sync::Mutex<Vec<(String, Usage)>>,
+    owed: &std::sync::Mutex<Vec<Owed>>,
 ) -> (Result<Value, ToolFailure>, Usage) {
     let ToolNode { node, tool, item } = target;
     let args = match reads(workflow, state, &node.reads, item) {
@@ -3737,7 +3781,7 @@ async fn call_tool(
         if io.agent().ledger().record(&k, usage).await.is_err() {
             owed.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push((k, usage));
+                .push((k, usage, None));
         }
     }
     let result = match result {

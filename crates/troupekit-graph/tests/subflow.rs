@@ -464,3 +464,70 @@ async fn a_failed_parent_owes_what_a_child_agent_owes() {
     assert_eq!(ledger.period_total("user-1").await.unwrap(), recorded, "only once");
     assert_eq!(model.calls(), 1);
 }
+
+const SPENDING_CHILD: &str = "name = 'spender'\nstart = 's'\n[state]\ntopic = 'string'\nsummary = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'spend'\nreads = ['topic']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'e'\n";
+
+/// A child flow that ends `Done` while its tool's spend is owed hands
+/// that debt to the parent when its branch is left, so the parent still
+/// owes it and records it once when the ledger is back.
+#[tokio::test]
+async fn a_done_child_hands_its_owed_tool_spend_to_the_parent() {
+    use troupekit_core::store::UsageLedger;
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(troupekit_graph::testing::FnTool::new(
+            "spend",
+            move |_, _| async move { Ok(ToolOutput::text("spent").with_usage(spend)) },
+        ))
+        .unwrap();
+    let ledger = Arc::new(Downable::default());
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    let io = Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: [
+            ("parent", parent("spender")),
+            ("spender", SPENDING_CHILD.into()),
+        ]
+        .into_iter()
+        .map(|(n, t)| (n.to_string(), t))
+        .collect(),
+    };
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), limits, &io).await.unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert!(
+        run.owes(),
+        "the left child's refused spend is owed by the parent"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "only once"
+    );
+}
