@@ -394,8 +394,9 @@ async fn update_state_of_a_run_in_flight_is_refused() {
 }
 
 /// Delegates to an in-memory store; while `armed`, the next `latest`
-/// signals `entered` and waits on `gate`, so a test holds a resume
-/// between taking the run and stepping it.
+/// signals `entered` and takes one `gate` permit for good, so a test
+/// holds a resume between taking the run and stepping it, and each
+/// permit it adds opens exactly one held read.
 struct Gated {
     inner: troupekit_core::inmem::InMemCheckpoints,
     armed: std::sync::atomic::AtomicBool,
@@ -412,7 +413,7 @@ impl CheckpointStore for Gated {
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         if self.armed.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
-            let _open = self.gate.acquire().await.unwrap();
+            self.gate.acquire().await.unwrap().forget();
         }
         self.inner.latest(run_id).await
     }
