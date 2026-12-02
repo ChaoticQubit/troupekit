@@ -7,7 +7,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, Hold, MemoryLog, UsageLedger};
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{trace, trace_span, Trace};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.
@@ -554,11 +554,21 @@ impl UsageLedger for SqliteStore {
         let mut answer = Answer {
             answer,
             store: self.clone(),
+            scope: troupekit_trace::current(),
         };
         let job = self.spawn(move |conn| {
-            let out = take_hold(conn, clock.as_ref(), hold_ms, &caps, amount, held_amount);
+            let gone = || sent.is_closed();
+            let out = take_hold(
+                conn,
+                clock.as_ref(),
+                hold_ms,
+                &caps,
+                amount,
+                held_amount,
+                &gone,
+            );
             if let Err(Ok(Hold::Held(id))) = sent.send(out) {
-                end_hold(conn, clock.now_ms(), id)?;
+                end_abandoned(conn, clock.now_ms(), id)?;
             }
             Ok(())
         });
@@ -585,38 +595,72 @@ impl UsageLedger for SqliteStore {
 }
 
 /// The receiving end of one `hold`. Dropping it before the answer was
-/// read closes the channel, so the store's job ends a hold it takes
-/// later, and ends here a hold it already sent, so a caller that gives up
-/// never keeps a hold it cannot release.
+/// read closes the channel, so the store's job rolls back or ends a hold
+/// it takes later, and ends here a hold it already sent, so a caller that
+/// gives up never keeps a hold it cannot release. `scope` is the trace
+/// scope of the `hold` call, where a failed end is reported.
 struct Answer {
     answer: tokio::sync::oneshot::Receiver<Result<Hold, CoreError>>,
     store: SqliteStore,
+    scope: Option<troupekit_trace::Ctx>,
 }
 
 impl Drop for Answer {
     /// Closes the channel and releases an unread `Hold::Held` on the
-    /// blocking pool. Without a tokio runtime it is left to expire.
-    /// Output: none.
+    /// blocking pool, in the scope of the `hold` call. Without a tokio
+    /// runtime it is traced and left to expire. Output: none.
     fn drop(&mut self) {
         self.answer.close();
         let Ok(Ok(Hold::Held(id))) = self.answer.try_recv() else {
             return;
         };
-        if tokio::runtime::Handle::try_current().is_err() {
-            return;
+        let end = || {
+            if tokio::runtime::Handle::try_current().is_err() {
+                trace!(
+                    Trace::Store,
+                    "usage.hold.end",
+                    hold = id,
+                    ok = false,
+                    error = "no tokio runtime"
+                );
+                return;
+            }
+            let clock = std::sync::Arc::clone(&self.store.inner.clock);
+            drop(
+                self.store
+                    .spawn(move |conn| end_abandoned(conn, clock.now_ms(), id)),
+            );
+        };
+        match &self.scope {
+            Some(scope) => scope.enter(end),
+            None => end(),
         }
-        let clock = std::sync::Arc::clone(&self.store.inner.clock);
-        drop(
-            self.store
-                .spawn(move |conn| end_hold(conn, clock.now_ms(), id)),
+    }
+}
+
+/// Ends hold `id`, taken for a caller that stopped waiting, as `end_hold`
+/// does, and traces a failure, since no caller reads the result. The
+/// hold then counts until it expires. Input: the connection, the time
+/// and the id. Output: `end_hold`'s result.
+fn end_abandoned(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError> {
+    let ended = end_hold(conn, now_ms, id);
+    if let Err(e) = &ended {
+        trace!(
+            Trace::Store,
+            "usage.hold.end",
+            hold = id,
+            ok = false,
+            error = e.to_string()
         );
     }
+    ended
 }
 
 /// Checks `amount` against every `(key, max)` cap and, when all fit,
 /// writes one hold expiring `hold_ms` from now under each distinct key,
-/// in one transaction. Input: the connection, the clock, the hold length,
-/// the caps and the amount. Output: `Held(id)`, `Crossed(at)` or the error.
+/// in one transaction. When `gone` says the caller stopped waiting, just
+/// before the commit, the transaction rolls back and nothing is held.
+/// Output: `Held(id)`, `Crossed(at)` or the error.
 fn take_hold(
     conn: &mut Connection,
     clock: &dyn troupekit_core::clock::Clock,
@@ -624,6 +668,7 @@ fn take_hold(
     caps: &[(String, u64)],
     amount: u64,
     held_amount: i64,
+    gone: &dyn Fn() -> bool,
 ) -> Result<Hold, CoreError> {
     let tx = immediate(conn)?;
     let now_ms = clock.now_ms();
@@ -657,6 +702,9 @@ fn take_hold(
     }
     for key in &keys {
         assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
+    }
+    if gone() {
+        return Err(CoreError::Store("the hold's caller stopped waiting".into()));
     }
     tx.commit().map_err(db)?;
     Ok(Hold::Held(from_sql_int("hold id", id)?))
