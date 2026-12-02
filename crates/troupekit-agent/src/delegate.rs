@@ -478,7 +478,7 @@ impl AgentTool {
                 return (recorded, Vec::new());
             }
         }
-        run.release_if_settled(self.io.as_ref(), &owed).await;
+        run.hand_holds_over(self.io.as_ref(), &owed).await;
         (shared, owed)
     }
 }

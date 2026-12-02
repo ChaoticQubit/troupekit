@@ -383,6 +383,11 @@ impl Restored {
         saved[&self.member].state["unrecorded"].clone()
     }
 
+    fn saved(&self, field: &str) -> serde_json::Value {
+        let saved = self.store.latest.lock().unwrap();
+        saved[&self.member].state[field].clone()
+    }
+
     fn set_unrecorded(&self, value: serde_json::Value) {
         let mut saved = self.store.latest.lock().unwrap();
         saved.get_mut(&self.member).unwrap().state["unrecorded"] = value;
@@ -396,25 +401,31 @@ fn member_of(out: &ToolOutput) -> troupekit_core::ids::RunId {
 }
 
 /// A live member records `goal:1`, the ledger refuses `user:1`, and the
-/// member hands `user:1` over. Its hold, kept in memory, ends once through
-/// the kept reservation and never a second time when the member settles.
+/// member hands `user:1` over with its hold, kept in memory, still live:
+/// the member releases nothing, and the caller's `record_held` ends it.
 #[tokio::test]
-async fn a_live_member_ends_its_kept_hold_once_after_handing_its_debt_over() {
+async fn a_live_member_hands_its_kept_hold_over_with_its_debt() {
     let mut r = Restored::live();
     r.ledger.refused.lock().unwrap().push("user:1".into());
     let out = r.call(&["goal:1", "user:1"]).await;
     r.member = member_of(&out);
     assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
     assert_eq!(out.owed, [("user:1".to_string(), out.usage, Some(1))]);
-    assert_eq!(r.ledger.released(), [1], "the kept hold ended twice or never");
+    assert!(r.ledger.released().is_empty(), "the member released the hold it handed over");
     assert!(r.unrecorded().is_null(), "the member was saved without the debt");
+    assert_eq!(r.ledger.held("goal:1").await.unwrap(), 0, "the member's record ended goal:1");
+    assert!(r.ledger.held("user:1").await.unwrap() > 0, "the handed debt lost its hold");
+    r.ledger.refused.lock().unwrap().clear();
+    r.ledger.record_held("user:1", out.usage, 1).await.unwrap();
+    assert_eq!(r.ledger.held("user:1").await.unwrap(), 0);
+    assert_eq!(r.ledger.cost("user:1"), out.usage.cost_usd_micros);
 }
 
 /// A live member owes `goal:1` and `user:1` under its one hold and hands
-/// over `user:1` only. The hold stays live while `goal:1` is owed under it;
-/// a later call that takes `goal:1` over ends it, once.
+/// over `user:1` only. The hold is marked handed in the saved member, so
+/// neither this call nor the later one that hands `goal:1` over ends it.
 #[tokio::test]
-async fn a_live_member_keeps_the_hold_a_key_it_still_owes_names() {
+async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
     let mut r = Restored::live();
     r.ledger.refused.lock().unwrap().push("goal:1".into());
     let out = r.call(&["user:1"]).await;
@@ -422,22 +433,29 @@ async fn a_live_member_keeps_the_hold_a_key_it_still_owes_names() {
     assert_eq!(out.owed, [("user:1".to_string(), out.usage, Some(1))]);
     assert!(r.ledger.released().is_empty(), "hold 1 ended while goal:1 owes under it");
     assert_eq!(r.unrecorded(), json!([["goal:1", out.usage, 1]]));
+    assert_eq!(r.saved("handed"), json!([1]), "the shared hold is not marked handed");
     let out = r.call(&["goal:1", "user:1"]).await;
     assert_eq!(out.owed, [("goal:1".to_string(), out.usage, Some(1))]);
-    assert_eq!(r.ledger.released(), [1], "the hold ended twice or never");
+    assert!(r.ledger.released().is_empty(), "the member released a hold it handed over");
     assert!(r.unrecorded().is_null());
+    assert!(r.saved("handed").is_null(), "a passed-on id stayed listed");
 }
 
 /// A restored member, with no hold of its own in memory, hands its whole
-/// debt over. It must end the store hold its saved entries name, which it
-/// only knows by id, or the hold fills the cap until it expires.
+/// debt over with the store hold its saved entries name. It releases
+/// nothing: the hold keeps both keys' room until the caller records them.
 #[tokio::test]
-async fn a_restored_member_ends_the_store_hold_of_the_debt_it_hands_over() {
+async fn a_restored_member_hands_the_store_hold_over_with_its_debt() {
     let r = Restored::new().await;
+    let held = r.ledger.held("goal:1").await.unwrap();
+    assert!(held > 0);
     let out = r.call(&["goal:1", "user:1"]).await;
     assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
     assert_eq!(out.owed.len(), 2, "the member hands over both keys");
-    assert_eq!(r.ledger.released(), [1], "the handed debt's hold was left live");
+    assert!(out.owed.iter().all(|(_, _, h)| *h == Some(1)));
+    assert!(r.ledger.released().is_empty(), "the member released the hold it handed over");
+    assert_eq!(r.ledger.held("goal:1").await.unwrap(), held, "goal:1 lost its hold");
+    assert_eq!(r.ledger.held("user:1").await.unwrap(), held, "user:1 lost its hold");
     assert!(r.unrecorded().is_null(), "the member was saved without the debt");
 }
 
@@ -455,22 +473,24 @@ async fn a_member_that_cannot_save_keeps_its_debt_and_its_hold() {
     assert_eq!(r.unrecorded().as_array().unwrap().len(), 2, "the saved member still owes");
 }
 
-/// A restored member hands over `goal:1` and still owes `user:1`. The
-/// handed entry's hold ends when no entry still owed names it; a hold an
-/// owed entry names stays, so its later `record_held` counts once.
+/// A restored member hands over `goal:1` and still owes `user:1`. It
+/// releases no hold either debt names; a hold both name is marked handed
+/// in the saved member, and both keys stay held until each is recorded.
 #[tokio::test]
-async fn a_partial_hand_over_ends_only_the_holds_no_owed_entry_names() {
+async fn a_partial_hand_over_releases_no_hold() {
     let r = Restored::new().await;
     let usage = r.unrecorded()[0][1].clone();
     r.set_unrecorded(json!([["goal:1", usage, 7], ["user:1", usage, 9]]));
     let out = r.call(&["goal:1"]).await;
     assert_eq!(out.recorded_keys, ["goal:1"]);
     assert_eq!(out.owed.len(), 1);
-    assert_eq!(r.ledger.released(), [7], "the handed hold stays live while the member owes");
+    assert!(r.ledger.released().is_empty(), "the member released the hold it handed over");
     assert_eq!(r.unrecorded(), json!([["user:1", usage, 9]]));
+    assert!(r.saved("handed").is_null(), "an unshared hold was marked handed");
 
     let r = Restored::new().await;
     let usage = r.unrecorded()[0][1].clone();
+    let held = r.ledger.held("user:1").await.unwrap();
     let out = r.call(&["goal:1"]).await;
     assert_eq!(out.owed.len(), 1);
     assert!(
@@ -478,6 +498,9 @@ async fn a_partial_hand_over_ends_only_the_holds_no_owed_entry_names() {
         "hold 1 was released while user:1 still owes under it"
     );
     assert_eq!(r.unrecorded(), json!([["user:1", usage, 1]]));
+    assert_eq!(r.saved("handed"), json!([1]));
+    assert_eq!(r.ledger.held("user:1").await.unwrap(), held, "user:1 lost its hold");
+    assert_eq!(r.ledger.held("goal:1").await.unwrap(), held, "goal:1 lost its hold");
 }
 
 /// A tool hands its caller a debt on `goal:1` under its own store hold on
@@ -553,4 +576,81 @@ async fn a_caller_settle_retried_after_the_write_counts_a_handed_debt_once() {
         "a settle retried after the ledger wrote counted the handed debt twice"
     );
     assert_eq!(ledger.held("user:1").await.unwrap(), 100);
+}
+
+/// Three levels: member M's record under its hold X is refused, so M hands
+/// the debt to C with X; C's record is refused too, so C keeps it as
+/// handed and then hands it on to P. No run releases X, C is saved owing
+/// nothing and listing no handed id, and P's `record_held(X)` counts once.
+#[tokio::test]
+async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
+    let ledger = Arc::new(Holding::default());
+    let m_model = FakeModel::new(vec![text("member answer")]);
+    let mut m_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", m_model, PRICE);
+    m_io.ledger = ledger.clone();
+    let inner = AgentTool::new(
+        "inner",
+        "Asks the inner helper.",
+        helper(),
+        Arc::new(m_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let mut c_tools = ToolRegistry::new();
+    c_tools.register(Arc::new(inner)).unwrap();
+    let c_model = FakeModel::new(vec![calls(&[("m1", "inner")]), text("middle answer")]);
+    let mut c_io = SimpleIo::new(c_tools).with_model("fake/m", c_model, PRICE);
+    c_io.ledger = ledger.clone();
+    let store = Arc::new(Saves::default());
+    let c_persona = Persona::parse(
+        "test/middle.toml",
+        "name = 'middle'\ndisplay_name = 'middle'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+         instructions = 'Answer it.'\nmodel = 'fake/m'\ntools = ['inner']\n",
+    )
+    .unwrap();
+    let middle = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        c_persona,
+        Arc::new(c_io),
+        DelegateSettings::default().with_store(store.clone()),
+    )
+    .unwrap();
+    let mut p = setup(vec![calls(&[("c1", "helper")]), text("done")], PRICE);
+    p.io.ledger = ledger.clone();
+    p.io.tools.register(Arc::new(middle)).unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['helper']"),
+        vec![Message::text(Role::User, "Plan it")],
+        goal(),
+        &p.io,
+    )
+    .await
+    .unwrap();
+    ledger.refused.lock().unwrap().push("goal:1".into());
+    run.step(&p.io).await;
+    assert!(run.owes(), "the caller keeps the refused debt");
+    let handed: Vec<u64> = serde_json::from_value(run.checkpoint().state["handed"].clone()).unwrap();
+    assert_eq!(handed.len(), 2, "P lists C's hold and M's hold X as handed: {handed:?}");
+    {
+        let saved = store.latest.lock().unwrap();
+        assert_eq!(saved.len(), 1, "only C is stored");
+        let c = saved.values().next().unwrap();
+        assert!(c.state["unrecorded"].is_null(), "C was saved still owing");
+        assert!(c.state["handed"].is_null(), "C was saved listing a passed-on hold");
+    }
+    ledger.refused.lock().unwrap().clear();
+    step_to_end(&mut run, &p.io).await;
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.cost("goal:1"),
+        run.usage().cost_usd_micros,
+        "a debt handed through two members was not counted exactly once"
+    );
+    assert_eq!(ledger.held("goal:1").await.unwrap(), 0, "a recorded key is still held");
+    let released = ledger.released();
+    assert!(
+        released.iter().all(|id| !handed.contains(id)),
+        "a handed hold was released: {released:?}"
+    );
 }
