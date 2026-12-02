@@ -627,6 +627,8 @@ pub(crate) const INT4_ARRAY: Type = Type::INT4_ARRAY;
 pub(crate) const INT8_ARRAY: Type = Type::INT8_ARRAY;
 /// The parameter type of a `bytea` bind, for `query_typed`.
 pub(crate) const BYTEA: Type = Type::BYTEA;
+/// The parameter type of a `boolean` bind, for `query_typed`.
+pub(crate) const BOOL: Type = Type::BOOL;
 
 #[cfg(test)]
 mod tests {
