@@ -1,6 +1,6 @@
-use crate::agent::{parse_run_id, refuse_law, AgentBuilder};
+use crate::agent::{AgentBuilder, parse_run_id, refuse_law};
 use crate::error::{ErrorCode, FfiError};
-use crate::host::{guarded, host_tool, trace_categories, trace_sink, HostTool, TraceListener};
+use crate::host::{HostTool, TraceListener, guarded, host_tool, trace_categories, trace_sink};
 use crate::records::{GraphResult, Progress};
 use crate::runtime::{check_input, spawn};
 use crate::stream::RunStream;
@@ -195,7 +195,7 @@ impl GraphBuilder {
                     return Err(FfiError::new(
                         ErrorCode::InvalidArgument,
                         "builder already built",
-                    ))
+                    ));
                 }
             }
         };

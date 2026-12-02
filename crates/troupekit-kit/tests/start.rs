@@ -7,7 +7,7 @@ use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::{Checkpoint, CheckpointStore};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -692,7 +692,10 @@ async fn resume_records_the_cost_a_run_still_owes_after_its_retries_ran_out() {
     use troupekit_core::store::UsageLedger;
     let (built, run_id, ledger) = run_that_owes().await;
     let err = built.resume(run_id).await.unwrap_err();
-    assert!(matches!(err, KitError::Retries { .. }), "an exhausted run is not stepped: {err}");
+    assert!(
+        matches!(err, KitError::Retries { .. }),
+        "an exhausted run is not stepped: {err}"
+    );
     assert_eq!(
         ledger.period_total("user-1").await.unwrap(),
         10,
@@ -750,7 +753,10 @@ async fn resume_for_records_the_cost_a_run_still_owes() {
     use troupekit_core::store::UsageLedger;
     let (built, run_id, ledger) = run_that_owes().await;
     let err = built.resume_for(run_id, LONG).await.unwrap_err();
-    assert!(matches!(err, KitError::Retries { .. }), "an exhausted run is not stepped: {err}");
+    assert!(
+        matches!(err, KitError::Retries { .. }),
+        "an exhausted run is not stepped: {err}"
+    );
     assert_eq!(
         ledger.period_total("user-1").await.unwrap(),
         10,

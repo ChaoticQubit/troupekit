@@ -233,10 +233,12 @@ fn history_without_tools_in_request_stays_text_for_a_plain_model() {
     req.messages
         .push(Message::new(Role::Tool, vec![result]).unwrap());
     let rendered = render(&req, &HostModelCaps::default()).unwrap();
-    assert!(rendered
-        .messages
-        .iter()
-        .all(|m| m.tool_calls_json.is_none()));
+    assert!(
+        rendered
+            .messages
+            .iter()
+            .all(|m| m.tool_calls_json.is_none())
+    );
     assert!(rendered.messages.iter().all(|m| m.tool_call_id.is_none()));
     assert!(rendered.messages.iter().all(|m| m.role != "tool"));
     assert!(rendered.messages[1].text.contains(r#""tool":"add""#));

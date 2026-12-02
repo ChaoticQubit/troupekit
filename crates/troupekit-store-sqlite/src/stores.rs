@@ -1,13 +1,13 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, Hold, MemoryLog, UsageLedger};
-use troupekit_trace::{trace, trace_span, Trace};
+use troupekit_trace::{Trace, trace, trace_span};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.
@@ -547,7 +547,10 @@ impl UsageLedger for SqliteStore {
             return Err(CoreError::Store("a hold amount must be above zero".into()));
         }
         let held_amount = to_sql_int("hold amount", amount)?;
-        let caps: Vec<(String, u64)> = caps.iter().map(|(k, max)| ((*k).to_owned(), *max)).collect();
+        let caps: Vec<(String, u64)> = caps
+            .iter()
+            .map(|(k, max)| ((*k).to_owned(), *max))
+            .collect();
         let clock = std::sync::Arc::clone(&self.inner.clock);
         let hold_ms = self.inner.hold_ms;
         let (sent, answer) = tokio::sync::oneshot::channel();

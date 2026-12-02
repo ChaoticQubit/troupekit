@@ -258,9 +258,11 @@ mod tests {
             fs::read_to_string(out.join("c/a.md")).unwrap(),
             "# c/a.md\n"
         );
-        assert!(fs::read_to_string(out.join("SUMMARY.md"))
-            .unwrap()
-            .starts_with("# Summary\n\n[index.md](index.md)\n"));
+        assert!(
+            fs::read_to_string(out.join("SUMMARY.md"))
+                .unwrap()
+                .starts_with("# Summary\n\n[index.md](index.md)\n")
+        );
         fs::write(src.join("extra.md"), "x").unwrap();
         assert_eq!(
             main(&args).unwrap_err(),

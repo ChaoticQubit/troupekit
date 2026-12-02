@@ -71,7 +71,10 @@ fn encode_i8(v: &[f32], codes: &mut Vec<i8>) -> f32 {
         return 0.0;
     }
     let scale = f64::from(max_abs) / 127.0;
-    codes.extend(v.iter().map(|&x| (f64::from(x) / scale).round().clamp(-127.0, 127.0) as i8));
+    codes.extend(
+        v.iter()
+            .map(|&x| (f64::from(x) / scale).round().clamp(-127.0, 127.0) as i8),
+    );
     scale as f32
 }
 
@@ -90,7 +93,10 @@ impl Slots {
         match quant {
             Quantization::F32 => Slots::F32(Vec::new()),
             Quantization::F16 => Slots::F16(Vec::new()),
-            Quantization::I8 => Slots::I8 { codes: Vec::new(), scales: Vec::new() },
+            Quantization::I8 => Slots::I8 {
+                codes: Vec::new(),
+                scales: Vec::new(),
+            },
         }
     }
 
@@ -176,7 +182,11 @@ impl Slots {
                 let s = f64::from(scales[i]);
                 buf.clear();
                 let max = f64::from(f32::MAX);
-                buf.extend(codes[range].iter().map(|&c| (f64::from(c) * s).clamp(-max, max) as f32));
+                buf.extend(
+                    codes[range]
+                        .iter()
+                        .map(|&c| (f64::from(c) * s).clamp(-max, max) as f32),
+                );
                 buf
             }
         }
@@ -201,7 +211,11 @@ mod tests {
         ];
         for (x, bits) in table {
             assert_eq!(f32_to_f16(x), bits, "encode {x}");
-            assert_eq!(f16_to_f32(bits).to_bits(), x.to_bits(), "decode {bits:#06x}");
+            assert_eq!(
+                f16_to_f32(bits).to_bits(),
+                x.to_bits(),
+                "decode {bits:#06x}"
+            );
         }
         assert_eq!(f32_to_f16(65520.0), 0x7bff);
         assert_eq!(f32_to_f16(1.0e9), 0x7bff);
@@ -227,7 +241,10 @@ mod tests {
                 continue;
             }
             let back = f16_to_f32(f32_to_f16(x));
-            assert!((back - x).abs() <= x.abs() * 2f32.powi(-11), "{x} came back as {back}");
+            assert!(
+                (back - x).abs() <= x.abs() * 2f32.powi(-11),
+                "{x} came back as {back}"
+            );
         }
     }
 }

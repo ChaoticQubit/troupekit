@@ -2,13 +2,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use troupekit_context::embed::Embedder;
+use serde_json::{Value, json};
 use troupekit_context::ContextError;
+use troupekit_context::embed::Embedder;
 use troupekit_core::secret::Secret;
 
 use crate::model::{Endpoint, MAX_REPLY_BYTES};
-use crate::transport::{read_body, HttpRequest, Transport};
+use crate::transport::{HttpRequest, Transport, read_body};
 use crate::wire::{AuthStyle, Protocol};
 
 const ERROR_SNIPPET_CHARS: usize = 200;

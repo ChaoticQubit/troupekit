@@ -1,17 +1,17 @@
 use crate::support::agent;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use troupekit::agent::Limits;
 use troupekit::context::embed::{Embedder, HashingEmbedder};
 use troupekit::core::secret::Secret;
-use troupekit::trace::view::{read_jsonl, render_html, render_terminal, TermOptions, ViewLimits};
+use troupekit::trace::view::{TermOptions, ViewLimits, read_jsonl, render_html, render_terminal};
 use troupekit::trace::{CallbackSink, MemorySink, Trace, TraceSink};
-use troupekit_kit::{tool, Agent, Graph, Storage};
+use troupekit_kit::{Agent, Graph, Storage, tool};
+use troupekit_providers::Price;
 use troupekit_providers::route::RoutePolicy;
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
-use troupekit_providers::Price;
 
 const CANARY: &str = "sk-TROUPEKIT-CANARY-0123456789";
 const DIMS: usize = 256;

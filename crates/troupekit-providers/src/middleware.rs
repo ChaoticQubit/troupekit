@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
-use troupekit_trace::{trace, Trace};
+use troupekit_trace::{Trace, trace};
 
 /// Waits between retries. `TokioSleep` is the real clock; tests inject a
 /// recorder so no test sleeps.
@@ -137,7 +137,9 @@ impl Model for RetryModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -270,7 +272,9 @@ impl Model for FallbackModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -393,7 +397,9 @@ impl Model for MeteredModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(

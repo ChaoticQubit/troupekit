@@ -30,7 +30,7 @@ pub use records::{
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
-pub use runtime::{init, RuntimeSettings};
+pub use runtime::{RuntimeSettings, init};
 pub use stream::RunStream;
 
 /// Returns the troupekit version this library was built from.

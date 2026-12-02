@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role};
 use crate::row;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

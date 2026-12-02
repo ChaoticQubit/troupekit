@@ -1,4 +1,4 @@
-use troupekit_local::sha256::{digest, to_hex, Sha256};
+use troupekit_local::sha256::{Sha256, digest, to_hex};
 
 #[test]
 fn sha256_matches_nist_vectors() {

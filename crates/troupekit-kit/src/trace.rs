@@ -7,7 +7,7 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
-    default_trace_path, trace_span, JsonlSink, Trace, TraceSet, TraceSink, Tracer,
+    JsonlSink, Trace, TraceSet, TraceSink, Tracer, default_trace_path, trace_span,
 };
 
 #[derive(Clone, Default)]

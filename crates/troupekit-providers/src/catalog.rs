@@ -1,5 +1,5 @@
 use crate::middleware::MeteredModel;
-use crate::model::{valid_model_id, Endpoint, HttpModel, Model};
+use crate::model::{Endpoint, HttpModel, Model, valid_model_id};
 use crate::request::{CompletionRequest, CompletionResponse};
 use crate::transport::Transport;
 use crate::wire::{AuthStyle, Protocol, Quirks};

@@ -179,9 +179,7 @@ mod tests {
     #[tokio::test]
     async fn panic_in_task_becomes_panic_code() {
         let blow_up = || -> Result<(), FfiError> { panic!("host tool blew up") };
-        let err = spawn(async move { blow_up() })
-            .await
-            .unwrap_err();
+        let err = spawn(async move { blow_up() }).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Panic);
         assert!(err.message.contains("host tool blew up"), "{err}");
         let next = spawn(async { Ok::<u32, FfiError>(7) }).await.unwrap();

@@ -148,14 +148,14 @@ impl RouteConfig {
                         return Err(KitError::config(
                             owner,
                             "route target `local` needs an on-device model: call .local(..)",
-                        ))
+                        ));
                     }
                 },
                 CLOUD if self.local_only => {
                     return Err(KitError::config(
                         owner,
                         "route target `cloud` needs a cloud model: call .model(\"vendor/model\")",
-                    ))
+                    ));
                 }
                 CLOUD if self.private => builder.remote(CLOUD, Arc::new(Unreachable), Price::FREE),
                 CLOUD => {
@@ -167,9 +167,9 @@ impl RouteConfig {
                     return Err(KitError::config(
                         owner,
                         format!(
-                        "route target `{other}` is not a kit target: name them `local` and `cloud`"
-                    ),
-                    ))
+                            "route target `{other}` is not a kit target: name them `local` and `cloud`"
+                        ),
+                    ));
                 }
             };
         }

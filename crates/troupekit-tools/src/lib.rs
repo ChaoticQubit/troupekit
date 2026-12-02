@@ -20,20 +20,19 @@ pub mod typed;
 
 pub use declarative::http_toolkit_from_toml;
 pub use fetch::web_fetch;
-pub use http::{
-    is_public_ip, receive, HttpError, HttpErrorKind, HttpLimits, HttpRequest, HttpResponse, Method,
-    Received, Transport,
-};
 #[cfg(feature = "reqwest")]
 pub use http::GuardedHttp;
-pub use registry::{compile_schema, schema_errors, valid_tool_name, ToolRegistry, Toolkit};
+pub use http::{
+    HttpError, HttpErrorKind, HttpLimits, HttpRequest, HttpResponse, Method, Received, Transport,
+    is_public_ip, receive,
+};
+pub use registry::{ToolRegistry, Toolkit, compile_schema, schema_errors, valid_tool_name};
 pub use search::{BraveSearch, SearchHit, SearchProvider, SearchToolkit, SearxngSearch};
 pub use secrets::{EnvSecrets, SecretSource};
 pub use text::{
-    cap_chars, fence_capped, fence_untrusted, html_to_text, response_text, MAX_TEXT_CHARS,
+    MAX_TEXT_CHARS, cap_chars, fence_capped, fence_untrusted, html_to_text, response_text,
 };
-pub use tool::{hosted, Tool, ToolContext, ToolError, ToolOutput};
+pub use tool::{Tool, ToolContext, ToolError, ToolOutput, hosted};
 pub use troupekit_core::tool::HostedTool;
 pub use troupekit_core::tool::ToolSpec;
-pub use typed::{typed_tool, TypedTool};
-
+pub use typed::{TypedTool, typed_tool};

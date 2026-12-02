@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use troupekit::knowledge::{ingest_dir, Embedder, IngestSettings, LoadSettings};
-use troupekit_context::embed::HashingEmbedder;
+use troupekit::knowledge::{Embedder, IngestSettings, LoadSettings, ingest_dir};
 use troupekit_context::ContextError;
+use troupekit_context::embed::HashingEmbedder;
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
 
 #[tokio::test]

@@ -14,13 +14,24 @@ pub trait Embedder: Send + Sync {
 /// Calls `embedder` on `texts` and checks the shape of what comes back.
 /// Returns `ContextError::Embed` when the vector count differs from the text
 /// count or any vector is not `dims()` long; otherwise the vectors.
-pub async fn embed_checked(embedder: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+pub async fn embed_checked(
+    embedder: &dyn Embedder,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, ContextError> {
     let vectors = embedder.embed(texts).await?;
     if vectors.len() != texts.len() {
-        return Err(ContextError::Embed(format!("expected {} vectors, got {}", texts.len(), vectors.len())));
+        return Err(ContextError::Embed(format!(
+            "expected {} vectors, got {}",
+            texts.len(),
+            vectors.len()
+        )));
     }
     if let Some(v) = vectors.iter().find(|v| v.len() != embedder.dims()) {
-        return Err(ContextError::Embed(format!("expected {} dimensions, got {}", embedder.dims(), v.len())));
+        return Err(ContextError::Embed(format!(
+            "expected {} dimensions, got {}",
+            embedder.dims(),
+            v.len()
+        )));
     }
     Ok(vectors)
 }
@@ -94,11 +105,16 @@ mod tests {
     }
 
     fn one(e: &HashingEmbedder, text: &str) -> Vec<f32> {
-        tokio_test_block(e.embed(&[text.to_string()])).unwrap().remove(0)
+        tokio_test_block(e.embed(&[text.to_string()]))
+            .unwrap()
+            .remove(0)
     }
 
     fn tokio_test_block<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
     }
 
     #[test]
@@ -121,15 +137,29 @@ mod tests {
     #[tokio::test]
     async fn checked_rejects_wrong_shape() {
         let texts = vec!["a".to_string(), "b".to_string()];
-        assert!(matches!(embed_checked(&Bad { count: 1, len: 4 }, &texts).await, Err(ContextError::Embed(_))));
-        assert!(matches!(embed_checked(&Bad { count: 2, len: 3 }, &texts).await, Err(ContextError::Embed(_))));
-        assert_eq!(embed_checked(&Bad { count: 2, len: 4 }, &texts).await.unwrap().len(), 2);
+        assert!(matches!(
+            embed_checked(&Bad { count: 1, len: 4 }, &texts).await,
+            Err(ContextError::Embed(_))
+        ));
+        assert!(matches!(
+            embed_checked(&Bad { count: 2, len: 3 }, &texts).await,
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(
+            embed_checked(&Bad { count: 2, len: 4 }, &texts)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
     async fn trait_is_object_safe() {
         let e: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(8));
-        let out = embed_checked(e.as_ref(), &["hello world".to_string()]).await.unwrap();
+        let out = embed_checked(e.as_ref(), &["hello world".to_string()])
+            .await
+            .unwrap();
         assert_eq!(out[0].len(), 8);
     }
 }

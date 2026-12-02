@@ -2,7 +2,7 @@ use crate::host::{HostTransport, HttpSink};
 use crate::records::{HostError, HostHeader, HostHttpRequest};
 use async_trait::async_trait;
 use std::any::Any;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;

@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{planner_model, saving_tools, stack, Stack, LINEAR};
+use common::{LINEAR, Stack, planner_model, saving_tools, stack};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1,10 +1,10 @@
-use crate::http::{receive, HttpRequest, Method, Transport};
+use crate::http::{HttpRequest, Method, Transport, receive};
 use crate::registry::Toolkit;
 use crate::secrets::SecretSource;
-use crate::text::{fence_capped, response_text, MAX_TEXT_CHARS};
+use crate::text::{MAX_TEXT_CHARS, fence_capped, response_text};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -386,7 +386,8 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
 
     #[test]
     fn http_tools_report_the_network() {
-        let kit = http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
+        let kit =
+            http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
         assert!(!kit.tools().is_empty());
         assert!(kit.tools().iter().all(|t| t.uses_network()));
     }
@@ -440,9 +441,10 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             (Method::Post, "https://api.example.com/v1/notes/7")
         );
         assert_eq!(req.body.as_deref(), Some(br#"{"note":"hi"}"#.as_slice()));
-        assert!(req
-            .headers
-            .contains(&("Content-Type".to_string(), "application/json".to_string())));
+        assert!(
+            req.headers
+                .contains(&("Content-Type".to_string(), "application/json".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -453,9 +455,10 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             .await
             .unwrap();
         let req = &fake.requests()[0];
-        assert!(req
-            .headers
-            .contains(&("Authorization".to_string(), "Bearer k-123".to_string())));
+        assert!(
+            req.headers
+                .contains(&("Authorization".to_string(), "Bearer k-123".to_string()))
+        );
         assert_eq!(req.url, "https://api.example.com/v1/Oslo/forecast");
         let tools = parse_tools(WEATHER, &secrets(), fake).unwrap();
         let dbg = format!("{:?}", tools[0]);
@@ -463,9 +466,11 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             dbg.contains("Authorization") && !dbg.contains("k-123"),
             "{dbg}"
         );
-        assert!(!serde_json::to_string(tools[0].spec())
-            .unwrap()
-            .contains("k-123"));
+        assert!(
+            !serde_json::to_string(tools[0].spec())
+                .unwrap()
+                .contains("k-123")
+        );
     }
 
     #[tokio::test]
@@ -529,13 +534,15 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             let res = http_toolkit_from_toml("k", case, &secrets(), FakeHttp::new(vec![]));
             assert!(matches!(res, Err(ToolError::Config(_))), "{case}");
         }
-        assert!(http_toolkit_from_toml(
-            "k",
-            &tool("GET", "https://api.example.com/{a}", "\"a\"", ""),
-            &secrets(),
-            FakeHttp::new(vec![])
-        )
-        .is_ok());
+        assert!(
+            http_toolkit_from_toml(
+                "k",
+                &tool("GET", "https://api.example.com/{a}", "\"a\"", ""),
+                &secrets(),
+                FakeHttp::new(vec![])
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]

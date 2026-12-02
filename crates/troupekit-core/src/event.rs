@@ -100,17 +100,47 @@ mod tests {
 
     #[test]
     fn usage_adds() {
-        let mut u = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 30 };
-        u += Usage { input_tokens: 1, output_tokens: 2, cost_usd_micros: 3 };
-        assert_eq!(u, Usage { input_tokens: 11, output_tokens: 7, cost_usd_micros: 33 });
+        let mut u = Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros: 30,
+        };
+        u += Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cost_usd_micros: 3,
+        };
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: 11,
+                output_tokens: 7,
+                cost_usd_micros: 33
+            }
+        );
     }
 
     #[test]
     fn usage_add_saturates_instead_of_wrapping() {
-        let max = Usage { input_tokens: u64::MAX, output_tokens: u64::MAX - 1, cost_usd_micros: u64::MAX };
-        let one = Usage { input_tokens: 1, output_tokens: 5, cost_usd_micros: 1 };
+        let max = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX - 1,
+            cost_usd_micros: u64::MAX,
+        };
+        let one = Usage {
+            input_tokens: 1,
+            output_tokens: 5,
+            cost_usd_micros: 1,
+        };
         let sum = max + one;
-        assert_eq!(sum, Usage { input_tokens: u64::MAX, output_tokens: u64::MAX, cost_usd_micros: u64::MAX });
+        assert_eq!(
+            sum,
+            Usage {
+                input_tokens: u64::MAX,
+                output_tokens: u64::MAX,
+                cost_usd_micros: u64::MAX
+            }
+        );
         let mut total = one;
         total += max;
         assert_eq!(total, sum);
@@ -120,21 +150,50 @@ mod tests {
     #[test]
     fn event_json_is_tagged() {
         let id = RunId::new();
-        let e = Event { run_id: id, seq: 3, at_ms: 9, body: EventBody::RunPaused { reason: PauseReason::Approval { node: "approve_plan".into() } } };
+        let e = Event {
+            run_id: id,
+            seq: 3,
+            at_ms: 9,
+            body: EventBody::RunPaused {
+                reason: PauseReason::Approval {
+                    node: "approve_plan".into(),
+                },
+            },
+        };
         let v = serde_json::to_value(&e).unwrap();
-        assert_eq!(v["body"], json!({"type":"run_paused","reason":{"kind":"approval","node":"approve_plan"}}));
+        assert_eq!(
+            v["body"],
+            json!({"type":"run_paused","reason":{"kind":"approval","node":"approve_plan"}})
+        );
         let back: Event = serde_json::from_value(v).unwrap();
         assert_eq!(back, e);
     }
 
     #[test]
     fn step_started_persona_is_optional() {
-        let old: EventBody = serde_json::from_value(json!({"type":"step_started","step":"plan/call_model"})).unwrap();
-        assert_eq!(old, EventBody::StepStarted { step: "plan/call_model".into(), persona: None });
-        assert_eq!(serde_json::to_value(&old).unwrap(), json!({"type":"step_started","step":"plan/call_model"}));
-        let new = EventBody::StepStarted { step: "plan/call_model".into(), persona: Some("goal-planner".into()) };
+        let old: EventBody =
+            serde_json::from_value(json!({"type":"step_started","step":"plan/call_model"}))
+                .unwrap();
+        assert_eq!(
+            old,
+            EventBody::StepStarted {
+                step: "plan/call_model".into(),
+                persona: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"type":"step_started","step":"plan/call_model"})
+        );
+        let new = EventBody::StepStarted {
+            step: "plan/call_model".into(),
+            persona: Some("goal-planner".into()),
+        };
         let v = serde_json::to_value(&new).unwrap();
-        assert_eq!(v, json!({"type":"step_started","step":"plan/call_model","persona":"goal-planner"}));
+        assert_eq!(
+            v,
+            json!({"type":"step_started","step":"plan/call_model","persona":"goal-planner"})
+        );
         assert_eq!(serde_json::from_value::<EventBody>(v).unwrap(), new);
     }
 }

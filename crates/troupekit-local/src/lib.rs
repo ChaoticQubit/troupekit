@@ -33,5 +33,5 @@ pub use model::{
     ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, Grammar, LocalInfo, LocalMetrics,
     LocalModel,
 };
-pub use reply::{parse_reply, REPLY_MAX_BYTES};
-pub use tools::{output_grammar, tool_grammar, tool_prompt, ToolMode};
+pub use reply::{REPLY_MAX_BYTES, parse_reply};
+pub use tools::{ToolMode, output_grammar, tool_grammar, tool_prompt};

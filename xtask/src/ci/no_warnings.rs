@@ -38,11 +38,7 @@ fn check(args: &[String], sink: &mut (dyn Write + Send)) -> u8 {
         "warnings are errors; the command printed:\n{}",
         found.join("\n")
     );
-    if rc != 0 {
-        rc
-    } else {
-        1
-    }
+    if rc != 0 { rc } else { 1 }
 }
 
 /// Runs a command, copying whole lines of its stdout and stderr to `sink`.

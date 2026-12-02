@@ -1,7 +1,7 @@
 use crate::condition::Conditions;
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use troupekit_agent::budget::UsageLedger;
 use troupekit_agent::eval::EvalRegistry;
 use troupekit_agent::{AgentError, AgentIo, EventSink, ModelHandle, Persona, PersonaLoader};

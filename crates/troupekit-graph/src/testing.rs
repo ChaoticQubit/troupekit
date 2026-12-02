@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{Message, Role};
@@ -93,9 +93,9 @@ impl FnModel {
     pub fn new(
         id: &str,
         reply: impl Fn(&CompletionRequest) -> Result<CompletionResponse, ProviderError>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             id: id.to_string(),

@@ -1,4 +1,4 @@
-use super::{detached, note_retry, outcome, retry_left, BuiltAgent, Cancel, Claim, Input};
+use super::{BuiltAgent, Cancel, Claim, Input, detached, note_retry, outcome, retry_left};
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,19 +64,27 @@ impl BuiltAgent {
                 ),
             ));
         }
-        let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
+        let current = self
+            .inner
+            .limits
+            .clone()
+            .with_budget(&self.inner.persona.budget);
         run.tighten(&current);
         self.settle_exhausted(&mut run, store.as_ref()).await?;
-        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        let settled = if run.owes() {
+            None
+        } else {
+            Some(run.state().clone())
+        };
         match settled {
             Some(RunState::Done { output }) => {
-                return Ok(Progress::Done(outcome(&run, output).text))
+                return Ok(Progress::Done(outcome(&run, output).text));
             }
             Some(RunState::Failed { error }) => {
-                return Err(KitError::failed(run_id, error, run.host_failed()))
+                return Err(KitError::failed(run_id, error, run.host_failed()));
             }
             Some(RunState::Paused { reason, .. }) => {
-                return Err(KitError::Paused { run_id, reason })
+                return Err(KitError::Paused { run_id, reason });
             }
             _ => {}
         }
@@ -152,7 +160,7 @@ impl BuiltAgent {
                 }
                 StepOutcome::Paused(reason) => return Err(KitError::Paused { run_id, reason }),
                 StepOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run_id, reason, run.host_failed()))
+                    return Err(KitError::failed(run_id, reason, run.host_failed()));
                 }
             }
             assert!(run.retries() <= self.inner.retries);

@@ -7,13 +7,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use troupekit_context::ContextError;
 pub use troupekit_context::chunk::ChunkConfig;
 pub use troupekit_context::embed::Embedder;
-use troupekit_context::ingest::{document_records, Document, Origin};
-use troupekit_context::load::walk;
+use troupekit_context::ingest::{Document, Origin, document_records};
 pub use troupekit_context::load::LoadSettings;
+use troupekit_context::load::walk;
 use troupekit_context::text::stable_hash;
-use troupekit_context::ContextError;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_store_sqlite::SqliteVectors;
 

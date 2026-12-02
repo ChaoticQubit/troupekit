@@ -7,7 +7,7 @@ mod model;
 mod policy;
 mod signals;
 
-pub use decide::{decide, BoundTarget, RoutePlan};
+pub use decide::{BoundTarget, RoutePlan, decide};
 pub use model::{RoutedModel, RoutedModelBuilder};
 
 pub use policy::{

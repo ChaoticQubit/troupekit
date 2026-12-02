@@ -17,7 +17,10 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// A term is a maximal run of Unicode alphanumeric chars.
 /// Returns the terms in text order, duplicates kept.
 pub fn terms(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// FNV-1a 64 hash of `parts`, with a 0xff byte before every part after the first.
@@ -49,7 +52,10 @@ mod tests {
 
     #[test]
     fn terms_lowercase_unicode_runs() {
-        assert_eq!(terms("Protein, 120g! Café-au-lait"), vec!["protein", "120g", "café", "au", "lait"]);
+        assert_eq!(
+            terms("Protein, 120g! Café-au-lait"),
+            vec!["protein", "120g", "café", "au", "lait"]
+        );
         assert!(terms("  ...  ").is_empty());
     }
 

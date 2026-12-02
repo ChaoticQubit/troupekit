@@ -5,7 +5,7 @@ use super::sampler::Sampler;
 use super::text::Gen;
 use crate::error::LocalError;
 use crate::model::{ChatMessage, Flow, GenParams, GenStop, Generation, LocalInfo, LocalModel};
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 use std::io::Read;
 use std::path::Path;
 use std::ptr::NonNull;

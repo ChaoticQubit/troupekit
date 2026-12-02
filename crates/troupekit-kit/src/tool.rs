@@ -6,7 +6,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolSpec};
+use troupekit_tools::{Tool, ToolContext, ToolSpec, typed_tool};
 
 /// Anything an agent or graph accepts as a tool: every `Tool + 'static`.
 /// A `#[tool]` fn and the `tool(..)` function form both qualify; an

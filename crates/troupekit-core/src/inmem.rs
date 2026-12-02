@@ -5,7 +5,7 @@ use crate::store::*;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tokio::sync::Mutex;
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 /// In-memory `CheckpointStore` for tests and examples.
 /// Keeps only the latest checkpoint per run and enforces the same
@@ -16,19 +16,33 @@ pub struct InMemCheckpoints(Mutex<HashMap<RunId, Checkpoint>>);
 #[async_trait]
 impl CheckpointStore for InMemCheckpoints {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
-        let mut span = trace_span!(Trace::Store, "checkpoint.save", store = "memory", run = cp.run_id.to_string(), step = cp.step);
+        let mut span = trace_span!(
+            Trace::Store,
+            "checkpoint.save",
+            store = "memory",
+            run = cp.run_id.to_string(),
+            step = cp.step
+        );
         let mut map = self.0.lock().await;
         let expected = map.get(&cp.run_id).map_or(0, |c| c.step + 1);
         if cp.step != expected {
             span.fail("step conflict");
-            return Err(CoreError::Conflict { expected, actual: cp.step });
+            return Err(CoreError::Conflict {
+                expected,
+                actual: cp.step,
+            });
         }
         map.insert(cp.run_id, cp);
         Ok(())
     }
 
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
-        let _span = trace_span!(Trace::Store, "checkpoint.latest", store = "memory", run = run_id.to_string());
+        let _span = trace_span!(
+            Trace::Store,
+            "checkpoint.latest",
+            store = "memory",
+            run = run_id.to_string()
+        );
         Ok(self.0.lock().await.get(&run_id).cloned())
     }
 }
@@ -41,12 +55,20 @@ pub struct InMemMemory(Mutex<HashMap<String, Vec<Message>>>);
 
 #[async_trait]
 impl MemoryLog for InMemMemory {
-    async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError> {
+    async fn append(
+        &self,
+        log: &str,
+        expected_len: u64,
+        entries: Vec<Message>,
+    ) -> Result<u64, CoreError> {
         let mut map = self.0.lock().await;
         let list = map.entry(log.to_string()).or_default();
         let actual = list.len() as u64;
         if actual != expected_len {
-            return Err(CoreError::Conflict { expected: expected_len, actual });
+            return Err(CoreError::Conflict {
+                expected: expected_len,
+                actual,
+            });
         }
         list.extend(entries);
         Ok(list.len() as u64)
@@ -71,7 +93,10 @@ impl InMemVectors {
     /// Returns the new index.
     pub fn new(dims: usize) -> Self {
         assert!(dims > 0, "vector dimension must be positive");
-        Self { dims, records: Mutex::new(HashMap::new()) }
+        Self {
+            dims,
+            records: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Checks a vector length `len` against the index dimension.
@@ -81,7 +106,10 @@ impl InMemVectors {
         if len == self.dims {
             Ok(())
         } else {
-            Err(CoreError::DimensionMismatch { expected: self.dims, actual: len })
+            Err(CoreError::DimensionMismatch {
+                expected: self.dims,
+                actual: len,
+            })
         }
     }
 }
@@ -103,13 +131,23 @@ impl VectorStore for InMemVectors {
         Ok(())
     }
 
-    async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError> {
+    async fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError> {
         self.check(query.len())?;
         let map = self.records.lock().await;
         let mut hits: Vec<Scored> = map
             .values()
             .filter(|r| filter.matches(&r.meta))
-            .map(|r| Scored { id: r.id.clone(), score: cosine(query, &r.vector), text: r.text.clone(), meta: r.meta.clone() })
+            .map(|r| Scored {
+                id: r.id.clone(),
+                score: cosine(query, &r.vector),
+                text: r.text.clone(),
+                meta: r.meta.clone(),
+            })
             .collect();
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(k);
@@ -131,6 +169,11 @@ impl BlobStore for InMemBlobs {
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
-        self.0.lock().await.get(path).cloned().ok_or_else(|| CoreError::NotFound(path.to_string()))
+        self.0
+            .lock()
+            .await
+            .get(path)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(path.to_string()))
     }
 }

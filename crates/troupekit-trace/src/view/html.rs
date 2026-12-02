@@ -50,11 +50,13 @@ fn data_json(tree: &SpanTree, only: TraceSet) -> String {
         tree.bad_lines() + tree.oversized_lines() + tree.deep_lines(),
     );
     push_key(&mut out, "truncated", false);
-    out.push_str(if tree.truncated() || tree.record_limit_hit() || tree.bytes_limit_hit() {
-        "true"
-    } else {
-        "false"
-    });
+    out.push_str(
+        if tree.truncated() || tree.record_limit_hit() || tree.bytes_limit_hit() {
+            "true"
+        } else {
+            "false"
+        },
+    );
     push_key(&mut out, "only", false);
     out.push('[');
     for (i, t) in only.iter().enumerate() {

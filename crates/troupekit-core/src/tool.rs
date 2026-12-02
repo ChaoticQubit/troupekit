@@ -12,8 +12,13 @@ pub const WEB_SEARCH: &str = "web_search";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostedTool {
-    WebSearch { max_uses: u32 },
-    WebFetch { max_uses: u32, max_content_tokens: u32 },
+    WebSearch {
+        max_uses: u32,
+    },
+    WebFetch {
+        max_uses: u32,
+        max_content_tokens: u32,
+    },
 }
 
 impl HostedTool {
@@ -42,7 +47,12 @@ impl HostedTool {
     pub fn with_max_uses(self, uses: u32) -> Self {
         match self {
             HostedTool::WebSearch { .. } => HostedTool::WebSearch { max_uses: uses },
-            HostedTool::WebFetch { max_content_tokens, .. } => HostedTool::WebFetch { max_uses: uses, max_content_tokens },
+            HostedTool::WebFetch {
+                max_content_tokens, ..
+            } => HostedTool::WebFetch {
+                max_uses: uses,
+                max_content_tokens,
+            },
         }
     }
 }
@@ -66,9 +76,17 @@ mod tests {
 
     #[test]
     fn round_trips_as_plain_fields() {
-        let t = ToolSpec { name: "search".into(), description: "Web search".into(), schema: json!({"type":"object"}), hosted: None };
+        let t = ToolSpec {
+            name: "search".into(),
+            description: "Web search".into(),
+            schema: json!({"type":"object"}),
+            hosted: None,
+        };
         let v = serde_json::to_value(&t).unwrap();
-        assert_eq!(v, json!({"name":"search","description":"Web search","schema":{"type":"object"}}));
+        assert_eq!(
+            v,
+            json!({"name":"search","description":"Web search","schema":{"type":"object"}})
+        );
         assert_eq!(serde_json::from_value::<ToolSpec>(v).unwrap(), t);
     }
 
@@ -76,8 +94,17 @@ mod tests {
     fn hosted_tools_know_their_names_and_uses() {
         let s = HostedTool::WebSearch { max_uses: 5 };
         assert_eq!((s.name(), s.max_uses()), ("web_search", 5));
-        let f = HostedTool::WebFetch { max_uses: 5, max_content_tokens: 8000 };
-        assert_eq!(f.with_max_uses(2), HostedTool::WebFetch { max_uses: 2, max_content_tokens: 8000 });
+        let f = HostedTool::WebFetch {
+            max_uses: 5,
+            max_content_tokens: 8000,
+        };
+        assert_eq!(
+            f.with_max_uses(2),
+            HostedTool::WebFetch {
+                max_uses: 2,
+                max_content_tokens: 8000
+            }
+        );
         assert_eq!(f.name(), "web_fetch");
     }
 }

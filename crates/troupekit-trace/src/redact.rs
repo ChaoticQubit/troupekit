@@ -1,4 +1,4 @@
-use crate::value::{cut_to, Value};
+use crate::value::{Value, cut_to};
 
 pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
@@ -240,7 +240,11 @@ mod tests {
 
     #[test]
     fn overlapping_secrets_are_redacted_against_the_original_text() {
-        let secrets = ["abc".to_owned(), "abc-private".to_owned(), "c-pri".to_owned()];
+        let secrets = [
+            "abc".to_owned(),
+            "abc-private".to_owned(),
+            "c-pri".to_owned(),
+        ];
         assert_eq!(scrub("x abc-private y", &secrets), "x [redacted] y");
         let shifted = ["bcd".to_owned(), "abc".to_owned()];
         assert_eq!(scrub("abcde", &shifted), "[redacted]e");

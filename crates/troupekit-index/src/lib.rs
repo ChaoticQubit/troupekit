@@ -94,7 +94,13 @@ pub struct HnswParams {
 
 impl Default for HnswParams {
     fn default() -> Self {
-        Self { m: 16, ef_construction: 200, ef_search: 64, seed: 0x5452_4B54, max_deleted_fraction: 0.25 }
+        Self {
+            m: 16,
+            ef_construction: 200,
+            ef_search: 64,
+            seed: 0x5452_4B54,
+            max_deleted_fraction: 0.25,
+        }
     }
 }
 
@@ -241,7 +247,12 @@ pub trait VectorIndex: Send + Sync {
     /// Returns at most `k` nearest live ids allowed by `allow`.
     /// Sorted by score descending, ties by lower id.
     /// Errors on a wrong dimension, a non-finite query or `k > MAX_K`.
-    fn search(&self, query: &[f32], k: usize, allow: Option<&dyn Fn(u64) -> bool>) -> Result<Vec<Neighbor>, IndexError>;
+    fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        allow: Option<&dyn Fn(u64) -> bool>,
+    ) -> Result<Vec<Neighbor>, IndexError>;
 
     /// Drains the page changes made since the last call.
     /// The store writes them in the same transaction as the vectors.
@@ -251,21 +262,34 @@ pub trait VectorIndex: Send + Sync {
     /// Loads vectors and persisted pages into an empty index.
     /// Pages are untrusted: any inconsistency is `CorruptPage` and
     /// leaves the index empty, so the store rebuilds from vectors.
-    fn restore(&mut self, vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>, pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>) -> Result<(), IndexError>;
+    fn restore(
+        &mut self,
+        vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>,
+        pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>,
+    ) -> Result<(), IndexError>;
 }
 
 impl fmt::Debug for dyn VectorIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VectorIndex").field("dims", &self.dims()).field("len", &self.len()).finish()
+        f.debug_struct("VectorIndex")
+            .field("dims", &self.dims())
+            .field("len", &self.len())
+            .finish()
     }
 }
 
 /// Builds an empty index of the given kind, dimension and format.
 /// Input: `dims` in `1..=MAX_DIMS` and, for HNSW, params in range.
 /// Output: the boxed index, or `Invalid` naming the bad setting.
-pub fn new_index(kind: &IndexKind, dims: usize, quant: Quantization) -> Result<Box<dyn VectorIndex>, IndexError> {
+pub fn new_index(
+    kind: &IndexKind,
+    dims: usize,
+    quant: Quantization,
+) -> Result<Box<dyn VectorIndex>, IndexError> {
     if dims == 0 || dims > MAX_DIMS {
-        return Err(IndexError::Invalid(format!("dims must be in 1..={MAX_DIMS}, got {dims}")));
+        return Err(IndexError::Invalid(format!(
+            "dims must be in 1..={MAX_DIMS}, got {dims}"
+        )));
     }
     match kind {
         IndexKind::BruteForce => Ok(Box::new(BruteForce::new(dims, quant))),
@@ -281,7 +305,10 @@ pub fn new_index(kind: &IndexKind, dims: usize, quant: Quantization) -> Result<B
 /// `DimensionMismatch` for a wrong length and `Invalid` for NaN or inf.
 pub(crate) fn check_vector(dims: usize, v: &[f32]) -> Result<(), IndexError> {
     if v.len() != dims {
-        return Err(IndexError::DimensionMismatch { expected: dims, actual: v.len() });
+        return Err(IndexError::DimensionMismatch {
+            expected: dims,
+            actual: v.len(),
+        });
     }
     if let Some(i) = v.iter().position(|x| !x.is_finite()) {
         return Err(IndexError::Invalid(format!("component {i} is not finite")));
@@ -294,8 +321,9 @@ pub(crate) fn check_vector(dims: usize, v: &[f32]) -> Result<(), IndexError> {
 /// A `k` of zero is valid and returns no results.
 pub(crate) fn check_k(k: usize) -> Result<(), IndexError> {
     if k > MAX_K {
-        return Err(IndexError::Invalid(format!("k must be at most {MAX_K}, got {k}")));
+        return Err(IndexError::Invalid(format!(
+            "k must be at most {MAX_K}, got {k}"
+        )));
     }
     Ok(())
 }
-

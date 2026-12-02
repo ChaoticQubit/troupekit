@@ -1,10 +1,10 @@
 use crate::harness::{
-    child, greedy, is_role, model_turns, ready, Mode, Spend, ANTHROPIC, LOCAL_MAX_TOKENS,
+    ANTHROPIC, LOCAL_MAX_TOKENS, Mode, Spend, child, greedy, is_role, model_turns, ready,
 };
 use crate::row;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
 use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};

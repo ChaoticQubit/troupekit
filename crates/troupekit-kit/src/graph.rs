@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Claim, Discard};
+use crate::built::{Cancel, Claim, Discard, detached};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::storage::Storage;
@@ -673,7 +673,9 @@ impl BuiltGraph {
         let graph = self.clone();
         detached(claim, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+            graph
+                .finish(&graph.inner.io, &mut run, store.as_ref(), &stop)
+                .await
         })
         .await
     }
@@ -717,7 +719,9 @@ impl BuiltGraph {
         let store = store.clone();
         let report = detached(claim, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+            graph
+                .finish(&graph.inner.io, &mut run, store.as_ref(), &stop)
+                .await
         })
         .await?;
         Ok(report.output)
@@ -775,10 +779,10 @@ impl BuiltGraph {
                     return Err(KitError::Paused {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 GraphOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()));
                 }
                 GraphOutcome::Done(state) => {
                     let output = state
@@ -867,11 +871,7 @@ fn step_name(id: &str) -> String {
 }
 
 fn feeder(order: &[String], i: usize) -> &str {
-    if i == 0 {
-        INPUT
-    } else {
-        &order[i - 1]
-    }
+    if i == 0 { INPUT } else { &order[i - 1] }
 }
 
 fn input_state(text: &str) -> Map<String, Value> {

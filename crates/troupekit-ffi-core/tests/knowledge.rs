@@ -1,7 +1,7 @@
 #![cfg(feature = "knowledge")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_ffi_core::{
     AgentBuilder, ErrorCode, HostEmbedder, HostError, HostModel, HostModelCaps, HostReply,
     HostRequest, KnowledgeConfig, MemoryConfig, TokenSink,
