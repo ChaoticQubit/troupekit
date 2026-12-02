@@ -474,13 +474,12 @@ impl Agent {
         self
     }
 
-    /// Sets how long this agent's lease on a run's job lasts, in ms, on
-    /// storage with a job queue; it is renewed every third of `lease_ms`
-    /// while the agent steps the run. A process killed mid-run holds the
-    /// run until the lease ends, so `resume` waits until then. Defaults to
-    /// 300_000. Panics when `lease_ms` is not positive.
+    /// Sets this agent's lease on a run's job, in ms, on storage with a job
+    /// queue, renewed every third of it while the run steps; default 30_000,
+    /// at least `MIN_LEASE_MS` (1_000) or `build` refuses it. A process
+    /// killed mid-run holds the run until the lease ends and `resume` is
+    /// refused until then; faster takeover is not in this release.
     pub fn lease_ms(mut self, lease_ms: i64) -> Self {
-        assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;
         self
     }
@@ -513,6 +512,8 @@ impl Agent {
     /// Fails with the first problem: settings, tools, persona, laws,
     /// evals, model, key or storage. Makes no model call.
     pub async fn build(self) -> Result<BuiltAgent, KitError> {
+        let floor = troupekit_core::store::check_lease_ms(self.lease_ms);
+        floor.map_err(|m| KitError::config(&self.name, m))?;
         let secrets: Vec<Secret> = self.trace_secret().into_iter().collect();
         let traced = self.trace.open(&self.name, &self.name, &secrets)?;
         match traced {

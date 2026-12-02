@@ -1131,3 +1131,39 @@ async fn a_team_run_that_ends_owing_names_its_debt_and_a_resume_records_it_once(
         "a second resume counts it again"
     );
 }
+
+/// A team run whose step fails on a store error names its run, as graph
+/// and agent runs do, on its first run and on a resume.
+#[tokio::test]
+async fn a_failed_team_step_names_its_run() {
+    let store = Arc::new(SavesThenFails {
+        inner: InMemCheckpoints::default(),
+        left: std::sync::Mutex::new(1),
+        run: std::sync::Mutex::new(None),
+    });
+    let crew = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .checkpoints(Storage::custom(store.clone()))
+        .manages([team_agent("tech", counted_echo(Arc::default())).price(PAID)])
+        .build()
+        .await
+        .unwrap();
+    let err = crew
+        .run_with("Fix my network")
+        .await
+        .expect_err("the second checkpoint save fails");
+    let id = store
+        .run
+        .lock()
+        .unwrap()
+        .expect("the run saved a checkpoint");
+    assert!(
+        matches!(&err, KitError::InRun { run_id, .. } if *run_id == id),
+        "a failed team step did not name its run: {err:?}"
+    );
+    let resumed = crew.resume(id).await.expect_err("every save fails");
+    assert!(
+        matches!(&resumed, KitError::InRun { run_id, .. } if *run_id == id),
+        "a failed resumed team step did not name its run: {resumed:?}"
+    );
+}

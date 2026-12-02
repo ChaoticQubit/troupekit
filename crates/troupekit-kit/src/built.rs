@@ -25,8 +25,8 @@ mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
 pub(crate) use stream::{
-    detached, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Held, Queue,
-    StreamIo,
+    detached, held_store, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim,
+    Held, Queue, StreamIo,
 };
 pub use stream::{RunStream, StreamSettings};
 
@@ -849,15 +849,16 @@ fn reply_run_id(content: &str) -> Option<RunId> {
 }
 
 /// Returns the delegate settings a member run of this agent uses: its own
-/// limits as the base, and its store, so a member run resumes from its
-/// checkpoints after a crash. The depth cap stays at its default.
+/// limits as the base, and its store behind the calling run's lease, so a
+/// member run resumes after a crash and never saves once that run is lost.
+/// The depth cap stays at its default.
 pub(crate) fn member_settings(
     limits: &Limits,
     store: Option<&Arc<dyn CheckpointStore>>,
 ) -> DelegateSettings {
     let settings = DelegateSettings::default().with_limits(limits.clone());
     match store {
-        Some(store) => settings.with_store(store.clone()),
+        Some(store) => settings.with_store(held_store(store.clone())),
         None => settings,
     }
 }

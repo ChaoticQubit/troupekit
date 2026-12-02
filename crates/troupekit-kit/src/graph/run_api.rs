@@ -1,7 +1,7 @@
 use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
-    detached, leased, settle_if_lost, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo,
-    StreamSettings, MAX_STEPS_PER_WINDOW,
+    detached, kept_store, leased, settle_if_lost, Cancel, Claim, Held, Progress, Queue, RunStream,
+    StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW,
 };
 use crate::error::KitError;
 use async_trait::async_trait;
@@ -111,6 +111,7 @@ impl BuiltGraph {
     ) -> Result<Progress, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
+        let io = inner.io.kept(keeper.clone());
         let keeper = keeper.as_ref();
         assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
         let clock = inner.io.base.agent.clock();
@@ -124,7 +125,7 @@ impl BuiltGraph {
                 return Err(KitError::Cancelled { run_id });
             }
             let before = run.steps();
-            let stepped = match run.step_durable(&inner.io, store.as_ref()).await {
+            let stepped = match run.step_durable(&io, store.as_ref()).await {
                 Ok(outcome) if run.steps() == before => Ok(outcome),
                 Ok(outcome) => {
                     assert_eq!(run.steps(), before + 1);
@@ -216,6 +217,7 @@ impl BuiltGraph {
                 base: inner.io.base.agent.clone(),
                 queue: queue.clone(),
             },
+            store: inner.io.checkpoints(),
         };
         let state = input_state(&input.into());
         let mut run = start(
@@ -238,6 +240,8 @@ impl BuiltGraph {
             let lessor = graph.clone();
             lessor
                 .with_lease(run_id, move |keeper| async move {
+                    let mut io = io;
+                    io.store = io.store.map(|store| kept_store(store, keeper.clone()));
                     graph.finish(&io, &mut run, &stop, busy, keeper).await
                 })
                 .await
@@ -270,6 +274,7 @@ fn text_of(output: &Value) -> String {
 struct StreamGraphIo {
     graph: BuiltGraph,
     agent: StreamIo<Arc<dyn AgentIo>>,
+    store: Option<Arc<dyn CheckpointStore>>,
 }
 
 #[async_trait]
@@ -295,7 +300,7 @@ impl GraphIo for StreamGraphIo {
     }
 
     fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
-        self.graph.inner.io.checkpoints()
+        self.store.clone()
     }
 
     fn allow_model(&self, node: &str, persona: &Persona, selector: &str) -> Result<(), String> {

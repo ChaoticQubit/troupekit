@@ -356,3 +356,40 @@ async fn a_lost_step_names_what_the_ledger_still_refuses() {
     }
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
 }
+
+/// A runner whose lease is under the 1000 ms floor is refused, naming the
+/// floor, by tick, by a held edit and by process, before any of them
+/// claims; the job stays pending and no step runs. At the floor it steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_under_the_floor_is_refused_before_any_claim() {
+    let gate = Arc::new(Gate::default());
+    let (s, _ledger, id) = gated(gate.clone()).await;
+    let low =
+        || Runner::new(s.queue.clone(), s.checkpoints.clone(), s.io.clone()).with_lease_ms(999);
+    let names = |e: &troupekit_host::HostError| {
+        let text = e.to_string();
+        text.contains("999") && text.contains("1000")
+    };
+    let ticked = low().tick(TickOptions::default()).await;
+    assert!(matches!(&ticked, Err(e) if names(e)), "{ticked:?}");
+    let raised = low()
+        .raise_budget(id, troupekit_agent::Limits::default())
+        .await;
+    assert!(matches!(&raised, Err(e) if names(e)), "{raised:?}");
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "a refused runner claimed the job: {:?}",
+        s.queue.job(id)
+    );
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().pop().unwrap();
+    let processed = low().process(&lease).await;
+    assert!(matches!(&processed, Err(e) if names(e)), "{processed:?}");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
+    s.clock.advance(60_000);
+    let at_floor =
+        Runner::new(s.queue.clone(), s.checkpoints.clone(), s.io.clone()).with_lease_ms(1_000);
+    let running = tick(at_floor);
+    gate.entered.notified().await;
+    gate.open.notify_one();
+    assert_eq!(running.await.unwrap().processed, 1);
+}

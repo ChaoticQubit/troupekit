@@ -146,6 +146,21 @@ impl Shared {
         queue: Arc<dyn JobQueue>,
         store: Arc<dyn CheckpointStore>,
     ) -> BuiltGraph {
+        self.spec(gate, queue, store)
+            .lease_ms(LEASE_MS)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// Returns the graph `graph_on` builds, unbuilt and with the default
+    /// lease length.
+    fn spec(
+        &self,
+        gate: Arc<Gate>,
+        queue: Arc<dyn JobQueue>,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Graph {
         let spend = Usage {
             cost_usd_micros: COST,
             ..Default::default()
@@ -163,7 +178,6 @@ impl Shared {
         Graph::new("lease")
             .step("a", Step::new(step))
             .checkpoints(Storage::custom_with_queue(store, queue))
-            .lease_ms(LEASE_MS)
             .ledger(self.ledger.clone())
             .limits(Limits {
                 user: Some(PeriodLimit {
@@ -172,9 +186,6 @@ impl Shared {
                 }),
                 ..Default::default()
             })
-            .build()
-            .await
-            .unwrap()
     }
 
     /// Builds a host worker over this store and `queue` whose io has no
@@ -722,4 +733,47 @@ async fn a_lazy_store_over_queues_that_cannot_renew_fails_the_job_once() {
     );
     let (_, prior) = store.claim(run, LEASE_MS).await.unwrap().unwrap();
     assert!(matches!(prior, Some(JobState::Failed { .. })), "{prior:?}");
+}
+
+/// A kit graph leases its run for 30 s unless it sets `lease_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kit_graph_leases_for_30_s_by_default() {
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let built = shared
+        .spec(gate.clone(), shared.queue.clone(), shared.store.clone())
+        .build()
+        .await
+        .unwrap();
+    let kit = built.clone();
+    let running = tokio::spawn(async move { kit.run_with("in").await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    let id = gate.run.lock().unwrap().expect("the step knows its run");
+    assert_eq!(shared.queue.lease_left_ms(id).await.unwrap(), Some(30_000));
+    gate.open.notify_one();
+    running.await.unwrap().unwrap();
+}
+
+/// A kit graph whose lease is under the 1000 ms floor is refused at build,
+/// naming the floor, also for 0 and -1, which no longer panic; at the
+/// floor it builds.
+#[tokio::test]
+async fn a_kit_graph_lease_under_the_floor_is_refused_at_build() {
+    assert_eq!(troupekit::MIN_LEASE_MS, 1_000);
+    let shared = Shared::new();
+    let gate = Arc::new(Gate::default());
+    let spec = || shared.spec(gate.clone(), shared.queue.clone(), shared.store.clone());
+    for low in [999, 0, -1] {
+        let refused = spec().lease_ms(low).build().await;
+        let Err(KitError::Config { message, .. }) = &refused else {
+            panic!("{:?}", refused.err());
+        };
+        assert!(
+            message.contains(&low.to_string()) && message.contains("1000"),
+            "{message}"
+        );
+    }
+    assert!(spec().lease_ms(1_000).build().await.is_ok());
 }

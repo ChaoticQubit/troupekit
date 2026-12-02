@@ -319,13 +319,45 @@ fn lost_conflict(e: KitError) -> Result<CoreError, KitError> {
     }
 }
 
-/// A checkpoint store whose saves, prunes and branch-write drops first
-/// renew the run's lease, so a holder that lost the run never saves a step
-/// or deletes data the next holder reads. Branch writes and reads pass
-/// through: a finished branch stays kept for the next holder.
+tokio::task_local! {
+    /// The lease of the run whose `leased` task is running, for member
+    /// stores built before the run, which cannot be handed its keeper.
+    static HELD: LeaseKeeper;
+}
+
+/// A checkpoint store that renews a run's lease, `keeper` or else that of
+/// the run whose task calls it, before a save, which a lost lease refuses,
+/// and before a prune or branch-write drop, which a lost lease skips: a
+/// lost holder never saves or deletes what the next holder reads. Branch
+/// writes and reads pass through, kept for the next holder.
 pub(crate) struct LeasedStore {
     inner: Arc<dyn CheckpointStore>,
-    keeper: LeaseKeeper,
+    keeper: Option<LeaseKeeper>,
+}
+
+impl LeasedStore {
+    /// Renews the lease this store checks, if any. Output: `Ok` while it
+    /// is held or there is none, or `Conflict` once it was lost.
+    async fn check(&self) -> Result<(), CoreError> {
+        let keeper = match &self.keeper {
+            Some(keeper) => Some(keeper.clone()),
+            None => HELD.try_with(LeaseKeeper::clone).ok(),
+        };
+        match keeper {
+            Some(keeper) => keeper.check().await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Returns `store` behind the lease of whichever run's task saves to it,
+/// for a member's store, which is built once and saved to by every run
+/// that calls the member. Output: the member's store.
+pub(crate) fn held_store(store: Arc<dyn CheckpointStore>) -> Arc<dyn CheckpointStore> {
+    Arc::new(LeasedStore {
+        inner: store,
+        keeper: None,
+    })
 }
 
 /// Returns `store` behind `keeper`'s lease when there is one. Output: the
@@ -337,7 +369,7 @@ pub(crate) fn kept_store(
     match keeper {
         Some(keeper) => Arc::new(LeasedStore {
             inner: store,
-            keeper,
+            keeper: Some(keeper),
         }),
         None => store,
     }
@@ -346,7 +378,7 @@ pub(crate) fn kept_store(
 #[async_trait]
 impl CheckpointStore for LeasedStore {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
-        self.keeper.check().await?;
+        self.check().await?;
         self.inner.save(cp).await
     }
 
@@ -363,7 +395,9 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
-        self.keeper.check().await?;
+        if self.check().await.is_err() {
+            return Ok(0);
+        }
         self.inner.prune(run_id, keep_last).await
     }
 
@@ -381,7 +415,9 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
-        self.keeper.check().await?;
+        if self.check().await.is_err() {
+            return Ok(0);
+        }
         self.inner.drop_branch_writes(run_id, below).await
     }
 
@@ -409,7 +445,7 @@ pub(crate) async fn held_elsewhere(owner: &str, queue: &dyn JobQueue, run_id: Ru
         }
         Ok(None) => format!(
             "run {run_id} is held by another worker until its holder's lease ends \
-             ({} s by default); wait and retry",
+             ({} s by default, 300 s for a host worker); wait and retry",
             crate::graph::DEFAULT_LEASE_MS / 1_000
         ),
         Err(e) => return KitError::in_run(run_id, e.into()),
@@ -457,7 +493,7 @@ pub(crate) async fn leased<T: Send + 'static>(
     let Some(held) = held else {
         return work.await;
     };
-    let ran = spawn_scoped(work).await;
+    let ran = spawn_scoped(HELD.scope(held.keeper(), work)).await;
     let released = held.release().await;
     let result = match ran {
         Ok(result) => result,
@@ -845,11 +881,38 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use troupekit_store_sqlite::SqliteStore;
 
-    /// A leased store whose lease another holder ended refuses to prune
-    /// the run or drop its branch writes, as it refuses to save, and does
-    /// both while the lease is held.
+    /// A store that counts the prunes and branch-write drops it was asked
+    /// for and keeps nothing.
+    #[derive(Default)]
+    struct Cleanups(AtomicUsize);
+
+    #[async_trait]
+    impl CheckpointStore for Cleanups {
+        async fn save(&self, _cp: Checkpoint) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn latest(&self, _run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+            Ok(None)
+        }
+
+        async fn prune(&self, _run_id: RunId, _keep_last: u64) -> Result<u64, CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+
+        async fn drop_branch_writes(&self, _run_id: RunId, _below: u64) -> Result<u64, CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+    }
+
+    /// A leased store prunes and drops branch writes while its lease is
+    /// held, and once another holder ended the lease skips both, deleting
+    /// nothing, so a step already saved is not reported lost.
     #[tokio::test]
     async fn a_leased_store_that_lost_its_lease_deletes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -861,19 +924,18 @@ mod tests {
         let keeper = LeaseKeeper::start(queue, lease.clone(), 60_000)
             .await
             .unwrap();
-        let store = kept_store(db.clone(), Some(keeper));
+        let cleanups = Arc::new(Cleanups::default());
+        let store = kept_store(cleanups.clone(), Some(keeper));
+        assert_eq!(store.prune(run_id, 1).await.unwrap(), 1);
+        assert_eq!(store.drop_branch_writes(run_id, 1).await.unwrap(), 1);
+        assert_eq!(cleanups.0.load(Ordering::SeqCst), 2);
+        db.complete(&lease).await.unwrap();
         assert_eq!(store.prune(run_id, 1).await.unwrap(), 0);
         assert_eq!(store.drop_branch_writes(run_id, 1).await.unwrap(), 0);
-        db.complete(&lease).await.unwrap();
-        let pruned = store.prune(run_id, 1).await;
-        assert!(
-            matches!(pruned, Err(CoreError::Conflict { .. })),
-            "{pruned:?}"
-        );
-        let dropped = store.drop_branch_writes(run_id, 1).await;
-        assert!(
-            matches!(dropped, Err(CoreError::Conflict { .. })),
-            "{dropped:?}"
+        assert_eq!(
+            cleanups.0.load(Ordering::SeqCst),
+            2,
+            "a lost holder deleted data"
         );
     }
 }

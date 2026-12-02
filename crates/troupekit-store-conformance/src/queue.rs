@@ -78,6 +78,11 @@ pub(crate) fn cases() -> Vec<Case> {
             body: lease_left,
         },
         Case {
+            name: "an_expired_lease_renews_until_another_holder_claims_it",
+            needs: &[Cap::Queue],
+            body: expired_renews,
+        },
+        Case {
             name: "renew_keeps_a_lease_past_its_length",
             needs: &[Cap::Queue],
             body: renew_keeps_lease,
@@ -678,6 +683,43 @@ fn lease_left(opened: &dyn Opened) -> CaseFuture<'_> {
             left(q.clone()).await?.is_none(),
             "an ended lease reports time left"
         );
+        Ok(())
+    })
+}
+
+/// An expired lease no one else claimed still renews and completes: its
+/// token is still the job's. Once another holder claims the run, the old
+/// lease's renew is a `Conflict`, so its holder saves nothing more.
+fn expired_renews(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        opened.advance(LEASE_MS + 1);
+        ok(q.renew(&held, LEASE_MS).await, "renew of an expired lease")?;
+        ensure!(
+            ok(q.lease_left_ms(run).await, "lease_left_ms")? == Some(LEASE_MS),
+            "a renewed expired lease does not report its new length left"
+        );
+        ok(q.complete(&held).await, "complete of a renewed lease")?;
+        let taken = RunId::new();
+        let (lost, _) = claim_run(q.as_ref(), taken)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        opened.advance(LEASE_MS + 1);
+        let (again, _) = claim_run(q.as_ref(), taken)
+            .await?
+            .ok_or("an expired lease was not claimed")?;
+        ensure!(
+            matches!(
+                q.renew(&lost, LEASE_MS).await,
+                Err(CoreError::Conflict { .. })
+            ),
+            "a lease another holder claimed still renews"
+        );
+        ok(q.complete(&again).await, "complete")?;
         Ok(())
     })
 }

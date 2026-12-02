@@ -44,6 +44,7 @@ pub use patterns::{Crew, Handoff, Task, Team};
 pub use storage::Storage;
 pub use team_agent::TeamMode;
 pub use tool::{tool, AsTool};
+pub use troupekit_core::store::MIN_LEASE_MS;
 pub use troupekit_graph::Reducer;
 pub use troupekit_macros::{agent, tool};
 #[doc(hidden)]
