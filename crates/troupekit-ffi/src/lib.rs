@@ -39,7 +39,7 @@ pub use records::{KnowledgeConfig, MemoryConfig};
 pub use stream::RunStream;
 
 /// Returns the troupekit version, exported to Swift and Kotlin: the value
-/// of [`troupekit_ffi_core::version`], passed through unchanged.
+/// of `troupekit_ffi_core::version`, passed through unchanged.
 #[uniffi::export]
 pub fn version() -> String {
     troupekit_ffi_core::version()
@@ -50,8 +50,8 @@ pub fn version() -> String {
 ///
 /// # Errors
 ///
-/// The errors of [`troupekit_ffi_core::init`], as
-/// [`TroupekitError::Failure`] with the code as a number.
+/// The errors of `troupekit_ffi_core::init`, as
+/// `TroupekitError::Failure` with the code as a number.
 #[uniffi::export(name = "initialize")]
 pub fn init(settings: RuntimeSettings) -> Result<(), TroupekitError> {
     Ok(troupekit_ffi_core::init(settings.into())?)

@@ -117,12 +117,10 @@ impl GraphBuilder {
 
     /// Checks the nodes, edges, agents, tools and storage and returns a ready graph.
     ///
-    /// Wraps [`neutral::GraphBuilder::build`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphBuilder::build`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphBuilder.build`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn build(&self) -> Result<Arc<GraphHandle>, TroupekitError> {
         Ok(Arc::new(GraphHandle(self.0.build().await?)))
     }
@@ -138,60 +136,50 @@ pub struct GraphHandle(Arc<neutral::GraphHandle>);
 impl GraphHandle {
     /// Runs the graph on `input` to the end and returns the last output as JSON text.
     ///
-    /// Wraps [`neutral::GraphHandle::run`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphHandle::run`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphHandle.run`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn run(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.run(input).await?)
     }
 
     /// Runs the graph on `input` to the end and returns the whole result.
     ///
-    /// Wraps [`neutral::GraphHandle::run_result`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphHandle::run_result`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphHandle.run_result`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn run_result(&self, input: String) -> Result<GraphResult, TroupekitError> {
         Ok(self.0.run_result(input).await?.into())
     }
 
     /// Starts a graph run on `input` and returns its run id.
     ///
-    /// Wraps [`neutral::GraphHandle::start`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphHandle::start`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphHandle.start`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn start(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.start(input).await?)
     }
 
     /// Continues graph run `run_id` from its last checkpoint to the end.
     ///
-    /// Wraps [`neutral::GraphHandle::resume`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphHandle::resume`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphHandle.resume`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn resume(&self, run_id: String) -> Result<String, TroupekitError> {
         Ok(self.0.resume(run_id).await?)
     }
 
     /// Continues graph run `run_id` for about `budget_ms` milliseconds.
     ///
-    /// Wraps [`neutral::GraphHandle::resume_for`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphHandle::resume_for`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphHandle.resume_for`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn resume_for(
         &self,
         run_id: String,
@@ -202,12 +190,10 @@ impl GraphHandle {
 
     /// Starts a graph run on `input` and returns its event stream.
     ///
-    /// Wraps [`neutral::GraphHandle::stream`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::GraphHandle::stream`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `GraphHandle.stream`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {
         Ok(Arc::new(RunStream(self.0.stream(input).await?)))
     }

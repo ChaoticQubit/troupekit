@@ -29,7 +29,7 @@ impl AgentBuilder {
 impl AgentBuilder {
     /// Starts a builder for an agent named `name`: 1 to 64 lowercase
     /// letters, digits and `-`, not starting with `-`;
-    /// [`build`](Self::build) checks it. The name keys the agent in graphs
+    /// `build` checks it. The name keys the agent in graphs
     /// and events.
     #[uniffi::constructor]
     pub fn new(name: String) -> Arc<Self> {
@@ -216,12 +216,10 @@ impl AgentBuilder {
 
     /// Checks every setting, tool and model and returns a ready agent.
     ///
-    /// Wraps [`neutral::AgentBuilder::build`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentBuilder::build`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentBuilder.build`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn build(&self) -> Result<Arc<AgentHandle>, TroupekitError> {
         Ok(Arc::new(AgentHandle(self.0.build().await?)))
     }
@@ -261,60 +259,50 @@ pub struct AgentHandle(Arc<neutral::AgentHandle>);
 impl AgentHandle {
     /// Runs the agent on `input` to the end and returns the answer text.
     ///
-    /// Wraps [`neutral::AgentHandle::run`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentHandle::run`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentHandle.run`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn run(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.run(input).await?)
     }
 
     /// Runs the agent on `input` to the end and returns the whole result.
     ///
-    /// Wraps [`neutral::AgentHandle::run_outcome`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentHandle::run_outcome`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentHandle.run_outcome`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn run_outcome(&self, input: String) -> Result<RunResult, TroupekitError> {
         Ok(self.0.run_outcome(input).await?.into())
     }
 
     /// Starts a run on `input` with no model call and returns its run id.
     ///
-    /// Wraps [`neutral::AgentHandle::start`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentHandle::start`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentHandle.start`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn start(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.start(input).await?)
     }
 
     /// Continues run `run_id` from its last checkpoint to the end.
     ///
-    /// Wraps [`neutral::AgentHandle::resume`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentHandle::resume`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentHandle.resume`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn resume(&self, run_id: String) -> Result<String, TroupekitError> {
         Ok(self.0.resume(run_id).await?)
     }
 
     /// Continues run `run_id` for about `budget_ms` milliseconds.
     ///
-    /// Wraps [`neutral::AgentHandle::resume_for`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentHandle::resume_for`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentHandle.resume_for`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn resume_for(
         &self,
         run_id: String,
@@ -325,12 +313,10 @@ impl AgentHandle {
 
     /// Starts a run on `input` and returns its event stream.
     ///
-    /// Wraps [`neutral::AgentHandle::stream`].
-    ///
     /// # Errors
     ///
-    /// The errors of [`neutral::AgentHandle::stream`], as
-    /// [`TroupekitError::Failure`] with the code as a number.
+    /// The errors of the neutral `AgentHandle.stream`, as a
+    /// `TroupekitError` failure with the code as a number.
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {
         Ok(Arc::new(RunStream(self.0.stream(input).await?)))
     }
