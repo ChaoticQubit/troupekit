@@ -1,12 +1,16 @@
 /// Token counts and cost of a run or step, as plain numbers.
 /// `cost_usd_micros` is millionths of a US dollar from the model price;
 /// host models are free unless priced with `host_model_priced`.
+/// `cache_read_tokens` and `cache_write_tokens` are the parts of
+/// `input_tokens` a provider cache served or stored.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FfiUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
 }
 
 /// Result of one finished agent run: the answer `text`, the typed

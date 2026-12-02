@@ -1324,6 +1324,23 @@ def test_store_key_repr_hides_text():
     assert code_of(excinfo) == CODES["Config"]
 
 
+def test_usage_reports_provider_cache_tokens():
+    """A run's usage reports the prompt tokens a provider cache read and wrote.
+
+    Input: a stub vendor whose usage says 2 of 3 prompt tokens were cache
+    reads and 1 a cache write. Output: `RunResult.usage` reports 3, 2 and 1.
+    """
+    cache = {"cached_tokens": 2, "cache_write_tokens": 1}
+    server, _, base_url = stub_server.start(ANSWER, cache=cache)
+    try:
+        result = with_deadline(lambda: cloud_agent(base_url).build().run_outcome("hi"))
+    finally:
+        server.shutdown()
+    assert result.usage.input_tokens == 3
+    assert result.usage.cache_read_tokens == 2
+    assert result.usage.cache_write_tokens == 1
+
+
 def test_every_case_is_implemented():
     """Every contract case name has a test in this runner.
 

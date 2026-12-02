@@ -218,3 +218,18 @@ fn host_reply_keeps_tool_calls() {
         assert_eq!(out.tool_calls_json, tool_calls_json);
     }
 }
+
+/// The binding usage keeps the provider cache counts of the neutral one.
+/// Input: a neutral usage with 7 cache-read and 9 cache-write tokens.
+/// Output: passes when the UniFFI `Usage` reports both.
+#[test]
+fn usage_keeps_cache_tokens() {
+    let mut usage = neutral::FfiUsage::default();
+    usage.input_tokens = 20;
+    usage.cache_read_tokens = 7;
+    usage.cache_write_tokens = 9;
+    let usage = troupekit_ffi::Usage::from(usage);
+    assert_eq!(usage.input_tokens, 20);
+    assert_eq!(usage.cache_read_tokens, 7);
+    assert_eq!(usage.cache_write_tokens, 9);
+}

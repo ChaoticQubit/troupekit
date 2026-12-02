@@ -170,6 +170,8 @@ fn mirror_covers_every_event_body() {
         input_tokens: 3,
         output_tokens: 4,
         cost_usd_micros: 5,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     let cases = vec![
         (

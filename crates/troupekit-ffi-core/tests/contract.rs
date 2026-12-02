@@ -1520,3 +1520,33 @@ async fn store_key_needs_sqlcipher() {
         "no plain file is made"
     );
 }
+
+const CACHED: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":9}}}"#;
+
+struct CachedReply;
+
+impl HostTransport for CachedReply {
+    fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError> {
+        let headers = vec![HostHeader::new("content-type", "application/json")];
+        sink.head(200, request.url, headers);
+        sink.chunk(CACHED.as_bytes().to_vec());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn usage_reports_provider_cache_tokens() {
+    let handle = AgentBuilder::new("cloud".into())
+        .instructions("Say hello.".into())
+        .catalog_toml(stub_catalog("https://api.stub.test/v1"))
+        .model("stub/m".into())
+        .retries(0)
+        .host_transport(Arc::new(CachedReply))
+        .build()
+        .await
+        .unwrap();
+    let usage = handle.run_outcome("hi".into()).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 20, "{usage:?}");
+    assert_eq!(usage.cache_read_tokens, 7, "{usage:?}");
+    assert_eq!(usage.cache_write_tokens, 9, "{usage:?}");
+}

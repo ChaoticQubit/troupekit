@@ -270,5 +270,7 @@ pub(crate) fn usage_of(usage: Usage) -> FfiUsage {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
         cost_usd_micros: usage.cost_usd_micros,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     }
 }
