@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 use std::fmt;
 
 /// HTTP method of a request.
+///
 /// Deserializes from upper-case names such as `GET` and `POST`;
-/// `as_str` gives the same upper-case name for the wire.
+/// [`as_str`](Method::as_str) gives the same upper-case name for the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Method {
@@ -19,8 +20,8 @@ pub enum Method {
 
 impl Method {
     /// Returns the method's upper-case wire name, such as `GET`.
+    ///
     /// Transports build their client's method from it.
-    /// Never fails.
     pub fn as_str(self) -> &'static str {
         match self {
             Method::Get => "GET",
@@ -32,9 +33,10 @@ impl Method {
     }
 }
 
-/// One outgoing HTTP request for any transport.
+/// One outgoing HTTP request for any [`Transport`].
+///
 /// `accept` lists the media types a 2xx answer may have (empty accepts any;
-/// guarded transports enforce it). Debug prints header names only, so a
+/// guarded transports enforce it). `Debug` prints header names only, so a
 /// request holding an API key can be logged safely.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -48,7 +50,17 @@ pub struct HttpRequest {
 impl HttpRequest {
     /// Builds a GET request for `url` with no headers, no body and any
     /// accepted media type.
-    /// Returns the request for further field edits.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_core::http::{HttpRequest, Method};
+    ///
+    /// let mut req = HttpRequest::get("https://example.com/feed");
+    /// req.headers.push(("Accept".into(), "application/json".into()));
+    /// assert_eq!(req.method, Method::Get);
+    /// assert_eq!(req.header("accept"), Some("application/json"));
+    /// ```
     pub fn get(url: &str) -> Self {
         Self {
             method: Method::Get,
@@ -60,8 +72,8 @@ impl HttpRequest {
     }
 
     /// Builds a POST request for `url` with `headers` and the `body` bytes.
+    ///
     /// Any media type is accepted.
-    /// Returns the request.
     pub fn post(url: impl Into<String>, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
         Self {
             method: Method::Post,
@@ -72,9 +84,10 @@ impl HttpRequest {
         }
     }
 
-    /// Looks up request header `name`, ignoring ASCII case.
+    /// Returns the value of request header `name`, ignoring ASCII case, or
+    /// `None` when absent.
+    ///
     /// When a header repeats, the first value wins.
-    /// Returns the value, or `None` when absent.
     pub fn header(&self, name: &str) -> Option<&str> {
         find_header(&self.headers, name)
     }
@@ -94,23 +107,30 @@ impl fmt::Debug for HttpRequest {
 }
 
 /// The body of an HTTP reply, read chunk by chunk so streams stay streams.
-/// `chunk` yields the next bytes, then `None` once the body has ended.
+///
 /// Transports implement it over their own body type.
 #[async_trait]
 pub trait Body: Send {
+    /// Returns the next bytes of the body, then `None` once it has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`HttpError`] when reading the body fails in transport or
+    /// breaks a limit.
     async fn chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError>;
 }
 
 /// A body already held in memory as a list of chunks.
-/// Fakes and transports that read eagerly hand it out; chunks come back
-/// in order and the body ends after the last one.
+///
+/// Fakes and transports that read eagerly hand it out; chunks come back in
+/// order and the body ends after the last one.
 #[derive(Debug, Default)]
 pub struct ChunkBody(VecDeque<Vec<u8>>);
 
 impl ChunkBody {
     /// Builds a body that yields `chunks` first to last.
+    ///
     /// An empty list is an empty body.
-    /// Returns the body.
     pub fn new(chunks: Vec<Vec<u8>>) -> Self {
         Self(chunks.into())
     }
@@ -123,9 +143,11 @@ impl Body for ChunkBody {
     }
 }
 
-/// An HTTP reply: status, final URL after redirects, headers, a body still
-/// to be read, and `truncated` when the transport cut the body at its own
-/// size limit. Header names keep the case the transport saw.
+/// An HTTP reply.
+///
+/// Holds the status, the final URL after redirects, the headers, a body
+/// still to be read, and `truncated` when the transport cut the body at its
+/// own size limit. Header names keep the case the transport saw.
 pub struct HttpResponse {
     pub status: u16,
     pub url: String,
@@ -135,15 +157,17 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    /// Looks up reply header `name`, ignoring ASCII case.
+    /// Returns the value of reply header `name`, ignoring ASCII case, or
+    /// `None` when absent.
+    ///
     /// When a header repeats, the first value wins.
-    /// Returns the value, or `None` when absent.
     pub fn header(&self, name: &str) -> Option<&str> {
         find_header(&self.headers, name)
     }
 
     /// Returns the reply's media type in lower case without parameters,
     /// such as `text/html` for `Text/HTML; charset=utf-8`.
+    ///
     /// Returns an empty string when there is no content type.
     pub fn content_type(&self) -> String {
         self.header("content-type")
@@ -152,19 +176,26 @@ impl HttpResponse {
     }
 }
 
-/// Sends HTTP requests. HTTP clients, guarded clients, proxies and test
-/// fakes implement it, so models and tools never own an HTTP stack.
-/// Returns `Ok` for any status the server sent and `Err` when the request
-/// was refused, failed in transport or broke a limit.
+/// Sends HTTP requests.
+///
+/// HTTP clients, guarded clients, proxies and test fakes implement it, so
+/// models and tools never own an HTTP stack.
 #[async_trait]
 pub trait Transport: Send + Sync {
+    /// Sends `req` and returns the reply for any status the server sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`HttpError`] when the request was refused, failed in
+    /// transport or broke a limit; [`HttpError::kind`] tells which.
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
 }
 
 /// Kind of a failed transport call.
+///
 /// `Invalid` is a malformed request, `Blocked` a refused address or scheme,
-/// `Rejected` a reply that broke a request rule, such as one past a reply
-/// cap, `Timeout` a time limit.
+/// `Network` a failed connection or read, `Rejected` a reply that broke a
+/// request rule, such as one past a reply cap, `Timeout` a time limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpErrorKind {
     Invalid,
@@ -175,7 +206,8 @@ pub enum HttpErrorKind {
 }
 
 /// A failed transport call: its kind and a message without secrets.
-/// Converts into `ProviderError` here and into tool errors in the tools
+///
+/// Converts into [`ProviderError`] here and into tool errors in the tools
 /// crate, keeping the message. Displays as the message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -186,8 +218,8 @@ pub struct HttpError {
 
 impl HttpError {
     /// Builds an error of `kind` with `message`.
+    ///
     /// The message must not hold secrets; it is shown and logged.
-    /// Returns the error.
     pub fn new(kind: HttpErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -210,8 +242,13 @@ impl From<HttpError> for ProviderError {
 }
 
 /// Reads `body` into memory, keeping at most `limit` bytes.
+///
 /// Returns the bytes and `true` when more bytes arrived than were kept;
-/// reading stops at the first byte past the limit.
+/// reading stops at the first chunk past the limit.
+///
+/// # Errors
+///
+/// Returns the [`HttpError`] of the first chunk that fails to read.
 pub async fn read_limited(body: &mut dyn Body, limit: usize) -> Result<(Vec<u8>, bool), HttpError> {
     let mut out = Vec::new();
     while let Some(chunk) = body.chunk().await? {
@@ -226,9 +263,18 @@ pub async fn read_limited(body: &mut dyn Body, limit: usize) -> Result<(Vec<u8>,
     Ok((out, false))
 }
 
-/// Reduces a `Content-Type` header value to its media type: the part
-/// before any `;`, trimmed and in lower case, so `Text/HTML; charset=utf-8`
-/// becomes `text/html`. Returns an empty string for an empty value.
+/// Reduces a `Content-Type` header value to its media type.
+///
+/// The media type is the part before any `;`, trimmed and in lower case.
+/// Returns an empty string for an empty value.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::http::media_type;
+///
+/// assert_eq!(media_type("Text/HTML; charset=utf-8"), "text/html");
+/// ```
 pub fn media_type(value: &str) -> String {
     value
         .split(';')
