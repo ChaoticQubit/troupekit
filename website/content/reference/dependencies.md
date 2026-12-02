@@ -44,7 +44,7 @@ Linux x86_64. "Default" is a default build of `troupekit`, "all" is `troupekit` 
 | `async-trait` | 14 crates | always | 1 | 0 | 5 / 5 | Async methods on trait objects; compile time only. |
 | `tokio` | 13 crates | always | 0 | 0 | 11 / 11 | The async runtime: tasks, timers, sockets. |
 | `toml` | 6 crates | always | 6 | 6 | 7 / 7 | Reads personas, workflows and catalogs. |
-| `futures-util` | agent, graph, host | always | 0 | 0 | 5 / 6 | `join_all` and `BoxFuture`; replacement planned. |
+| `futures-util` | agent, graph, host | always | 0 | 0 | 5 / 6 | `join_all`, `BoxFuture`, `FutureExt`; replacement planned. |
 | `url` | `troupekit-tools` | always | 0 | 0 | 33 / 33 | Parses URLs and hosts for the HTTP and search tools. |
 | `percent-encoding` | `troupekit-tools` | always | 0 | 0 | 1 / 1 | One encode call; replacement planned. |
 | `reqwest` | providers, tools | `reqwest` (default) | 46 | 22 | 97 / 99 | The HTTP client for hosted models and HTTP tools. |
@@ -75,11 +75,11 @@ Derives serialization for config, records, events and tool arguments in the agen
 
 ### serde_json
 
-Parses and writes JSON: provider requests and replies, tool arguments that come from the model, stored records. Model output and HTTP bodies come from outside, so the JSON parser sits on a trust boundary; a parser of our own would need the same recursion limit and number handling that serde_json already has. It adds 3 crates.
+Parses and writes JSON: provider requests and replies, tool arguments that come from the model, stored records. Used by the agent, context, core, ffi-core, graph, host, kit, local, providers, store-conformance, store-postgres, store-sqlite and tools crates. Model output and HTTP bodies come from outside, so the JSON parser sits on a trust boundary; a parser of our own would need the same recursion limit and number handling that serde_json already has. It adds 3 crates.
 
 ### thiserror
 
-Derives `Display` and `Error` for the error enums of 11 crates. It is a proc macro, so it adds no code to the compiled program. Hand-written impls would replace it; the cost of keeping it is 2 crates, and the proc-macro helpers it uses are shared with the other derives.
+Derives `Display` and `Error` for the error enums of the agent, context, core, ffi-core, graph, host, index, kit, local, providers and tools crates. It is a small library plus the `thiserror-impl` proc macro; the derive writes the same impls a person would write by hand. Hand-written impls would replace it; the cost of keeping it is 2 crates, and the proc-macro helpers it uses are shared with the other derives.
 
 ### getrandom
 
@@ -87,19 +87,19 @@ Derives `Display` and `Error` for the error enums of 11 crates. It is a proc mac
 
 ### async-trait
 
-Lets traits such as stores, providers, tools and `Transport` have async methods and still be used as `dyn` trait objects. Async functions in traits are part of the language since Rust 1.75, but such traits cannot be used as trait objects, and troupekit relies on trait objects to let users plug in their own stores and providers. It is a proc macro and adds 1 crate.
+Lets traits such as stores, providers, tools and `Transport` have async methods and still be used as `dyn` trait objects. Async functions in traits are part of the language since Rust 1.75, but such traits cannot be used as trait objects, and troupekit relies on trait objects to let users plug in their own stores and providers. Used by the agent, context, core, ffi-core, graph, host, kit, local, providers, store-conformance, store-postgres, store-shard, store-sqlite and tools crates. It is a proc macro and adds 1 crate.
 
 ### tokio
 
-The async runtime: tasks, timers, sockets and the sync primitives that runs, budgets and stores use. Writing a runtime is out of scope. It adds 0 crates in a default build because the HTTP stack under `reqwest` depends on it as well.
+The async runtime: tasks, timers, sockets and the sync primitives that runs, budgets and stores use, in the agent, cli, context, core, ffi-core, host, kit, local, providers, store-conformance, store-postgres, store-sqlite and tools crates. A runtime of our own would mean writing a task scheduler, timers and non-blocking sockets for every supported OS, where bugs show up as hangs and lost wakeups; tokio is also what users of troupekit already run, so their code and troupekit share one runtime. It adds 0 crates in a default build because the HTTP stack under `reqwest` depends on it as well.
 
 ### toml
 
-Reads persona and workflow files, the provider and search catalogs, and declarative tool configs. TOML is the format troupekit's config is written in, and these files are user input, so the parser has to be exact. It adds 6 crates.
+Reads persona and workflow files, the provider and search catalogs, and declarative tool configs, in the agent, graph, kit, local, providers and tools crates. TOML is the format troupekit's config is written in, and these files are user input, so the parser has to be exact. It adds 6 crates.
 
 ### futures-util
 
-Used for `join_all` and `BoxFuture` in the agent, graph and host crates. It adds 0 crates today because `reqwest`'s HTTP stack depends on it too. Issue #190 replaces it with a small helper of our own.
+Used for `join_all` and `BoxFuture` in the agent, graph and host crates, and for `FutureExt::now_or_never` in one unit test in `crates/troupekit-graph/src/testing.rs`. It adds 0 crates today because `reqwest`'s HTTP stack depends on it too. Issue #190 replaces it with a small helper of our own.
 
 ### url
 
@@ -117,7 +117,7 @@ The TLS crypto provider is aws-lc-rs, which offers the hybrid post-quantum key e
 
 ### rusqlite
 
-The SQLite store behind durable runs, the usage ledger, memory and vector search. The `bundled` feature compiles SQLite from its C source, so no system SQLite is needed. It adds 7 crates; the `sqlcipher` and `sqlcipher-system` features add the SQLCipher source and, for `sqlcipher`, the OpenSSL source.
+The SQLite store behind durable runs, the usage ledger, memory and vector search. The `bundled` feature compiles SQLite from its C source, so no system SQLite is needed. SQLite itself is C code that troupekit could not replace; the alternative to `rusqlite` is hand-written `unsafe` bindings to the SQLite C API, where a mistake in lifetimes or error codes corrupts memory or data. It adds 7 crates; the `sqlcipher` and `sqlcipher-system` features add the SQLCipher source and, for `sqlcipher`, the OpenSSL source.
 
 ### tokio-postgres, tokio-postgres-rustls, deadpool-postgres
 
@@ -133,11 +133,11 @@ The Postgres store splits text into keywords the same way the SQLite store's `un
 
 ### uniffi
 
-Generates the Swift and Kotlin bindings from `troupekit-ffi`. It is only in that crate; `troupekit` users never build it. The `bindgen` feature adds the generator's command line, which raises the crates it adds from 19 to 51.
+Generates the Swift and Kotlin bindings from `troupekit-ffi`. Without it, troupekit would hand-write a C API plus matching Swift and Kotlin wrappers, and keep the memory and error rules of all three in step by hand for every exported type. It is only in that crate; `troupekit` users never build it. The `bindgen` feature adds the generator's command line, which raises the crates it adds from 19 to 51.
 
 ### pyo3
 
-The Python binding in `troupekit-py`. It is only in that crate and adds 7 crates.
+The Python binding in `troupekit-py`. Without it, troupekit would write against the CPython C API by hand, including reference counting and the global interpreter lock, where a mistake crashes the Python process. It is only in that crate and adds 7 crates.
 
 ## Tests and tooling
 
