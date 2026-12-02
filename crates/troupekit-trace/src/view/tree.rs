@@ -16,25 +16,37 @@ const FIELD_BYTES: u64 = 48;
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum FieldValue {
+    /// A string, cut to 16 KiB.
     Str(String),
+    /// An integer that fits `i64` but not `u64`.
     Int(i64),
+    /// An integer that fits `u64`.
     UInt(u64),
+    /// Any other number: one with a fraction or exponent, or an integer
+    /// outside both integer ranges.
     Float(f64),
+    /// A boolean.
     Bool(bool),
+    /// A JSON `null`, as the writer gives a float that is not finite.
     Null,
+    /// Withheld content; holds its byte count.
     Withheld(u64),
+    /// An array or another object.
     Other,
 }
 
 /// Whether a node is a span with a duration or a point event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
+    /// A span, from a `start` record and its `end` record.
     Span,
+    /// A point event, from an `event` record.
     Event,
 }
 
-/// One span or event of a `SpanTree`, with its children in start order.
-/// Input: built by `read_jsonl`. Output: getters only.
+/// One span or event of a [`SpanTree`], with its children in start order.
+///
+/// Built by [`read_jsonl`](super::read_jsonl); read it through the getters.
 #[derive(Clone, Debug)]
 pub struct Node {
     kind: NodeKind,
@@ -52,27 +64,27 @@ pub struct Node {
 }
 
 impl Node {
-    /// Returns span or event. Input: none.
+    /// Returns whether this node is a span or an event.
     pub fn kind(&self) -> NodeKind {
         self.kind
     }
 
-    /// Returns the category. Input: none.
+    /// Returns the category.
     pub fn category(&self) -> Trace {
         self.category
     }
 
-    /// Returns the span or event name. Input: none.
+    /// Returns the span or event name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Returns the span id, 0 for an event. Input: none.
+    /// Returns the span id, 0 for an event.
     pub fn span_id(&self) -> u64 {
         self.span
     }
 
-    /// Returns the parent span id, 0 at the root. Input: none.
+    /// Returns the parent span id, 0 at the root.
     pub fn parent_id(&self) -> u64 {
         self.parent
     }
@@ -97,17 +109,17 @@ impl Node {
         self.ok
     }
 
-    /// Returns the error text of a failed span. Input: none.
+    /// Returns the error text of a failed span.
     pub fn err(&self) -> Option<&str> {
         self.err.as_deref()
     }
 
-    /// Returns the start fields followed by the end fields. Input: none.
+    /// Returns the start fields followed by the end fields.
     pub fn fields(&self) -> &[(String, FieldValue)] {
         &self.fields
     }
 
-    /// Returns the last value written under `key`. Input: the key.
+    /// Returns the last value written under `key`.
     pub fn field(&self, key: &str) -> Option<&FieldValue> {
         self.fields
             .iter()
@@ -116,7 +128,7 @@ impl Node {
             .map(|(_, v)| v)
     }
 
-    /// Returns the indexes of the children, in start order. Input: none.
+    /// Returns the indexes of the children, in start order.
     pub fn children(&self) -> &[usize] {
         &self.children
     }
@@ -128,8 +140,10 @@ impl Node {
 }
 
 /// Every span and event of a trace file as a tree, plus counters for
-/// every line or limit the reader refused. Input: built by `read_jsonl`.
-/// Output: roots, nodes by index, per-category counts and the time range.
+/// every line or limit the reader refused.
+///
+/// Built by [`read_jsonl`](super::read_jsonl). It gives the roots, nodes by
+/// index, per-category counts and the time range.
 #[derive(Clone, Debug, Default)]
 pub struct SpanTree {
     name: Option<String>,
@@ -154,7 +168,7 @@ pub struct SpanTree {
 }
 
 impl SpanTree {
-    /// Returns the trace name from the header. Input: none.
+    /// Returns the trace name from the header.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
@@ -169,13 +183,17 @@ impl SpanTree {
         &self.roots
     }
 
-    /// Returns the node at `index`, from `roots` or `Node::children`.
-    /// Input: an index this tree gave out. Panics on any other index.
+    /// Returns the node at `index`, from [`SpanTree::roots`] or
+    /// [`Node::children`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when `index` is not an index this tree gave out.
     pub fn node(&self, index: usize) -> &Node {
         &self.nodes[index]
     }
 
-    /// Returns every node in file order. Input: none.
+    /// Returns every node in file order.
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }
@@ -190,7 +208,7 @@ impl SpanTree {
         self.range_us
     }
 
-    /// Returns how many lines were not valid records. Input: none.
+    /// Returns how many lines were not valid records.
     pub fn bad_lines(&self) -> u64 {
         self.bad_lines
     }
@@ -211,14 +229,14 @@ impl SpanTree {
     }
 
     /// Returns whether reading stopped at the memory budget
-    /// (`ViewLimits::with_bytes_max`). Input: none.
+    /// ([`ViewLimits::with_bytes_max`](super::ViewLimits::with_bytes_max)).
     pub fn bytes_limit_hit(&self) -> bool {
         self.bytes_limit_hit
     }
 
     /// Returns how many fields past 32 per record were dropped, and how
     /// many names, error texts and string values were cut to the writer's
-    /// limits (64 bytes for keys, 16 KiB for text). Input: none.
+    /// limits (64 bytes for keys, 16 KiB for text).
     pub fn dropped_and_cut(&self) -> (u64, u64) {
         (self.dropped_fields, self.cut_values)
     }
@@ -229,12 +247,12 @@ impl SpanTree {
         self.sessions
     }
 
-    /// Returns how many end records matched no start. Input: none.
+    /// Returns how many end records matched no start.
     pub fn unmatched_ends(&self) -> u64 {
         self.unmatched_ends
     }
 
-    /// Returns how many spans never ended. Input: none.
+    /// Returns how many spans never ended.
     pub fn open_spans(&self) -> u64 {
         self.nodes.iter().filter(|n| n.is_open()).count() as u64
     }
@@ -353,7 +371,7 @@ impl SpanTree {
     }
 
     /// Copies `text` cut to `bytes_max` at a char boundary, counting the
-    /// cut and the bytes kept. Input: the text and the limit. Output: the copy.
+    /// cut and the bytes kept.
     fn cut(&mut self, text: &str, bytes_max: usize) -> String {
         let kept = cut_to(text, bytes_max);
         if kept.len() < text.len() {
@@ -365,7 +383,6 @@ impl SpanTree {
 
     /// Returns at most 32 fields of `rec`, keys and string values cut to the
     /// writer's limits, counting what was dropped or cut.
-    /// Input: the record. Output: the fields to keep.
     fn fields(&mut self, rec: &Record<'_>) -> Vec<(String, FieldValue)> {
         let Some(Json::Obj(raw)) = rec.get("fields") else {
             return Vec::new();

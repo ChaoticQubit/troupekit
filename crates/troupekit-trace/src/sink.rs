@@ -16,8 +16,10 @@ const FLUSH_EVERY_DEFAULT: u32 = 64;
 const PATH_NAME_BYTES_MAX: usize = 64;
 
 /// A destination for finished trace record lines.
-/// Input: one JSON line per call, without a trailing newline.
-/// A sink never returns an error and never panics through the caller.
+///
+/// Each call to [`TraceSink::write`] gets one JSON line without a trailing
+/// newline. A sink never returns an error and never panics through the
+/// caller. [`JsonlSink`], [`MemorySink`] and [`CallbackSink`] implement it.
 pub trait TraceSink: Send + Sync {
     /// Takes one record line. Errors are counted by the sink, not returned.
     fn write(&self, line: &str);
@@ -31,10 +33,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Settings for `JsonlSink`. Defaults: refuse an existing file, stop at
-/// 256 MiB with one `truncated` record inside the limit, flush every 64
-/// records.
-/// Input: `with_*` setters. Output: passed to `JsonlSink::with_options`.
+/// Settings for [`JsonlSink::with_options`].
+///
+/// Defaults: refuse an existing file, stop at 256 MiB with one `truncated`
+/// record inside the limit, flush every 64 records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct JsonlOptions {
@@ -59,7 +61,6 @@ impl JsonlOptions {
     /// it is made private (mode 0600 on Unix) before the first write.
     /// A file already at or over the byte limit opens stopped: nothing more
     /// is written to it.
-    /// Input: the flag. Output: the options.
     pub fn with_append(mut self, append: bool) -> JsonlOptions {
         self.append = append;
         self
@@ -67,14 +68,12 @@ impl JsonlOptions {
 
     /// Sets the byte limit of the file, the `truncated` record included.
     /// A limit too small for that record ends the file without it.
-    /// Input: bytes. Output: the options.
     pub fn with_max_bytes(mut self, max_bytes: u64) -> JsonlOptions {
         self.max_bytes = max_bytes;
         self
     }
 
-    /// Flushes after this many records, at least 1. Input: the count.
-    /// Output: the options.
+    /// Flushes after this many records; 0 counts as 1.
     pub fn with_flush_every(mut self, flush_every: u32) -> JsonlOptions {
         self.flush_every = flush_every.max(1);
         self
@@ -89,9 +88,21 @@ struct JsonlState {
 }
 
 /// Writes record lines to a private JSON lines file.
+///
 /// The file is created with mode 0600 and missing folders with 0700 on
 /// Unix. I/O errors are counted, never returned to the traced run; a
 /// failed record write stops the sink, since its bytes on disk are unknown.
+///
+/// # Examples
+///
+/// ```no_run
+/// use troupekit_trace::{JsonlOptions, JsonlSink};
+///
+/// let options = JsonlOptions::default().with_max_bytes(16 * 1024 * 1024);
+/// let sink = JsonlSink::with_options("traces/run.jsonl", options)?;
+/// assert_eq!(sink.errors(), 0);
+/// # Ok::<(), std::io::Error>(())
+/// ```
 pub struct JsonlSink {
     state: Mutex<JsonlState>,
     options: JsonlOptions,
@@ -101,13 +112,27 @@ pub struct JsonlSink {
 
 impl JsonlSink {
     /// Creates `path` with the default options; an existing file is refused.
-    /// Input: the file path. Output: the sink or the I/O error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when `path` already exists
+    /// ([`io::ErrorKind::AlreadyExists`]) or when its folders or the file
+    /// cannot be created.
     pub fn create(path: impl AsRef<Path>) -> io::Result<JsonlSink> {
         JsonlSink::with_options(path, JsonlOptions::default())
     }
 
-    /// Creates or, with `with_append(true)`, opens `path` for appending.
-    /// Input: the file path and options. Output: the sink or the I/O error.
+    /// Creates `path`, or with [`JsonlOptions::with_append`] set, opens it
+    /// for appending.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the missing folders or the file cannot be
+    /// created or opened. Without append, an existing file fails with
+    /// [`io::ErrorKind::AlreadyExists`]. With append, a symlink fails with
+    /// [`io::ErrorKind::InvalidInput`], a non-empty file that does not start
+    /// with a trace header line fails with [`io::ErrorKind::InvalidData`],
+    /// and making the file private or ending its last line can fail too.
     pub fn with_options(path: impl AsRef<Path>, options: JsonlOptions) -> io::Result<JsonlSink> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -129,18 +154,17 @@ impl JsonlSink {
         })
     }
 
-    /// Returns the file path. Input: none. Output: the path.
+    /// Returns the file path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Returns the number of I/O errors so far. Input: none. Output: the count.
+    /// Returns the number of I/O errors so far.
     pub fn errors(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
     }
 
     /// Returns the bytes in the file, buffered lines included.
-    /// Input: none. Output: the count.
     pub fn bytes_written(&self) -> u64 {
         locked(&self.state).written
     }
@@ -244,7 +268,7 @@ fn open_private(path: &Path, append: bool) -> io::Result<File> {
 /// Checks a file opened for appending before the first write: an existing
 /// file must start with a trace header line and is made private, and a
 /// last line without its newline gets one, so no new record joins it.
-/// Input: the open file. Output: its length after the fix, or the reason.
+/// Returns the file length after the fix.
 fn prepare_existing(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
     if len == 0 {
@@ -286,8 +310,10 @@ fn make_private(_file: &File) -> io::Result<()> {
 
 /// Keeps the newest record lines in memory, dropping the oldest past its
 /// capacity (default 100 000 lines) or its byte limit (default 64 MiB),
-/// and counting what it dropped. Input: lines. Output: `lines()` copies
-/// and `dropped()`.
+/// and counting what it dropped.
+///
+/// Read the lines back with [`MemorySink::lines`] and the count with
+/// [`MemorySink::dropped`].
 pub struct MemorySink {
     lines: Mutex<MemoryLines>,
     capacity: usize,
@@ -307,8 +333,7 @@ impl Default for MemorySink {
 }
 
 impl MemorySink {
-    /// Returns an empty sink holding at most `capacity` lines, at least 1.
-    /// Input: the capacity. Output: the sink.
+    /// Returns an empty sink holding at most `capacity` lines; 0 counts as 1.
     pub fn new(capacity: usize) -> MemorySink {
         let capacity = capacity.max(1);
         MemorySink {
@@ -322,29 +347,29 @@ impl MemorySink {
         }
     }
 
-    /// Sets the byte limit of the kept lines, at least 1. A line longer
-    /// than the limit is dropped and counted. Input: bytes. Output: the sink.
+    /// Sets the byte limit of the kept lines; 0 counts as 1. A line longer
+    /// than the limit is dropped and counted.
     pub fn with_max_bytes(mut self, max_bytes: usize) -> MemorySink {
         self.max_bytes = max_bytes.max(1);
         self
     }
 
-    /// Returns a copy of the kept lines, oldest first. Input: none.
+    /// Returns a copy of the kept lines, oldest first.
     pub fn lines(&self) -> Vec<String> {
         locked(&self.lines).lines.iter().cloned().collect()
     }
 
-    /// Returns how many lines were dropped. Input: none. Output: the count.
+    /// Returns how many lines were dropped.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Returns the line capacity. Input: none. Output: the capacity.
+    /// Returns the line capacity.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Returns the byte limit. Input: none. Output: the limit.
+    /// Returns the byte limit.
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
@@ -376,7 +401,6 @@ type Callback = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Hands every record line to a callback. A panic in the callback is
 /// caught, counted and disables the sink, so it never fails the run.
-/// Input: lines. Output: calls to the callback.
 pub struct CallbackSink {
     callback: Callback,
     disabled: AtomicBool,
@@ -385,7 +409,6 @@ pub struct CallbackSink {
 
 impl CallbackSink {
     /// Returns a sink that calls `callback` with each line.
-    /// Input: the callback. Output: the sink.
     pub fn new(callback: impl Fn(&str) + Send + Sync + 'static) -> CallbackSink {
         CallbackSink {
             callback: Box::new(callback),
@@ -394,12 +417,12 @@ impl CallbackSink {
         }
     }
 
-    /// Returns how many times the callback panicked. Input: none.
+    /// Returns how many times the callback panicked.
     pub fn panics(&self) -> u64 {
         self.panics.load(Ordering::Relaxed)
     }
 
-    /// Returns whether a panic disabled the sink. Input: none.
+    /// Returns whether a panic disabled the sink.
     pub fn is_disabled(&self) -> bool {
         self.disabled.load(Ordering::Relaxed)
     }
