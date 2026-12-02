@@ -474,11 +474,11 @@ impl Agent {
         self
     }
 
-    /// Sets how long this agent's lease on a run's job lasts, in ms, on
-    /// storage with a job queue; it is renewed every third of `lease_ms`
-    /// while the agent steps the run. A process killed mid-run holds the
-    /// run until the lease ends, so `resume` waits until then. Defaults to
-    /// 300_000. Panics when `lease_ms` is not positive.
+    /// Sets this agent's lease on a run's job, in ms, on storage with a job
+    /// queue, renewed every third of it while the run steps; default 30_000,
+    /// panics when not positive. A process killed mid-run holds the run
+    /// until the lease ends and `resume` is refused until then; a faster
+    /// takeover of a crashed holder is not in this release.
     pub fn lease_ms(mut self, lease_ms: i64) -> Self {
         assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;

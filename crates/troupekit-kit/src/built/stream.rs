@@ -409,7 +409,7 @@ pub(crate) async fn held_elsewhere(owner: &str, queue: &dyn JobQueue, run_id: Ru
         }
         Ok(None) => format!(
             "run {run_id} is held by another worker until its holder's lease ends \
-             ({} s by default); wait and retry",
+             ({} s by default, 300 s for a host worker); wait and retry",
             crate::graph::DEFAULT_LEASE_MS / 1_000
         ),
         Err(e) => return KitError::in_run(run_id, e.into()),

@@ -39,8 +39,9 @@ pub(crate) const MAX_NODES: usize = 64;
 const MAX_GRAPH_RETRIES: u32 = 50;
 const DEFAULT_GRAPH_RETRIES: u32 = 3;
 
-/// How long a graph's lease on a run's job lasts by default, in ms.
-pub(crate) const DEFAULT_LEASE_MS: i64 = 300_000;
+/// How long a kit graph's or agent's lease on a run's job lasts by
+/// default, in ms; a host worker's lasts 300_000.
+pub(crate) const DEFAULT_LEASE_MS: i64 = 30_000;
 const RETRY_WAIT_CHUNK_MS: i64 = 300_000;
 pub(crate) const INPUT: &str = "input";
 pub(crate) const END: &str = "end";
@@ -139,11 +140,11 @@ impl Graph {
         self
     }
 
-    /// Sets how long this graph's lease on a run's job lasts, in ms, on
-    /// storage with a job queue; it is renewed every third of `lease_ms`
-    /// while the graph holds the run. A process killed while holding a run
-    /// holds it until the lease ends, and other calls wait until then.
-    /// Defaults to 300_000. Panics when `lease_ms` is not positive.
+    /// Sets this graph's lease on a run's job, in ms, on storage with a job
+    /// queue, renewed every third of it while it holds the run; default
+    /// 30_000, panics when not positive. A process killed holding a run holds
+    /// it until the lease ends and other calls are refused until then; a
+    /// faster takeover of a crashed holder is not in this release.
     pub fn lease_ms(mut self, lease_ms: i64) -> Self {
         assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;
