@@ -819,16 +819,20 @@ impl AgentRun {
     /// caller could not take them over, such as when the member checkpoint
     /// failed to save, and lists again the handed ids it passed on. A hold
     /// it marked handed stays marked: never released here, it ends per
-    /// key on record or expires. Output: none.
-    pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>) {
+    /// key on record or expires. `kept` says `hand_over_owed` kept the
+    /// entries with a hold id in `handed_out`. Output: none.
+    pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>, kept: bool) {
         for (k, u, h) in &owed {
             let Some(id) = h else { continue };
             let at = self
                 .handed_out
                 .iter()
                 .rposition(|h| h.key == *k && h.usage == *u && h.hold == *id);
-            if let Some(at) = at {
-                self.handed_out.remove(at);
+            match at {
+                Some(at) => {
+                    self.handed_out.remove(at);
+                }
+                None => assert!(!kept, "hand_over_owed kept every entry with an id"),
             }
         }
         self.align_owed_at();

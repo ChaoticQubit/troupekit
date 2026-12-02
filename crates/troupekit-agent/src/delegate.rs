@@ -503,7 +503,7 @@ impl AgentTool {
         let keys: Vec<String> = owed.iter().map(|(k, _, _)| k.clone()).collect();
         if let Some(store) = &self.settings.store {
             if store.save(run.checkpoint()).await.is_err() {
-                run.take_back_owed(owed);
+                run.take_back_owed(owed, kept_at.is_some());
                 let room = run.hand_room(&keys);
                 let recorded: Vec<String> =
                     shared.into_iter().filter(|k| !keys.contains(k)).collect();
