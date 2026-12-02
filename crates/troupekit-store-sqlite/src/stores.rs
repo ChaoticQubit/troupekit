@@ -494,17 +494,13 @@ fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// How long a record-once op is kept at least: 30 days, so a record
-/// retried from a restored checkpoint within that time still finds it.
-const OP_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
-
 /// Deletes the record-once ops older than `horizon_ms` before `now_ms`, in
 /// the caller's transaction, so a repeated record within the horizon still
 /// finds its op. Output: `Ok` or the database error.
 fn drop_old_ops(tx: &Transaction<'_>, now_ms: i64, horizon_ms: i64) -> Result<(), CoreError> {
     assert!(
-        horizon_ms >= OP_RETENTION_MS,
-        "ops outlive the op retention"
+        horizon_ms >= HOLD_RETENTION_MS,
+        "ops outlive the hold retention"
     );
     let cutoff = now_ms.saturating_sub(horizon_ms);
     assert!(cutoff <= now_ms);
@@ -538,7 +534,7 @@ impl UsageLedger for SqliteStore {
         troupekit_core::store::check_record_op(op)?;
         let (key, op) = (key.to_string(), op.to_string());
         let clock = std::sync::Arc::clone(&self.inner.clock);
-        let horizon_ms = OP_RETENTION_MS.max(self.inner.hold_ms);
+        let horizon_ms = HOLD_RETENTION_MS.max(self.inner.hold_ms);
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let now_ms = clock.now_ms();
