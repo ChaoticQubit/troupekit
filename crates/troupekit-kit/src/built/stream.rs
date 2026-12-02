@@ -266,17 +266,16 @@ fn spawn_scoped<T: Send + 'static>(
     }
 }
 
-/// Runs `work` under `claim` and `held`: with a lease, on a task of its
-/// own that is never aborted, then ends the lease once `work` ended, a
-/// panic included, before the claim drops. Output: `work`'s result, or
-/// the lease's end error after a `work` that succeeded.
-pub(crate) async fn under<T: Send + 'static>(
-    claim: Claim,
+/// Runs `work` while `held`, run `run_id`'s lease if any, is kept: on a
+/// task of its own that is never aborted, then ends the lease once `work`
+/// ended, a panic included. Called inside `detached`, so the lease ends
+/// also after the caller drops. Output: `work`'s result, or the lease's
+/// end error after a `work` that succeeded.
+pub(crate) async fn leased<T: Send + 'static>(
+    run_id: RunId,
     held: Option<Held>,
     work: impl std::future::Future<Output = Result<T, KitError>> + Send + 'static,
 ) -> Result<T, KitError> {
-    let run_id = claim.run_id;
-    let _claim = claim;
     let Some(held) = held else {
         return work.await;
     };
@@ -296,12 +295,10 @@ pub(crate) async fn under<T: Send + 'static>(
 /// Runs `work` on its own task and waits for it. Dropping the returned
 /// future sets `work`'s stop flag instead of dropping `work`, so a model
 /// call in flight finishes and is billed before the run ends Cancelled.
-/// The task holds `claim` and `held` until `work` ends, also after the
-/// caller drops. Input: the run's claim, its lease if any, and the work
-/// given its flag. Output: its result.
+/// The task holds `claim` until `work` ends, also after the caller drops.
+/// Input: the run's claim and the work given its flag. Output: its result.
 pub(crate) async fn detached<T, F>(
     claim: Claim,
-    held: Option<Held>,
     work: impl FnOnce(Cancel) -> F,
 ) -> Result<T, KitError>
 where
@@ -310,8 +307,11 @@ where
 {
     let run_id = claim.run_id;
     let cancel = Cancel::default();
-    let work = under(claim, held, work(cancel.clone()));
-    let task = spawn_scoped(work);
+    let work = work(cancel.clone());
+    let task = spawn_scoped(async move {
+        let _claim = claim;
+        work.await
+    });
     let _cancel = CancelOnDrop(&cancel);
     match task.await {
         Ok(result) => result,

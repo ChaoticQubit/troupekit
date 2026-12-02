@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Claim, Discard, Held};
+use crate::built::{detached, leased, Cancel, Claim, Discard, Held};
 use crate::error::KitError;
 use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
 use crate::laws::Laws;
@@ -1100,13 +1100,16 @@ impl BuiltGraph {
         .await?;
         let claim = Claim::wait(run.run_id()).await;
         let busy = self.busy(run.run_id())?;
-        let held = self.hold(run.run_id()).await?;
-        let keeper = held.as_ref().map(Held::keeper);
         let graph = self.clone();
-        detached(claim, held, move |stop| async move {
-            let mut run = run;
-            graph
-                .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+        detached(claim, move |stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run.run_id(), move |keeper| async move {
+                    let mut run = run;
+                    graph
+                        .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+                        .await
+                })
                 .await
         })
         .await
@@ -1126,13 +1129,16 @@ impl BuiltGraph {
     async fn resume_untraced(&self, run_id: RunId) -> Result<Value, KitError> {
         let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
-        let held = self.hold(run_id).await?;
-        let keeper = held.as_ref().map(Held::keeper);
         let graph = self.clone();
-        let report = detached(claim, held, move |stop| async move {
-            let mut run = graph.load(run_id).await?;
-            graph
-                .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+        let report = detached(claim, move |stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    let mut run = graph.load(run_id).await?;
+                    graph
+                        .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+                        .await
+                })
                 .await
         })
         .await?;
@@ -1160,16 +1166,19 @@ impl BuiltGraph {
     ) -> Result<Value, KitError> {
         let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
-        let held = self.hold(run_id).await?;
-        let keeper = held.as_ref().map(Held::keeper);
         let node = node.to_string();
         let graph = self.clone();
-        let report = detached(claim, held, move |stop| async move {
-            let mut run = graph.load(run_id).await?;
-            run.resume(&node, value)?;
-            graph.keep_held(&run, keeper.as_ref()).await?;
-            graph
-                .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+        let report = detached(claim, move |stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    let mut run = graph.load(run_id).await?;
+                    run.resume(&node, value)?;
+                    graph.keep_held(&run, keeper.as_ref()).await?;
+                    graph
+                        .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
+                        .await
+                })
                 .await
         })
         .await?;
@@ -1241,6 +1250,24 @@ impl BuiltGraph {
                 format!("run {run_id} is held by another worker; wait for it or cancel it first"),
             )
         })
+    }
+
+    /// Leases run `run_id` as `hold` does and runs `work`, given the
+    /// lease's keeper, under `leased`. Called inside `detached`, so the
+    /// lease is taken and ended on the detached task even after the caller
+    /// drops. Output: `work`'s result, or the lease error.
+    pub(crate) async fn with_lease<T, F>(
+        &self,
+        run_id: RunId,
+        work: impl FnOnce(Option<LeaseKeeper>) -> F,
+    ) -> Result<T, KitError>
+    where
+        F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let held = self.hold(run_id).await?;
+        let keeper = held.as_ref().map(Held::keeper);
+        leased(run_id, held, work(keeper)).await
     }
 
     /// Leases run `run_id`'s job as `hold` does. Output: `Some` lease, or

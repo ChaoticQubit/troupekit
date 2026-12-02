@@ -98,7 +98,7 @@ impl BuiltAgent {
         }
         self.refuse_exhausted(&run)?;
         let agent = self.clone();
-        detached(claim, None, move |stop| async move {
+        detached(claim, move |stop| async move {
             agent.window(run, store, deadline, &stop).await
         })
         .await

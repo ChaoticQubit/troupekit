@@ -1,6 +1,6 @@
 use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
-    detached, under, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo, StreamSettings,
+    detached, leased, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo, StreamSettings,
     MAX_STEPS_PER_WINDOW,
 };
 use crate::error::KitError;
@@ -78,16 +78,19 @@ impl BuiltGraph {
             return Ok(Progress::Pending { run_id });
         };
         let busy = self.busy(run_id)?;
-        let Some(held) = self.try_hold(run_id).await? else {
-            return Ok(Progress::Pending { run_id });
-        };
-        let keeper = held.as_ref().map(Held::keeper);
         let graph = self.clone();
-        detached(claim, held, move |stop| async move {
-            let run = graph.load(run_id).await?;
-            graph
-                .window(run, store, deadline_ms, &stop, busy, keeper)
-                .await
+        detached(claim, move |stop| async move {
+            let Some(held) = graph.try_hold(run_id).await? else {
+                return Ok(Progress::Pending { run_id });
+            };
+            let keeper = held.as_ref().map(Held::keeper);
+            leased(run_id, held, async move {
+                let run = graph.load(run_id).await?;
+                graph
+                    .window(run, store, deadline_ms, &stop, busy, keeper)
+                    .await
+            })
+            .await
         })
         .await
     }
@@ -219,20 +222,19 @@ impl BuiltGraph {
         let run_id = run.run_id();
         let claim = Claim::wait(run_id).await;
         let busy = self.busy(run_id)?;
-        let held = self.hold(run_id).await?;
-        let keeper = held.as_ref().map(Held::keeper);
-        if let Err(e) = self.keep_held(&run, keeper.as_ref()).await {
-            if let Some(held) = held {
-                let _released = held.release().await;
-            }
-            return Err(e);
-        }
+        self.keep(&run).await?;
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = under(claim, held, async move {
-            graph.finish(&io, &mut run, &stop, busy, keeper).await
-        });
+        let task = async move {
+            let _claim = claim;
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
+                })
+                .await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

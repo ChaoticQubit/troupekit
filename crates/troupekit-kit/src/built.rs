@@ -24,7 +24,7 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{detached, under, Cancel, Claim, Held, Queue, StreamIo};
+pub(crate) use stream::{detached, leased, Cancel, Claim, Held, Queue, StreamIo};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -311,7 +311,7 @@ impl BuiltAgent {
         };
         let claim = Claim::wait(run.run_id()).await;
         let agent = self.clone();
-        detached(claim, None, move |stop| async move {
+        detached(claim, move |stop| async move {
             let mut run = run;
             agent
                 .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
@@ -367,7 +367,7 @@ impl BuiltAgent {
         run.tighten(&current);
         let agent = self.clone();
         let store = store.clone();
-        let outcome = detached(claim, None, move |stop| async move {
+        let outcome = detached(claim, move |stop| async move {
             let mut run = run;
             agent
                 .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)

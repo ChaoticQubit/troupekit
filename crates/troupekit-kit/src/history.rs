@@ -1,4 +1,4 @@
-use crate::built::Held;
+use crate::built::detached;
 use crate::error::KitError;
 use crate::graph::BuiltGraph;
 use serde_json::Value;
@@ -84,24 +84,22 @@ impl BuiltGraph {
         value: Value,
     ) -> Result<(), KitError> {
         let (busy, claim) = self.hold_for_edit(run_id)?;
-        let held = self.hold(run_id).await?;
-        let keeper = held.as_ref().map(Held::keeper);
-        let edited = async {
-            let mut run = self.load(run_id).await?;
-            let before = run.steps();
-            run.update_state(node, value, Some(node))?;
-            assert_eq!(run.steps(), before + 1, "an edit is one step");
-            self.keep_held(&run, keeper.as_ref()).await
-        }
-        .await;
-        let released = match held {
-            Some(held) => held.release().await,
-            None => Ok(()),
-        };
-        drop(busy);
-        drop(claim);
-        edited?;
-        released.map_err(|e| KitError::in_run(run_id, e.into()))
+        let node = node.to_string();
+        let graph = self.clone();
+        detached(claim, move |_stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    let _busy = busy;
+                    let mut run = graph.load(run_id).await?;
+                    let before = run.steps();
+                    run.update_state(&node, value, Some(&node))?;
+                    assert_eq!(run.steps(), before + 1, "an edit is one step");
+                    graph.keep_held(&run, keeper.as_ref()).await
+                })
+                .await
+        })
+        .await
     }
 
     /// Forks run `run_id` at the last checkpoint before node `node` first
