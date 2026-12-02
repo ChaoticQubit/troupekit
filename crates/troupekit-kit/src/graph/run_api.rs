@@ -124,16 +124,21 @@ impl BuiltGraph {
                 return Err(KitError::Cancelled { run_id });
             }
             let before = run.steps();
-            let outcome = run
-                .step_durable(&inner.io, store.as_ref())
-                .await
-                .map_err(|e| KitError::in_run(run_id, e.into()))?;
-            if run.steps() != before {
-                assert_eq!(run.steps(), before + 1);
-                self.keep_held(&run, keeper)
-                    .await
-                    .map_err(|e| KitError::in_run(run_id, e))?;
-            }
+            let stepped = match run.step_durable(&inner.io, store.as_ref()).await {
+                Ok(outcome) if run.steps() == before => Ok(outcome),
+                Ok(outcome) => {
+                    assert_eq!(run.steps(), before + 1);
+                    self.keep_held(&run, keeper).await.map(|()| outcome)
+                }
+                Err(e) => Err(e.into()),
+            };
+            let outcome = match stepped {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let e = super::settle_if_lost(&inner.io, &run, e).await;
+                    return Err(KitError::in_run(run_id, e));
+                }
+            };
             steps += 1;
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });

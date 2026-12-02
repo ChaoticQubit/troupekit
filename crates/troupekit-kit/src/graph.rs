@@ -20,11 +20,13 @@ use troupekit_agent::{
     SimpleIo, UsageLedger,
 };
 use troupekit_core::clock::Clock;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
 use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper};
+use troupekit_graph::settle::settle_lost;
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };
@@ -859,6 +861,24 @@ pub(crate) async fn keep_run(store: &dyn CheckpointStore, run: &GraphRun) -> Res
     Ok(())
 }
 
+/// Settles once what `run` owed when `e` says another holder took the run
+/// before its step was saved, as `settle_lost` does. Output: `LeaseLost`
+/// naming what the ledger did not record, or `e` unchanged otherwise.
+pub(crate) async fn settle_if_lost(io: &dyn GraphIo, run: &GraphRun, e: KitError) -> KitError {
+    let source = match e {
+        KitError::Store(c @ CoreError::Conflict { .. }) => c,
+        KitError::Graph(GraphError::Store(c @ CoreError::Conflict { .. })) => c,
+        other => return other,
+    };
+    let run_id = run.run_id();
+    let unsettled = settle_lost(run_id, io.agent().ledger(), run.owed_entries()).await;
+    KitError::LeaseLost {
+        run_id,
+        unsettled,
+        source,
+    }
+}
+
 #[async_trait]
 impl GraphIo for KitIo {
     fn agent(&self) -> &dyn AgentIo {
@@ -1336,13 +1356,15 @@ impl BuiltGraph {
                 return Err(KitError::Cancelled { run_id });
             }
             let before = run.steps();
-            let outcome = run
-                .step_durable(io, inner.store.as_ref())
-                .await
-                .map_err(|e| in_run(e.into()))?;
-            if run.steps() != before {
-                self.keep_held(run, keeper).await.map_err(in_run)?;
-            }
+            let stepped = match run.step_durable(io, inner.store.as_ref()).await {
+                Ok(outcome) if run.steps() == before => Ok(outcome),
+                Ok(outcome) => self.keep_held(run, keeper).await.map(|()| outcome),
+                Err(e) => Err(e.into()),
+            };
+            let outcome = match stepped {
+                Ok(outcome) => outcome,
+                Err(e) => return Err(in_run(settle_if_lost(io, run, e).await)),
+            };
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }

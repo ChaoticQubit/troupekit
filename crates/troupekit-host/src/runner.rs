@@ -9,6 +9,7 @@ use troupekit_agent::Limits;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper};
+use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
 use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 
@@ -268,7 +269,7 @@ impl Runner {
         };
         let outcome = match stepped {
             Ok(outcome) => outcome,
-            Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
+            Err(GraphError::Store(CoreError::Conflict { .. })) => return self.lost(&run).await,
             Err(GraphError::Store(e)) => {
                 let owing = (owed && run.owes()).then_some(&run);
                 return Err(self
@@ -280,11 +281,11 @@ impl Runner {
         let moved = run.steps() != before;
         if moved {
             if keeper.check().await.is_err() {
-                return Ok(Processed::Lost);
+                return self.lost(&run).await;
             }
             match self.save_run(&run).await {
                 Ok(()) => {}
-                Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
+                Err(CoreError::Conflict { .. }) => return self.lost(&run).await,
                 Err(e) => {
                     let owing = (owed && run.owes()).then_some(&run);
                     return Err(self
@@ -330,6 +331,21 @@ impl Runner {
 
     async fn store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
         self.step_failed(lease, e.into()).await
+    }
+
+    /// Settles once what `run` owed after another holder took the run
+    /// before its step was saved, as `settle_lost` does, leaving the job to
+    /// that holder. Output: `Lost`, or the store error naming each entry the
+    /// ledger did not record.
+    async fn lost(&self, run: &GraphRun) -> Result<Processed, HostError> {
+        let run_id = run.run_id();
+        let unsettled = settle_lost(run_id, self.io.agent().ledger(), run.owed_entries()).await;
+        if unsettled.is_empty() {
+            return Ok(Processed::Lost);
+        }
+        Err(HostError::Store(CoreError::Store(lost_text(
+            run_id, &unsettled,
+        ))))
     }
 
     /// Queues a store failure `e` of a step attempt. A non-backend error,

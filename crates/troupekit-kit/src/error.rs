@@ -56,6 +56,16 @@ pub enum KitError {
         attempts: u32,
         last_error: String,
     },
+    /// Run `run_id` lost its lease or save to another holder before its
+    /// step was saved, so the saved run is the other holder's. What it
+    /// owed was settled once in the ledger by hold or op; `unsettled`
+    /// names each entry the ledger refused or that had neither.
+    #[error("{}: {source}", troupekit_graph::settle::lost_text(*.run_id, .unsettled))]
+    LeaseLost {
+        run_id: RunId,
+        unsettled: Vec<troupekit_graph::settle::Unsettled>,
+        source: CoreError,
+    },
     #[error("run {run_id}: {source}")]
     InRun {
         run_id: RunId,
@@ -128,6 +138,7 @@ impl KitError {
             | KitError::Paused { run_id, .. }
             | KitError::Cancelled { run_id }
             | KitError::Retries { run_id, .. }
+            | KitError::LeaseLost { run_id, .. }
             | KitError::InRun { run_id, .. } => Some(*run_id),
             _ => None,
         }
