@@ -509,11 +509,11 @@ impl RoutedModel {
         owed.usage(key)
     }
 
-    /// Parks one remote reply's `usage` before any await, so a cancelled
-    /// call never drops it: with `held`'s store hold under the hold's day
-    /// key, else under today's key. Then writes the parked spend and
-    /// releases `held` under the admission lock, so an admission sees the
-    /// charge or the reservation. Reads count parked spend until written.
+    /// Parks `usage` before any await, so a cancelled call never drops it:
+    /// with `held`'s store hold under its day key, else, or when that hold
+    /// id is already parked, under today's key. Then writes it and releases
+    /// `held` under the admission lock, so an admission sees the charge or
+    /// the reservation. Reads count parked spend until written.
     async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
         {
             let mut owed = self
@@ -522,11 +522,10 @@ impl RoutedModel {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             match held.stored.take() {
-                Some((id, key)) => {
-                    assert!(owed.held.iter().all(|(at, _, _)| *at != id));
+                Some((id, key)) if owed.held.iter().all(|(at, _, _)| *at != id) => {
                     owed.held.push((id, key, usage));
                 }
-                None => *owed.loose.entry(self.day_key()).or_default() += usage,
+                _ => *owed.loose.entry(self.day_key()).or_default() += usage,
             }
         }
         let _admit = self.shared.admit.lock().await;
@@ -605,16 +604,12 @@ async fn write_parked(shared: &Shared) {
             trace_unwritten(usage);
             continue;
         }
-        {
-            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-            let before = owed.held.len();
-            owed.held.retain(|(at, _, _)| *at != id);
-            assert_eq!(
-                owed.held.len() + 1,
-                before,
-                "only the flush removes parked spend"
-            );
-        }
+        shared
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held
+            .retain(|(at, _, _)| *at != id);
         release_hold(shared, id).await;
     }
     for (key, usage) in loose {
