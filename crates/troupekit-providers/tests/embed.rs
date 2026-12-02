@@ -182,17 +182,20 @@ async fn a_paid_reply_that_fails_to_decode_is_still_billed() {
     ]);
     let used = Mutex::new(Usage::default());
     let meter = Meter::new(&e, &used);
-    let r = meter.embed(&texts(1)).await;
+    let wait = std::time::Duration::from_secs(5);
+    let r = tokio::time::timeout(wait, meter.embed(&texts(1)))
+        .await
+        .expect("the wrong-dims reply was read within 5 s");
     assert!(matches!(r, Err(ContextError::Embed(_))), "{r:?}");
+    let spent = *used.lock().unwrap();
     assert_eq!(
-        (
-            used.lock().unwrap().input_tokens,
-            used.lock().unwrap().cost_usd_micros
-        ),
+        (spent.input_tokens, spent.cost_usd_micros),
         (7, 7),
         "the vendor charged for the reply it sent"
     );
-    let r = meter.embed(&texts(1)).await;
+    let r = tokio::time::timeout(wait, meter.embed(&texts(1)))
+        .await
+        .expect("the unreadable reply was read within 5 s");
     assert!(matches!(r, Err(ContextError::Embed(_))), "{r:?}");
     assert_eq!(
         used.lock().unwrap().input_tokens,
