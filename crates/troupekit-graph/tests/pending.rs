@@ -1994,6 +1994,142 @@ async fn dropping_a_kept_agent_write_keeps_its_debt_and_never_records_the_restor
         "every paid call is recorded once"
     );
 }
+const SPEND_FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny1 = 'string'\ny2 = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'x'\n[[nodes]]\nid = 'b1'\nkind = 'tool'\ntool = 'b1'\nwrites = 'y1'\n[[nodes]]\nid = 'b2'\nkind = 'tool'\ntool = 'b2'\nwrites = 'y2'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b1'\n[[edges]]\nfrom = 'b1'\nto = 'b2'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b2'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+const SPEND_KID: &str = "name = 'kid'\nstart = 'k1'\n[state]\no1 = 'string?'\nout = 'string?'\no3 = 'string?'\n[[nodes]]\nid = 'k1'\nkind = 'tool'\ntool = 'x'\nwrites = 'o1'\n[[nodes]]\nid = 'k2'\nkind = 'tool'\ntool = 'y'\nwrites = 'out'\n[[nodes]]\nid = 'k3'\nkind = 'tool'\ntool = 's'\nwrites = 'o3'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k1'\nto = 'k2'\n[[edges]]\nfrom = 'k2'\nto = 'k3'\n[[edges]]\nfrom = 'k3'\nto = 'e'\n";
+
+/// Dropping a kept child flow step that owes its own cost Y keeps Y owed,
+/// and the restored child, whose step-1 cost X the kept step already
+/// recorded, never records X again: the child's step 1 spends X (700)
+/// with the ledger down, its step 2 records X and has Y (50) refused, is
+/// kept as a `Continue` child write, since `k3` is still ahead, and
+/// crashes while `b2` waits. After
+/// `restore_dropping_kept` the ledger ends equal to the run's usage,
+/// X + 2Y; before the Flow arm kept the debt it ended at 2X + Y.
+#[tokio::test]
+async fn dropping_a_kept_child_flow_step_keeps_its_debt_and_never_records_the_restored_debt_again()
+{
+    use troupekit_core::store::UsageLedger;
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let cost = |micros| troupekit_core::event::Usage {
+        cost_usd_micros: micros,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    for (name, micros) in [("s", 0), ("x", 700), ("y", 50), ("b1", 0), ("b2", 0)] {
+        tools
+            .register(gates.tool(name, move |_| {
+                ToolOutput::text(name).with_usage(cost(micros))
+            }))
+            .unwrap();
+    }
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        Vec::<(String, String)>::new(),
+    ))]);
+    let io = WithFlows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        kid: SPEND_KID,
+    };
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = troupekit_graph::Flow::parse("test/fan.toml", SPEND_FAN).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    for name in ["s", "x", "y", "b1"] {
+        gates.open(name);
+    }
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.down.store(false, Ordering::SeqCst);
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        0,
+        "X is refused"
+    );
+    let first = ledger.records.load(Ordering::SeqCst);
+    *ledger.refuse.lock().unwrap() = vec![first + 1, first + 3];
+    let a_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((r, step, _), w)| *r == id && *step == 3 && w.node() == "a")
+    };
+    let kept = async {
+        while !a_kept() {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("a's kept write", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while b2 waits: {out:?}"),
+            () = kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "the kept step recorded X, Y is refused"
+    );
+    *ledger.refuse.lock().unwrap() = Vec::new();
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert!(dropped.contains(&"a".to_string()), "{dropped:?}");
+    assert!(run.owes(), "the dropped write's Y is owed");
+    let mut run = restart(&store, &run).await;
+    gates.open("b2");
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..30 {
+        out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let state = done(out);
+    assert_eq!(state["x"], json!("y"));
+    assert!(!run.owes());
+    assert_eq!(
+        gates.calls("x").len(),
+        1,
+        "the child's step 1 never runs again"
+    );
+    assert_eq!(
+        gates.calls("y").len(),
+        2,
+        "the dropped child step runs again"
+    );
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        run.usage().cost_usd_micros,
+        "every paid call recorded once"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 800, "X + 2Y");
+}
 
 /// A tool whose spend the ledger refuses, cut by a crash after its kept
 /// write and before the step's checkpoint, is not run again on restore:
