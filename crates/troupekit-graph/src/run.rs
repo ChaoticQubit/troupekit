@@ -1783,7 +1783,6 @@ impl GraphRun {
             GraphStatus::Running => unreachable!("a step never starts inside another"),
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
         }
-        self.settle_own_owed(io).await;
         self.unread_kept = false;
         self.worked = false;
         self.gone.clear();
@@ -1870,6 +1869,8 @@ impl GraphRun {
         );
         if ended && self.owes() {
             let _tried = self.settle_owed(io).await;
+        } else if !ended && !self.owed.is_empty() {
+            self.settle_own_owed(io).await;
         }
         self.seq = seq.load(Ordering::SeqCst);
         check_seq_range(first_seq, self.seq);

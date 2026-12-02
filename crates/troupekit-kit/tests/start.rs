@@ -655,14 +655,15 @@ async fn graph_resume_for_is_pending_while_its_spend_is_owed() {
     );
 }
 
-/// A graph `run` whose ledger refuses the tool's spend and the ending
-/// step's try returns only after a later try records it, so the caller
-/// never gets an output whose cost is outside the ledger.
+/// A graph `run` whose ledger refuses the tool's spend, the retry at the
+/// end of that step and the ending step's try returns only after a later
+/// try records it, so the caller never gets an output whose cost is
+/// outside the ledger.
 #[tokio::test]
 async fn graph_run_returns_after_its_owed_spend_is_recorded() {
     use troupekit_core::store::UsageLedger;
     let ledger = Arc::new(Downable::default());
-    *ledger.refusals.lock().unwrap() = 2;
+    *ledger.refusals.lock().unwrap() = 3;
     let built = paying_graph(Arc::new(InMemCheckpoints::default()), ledger.clone()).await;
     let report = built.run_with("hi").await.unwrap();
     assert_eq!(report.output(), &serde_json::json!("hi"));
