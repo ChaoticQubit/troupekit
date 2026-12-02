@@ -225,7 +225,7 @@ pub async fn run(factory: &dyn StoreFactory, filter: Cases) -> Report {
 
 /// Returns `Err(message)` from the enclosing case when `cond` is false.
 macro_rules! ensure {
-    ($cond:expr, $($why:tt)+) => {
+    ($cond:expr_2021, $($why:tt)+) => {
         if let false = $cond {
             return Err(format!($($why)+));
         }
