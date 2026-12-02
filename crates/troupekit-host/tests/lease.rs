@@ -1,0 +1,242 @@
+use crate::common;
+
+use async_trait::async_trait;
+use common::planner_model;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+use troupekit_core::error::CoreError;
+use troupekit_core::ids::RunId;
+use troupekit_core::store::{CheckpointStore, UsageLedger};
+use troupekit_graph::testing::FnTool;
+use troupekit_graph::{GraphRun, Workflow};
+use troupekit_host::{InMemQueue, JobQueue, JobState, Lease, Runner, TickOptions, TickReport};
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const LEASE_MS: i64 = 600;
+
+const COST: u64 = 700;
+
+const ONE_TOOL: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+/// Holds the step's only tool until `open` is notified, so a test acts
+/// while the step runs. `entered` is notified when the tool starts and
+/// `calls` counts its calls; each call costs `COST`.
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    open: Notify,
+    calls: AtomicUsize,
+}
+
+/// Builds a stack whose one-tool graph waits on `gate`, recording spend
+/// under key `user-1`, starts a run and enqueues it. Output: the stack,
+/// the ledger and the run id.
+async fn gated(gate: Arc<Gate>) -> (common::Stack, Arc<troupekit_agent::InMemoryLedger>, RunId) {
+    let mut tools = ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: COST,
+        ..Default::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            let gate = gate.clone();
+            async move {
+                gate.calls.fetch_add(1, Ordering::SeqCst);
+                gate.entered.notify_one();
+                gate.open.notified().await;
+                Ok(ToolOutput::text("ok").with_usage(spend))
+            }
+        }))
+        .unwrap();
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = Workflow::parse("test/wf.toml", ONE_TOOL).unwrap();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let input = [("x".to_string(), json!("in"))].into_iter().collect();
+    let run = GraphRun::new(wf, input, limits, s.io.as_ref())
+        .await
+        .unwrap();
+    s.runner().enqueue(&run).await.unwrap();
+    (s, ledger, run.run_id())
+}
+
+/// Runs one tick of `runner` on its own task. Output: the task.
+fn tick(runner: Runner) -> tokio::task::JoinHandle<TickReport> {
+    tokio::spawn(async move { runner.tick(TickOptions::default()).await.unwrap() })
+}
+
+/// Delegates to an in-memory queue; renew fails while `refuse` is set.
+struct Flaky {
+    inner: Arc<InMemQueue>,
+    refuse: AtomicBool,
+}
+
+#[async_trait]
+impl JobQueue for Flaky {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        self.inner.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        self.inner.claim_due(limit, lease_ms).await
+    }
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        self.inner.complete(lease).await
+    }
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        self.inner.fail(lease, error).await
+    }
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.inner.reschedule(lease, due_ms).await
+    }
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.inner.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        self.inner.claim(run_id, lease_ms).await
+    }
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("renew refused".into()));
+        }
+        self.inner.renew(lease, lease_ms).await
+    }
+}
+
+/// Delegates to an in-memory queue and keeps the default `renew`, as a
+/// third-party queue written before leases were renewed does.
+struct NoRenew(Arc<InMemQueue>);
+
+#[async_trait]
+impl JobQueue for NoRenew {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        self.0.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        self.0.claim_due(limit, lease_ms).await
+    }
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        self.0.complete(lease).await
+    }
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        self.0.fail(lease, error).await
+    }
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.0.reschedule(lease, due_ms).await
+    }
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.0.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        self.0.claim(run_id, lease_ms).await
+    }
+}
+
+/// A step that runs past its lease length keeps the job: while it runs
+/// with the queue clock past the first lease, no worker or edit can take
+/// the run, and once it ends its spend is in the saved run and in the
+/// ledger once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_longer_than_its_lease_keeps_the_job_and_its_spend() {
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let stepping = tick(s.runner().with_lease_ms(LEASE_MS));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    for _ in 0..3 {
+        s.clock.advance(LEASE_MS - 1);
+        tokio::time::sleep(Duration::from_millis(u64::try_from(LEASE_MS).unwrap())).await;
+    }
+    assert!(
+        s.queue.claim_due(10, LEASE_MS).await.unwrap().is_empty(),
+        "a worker took a run whose step outlasted one lease"
+    );
+    assert!(
+        s.queue.claim(id, LEASE_MS).await.unwrap().is_none(),
+        "an edit took a run whose step outlasted one lease"
+    );
+    gate.open.notify_one();
+    let report = stepping.await.unwrap();
+    assert_eq!((report.processed, report.lost), (1, 0), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let saved = s.saved(id).await;
+    assert_eq!(saved.steps(), 1);
+    assert_eq!(
+        saved.usage().cost_usd_micros,
+        COST,
+        "the run cap counts the step"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A renew that fails while the step runs ends it as lost before its
+/// result is saved: the run stays at its last step, and the spend the
+/// step made is in the ledger once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_renew_mid_step_loses_the_step_unsaved_and_records_once() {
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let flaky = Arc::new(Flaky {
+        inner: s.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let runner =
+        Runner::new(flaky.clone(), s.checkpoints.clone(), s.io.clone()).with_lease_ms(LEASE_MS);
+    let stepping = tick(runner);
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    flaky.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(u64::try_from(LEASE_MS).unwrap())).await;
+    gate.open.notify_one();
+    let report = stepping.await.unwrap();
+    assert_eq!((report.processed, report.lost), (1, 1), "{report:?}");
+    assert_eq!(s.saved(id).await.steps(), 0, "the lost step was saved");
+    let latest = s.checkpoints.latest(id).await.unwrap().unwrap();
+    assert_eq!(latest.step, 0);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A queue that cannot renew leases is refused before the step: the job
+/// is not stepped and the error names the queue type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queue_that_cannot_renew_is_refused_before_the_step() {
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let runner = Runner::new(
+        Arc::new(NoRenew(s.queue.clone())),
+        s.checkpoints.clone(),
+        s.io.clone(),
+    );
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.processed, 1, "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("does not renew leases") && e.contains("NoRenew")),
+        "{report:?}"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
+    assert_eq!(s.saved(id).await.steps(), 0);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+}
