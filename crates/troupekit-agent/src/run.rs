@@ -1135,8 +1135,9 @@ impl AgentRun {
         Ok(reply)
     }
 
-    /// The local cache key of `req`, when the local cache is active: mode
-    /// `local` or `both`, the record on and a TTL set. A request that
+    /// The local cache key of `req`, when the local cache is active: the
+    /// request's mode `local` or `both` (a judge request sets none, so a
+    /// verdict is never replayed), the record on and a TTL set. A request that
     /// redaction would change has no key, so it is never looked up or
     /// stored and no stored key holds what redaction removes. Matching by
     /// meaning keys the entry by scope and request hash, embeds the latest
@@ -1145,7 +1146,7 @@ impl AgentRun {
     /// Output: the key, `None`, or the failed outcome for a bad redactor.
     fn local_key(&mut self, handle: &ModelHandle, req: &CompletionRequest) -> Result<Option<LocalKey>, StepOutcome> {
         let cache = self.spec.cache;
-        if !cache.mode.uses_local() || cache.ttl_ms.is_none() {
+        if !req.cache.unwrap_or_default().uses_local() || cache.ttl_ms.is_none() {
             return Ok(None);
         }
         let Some(redactor) = self.redactor()? else {

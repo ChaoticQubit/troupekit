@@ -64,6 +64,27 @@ async fn identical_request_is_served_without_a_model_call() {
 }
 
 #[tokio::test]
+async fn a_judge_eval_never_uses_the_local_cache() {
+    let verdict = || {
+        Ok(CompletionResponse {
+            message: Message::text(Role::Assistant, "{\"score\": 9, \"reason\": \"short\"}"),
+            usage: usage(3, 2),
+            stop: StopReason::EndTurn,
+        })
+    };
+    let c = cached(vec![text("a short plan"), verdict(), verdict()]);
+    let judged = format!("evals = [\"judge('Plan is short', 7)\"]\n{LOCAL}");
+    ask(&c, &judged, "Plan my week").await;
+    let second = ask(&c, &judged, "Plan my week").await;
+    assert_eq!(second.usage().local_cache_hits, 1, "the answer is served from the cache");
+    assert_eq!(
+        c.s.model.seen().len(),
+        3,
+        "each run's judge asks the model, so a cached verdict never passes a new answer"
+    );
+}
+
+#[tokio::test]
 async fn no_ttl_means_no_cache() {
     let c = cached(vec![text("done"), text("again")]);
     let no_ttl = "[record]\nenabled = true\n[cache]\nmode = \"local\"";
