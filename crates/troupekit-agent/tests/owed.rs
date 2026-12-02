@@ -145,6 +145,87 @@ async fn a_member_hands_over_only_what_it_owes_on_a_shared_key() {
     );
 }
 
+/// A ledger whose `fail_at`-th write of either kind, counted from 1, lands
+/// and then returns a store error, as a commit whose reply was lost does;
+/// `record_once` keeps the inner dedupe per op and key.
+struct LandsThenFails {
+    inner: InMemoryLedger,
+    fail_at: usize,
+    seen: AtomicUsize,
+}
+
+impl LandsThenFails {
+    fn lost(&self) -> Result<(), CoreError> {
+        if self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+            return Err(CoreError::Store("connection reset".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UsageLedger for LandsThenFails {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.inner.record(key, usage).await?;
+        self.lost()
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.inner.record_once(key, usage, op).await?;
+        self.lost()
+    }
+}
+
+/// The member's second call is recorded but the ledger's reply is lost, so
+/// the member still owes it and hands it over. The caller records it under
+/// the member's call op, so the ledger counts it once, never twice.
+#[tokio::test]
+async fn a_handed_debt_whose_record_landed_counts_once() {
+    let ledger = Arc::new(LandsThenFails {
+        inner: InMemoryLedger::default(),
+        fail_at: 3,
+        seen: AtomicUsize::new(0),
+    });
+    let mut leader = setup(vec![ask_member("c1", "helper"), text("done")], PRICE);
+    leader.io.ledger = ledger.clone();
+    let member_model = FakeModel::new(vec![calls(&[("m1", "nope")]), text("member answer")]);
+    let mut member_io =
+        SimpleIo::new(ToolRegistry::new()).with_model("fake/m", member_model, PRICE);
+    member_io.ledger = ledger.clone();
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    leader.io.tools.register(Arc::new(tool)).unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['helper']"),
+        vec![Message::text(Role::User, "Plan it")],
+        goal(),
+        &leader.io,
+    )
+    .await
+    .unwrap();
+    step_to_end(&mut run, &leader.io).await;
+    assert!(!run.owes());
+    assert!(
+        ledger.seen.load(Ordering::SeqCst) > 3,
+        "the lost write was retried"
+    );
+    assert_eq!(
+        ledger.inner.usage("goal:1").cost_usd_micros,
+        run.usage().cost_usd_micros,
+        "the member's landed call was recorded again by the caller"
+    );
+}
+
 /// A tool reports spend and the ledger refuses it once. The run keeps the
 /// spend owed and records it on its next step, instead of failing and
 /// losing it.
