@@ -7,7 +7,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{
-    BlobStore, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
 };
 use troupekit_host::InMemQueue;
 use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, START_MS};
@@ -346,6 +346,93 @@ async fn a_default_shard_tenant_cannot_claim_an_untenanted_run() {
     assert!(hooli.latest(own).await.unwrap().is_some());
 }
 
+/// A default-shard tenant cannot adopt an untenanted run that has only
+/// branch writes or fork links so far, so it never reads them.
+#[tokio::test]
+async fn a_default_shard_tenant_cannot_claim_a_run_with_only_branch_writes_or_forks() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let parts = vec![Shard::from_parts(
+        "main",
+        Arc::new(InMemCheckpoints::with_history()),
+        Arc::new(InMemMemory::default()),
+        Arc::new(InMemBlobs::default()),
+        Arc::new(InMemQueue::new(clock.clone())),
+    )];
+    let router = Router::Directory(Directory::new("main").tenant("hooli", "main"));
+    let store = Sharded::open(parts, router).await.unwrap();
+    let hooli = store.tenant("hooli").unwrap();
+
+    let branched = RunId::new();
+    let write = BranchWrite::new(0, "left", serde_json::json!({"secret": 1}));
+    assert!(store.save_branch(branched, 1, write).await.unwrap());
+    let err = hooli.save(cp(branched, 0)).await.unwrap_err();
+    assert!(err.to_string().contains("before the first save"), "{err}");
+    assert!(hooli.branch_writes(branched, 1).await.unwrap().is_empty());
+    assert_eq!(store.branch_writes(branched, 1).await.unwrap().len(), 1);
+
+    let parent = RunId::new();
+    let child = RunId::new();
+    store.save(cp(child, 0)).await.unwrap();
+    assert!(store
+        .link_fork(ForkLink::new(child, parent, 0))
+        .await
+        .unwrap());
+    let err = hooli.save(cp(parent, 0)).await.unwrap_err();
+    assert!(err.to_string().contains("before the first save"), "{err}");
+    assert!(hooli.forks(parent).await.unwrap().is_empty());
+    assert_eq!(store.forks(parent).await.unwrap().len(), 1);
+}
+
+/// Another tenant's run reads as an unknown, empty run, and a write to it
+/// fails with an error that does not name its tenant.
+#[tokio::test]
+async fn a_tenant_view_neither_confirms_nor_names_another_tenant_s_run() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let router = Router::Directory(
+        Directory::new("s0")
+            .tenant("acme", "s0")
+            .tenant("globex", "s1"),
+    );
+    let store = Sharded::open(shards(2, &clock), router).await.unwrap();
+    let acme = store.tenant("acme").unwrap();
+    let globex = store.tenant("globex").unwrap();
+    let run = RunId::new();
+    acme.save(cp(run, 0)).await.unwrap();
+    acme.enqueue(run, START_MS).await.unwrap();
+    let own = RunId::new();
+    globex.save(cp(own, 0)).await.unwrap();
+
+    assert!(globex.latest(run).await.unwrap().is_none());
+    assert!(globex.history(run).await.unwrap().is_empty());
+    assert!(globex.at(run, 0).await.unwrap().is_none());
+    assert_eq!(globex.prune(run, 1).await.unwrap(), 0);
+    assert!(globex.branch_writes(run, 1).await.unwrap().is_empty());
+    assert_eq!(globex.drop_branch_writes(run, 1).await.unwrap(), 0);
+    assert!(globex.forks(run).await.unwrap().is_empty());
+
+    let write = BranchWrite::new(0, "left", serde_json::json!(1));
+    let errors = [
+        globex.save(cp(run, 1)).await.unwrap_err(),
+        globex.save_branch(run, 1, write).await.unwrap_err(),
+        globex
+            .link_fork(ForkLink::new(RunId::new(), run, 0))
+            .await
+            .unwrap_err(),
+        globex
+            .link_fork(ForkLink::new(run, own, 0))
+            .await
+            .unwrap_err(),
+        globex.enqueue(run, START_MS).await.unwrap_err(),
+        JobQueue::claim(&globex, run, 60_000).await.unwrap_err(),
+    ];
+    for err in errors {
+        let text = err.to_string();
+        assert!(!text.contains("acme"), "{text}");
+        assert!(text.contains("globex"), "{text}");
+    }
+    assert!(acme.latest(run).await.unwrap().is_some());
+}
+
 /// One `SqliteShards` folder: every handle is a new `Sharded` over new
 /// connections to the same files, as a second host is.
 struct ShardFiles {
@@ -576,11 +663,7 @@ async fn a_tenant_view_places_every_run_it_writes_on_the_tenant_shard() {
     store.complete(&leases[0]).await.unwrap();
 
     let globex_view = store.tenant("globex").unwrap();
-    let err = globex_view.latest(run).await.unwrap_err();
-    assert!(
-        err.to_string().contains("belongs to tenant `acme`"),
-        "{err}"
-    );
+    assert!(globex_view.latest(run).await.unwrap().is_none());
     assert!(globex_view.save(cp(run, 2)).await.is_err());
     assert!(globex_view
         .link_fork(ForkLink::new(RunId::new(), run, 0))
