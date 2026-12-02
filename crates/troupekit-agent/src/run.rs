@@ -170,10 +170,11 @@ const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
 
 /// One cost this run owes: the ledger key, the usage, the id of the hold
 /// that covers it, the clock time in ms it was spent (`None` for an entry
-/// a 0.4 checkpoint saved without one) and the `slot` that `stamp_ops`
-/// gives it at a step start: that step and the entry's index in the list
-/// saved there, which names a hold-less entry's record-once op. Saved as
-/// an array without `slot`.
+/// a 0.4 checkpoint saved without one), the record-once `op` of the call
+/// that spent it (`call_op`, saved, so a restore records it under the same
+/// op), and the `slot` that `stamp_ops` gives it at a step start, which
+/// names the op of a hold-less entry saved without one. Saved as an array
+/// without `slot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "OwedSaved", into = "OwedSaved")]
 struct Owed {
@@ -181,6 +182,7 @@ struct Owed {
     usage: Usage,
     hold: Option<u64>,
     at_ms: Option<i64>,
+    op: Option<String>,
     slot: Option<(u64, usize)>,
 }
 
@@ -212,6 +214,15 @@ fn op_at(run_id: RunId, steps: u64, index: usize) -> String {
     format!("{run_id}@{steps}#{index}")
 }
 
+/// A record-once op for one call of run `run_id` that no other call ever
+/// takes, not even the same step run again after a lost save: the run id
+/// and a fresh time-ordered id. Output: the op, 73 characters.
+fn call_op(run_id: RunId) -> String {
+    let op = format!("{run_id}/{}", RunId::new());
+    assert_eq!(op.len(), 73, "two hyphenated ids and a slash");
+    op
+}
+
 impl Owed {
     /// The entry as key, usage and hold id, the shape `owed` and
     /// `take_owed` return. Output: the tuple.
@@ -220,27 +231,31 @@ impl Owed {
     }
 }
 
-/// The saved form of `Owed`: four items with the spend time, or the three
-/// a 0.4 checkpoint wrote, which a run with no known time writes back
-/// unchanged. Read in that order.
+/// The saved form of `Owed`: five items with the spend time and the
+/// call's record-once op, four with the spend time for an entry saved
+/// without an op, or the three a 0.4 checkpoint wrote, which a run with no
+/// known time writes back unchanged. Read in that order.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum OwedSaved {
+    Op(String, Usage, Option<u64>, i64, String),
     At(String, Usage, Option<u64>, i64),
     Untimed(String, Usage, Option<u64>),
 }
 
 impl From<OwedSaved> for Owed {
     fn from(saved: OwedSaved) -> Owed {
-        let (key, usage, hold, at_ms) = match saved {
-            OwedSaved::At(key, usage, hold, at) => (key, usage, hold, Some(at)),
-            OwedSaved::Untimed(key, usage, hold) => (key, usage, hold, None),
+        let (key, usage, hold, at_ms, op) = match saved {
+            OwedSaved::Op(key, usage, hold, at, op) => (key, usage, hold, Some(at), Some(op)),
+            OwedSaved::At(key, usage, hold, at) => (key, usage, hold, Some(at), None),
+            OwedSaved::Untimed(key, usage, hold) => (key, usage, hold, None, None),
         };
         Owed {
             key,
             usage,
             hold,
             at_ms,
+            op,
             slot: None,
         }
     }
@@ -248,9 +263,13 @@ impl From<OwedSaved> for Owed {
 
 impl From<Owed> for OwedSaved {
     fn from(o: Owed) -> OwedSaved {
-        match o.at_ms {
-            Some(at) => OwedSaved::At(o.key, o.usage, o.hold, at),
-            None => OwedSaved::Untimed(o.key, o.usage, o.hold),
+        match (o.at_ms, o.op) {
+            (Some(at), Some(op)) => OwedSaved::Op(o.key, o.usage, o.hold, at, op),
+            (Some(at), None) => OwedSaved::At(o.key, o.usage, o.hold, at),
+            (None, op) => {
+                assert!(op.is_none(), "an entry with a call op has its spend time");
+                OwedSaved::Untimed(o.key, o.usage, o.hold)
+            }
         }
     }
 }
@@ -856,11 +875,9 @@ impl AgentRun {
                 let e = OwedEntry::new(o.key.clone(), o.usage, o.hold, o.at_ms);
                 match o.hold {
                     None => e
-                        .with_op(op_at(
-                            self.run_id,
-                            self.steps,
-                            self.taken_at(self.steps) + i,
-                        ))
+                        .with_op(o.op.clone().unwrap_or_else(|| {
+                            op_at(self.run_id, self.steps, self.taken_at(self.steps) + i)
+                        }))
                         .expect("an op built from a run id and step fits 512 characters"),
                     Some(_) => e,
                 }
@@ -984,6 +1001,7 @@ impl AgentRun {
             usage: e.usage,
             hold: e.hold,
             at_ms: e.spent_at_ms,
+            op: None,
             slot: None,
         });
         self.unrecorded.splice(0..0, back);
@@ -1098,6 +1116,7 @@ impl AgentRun {
                 usage: e.usage,
                 hold: e.hold,
                 at_ms: Some(spent),
+                op: None,
                 slot: None,
             });
             if let Some(id) = e.hold.filter(|id| !self.handed.contains(id)) {
@@ -1685,13 +1704,14 @@ impl AgentRun {
         self.prune_handed();
         let turn = budget::settling(&self.kept.0).await;
         while let Some(o) = self.unrecorded.first().cloned() {
-            match (o.hold, o.slot) {
-                (Some(id), _) => io.ledger().record_held(&o.key, o.usage, id).await?,
-                (None, Some((at, index))) => {
+            match (o.hold, &o.op, o.slot) {
+                (Some(id), _, _) => io.ledger().record_held(&o.key, o.usage, id).await?,
+                (None, Some(op), _) => io.ledger().record_once(&o.key, o.usage, op).await?,
+                (None, None, Some((at, index))) => {
                     let op = op_at(self.run_id, at, index);
                     io.ledger().record_once(&o.key, o.usage, &op).await?
                 }
-                (None, None) => io.ledger().record(&o.key, o.usage).await?,
+                (None, None, None) => io.ledger().record(&o.key, o.usage).await?,
             }
             self.unrecorded.remove(0);
             if let Some((at, index)) = o.slot {
@@ -2198,6 +2218,7 @@ impl AgentRun {
         *used += usage;
         let at_ms = Some(io.clock().now_ms());
         let hold = held.as_ref().and_then(budget::Reservation::stored);
+        let op = hold.is_none().then(|| call_op(self.run_id));
         self.unrecorded.extend(
             budget::period_keys(&self.limits)
                 .into_iter()
@@ -2206,6 +2227,7 @@ impl AgentRun {
                     usage,
                     hold,
                     at_ms,
+                    op: op.clone(),
                     slot: None,
                 }),
         );
@@ -2304,6 +2326,7 @@ impl AgentRun {
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
         for ((out, held), done_ms) in outputs.iter().zip(&holds).zip(&finished) {
             let hold = held.as_ref().and_then(budget::Reservation::stored);
+            let op = hold.is_none().then(|| call_op(self.run_id));
             let unrecorded = keys.iter().filter(|k| !out.recorded_keys.contains(k));
             let spent = unrecorded.filter(|_| out.usage != Usage::default());
             self.unrecorded.extend(spent.map(|k| Owed {
@@ -2311,6 +2334,7 @@ impl AgentRun {
                 usage: out.usage,
                 hold,
                 at_ms: Some(*done_ms),
+                op: op.clone(),
                 slot: None,
             }));
             self.take_room(out.room.as_ref());
