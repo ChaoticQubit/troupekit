@@ -388,6 +388,25 @@ pub trait JobQueue: Send + Sync {
     }
 }
 
+/// The shortest job lease, in ms, a kit graph, kit agent or host worker
+/// takes: renewed every third of its length, a shorter lease leaves a
+/// renew no time for its round trip. Fixed at 1_000.
+pub const MIN_LEASE_MS: u64 = 1_000;
+
+/// Checks that `lease_ms` is at least `MIN_LEASE_MS`, comparing without a
+/// lossy cast. Output: `Ok`, or the text naming `lease_ms` and the floor,
+/// for the caller's own error.
+pub fn check_lease_ms(lease_ms: i64) -> Result<(), String> {
+    let floor = i64::try_from(MIN_LEASE_MS).expect("the lease floor fits an i64");
+    if lease_ms >= floor {
+        return Ok(());
+    }
+    Err(format!(
+        "lease_ms {lease_ms} is under the {MIN_LEASE_MS} ms floor (MIN_LEASE_MS); \
+         set at least {MIN_LEASE_MS}"
+    ))
+}
+
 /// Keeps a lease alive while its holder steps the run: `start` renews it
 /// once, so a queue that cannot renew is refused before any step, then a
 /// task renews it every third of `lease_ms`. `check` renews it before a

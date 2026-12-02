@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use troupekit_agent::Limits;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper};
+use troupekit_core::store::{check_lease_ms, CheckpointStore, ForkLink, LeaseKeeper};
 use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
 use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
@@ -176,14 +176,21 @@ impl Runner {
         }
     }
 
-    /// Sets the lease length to `lease_ms`, which must be positive. A job
-    /// in progress renews its lease every third of it, so a step may take
-    /// longer; a worker that stops renewing loses the job once it expires.
-    /// Returns the runner.
+    /// Sets the lease length to `lease_ms`, at least `MIN_LEASE_MS`
+    /// (1_000) or `tick`, `process` and the held edits refuse to claim. A
+    /// job in progress renews its lease every third of it, so a step may
+    /// take longer; a worker that stops renewing loses the job once it
+    /// expires. Returns the runner.
     pub fn with_lease_ms(mut self, lease_ms: i64) -> Self {
-        assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;
         self
+    }
+
+    /// Checks this runner's lease length against `MIN_LEASE_MS` before it
+    /// claims. Output: `Ok`, or `GraphError::Setup` naming the length and
+    /// the floor.
+    fn check_lease(&self) -> Result<(), HostError> {
+        check_lease_ms(self.lease_ms).map_err(|m| GraphError::Setup(m).into())
     }
 
     fn now(&self) -> i64 {
@@ -210,6 +217,7 @@ impl Runner {
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
+        self.check_lease()?;
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
         match &result {
@@ -411,6 +419,7 @@ impl Runner {
     /// until nothing is due, `max_jobs` were processed or `budget_ms` has
     /// passed (checked before each claim). Returns the report or the claim error.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
+        self.check_lease()?;
         let start = self.now();
         let mut report = TickReport::default();
         while report.processed < opts.max_jobs && self.now() - start < opts.budget_ms {
@@ -589,6 +598,7 @@ impl Runner {
         run_id: RunId,
         change: impl std::future::Future<Output = Result<(Option<GraphRun>, T), HostError>>,
     ) -> Result<T, HostError> {
+        self.check_lease()?;
         if self.checkpoints.latest(run_id).await?.is_none() {
             return Err(HostError::NoCheckpoint(run_id));
         }

@@ -28,7 +28,7 @@ pub use troupekit_kit::{
     agent, prelude, tool, Agent, AsTool, BuiltAgent, BuiltGraph, Crew, Graph, GraphReport, Handoff,
     Input, IntoToolOutput, Json, KitError, Laws, Progress, RunOutcome, RunStream, Storage,
     StreamSettings, Task, Team, Tool, ToolContext, ToolOutput, MAX_PERSONA_BYTES,
-    MAX_STEPS_PER_WINDOW,
+    MAX_STEPS_PER_WINDOW, MIN_LEASE_MS,
 };
 #[cfg(feature = "knowledge")]
 pub use troupekit_kit::{knowledge, AgentMemory, Knowledge};

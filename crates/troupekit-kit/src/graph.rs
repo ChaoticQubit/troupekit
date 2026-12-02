@@ -26,7 +26,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper};
+use troupekit_core::store::{check_lease_ms, CheckpointStore, JobQueue, LeaseKeeper};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };
@@ -142,11 +142,10 @@ impl Graph {
 
     /// Sets this graph's lease on a run's job, in ms, on storage with a job
     /// queue, renewed every third of it while it holds the run; default
-    /// 30_000, panics when not positive. A process killed holding a run holds
-    /// it until the lease ends and other calls are refused until then; a
-    /// faster takeover of a crashed holder is not in this release.
+    /// 30_000, at least `MIN_LEASE_MS` (1_000) or `build` refuses it. A
+    /// process killed holding a run holds it until the lease ends and other
+    /// calls are refused until then; faster takeover is not in this release.
     pub fn lease_ms(mut self, lease_ms: i64) -> Self {
-        assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;
         self
     }
@@ -213,6 +212,7 @@ impl Graph {
     /// Fails with the first problem found.
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
+        check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
         let secrets: Vec<Secret> = self
             .agents()
             .iter()
