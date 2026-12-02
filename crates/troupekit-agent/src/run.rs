@@ -933,7 +933,7 @@ impl AgentRun {
     /// `handed_out` with its spend time, or that time when unknown, so a
     /// rerun after a caller crash can hand it again. A handed id no entry
     /// left here names is passed on.
-    /// Output: the entries taken, with hold ids.
+    /// Output: the entries taken, with hold ids and call ops.
     pub(crate) fn hand_over_owed(
         &mut self,
         keys: &[String],
@@ -972,16 +972,25 @@ impl AgentRun {
         }
         taken
             .into_iter()
-            .map(|o| OwedEntry::new(o.key, o.usage, o.hold, o.at_ms))
+            .map(|o| {
+                let e = OwedEntry::new(o.key, o.usage, o.hold, o.at_ms);
+                match o.op {
+                    Some(op) => e
+                        .with_op(op)
+                        .expect("a call op is 73 characters, within 512"),
+                    None => e,
+                }
+            })
             .collect()
     }
 
-    /// Puts back entries `hand_over_owed` took, hold ids included, when the
-    /// caller could not take them over, such as when the member checkpoint
-    /// failed to save, and lists again the handed ids it passed on. A hold
-    /// it marked handed stays marked: never released here, it ends per
-    /// key on record or expires. `kept` says `hand_over_owed` kept the
-    /// entries with a hold id in `handed_out`. Output: none.
+    /// Puts back entries `hand_over_owed` took, hold ids and call ops
+    /// included, when the caller could not take them over, such as when
+    /// the member checkpoint failed to save, and lists again the handed ids
+    /// it passed on. A hold it marked handed stays marked: never released
+    /// here, it ends per key on record or expires. `kept` says
+    /// `hand_over_owed` kept the entries with a hold id in `handed_out`.
+    /// Output: none.
     pub(crate) fn take_back_owed(&mut self, owed: Vec<OwedEntry>, kept: bool) {
         for e in &owed {
             let Some(id) = e.hold else { continue };
@@ -1001,7 +1010,7 @@ impl AgentRun {
             usage: e.usage,
             hold: e.hold,
             at_ms: e.spent_at_ms,
-            op: None,
+            op: e.op,
             slot: None,
         });
         self.unrecorded.splice(0..0, back);
@@ -1101,8 +1110,9 @@ impl AgentRun {
     }
 
     /// Takes over the debt a tool call handed back in `owed`, per caller
-    /// key in `keys`, with the hold id each entry was admitted under. The
-    /// id lets `settle` record it with `record_held`, so a retried settle
+    /// key in `keys`, with the hold id each entry was admitted under or the
+    /// op of the call that spent it. The id lets `settle` record it with
+    /// `record_held`, and the op with `record_once`, so a retried settle
     /// counts it once; the hold belongs to the run that took it, so this
     /// run never releases it. Each entry keeps its spend time, capped at
     /// `at_ms`, the take-over time, since a spend cannot be in this run's
@@ -1116,7 +1126,7 @@ impl AgentRun {
                 usage: e.usage,
                 hold: e.hold,
                 at_ms: Some(spent),
-                op: None,
+                op: e.op.clone(),
                 slot: None,
             });
             if let Some(id) = e.hold.filter(|id| !self.handed.contains(id)) {
