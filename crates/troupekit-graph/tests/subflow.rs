@@ -518,6 +518,8 @@ async fn a_done_child_hands_its_owed_tool_spend_to_the_parent() {
         "the left child's refused spend is owed by the parent"
     );
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert!(run.owes(), "the checkpoint keeps the moved debt");
     ledger
         .down
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -529,5 +531,140 @@ async fn a_done_child_hands_its_owed_tool_spend_to_the_parent() {
         ledger.period_total("user-1").await.unwrap(),
         700,
         "only once"
+    );
+}
+/// Builds a `Flows` io over `flows` whose tools `t` and `spend` answer at
+/// once, `spend` reporting 700 micro-dollars, with `ledger` as the usage
+/// ledger and `model` for the writer persona. Output: the io.
+fn spending_io(ledger: Arc<Downable>, model: Arc<FnModel>, flows: &[(&str, String)]) -> Flows {
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(troupekit_graph::testing::FnTool::new(
+            "spend",
+            move |_, _| async move { Ok(ToolOutput::text("spent").with_usage(spend)) },
+        ))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("fast"))
+        }))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: flows
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.clone()))
+            .collect(),
+    }
+}
+
+fn user_limits() -> Limits {
+    Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+async fn step_until_done(run: &mut GraphRun, io: &Flows) {
+    for _ in 0..20 {
+        if let GraphOutcome::Done(_) = run.step(io).await {
+            return;
+        }
+    }
+    panic!("run did not finish in 20 steps");
+}
+
+const ANY_RACE: &str = "name = 'race'\nstart = 'a'\n[state]\ntopic = 'string'\nseed = 'string?'\nb = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'b'\n[[nodes]]\nid = 'c'\nkind = 'agent'\npersona = 'writer'\nreads = ['topic']\nwrites = 'summary'\n[[nodes]]\nid = 'j'\nkind = 'join'\nmode = 'any'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// An any-join that closes while its losing agent branch still owes a
+/// reply the ledger refused moves that debt into the run before it drops
+/// the branch, so the run owes it and records it once.
+#[tokio::test]
+async fn an_any_join_keeps_what_its_losing_agent_owes() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let model = model();
+    let io = spending_io(ledger.clone(), model.clone(), &[("race", ANY_RACE.into())]);
+    let flow = io.flow("race").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
+        .await
+        .unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    step_until_done(&mut run, &io).await;
+    assert_eq!(
+        model.calls(),
+        1,
+        "the loser paid one reply before the close"
+    );
+    assert!(
+        run.owes(),
+        "the dropped loser's refused reply is owed by the run"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    let paid = ledger.period_total("user-1").await.unwrap();
+    assert!(paid > 0, "the loser's reply is recorded");
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        paid,
+        "only once"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
+const TWO_SPENDERS: &str = "name = 'both'\nstart = 'a'\n[state]\ntopic = 'string'\nseed = 'string?'\nb = 'string?'\nc = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'b'\nkind = 'flow'\nflow = 'spender'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'b'\n[[nodes]]\nid = 'c'\nkind = 'flow'\nflow = 'spender'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'c'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// Two child flows on a fan-out, each ending `Done` with its tool's spend
+/// refused, hand both debts to the parent before the join closes over
+/// their left branches, so the parent records each once.
+#[tokio::test]
+async fn a_join_over_owing_child_flows_keeps_both_debts() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let io = spending_io(
+        ledger.clone(),
+        model(),
+        &[
+            ("both", TWO_SPENDERS.into()),
+            ("spender", SPENDING_CHILD.into()),
+        ],
+    );
+    let flow = io.flow("both").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
+        .await
+        .unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    step_until_done(&mut run, &io).await;
+    assert!(run.owes(), "both left children's refused spend is owed");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 1_400);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        1_400,
+        "each once"
     );
 }
