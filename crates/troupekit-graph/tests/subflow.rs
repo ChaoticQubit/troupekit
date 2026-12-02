@@ -401,7 +401,9 @@ impl troupekit_core::store::UsageLedger for Downable {
         usage: troupekit_core::event::Usage,
     ) -> Result<(), troupekit_core::error::CoreError> {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(troupekit_core::error::CoreError::Store("database is locked".into()));
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
         }
         self.inner.record(key, usage).await
     }
@@ -455,15 +457,24 @@ async fn a_failed_parent_owes_what_a_child_agent_owes() {
     let out = drive(&mut run, &io).await;
     assert!(matches!(out, GraphOutcome::Failed(_)), "{out:?}");
     assert_eq!(model.calls(), 1);
-    assert!(run.owes(), "the child agent's refused cost is owed by the parent");
+    assert!(
+        run.owes(),
+        "the child agent's refused cost is owed by the parent"
+    );
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
-    ledger.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(run.step(&io).await, GraphOutcome::Failed(_)));
     assert!(!run.owes());
     let recorded = ledger.period_total("user-1").await.unwrap();
     assert!(recorded > 0, "the cost is recorded");
     assert!(matches!(run.step(&io).await, GraphOutcome::Failed(_)));
-    assert_eq!(ledger.period_total("user-1").await.unwrap(), recorded, "only once");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        recorded,
+        "only once"
+    );
     assert_eq!(model.calls(), 1);
 }
 

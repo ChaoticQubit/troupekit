@@ -254,7 +254,11 @@ async fn v2_store_file_migrates_and_keeps_checkpoints() {
     assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
     let history = store.history(run).await.unwrap();
     let expected: Vec<Checkpoint> = (0..3u64)
-        .map(|step| Checkpoint { run_id: run, step, state: json!({"step": step, "note": "kept"}) })
+        .map(|step| Checkpoint {
+            run_id: run,
+            step,
+            state: json!({"step": step, "note": "kept"}),
+        })
         .collect();
     assert_eq!(history, expected);
     assert_eq!(store.latest(RunId::new()).await.unwrap(), None);
@@ -264,7 +268,10 @@ async fn v2_store_file_migrates_and_keeps_checkpoints() {
     assert_eq!(v1_rows(&path), before);
     let tables = table_names(&path);
     for table in ["branch_write", "run_fork", "chunk", "vector_index"] {
-        assert!(tables.iter().any(|t| t == table), "{table} missing: {tables:?}");
+        assert!(
+            tables.iter().any(|t| t == table),
+            "{table} missing: {tables:?}"
+        );
     }
     let chunks: i64 = Connection::open(&path)
         .unwrap()
@@ -324,7 +331,10 @@ async fn v3_file_of_0_4_1_gets_every_0_5_table_and_keeps_its_holds() {
         "usage_hold_key",
         "usage_op",
     ] {
-        assert!(tables.iter().any(|t| t == table), "{table} missing: {tables:?}");
+        assert!(
+            tables.iter().any(|t| t == table),
+            "{table} missing: {tables:?}"
+        );
     }
     let conn = Connection::open(&path).unwrap();
     let embedder: i64 = conn

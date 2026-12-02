@@ -308,7 +308,12 @@ impl CheckpointStore for SqliteStore {
         .await
     }
 
-    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
         let step_sql = to_sql_int("step", step)?;
         check_depth(write.write(), "branch write")?;
         let bytes = serde_json::to_vec(write.write())
@@ -330,7 +335,10 @@ impl CheckpointStore for SqliteStore {
                     let expected = latest
                         .checked_add(1)
                         .ok_or_else(|| corrupt("step at u64::MAX".into()))?;
-                    return Err(CoreError::Conflict { expected, actual: step });
+                    return Err(CoreError::Conflict {
+                        expected,
+                        actual: step,
+                    });
                 }
             }
             let kept: Option<(String, Vec<u8>)> = tx
@@ -343,8 +351,13 @@ impl CheckpointStore for SqliteStore {
                 .optional()
                 .map_err(db)?;
             match kept {
-                Some((kept_node, kept_bytes)) if kept_node == node && kept_bytes == bytes => Ok(true),
-                Some(_) => Err(CoreError::Conflict { expected: step, actual: step }),
+                Some((kept_node, kept_bytes)) if kept_node == node && kept_bytes == bytes => {
+                    Ok(true)
+                }
+                Some(_) => Err(CoreError::Conflict {
+                    expected: step,
+                    actual: step,
+                }),
                 None => {
                     let inserted = tx
                         .execute(
@@ -376,14 +389,18 @@ impl CheckpointStore for SqliteStore {
             let limit = to_sql_int("limit", max.saturating_add(1))?;
             let rows = stmt
                 .query_map(params![run, step, limit], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
                 })
                 .map_err(db)?;
             let mut out = Vec::new();
             for row in rows {
                 let (branch, node, bytes) = row.map_err(db)?;
-                let branch = u32::try_from(branch)
-                    .map_err(|_| corrupt(format!("branch index {branch}")))?;
+                let branch =
+                    u32::try_from(branch).map_err(|_| corrupt(format!("branch index {branch}")))?;
                 let write: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| corrupt(format!("branch write is not JSON: {e}")))?;
                 out.push(BranchWrite::new(branch, node, write));
@@ -415,7 +432,9 @@ impl CheckpointStore for SqliteStore {
 
     async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
         if link.child() == link.parent() {
-            return Err(CoreError::Store("a run cannot be forked from itself".into()));
+            return Err(CoreError::Store(
+                "a run cannot be forked from itself".into(),
+            ));
         }
         let parent_step = to_sql_int("parent_step", link.parent_step())?;
         let child = link.child().to_string();
@@ -431,7 +450,11 @@ impl CheckpointStore for SqliteStore {
                 .optional()
                 .map_err(db)?;
             match kept {
-                Some((kept_parent, kept_step)) if kept_parent == parent && kept_step == parent_step => Ok(true),
+                Some((kept_parent, kept_step))
+                    if kept_parent == parent && kept_step == parent_step =>
+                {
+                    Ok(true)
+                }
                 Some((_, kept_step)) => Err(CoreError::Conflict {
                     expected: from_sql_int("parent_step", kept_step)?,
                     actual: link.parent_step(),
@@ -472,7 +495,11 @@ impl CheckpointStore for SqliteStore {
             for row in rows {
                 let (child, step) = row.map_err(db)?;
                 let child = parse_run_id(child, "run_fork child")?;
-                out.push(ForkLink::new(child, parent, from_sql_int("parent_step", step)?));
+                out.push(ForkLink::new(
+                    child,
+                    parent,
+                    from_sql_int("parent_step", step)?,
+                ));
                 check_rows(&out, max, "fork list")?;
             }
             assert!(out.windows(2).all(|w| w[0].child() < w[1].child()));
@@ -816,7 +843,10 @@ impl UsageLedger for SqliteStore {
             return Err(CoreError::Store("a hold amount must be above zero".into()));
         }
         let held_amount = to_sql_int("hold amount", amount)?;
-        let caps: Vec<(String, u64)> = caps.iter().map(|(k, max)| ((*k).to_owned(), *max)).collect();
+        let caps: Vec<(String, u64)> = caps
+            .iter()
+            .map(|(k, max)| ((*k).to_owned(), *max))
+            .collect();
         let clock = std::sync::Arc::clone(&self.inner.clock);
         let hold_ms = self.inner.hold_ms;
         self.call(move |conn| {

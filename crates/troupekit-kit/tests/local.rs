@@ -115,7 +115,10 @@ async fn a_private_agent_takes_only_an_on_device_cache_embedder() {
         .build()
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("on_device_cache_embedder"), "{err}");
+    assert!(
+        err.to_string().contains("on_device_cache_embedder"),
+        "{err}"
+    );
     cloud_agent("private")
         .local(on_device("from the device", 0))
         .private(true)

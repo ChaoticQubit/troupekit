@@ -205,8 +205,14 @@ impl Schema {
             run.errors.truncate(MAX_ERRORS - 1);
             run.errors.push(reason);
         }
-        assert!(valid || !run.errors.is_empty(), "an invalid value has a reason");
-        assert!(!valid || run.errors.is_empty(), "a valid value has no errors");
+        assert!(
+            valid || !run.errors.is_empty(),
+            "an invalid value has a reason"
+        );
+        assert!(
+            !valid || run.errors.is_empty(),
+            "a valid value has no errors"
+        );
         run.errors
     }
 
@@ -228,7 +234,9 @@ impl<'a> Compiler<'a> {
     /// `MAX_SCHEMA_NODES`.
     fn alloc(&mut self) -> Result<usize, String> {
         if self.nodes.len() >= MAX_SCHEMA_NODES {
-            return Err(format!("schema has more than {MAX_SCHEMA_NODES} sub-schemas"));
+            return Err(format!(
+                "schema has more than {MAX_SCHEMA_NODES} sub-schemas"
+            ));
         }
         self.nodes.push(Node::default());
         Ok(self.nodes.len() - 1)
@@ -246,7 +254,10 @@ impl<'a> Compiler<'a> {
     /// schema is refused.
     fn fill(&mut self, index: usize, schema: &Value, depth: usize, at: &str) -> Result<(), String> {
         if depth > MAX_SCHEMA_DEPTH {
-            return Err(format!("{}: schema nests deeper than {MAX_SCHEMA_DEPTH} levels", here(at)));
+            return Err(format!(
+                "{}: schema nests deeper than {MAX_SCHEMA_DEPTH} levels",
+                here(at)
+            ));
         }
         let map = match schema {
             Value::Bool(allowed) => {
@@ -254,7 +265,12 @@ impl<'a> Compiler<'a> {
                 return Ok(());
             }
             Value::Object(map) => map,
-            _ => return Err(format!("{}: a schema must be an object or a boolean", here(at))),
+            _ => {
+                return Err(format!(
+                    "{}: a schema must be an object or a boolean",
+                    here(at)
+                ))
+            }
         };
         let mut node = Node::default();
         for (key, value) in map {
@@ -262,14 +278,21 @@ impl<'a> Compiler<'a> {
             let bad = |what: &str| format!("{}: `{key}` must be {what}", here(&at_key));
             let down = depth + 1;
             match key.as_str() {
-                "type" => node.types = Some(types(value).ok_or_else(|| bad("a type name or a list of distinct type names"))?),
+                "type" => {
+                    node.types = Some(
+                        types(value)
+                            .ok_or_else(|| bad("a type name or a list of distinct type names"))?,
+                    )
+                }
                 "enum" => {
                     let values = value.as_array().ok_or_else(|| bad("an array"))?;
                     node.enumeration = Some(values.clone());
                 }
                 "const" => node.constant = Some(value.clone()),
                 "properties" => {
-                    let props = value.as_object().ok_or_else(|| bad("an object of schemas"))?;
+                    let props = value
+                        .as_object()
+                        .ok_or_else(|| bad("an object of schemas"))?;
                     for (name, sub) in props {
                         let i = self.compile(sub, down, &format!("{at_key}/{}", escape(name)))?;
                         node.properties.insert(name.clone(), i);
@@ -285,7 +308,9 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                "additionalProperties" => node.additional = Some(self.compile(value, down, &at_key)?),
+                "additionalProperties" => {
+                    node.additional = Some(self.compile(value, down, &at_key)?)
+                }
                 "propertyNames" => node.property_names = Some(self.compile(value, down, &at_key)?),
                 "items" => {
                     if value.is_array() {
@@ -293,21 +318,59 @@ impl<'a> Compiler<'a> {
                     }
                     node.items = Some(self.compile(value, down, &at_key)?);
                 }
-                "prefixItems" => node.prefix = self.list(value, down, &at_key).map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?,
-                "minItems" => node.min_items = Some(count(value).ok_or_else(|| bad("a non-negative integer"))?),
-                "maxItems" => node.max_items = Some(count(value).ok_or_else(|| bad("a non-negative integer"))?),
-                "minLength" => node.min_length = Some(count(value).ok_or_else(|| bad("a non-negative integer"))?),
-                "maxLength" => node.max_length = Some(count(value).ok_or_else(|| bad("a non-negative integer"))?),
-                "minProperties" => node.min_properties = Some(count(value).ok_or_else(|| bad("a non-negative integer"))?),
-                "maxProperties" => node.max_properties = Some(count(value).ok_or_else(|| bad("a non-negative integer"))?),
+                "prefixItems" => {
+                    node.prefix = self
+                        .list(value, down, &at_key)
+                        .map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?
+                }
+                "minItems" => {
+                    node.min_items =
+                        Some(count(value).ok_or_else(|| bad("a non-negative integer"))?)
+                }
+                "maxItems" => {
+                    node.max_items =
+                        Some(count(value).ok_or_else(|| bad("a non-negative integer"))?)
+                }
+                "minLength" => {
+                    node.min_length =
+                        Some(count(value).ok_or_else(|| bad("a non-negative integer"))?)
+                }
+                "maxLength" => {
+                    node.max_length =
+                        Some(count(value).ok_or_else(|| bad("a non-negative integer"))?)
+                }
+                "minProperties" => {
+                    node.min_properties =
+                        Some(count(value).ok_or_else(|| bad("a non-negative integer"))?)
+                }
+                "maxProperties" => {
+                    node.max_properties =
+                        Some(count(value).ok_or_else(|| bad("a non-negative integer"))?)
+                }
                 "uniqueItems" => node.unique = value.as_bool().ok_or_else(|| bad("a boolean"))?,
                 "minimum" => node.minimum = Some(number(value).ok_or_else(|| bad("a number"))?),
                 "maximum" => node.maximum = Some(number(value).ok_or_else(|| bad("a number"))?),
-                "exclusiveMinimum" => node.exclusive_minimum = Some(number(value).ok_or_else(|| bad("a number"))?),
-                "exclusiveMaximum" => node.exclusive_maximum = Some(number(value).ok_or_else(|| bad("a number"))?),
-                "anyOf" => node.any_of = self.list(value, down, &at_key).map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?,
-                "oneOf" => node.one_of = self.list(value, down, &at_key).map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?,
-                "allOf" => node.all_of = self.list(value, down, &at_key).map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?,
+                "exclusiveMinimum" => {
+                    node.exclusive_minimum = Some(number(value).ok_or_else(|| bad("a number"))?)
+                }
+                "exclusiveMaximum" => {
+                    node.exclusive_maximum = Some(number(value).ok_or_else(|| bad("a number"))?)
+                }
+                "anyOf" => {
+                    node.any_of = self
+                        .list(value, down, &at_key)
+                        .map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?
+                }
+                "oneOf" => {
+                    node.one_of = self
+                        .list(value, down, &at_key)
+                        .map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?
+                }
+                "allOf" => {
+                    node.all_of = self
+                        .list(value, down, &at_key)
+                        .map_err(|e| e.unwrap_or_else(|| bad("a non-empty array of schemas")))?
+                }
                 "not" => node.not = Some(self.compile(value, down, &at_key)?),
                 "$ref" => {
                     let target = value.as_str().ok_or_else(|| bad("a string"))?;
@@ -315,7 +378,10 @@ impl<'a> Compiler<'a> {
                 }
                 "$defs" | "definitions" => {
                     if depth != 0 {
-                        return Err(format!("{}: `{key}` is supported only at the root", here(&at_key)));
+                        return Err(format!(
+                            "{}: `{key}` is supported only at the root",
+                            here(&at_key)
+                        ));
                     }
                     if !value.is_object() {
                         return Err(bad("an object of schemas"));
@@ -323,7 +389,10 @@ impl<'a> Compiler<'a> {
                 }
                 "unevaluatedProperties" | "unevaluatedItems" => {
                     if value != &Value::Bool(true) {
-                        return Err(format!("{}: keyword `{key}` is supported only as `true`", here(at)));
+                        return Err(format!(
+                            "{}: keyword `{key}` is supported only as `true`",
+                            here(at)
+                        ));
                     }
                 }
                 annotation if ANNOTATIONS.contains(&annotation) => {}
@@ -339,11 +408,19 @@ impl<'a> Compiler<'a> {
     /// Compiles a non-empty array of schemas. Output: their indexes; on
     /// failure the error of a sub-schema, or None when `value` is not a
     /// non-empty array.
-    fn list(&mut self, value: &Value, depth: usize, at: &str) -> Result<Vec<usize>, Option<String>> {
+    fn list(
+        &mut self,
+        value: &Value,
+        depth: usize,
+        at: &str,
+    ) -> Result<Vec<usize>, Option<String>> {
         let items = value.as_array().filter(|a| !a.is_empty()).ok_or(None)?;
         let mut out = Vec::with_capacity(items.len());
         for (i, sub) in items.iter().enumerate() {
-            out.push(self.compile(sub, depth, &format!("{at}/{i}")).map_err(Some)?);
+            out.push(
+                self.compile(sub, depth, &format!("{at}/{i}"))
+                    .map_err(Some)?,
+            );
         }
         Ok(out)
     }
@@ -369,7 +446,11 @@ impl<'a> Compiler<'a> {
         let (key, name) = target
             .strip_prefix("#/$defs/")
             .map(|n| ("$defs", n))
-            .or_else(|| target.strip_prefix("#/definitions/").map(|n| ("definitions", n)))
+            .or_else(|| {
+                target
+                    .strip_prefix("#/definitions/")
+                    .map(|n| ("definitions", n))
+            })
             .ok_or_else(refused)?;
         if name.contains('/') {
             return Err(refused());
@@ -379,10 +460,17 @@ impl<'a> Compiler<'a> {
             .root
             .get(key)
             .and_then(|defs| defs.get(&name))
-            .ok_or_else(|| format!("{}: `$ref` `{}` names no definition", here(at), clip(target.to_owned())))?;
+            .ok_or_else(|| {
+                format!(
+                    "{}: `$ref` `{}` names no definition",
+                    here(at),
+                    clip(target.to_owned())
+                )
+            })?;
         let index = self.alloc()?;
         self.refs.insert(target.to_owned(), index);
-        self.pending.push((index, def, target.trim_start_matches('#').to_owned()));
+        self.pending
+            .push((index, def, target.trim_start_matches('#').to_owned()));
         Ok(index)
     }
 }
@@ -672,7 +760,9 @@ impl Run<'_> {
     fn check(&mut self, node: usize, value: &Value, depth: usize) -> bool {
         self.steps += 1;
         if self.steps > MAX_STEPS {
-            self.abort(format!("the check needed more than {MAX_STEPS} steps and stopped"));
+            self.abort(format!(
+                "the check needed more than {MAX_STEPS} steps and stopped"
+            ));
         }
         if depth > MAX_VALUE_DEPTH {
             self.abort(too_deep());
@@ -699,7 +789,11 @@ impl Run<'_> {
         if let Some(types) = &n.types {
             if !types.iter().any(|k| k.matches(value)) {
                 let names: Vec<&str> = types.iter().map(|k| k.name()).collect();
-                self.report(format!("expected {}, got {}", names.join(" or "), kind_of(value)));
+                self.report(format!(
+                    "expected {}, got {}",
+                    names.join(" or "),
+                    kind_of(value)
+                ));
                 return false;
             }
         }
@@ -726,19 +820,41 @@ impl Run<'_> {
                 if n.min_length.is_some() || n.max_length.is_some() {
                     let length = s.chars().count() as u64;
                     if n.min_length.is_some_and(|min| length < min) {
-                        fail!(format!("string is shorter than {} characters", n.min_length.unwrap_or(0)));
+                        fail!(format!(
+                            "string is shorter than {} characters",
+                            n.min_length.unwrap_or(0)
+                        ));
                     }
                     if n.max_length.is_some_and(|max| length > max) {
-                        fail!(format!("string is longer than {} characters", n.max_length.unwrap_or(0)));
+                        fail!(format!(
+                            "string is longer than {} characters",
+                            n.max_length.unwrap_or(0)
+                        ));
                     }
                 }
             }
             Value::Number(x) => {
                 let bounds = [
-                    (&n.minimum, [Ordering::Greater, Ordering::Equal], "below the minimum"),
-                    (&n.maximum, [Ordering::Less, Ordering::Equal], "above the maximum"),
-                    (&n.exclusive_minimum, [Ordering::Greater, Ordering::Greater], "not above the exclusive minimum"),
-                    (&n.exclusive_maximum, [Ordering::Less, Ordering::Less], "not below the exclusive maximum"),
+                    (
+                        &n.minimum,
+                        [Ordering::Greater, Ordering::Equal],
+                        "below the minimum",
+                    ),
+                    (
+                        &n.maximum,
+                        [Ordering::Less, Ordering::Equal],
+                        "above the maximum",
+                    ),
+                    (
+                        &n.exclusive_minimum,
+                        [Ordering::Greater, Ordering::Greater],
+                        "not above the exclusive minimum",
+                    ),
+                    (
+                        &n.exclusive_maximum,
+                        [Ordering::Less, Ordering::Less],
+                        "not below the exclusive maximum",
+                    ),
                 ];
                 for (limit, allowed, what) in bounds {
                     if let Some(limit) = limit {
@@ -751,10 +867,16 @@ impl Run<'_> {
             Value::Array(items) => {
                 let len = items.len() as u64;
                 if n.min_items.is_some_and(|min| len < min) {
-                    fail!(format!("array has fewer than {} items", n.min_items.unwrap_or(0)));
+                    fail!(format!(
+                        "array has fewer than {} items",
+                        n.min_items.unwrap_or(0)
+                    ));
                 }
                 if n.max_items.is_some_and(|max| len > max) {
-                    fail!(format!("array has more than {} items", n.max_items.unwrap_or(0)));
+                    fail!(format!(
+                        "array has more than {} items",
+                        n.max_items.unwrap_or(0)
+                    ));
                 }
                 if n.unique {
                     let mut seen = HashSet::with_capacity(items.len());
@@ -798,7 +920,12 @@ impl Run<'_> {
                 }
             }
         }
-        if !n.any_of.is_empty() && !n.any_of.iter().any(|&sub| self.passes(sub, value, depth + 1)) {
+        if !n.any_of.is_empty()
+            && !n
+                .any_of
+                .iter()
+                .any(|&sub| self.passes(sub, value, depth + 1))
+        {
             fail!("value matches none of the `anyOf` schemas");
         }
         if !n.one_of.is_empty() {
@@ -812,7 +939,10 @@ impl Run<'_> {
                 }
             }
             if matched != 1 {
-                fail!(format!("value matches {} of the `oneOf` schemas, not exactly one", if matched > 1 { "more than one" } else { "none" }));
+                fail!(format!(
+                    "value matches {} of the `oneOf` schemas, not exactly one",
+                    if matched > 1 { "more than one" } else { "none" }
+                ));
             }
         }
         if let Some(sub) = n.not {
@@ -833,14 +963,20 @@ impl Run<'_> {
         let len = map.len() as u64;
         if n.min_properties.is_some_and(|min| len < min) {
             ok = false;
-            self.report(format!("object has fewer than {} properties", n.min_properties.unwrap_or(0)));
+            self.report(format!(
+                "object has fewer than {} properties",
+                n.min_properties.unwrap_or(0)
+            ));
             if self.stop() {
                 return false;
             }
         }
         if n.max_properties.is_some_and(|max| len > max) {
             ok = false;
-            self.report(format!("object has more than {} properties", n.max_properties.unwrap_or(0)));
+            self.report(format!(
+                "object has more than {} properties",
+                n.max_properties.unwrap_or(0)
+            ));
             if self.stop() {
                 return false;
             }

@@ -181,8 +181,16 @@ const SKIPPABLE_LAST: &str = "name = 'report'\n[crew]\nprocess = 'sequential'\n\
 #[tokio::test]
 async fn crew_whose_last_task_is_skipped_answers_with_the_task_before() {
     let model = FnModel::new("fake/m", |req| {
-        let asked = req.messages.iter().map(Message::text_content).collect::<String>();
-        let reply = if asked.contains("Collect facts.") { "facts" } else { "report" };
+        let asked = req
+            .messages
+            .iter()
+            .map(Message::text_content)
+            .collect::<String>();
+        let reply = if asked.contains("Collect facts.") {
+            "facts"
+        } else {
+            "report"
+        };
         text_reply(reply, 10)
     });
     let f = fixture(model, ToolRegistry::new(), Conditions::new());
@@ -380,7 +388,13 @@ async fn absent_nullable_read_is_null_for_tools_and_agents() {
         panic!("an absent nullable read does not fail the run");
     };
     assert_eq!(log.lock().unwrap().as_slice(), &[json!({"maybe": null})]);
-    assert!(state["reply"].as_str().unwrap().contains(r#"{"maybe":null}"#), "{state:?}");
+    assert!(
+        state["reply"]
+            .as_str()
+            .unwrap()
+            .contains(r#"{"maybe":null}"#),
+        "{state:?}"
+    );
     assert!(!state.contains_key("maybe"));
 }
 
@@ -1376,7 +1390,9 @@ const THREE_TOOLS: &str = "name = 'three'\nstart = 'a'\n[[nodes]]\nid = 'a'\nkin
 fn ok_tool() -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools
-        .register(FnTool::new("t", |_, _| async { Ok(ToolOutput::text("ok")) }))
+        .register(FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("ok"))
+        }))
         .unwrap();
     tools
 }
@@ -1393,14 +1409,22 @@ async fn graph_step_and_edge_emit_spans() {
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
     let records = trace_records(&sink);
     let steps = named(&records, "graph.step");
-    let nodes: Vec<&str> = steps.iter().map(|r| r["fields"]["node"].as_str().unwrap()).collect();
+    let nodes: Vec<&str> = steps
+        .iter()
+        .map(|r| r["fields"]["node"].as_str().unwrap())
+        .collect();
     assert_eq!(nodes, ["a", "b", "c"]);
-    assert!(steps.iter().all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool"));
+    assert!(steps
+        .iter()
+        .all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool"));
     let edges: Vec<(&str, &str)> = named(&records, "graph.edge")
         .iter()
         .map(|r| {
             assert_eq!(r["t"], "event");
-            (r["fields"]["from"].as_str().unwrap(), r["fields"]["to"].as_str().unwrap())
+            (
+                r["fields"]["from"].as_str().unwrap(),
+                r["fields"]["to"].as_str().unwrap(),
+            )
         })
         .collect();
     assert_eq!(edges, [("a", "b"), ("b", "c"), ("c", "e")]);
@@ -1468,12 +1492,19 @@ async fn max_steps_law_event_is_emitted() {
     drop(tracer);
     let records = trace_records(&sink);
     let laws = named(&records, "law.check");
-    assert!(laws.iter().all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps"));
-    assert_eq!(laws.iter().filter(|r| r["fields"]["held"] == false).count(), 1);
+    assert!(laws
+        .iter()
+        .all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps"));
+    assert_eq!(
+        laws.iter().filter(|r| r["fields"]["held"] == false).count(),
+        1
+    );
     assert_eq!(laws.last().unwrap()["fields"]["held"], false);
     assert_eq!(laws.last().unwrap()["fields"]["max_steps"], 5);
     let edges = named(&records, "graph.edge");
-    assert!(edges.iter().any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true"));
+    assert!(edges
+        .iter()
+        .any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true"));
 }
 
 #[tokio::test]
@@ -1481,11 +1512,19 @@ async fn agent_node_applies_persona_trace_keys() {
     let (mut f, _) = linear();
     f.io.personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",
-        [persona("planner", "trace = ['models']\n[output]\nsteps = 'list'")],
+        [persona(
+            "planner",
+            "trace = ['models']\n[output]\nsteps = 'list'",
+        )],
     ))]);
-    let mut run = GraphRun::new(wf(LINEAR), input(&[("goal", json!("run 5k"))]), Limits::default(), &f.io)
-        .await
-        .unwrap();
+    let mut run = GraphRun::new(
+        wf(LINEAR),
+        input(&[("goal", json!("run 5k"))]),
+        Limits::default(),
+        &f.io,
+    )
+    .await
+    .unwrap();
     let sink = Arc::new(troupekit_trace::MemorySink::default());
     let tracer = troupekit_trace::Tracer::builder()
         .categories(troupekit_trace::TraceSet::none())
@@ -1496,8 +1535,15 @@ async fn agent_node_applies_persona_trace_keys() {
     drop(tracer);
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
     let records = trace_records(&sink);
-    assert_eq!(named(&records, "model.call").len(), 1, "the persona's keys add models");
-    assert!(named(&records, "graph.step").is_empty(), "the host scope keeps graphs off");
+    assert_eq!(
+        named(&records, "model.call").len(),
+        1,
+        "the persona's keys add models"
+    );
+    assert!(
+        named(&records, "graph.step").is_empty(),
+        "the host scope keeps graphs off"
+    );
     assert!(named(&records, "tool.call").is_empty());
 }
 
@@ -1509,7 +1555,10 @@ async fn only_a_host_kind_marks_the_graph_host_failed() {
         (ProviderErrorKind::Auth, false),
     ] {
         let model = FnModel::new("fake/m", move |_| {
-            Err(ProviderError::new(kind, "host model callback failed: offline"))
+            Err(ProviderError::new(
+                kind,
+                "host model callback failed: offline",
+            ))
         });
         let tools = saving_tool(Arc::new(Mutex::new(Vec::new())));
         let f = fixture(model, tools, Conditions::new());
@@ -1603,17 +1652,25 @@ async fn tool_node_spend_is_recorded_once_per_ledger_key() {
     let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
         .await
         .unwrap();
-    assert!(matches!(drive(&mut run, &f.io).await, GraphOutcome::Done(_)));
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
     assert_eq!(total(&f).await, 700);
     let recorded = ToolOutput::text("ok")
         .with_usage(spend)
         .with_recorded_keys(vec!["goal:1".into()]);
     let (f, w) = spending_tool(recorded, caps);
-    let mut run = GraphRun::new(w, Map::new(), limits, &f.io)
-        .await
-        .unwrap();
-    assert!(matches!(drive(&mut run, &f.io).await, GraphOutcome::Done(_)));
-    assert_eq!(total(&f).await, 0, "the tool already recorded it in this ledger");
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(
+        total(&f).await,
+        0,
+        "the tool already recorded it in this ledger"
+    );
     assert_eq!(run.usage().cost_usd_micros, 700);
 }
 
@@ -1643,14 +1700,27 @@ async fn two_graph_runs_of_one_user_never_both_spend_the_room_in_tool_nodes() {
         }),
         ..Limits::default()
     };
-    let mut a = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io).await.unwrap();
-    let mut b = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io).await.unwrap();
+    let mut a = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    let mut b = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
     let _ = tokio::join!(drive(&mut a, &f.io), drive(&mut b, &f.io));
     let total = f.io.agent.ledger().period_total("user:u").await.unwrap();
     assert!(total > 0, "the tool nodes spent nothing");
-    assert!(total <= 1_000_000, "two graph runs of one user spent {total} under a cap of 1000000");
-    let room = troupekit_agent::budget::period_room(&limits, f.io.agent.ledger()).await.unwrap();
-    assert_eq!(room, Some(1_000_000 - total), "a tool node hold outlived its step");
+    assert!(
+        total <= 1_000_000,
+        "two graph runs of one user spent {total} under a cap of 1000000"
+    );
+    let room = troupekit_agent::budget::period_room(&limits, f.io.agent.ledger())
+        .await
+        .unwrap();
+    assert_eq!(
+        room,
+        Some(1_000_000 - total),
+        "a tool node hold outlived its step"
+    );
 }
 
 #[tokio::test]
@@ -1714,7 +1784,9 @@ impl troupekit_core::store::UsageLedger for Downable {
         usage: troupekit_core::event::Usage,
     ) -> Result<(), troupekit_core::error::CoreError> {
         if self.down.load(Ordering::SeqCst) {
-            return Err(troupekit_core::error::CoreError::Store("database is locked".into()));
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
         }
         self.inner.record(key, usage).await
     }
@@ -1771,7 +1843,11 @@ async fn a_budget_paused_node_that_owes_is_charged_before_the_graph_waits() {
     ledger.down.store(true, Ordering::SeqCst);
     assert!(matches!(run.step(&io).await, GraphOutcome::RetryAt { .. }));
     assert!(run.owes(), "the first judge's cost is refused");
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the second judge never runs");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the second judge never runs"
+    );
     let out = run.step(&io).await;
     assert!(
         matches!(out, GraphOutcome::RetryAt { .. }),
@@ -1788,5 +1864,9 @@ async fn a_budget_paused_node_that_owes_is_charged_before_the_graph_waits() {
     );
     assert!(!run.owes());
     assert!(ledger.period_total("user-1").await.unwrap() > answered);
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "no paid call is made again");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "no paid call is made again"
+    );
 }

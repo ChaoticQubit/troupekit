@@ -624,15 +624,28 @@ async fn a_tool_under_period_caps_only_is_capped_at_the_period_room() {
     let mut s = setup(vec![calls(&[("c1", "cap")]), text("done")], PRICE);
     let seen = caps.clone();
     s.io.tools
-        .register(Arc::new(typed_tool("cap", "records its cap", move |_: Q, ctx: ToolContext| {
-            let seen = seen.clone();
-            async move {
-                seen.lock().unwrap().push(ctx.max_usd_micros);
-                Ok(ToolOutput::text("ok"))
-            }
-        })))
+        .register(Arc::new(typed_tool(
+            "cap",
+            "records its cap",
+            move |_: Q, ctx: ToolContext| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(ctx.max_usd_micros);
+                    Ok(ToolOutput::text("ok"))
+                }
+            },
+        )))
         .unwrap();
-    s.ledger.record("team", Usage { cost_usd_micros: 400_000, ..Default::default() }).await.unwrap();
+    s.ledger
+        .record(
+            "team",
+            Usage {
+                cost_usd_micros: 400_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let limits = Limits {
         scope: Some(PeriodLimit {
             key: "team".into(),
@@ -643,7 +656,10 @@ async fn a_tool_under_period_caps_only_is_capped_at_the_period_room() {
     let mut run = AgentRun::new(&persona("tools = ['cap']"), ask(), limits, &s.io)
         .await
         .unwrap();
-    assert!(matches!(run_to_end(&mut run, &s.io).await, StepOutcome::Done(_)));
+    assert!(matches!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(_)
+    ));
     let caps = caps.lock().unwrap().clone();
     assert_eq!(caps.len(), 1);
     assert!(
@@ -1069,7 +1085,10 @@ impl Model for FailsBilled {
         Err(failed_after_usage(&self.0).error)
     }
 
-    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
         Err(failed_after_usage(&self.0))
     }
 
@@ -1085,9 +1104,8 @@ impl Model for FailsBilled {
 #[tokio::test]
 async fn a_failed_call_that_reported_usage_is_billed() {
     let s = setup(vec![], PRICE);
-    let io = s
-        .io
-        .with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
+    let io =
+        s.io.with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
     let limits = Limits {
         scope: Some(PeriodLimit {
             key: "goal:1".into(),
@@ -1101,7 +1119,11 @@ async fn a_failed_call_that_reported_usage_is_billed() {
     let one = PRICE.cost_usd_micros(&usage(10, 5));
     assert!(one > 0);
     assert!(matches!(run.step(&io).await, StepOutcome::Retry { .. }));
-    assert_eq!(run.usage().cost_usd_micros, one, "a retryable failure is billed");
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        one,
+        "a retryable failure is billed"
+    );
     assert_eq!(
         run.step(&io).await,
         StepOutcome::Failed("Decode: cut after usage".into())
@@ -1189,7 +1211,10 @@ impl Model for FailsOnceThenAnswers {
         self.next().map_err(|failed| failed.error)
     }
 
-    async fn complete_billed(&self, _: &CompletionRequest) -> Result<CompletionResponse, FailedCall> {
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
         self.next()
     }
 
@@ -1315,7 +1340,10 @@ async fn a_model_metered_at_another_price_is_billed_at_the_handle_price() {
 
 #[tokio::test]
 async fn retry_count_survives_the_checkpoint() {
-    let limited = Err(ProviderError::new(ProviderErrorKind::RateLimited, "slow down"));
+    let limited = Err(ProviderError::new(
+        ProviderErrorKind::RateLimited,
+        "slow down",
+    ));
     let s = setup(vec![limited, text("hi")], PRICE);
     let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
         .await
@@ -1330,15 +1358,34 @@ async fn retry_count_survives_the_checkpoint() {
 
 #[test]
 fn stricter_limits_tighten_a_shared_key_and_a_new_period_key_replaces_the_saved_one() {
-    let period = |key: &str, max: u64| Some(PeriodLimit { key: key.into(), max_usd_micros: max });
-    let saved = Limits { call: Some(5), run: None, scope: period("goal:1", 100), user: period("u1", 50) };
-    let current = Limits { call: Some(9), run: Some(30), scope: period("goal:1", 40), user: period("u2", 70) };
+    let period = |key: &str, max: u64| {
+        Some(PeriodLimit {
+            key: key.into(),
+            max_usd_micros: max,
+        })
+    };
+    let saved = Limits {
+        call: Some(5),
+        run: None,
+        scope: period("goal:1", 100),
+        user: period("u1", 50),
+    };
+    let current = Limits {
+        call: Some(9),
+        run: Some(30),
+        scope: period("goal:1", 40),
+        user: period("u2", 70),
+    };
     let combined = saved.stricter(&current);
     assert_eq!(combined.call, Some(5));
     assert_eq!(combined.run, Some(30));
     assert_eq!(combined.scope, period("goal:1", 40));
     assert_eq!(combined.user, period("u2", 70));
-    let kept = Limits { user: period("u1", 50), ..Limits::default() }.stricter(&Limits::default());
+    let kept = Limits {
+        user: period("u1", 50),
+        ..Limits::default()
+    }
+    .stricter(&Limits::default());
     assert_eq!(kept.user, period("u1", 50));
 }
 
@@ -1802,9 +1849,15 @@ async fn set_trace_accepts_an_absolute_file() {
     run.set_trace(spec.clone());
     assert_eq!(run.trace(), Some(spec.clone()));
     let cp = run.checkpoint();
-    assert!(cp.state["trace"]["file"].is_null(), "a code-set absolute path is not stored");
+    assert!(
+        cp.state["trace"]["file"].is_null(),
+        "a code-set absolute path is not stored"
+    );
     let restored = AgentRun::from_checkpoint(&cp).unwrap();
-    assert_eq!(restored.trace(), Some(troupekit_trace::TraceSpec::default()));
+    assert_eq!(
+        restored.trace(),
+        Some(troupekit_trace::TraceSpec::default())
+    );
 }
 
 #[tokio::test]
@@ -1893,7 +1946,10 @@ async fn only_a_host_kind_marks_the_run_host_failed() {
         (ProviderErrorKind::Auth, false),
     ] {
         let s = setup(
-            vec![Err(ProviderError::new(kind, "host model callback failed: offline"))],
+            vec![Err(ProviderError::new(
+                kind,
+                "host model callback failed: offline",
+            ))],
             PRICE,
         );
         let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io)
@@ -1948,12 +2004,21 @@ async fn run_usage_saturates_instead_of_wrapping() {
 
 #[tokio::test]
 async fn step_keeps_content_only_when_scope_and_spec_both_keep_it() {
-    for (scope, spec, kept) in [(true, false, false), (false, true, false), (true, true, true)] {
+    for (scope, spec, kept) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
         let s = setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE);
         let (tracer, sink) = traced(scope);
-        let mut run = AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), &s.io)
-            .await
-            .unwrap();
+        let mut run = AgentRun::new(
+            &persona("tools = ['echo']"),
+            ask(),
+            Limits::default(),
+            &s.io,
+        )
+        .await
+        .unwrap();
         run.set_trace(troupekit_trace::TraceSpec::default().with_content(spec));
         tracer.in_scope(run_to_end(&mut run, &s.io)).await;
         drop(tracer);
@@ -2205,10 +2270,18 @@ async fn a_restored_run_releases_the_store_hold_of_its_unrecorded_cost() {
         .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     let cost = run.usage().cost_usd_micros;
-    assert_eq!(ledger.holds(), 1, "the hold stays while the cost is unrecorded");
+    assert_eq!(
+        ledger.holds(),
+        1,
+        "the hold stays while the cost is unrecorded"
+    );
     let saved = run.checkpoint();
     drop(run);
-    assert_eq!(ledger.holds(), 1, "a store hold outlives the process that took it");
+    assert_eq!(
+        ledger.holds(),
+        1,
+        "a store hold outlives the process that took it"
+    );
     let mut restored = AgentRun::from_checkpoint(&saved).unwrap();
     assert!(restored.owes());
     let out = step_to_end(&mut restored, &s.io).await;
@@ -2315,8 +2388,14 @@ async fn a_settle_cancelled_after_the_ledger_wrote_records_the_cost_once() {
         .await
         .unwrap();
     let cut = tokio::time::timeout(Duration::from_millis(200), run.step(&s.io)).await;
-    assert!(cut.is_err(), "the step was cancelled inside the ledger write");
-    assert!(ledger.total("goal:5") > 0, "the ledger took the cost before the cancel");
+    assert!(
+        cut.is_err(),
+        "the step was cancelled inside the ledger write"
+    );
+    assert!(
+        ledger.total("goal:5") > 0,
+        "the ledger took the cost before the cancel"
+    );
     let out = step_to_end(&mut run, &s.io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
     assert_eq!(
@@ -2421,11 +2500,18 @@ async fn a_fork_never_owes_its_parents_unrecorded_spend() {
     let mut child = run.fork();
     assert!(!child.owes(), "the fork does not owe the parent's spend");
     let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap().fork();
-    assert!(!restored.owes(), "a fork of the saved run does not owe it either");
+    assert!(
+        !restored.owes(),
+        "a fork of the saved run does not owe it either"
+    );
     ledger.down.store(false, Ordering::SeqCst);
     run.settle_owed(&s.io).await.unwrap();
     child.settle_owed(&s.io).await.unwrap();
     restored.settle_owed(&s.io).await.unwrap();
     assert!(!run.owes());
-    assert_eq!(ledger.period_total("goal:8").await.unwrap(), cost, "charged once");
+    assert_eq!(
+        ledger.period_total("goal:8").await.unwrap(),
+        cost,
+        "charged once"
+    );
 }

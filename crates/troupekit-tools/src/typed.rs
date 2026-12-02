@@ -1,6 +1,6 @@
+use crate::schema::JsonSchema;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
-use crate::schema::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::future::Future;
@@ -26,7 +26,10 @@ where
     Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
 {
     let schema = A::json_schema();
-    assert!(schema.is_object(), "tool arguments are a struct, so an object schema");
+    assert!(
+        schema.is_object(),
+        "tool arguments are a struct, so an object schema"
+    );
     TypedTool {
         spec: ToolSpec {
             name: name.into(),

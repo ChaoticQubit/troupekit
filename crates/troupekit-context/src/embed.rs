@@ -23,7 +23,10 @@ pub struct EmbedFailure {
 
 impl From<ContextError> for EmbedFailure {
     fn from(error: ContextError) -> Self {
-        EmbedFailure { error, usage: Usage::default() }
+        EmbedFailure {
+            error,
+            usage: Usage::default(),
+        }
     }
 }
 
@@ -60,7 +63,10 @@ pub trait Embedder: Send + Sync {
     /// returns a failure with what it was charged for it.
     /// Output: the vectors and usage, or the failure.
     async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
-        Ok(Embedded { vectors: self.embed(texts).await?, usage: Usage::default() })
+        Ok(Embedded {
+            vectors: self.embed(texts).await?,
+            usage: Usage::default(),
+        })
     }
 
     /// The price per million input tokens, in USD micros, used to check a
@@ -106,7 +112,11 @@ pub struct Meter<'a> {
 impl<'a> Meter<'a> {
     /// Meters `inner` into `used`, with no cap. Output: the meter.
     pub fn new(inner: &'a dyn Embedder, used: &'a Mutex<Usage>) -> Self {
-        Self { inner, used, cap_usd_micros: None }
+        Self {
+            inner,
+            used,
+            cap_usd_micros: None,
+        }
     }
 
     /// Refuses calls once the total in `used` plus a call's worst cost
@@ -151,25 +161,43 @@ impl Embedder for Meter<'_> {
     }
 
     async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
-        let size = self.inner.max_batch().filter(|n| *n > 0).unwrap_or(texts.len().max(1));
+        let size = self
+            .inner
+            .max_batch()
+            .filter(|n| *n > 0)
+            .unwrap_or(texts.len().max(1));
         let mut all = Embedded::default();
         for batch in texts.chunks(size) {
             if let Some(cap) = self.cap_usd_micros {
                 if !self.inner.price_verified() {
-                    let error = ContextError::Embed("the embedder's price is not confirmed, so it cannot run under a spend cap".into());
-                    return Err(EmbedFailure { error, usage: all.usage });
+                    let error = ContextError::Embed(
+                        "the embedder's price is not confirmed, so it cannot run under a spend cap"
+                            .into(),
+                    );
+                    return Err(EmbedFailure {
+                        error,
+                        usage: all.usage,
+                    });
                 }
                 let worst = worst_cost_usd_micros(batch, self.inner.price_usd_micros_per_mtok());
                 if self.spent().cost_usd_micros.saturating_add(worst) > cap {
-                    let error = ContextError::Embed(format!("embedding would pass the spend cap of {cap} USD micros"));
-                    return Err(EmbedFailure { error, usage: all.usage });
+                    let error = ContextError::Embed(format!(
+                        "embedding would pass the spend cap of {cap} USD micros"
+                    ));
+                    return Err(EmbedFailure {
+                        error,
+                        usage: all.usage,
+                    });
                 }
             }
             let out = match self.inner.embed_metered(batch).await {
                 Ok(out) => out,
                 Err(failure) => {
                     *self.used.lock().unwrap_or_else(|p| p.into_inner()) += failure.usage;
-                    return Err(EmbedFailure { error: failure.error, usage: all.usage + failure.usage });
+                    return Err(EmbedFailure {
+                        error: failure.error,
+                        usage: all.usage + failure.usage,
+                    });
                 }
             };
             *self.used.lock().unwrap_or_else(|p| p.into_inner()) += out.usage;
@@ -183,13 +211,24 @@ impl Embedder for Meter<'_> {
 /// Calls `embedder` on `texts` and checks the shape of what comes back.
 /// Returns `ContextError::Embed` when the vector count differs from the text
 /// count or any vector is not `dims()` long; otherwise the vectors.
-pub async fn embed_checked(embedder: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+pub async fn embed_checked(
+    embedder: &dyn Embedder,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, ContextError> {
     let vectors = embedder.embed(texts).await?;
     if vectors.len() != texts.len() {
-        return Err(ContextError::Embed(format!("expected {} vectors, got {}", texts.len(), vectors.len())));
+        return Err(ContextError::Embed(format!(
+            "expected {} vectors, got {}",
+            texts.len(),
+            vectors.len()
+        )));
     }
     if let Some(v) = vectors.iter().find(|v| v.len() != embedder.dims()) {
-        return Err(ContextError::Embed(format!("expected {} dimensions, got {}", embedder.dims(), v.len())));
+        return Err(ContextError::Embed(format!(
+            "expected {} dimensions, got {}",
+            embedder.dims(),
+            v.len()
+        )));
     }
     Ok(vectors)
 }
@@ -268,11 +307,16 @@ mod tests {
     }
 
     fn one(e: &HashingEmbedder, text: &str) -> Vec<f32> {
-        tokio_test_block(e.embed(&[text.to_string()])).unwrap().remove(0)
+        tokio_test_block(e.embed(&[text.to_string()]))
+            .unwrap()
+            .remove(0)
     }
 
     fn tokio_test_block<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
     }
 
     #[test]
@@ -295,9 +339,21 @@ mod tests {
     #[tokio::test]
     async fn checked_rejects_wrong_shape() {
         let texts = vec!["a".to_string(), "b".to_string()];
-        assert!(matches!(embed_checked(&Bad { count: 1, len: 4 }, &texts).await, Err(ContextError::Embed(_))));
-        assert!(matches!(embed_checked(&Bad { count: 2, len: 3 }, &texts).await, Err(ContextError::Embed(_))));
-        assert_eq!(embed_checked(&Bad { count: 2, len: 4 }, &texts).await.unwrap().len(), 2);
+        assert!(matches!(
+            embed_checked(&Bad { count: 1, len: 4 }, &texts).await,
+            Err(ContextError::Embed(_))
+        ));
+        assert!(matches!(
+            embed_checked(&Bad { count: 2, len: 3 }, &texts).await,
+            Err(ContextError::Embed(_))
+        ));
+        assert_eq!(
+            embed_checked(&Bad { count: 2, len: 4 }, &texts)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     struct Priced;
@@ -313,8 +369,15 @@ mod tests {
         }
 
         async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
-            let usage = Usage { input_tokens: 10, cost_usd_micros: 7, ..Usage::default() };
-            Ok(Embedded { vectors: self.embed(texts).await?, usage })
+            let usage = Usage {
+                input_tokens: 10,
+                cost_usd_micros: 7,
+                ..Usage::default()
+            };
+            Ok(Embedded {
+                vectors: self.embed(texts).await?,
+                usage,
+            })
         }
 
         fn price_usd_micros_per_mtok(&self) -> u64 {
@@ -331,9 +394,22 @@ mod tests {
         assert_eq!(embed_checked(&meter, &text).await.unwrap().len(), 1);
         assert_eq!(used.lock().unwrap().cost_usd_micros, 14);
         assert_eq!(used.lock().unwrap().input_tokens, 20);
-        assert!(matches!(embed_checked(&meter, &text).await, Err(ContextError::Embed(_))), "14 spent plus a worst of 4 passes 17");
-        assert_eq!(used.lock().unwrap().cost_usd_micros, 14, "a refused call is never sent");
-        assert_eq!(worst_cost_usd_micros(&["ab".into(), "c".into()], 1_000_000), 3);
+        assert!(
+            matches!(
+                embed_checked(&meter, &text).await,
+                Err(ContextError::Embed(_))
+            ),
+            "14 spent plus a worst of 4 passes 17"
+        );
+        assert_eq!(
+            used.lock().unwrap().cost_usd_micros,
+            14,
+            "a refused call is never sent"
+        );
+        assert_eq!(
+            worst_cost_usd_micros(&["ab".into(), "c".into()], 1_000_000),
+            3
+        );
         assert_eq!(worst_cost_usd_micros(&["a".into()], 1), 1, "rounded up");
     }
 
@@ -358,15 +434,22 @@ mod tests {
     async fn meter_refuses_an_unconfirmed_price_only_under_a_cap() {
         let used = Mutex::new(Usage::default());
         let text = vec!["abcd".to_string()];
-        assert!(embed_checked(&Meter::new(&Unconfirmed, &used), &text).await.is_ok());
+        assert!(embed_checked(&Meter::new(&Unconfirmed, &used), &text)
+            .await
+            .is_ok());
         let capped = Meter::new(&Unconfirmed, &used).with_cap(Some(u64::MAX));
-        assert!(matches!(embed_checked(&capped, &text).await, Err(ContextError::Embed(_))));
+        assert!(matches!(
+            embed_checked(&capped, &text).await,
+            Err(ContextError::Embed(_))
+        ));
     }
 
     #[tokio::test]
     async fn trait_is_object_safe() {
         let e: Arc<dyn Embedder> = Arc::new(HashingEmbedder::new(8));
-        let out = embed_checked(e.as_ref(), &["hello world".to_string()]).await.unwrap();
+        let out = embed_checked(e.as_ref(), &["hello world".to_string()])
+            .await
+            .unwrap();
         assert_eq!(out[0].len(), 8);
     }
 }

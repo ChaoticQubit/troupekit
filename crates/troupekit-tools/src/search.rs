@@ -1,14 +1,14 @@
-use crate::http::{receive, HttpRequest, Transport};
 #[cfg(feature = "reqwest")]
 use crate::http::{is_public_ip, GuardedHttp, HttpLimits};
+use crate::http::{receive, HttpRequest, Transport};
 use crate::registry::Toolkit;
 #[cfg(feature = "reqwest")]
 use crate::secrets::SecretSource;
 use crate::text::{fence_capped, html_to_text, MAX_TEXT_CHARS};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
-use async_trait::async_trait;
 use crate::JsonSchema;
+use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "reqwest")]

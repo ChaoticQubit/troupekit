@@ -70,7 +70,10 @@ impl Reducer {
                 let mut list = list_of(current)?;
                 for (b, v) in writes {
                     let Value::Array(items) = v else {
-                        return Err(format!("`extend` takes a list; branch {b} wrote {}", shape(v)));
+                        return Err(format!(
+                            "`extend` takes a list; branch {b} wrote {}",
+                            shape(v)
+                        ));
                     };
                     list.extend(items.iter().cloned());
                 }
@@ -80,12 +83,20 @@ impl Reducer {
                 let mut out = match current {
                     None => Map::new(),
                     Some(Value::Object(m)) => m,
-                    Some(v) => return Err(format!("`merge` needs an object; the key holds {}", shape(&v))),
+                    Some(v) => {
+                        return Err(format!(
+                            "`merge` needs an object; the key holds {}",
+                            shape(&v)
+                        ))
+                    }
                 };
                 let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
                 for (b, v) in writes {
                     let Value::Object(m) = v else {
-                        return Err(format!("`merge` takes an object; branch {b} wrote {}", shape(v)));
+                        return Err(format!(
+                            "`merge` takes an object; branch {b} wrote {}",
+                            shape(v)
+                        ));
                     };
                     for (k, item) in m {
                         if let Some(other) = seen.insert(k, *b) {
@@ -106,7 +117,11 @@ impl Reducer {
                     if !v.is_number() {
                         let who =
                             b.map_or("the key holds".to_string(), |b| format!("branch {b} wrote"));
-                        return Err(format!("`{}` takes a number; {who} {}", self.name(), shape(v)));
+                        return Err(format!(
+                            "`{}` takes a number; {who} {}",
+                            self.name(),
+                            shape(v)
+                        ));
                     }
                 }
                 match self {
@@ -641,7 +656,9 @@ to = "done"
             assert!(!e.contains(secret), "{e}");
             assert!(e.contains("a string (21 bytes)"), "{e}");
         }
-        let e = Reducer::Append.reduce(Some(&json!(secret)), &[(0, json!(1))]).unwrap_err();
+        let e = Reducer::Append
+            .reduce(Some(&json!(secret)), &[(0, json!(1))])
+            .unwrap_err();
         assert!(!e.contains(secret) && e.contains("a string ("), "{e}");
     }
 
@@ -724,7 +741,10 @@ to = "done"
             json!(9_223_372_036_854_775_806_i64)
         );
         let w = writes(&[(0, json!(u64::MAX)), (1, json!(1))]);
-        assert!(Reducer::Sum.reduce(None, &w).unwrap_err().contains("overflows"));
+        assert!(Reducer::Sum
+            .reduce(None, &w)
+            .unwrap_err()
+            .contains("overflows"));
     }
 
     #[test]

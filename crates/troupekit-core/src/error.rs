@@ -53,7 +53,11 @@ impl ProviderError {
     /// The retry delay starts empty; add one with `with_retry_after`.
     /// Returns the new error.
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), retry_after_ms: None }
+        Self {
+            kind,
+            message: message.into(),
+            retry_after_ms: None,
+        }
     }
 
     /// Sets the retry delay to `ms` milliseconds, as sent by the provider.
@@ -70,7 +74,10 @@ impl ProviderError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self.kind,
-            ProviderErrorKind::RateLimited | ProviderErrorKind::Server | ProviderErrorKind::Network | ProviderErrorKind::Stalled
+            ProviderErrorKind::RateLimited
+                | ProviderErrorKind::Server
+                | ProviderErrorKind::Network
+                | ProviderErrorKind::Stalled
         )
     }
 }
@@ -81,17 +88,28 @@ mod tests {
 
     #[test]
     fn retryable_kinds() {
-        for k in [ProviderErrorKind::RateLimited, ProviderErrorKind::Server, ProviderErrorKind::Network, ProviderErrorKind::Stalled] {
+        for k in [
+            ProviderErrorKind::RateLimited,
+            ProviderErrorKind::Server,
+            ProviderErrorKind::Network,
+            ProviderErrorKind::Stalled,
+        ] {
             assert!(ProviderError::new(k, "x").is_retryable());
         }
-        for k in [ProviderErrorKind::Auth, ProviderErrorKind::BadRequest, ProviderErrorKind::Decode, ProviderErrorKind::Host] {
+        for k in [
+            ProviderErrorKind::Auth,
+            ProviderErrorKind::BadRequest,
+            ProviderErrorKind::Decode,
+            ProviderErrorKind::Host,
+        ] {
             assert!(!ProviderError::new(k, "x").is_retryable());
         }
     }
 
     #[test]
     fn carries_retry_after() {
-        let e = ProviderError::new(ProviderErrorKind::RateLimited, "slow down").with_retry_after(1500);
+        let e =
+            ProviderError::new(ProviderErrorKind::RateLimited, "slow down").with_retry_after(1500);
         assert_eq!(e.retry_after_ms, Some(1500));
         assert_eq!(e.to_string(), "RateLimited: slow down");
     }

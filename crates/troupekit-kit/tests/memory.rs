@@ -240,10 +240,20 @@ impl Embedder for PerByte {
         self.inner.embed(texts).await
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let bytes: u64 = texts.iter().map(|t| t.len() as u64).sum();
-        let usage = Usage { input_tokens: bytes, cost_usd_micros: bytes, ..Default::default() };
-        Ok(troupekit_context::embed::Embedded { vectors: self.inner.embed(texts).await?, usage })
+        let usage = Usage {
+            input_tokens: bytes,
+            cost_usd_micros: bytes,
+            ..Default::default()
+        };
+        Ok(troupekit_context::embed::Embedded {
+            vectors: self.inner.embed(texts).await?,
+            usage,
+        })
     }
 
     fn price_usd_micros_per_mtok(&self) -> u64 {
@@ -261,7 +271,10 @@ async fn search_under_a_user_cap(verified: bool, spent_before: u64) -> (String, 
     use troupekit_agent::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
     let dir = tempfile::tempdir().unwrap();
     let docs = docs(dir.path());
-    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified });
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified,
+    });
     let reader = || {
         Agent::new("reader")
             .instructions("Read.")
@@ -274,20 +287,32 @@ async fn search_under_a_user_cap(verified: bool, spent_before: u64) -> (String, 
     reader().build().await.unwrap();
     let ledger = Arc::new(InMemoryLedger::default());
     ledger
-        .record("user:u", Usage { cost_usd_micros: spent_before, ..Default::default() })
+        .record(
+            "user:u",
+            Usage {
+                cost_usd_micros: spent_before,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let built = reader()
         .ledger(ledger.clone())
         .limits(Limits {
-            user: Some(PeriodLimit { key: "user:u".into(), max_usd_micros: 1_000_000 }),
+            user: Some(PeriodLimit {
+                key: "user:u".into(),
+                max_usd_micros: 1_000_000,
+            }),
             ..Limits::default()
         })
         .build()
         .await
         .unwrap();
     let out = built.run_with("Refunds?").await.unwrap();
-    (out.text().to_string(), ledger.usage("user:u").cost_usd_micros)
+    (
+        out.text().to_string(),
+        ledger.usage("user:u").cost_usd_micros,
+    )
 }
 
 #[tokio::test]
@@ -295,7 +320,12 @@ async fn a_knowledge_search_past_the_user_room_is_refused_and_never_billed() {
     let room = 10;
     let (text, total) = search_under_a_user_cap(true, 1_000_000 - room).await;
     assert!(text.contains("spend cap"), "{text}");
-    assert_eq!(total, 1_000_000 - room, "the query embed of {} bytes never ran", QUERY.len());
+    assert_eq!(
+        total,
+        1_000_000 - room,
+        "the query embed of {} bytes never ran",
+        QUERY.len()
+    );
 }
 
 #[tokio::test]
@@ -324,7 +354,10 @@ impl Embedder for Parked {
         self.inner.embed(texts).await
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         if !self.parked.swap(true, Ordering::SeqCst) {
             self.entered.notify_one();
             self.go.notified().await;
@@ -366,17 +399,30 @@ impl troupekit_agent::UsageLedger for FailsFirst {
         self.inner.period_total(key).await
     }
 
-    async fn record(&self, key: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
         FailsFirst::fail(&self.failing)?;
         self.inner.record(key, usage).await
     }
 
-    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), troupekit_core::error::CoreError> {
+    async fn record_held(
+        &self,
+        key: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
         FailsFirst::fail(&self.failing)?;
         self.inner.record_held(key, usage, hold).await
     }
 
-    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
         self.inner.hold(caps, amount).await
     }
 
@@ -389,19 +435,31 @@ impl troupekit_agent::UsageLedger for FailsFirst {
         self.inner.release(id).await
     }
 
-    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, troupekit_core::error::CoreError> {
+    async fn hold_debt(
+        &self,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, troupekit_core::error::CoreError> {
         self.inner.hold_debt(keys, amount).await
     }
 }
 
 fn user_cap(max_usd_micros: u64) -> troupekit_agent::Limits {
     troupekit_agent::Limits {
-        user: Some(troupekit_agent::PeriodLimit { key: "user:u".into(), max_usd_micros }),
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros,
+        }),
         ..troupekit_agent::Limits::default()
     }
 }
 
-fn ingester(dir: &Path, embedder: Arc<dyn Embedder>, ledger: Arc<dyn troupekit_agent::UsageLedger>, limits: troupekit_agent::Limits) -> Agent {
+fn ingester(
+    dir: &Path,
+    embedder: Arc<dyn Embedder>,
+    ledger: Arc<dyn troupekit_agent::UsageLedger>,
+    limits: troupekit_agent::Limits,
+) -> Agent {
     Agent::new("reader")
         .instructions("Read.")
         .model("fake/m")
@@ -414,7 +472,11 @@ fn ingester(dir: &Path, embedder: Arc<dyn Embedder>, ledger: Arc<dyn troupekit_a
 }
 
 async fn sqlite_ledger(dir: &Path) -> Arc<troupekit_store_sqlite::SqliteStore> {
-    Arc::new(troupekit_store_sqlite::SqliteStore::open(dir.join("ledger.db")).await.unwrap())
+    Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(dir.join("ledger.db"))
+            .await
+            .unwrap(),
+    )
 }
 
 /// What one ingest of `docs` costs at one micro per byte, measured.
@@ -422,8 +484,14 @@ async fn one_ingest() -> u64 {
     use troupekit_agent::UsageLedger;
     let dir = tempfile::tempdir().unwrap();
     let ledger = sqlite_ledger(dir.path()).await;
-    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
-    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).build().await.unwrap();
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000))
+        .build()
+        .await
+        .unwrap();
     let spent = ledger.period_total("user:u").await.unwrap();
     assert!(spent > 0, "the ingest is paid");
     spent
@@ -443,7 +511,10 @@ impl Embedder for ThreePerByte {
         self.0.embed(texts).await
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let mut out = self.0.embed_metered(texts).await?;
         out.usage.input_tokens *= 3;
         out.usage.cost_usd_micros *= 3;
@@ -465,10 +536,24 @@ async fn an_ingest_billed_past_the_held_room_is_recorded_in_full() {
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
     let ledger = sqlite_ledger(dir.path()).await;
-    let embedder = Arc::new(ThreePerByte(PerByte { inner: HashingEmbedder::new(32), verified: true }));
-    ingester(dir.path(), embedder, ledger.clone(), user_cap(2 * spent)).build().await.unwrap();
-    assert_eq!(ledger.period_total("user:u").await.unwrap(), 3 * spent, "the whole vendor bill is recorded");
-    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the hold ended with the build");
+    let embedder = Arc::new(ThreePerByte(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    }));
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(2 * spent))
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        3 * spent,
+        "the whole vendor bill is recorded"
+    );
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "the hold ended with the build"
+    );
 }
 
 /// A `PerByte` embedder that adds up what its first two calls cost and
@@ -490,13 +575,17 @@ impl Embedder for StallsThird {
         self.inner.embed(texts).await
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 2 {
             self.entered.notify_one();
             std::future::pending::<()>().await;
         }
         let out = self.inner.embed_metered(texts).await?;
-        self.paid.fetch_add(out.usage.cost_usd_micros, Ordering::SeqCst);
+        self.paid
+            .fetch_add(out.usage.cost_usd_micros, Ordering::SeqCst);
         Ok(out)
     }
 
@@ -518,19 +607,32 @@ async fn a_build_dropped_mid_ingest_keeps_the_batches_it_paid() {
     std::fs::write(docs.join("returns.md"), "Returns are free for a month.").unwrap();
     let ledger = sqlite_ledger(dir.path()).await;
     let embedder = Arc::new(StallsThird {
-        inner: PerByte { inner: HashingEmbedder::new(32), verified: true },
+        inner: PerByte {
+            inner: HashingEmbedder::new(32),
+            verified: true,
+        },
         calls: AtomicUsize::new(0),
         paid: std::sync::atomic::AtomicU64::new(0),
         entered: tokio::sync::Notify::new(),
     });
-    let build = ingester(dir.path(), embedder.clone(), ledger.clone(), user_cap(1_000_000)).build();
+    let build = ingester(
+        dir.path(),
+        embedder.clone(),
+        ledger.clone(),
+        user_cap(1_000_000),
+    )
+    .build();
     tokio::select! {
         _ = build => panic!("the third embed never returns"),
         _ = embedder.entered.notified() => {}
     }
     let paid = embedder.paid.load(Ordering::SeqCst);
     assert!(paid > 0, "two batches were paid");
-    assert_eq!(ledger.period_total("user:u").await.unwrap(), paid, "the paid batches are recorded after the drop");
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        paid,
+        "the paid batches are recorded after the drop"
+    );
 }
 
 #[tokio::test]
@@ -539,14 +641,30 @@ async fn an_ingest_record_that_fails_twice_is_retried_and_counted_once() {
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
     let ledger = Arc::new(FailsFirst {
-        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db")).await.unwrap(),
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
         failing: std::sync::Mutex::new(2),
         failing_releases: std::sync::Mutex::new(0),
     });
-    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
-    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).build().await.unwrap();
-    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent, "recorded once");
-    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the room hold ended");
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000))
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        spent,
+        "recorded once"
+    );
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "the room hold ended"
+    );
 }
 
 #[tokio::test]
@@ -554,31 +672,57 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
     use troupekit_agent::UsageLedger;
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
-    let store = troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db")).hold_ms(1).open().await.unwrap();
+    let store = troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db"))
+        .hold_ms(1)
+        .open()
+        .await
+        .unwrap();
     let ledger = Arc::new(FailsFirst {
         inner: store,
         failing: std::sync::Mutex::new(usize::MAX),
         failing_releases: std::sync::Mutex::new(0),
     });
-    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
-    let err = build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1)).await;
-    let KitError::SpendNotRecorded { owed, debt_holds, .. } = err else {
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let err =
+        build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
+            .await;
+    let KitError::SpendNotRecorded {
+        owed, debt_holds, ..
+    } = err
+    else {
         panic!("expected SpendNotRecorded, got {err}");
     };
     assert_eq!(owed.len(), 1);
     assert_eq!(owed[0].0, "user:u");
-    assert_eq!(owed[0].1.cost_usd_micros, spent, "the error names what the ingest paid");
+    assert_eq!(
+        owed[0].1.cost_usd_micros, spent,
+        "the error names what the ingest paid"
+    );
     assert_eq!(debt_holds.len(), 1);
-    assert_eq!(debt_holds[0].0, "user:u", "the debt hold names the key it keeps counted");
+    assert_eq!(
+        debt_holds[0].0, "user:u",
+        "the debt hold names the key it keeps counted"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let counted = ledger.period_total("user:u").await.unwrap() + ledger.held("user:u").await.unwrap();
-    assert!(counted >= spent, "the debt outlives hold_ms: {counted} < {spent}");
+    let counted =
+        ledger.period_total("user:u").await.unwrap() + ledger.held("user:u").await.unwrap();
+    assert!(
+        counted >= spent,
+        "the debt outlives hold_ms: {counted} < {spent}"
+    );
     *ledger.failing.lock().unwrap() = 0;
     let (key, hold) = &debt_holds[0];
     ledger.record_held(key, owed[0].1, *hold).await.unwrap();
     ledger.release(*hold).await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
-    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the host settled the debt");
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "the host settled the debt"
+    );
 }
 
 /// sec-PC4-4 / rev RC4-1: a host settles an ingest's debt, its release
@@ -592,19 +736,33 @@ async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
     let ledger = Arc::new(FailsFirst {
-        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db")).await.unwrap(),
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
         failing: std::sync::Mutex::new(usize::MAX),
         failing_releases: std::sync::Mutex::new(1),
     });
-    let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
-    let err = build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1)).await;
-    let KitError::SpendNotRecorded { owed, debt_holds, .. } = err else {
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let err =
+        build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
+            .await;
+    let KitError::SpendNotRecorded {
+        owed, debt_holds, ..
+    } = err
+    else {
         panic!("expected SpendNotRecorded, got {err}");
     };
     *ledger.failing.lock().unwrap() = 0;
     let settle = || async {
         for (key, hold) in &debt_holds {
-            let usage = owed.iter().find(|(k, _)| k == key).expect("a debt hold names an owed key").1;
+            let usage = owed
+                .iter()
+                .find(|(k, _)| k == key)
+                .expect("a debt hold names an owed key")
+                .1;
             ledger.record_held(key, usage, *hold).await?;
         }
         for (_, hold) in &debt_holds {
@@ -614,8 +772,16 @@ async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
     };
     assert!(settle().await.is_err(), "the first release fails");
     settle().await.unwrap();
-    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent, "the retried settle counted the debt twice");
-    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "a debt hold outlived its settle");
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        spent,
+        "the retried settle counted the debt twice"
+    );
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "a debt hold outlived its settle"
+    );
 }
 
 #[tokio::test]
@@ -627,27 +793,51 @@ async fn two_builds_never_both_spend_one_users_room() {
     let second_dir = tempfile::tempdir().unwrap();
     let ledger = sqlite_ledger(first_dir.path()).await;
     let parked = Arc::new(Parked {
-        inner: PerByte { inner: HashingEmbedder::new(32), verified: true },
+        inner: PerByte {
+            inner: HashingEmbedder::new(32),
+            verified: true,
+        },
         entered: tokio::sync::Notify::new(),
         go: tokio::sync::Notify::new(),
         parked: std::sync::atomic::AtomicBool::new(false),
     });
-    let first = ingester(first_dir.path(), parked.clone(), ledger.clone(), user_cap(room)).build();
+    let first = ingester(
+        first_dir.path(),
+        parked.clone(),
+        ledger.clone(),
+        user_cap(room),
+    )
+    .build();
     let second = async {
         parked.entered.notified().await;
-        let seen = troupekit_agent::budget::period_room(&user_cap(room), ledger.as_ref()).await.unwrap();
-        let embedder = Arc::new(PerByte { inner: HashingEmbedder::new(32), verified: true });
-        let built = ingester(second_dir.path(), embedder, ledger.clone(), user_cap(room)).build().await;
+        let seen = troupekit_agent::budget::period_room(&user_cap(room), ledger.as_ref())
+            .await
+            .unwrap();
+        let embedder = Arc::new(PerByte {
+            inner: HashingEmbedder::new(32),
+            verified: true,
+        });
+        let built = ingester(second_dir.path(), embedder, ledger.clone(), user_cap(room))
+            .build()
+            .await;
         parked.go.notify_one();
         (seen, built.is_ok())
     };
     let (first, (seen, second_built)) = tokio::join!(first, second);
     assert!(first.is_ok(), "the first build holds the room and ingests");
-    assert_eq!(seen, Some(0), "a run under the same user sees no room while the ingest hold is live");
+    assert_eq!(
+        seen,
+        Some(0),
+        "a run under the same user sees no room while the ingest hold is live"
+    );
     assert!(!second_built, "the second ingest is refused");
     let total = ledger.period_total("user:u").await.unwrap();
     assert_eq!(total, spent, "only one ingest spent");
-    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the hold ended with the build");
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "the hold ended with the build"
+    );
 }
 
 #[tokio::test]
@@ -922,5 +1112,9 @@ async fn knowledge_ingest_stops_at_the_period_cap() {
         .err()
         .expect("a 23-byte file at one micro per byte passes a cap of 5");
     assert!(err.to_string().contains("spend cap"), "{err}");
-    assert_eq!(ledger.usage("team").cost_usd_micros, 0, "the refused embed was never sent");
+    assert_eq!(
+        ledger.usage("team").cost_usd_micros,
+        0,
+        "the refused embed was never sent"
+    );
 }

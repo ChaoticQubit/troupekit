@@ -52,7 +52,14 @@ pub const UPDATE_SESSION_SUMMARY: &str = "update_session_summary";
 /// Output: a bounded, fenced summary.
 pub const READ_SESSION_SUMMARY: &str = "read_session_summary";
 
-const ALL_TOOLS: [&str; 6] = [SEARCH_KNOWLEDGE, REMEMBER_FACT, FORGET_FACT, RECALL_FACTS, UPDATE_SESSION_SUMMARY, READ_SESSION_SUMMARY];
+const ALL_TOOLS: [&str; 6] = [
+    SEARCH_KNOWLEDGE,
+    REMEMBER_FACT,
+    FORGET_FACT,
+    RECALL_FACTS,
+    UPDATE_SESSION_SUMMARY,
+    READ_SESSION_SUMMARY,
+];
 const SCOPE_DEFAULT: &str = "docs";
 const FILTER_KEY_DEFAULT: &str = "source";
 const MAX_RESULTS_DEFAULT: usize = 8;
@@ -232,7 +239,12 @@ impl KnowledgeKitBuilder {
     /// Sets the fact caps: bytes of key plus value, live facts per
     /// subject and stored edits per subject's log.
     /// Default 1 024, 200 and 1 000.
-    pub fn fact_caps(mut self, max_fact_bytes: usize, max_facts: usize, max_fact_log_entries: usize) -> Self {
+    pub fn fact_caps(
+        mut self,
+        max_fact_bytes: usize,
+        max_facts: usize,
+        max_fact_log_entries: usize,
+    ) -> Self {
         self.settings.max_fact_bytes = max_fact_bytes;
         self.settings.max_facts = max_facts;
         self.settings.max_fact_log_entries = max_fact_log_entries;
@@ -275,9 +287,19 @@ impl KnowledgeKitBuilder {
         let missing = |what: &str| ContextError::Invalid(format!("knowledge kit needs {what}"));
         let searches = self.settings.tools.iter().any(|t| t == SEARCH_KNOWLEDGE);
         let search = match (self.vectors, self.keywords, self.embedder) {
-            (Some(vectors), Some(keywords), Some(embedder)) => Some(Search { vectors, keywords, embedder }),
+            (Some(vectors), Some(keywords), Some(embedder)) => Some(Search {
+                vectors,
+                keywords,
+                embedder,
+            }),
             (vectors, keywords, _) if searches => {
-                let what = if vectors.is_none() { "vectors" } else if keywords.is_none() { "keywords" } else { "an embedder" };
+                let what = if vectors.is_none() {
+                    "vectors"
+                } else if keywords.is_none() {
+                    "keywords"
+                } else {
+                    "an embedder"
+                };
                 return Err(missing(what));
             }
             _ => None,
@@ -286,27 +308,48 @@ impl KnowledgeKitBuilder {
         let blobs = self.blobs.ok_or_else(|| missing("a blob store"))?;
         if let Some(search) = &search {
             if search.embedder.dims() != search.vectors.dims() {
-                return Err(ContextError::Invalid(format!("embedder has {} dimensions, store has {}", search.embedder.dims(), search.vectors.dims())));
+                return Err(ContextError::Invalid(format!(
+                    "embedder has {} dimensions, store has {}",
+                    search.embedder.dims(),
+                    search.vectors.dims()
+                )));
             }
         }
-        assert!(search.is_some() || !searches, "search_knowledge needs its stores");
+        assert!(
+            search.is_some() || !searches,
+            "search_knowledge needs its stores"
+        );
         for (what, value) in [("subject", &self.subject), ("session", &self.session)] {
             if value.trim().is_empty() || value.len() > IDENTITY_BYTES_MAX {
-                return Err(ContextError::Invalid(format!("{what} must be 1 to {IDENTITY_BYTES_MAX} bytes")));
+                return Err(ContextError::Invalid(format!(
+                    "{what} must be 1 to {IDENTITY_BYTES_MAX} bytes"
+                )));
             }
         }
         let s = &self.settings;
         if s.scopes.is_empty() || s.scopes.iter().any(|x| x.trim().is_empty()) {
-            return Err(ContextError::Invalid("need at least one non-empty scope".into()));
+            return Err(ContextError::Invalid(
+                "need at least one non-empty scope".into(),
+            ));
         }
         if self.base.0.contains_key(META_SCOPE) {
-            return Err(ContextError::Invalid("base filter must not set the scope key".into()));
+            return Err(ContextError::Invalid(
+                "base filter must not set the scope key".into(),
+            ));
         }
-        if let Some(key) = s.filter_keys.iter().find(|k| k.as_str() == META_SCOPE || self.base.0.contains_key(k.as_str())) {
-            return Err(ContextError::Invalid(format!("filter key {key} would widen the base filter")));
+        if let Some(key) = s
+            .filter_keys
+            .iter()
+            .find(|k| k.as_str() == META_SCOPE || self.base.0.contains_key(k.as_str()))
+        {
+            return Err(ContextError::Invalid(format!(
+                "filter key {key} would widen the base filter"
+            )));
         }
         if let Some(name) = s.tools.iter().find(|t| !ALL_TOOLS.contains(&t.as_str())) {
-            return Err(ContextError::Invalid(format!("unknown knowledge tool {name}")));
+            return Err(ContextError::Invalid(format!(
+                "unknown knowledge tool {name}"
+            )));
         }
         let caps = [
             s.max_results,
@@ -319,10 +362,14 @@ impl KnowledgeKitBuilder {
             s.preamble_budget_tokens,
         ];
         if caps.contains(&0) || s.max_results > s.max_results_cap {
-            return Err(ContextError::Invalid("kit caps must be positive and max_results at most its cap".into()));
+            return Err(ContextError::Invalid(
+                "kit caps must be positive and max_results at most its cap".into(),
+            ));
         }
         if s.result_budget_tokens < RESULT_BUDGET_TOKENS_MIN {
-            return Err(ContextError::Invalid(format!("result_budget_tokens must be at least {RESULT_BUDGET_TOKENS_MIN}")));
+            return Err(ContextError::Invalid(format!(
+                "result_budget_tokens must be at least {RESULT_BUDGET_TOKENS_MIN}"
+            )));
         }
         Ok(KnowledgeKit {
             inner: Arc::new(Inner {
@@ -369,7 +416,9 @@ pub struct KnowledgeKit {
 
 impl std::fmt::Debug for KnowledgeKit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KnowledgeKit").field("settings", &self.inner.settings).finish_non_exhaustive()
+        f.debug_struct("KnowledgeKit")
+            .field("settings", &self.inner.settings)
+            .finish_non_exhaustive()
     }
 }
 
@@ -400,7 +449,10 @@ impl KnowledgeKit {
         let mut kit = Toolkit::new(TOOLKIT_NAME);
         for name in ALL_TOOLS {
             if self.inner.settings.tools.iter().any(|t| t == name) {
-                kit = kit.with(Arc::new(KitTool { spec: spec(name, &self.inner), kit: Arc::clone(&self.inner) }));
+                kit = kit.with(Arc::new(KitTool {
+                    spec: spec(name, &self.inner),
+                    kit: Arc::clone(&self.inner),
+                }));
             }
         }
         kit
@@ -423,7 +475,11 @@ impl KnowledgeKit {
             lines.push(String::from("Session summary:"));
             lines.push(neutralise(&text));
         }
-        Ok(fenced(&lines, whole, self.inner.settings.preamble_budget_tokens))
+        Ok(fenced(
+            &lines,
+            whole,
+            self.inner.settings.preamble_budget_tokens,
+        ))
     }
 
     /// Returns the scopes every search covers.
@@ -444,7 +500,10 @@ impl KnowledgeKit {
     /// The cap is also the schema maximum of `limit`.
     /// Default 8 and 20.
     pub fn max_results(&self) -> (usize, usize) {
-        (self.inner.settings.max_results, self.inner.settings.max_results_cap)
+        (
+            self.inner.settings.max_results,
+            self.inner.settings.max_results_cap,
+        )
     }
 
     /// Returns the token budget of one tool output.
@@ -569,10 +628,15 @@ impl Tool for KitTool {
         let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
         let output = match output {
             Ok(text) => text,
-            Err(e) if spent != Usage::default() => return Ok(ToolOutput::error(e.to_string()).with_usage(spent)),
+            Err(e) if spent != Usage::default() => {
+                return Ok(ToolOutput::error(e.to_string()).with_usage(spent))
+            }
             Err(e) => return Err(e),
         };
-        assert!(estimate_tokens(&output) <= k.settings.result_budget_tokens, "tool output over its budget");
+        assert!(
+            estimate_tokens(&output) <= k.settings.result_budget_tokens,
+            "tool output over its budget"
+        );
         Ok(ToolOutput::text(output).with_usage(spent))
     }
     fn needs_held_room(&self) -> bool {
@@ -621,29 +685,65 @@ fn tool_err(e: ContextError) -> ToolError {
 /// bounded block. The query embed is metered into `spent` and refused
 /// when it could pass the call's `max_usd_micros`. Input: the kit,
 /// arguments, call context and spend. Output: the block text.
-async fn search(k: &Inner, args: SearchArgs, ctx: &ToolContext, spent: &Mutex<Usage>) -> Result<String, ToolError> {
+async fn search(
+    k: &Inner,
+    args: SearchArgs,
+    ctx: &ToolContext,
+    spent: &Mutex<Usage>,
+) -> Result<String, ToolError> {
     let s = &k.settings;
     let mut base = k.base.clone();
     for (key, value) in args.filters {
         if !s.filter_keys.contains(&key) {
-            return Err(ToolError::InvalidArgs(format!("filter key {key} is not allowed")));
+            return Err(ToolError::InvalidArgs(format!(
+                "filter key {key} is not allowed"
+            )));
         }
-        assert!(!base.0.contains_key(&key) && key != META_SCOPE, "allowed filter key overlaps the base filter");
+        assert!(
+            !base.0.contains_key(&key) && key != META_SCOPE,
+            "allowed filter key overlaps the base filter"
+        );
         base.0.insert(key, value);
     }
     let limit = args.limit.unwrap_or(s.max_results);
     if limit == 0 || limit > s.max_results_cap {
-        return Err(ToolError::InvalidArgs(format!("limit must be 1 to {}", s.max_results_cap)));
+        return Err(ToolError::InvalidArgs(format!(
+            "limit must be 1 to {}",
+            s.max_results_cap
+        )));
     }
     let candidates = k.hybrid.candidates().max(limit);
-    let cfg = k.hybrid.clone().with_candidates(candidates).with_top_k(limit);
+    let cfg = k
+        .hybrid
+        .clone()
+        .with_candidates(candidates)
+        .with_top_k(limit);
     let scopes: Vec<&str> = s.scopes.iter().map(String::as_str).collect();
-    let stores = k.search.as_ref().expect("build requires the stores when search_knowledge is listed");
+    let stores = k
+        .search
+        .as_ref()
+        .expect("build requires the stores when search_knowledge is listed");
     let meter = Meter::new(stores.embedder.as_ref(), spent).with_cap(ctx.max_usd_micros);
-    let hits = hybrid_search(stores.vectors.as_ref(), stores.keywords.as_ref(), &meter, &args.query, &scopes, &base, &cfg)
-        .await
-        .map_err(tool_err)?;
-    let hits: Vec<Hit> = hits.into_iter().map(|h| Hit { record: h.record, score: h.score, keyword: 0.0, recency: 0.0 }).collect();
+    let hits = hybrid_search(
+        stores.vectors.as_ref(),
+        stores.keywords.as_ref(),
+        &meter,
+        &args.query,
+        &scopes,
+        &base,
+        &cfg,
+    )
+    .await
+    .map_err(tool_err)?;
+    let hits: Vec<Hit> = hits
+        .into_iter()
+        .map(|h| Hit {
+            record: h.record,
+            score: h.score,
+            keyword: 0.0,
+            recency: 0.0,
+        })
+        .collect();
     let block = render(&hits, s.result_budget_tokens);
     if block.text.is_empty() {
         return Ok(String::from("No matching knowledge."));
@@ -658,12 +758,29 @@ async fn remember(k: &Inner, args: RememberArgs, ctx: &ToolContext) -> Result<St
     let s = &k.settings;
     let bytes = args.key.len() + args.value.len();
     if bytes > s.max_fact_bytes {
-        return Err(ToolError::InvalidArgs(format!("fact is {bytes} bytes, above max_fact_bytes {}", s.max_fact_bytes)));
+        return Err(ToolError::InvalidArgs(format!(
+            "fact is {bytes} bytes, above max_fact_bytes {}",
+            s.max_fact_bytes
+        )));
     }
-    let source = ctx.run_id.map_or_else(|| FACT_SOURCE.to_string(), |run| format!("run:{run}"));
-    let fact = Fact { key: args.key.clone(), value: args.value, source, at_ms: k.clock.now_ms(), confidence: args.confidence.unwrap_or(1.0) };
-    let caps = FactCaps { max_facts: s.max_facts, max_log_entries: s.max_fact_log_entries };
-    k.facts.put_capped(&k.subject, fact, caps).await.map_err(tool_err)?;
+    let source = ctx
+        .run_id
+        .map_or_else(|| FACT_SOURCE.to_string(), |run| format!("run:{run}"));
+    let fact = Fact {
+        key: args.key.clone(),
+        value: args.value,
+        source,
+        at_ms: k.clock.now_ms(),
+        confidence: args.confidence.unwrap_or(1.0),
+    };
+    let caps = FactCaps {
+        max_facts: s.max_facts,
+        max_log_entries: s.max_fact_log_entries,
+    };
+    k.facts
+        .put_capped(&k.subject, fact, caps)
+        .await
+        .map_err(tool_err)?;
     Ok(format!("Remembered {}.", one_line(&args.key, 64)))
 }
 
@@ -672,10 +789,16 @@ async fn remember(k: &Inner, args: RememberArgs, ctx: &ToolContext) -> Result<St
 /// when the key was not set.
 async fn forget(k: &Inner, args: ForgetArgs) -> Result<String, ToolError> {
     if args.key.len() > k.settings.max_fact_bytes {
-        return Err(ToolError::InvalidArgs(format!("key above max_fact_bytes {}", k.settings.max_fact_bytes)));
+        return Err(ToolError::InvalidArgs(format!(
+            "key above max_fact_bytes {}",
+            k.settings.max_fact_bytes
+        )));
     }
     let max_entries = k.settings.max_fact_log_entries;
-    k.facts.remove_capped(&k.subject, &args.key, k.clock.now_ms(), max_entries).await.map_err(tool_err)?;
+    k.facts
+        .remove_capped(&k.subject, &args.key, k.clock.now_ms(), max_entries)
+        .await
+        .map_err(tool_err)?;
     Ok(format!("Forgot {}.", one_line(&args.key, 64)))
 }
 
@@ -696,9 +819,16 @@ async fn recall(k: &Inner) -> Result<String, ToolError> {
 /// cap. Input: the kit and arguments. Output: a one-line confirmation.
 async fn update_summary(k: &Inner, args: SummaryArgs) -> Result<String, ToolError> {
     if args.text.len() > k.settings.max_summary_bytes {
-        return Err(ToolError::InvalidArgs(format!("summary is {} bytes, above max_summary_bytes {}", args.text.len(), k.settings.max_summary_bytes)));
+        return Err(ToolError::InvalidArgs(format!(
+            "summary is {} bytes, above max_summary_bytes {}",
+            args.text.len(),
+            k.settings.max_summary_bytes
+        )));
     }
-    k.summary.set(&k.session, &args.text).await.map_err(tool_err)?;
+    k.summary
+        .set(&k.session, &args.text)
+        .await
+        .map_err(tool_err)?;
     Ok(String::from("Session summary updated."))
 }
 
@@ -707,7 +837,11 @@ async fn update_summary(k: &Inner, args: SummaryArgs) -> Result<String, ToolErro
 /// note when no summary was set.
 async fn read_summary(k: &Inner) -> Result<String, ToolError> {
     match k.summary.get(&k.session).await.map_err(tool_err)? {
-        Some(text) if !text.trim().is_empty() => Ok(fenced(&[String::from("Session summary:"), neutralise(&text)], 0, k.settings.result_budget_tokens)),
+        Some(text) if !text.trim().is_empty() => Ok(fenced(
+            &[String::from("Session summary:"), neutralise(&text)],
+            0,
+            k.settings.result_budget_tokens,
+        )),
         _ => Ok(String::from("No session summary yet.")),
     }
 }
@@ -716,13 +850,20 @@ async fn read_summary(k: &Inner) -> Result<String, ToolError> {
 /// flattened and the fence tag neutralised, so a fact cannot forge a
 /// line or close a fence. Input: the fact. Output: the line.
 fn fact_line(fact: &Fact) -> String {
-    format!("- {}: {}", one_line(&fact.key, usize::MAX), one_line(&fact.value, usize::MAX))
+    format!(
+        "- {}: {}",
+        one_line(&fact.key, usize::MAX),
+        one_line(&fact.value, usize::MAX)
+    )
 }
 
 /// Flattens `text` to one line, neutralises the fence tag and cuts it to
 /// `max` chars. Input: the text and the char cap. Output: the line.
 fn one_line(text: &str, max: usize) -> String {
-    neutralise(&text.replace(['\r', '\n'], " ")).chars().take(max).collect()
+    neutralise(&text.replace(['\r', '\n'], " "))
+        .chars()
+        .take(max)
+        .collect()
 }
 
 /// Wraps `lines` in the memory note and one untrusted-content fence,
@@ -734,7 +875,11 @@ fn fenced(lines: &[String], whole: usize, budget: usize) -> String {
     let wrap = |body: &str| format!("{MEMORY_NOTE}\n{FENCE_OPEN}\n{body}\n{FENCE_CLOSE}\n");
     let mut body = String::new();
     for (position, line) in lines.iter().enumerate() {
-        let candidate = if body.is_empty() { line.clone() } else { format!("{body}\n{line}") };
+        let candidate = if body.is_empty() {
+            line.clone()
+        } else {
+            format!("{body}\n{line}")
+        };
         if estimate_tokens(&wrap(&candidate)) <= budget {
             body = candidate;
             continue;
@@ -742,9 +887,18 @@ fn fenced(lines: &[String], whole: usize, budget: usize) -> String {
         if position < whole {
             continue;
         }
-        let prefix = if body.is_empty() { String::new() } else { format!("{body}\n") };
+        let prefix = if body.is_empty() {
+            String::new()
+        } else {
+            format!("{body}\n")
+        };
         let mut room: Vec<char> = line.chars().collect();
-        while !room.is_empty() && estimate_tokens(&wrap(&format!("{prefix}{}", room.iter().collect::<String>()))) > budget {
+        while !room.is_empty()
+            && estimate_tokens(&wrap(&format!(
+                "{prefix}{}",
+                room.iter().collect::<String>()
+            ))) > budget
+        {
             let cut = room.len().saturating_sub(room.len() / 8 + 1);
             room.truncate(cut);
         }
@@ -826,5 +980,10 @@ fn spec(name: &str, k: &Inner) -> ToolSpec {
         ),
         other => unreachable!("unknown knowledge tool {other}"),
     };
-    ToolSpec { name: name.to_string(), description: description.to_string(), schema, hosted: None }
+    ToolSpec {
+        name: name.to_string(),
+        description: description.to_string(),
+        schema,
+        hosted: None,
+    }
 }

@@ -13,7 +13,9 @@ use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
-use troupekit_tools::{fence_capped, valid_tool_name, HeldRoom, Tool, ToolContext, ToolError, ToolOutput};
+use troupekit_tools::{
+    fence_capped, valid_tool_name, HeldRoom, Tool, ToolContext, ToolError, ToolOutput,
+};
 
 /// Name of the tool a leader uses to hand a task to a coworker.
 /// Its arguments are `{coworker, task, context?}`; the coworker runs the
@@ -474,7 +476,11 @@ impl AgentTool {
         &self,
         run: &mut AgentRun,
         shared: Vec<String>,
-    ) -> (Vec<String>, Vec<(String, Usage, Option<u64>)>, Vec<Reservation>) {
+    ) -> (
+        Vec<String>,
+        Vec<(String, Usage, Option<u64>)>,
+        Vec<Reservation>,
+    ) {
         let again = run.handed_again(&shared);
         let owed = run.hand_over_owed(&shared);
         if owed.is_empty() {
@@ -485,8 +491,12 @@ impl AgentTool {
             if store.save(run.checkpoint()).await.is_err() {
                 run.take_back_owed(owed);
                 let room = run.hand_room(&keys);
-                let recorded: Vec<String> = shared.into_iter().filter(|k| !keys.contains(k)).collect();
-                let again = again.into_iter().filter(|(k, _, _)| recorded.contains(k)).collect();
+                let recorded: Vec<String> =
+                    shared.into_iter().filter(|k| !keys.contains(k)).collect();
+                let again = again
+                    .into_iter()
+                    .filter(|(k, _, _)| recorded.contains(k))
+                    .collect();
                 return (recorded, again, room);
             }
         }

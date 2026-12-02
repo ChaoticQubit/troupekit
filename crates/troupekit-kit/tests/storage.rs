@@ -156,7 +156,12 @@ async fn resume_applies_the_stricter_current_limits() {
         panic!("expected Retries, got {err}");
     };
     let ledger = std::sync::Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = troupekit_core::event::Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000, ..Default::default() };
+    let spent = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 1_000,
+        ..Default::default()
+    };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
         user: Some(troupekit_agent::PeriodLimit {
@@ -247,8 +252,12 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
             .limits(limits.clone())
             .ledger(ledger)
     };
-    let first_store = troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap();
-    let second_store = troupekit_store_sqlite::SqliteStore::open(&path).await.unwrap();
+    let first_store = troupekit_store_sqlite::SqliteStore::open(&path)
+        .await
+        .unwrap();
+    let second_store = troupekit_store_sqlite::SqliteStore::open(&path)
+        .await
+        .unwrap();
     let first = agent(Arc::new(first_store)).build().await.unwrap();
     let second = agent(Arc::new(second_store.clone())).build().await.unwrap();
     let running = first.run("hi");
@@ -268,5 +277,8 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
     assert_eq!(running.await.unwrap(), "paid");
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let spent = second_store.period_total("user:9").await.unwrap();
-    assert!(spent > 0 && spent <= 1_000, "one call billed within its estimate: {spent}");
+    assert!(
+        spent > 0 && spent <= 1_000,
+        "one call billed within its estimate: {spent}"
+    );
 }

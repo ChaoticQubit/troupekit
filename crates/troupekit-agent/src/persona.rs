@@ -1,13 +1,13 @@
 use crate::dsl::{parse_call, Call};
-use troupekit_providers::CacheMode;
-use troupekit_core::redact::{RedactConfig, Redactor};
 use crate::error::PersonaError;
 use crate::schema::compile_output;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::ids::RunId;
+use troupekit_core::redact::{RedactConfig, Redactor};
 use troupekit_providers::model::valid_model_id;
+use troupekit_providers::CacheMode;
 use troupekit_tools::valid_tool_name;
 use troupekit_trace::{default_trace_path, JsonlOptions, JsonlSink, TraceSpec, Tracer};
 
@@ -300,8 +300,19 @@ impl Persona {
             None => CacheSettings::default(),
             Some(c) => CacheSettings {
                 mode: c.mode.unwrap_or_default(),
-                ttl_ms: c.ttl.as_deref().map(duration_ms).transpose().map_err(|e| err("cache.ttl", e))?,
-                matching: c.matching.as_ref().map(cache_match).transpose().map_err(|e| err("cache.match", e))?.unwrap_or_default(),
+                ttl_ms: c
+                    .ttl
+                    .as_deref()
+                    .map(duration_ms)
+                    .transpose()
+                    .map_err(|e| err("cache.ttl", e))?,
+                matching: c
+                    .matching
+                    .as_ref()
+                    .map(cache_match)
+                    .transpose()
+                    .map_err(|e| err("cache.match", e))?
+                    .unwrap_or_default(),
             },
         };
         Ok(Persona {
@@ -484,9 +495,9 @@ impl SavedTrace {
     pub fn check_loaded(&self) -> Result<(), String> {
         self.spec()?;
         match &self.file {
-            Some(path) if !valid_relative_path(path) => {
-                Err(format!("trace file `{path}` must be a relative path without `..`"))
-            }
+            Some(path) if !valid_relative_path(path) => Err(format!(
+                "trace file `{path}` must be a relative path without `..`"
+            )),
             _ => Ok(()),
         }
     }
@@ -885,7 +896,13 @@ actions = "list<{name, minutes: int}>"
 
     #[test]
     fn trace_file_must_be_a_jsonl_file() {
-        for path in [".env", "agent.db", ".git/config", "Cargo.toml", "traces/run.json"] {
+        for path in [
+            ".env",
+            "agent.db",
+            ".git/config",
+            "Cargo.toml",
+            "traces/run.json",
+        ] {
             let keys = format!("trace = true\ntrace_file = '{path}'\n");
             let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
             assert_eq!(err.field, "trace_file", "{path}");

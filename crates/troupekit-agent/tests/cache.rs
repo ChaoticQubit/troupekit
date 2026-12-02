@@ -76,7 +76,11 @@ async fn a_judge_eval_never_uses_the_local_cache() {
     let judged = format!("evals = [\"judge('Plan is short', 7)\"]\n{LOCAL}");
     ask(&c, &judged, "Plan my week").await;
     let second = ask(&c, &judged, "Plan my week").await;
-    assert_eq!(second.usage().local_cache_hits, 1, "the answer is served from the cache");
+    assert_eq!(
+        second.usage().local_cache_hits,
+        1,
+        "the answer is served from the cache"
+    );
     assert_eq!(
         c.s.model.seen().len(),
         3,
@@ -332,8 +336,15 @@ async fn two_users_never_share_an_answer_by_meaning() {
         let mut run = AgentRun::new(&p, crate::run::ask(), limits, &c.s.io)
             .await
             .unwrap();
-        assert!(matches!(run_to_end(&mut run, &c.s.io).await, StepOutcome::Done(_)));
-        assert_eq!(run.usage().local_cache_hits, 0, "{user} is never served another user's answer");
+        assert!(matches!(
+            run_to_end(&mut run, &c.s.io).await,
+            StepOutcome::Done(_)
+        ));
+        assert_eq!(
+            run.usage().local_cache_hits,
+            0,
+            "{user} is never served another user's answer"
+        );
         answers.push(run.messages().last().unwrap().text_content());
     }
     assert_eq!(answers, ["for ada", "for bo"]);
@@ -442,7 +453,10 @@ async fn the_cache_embed_and_the_model_call_never_pass_the_run_cap_together() {
         run.usage().cost_usd_micros
     );
     assert!(matches!(outcome, StepOutcome::Paused(_)), "{outcome:?}");
-    assert!(c.s.model.seen().is_empty(), "the call the embed left no room for is never made");
+    assert!(
+        c.s.model.seen().is_empty(),
+        "the call the embed left no room for is never made"
+    );
 }
 
 struct CountedEmbeds(std::sync::atomic::AtomicUsize);
@@ -485,18 +499,36 @@ async fn one_user_text_is_embedded_once_per_run() {
         }),
         ..Limits::default()
     };
-    let p = persona(&format!("tools = ['echo']\n[output]\nn = 'int'\nitems = 'list'\n{SIMILAR}"));
-    let mut run = AgentRun::new(&p, crate::run::ask(), limits, &c.s.io).await.unwrap();
-    assert!(matches!(run_to_end(&mut run, &c.s.io).await, StepOutcome::Done(_)));
-    assert_eq!(c.s.model.seen().len(), 3, "tool call, bad answer, repaired answer");
+    let p = persona(&format!(
+        "tools = ['echo']\n[output]\nn = 'int'\nitems = 'list'\n{SIMILAR}"
+    ));
+    let mut run = AgentRun::new(&p, crate::run::ask(), limits, &c.s.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &c.s.io).await,
+        StepOutcome::Done(_)
+    ));
+    assert_eq!(
+        c.s.model.seen().len(),
+        3,
+        "tool call, bad answer, repaired answer"
+    );
     assert_eq!(
         embedder.0.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "the first two calls share the user text; the repair prompt is new text"
     );
     let model_calls = 3 * PRICE.cost_usd_micros(&usage(10, 5));
-    assert_eq!(run.usage().cost_usd_micros, model_calls + 2 * 3, "two embeds billed");
-    assert_eq!(c.s.ledger.usage("team").cost_usd_micros, run.usage().cost_usd_micros);
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        model_calls + 2 * 3,
+        "two embeds billed"
+    );
+    assert_eq!(
+        c.s.ledger.usage("team").cost_usd_micros,
+        run.usage().cost_usd_micros
+    );
 }
 
 struct Unconfirmed;

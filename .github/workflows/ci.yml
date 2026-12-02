@@ -154,20 +154,12 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     env:
-      BASE_REF: ${{ github.base_ref }}
       BASE: ${{ github.event.pull_request.base.sha }}
       HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: fetch the pull request range
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$BASE"
-          git fetch --no-tags --shallow-exclude="refs/heads/$BASE_REF" origin "$HEAD" \
-            || git fetch --no-tags --unshallow origin "$HEAD"
-          git cat-file -e "$BASE^{commit}"
-          git cat-file -e "$HEAD^{commit}"
+        with:
+          fetch-depth: 0
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |

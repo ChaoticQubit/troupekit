@@ -113,7 +113,6 @@ impl Reservation<'_> {
         }
         assert!(self.ledger_hold.is_none());
     }
-
 }
 
 impl Drop for Reservation<'_> {
@@ -685,7 +684,10 @@ impl RoutedModel {
                 return Err(held_cap());
             }
             let parked = self.unrecorded(&key).cost_usd_micros;
-            let room = cap.saturating_sub(parked).saturating_add(worst).saturating_sub(1);
+            let room = cap
+                .saturating_sub(parked)
+                .saturating_add(worst)
+                .saturating_sub(1);
             let held = match worst {
                 0 => Hold::Unsupported,
                 _ => shared
@@ -699,7 +701,10 @@ impl RoutedModel {
                 Hold::Crossed(_) => return Err(held_cap()),
                 Hold::Unsupported => {
                     let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
-                    assert!(spent.saturating_add(*reserved) < cap, "the admission lock keeps the check");
+                    assert!(
+                        spent.saturating_add(*reserved) < cap,
+                        "the admission lock keeps the check"
+                    );
                     amount = worst;
                     *reserved = reserved.saturating_add(amount);
                 }
@@ -817,7 +822,10 @@ impl RoutedModel {
                 Err(failed) => {
                     spent += failed.usage;
                     if !fallback {
-                        return Err(FailedCall { error: failed.error, usage: spent });
+                        return Err(FailedCall {
+                            error: failed.error,
+                            usage: spent,
+                        });
                     }
                     last = Some((target, failed.error));
                 }
@@ -827,7 +835,10 @@ impl RoutedModel {
             .map(|(_, err)| err)
             .or(refused)
             .expect("a planned target either ran or was refused");
-        Err(FailedCall { error, usage: spent })
+        Err(FailedCall {
+            error,
+            usage: spent,
+        })
     }
 
     async fn stream_routed(
@@ -868,7 +879,10 @@ impl RoutedModel {
                 Err(failed) => {
                     spent += failed.usage;
                     if emitted || !fallback {
-                        return Err(FailedCall { error: failed.error, usage: spent });
+                        return Err(FailedCall {
+                            error: failed.error,
+                            usage: spent,
+                        });
                     }
                     last = Some((target, failed.error));
                 }
@@ -878,7 +892,10 @@ impl RoutedModel {
             .map(|(_, err)| err)
             .or(refused)
             .expect("a planned target either ran or was refused");
-        Err(FailedCall { error, usage: spent })
+        Err(FailedCall {
+            error,
+            usage: spent,
+        })
     }
 
     fn bound(&self, target: &BoundTarget) -> &Bound {
@@ -958,10 +975,8 @@ impl RoutedModel {
             );
             let cost = b.price.reply_cost_usd_micros(&own);
             own.usage.cost_usd_micros = own.usage.cost_usd_micros.max(cost);
-            billed.usage.cost_usd_micros = billed
-                .usage
-                .cost_usd_micros
-                .max(own.usage.cost_usd_micros);
+            billed.usage.cost_usd_micros =
+                billed.usage.cost_usd_micros.max(own.usage.cost_usd_micros);
         }
         if remote {
             shared.passive.record_remote(false);
@@ -1118,10 +1133,12 @@ impl Model for RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        self.stream_split(req, on_delta).await.map(|(mut reply, spent)| {
-            reply.usage += spent;
-            reply
-        })
+        self.stream_split(req, on_delta)
+            .await
+            .map(|(mut reply, spent)| {
+                reply.usage += spent;
+                reply
+            })
     }
 
     async fn complete_split(
@@ -1158,7 +1175,12 @@ mod tests {
     async fn day_ledger_refuses_a_total_above_i64_max() {
         let ledger = DayLedger::default();
         let most = u64::try_from(i64::MAX).unwrap();
-        let spend = |cost_usd_micros| Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros, ..Default::default() };
+        let spend = |cost_usd_micros| Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd_micros,
+            ..Default::default()
+        };
         ledger.record("day", spend(most)).await.unwrap();
         let refused = ledger.record("day", spend(1)).await;
         assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");

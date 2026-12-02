@@ -411,7 +411,10 @@ async fn retries_bill_every_failed_try() {
     let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
     assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
     let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
-    let streamed = model.stream_billed(&req(), &mut |_: &Delta| {}).await.unwrap();
+    let streamed = model
+        .stream_billed(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
     assert_eq!(streamed.usage, want);
     let (model, _) = retrying(
         billed(vec![Err(spent(5)), Err(spent(5)), Err(spent(5))]),
@@ -447,7 +450,10 @@ async fn split_keeps_every_nested_failed_try_apart_from_the_reply() {
     assert_eq!((got, kept), (reply(), spent(5).usage));
     let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
     let model = FallbackModel::new(billed(vec![Err(spent(2))]), vec![Box::new(inner)]);
-    let (got, kept) = model.stream_split(&req(), &mut |_: &Delta| {}).await.unwrap();
+    let (got, kept) = model
+        .stream_split(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
     let mut want = spent(2).usage;
     want += spent(5).usage;
     assert_eq!((got, kept), (reply(), want));
@@ -459,7 +465,10 @@ async fn fallback_bills_every_failed_model() {
     let mut want = reply().usage;
     want += spent(5).usage;
     assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
-    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Err(spent(2))])]);
+    let model = FallbackModel::new(
+        billed(vec![Err(spent(5))]),
+        vec![billed(vec![Err(spent(2))])],
+    );
     let failed = model
         .stream_billed(&req(), &mut |_: &Delta| {})
         .await
@@ -483,7 +492,10 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&req()).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
-    assert_eq!(model.complete(&req()).await.unwrap_err(), err(ProviderErrorKind::Server));
+    assert_eq!(
+        model.complete(&req()).await.unwrap_err(),
+        err(ProviderErrorKind::Server)
+    );
 }
 
 #[test]
@@ -537,7 +549,11 @@ async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vend
     let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
     let model = MeteredModel::new(billed(script), price);
     let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
-    assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "tokens plus 2 searches");
+    assert_eq!(
+        failed.usage.cost_usd_micros,
+        30 + 20_000,
+        "tokens plus 2 searches"
+    );
     let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
 }

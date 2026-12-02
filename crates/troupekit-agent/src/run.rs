@@ -3,25 +3,27 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::record::{self, Shrink};
 use crate::persona::{open_trace, CacheMatch, CacheSettings, Persona, SavedTrace};
+use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Instant;
+use troupekit_context::embed::{embed_checked, worst_cost_usd_micros, Embedder, Meter};
 use troupekit_core::error::{CoreError, ProviderErrorKind};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
-use std::collections::BTreeMap;
-use troupekit_context::embed::{embed_checked, worst_cost_usd_micros, Embedder, Meter};
 use troupekit_core::store::{
-    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ResponseCache, ToolRow,
-    VectorRecord, VectorStore,
+    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource,
+    ResponseCache, ToolRow, VectorRecord, VectorStore,
 };
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason};
+use troupekit_providers::{
+    CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
+};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
@@ -351,17 +353,29 @@ impl AgentRun {
         }
         let cache = persona.cache;
         if let Some(warning) = shared_cache_warning(persona, &limits) {
-            trace!(Trace::Agents, "cache.shared_across_users", level = "warn", persona = persona.name.as_str(), warning = warning);
+            trace!(
+                Trace::Agents,
+                "cache.shared_across_users",
+                level = "warn",
+                persona = persona.name.as_str(),
+                warning = warning
+            );
         }
         if let CacheMatch::Similar(threshold) = cache.matching {
             if !(0.0..=1.0).contains(&threshold) {
-                return Err(setup(format!("cache.match similar = {threshold} is outside 0.0 to 1.0")));
+                return Err(setup(format!(
+                    "cache.match similar = {threshold} is outside 0.0 to 1.0"
+                )));
             }
             let Some(embedder) = io.cache_embedder() else {
-                return Err(setup("cache.match similar needs an embedder; none is configured".into()));
+                return Err(setup(
+                    "cache.match similar needs an embedder; none is configured".into(),
+                ));
             };
             let Some(vectors) = io.cache_vectors() else {
-                return Err(setup("cache.match similar needs a vector store; none is configured".into()));
+                return Err(setup(
+                    "cache.match similar needs a vector store; none is configured".into(),
+                ));
             };
             if embedder.dims() != vectors.dims() {
                 return Err(setup(format!(
@@ -378,9 +392,16 @@ impl AgentRun {
                 (true, true) => None,
             };
             match missing {
-                Some(why) => trace!(Trace::Agents, "cache.local_inactive", persona = persona.name.as_str(), missing = why),
+                Some(why) => trace!(
+                    Trace::Agents,
+                    "cache.local_inactive",
+                    persona = persona.name.as_str(),
+                    missing = why
+                ),
                 None if io.response_cache().is_none() => {
-                    return Err(setup("the local cache is on but the host gives no response cache store".into()));
+                    return Err(setup(
+                        "the local cache is on but the host gives no response cache store".into(),
+                    ));
                 }
                 None => {}
             }
@@ -388,7 +409,9 @@ impl AgentRun {
         if let Some(config) = &persona.record {
             Redactor::new(config).map_err(|e| setup(format!("record.redact: {e}")))?;
             if io.interactions().is_none() {
-                return Err(setup("record is on but the host gives no interaction store".into()));
+                return Err(setup(
+                    "record is on but the host gives no interaction store".into(),
+                ));
             }
         }
         Ok(AgentRun {
@@ -504,7 +527,11 @@ impl AgentRun {
                 _ => None,
             })
             .collect();
-        if let Some((id, _, _)) = kept.iter().flat_map(|m| m.tool_calls()).find(|(id, _, _)| !answered.contains(id)) {
+        if let Some((id, _, _)) = kept
+            .iter()
+            .flat_map(|m| m.tool_calls())
+            .find(|(id, _, _)| !answered.contains(id))
+        {
             return bad(&format!("tool call `{id}` would lose its result"));
         }
         let mut child = source.fork();
@@ -512,8 +539,14 @@ impl AgentRun {
         child.messages.extend(input);
         child.state = RunState::CallModel;
         child.repaired = false;
-        let turns = child.messages.iter().filter(|m| m.role == Role::Assistant).count();
-        child.model_calls = u32::try_from(turns).unwrap_or(u32::MAX).min(source.model_calls);
+        let turns = child
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .count();
+        child.model_calls = u32::try_from(turns)
+            .unwrap_or(u32::MAX)
+            .min(source.model_calls);
         child.retries = 0;
         child.retry_at_ms = None;
         child.host_failed = false;
@@ -684,7 +717,10 @@ impl AgentRun {
         }
         let was = self.handed.clone();
         self.prune_handed();
-        self.passed = was.into_iter().filter(|id| !self.handed.contains(id)).collect();
+        self.passed = was
+            .into_iter()
+            .filter(|id| !self.handed.contains(id))
+            .collect();
         assert_eq!(taken.len() + self.unrecorded.len(), before);
         if !taken.is_empty() {
             self.steps += 1;
@@ -700,7 +736,10 @@ impl AgentRun {
     pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>) {
         for (k, u, h) in &owed {
             let Some(id) = h else { continue };
-            let at = self.handed_out.iter().rposition(|(hk, hu, hid)| hk == k && hu == u && hid == id);
+            let at = self
+                .handed_out
+                .iter()
+                .rposition(|(hk, hu, hid)| hk == k && hu == u && hid == id);
             let at = at.expect("hand_over_owed kept every entry with an id");
             self.handed_out.remove(at);
         }
@@ -726,7 +765,8 @@ impl AgentRun {
     /// Input: none. Output: none.
     fn prune_handed(&mut self) {
         let owed = &self.unrecorded;
-        self.handed.retain(|id| owed.iter().any(|(_, _, h)| *h == Some(*id)));
+        self.handed
+            .retain(|id| owed.iter().any(|(_, _, h)| *h == Some(*id)));
         assert!(self.handed.len() <= self.unrecorded.len());
     }
 
@@ -774,7 +814,11 @@ impl AgentRun {
     /// room until whoever records a key ends it there with `record_held`,
     /// or it expires; `hand_over_owed` already marked a hold this run still
     /// owes under. Once nothing is owed, settles to end the rest.
-    pub(crate) async fn hand_holds_over(&mut self, io: &dyn AgentIo, handed: &[(String, Usage, Option<u64>)]) {
+    pub(crate) async fn hand_holds_over(
+        &mut self,
+        io: &dyn AgentIo,
+        handed: &[(String, Usage, Option<u64>)],
+    ) {
         self.passed.clear();
         let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
         ids.sort_unstable();
@@ -782,7 +826,10 @@ impl AgentRun {
         for id in ids {
             self.kept.0.retain(|r| r.stored() != Some(id));
             let owed_here = self.unrecorded.iter().any(|(_, _, h)| *h == Some(id));
-            assert!(!owed_here || self.handed.contains(&id), "a shared hold is marked handed");
+            assert!(
+                !owed_here || self.handed.contains(&id),
+                "a shared hold is marked handed"
+            );
         }
         if !self.owes() {
             let settled = self.settle(io).await;
@@ -1050,7 +1097,10 @@ impl AgentRun {
             return None;
         }
         self.retries = self.retries.saturating_add(1);
-        let error = self.record_error.take().unwrap_or_else(|| "store refused a row".into());
+        let error = self
+            .record_error
+            .take()
+            .unwrap_or_else(|| "store refused a row".into());
         Some(StepOutcome::Retry {
             error: format!("interaction record: {error}"),
             retry_after_ms: None,
@@ -1209,7 +1259,9 @@ impl AgentRun {
         let mut local = self.local_key(handle, req)?;
         if let Some(k) = &mut local {
             if let Some(hit) = self.cached_reply(io, k, used).await {
-                return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
+                return self
+                    .serve_hit(io, handle, req, hit, stream, used, started_ms)
+                    .await;
             }
         }
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
@@ -1241,7 +1293,16 @@ impl AgentRun {
             Ok(Ok(reservation)) => reservation,
         };
         let result = self
-            .call_admitted(io, handle, req, stream, used, local, started_ms, reservation.stored())
+            .call_admitted(
+                io,
+                handle,
+                req,
+                stream,
+                used,
+                local,
+                started_ms,
+                reservation.stored(),
+            )
             .await;
         self.end_hold(io, reservation).await;
         result
@@ -1369,8 +1430,16 @@ impl AgentRun {
                     let billed = priced_failure(handle, req, usage);
                     self.bill(io, billed, used, hold).await;
                     let error = e.to_string();
-                    self.record_call(io, handle, req, Err(&error), billed, started_ms, ReplySource::Model)
-                        .await?;
+                    self.record_call(
+                        io,
+                        handle,
+                        req,
+                        Err(&error),
+                        billed,
+                        started_ms,
+                        ReplySource::Model,
+                    )
+                    .await?;
                 }
                 if e.is_retryable() {
                     return Err(StepOutcome::Retry {
@@ -1392,8 +1461,16 @@ impl AgentRun {
         }
         drop(span);
         self.bill(io, reply.usage, used, hold).await;
-        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::Model)
-            .await?;
+        self.record_call(
+            io,
+            handle,
+            req,
+            Ok(&reply),
+            reply.usage,
+            started_ms,
+            ReplySource::Model,
+        )
+        .await?;
         if let Some(k) = local {
             self.cache_reply(io, k, &reply).await;
         }
@@ -1411,7 +1488,11 @@ impl AgentRun {
     /// user text, and filters on the exact bytes of everything else; a
     /// request with no user text has no key.
     /// Output: the key, `None`, or the failed outcome for a bad redactor.
-    fn local_key(&mut self, handle: &ModelHandle, req: &CompletionRequest) -> Result<Option<LocalKey>, StepOutcome> {
+    fn local_key(
+        &mut self,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+    ) -> Result<Option<LocalKey>, StepOutcome> {
         let cache = self.spec.cache;
         if !req.cache.unwrap_or_default().uses_local() || cache.ttl_ms.is_none() {
             return Ok(None);
@@ -1422,11 +1503,13 @@ impl AgentRun {
         if record::request(&redactor, req).1 {
             return Ok(None);
         }
-        let key = serde_json::to_vec(&serde_json::json!({"model": handle.model.id(), "request": req}))
-            .expect("a request serializes");
+        let key =
+            serde_json::to_vec(&serde_json::json!({"model": handle.model.id(), "request": req}))
+                .expect("a request serializes");
         let spec = serde_json::to_vec(&self.spec).expect("a run spec serializes");
         let mut scope = format!("{}:{:016x}", self.spec.persona, sip(&spec));
-        let keys = [&self.limits.scope, &self.limits.user].map(|l| l.as_ref().map(|l| l.key.as_str()));
+        let keys =
+            [&self.limits.scope, &self.limits.user].map(|l| l.as_ref().map(|l| l.key.as_str()));
         if keys.iter().any(Option::is_some) {
             let keyed = serde_json::to_vec(&keys).expect("period keys serialize");
             scope = format!("{scope}:{:016x}", sip(&keyed));
@@ -1469,22 +1552,40 @@ impl AgentRun {
     /// first live entry among the nearest at or above the threshold. A
     /// refused or failed embed, a store error or a stored reply that no
     /// longer decodes is a miss. Output: the reply, or `None`.
-    async fn cached_reply(&mut self, io: &dyn AgentIo, k: &mut LocalKey, used: &mut Usage) -> Option<CompletionResponse> {
+    async fn cached_reply(
+        &mut self,
+        io: &dyn AgentIo,
+        k: &mut LocalKey,
+        used: &mut Usage,
+    ) -> Option<CompletionResponse> {
         let store = io.response_cache()?;
         let now = io.clock().now_ms();
         let Some(similar) = &mut k.similar else {
-            let found = store.cached(&k.scope, k.hash, &k.key, now).await.ok().flatten();
+            let found = store
+                .cached(&k.scope, k.hash, &k.key, now)
+                .await
+                .ok()
+                .flatten();
             return found.and_then(|v| serde_json::from_value(v).ok());
         };
         let (Some(embedder), Some(vectors)) = (io.cache_embedder(), io.cache_vectors()) else {
             return None;
         };
         let id = embedder.id().unwrap_or_default();
-        similar.filter.0.insert("cache_embedder".to_string(), id.clone());
+        similar
+            .filter
+            .0
+            .insert("cache_embedder".to_string(), id.clone());
         let vector = match &self.last_embed.0 {
-            Some((was, dims, text, v)) if *was == id && *dims == embedder.dims() && *text == similar.text => v.clone(),
+            Some((was, dims, text, v))
+                if *was == id && *dims == embedder.dims() && *text == similar.text =>
+            {
+                v.clone()
+            }
             _ => {
-                let v = self.embed_admitted(io, embedder, &similar.text, used).await?;
+                let v = self
+                    .embed_admitted(io, embedder, &similar.text, used)
+                    .await?;
                 self.last_embed.0 = Some((id, embedder.dims(), similar.text.clone(), v.clone()));
                 v
             }
@@ -1519,7 +1620,14 @@ impl AgentRun {
             cache_read_usd_micros_per_mtok: None,
             cache_write_usd_micros_per_mtok: None,
         };
-        let admitted = budget::admit(&self.limits, &price, self.usage.cost_usd_micros, estimate, io.ledger()).await;
+        let admitted = budget::admit(
+            &self.limits,
+            &price,
+            self.usage.cost_usd_micros,
+            estimate,
+            io.ledger(),
+        )
+        .await;
         let reservation = match admitted {
             Ok(Ok(reservation)) => reservation,
             Ok(Err(layer)) => {
@@ -1532,7 +1640,8 @@ impl AgentRun {
             }
         };
         let spent = std::sync::Mutex::new(Usage::default());
-        let meter = Meter::new(embedder, &spent).with_cap((!self.limits.is_empty()).then_some(estimate));
+        let meter =
+            Meter::new(embedder, &spent).with_cap((!self.limits.is_empty()).then_some(estimate));
         let embedded = embed_checked(&meter, &texts).await;
         let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
         if spent != Usage::default() {
@@ -1576,8 +1685,16 @@ impl AgentRun {
             self.emit(io, EventBody::TextDelta { text });
         }
         self.bill(io, reply.usage, used, None).await;
-        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::LocalCache)
-            .await?;
+        self.record_call(
+            io,
+            handle,
+            req,
+            Ok(&reply),
+            reply.usage,
+            started_ms,
+            ReplySource::LocalCache,
+        )
+        .await?;
         Ok(reply)
     }
 
@@ -1589,17 +1706,27 @@ impl AgentRun {
     /// beside the entry. A store error only loses the entry; expired
     /// entries are pruned on the way.
     async fn cache_reply(&mut self, io: &dyn AgentIo, k: LocalKey, reply: &CompletionResponse) {
-        let Some(store) = io.response_cache() else { return };
-        let Ok(Some(redactor)) = self.redactor() else { return };
+        let Some(store) = io.response_cache() else {
+            return;
+        };
+        let Ok(Some(redactor)) = self.redactor() else {
+            return;
+        };
         let vector = match &k.similar {
             None => None,
             Some(similar) => match (&similar.vector, io.cache_vectors()) {
-                (Some(v), Some(vectors)) if reply.stop == StopReason::EndTurn => Some((v.clone(), vectors)),
+                (Some(v), Some(vectors)) if reply.stop == StopReason::EndTurn => {
+                    Some((v.clone(), vectors))
+                }
                 _ => return,
             },
         };
         let stop_ok = matches!(reply.stop, StopReason::EndTurn | StopReason::ToolUse);
-        let hosted = reply.message.parts.iter().any(|p| matches!(p, ContentPart::Hosted { .. }));
+        let hosted = reply
+            .message
+            .parts
+            .iter()
+            .any(|p| matches!(p, ContentPart::Hosted { .. }));
         if !stop_ok || hosted || record::response(&redactor, reply).1 {
             return;
         }
@@ -1718,8 +1845,10 @@ impl AgentRun {
     /// the spend they report to the run and to each ledger key the tool did
     /// not record already, plus what a tool hands over as owed. A key the
     /// ledger refuses stays owed, as in `bill`, and the next step records
-    /// it first. Returns `Continue`, or `Retry` when the ledger cannot be
-    /// read.
+    /// it first. The spend is counted and its holds ended before the calls
+    /// are written to the interaction record, so a record that fails never
+    /// drops paid spend. Returns `Continue`, `Retry` when the ledger cannot
+    /// be read, or `Failed` when the record's redaction does not compile.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
         let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
@@ -1731,7 +1860,11 @@ impl AgentRun {
             .limits
             .run
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros));
-        let each = [run, period].into_iter().flatten().min().map(|room| room / count);
+        let each = [run, period]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|room| room / count);
         let holds = match self.hold_tools(io, calls, each).await {
             Ok(holds) => holds,
             Err(outcome) => return outcome,
@@ -1782,12 +1915,6 @@ impl AgentRun {
         }))
         .await;
         let (outputs, finished): (Vec<ToolOutput>, Vec<i64>) = outputs.into_iter().unzip();
-        if let Err(outcome) = self.record_tools(io, calls, &outputs, started_ms, &finished).await {
-            for reservation in holds.into_iter().flatten() {
-                release(io, reservation).await;
-            }
-            return outcome;
-        }
         assert_eq!(outputs.len(), calls.len());
         let spent = outputs
             .iter()
@@ -1814,6 +1941,12 @@ impl AgentRun {
         }
         for reservation in holds.into_iter().flatten() {
             self.end_hold(io, reservation).await;
+        }
+        if let Err(outcome) = self
+            .record_tools(io, calls, &outputs, started_ms, &finished)
+            .await
+        {
+            return outcome;
         }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
@@ -1873,8 +2006,13 @@ impl AgentRun {
                     continue;
                 }
                 Ok(Err(layer)) => {
-                    let reason = PauseReason::Budget { limit: layer.into() };
-                    assert!(matches!(self.state, RunState::CallTools { .. }), "tools are held in a tool step");
+                    let reason = PauseReason::Budget {
+                        limit: layer.into(),
+                    };
+                    assert!(
+                        matches!(self.state, RunState::CallTools { .. }),
+                        "tools are held in a tool step"
+                    );
                     self.state = RunState::Paused {
                         reason: reason.clone(),
                         resume: Box::new(self.state.clone()),
@@ -2148,7 +2286,10 @@ async fn similar_hit(
     now: i64,
 ) -> Option<CompletionResponse> {
     for _ in 0..SIMILAR_ROUNDS {
-        let mut hits = vectors.search(vector, SIMILAR_CANDIDATES, &similar.filter).await.ok()?;
+        let mut hits = vectors
+            .search(vector, SIMILAR_CANDIDATES, &similar.filter)
+            .await
+            .ok()?;
         let full = hits.len() >= SIMILAR_CANDIDATES;
         hits.truncate(SIMILAR_CANDIDATES);
         let mut dead = Vec::new();
@@ -2183,14 +2324,24 @@ async fn similar_hit(
 /// before its vector is deleted. Output: true when every expired similar
 /// entry was taken, so the caller may prune the rest; false on an error
 /// or when entries are left for the next stored reply.
-async fn delete_expired_vectors(store: &dyn ResponseCache, vectors: &dyn VectorStore, now: i64) -> bool {
+async fn delete_expired_vectors(
+    store: &dyn ResponseCache,
+    vectors: &dyn VectorStore,
+    now: i64,
+) -> bool {
     for _ in 0..EXPIRED_VECTORS_ROUNDS {
-        let Ok(mut keys) = store.take_expired(now, SIMILAR_PREFIX.as_bytes(), EXPIRED_VECTORS_BATCH).await else {
+        let Ok(mut keys) = store
+            .take_expired(now, SIMILAR_PREFIX.as_bytes(), EXPIRED_VECTORS_BATCH)
+            .await
+        else {
             return false;
         };
         let full = keys.len() >= EXPIRED_VECTORS_BATCH;
         keys.truncate(EXPIRED_VECTORS_BATCH);
-        let ids: Vec<String> = keys.into_iter().filter_map(|k| String::from_utf8(k).ok()).collect();
+        let ids: Vec<String> = keys
+            .into_iter()
+            .filter_map(|k| String::from_utf8(k).ok())
+            .collect();
         if !ids.is_empty() && vectors.delete(&ids).await.is_err() {
             return false;
         }
@@ -2229,7 +2380,8 @@ fn request_shape(model: &str, req: &CompletionRequest) -> Vec<u8> {
             part["text"] = Value::from("");
         }
     }
-    serde_json::to_vec(&serde_json::json!({"model": model, "request": value})).expect("a request serializes")
+    serde_json::to_vec(&serde_json::json!({"model": model, "request": value}))
+        .expect("a request serializes")
 }
 
 fn sip(bytes: &[u8]) -> u64 {

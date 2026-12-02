@@ -286,7 +286,11 @@ impl Reservation {
             .into_iter()
             .partition(|(_, k)| keys.contains(k));
         self.slots = kept;
-        assert_eq!(moved.len() + self.slots.len(), before, "a split loses no slot");
+        assert_eq!(
+            moved.len() + self.slots.len(),
+            before,
+            "a split loses no slot"
+        );
         if moved.is_empty() {
             return None;
         }
@@ -431,7 +435,9 @@ pub(crate) async fn admit(
         None
     };
     let result = span
-        .instrument(admit_in_turn(limits, price, run_spent, estimate, ledger, id))
+        .instrument(admit_in_turn(
+            limits, price, run_spent, estimate, ledger, id,
+        ))
         .await;
     let layer = result.as_ref().map(|r| r.as_ref().err().copied());
     traced(&mut span, &layer);
@@ -453,10 +459,11 @@ async fn admit_in_turn(
     if let Some(layer) = flat_crossed(limits, price, run_spent, estimate) {
         return Ok(Err(layer));
     }
-    let named: Vec<(&'static str, &PeriodLimit)> = [("scope", &limits.scope), ("user", &limits.user)]
-        .into_iter()
-        .filter_map(|(name, l)| l.as_ref().map(|l| (name, l)))
-        .collect();
+    let named: Vec<(&'static str, &PeriodLimit)> =
+        [("scope", &limits.scope), ("user", &limits.user)]
+            .into_iter()
+            .filter_map(|(name, l)| l.as_ref().map(|l| (name, l)))
+            .collect();
     if !named.is_empty() && estimate > 0 {
         let caps: Vec<(&str, u64)> = named
             .iter()
@@ -471,7 +478,9 @@ async fn admit_in_turn(
                 }))
             }
             Hold::Crossed(at) => {
-                let (name, _) = named.get(at).expect("the store names one of the caps it was given");
+                let (name, _) = named
+                    .get(at)
+                    .expect("the store names one of the caps it was given");
                 return Ok(Err(name));
             }
             Hold::Unsupported => {}
@@ -532,7 +541,12 @@ async fn crossed(
 
 /// The first crossed layer that needs no ledger: `unverified_price`,
 /// `call`, `run`. An empty set crosses nothing. Output: the layer, or None.
-fn flat_crossed(limits: &Limits, price: &Price, run_spent: u64, estimate: u64) -> Option<&'static str> {
+fn flat_crossed(
+    limits: &Limits,
+    price: &Price,
+    run_spent: u64,
+    estimate: u64,
+) -> Option<&'static str> {
     if limits.is_empty() {
         return None;
     }
@@ -582,7 +596,10 @@ async fn period_crossed(
 /// store, and the smaller of the two. Read only, so a caller that spends
 /// it must still record what it spent. Output: the room, or `None` when
 /// no period cap is set.
-pub async fn period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<u64>, CoreError> {
+pub async fn period_room(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<u64>, CoreError> {
     let id = ledger_id(ledger);
     let mut room: Option<u64> = None;
     for cap in [&limits.scope, &limits.user].into_iter().flatten() {
@@ -629,7 +646,10 @@ impl PeriodHold {
 /// above `i64::MAX`, more than a SQL store holds, is held as `i64::MAX`.
 /// Output: `None` with no period cap, else the hold, of 0 when the room
 /// is gone or another admission took it between the read and the hold.
-pub async fn hold_period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<PeriodHold>, CoreError> {
+pub async fn hold_period_room(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<PeriodHold>, CoreError> {
     let Some(room) = period_room(limits, ledger).await? else {
         return Ok(None);
     };
@@ -667,7 +687,10 @@ pub async fn hold_room(
     };
     let amount = amount.min(i64::MAX as u64);
     let held = admit(&periods, &Price::FREE, 0, amount, ledger).await?;
-    assert!(held.as_ref().is_ok_and(|r| r.amount == amount) || held.is_err(), "a hold is the amount asked");
+    assert!(
+        held.as_ref().is_ok_and(|r| r.amount == amount) || held.is_err(),
+        "a hold is the amount asked"
+    );
     Ok(Some(held.map(PeriodHold)))
 }
 
@@ -908,13 +931,19 @@ mod tests {
             }),
             ..Limits::default()
         };
-        let held = admit(&limits, &PRICE, 0, 100, &first).await.unwrap().unwrap();
+        let held = admit(&limits, &PRICE, 0, 100, &first)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             admit(&limits, &PRICE, 0, 100, &second).await.unwrap().err(),
             Some("user"),
             "another handle on the store took the last room"
         );
-        assert_eq!(check(&limits, &PRICE, 0, 100, &second).await.unwrap(), Some("user"));
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &second).await.unwrap(),
+            Some("user")
+        );
         assert_eq!(check(&limits, &PRICE, 0, 50, &second).await.unwrap(), None);
         assert!(RESERVED
             .lock()
@@ -932,7 +961,13 @@ mod tests {
     async fn a_store_refusal_names_the_cap_it_crossed() {
         let store = StoreHandle::default();
         store
-            .record("user:8", Usage { cost_usd_micros: 90, ..Usage::default() })
+            .record(
+                "user:8",
+                Usage {
+                    cost_usd_micros: 90,
+                    ..Usage::default()
+                },
+            )
             .await
             .unwrap();
         let limits = Limits {
@@ -950,7 +985,11 @@ mod tests {
             admit(&limits, &PRICE, 0, 20, &store).await.unwrap().err(),
             Some("user")
         );
-        assert_eq!(store.held("team:8").await.unwrap(), 0, "a refusal holds nothing");
+        assert_eq!(
+            store.held("team:8").await.unwrap(),
+            0,
+            "a refusal holds nothing"
+        );
     }
 
     const PRICE: Price = Price {
@@ -982,7 +1021,10 @@ mod tests {
             input * 2 + 2_000,
             "an unset write price bills a cold write at twice the input, so the bound does too"
         );
-        assert_eq!(estimate_calls(&r, &cached, 1), estimate_calls(&r, &PRICE, 1));
+        assert_eq!(
+            estimate_calls(&r, &cached, 1),
+            estimate_calls(&r, &PRICE, 1)
+        );
     }
 
     fn req() -> CompletionRequest {
@@ -1405,13 +1447,21 @@ mod tests {
         let taken = copy.take();
         assert!(room.take().is_empty(), "a hold was taken twice");
         drop((room, copy));
-        assert_eq!(reserved(id, "split:user"), 7, "the taker's hold was freed early");
+        assert_eq!(
+            reserved(id, "split:user"),
+            7,
+            "the taker's hold was freed early"
+        );
         drop(taken);
         assert_eq!(reserved(id, "split:user"), 0);
         let mut r = reserve(&limits, id, 5);
         let part = r.split_off(&["split:scope".into()]).unwrap();
         drop(Arc::new(HandedRoom::new(vec![part])));
-        assert_eq!(reserved(id, "split:scope"), 0, "a dropped hand-over leaked its room");
+        assert_eq!(
+            reserved(id, "split:scope"),
+            0,
+            "a dropped hand-over leaked its room"
+        );
         assert_eq!(reserved(id, "split:user"), 5);
         drop(r);
         assert_eq!(reserved(id, "split:user"), 0);

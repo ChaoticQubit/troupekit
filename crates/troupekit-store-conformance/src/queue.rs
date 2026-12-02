@@ -261,9 +261,15 @@ fn retry_keeps_attempts(opened: &dyn Opened) -> CaseFuture<'_> {
         let q = queue(opened).await?;
         let run = RunId::new();
         ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
-        let first = claim(q.as_ref()).await?.pop().ok_or("the due job was not claimed")?;
+        let first = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the due job was not claimed")?;
         ok(q.retry(&first, opened.now_ms()).await, "retry")?;
-        let second = claim(q.as_ref()).await?.pop().ok_or("the retried job was not claimed")?;
+        let second = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the retried job was not claimed")?;
         ensure!(
             second.attempts == first.attempts + 1,
             "a retry did not keep the count: {} then {}",
@@ -275,8 +281,15 @@ fn retry_keeps_attempts(opened: &dyn Opened) -> CaseFuture<'_> {
             "a stale lease retried the job"
         );
         ok(q.reschedule(&second, opened.now_ms()).await, "reschedule")?;
-        let third = claim(q.as_ref()).await?.pop().ok_or("the rescheduled job was not claimed")?;
-        ensure!(third.attempts == 1, "a reschedule kept the count: {}", third.attempts);
+        let third = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the rescheduled job was not claimed")?;
+        ensure!(
+            third.attempts == 1,
+            "a reschedule kept the count: {}",
+            third.attempts
+        );
         ok(q.complete(&third).await, "complete")?;
         Ok(())
     })
@@ -335,10 +348,7 @@ fn claim_one_run(opened: &dyn Opened) -> CaseFuture<'_> {
             .await?
             .ok_or("a run never enqueued was not claimed")?;
         ensure!(held.run_id == run, "claim leased another run");
-        ensure!(
-            prior.is_none(),
-            "a run never enqueued had a job: {prior:?}"
-        );
+        ensure!(prior.is_none(), "a run never enqueued had a job: {prior:?}");
         ensure!(
             claim_run(q.as_ref(), run).await?.is_none(),
             "a held run was claimed twice"

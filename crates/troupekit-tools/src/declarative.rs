@@ -390,7 +390,8 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
 
     #[test]
     fn http_tools_report_the_network() {
-        let kit = http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
+        let kit =
+            http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
         assert!(!kit.tools().is_empty());
         assert!(kit.tools().iter().all(|t| t.uses_network()));
     }

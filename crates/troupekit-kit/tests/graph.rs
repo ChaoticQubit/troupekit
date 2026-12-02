@@ -679,7 +679,12 @@ async fn graph_resume_applies_the_stricter_current_limits() {
         .ok
         .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
     let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000, ..Default::default() };
+    let spent = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 1_000,
+        ..Default::default()
+    };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
         user: Some(troupekit_agent::PeriodLimit {
@@ -754,7 +759,11 @@ async fn a_step_tools_spend_is_charged_and_recorded() {
         .run_with("hi")
         .await
         .unwrap();
-    assert_eq!(report.usage().cost_usd_micros, 700, "the run did not charge the step's spend");
+    assert_eq!(
+        report.usage().cost_usd_micros,
+        700,
+        "the run did not charge the step's spend"
+    );
     assert_eq!(
         ledger.period_total("user-1").await.unwrap(),
         700,

@@ -36,7 +36,11 @@ pub trait CheckpointStore: Send + Sync {
     /// when that step is not kept. The default searches `history`; a store
     /// that keeps many steps reads the one step instead.
     async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
-        Ok(self.history(run_id).await?.into_iter().find(|cp| cp.step == step))
+        Ok(self
+            .history(run_id)
+            .await?
+            .into_iter()
+            .find(|cp| cp.step == step))
     }
 
     /// Deletes all but the `keep_last` highest steps of `run_id` and returns
@@ -46,7 +50,9 @@ pub trait CheckpointStore: Send + Sync {
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         let _ = run_id;
         if keep_last == 0 {
-            return Err(CoreError::Store("prune keep_last must be at least 1".into()));
+            return Err(CoreError::Store(
+                "prune keep_last must be at least 1".into(),
+            ));
         }
         Ok(0)
     }
@@ -55,7 +61,12 @@ pub trait CheckpointStore: Send + Sync {
     /// `run_id`. Returns true when the write is durable. The default keeps
     /// whole steps only and returns false, so the engine knows the branch
     /// will run again after a crash.
-    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
         let _ = (run_id, step, write);
         Ok(false)
     }
@@ -189,7 +200,12 @@ impl ForkLink {
 /// returns the new length; otherwise it returns `CoreError::Conflict`.
 #[async_trait]
 pub trait MemoryLog: Send + Sync {
-    async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError>;
+    async fn append(
+        &self,
+        log: &str,
+        expected_len: u64,
+        entries: Vec<Message>,
+    ) -> Result<u64, CoreError>;
     async fn read(&self, log: &str) -> Result<Vec<Message>, CoreError>;
 }
 
@@ -239,7 +255,12 @@ impl Filter {
 pub trait VectorStore: Send + Sync {
     fn dims(&self) -> usize;
     async fn upsert(&self, records: Vec<VectorRecord>) -> Result<(), CoreError>;
-    async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError>;
+    async fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError>;
     async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
         let _ = ids;
         Ok(0)
@@ -252,7 +273,12 @@ pub trait VectorStore: Send + Sync {
 /// hits. Query text is plain words, never a query language.
 #[async_trait]
 pub trait KeywordStore: Send + Sync {
-    async fn search_text(&self, query: &str, k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError>;
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError>;
 }
 
 /// Byte storage by path, for attached files and media.
@@ -461,7 +487,12 @@ mod tests {
         }
 
         async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
-            Ok(self.0.lock().unwrap().clone().filter(|cp| cp.run_id == run_id))
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|cp| cp.run_id == run_id))
         }
     }
 
@@ -500,7 +531,10 @@ mod tests {
         assert!(store.branch_writes(run, 3).await.unwrap().is_empty());
         let parent = RunId::new();
         let link = ForkLink::new(run, parent, 7);
-        assert_eq!((link.child(), link.parent(), link.parent_step()), (run, parent, 7));
+        assert_eq!(
+            (link.child(), link.parent(), link.parent_step()),
+            (run, parent, 7)
+        );
         assert!(!store.link_fork(link).await.unwrap());
         assert!(store.forks(parent).await.unwrap().is_empty());
     }
@@ -586,10 +620,21 @@ pub struct CacheEntry {
 /// keys; the default deletes and returns none.
 #[async_trait]
 pub trait ResponseCache: Send + Sync {
-    async fn cached(&self, scope: &str, hash: u64, key: &[u8], now_ms: i64) -> Result<Option<Value>, CoreError>;
+    async fn cached(
+        &self,
+        scope: &str,
+        hash: u64,
+        key: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<Value>, CoreError>;
     async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError>;
     async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError>;
-    async fn take_expired(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+    async fn take_expired(
+        &self,
+        now_ms: i64,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
         let _ = (now_ms, prefix, limit);
         Ok(Vec::new())
     }

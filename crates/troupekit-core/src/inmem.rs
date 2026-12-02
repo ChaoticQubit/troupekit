@@ -34,7 +34,10 @@ impl InMemCheckpoints {
     /// Memory grows with the steps saved; `prune` or the run's step cap bound it.
     /// Returns the empty store.
     pub fn with_history() -> Self {
-        Self { keep_history: true, inner: Mutex::default() }
+        Self {
+            keep_history: true,
+            inner: Mutex::default(),
+        }
     }
 }
 
@@ -42,18 +45,28 @@ impl InMemCheckpoints {
 /// 0 for a run with none, else one above the latest kept step.
 /// The caller holds the store lock, so the answer stays true while it acts.
 fn next_step(kept: Option<&Vec<Checkpoint>>) -> u64 {
-    kept.and_then(|list| list.last()).map_or(0, |cp| cp.step + 1)
+    kept.and_then(|list| list.last())
+        .map_or(0, |cp| cp.step + 1)
 }
 
 #[async_trait]
 impl CheckpointStore for InMemCheckpoints {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
-        let mut span = trace_span!(Trace::Store, "checkpoint.save", store = "memory", run = cp.run_id.to_string(), step = cp.step);
+        let mut span = trace_span!(
+            Trace::Store,
+            "checkpoint.save",
+            store = "memory",
+            run = cp.run_id.to_string(),
+            step = cp.step
+        );
         let mut maps = self.inner.lock().await;
         let expected = next_step(maps.runs.get(&cp.run_id));
         if cp.step != expected {
             span.fail("step conflict");
-            return Err(CoreError::Conflict { expected, actual: cp.step });
+            return Err(CoreError::Conflict {
+                expected,
+                actual: cp.step,
+            });
         }
         let kept = maps.runs.entry(cp.run_id).or_default();
         if !self.keep_history {
@@ -65,23 +78,47 @@ impl CheckpointStore for InMemCheckpoints {
     }
 
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
-        let _span = trace_span!(Trace::Store, "checkpoint.latest", store = "memory", run = run_id.to_string());
-        Ok(self.inner.lock().await.runs.get(&run_id).and_then(|list| list.last()).cloned())
+        let _span = trace_span!(
+            Trace::Store,
+            "checkpoint.latest",
+            store = "memory",
+            run = run_id.to_string()
+        );
+        Ok(self
+            .inner
+            .lock()
+            .await
+            .runs
+            .get(&run_id)
+            .and_then(|list| list.last())
+            .cloned())
     }
 
     async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
-        Ok(self.inner.lock().await.runs.get(&run_id).cloned().unwrap_or_default())
+        Ok(self
+            .inner
+            .lock()
+            .await
+            .runs
+            .get(&run_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
         let maps = self.inner.lock().await;
-        let kept = maps.runs.get(&run_id).and_then(|list| list.iter().find(|cp| cp.step == step));
+        let kept = maps
+            .runs
+            .get(&run_id)
+            .and_then(|list| list.iter().find(|cp| cp.step == step));
         Ok(kept.cloned())
     }
 
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         if keep_last == 0 {
-            return Err(CoreError::Store("prune keep_last must be at least 1".into()));
+            return Err(CoreError::Store(
+                "prune keep_last must be at least 1".into(),
+            ));
         }
         let mut maps = self.inner.lock().await;
         let Some(kept) = maps.runs.get_mut(&run_id) else {
@@ -94,19 +131,30 @@ impl CheckpointStore for InMemCheckpoints {
         Ok(deleted)
     }
 
-    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
         if !self.keep_history {
             return Ok(false);
         }
         let mut maps = self.inner.lock().await;
         let first_open = next_step(maps.runs.get(&run_id));
         if step < first_open {
-            return Err(CoreError::Conflict { expected: first_open, actual: step });
+            return Err(CoreError::Conflict {
+                expected: first_open,
+                actual: step,
+            });
         }
         let writes = maps.writes.entry(run_id).or_default();
         match writes.get(&(step, write.branch())) {
             Some(kept) if *kept == write => Ok(true),
-            Some(_) => Err(CoreError::Conflict { expected: step, actual: step }),
+            Some(_) => Err(CoreError::Conflict {
+                expected: step,
+                actual: step,
+            }),
             None => {
                 writes.insert((step, write.branch()), write);
                 Ok(true)
@@ -119,7 +167,10 @@ impl CheckpointStore for InMemCheckpoints {
         let Some(writes) = maps.writes.get(&run_id) else {
             return Ok(Vec::new());
         };
-        let out: Vec<BranchWrite> = writes.range((step, 0)..=(step, u32::MAX)).map(|(_, w)| w.clone()).collect();
+        let out: Vec<BranchWrite> = writes
+            .range((step, 0)..=(step, u32::MAX))
+            .map(|(_, w)| w.clone())
+            .collect();
         assert!(out.windows(2).all(|w| w[0].branch() < w[1].branch()));
         Ok(out)
     }
@@ -140,12 +191,17 @@ impl CheckpointStore for InMemCheckpoints {
             return Ok(false);
         }
         if link.child() == link.parent() {
-            return Err(CoreError::Store("a run cannot be forked from itself".into()));
+            return Err(CoreError::Store(
+                "a run cannot be forked from itself".into(),
+            ));
         }
         let mut maps = self.inner.lock().await;
         match maps.links.iter().find(|kept| kept.child() == link.child()) {
             Some(kept) if *kept == link => Ok(true),
-            Some(kept) => Err(CoreError::Conflict { expected: kept.parent_step(), actual: link.parent_step() }),
+            Some(kept) => Err(CoreError::Conflict {
+                expected: kept.parent_step(),
+                actual: link.parent_step(),
+            }),
             None => {
                 maps.links.push(link);
                 Ok(true)
@@ -155,7 +211,12 @@ impl CheckpointStore for InMemCheckpoints {
 
     async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
         let maps = self.inner.lock().await;
-        let mut out: Vec<ForkLink> = maps.links.iter().filter(|link| link.parent() == parent).cloned().collect();
+        let mut out: Vec<ForkLink> = maps
+            .links
+            .iter()
+            .filter(|link| link.parent() == parent)
+            .cloned()
+            .collect();
         out.sort_by_key(|link| link.child());
         Ok(out)
     }
@@ -169,12 +230,20 @@ pub struct InMemMemory(Mutex<HashMap<String, Vec<Message>>>);
 
 #[async_trait]
 impl MemoryLog for InMemMemory {
-    async fn append(&self, log: &str, expected_len: u64, entries: Vec<Message>) -> Result<u64, CoreError> {
+    async fn append(
+        &self,
+        log: &str,
+        expected_len: u64,
+        entries: Vec<Message>,
+    ) -> Result<u64, CoreError> {
         let mut map = self.0.lock().await;
         let list = map.entry(log.to_string()).or_default();
         let actual = list.len() as u64;
         if actual != expected_len {
-            return Err(CoreError::Conflict { expected: expected_len, actual });
+            return Err(CoreError::Conflict {
+                expected: expected_len,
+                actual,
+            });
         }
         list.extend(entries);
         Ok(list.len() as u64)
@@ -199,7 +268,10 @@ impl InMemVectors {
     /// Returns the new index.
     pub fn new(dims: usize) -> Self {
         assert!(dims > 0, "vector dimension must be positive");
-        Self { dims, records: Mutex::new(HashMap::new()) }
+        Self {
+            dims,
+            records: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Checks a vector length `len` against the index dimension.
@@ -209,7 +281,10 @@ impl InMemVectors {
         if len == self.dims {
             Ok(())
         } else {
-            Err(CoreError::DimensionMismatch { expected: self.dims, actual: len })
+            Err(CoreError::DimensionMismatch {
+                expected: self.dims,
+                actual: len,
+            })
         }
     }
 }
@@ -231,13 +306,23 @@ impl VectorStore for InMemVectors {
         Ok(())
     }
 
-    async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError> {
+    async fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError> {
         self.check(query.len())?;
         let map = self.records.lock().await;
         let mut hits: Vec<Scored> = map
             .values()
             .filter(|r| filter.matches(&r.meta))
-            .map(|r| Scored { id: r.id.clone(), score: cosine(query, &r.vector), text: r.text.clone(), meta: r.meta.clone() })
+            .map(|r| Scored {
+                id: r.id.clone(),
+                score: cosine(query, &r.vector),
+                text: r.text.clone(),
+                meta: r.meta.clone(),
+            })
             .collect();
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(k);
@@ -246,7 +331,10 @@ impl VectorStore for InMemVectors {
 
     async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
         let mut map = self.records.lock().await;
-        let removed = ids.iter().filter(|id| map.remove(id.as_str()).is_some()).count();
+        let removed = ids
+            .iter()
+            .filter(|id| map.remove(id.as_str()).is_some())
+            .count();
         Ok(u64::try_from(removed).expect("record count fits in u64"))
     }
 }
@@ -265,7 +353,12 @@ impl BlobStore for InMemBlobs {
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
-        self.0.lock().await.get(path).cloned().ok_or_else(|| CoreError::NotFound(path.to_string()))
+        self.0
+            .lock()
+            .await
+            .get(path)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(path.to_string()))
     }
 }
 
@@ -281,7 +374,10 @@ pub struct InMemInteractions {
 impl InteractionStore for InMemInteractions {
     async fn record_call(&self, row: InteractionRow) -> Result<bool, CoreError> {
         let mut calls = self.calls.lock().await;
-        if calls.iter().any(|r| (r.run_id, r.step, r.seq) == (row.run_id, row.step, row.seq)) {
+        if calls
+            .iter()
+            .any(|r| (r.run_id, r.step, r.seq) == (row.run_id, row.step, row.seq))
+        {
             return Ok(false);
         }
         calls.push(row);
@@ -290,7 +386,10 @@ impl InteractionStore for InMemInteractions {
 
     async fn record_tool(&self, row: ToolRow) -> Result<bool, CoreError> {
         let mut tools = self.tools.lock().await;
-        if tools.iter().any(|r| r.run_id == row.run_id && r.step == row.step && r.call_id == row.call_id) {
+        if tools
+            .iter()
+            .any(|r| r.run_id == row.run_id && r.step == row.step && r.call_id == row.call_id)
+        {
             return Ok(false);
         }
         tools.push(row);
@@ -298,13 +397,27 @@ impl InteractionStore for InMemInteractions {
     }
 
     async fn interactions(&self, run_id: RunId) -> Result<Vec<InteractionRow>, CoreError> {
-        let mut rows: Vec<_> = self.calls.lock().await.iter().filter(|r| r.run_id == run_id).cloned().collect();
+        let mut rows: Vec<_> = self
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter(|r| r.run_id == run_id)
+            .cloned()
+            .collect();
         rows.sort_by_key(|r| (r.step, r.seq));
         Ok(rows)
     }
 
     async fn tool_calls(&self, run_id: RunId) -> Result<Vec<ToolRow>, CoreError> {
-        let mut rows: Vec<_> = self.tools.lock().await.iter().filter(|r| r.run_id == run_id).cloned().collect();
+        let mut rows: Vec<_> = self
+            .tools
+            .lock()
+            .await
+            .iter()
+            .filter(|r| r.run_id == run_id)
+            .cloned()
+            .collect();
         rows.sort_by(|a, b| (a.step, &a.call_id).cmp(&(b.step, &b.call_id)));
         Ok(rows)
     }
@@ -328,7 +441,13 @@ pub struct InMemResponseCache(Mutex<HashMap<(String, Vec<u8>), CacheEntry>>);
 
 #[async_trait]
 impl ResponseCache for InMemResponseCache {
-    async fn cached(&self, scope: &str, hash: u64, key: &[u8], now_ms: i64) -> Result<Option<Value>, CoreError> {
+    async fn cached(
+        &self,
+        scope: &str,
+        hash: u64,
+        key: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<Value>, CoreError> {
         let entries = self.0.lock().await;
         Ok(entries
             .get(&(scope.to_string(), key.to_vec()))
@@ -337,7 +456,10 @@ impl ResponseCache for InMemResponseCache {
     }
 
     async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError> {
-        self.0.lock().await.insert((entry.scope.clone(), entry.key.clone()), entry);
+        self.0
+            .lock()
+            .await
+            .insert((entry.scope.clone(), entry.key.clone()), entry);
         Ok(())
     }
 
@@ -348,7 +470,12 @@ impl ResponseCache for InMemResponseCache {
         Ok(u64::try_from(before - entries.len()).expect("entry count fits in u64"))
     }
 
-    async fn take_expired(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+    async fn take_expired(
+        &self,
+        now_ms: i64,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
         let mut entries = self.0.lock().await;
         let mut expired: Vec<(i64, (String, Vec<u8>))> = entries
             .iter()

@@ -255,14 +255,20 @@ impl UsageLedger for Holding {
     ) -> Result<troupekit_core::store::Hold, CoreError> {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let keys = caps.iter().map(|(k, _)| k.to_string()).collect();
-        let row = HeldRow { amount, keys, ended: false };
+        let row = HeldRow {
+            amount,
+            keys,
+            ended: false,
+        };
         self.holds.lock().unwrap().insert(id, row);
         Ok(troupekit_core::store::Hold::Held(id))
     }
 
     async fn held(&self, key: &str) -> Result<u64, CoreError> {
         let holds = self.holds.lock().unwrap();
-        let live = holds.values().filter(|h| !h.ended && h.keys.iter().any(|k| k == key));
+        let live = holds
+            .values()
+            .filter(|h| !h.ended && h.keys.iter().any(|k| k == key));
         Ok(live.map(|h| h.amount).sum())
     }
 
@@ -292,7 +298,9 @@ impl UsageLedger for Holding {
 /// replace it, and refuses every save while `down` is set.
 #[derive(Default)]
 struct Saves {
-    latest: std::sync::Mutex<std::collections::HashMap<troupekit_core::ids::RunId, troupekit_core::store::Checkpoint>>,
+    latest: std::sync::Mutex<
+        std::collections::HashMap<troupekit_core::ids::RunId, troupekit_core::store::Checkpoint>,
+    >,
     down: std::sync::atomic::AtomicBool,
 }
 
@@ -419,10 +427,23 @@ async fn a_live_member_hands_its_kept_hold_over_with_its_debt() {
     r.member = member_of(&out);
     assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
     assert_eq!(out.owed, [("user:1".to_string(), out.usage, Some(1))]);
-    assert!(r.ledger.released().is_empty(), "the member released the hold it handed over");
-    assert!(r.unrecorded().is_null(), "the member was saved without the debt");
-    assert_eq!(r.ledger.held("goal:1").await.unwrap(), 0, "the member's record ended goal:1");
-    assert!(r.ledger.held("user:1").await.unwrap() > 0, "the handed debt lost its hold");
+    assert!(
+        r.ledger.released().is_empty(),
+        "the member released the hold it handed over"
+    );
+    assert!(
+        r.unrecorded().is_null(),
+        "the member was saved without the debt"
+    );
+    assert_eq!(
+        r.ledger.held("goal:1").await.unwrap(),
+        0,
+        "the member's record ended goal:1"
+    );
+    assert!(
+        r.ledger.held("user:1").await.unwrap() > 0,
+        "the handed debt lost its hold"
+    );
     r.ledger.refused.lock().unwrap().clear();
     r.ledger.record_held("user:1", out.usage, 1).await.unwrap();
     assert_eq!(r.ledger.held("user:1").await.unwrap(), 0);
@@ -439,9 +460,16 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
     let out = r.call(&["user:1"]).await;
     r.member = member_of(&out);
     assert_eq!(out.owed, [("user:1".to_string(), out.usage, Some(1))]);
-    assert!(r.ledger.released().is_empty(), "hold 1 ended while goal:1 owes under it");
+    assert!(
+        r.ledger.released().is_empty(),
+        "hold 1 ended while goal:1 owes under it"
+    );
     assert_eq!(r.unrecorded(), json!([["goal:1", out.usage, 1]]));
-    assert_eq!(r.saved("handed"), json!([1]), "the shared hold is not marked handed");
+    assert_eq!(
+        r.saved("handed"),
+        json!([1]),
+        "the shared hold is not marked handed"
+    );
     let first = out.usage;
     let out = r.call(&["goal:1", "user:1"]).await;
     assert_eq!(
@@ -452,7 +480,10 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
         ],
         "the second call hands goal:1 and again the user:1 it handed before"
     );
-    assert!(r.ledger.released().is_empty(), "the member released a hold it handed over");
+    assert!(
+        r.ledger.released().is_empty(),
+        "the member released a hold it handed over"
+    );
     assert!(r.unrecorded().is_null());
     assert!(r.saved("handed").is_null(), "a passed-on id stayed listed");
 }
@@ -469,10 +500,24 @@ async fn a_restored_member_hands_the_store_hold_over_with_its_debt() {
     assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
     assert_eq!(out.owed.len(), 2, "the member hands over both keys");
     assert!(out.owed.iter().all(|(_, _, h)| *h == Some(1)));
-    assert!(r.ledger.released().is_empty(), "the member released the hold it handed over");
-    assert_eq!(r.ledger.held("goal:1").await.unwrap(), held, "goal:1 lost its hold");
-    assert_eq!(r.ledger.held("user:1").await.unwrap(), held, "user:1 lost its hold");
-    assert!(r.unrecorded().is_null(), "the member was saved without the debt");
+    assert!(
+        r.ledger.released().is_empty(),
+        "the member released the hold it handed over"
+    );
+    assert_eq!(
+        r.ledger.held("goal:1").await.unwrap(),
+        held,
+        "goal:1 lost its hold"
+    );
+    assert_eq!(
+        r.ledger.held("user:1").await.unwrap(),
+        held,
+        "user:1 lost its hold"
+    );
+    assert!(
+        r.unrecorded().is_null(),
+        "the member was saved without the debt"
+    );
 }
 
 /// The member cannot be saved without the debt, so it keeps the debt and
@@ -485,8 +530,15 @@ async fn a_member_that_cannot_save_keeps_its_debt_and_its_hold() {
     let out = r.call(&["goal:1", "user:1"]).await;
     assert!(out.recorded_keys.is_empty(), "{:?}", out.recorded_keys);
     assert!(out.owed.is_empty());
-    assert!(r.ledger.released().is_empty(), "a hold the member still owes under was released");
-    assert_eq!(r.unrecorded().as_array().unwrap().len(), 2, "the saved member still owes");
+    assert!(
+        r.ledger.released().is_empty(),
+        "a hold the member still owes under was released"
+    );
+    assert_eq!(
+        r.unrecorded().as_array().unwrap().len(),
+        2,
+        "the saved member still owes"
+    );
 }
 
 /// A restored member hands over `goal:1` and still owes `user:1`. It
@@ -500,9 +552,15 @@ async fn a_partial_hand_over_releases_no_hold() {
     let out = r.call(&["goal:1"]).await;
     assert_eq!(out.recorded_keys, ["goal:1"]);
     assert_eq!(out.owed.len(), 1);
-    assert!(r.ledger.released().is_empty(), "the member released the hold it handed over");
+    assert!(
+        r.ledger.released().is_empty(),
+        "the member released the hold it handed over"
+    );
     assert_eq!(r.unrecorded(), json!([["user:1", usage, 9]]));
-    assert!(r.saved("handed").is_null(), "an unshared hold was marked handed");
+    assert!(
+        r.saved("handed").is_null(),
+        "an unshared hold was marked handed"
+    );
 
     let r = Restored::new().await;
     let usage = r.unrecorded()[0][1].clone();
@@ -515,8 +573,16 @@ async fn a_partial_hand_over_releases_no_hold() {
     );
     assert_eq!(r.unrecorded(), json!([["user:1", usage, 1]]));
     assert_eq!(r.saved("handed"), json!([1]));
-    assert_eq!(r.ledger.held("user:1").await.unwrap(), held, "user:1 lost its hold");
-    assert_eq!(r.ledger.held("goal:1").await.unwrap(), held, "goal:1 lost its hold");
+    assert_eq!(
+        r.ledger.held("user:1").await.unwrap(),
+        held,
+        "user:1 lost its hold"
+    );
+    assert_eq!(
+        r.ledger.held("goal:1").await.unwrap(),
+        held,
+        "goal:1 lost its hold"
+    );
 }
 
 /// A tool hands its caller a debt on `goal:1` under its own store hold on
@@ -567,7 +633,10 @@ async fn a_caller_settle_retried_after_the_write_counts_a_handed_debt_once() {
     )
     .await
     .unwrap();
-    assert_eq!(run.step(&s.io).await, troupekit_agent::StepOutcome::Continue);
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
     assert!(run.owes(), "the refused handed debt stays owed");
     let cut = run.checkpoint();
     let at_cut = run.usage().cost_usd_micros;
@@ -576,7 +645,11 @@ async fn a_caller_settle_retried_after_the_write_counts_a_handed_debt_once() {
     step_to_end(&mut run, &s.io).await;
     assert!(!run.owes());
     assert_eq!(ledger.cost("goal:1"), run.usage().cost_usd_micros);
-    assert_eq!(ledger.held("goal:1").await.unwrap(), 0, "the record ended goal:1's hold");
+    assert_eq!(
+        ledger.held("goal:1").await.unwrap(),
+        0,
+        "the record ended goal:1's hold"
+    );
     assert_eq!(
         ledger.held("user:1").await.unwrap(),
         100,
@@ -646,14 +719,22 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
     ledger.refused.lock().unwrap().push("goal:1".into());
     run.step(&p.io).await;
     assert!(run.owes(), "the caller keeps the refused debt");
-    let handed: Vec<u64> = serde_json::from_value(run.checkpoint().state["handed"].clone()).unwrap();
-    assert_eq!(handed.len(), 2, "P lists C's hold and M's hold X as handed: {handed:?}");
+    let handed: Vec<u64> =
+        serde_json::from_value(run.checkpoint().state["handed"].clone()).unwrap();
+    assert_eq!(
+        handed.len(),
+        2,
+        "P lists C's hold and M's hold X as handed: {handed:?}"
+    );
     {
         let saved = store.latest.lock().unwrap();
         assert_eq!(saved.len(), 1, "only C is stored");
         let c = saved.values().next().unwrap();
         assert!(c.state["unrecorded"].is_null(), "C was saved still owing");
-        assert!(c.state["handed"].is_null(), "C was saved listing a passed-on hold");
+        assert!(
+            c.state["handed"].is_null(),
+            "C was saved listing a passed-on hold"
+        );
     }
     ledger.refused.lock().unwrap().clear();
     step_to_end(&mut run, &p.io).await;
@@ -663,7 +744,11 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
         run.usage().cost_usd_micros,
         "a debt handed through two members was not counted exactly once"
     );
-    assert_eq!(ledger.held("goal:1").await.unwrap(), 0, "a recorded key is still held");
+    assert_eq!(
+        ledger.held("goal:1").await.unwrap(),
+        0,
+        "a recorded key is still held"
+    );
     let released = ledger.released();
     assert!(
         released.iter().all(|id| !handed.contains(id)),
@@ -680,7 +765,16 @@ fn big_member(name: &str, ledger: Arc<FailsOnce>, model: Arc<FakeModel>) -> Arc<
     let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
     io.ledger = ledger;
     let persona = Persona::parse("test/big.toml", text).unwrap();
-    Arc::new(AgentTool::new(name, "Asks a helper.", persona, Arc::new(io), DelegateSettings::default()).unwrap())
+    Arc::new(
+        AgentTool::new(
+            name,
+            "Asks a helper.",
+            persona,
+            Arc::new(io),
+            DelegateSettings::default(),
+        )
+        .unwrap(),
+    )
 }
 
 /// Two members run in one caller turn on a ledger without store holds,
@@ -696,27 +790,39 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
     let a = big_member("inner_a", ledger.clone(), a_model.clone());
     let b = big_member("inner_b", ledger.clone(), b_model.clone());
     let a_done = Arc::new(tokio::sync::Notify::new());
-    let mut s = setup(vec![calls(&[("c1", "a"), ("c2", "b")]), text("done")], PRICE);
+    let mut s = setup(
+        vec![calls(&[("c1", "a"), ("c2", "b")]), text("done")],
+        PRICE,
+    );
     s.io.ledger = ledger.clone();
     let signal = a_done.clone();
     s.io.tools
-        .register(Arc::new(typed_tool("a", "member a", move |_: Q, ctx: ToolContext| {
-            let (a, signal) = (a.clone(), signal.clone());
-            async move {
-                let out = troupekit_tools::Tool::call(a.as_ref(), json!({"task": "Go"}), &ctx).await;
-                signal.notify_one();
-                out
-            }
-        })))
+        .register(Arc::new(typed_tool(
+            "a",
+            "member a",
+            move |_: Q, ctx: ToolContext| {
+                let (a, signal) = (a.clone(), signal.clone());
+                async move {
+                    let out =
+                        troupekit_tools::Tool::call(a.as_ref(), json!({"task": "Go"}), &ctx).await;
+                    signal.notify_one();
+                    out
+                }
+            },
+        )))
         .unwrap();
     s.io.tools
-        .register(Arc::new(typed_tool("b", "member b", move |_: Q, ctx: ToolContext| {
-            let (b, wait) = (b.clone(), a_done.clone());
-            async move {
-                wait.notified().await;
-                troupekit_tools::Tool::call(b.as_ref(), json!({"task": "Go"}), &ctx).await
-            }
-        })))
+        .register(Arc::new(typed_tool(
+            "b",
+            "member b",
+            move |_: Q, ctx: ToolContext| {
+                let (b, wait) = (b.clone(), a_done.clone());
+                async move {
+                    wait.notified().await;
+                    troupekit_tools::Tool::call(b.as_ref(), json!({"task": "Go"}), &ctx).await
+                }
+            },
+        )))
         .unwrap();
     let limits = Limits {
         user: Some(PeriodLimit {
@@ -733,7 +839,10 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
     )
     .await
     .unwrap();
-    assert_eq!(run.step(&s.io).await, troupekit_agent::StepOutcome::Continue);
+    assert_eq!(
+        run.step(&s.io).await,
+        troupekit_agent::StepOutcome::Continue
+    );
     assert_eq!(a_model.seen().len(), 1, "member A ran");
     assert!(
         b_model.seen().is_empty(),
@@ -756,7 +865,8 @@ const FREE: troupekit_providers::Price = troupekit_providers::Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
-    cache_read_usd_micros_per_mtok: None, cache_write_usd_micros_per_mtok: None,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 /// A free caller whose one call asks a stored member on a holding
@@ -792,17 +902,26 @@ impl Rerun {
         let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (l, keep) = (ledger.clone(), keep_refused.clone());
         s.io.tools
-            .register(Arc::new(typed_tool("helper", "asks the member", move |_: Q, ctx: ToolContext| {
-                let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
-                async move {
-                    l.refused.lock().unwrap().push("goal:1".into());
-                    let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
-                    if !keep.load(Ordering::SeqCst) {
-                        l.refused.lock().unwrap().clear();
+            .register(Arc::new(typed_tool(
+                "helper",
+                "asks the member",
+                move |_: Q, ctx: ToolContext| {
+                    let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                    async move {
+                        l.refused.lock().unwrap().push("goal:1".into());
+                        let out = troupekit_tools::Tool::call(
+                            member.as_ref(),
+                            json!({"task": "Go"}),
+                            &ctx,
+                        )
+                        .await;
+                        if !keep.load(Ordering::SeqCst) {
+                            l.refused.lock().unwrap().clear();
+                        }
+                        out
                     }
-                    out
-                }
-            })))
+                },
+            )))
             .unwrap();
         let run = AgentRun::new(
             &persona("tools = ['helper']"),
@@ -825,7 +944,10 @@ impl Rerun {
     /// as a crash before the step's save does. Output: none.
     async fn crash_after_step(&self) {
         let mut run = AgentRun::from_checkpoint(&self.start).unwrap();
-        assert_eq!(run.step(&self.io).await, troupekit_agent::StepOutcome::Continue);
+        assert_eq!(
+            run.step(&self.io).await,
+            troupekit_agent::StepOutcome::Continue
+        );
     }
 }
 
@@ -839,10 +961,18 @@ async fn a_rerun_after_the_caller_recorded_counts_a_handed_debt_once() {
     r.crash_after_step().await;
     assert_eq!(r.ledger.cost("goal:1"), 20);
     r.crash_after_step().await;
-    assert_eq!(r.ledger.cost("goal:1"), 20, "the rerun counted the debt twice");
+    assert_eq!(
+        r.ledger.cost("goal:1"),
+        20,
+        "the rerun counted the debt twice"
+    );
     r.ledger.expire_all();
     r.crash_after_step().await;
-    assert_eq!(r.ledger.cost("goal:1"), 20, "a rerun after the hold ended counted it twice");
+    assert_eq!(
+        r.ledger.cost("goal:1"),
+        20,
+        "a rerun after the hold ended counted it twice"
+    );
 }
 
 /// The caller crashes before its settle could record the member's handed
@@ -859,9 +989,17 @@ async fn a_rerun_after_the_caller_crashed_before_its_settle_counts_a_handed_debt
     r.keep_refused.store(false, Ordering::SeqCst);
     r.ledger.expire_all();
     r.crash_after_step().await;
-    assert_eq!(r.ledger.cost("goal:1"), 20, "the handed debt was lost with the caller's step");
+    assert_eq!(
+        r.ledger.cost("goal:1"),
+        20,
+        "the handed debt was lost with the caller's step"
+    );
     r.crash_after_step().await;
-    assert_eq!(r.ledger.cost("goal:1"), 20, "a second rerun counted the debt twice");
+    assert_eq!(
+        r.ledger.cost("goal:1"),
+        20,
+        "a second rerun counted the debt twice"
+    );
 }
 
 /// The real SQLite ledger, refusing every record, held or not, under a
@@ -890,7 +1028,11 @@ impl UsageLedger for RefusingSqlite {
         self.inner.record(key, usage).await
     }
 
-    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<troupekit_core::store::Hold, CoreError> {
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
         self.inner.hold(caps, amount).await
     }
 
@@ -931,13 +1073,20 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
     let mut member_tools = ToolRegistry::new();
     let refusing = ledger.clone();
     member_tools
-        .register(Arc::new(typed_tool("pay", "spends 500", move |_: Q, _ctx: ToolContext| {
-            let refusing = refusing.clone();
-            async move {
-                refusing.refused.lock().unwrap().push("goal:1".into());
-                Ok(ToolOutput::text("paid").with_usage(Usage { cost_usd_micros: 500, ..Default::default() }))
-            }
-        })))
+        .register(Arc::new(typed_tool(
+            "pay",
+            "spends 500",
+            move |_: Q, _ctx: ToolContext| {
+                let refusing = refusing.clone();
+                async move {
+                    refusing.refused.lock().unwrap().push("goal:1".into());
+                    Ok(ToolOutput::text("paid").with_usage(Usage {
+                        cost_usd_micros: 500,
+                        ..Default::default()
+                    }))
+                }
+            },
+        )))
         .unwrap();
     let model = FakeModel::new(vec![calls(&[("m1", "pay")]), text("member answer")]);
     let mut member_io = SimpleIo::new(member_tools).with_model("fake/m", model, PRICE);
@@ -960,16 +1109,22 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
     let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (l, keep) = (ledger.clone(), keep_refused.clone());
     s.io.tools
-        .register(Arc::new(typed_tool("helper", "asks the member", move |_: Q, ctx: ToolContext| {
-            let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
-            async move {
-                let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
-                if !keep.load(Ordering::SeqCst) {
-                    l.refused.lock().unwrap().clear();
+        .register(Arc::new(typed_tool(
+            "helper",
+            "asks the member",
+            move |_: Q, ctx: ToolContext| {
+                let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                async move {
+                    let out =
+                        troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx)
+                            .await;
+                    if !keep.load(Ordering::SeqCst) {
+                        l.refused.lock().unwrap().clear();
+                    }
+                    out
                 }
-                out
-            }
-        })))
+            },
+        )))
         .unwrap();
     let start = AgentRun::new(
         &persona("tools = ['helper']"),
@@ -982,11 +1137,21 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
     .checkpoint();
     let crash_after_step = || async {
         let mut run = AgentRun::from_checkpoint(&start).unwrap();
-        assert_eq!(run.step(&s.io).await, troupekit_agent::StepOutcome::Continue);
+        assert_eq!(
+            run.step(&s.io).await,
+            troupekit_agent::StepOutcome::Continue
+        );
     };
     crash_after_step().await;
-    assert_eq!(ledger.period_total("goal:1").await.unwrap(), 20, "only the member's first call was recorded");
-    assert!(ledger.held("goal:1").await.unwrap() >= 500, "the refused tool spend lost its hold");
+    assert_eq!(
+        ledger.period_total("goal:1").await.unwrap(),
+        20,
+        "only the member's first call was recorded"
+    );
+    assert!(
+        ledger.held("goal:1").await.unwrap() >= 500,
+        "the refused tool spend lost its hold"
+    );
     ledger.refused.lock().unwrap().clear();
     keep_refused.store(false, Ordering::SeqCst);
     crash_after_step().await;
@@ -996,6 +1161,14 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
         "the member's tool spend was lost with the caller's step"
     );
     crash_after_step().await;
-    assert_eq!(ledger.period_total("goal:1").await.unwrap(), 540, "a second rerun counted it twice");
-    assert_eq!(ledger.held("goal:1").await.unwrap(), 0, "a hold outlived the recorded spend");
+    assert_eq!(
+        ledger.period_total("goal:1").await.unwrap(),
+        540,
+        "a second rerun counted it twice"
+    );
+    assert_eq!(
+        ledger.held("goal:1").await.unwrap(),
+        0,
+        "a hold outlived the recorded spend"
+    );
 }

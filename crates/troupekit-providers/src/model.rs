@@ -259,7 +259,12 @@ impl HttpModel {
     /// replaced by `[redacted]` before the detail is cut, since error
     /// bodies can echo the request. Input: status, headers and body.
     /// Output: the error.
-    fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
+    fn status_error(
+        &self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> ProviderError {
         redacted_status_error(status, headers, body, self.exposed_key())
     }
 
@@ -300,7 +305,9 @@ impl Model for HttpModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -382,7 +389,11 @@ impl HttpModel {
         stats: &mut HttpStats,
     ) -> Result<CompletionResponse, FailedCall> {
         let request = self.prepare(req, false)?;
-        let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
+        let mut reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(ProviderError::from)?;
         stats.status = Some(reply.status);
         let accepted = (200..300).contains(&reply.status);
         let cut = |error: ProviderError| FailedCall {
@@ -396,7 +407,9 @@ impl HttpModel {
         };
         stats.reply_bytes = body.len();
         if !accepted {
-            return Err(self.status_error(reply.status, &reply.headers, &body).into());
+            return Err(self
+                .status_error(reply.status, &reply.headers, &body)
+                .into());
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
@@ -432,14 +445,20 @@ impl HttpModel {
         stats: &mut HttpStats,
     ) -> Result<CompletionResponse, FailedCall> {
         let request = self.prepare(req, true)?;
-        let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
+        let mut reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(ProviderError::from)?;
         stats.status = Some(reply.status);
         if !(200..300).contains(&reply.status) {
             let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES)
                 .await
                 .unwrap_or_default();
             stats.reply_bytes = body.len();
-            return Err(self.status_error(reply.status, &reply.headers, &body).into());
+            return Err(self
+                .status_error(reply.status, &reply.headers, &body)
+                .into());
         }
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
@@ -450,7 +469,9 @@ impl HttpModel {
                 received += chunk.len();
                 stats.reply_bytes = received;
                 if received > MAX_REPLY_BYTES {
-                    return Err(StreamError::local(decode_error("reply stream is too large")));
+                    return Err(StreamError::local(decode_error(
+                        "reply stream is too large",
+                    )));
                 }
                 let events = parser.push(&chunk).map_err(StreamError::local)?;
                 apply(events, &mut decoder, &mut fold, on_delta)?;
@@ -526,7 +547,9 @@ impl HttpModel {
             && reported.cache_read_tokens == 0
             && reported.cache_write_tokens == 0;
         let writes_charged = self.endpoint.protocol == Protocol::Anthropic
-            || self.price.is_some_and(|p| p.cache_write_usd_micros_per_mtok.is_some());
+            || self
+                .price
+                .is_some_and(|p| p.cache_write_usd_micros_per_mtok.is_some());
         if !(nothing_reported && writes_charged && req.cache.unwrap_or_default().uses_provider()) {
             return bound;
         }

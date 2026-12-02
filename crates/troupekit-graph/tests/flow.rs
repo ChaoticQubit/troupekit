@@ -766,7 +766,10 @@ mod untracked {
         );
         let (error, cp) = failure_of(&io).await;
         assert!(error.contains("untracked key `secret`"), "{error}");
-        assert!(!error.contains(SECRET), "the error holds the value: {error}");
+        assert!(
+            !error.contains(SECRET),
+            "the error holds the value: {error}"
+        );
         assert!(!cp.contains(SECRET), "the checkpoint holds the value");
     }
 
@@ -780,7 +783,10 @@ mod untracked {
         );
         let (error, cp) = failure_of(&io).await;
         assert!(error.contains("[untracked]"), "{error}");
-        assert!(!error.contains(SECRET), "the error holds the value: {error}");
+        assert!(
+            !error.contains(SECRET),
+            "the error holds the value: {error}"
+        );
         assert!(!cp.contains(SECRET), "the checkpoint holds the value");
     }
 
@@ -932,7 +938,13 @@ mod stored {
     fn any_fan() -> Flow {
         let b = "id = 'b'\nkind = 'tool'\ntool = 't'";
         let c = "id = 'c'\nkind = 'tool'\ntool = 't'";
-        super::parse(&super::fan("", b, c, "id = 'j'\nkind = 'join'\nmode = 'any'")).unwrap()
+        super::parse(&super::fan(
+            "",
+            b,
+            c,
+            "id = 'j'\nkind = 'join'\nmode = 'any'",
+        ))
+        .unwrap()
     }
 
     fn drop_from_workflow(wf: &mut Value, id: &str) {
@@ -968,11 +980,15 @@ mod stored {
         let good = serde_json::to_value(any_fan()).unwrap();
         let mut missing = good.clone();
         missing["kinds"].as_object_mut().unwrap().remove("c");
-        let e = serde_json::from_value::<Flow>(missing).unwrap_err().to_string();
+        let e = serde_json::from_value::<Flow>(missing)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("one kind per outline node"), "{e}");
         let mut stray = good;
         stray["kinds"]["zz"] = json!({"type": "end"});
-        let e = serde_json::from_value::<Flow>(stray).unwrap_err().to_string();
+        let e = serde_json::from_value::<Flow>(stray)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("one kind per outline node"), "{e}");
     }
 

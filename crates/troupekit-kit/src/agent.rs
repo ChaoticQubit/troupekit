@@ -9,16 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use toml::Value as Toml;
-use troupekit_agent::{
-    AgentRun, Embedder, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona,
-    SimpleIo, UsageLedger,
-};
 use troupekit_agent::persona::CacheMatch;
+use troupekit_agent::{
+    AgentRun, Embedder, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona, SimpleIo,
+    UsageLedger,
+};
 use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::redact::RedactConfig;
-use troupekit_core::store::{InteractionStore, ResponseCache, VectorStore};
 use troupekit_core::secret::Secret;
+use troupekit_core::store::{InteractionStore, ResponseCache, VectorStore};
 use troupekit_providers::catalog::VendorSpec;
 use troupekit_providers::{CacheMode, Catalog, Model, Price, Transport};
 use troupekit_tools::{Tool, ToolRegistry, Toolkit};
@@ -567,21 +567,35 @@ impl Agent {
             } else {
                 None
             };
-            let cap = hold.as_ref().map(troupekit_agent::budget::PeriodHold::amount);
+            let cap = hold
+                .as_ref()
+                .map(troupekit_agent::budget::PeriodHold::amount);
             let spent = std::sync::Mutex::new(troupekit_core::event::Usage::default());
             let recorder = crate::memory::Recorder::new(&limits, ledger.as_ref(), retries);
             let attached = crate::memory::attach(this, &spent, cap, &recorder).await;
             let owed = recorder.into_owed();
             if let Some(source) = owed.error {
-                assert!(!owed.owed.is_empty(), "an unrecorded key comes with its error");
-                let debt_holds = crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
-                let paid = owed.owed.iter().filter(|(_, u)| u.cost_usd_micros > 0).count();
+                assert!(
+                    !owed.owed.is_empty(),
+                    "an unrecorded key comes with its error"
+                );
+                let debt_holds =
+                    crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
+                let paid = owed
+                    .owed
+                    .iter()
+                    .filter(|(_, u)| u.cost_usd_micros > 0)
+                    .count();
                 if debt_holds.len() == paid {
                     if let Some(hold) = hold {
                         let _ = hold.release(ledger.as_ref()).await;
                     }
                 }
-                return Err(KitError::SpendNotRecorded { owed: owed.owed, debt_holds, source });
+                return Err(KitError::SpendNotRecorded {
+                    owed: owed.owed,
+                    debt_holds,
+                    source,
+                });
             }
             if let Some(hold) = hold {
                 let _ = hold.release(ledger.as_ref()).await;
@@ -606,20 +620,25 @@ impl Agent {
             in_memory.then(|| Arc::new(InMemResponseCache::default()) as Arc<dyn ResponseCache>)
         });
         io.cache_embedder = this.cache_embedder.as_ref().map(|(e, _)| e.clone());
-        io.cache_vectors = match (this.cache_vectors.clone(), io.cache_embedder.as_ref()) {
-            (Some(vectors), _) => Some(vectors),
-            (None, Some(embedder)) if embedder.dims() > 0 => {
-                let dims = embedder.dims();
-                let similar = matches!(prepared.persona.cache.matching, CacheMatch::Similar(_));
-                let durable = if similar {
-                    this.storage.cache_vectors(dims, embedder.id().as_deref()).await?
-                } else {
-                    None
-                };
-                Some(durable.unwrap_or_else(|| Arc::new(InMemVectors::new(dims)) as Arc<dyn VectorStore>))
-            }
-            (None, _) => None,
-        };
+        io.cache_vectors =
+            match (this.cache_vectors.clone(), io.cache_embedder.as_ref()) {
+                (Some(vectors), _) => Some(vectors),
+                (None, Some(embedder)) if embedder.dims() > 0 => {
+                    let dims = embedder.dims();
+                    let similar = matches!(prepared.persona.cache.matching, CacheMatch::Similar(_));
+                    let durable = if similar {
+                        this.storage
+                            .cache_vectors(dims, embedder.id().as_deref())
+                            .await?
+                    } else {
+                        None
+                    };
+                    Some(durable.unwrap_or_else(|| {
+                        Arc::new(InMemVectors::new(dims)) as Arc<dyn VectorStore>
+                    }))
+                }
+                (None, _) => None,
+            };
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
         let member_tools = this.members.tool_names().to_vec();
@@ -951,7 +970,11 @@ impl Agent {
     /// builder cache key replaces that key of `[cache]`. A record file is
     /// read here. Input: the error source and the table. Output: `Ok`, or
     /// the error naming an unreadable file or a bad TTL.
-    pub(crate) fn merge_record_cache(&self, source: &str, table: &mut toml::Table) -> Result<(), KitError> {
+    pub(crate) fn merge_record_cache(
+        &self,
+        source: &str,
+        table: &mut toml::Table,
+    ) -> Result<(), KitError> {
         if self.cache_mode.is_some() || self.cache_ttl.is_some() || self.cache_similar.is_some() {
             let mut cache = match table.remove("cache") {
                 Some(Toml::Table(kept)) => kept,
@@ -964,7 +987,10 @@ impl Agent {
             if let Some(ttl) = self.cache_ttl {
                 let secs = ttl.as_secs();
                 if secs == 0 || ttl.subsec_nanos() != 0 {
-                    return Err(KitError::config(source, format!("cache_ttl must be whole seconds, at least 1, got {ttl:?}")));
+                    return Err(KitError::config(
+                        source,
+                        format!("cache_ttl must be whole seconds, at least 1, got {ttl:?}"),
+                    ));
                 }
                 cache.insert("ttl".into(), Toml::String(format!("{secs}s")));
             }

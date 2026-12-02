@@ -52,7 +52,9 @@ async fn spend_down(store: &SqliteStore, agent: &BuiltAgent) -> Result<(), Box<d
                 outcome.usage().cost_usd_micros
             ),
             Err(KitError::Paused { reason, .. }) if reason != user_limit() => {
-                return Err(format!("run {run}: paused on {reason:?}, expected the user cap").into());
+                return Err(
+                    format!("run {run}: paused on {reason:?}, expected the user cap").into(),
+                );
             }
             Err(KitError::Paused { reason, .. }) => {
                 println!(

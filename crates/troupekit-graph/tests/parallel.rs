@@ -1425,6 +1425,10 @@ mod split {
             BudgetSplit::Even,
             "a run override is not part of the flow it started with"
         );
-        assert_eq!(run.checkpoint().state["format"], 1, "a default flow keeps format 1");
+        assert_eq!(
+            run.checkpoint().state["format"],
+            1,
+            "a default flow keeps format 1"
+        );
     }
 }

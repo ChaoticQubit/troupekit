@@ -1,22 +1,25 @@
 use crate::error::GraphError;
-use crate::flow::{BudgetSplit, JoinMode, Flow, FlowKind, GRAPH_FORMAT_FLOW};
+use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, GRAPH_FORMAT_FLOW};
 use crate::io::{Emitter, GraphIo, NodeIo, ToolsIo};
 use crate::workflow::{Ask, Node, NodeKind, Workflow};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use troupekit_agent::{compile_output, AgentRun, AgentTool, DelegateSettings, DelegationTools, Budget, Limits, Persona, RunState, StepOutcome};
+use troupekit_agent::budget::PeriodHold;
+use troupekit_agent::persona::{open_trace, SavedTrace};
+use troupekit_agent::{
+    compile_output, AgentRun, AgentTool, Budget, DelegateSettings, DelegationTools, Limits,
+    Persona, RunState, StepOutcome,
+};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
-use std::collections::{BTreeMap, BTreeSet};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId};
 use troupekit_tools::{fence_untrusted, HeldRoom, ToolContext, ToolError, ToolRegistry};
-use troupekit_agent::budget::PeriodHold;
-use troupekit_agent::persona::{open_trace, SavedTrace};
 use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
 
 /// Version of the serialized graph run of a 0.1 workflow.
@@ -56,7 +59,9 @@ pub enum Stop {
 impl Stop {
     fn error(&self) -> String {
         match self {
-            Stop::TimeLimit { limit_ms } => format!("time limit of {limit_ms} ms of active work reached"),
+            Stop::TimeLimit { limit_ms } => {
+                format!("time limit of {limit_ms} ms of active work reached")
+            }
             Stop::Cancelled => "cancelled".into(),
         }
     }
@@ -95,7 +100,9 @@ impl Failure {
             .strip_prefix("error after ")
             .is_some_and(|rest| rest.contains(" retries: "));
         match after_node {
-            Some(rest) if rest.starts_with("failed: ") || rest.starts_with("http: ") => Failure::Tool,
+            Some(rest) if rest.starts_with("failed: ") || rest.starts_with("http: ") => {
+                Failure::Tool
+            }
             _ if retries => Failure::Transient,
             _ => Failure::Final,
         }
@@ -402,8 +409,15 @@ fn slots(branches: &[Branch]) -> Vec<Slot> {
     let mut out: Vec<Slot> = Vec::with_capacity(branches.len());
     for b in branches {
         let item = b.item.as_ref().map(|it| (it.map.clone(), it.index));
-        let nth = out.iter().filter(|s| s.node == b.node && s.item == item).count();
-        out.push(Slot { node: b.node.clone(), item, nth });
+        let nth = out
+            .iter()
+            .filter(|s| s.node == b.node && s.item == item)
+            .count();
+        out.push(Slot {
+            node: b.node.clone(),
+            item,
+            nth,
+        });
     }
     out
 }
@@ -760,7 +774,8 @@ impl GraphRun {
         limits: Limits,
         io: &dyn GraphIo,
     ) -> Result<GraphRun, GraphError> {
-        let mut run = GraphRun::setup(flow.workflow().clone(), Some(&flow), input, limits, io).await?;
+        let mut run =
+            GraphRun::setup(flow.workflow().clone(), Some(&flow), input, limits, io).await?;
         for key in flow.untracked() {
             if let Some(v) = run.state.remove(key) {
                 run.scratch.insert(key.clone(), v);
@@ -821,7 +836,8 @@ impl GraphRun {
     /// Always false without a limit.
     /// The host checks it before every step.
     pub fn over_time(&self) -> bool {
-        self.time_limit_ms.is_some_and(|limit| self.active_ms >= limit)
+        self.time_limit_ms
+            .is_some_and(|limit| self.active_ms >= limit)
     }
 
     /// Returns why the run was stopped, while it is stopped.
@@ -853,7 +869,10 @@ impl GraphRun {
         self.stopped.is_some()
             || matches!(self.failure, Some(Failure::Tool | Failure::Transient))
             || (self.failure == Some(Failure::Child)
-                && self.branches.iter().any(|b| matches!(&b.at, At::Flow { run } if run.retryable())))
+                && self
+                    .branches
+                    .iter()
+                    .any(|b| matches!(&b.at, At::Flow { run } if run.retryable())))
     }
 
     /// Continues a stopped or retryably failed run where it stopped, with
@@ -866,7 +885,10 @@ impl GraphRun {
                 "only a stopped run or one failed on a transient error can be retried".into(),
             ));
         }
-        assert!(matches!(self.status, GraphStatus::Failed { .. }), "a retryable run is failed");
+        assert!(
+            matches!(self.status, GraphStatus::Failed { .. }),
+            "a retryable run is failed"
+        );
         if self.stopped.is_none() && self.failure == Some(Failure::Child) {
             for b in &mut self.branches {
                 if let At::Flow { run } = &mut b.at {
@@ -881,9 +903,14 @@ impl GraphRun {
             let tools: Vec<bool> = self
                 .branches
                 .iter()
-                .map(|b| b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. }))
+                .map(|b| {
+                    b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. })
+                })
                 .collect();
-            assert!(tools.iter().any(|t| *t), "a tool failure leaves its branch at the tool");
+            assert!(
+                tools.iter().any(|t| *t),
+                "a tool failure leaves its branch at the tool"
+            );
             for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
                 if tool {
                     b.call.get_or_insert(CallKey { step, index });
@@ -934,7 +961,9 @@ impl GraphRun {
         }
         loaded_shape(&run, 0).map_err(bad)?;
         run.unread_kept = true;
-        if let (GraphStatus::Failed { error }, None, None) = (&run.status, &run.stopped, run.failure) {
+        if let (GraphStatus::Failed { error }, None, None) =
+            (&run.status, &run.stopped, run.failure)
+        {
             run.failure = Some(Failure::of_error(error));
         }
         Ok(run)
@@ -1195,7 +1224,8 @@ impl GraphRun {
     /// first-step kept write carries so a child made again from a changed
     /// flow never applies it.
     fn flow_print(&self) -> String {
-        let bytes = serde_json::to_vec(&(&self.workflow, &self.flow)).expect("a workflow and flow serialize");
+        let bytes = serde_json::to_vec(&(&self.workflow, &self.flow))
+            .expect("a workflow and flow serialize");
         format!("{:016x}", fnv1a64(&bytes))
     }
 
@@ -1251,7 +1281,9 @@ impl GraphRun {
         for _ in 0..=MAX_LINEAGE {
             let Some(cp) = store.latest(at).await? else {
                 if at == run_id {
-                    return Err(GraphError::Checkpoint(format!("no checkpoint for run {run_id}")));
+                    return Err(GraphError::Checkpoint(format!(
+                        "no checkpoint for run {run_id}"
+                    )));
                 }
                 return Ok(out);
             };
@@ -1283,7 +1315,11 @@ impl GraphRun {
         as_node: Option<&str>,
     ) -> Result<(), GraphError> {
         let bad = |m: String| Err(GraphError::Resume(m));
-        assert_ne!(self.status, GraphStatus::Running, "state is edited between steps");
+        assert_ne!(
+            self.status,
+            GraphStatus::Running,
+            "state is edited between steps"
+        );
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
             return bad("the run is finished".into());
         }
@@ -1291,12 +1327,23 @@ impl GraphRun {
             return bad(format!("`{key}` is not declared in [state]"));
         }
         if let Some(n) = self.workflow.nodes.iter().find(|n| {
-            matches!(n.kind, NodeKind::Human { ask: Ask::Approval, .. }) && n.writes.as_deref() == Some(key)
+            matches!(
+                n.kind,
+                NodeKind::Human {
+                    ask: Ask::Approval,
+                    ..
+                }
+            ) && n.writes.as_deref() == Some(key)
         }) {
-            return bad(format!("`{key}` is written by approval node `{}`; only its human sets it", n.id));
+            return bad(format!(
+                "`{key}` is written by approval node `{}`; only its human sets it",
+                n.id
+            ));
         }
         if self.untracked(key) {
-            return bad(format!("`{key}` is untracked; an edit would not be durable"));
+            return bad(format!(
+                "`{key}` is untracked; an edit would not be durable"
+            ));
         }
         if let Some(writer) = self.kept_writer_of(key) {
             return bad(format!(
@@ -1304,9 +1351,16 @@ impl GraphRun {
             ));
         }
         if let Some(n) = self.workflow.nodes.iter().find(|n| {
-            matches!(n.kind, NodeKind::Human { ask: Ask::Approval, .. })
-                && n.reads.iter().any(|r| r == key)
-                && n.writes.as_ref().is_some_and(|w| self.state.get(w).is_some_and(|v| !v.is_null()))
+            matches!(
+                n.kind,
+                NodeKind::Human {
+                    ask: Ask::Approval,
+                    ..
+                }
+            ) && n.reads.iter().any(|r| r == key)
+                && n.writes
+                    .as_ref()
+                    .is_some_and(|w| self.state.get(w).is_some_and(|v| !v.is_null()))
         }) {
             return bad(format!(
                 "`{key}` was shown to approval node `{}`, which has answered; fork from a checkpoint before the approval to change it",
@@ -1323,7 +1377,9 @@ impl GraphRun {
             let Some(node) = self.workflow.node(id) else {
                 return bad(format!("there is no node `{id}`"));
             };
-            let sets = node_sets(self.flow.as_deref(), id).values().any(|k| k == key);
+            let sets = node_sets(self.flow.as_deref(), id)
+                .values()
+                .any(|k| k == key);
             if node.writes.as_deref() != Some(key) && !sets {
                 return bad(format!("node `{id}` does not write `{key}`"));
             }
@@ -1352,16 +1408,30 @@ impl GraphRun {
             .keys()
             .map(|slot| slot.node.as_str())
             .find(|id| {
-                let writes = self.workflow.node(id).is_some_and(|n| n.writes.as_deref() == Some(key));
-                writes || node_sets(self.flow.as_deref(), id).values().any(|k| k == key)
+                let writes = self
+                    .workflow
+                    .node(id)
+                    .is_some_and(|n| n.writes.as_deref() == Some(key));
+                writes
+                    || node_sets(self.flow.as_deref(), id)
+                        .values()
+                        .any(|k| k == key)
             })
             .map(str::to_string)
     }
 
     fn read_after_approval(&self, key: &str) -> Option<(String, String)> {
         let answered = self.workflow.nodes.iter().filter(|n| {
-            matches!(n.kind, NodeKind::Human { ask: Ask::Approval, .. })
-                && n.writes.as_ref().is_some_and(|w| self.state.get(w).is_some_and(|v| !v.is_null()))
+            matches!(
+                n.kind,
+                NodeKind::Human {
+                    ask: Ask::Approval,
+                    ..
+                }
+            ) && n
+                .writes
+                .as_ref()
+                .is_some_and(|w| self.state.get(w).is_some_and(|v| !v.is_null()))
         });
         for a in answered {
             let after = self.with_bodies(self.reachable(&a.id, true));
@@ -1370,13 +1440,24 @@ impl GraphRun {
                 .workflow
                 .nodes
                 .iter()
-                .filter(|n| n.writes.as_deref() == Some(key) || node_sets(self.flow.as_deref(), &n.id).values().any(|k| k == key))
+                .filter(|n| {
+                    n.writes.as_deref() == Some(key)
+                        || node_sets(self.flow.as_deref(), &n.id)
+                            .values()
+                            .any(|k| k == key)
+                })
                 .collect();
-            let written_before = writers.is_empty() || writers.iter().any(|n| before.contains(&n.id));
+            let written_before =
+                writers.is_empty() || writers.iter().any(|n| before.contains(&n.id));
             if !written_before {
                 continue;
             }
-            if let Some(r) = self.workflow.nodes.iter().find(|n| after.contains(&n.id) && self.reads_key(n, key)) {
+            if let Some(r) = self
+                .workflow
+                .nodes
+                .iter()
+                .find(|n| after.contains(&n.id) && self.reads_key(n, key))
+            {
                 return Some((r.id.clone(), a.id.clone()));
             }
         }
@@ -1409,7 +1490,11 @@ impl GraphRun {
         let mut todo = vec![from.to_string()];
         while let Some(id) = todo.pop() {
             for e in &self.workflow.edges {
-                let (at, to) = if forward { (&e.from, &e.to) } else { (&e.to, &e.from) };
+                let (at, to) = if forward {
+                    (&e.from, &e.to)
+                } else {
+                    (&e.to, &e.from)
+                };
                 if *at == id && seen.insert(to.clone()) {
                     todo.push(to.clone());
                 }
@@ -1505,9 +1590,19 @@ impl GraphRun {
         let base = self.limits.clone();
         for b in &mut self.branches {
             match &mut b.at {
-                At::Agent { run, call_cap, run_cap, .. } => {
+                At::Agent {
+                    run,
+                    call_cap,
+                    run_cap,
+                    ..
+                } => {
                     let own = run.usage().cost_usd_micros;
-                    run.tighten(&node_limits(&base, spent.saturating_sub(own), *call_cap, *run_cap));
+                    run.tighten(&node_limits(
+                        &base,
+                        spent.saturating_sub(own),
+                        *call_cap,
+                        *run_cap,
+                    ));
                 }
                 At::Flow { run } => {
                     let own = run.usage().cost_usd_micros;
@@ -1607,7 +1702,10 @@ impl GraphRun {
                         .or(run.limits().run)
                         .map_or(u64::MAX, |cap| cap.saturating_sub(spent))
                 }
-                At::Flow { run } => run.limits.run.map_or(0, |s| s.saturating_sub(run.usage().cost_usd_micros)),
+                At::Flow { run } => run
+                    .limits
+                    .run
+                    .map_or(0, |s| s.saturating_sub(run.usage().cost_usd_micros)),
                 _ => 0,
             })
             .fold(0u64, u64::saturating_add)
@@ -1623,7 +1721,10 @@ impl GraphRun {
         if !self.even() {
             return None;
         }
-        assert!(*entering > 0, "every spending branch that enters was counted");
+        assert!(
+            *entering > 0,
+            "every spending branch that enters was counted"
+        );
         let n = u64::try_from(*entering).expect("branch count fits in u64");
         *entering -= 1;
         Some(self.free(false) / n)
@@ -1663,7 +1764,13 @@ impl GraphRun {
                 }
                 continue;
             }
-            let At::Agent { run, call_cap, run_cap, share } = &mut self.branches[i].at else {
+            let At::Agent {
+                run,
+                call_cap,
+                run_cap,
+                share,
+            } = &mut self.branches[i].at
+            else {
                 unreachable!("budget pauses happen in agent and subflow branches");
             };
             let grant = run.usage().cost_usd_micros.saturating_add(each);
@@ -1711,7 +1818,10 @@ impl GraphRun {
     /// the next `step_durable` applies. Event `seq` jumps past every earlier
     /// attempt's range; with a store that keeps whole steps only, or with
     /// plain `step`, numbering is 0.1's and a re-run step may repeat.
-    pub async fn restore(store: &dyn CheckpointStore, run_id: RunId) -> Result<GraphRun, GraphError> {
+    pub async fn restore(
+        store: &dyn CheckpointStore,
+        run_id: RunId,
+    ) -> Result<GraphRun, GraphError> {
         let cp = store
             .latest(run_id)
             .await?
@@ -1720,8 +1830,13 @@ impl GraphRun {
         run.unread_kept = false;
         let step = cp.step + 1;
         let mut sources = std::mem::take(&mut run.recovered);
-        if sources.len() >= MAX_SEQ_RANGES || sources.windows(2).any(|w| w[0] >= w[1]) || sources.last().is_some_and(|s| *s >= step) {
-            return Err(GraphError::Checkpoint(format!("recovered steps {sources:?} do not precede step {step}")));
+        if sources.len() >= MAX_SEQ_RANGES
+            || sources.windows(2).any(|w| w[0] >= w[1])
+            || sources.last().is_some_and(|s| *s >= step)
+        {
+            return Err(GraphError::Checkpoint(format!(
+                "recovered steps {sources:?} do not precede step {step}"
+            )));
         }
         sources.push(step);
         let mut done = BTreeMap::new();
@@ -1731,17 +1846,27 @@ impl GraphRun {
         for source in sources {
             let mut kept = BTreeMap::new();
             for w in store.branch_writes(run_id, source).await? {
-                let bad = |m: String| GraphError::Checkpoint(format!("branch write {} of step {source}: {m}", w.branch()));
+                let bad = |m: String| {
+                    GraphError::Checkpoint(format!(
+                        "branch write {} of step {source}: {m}",
+                        w.branch()
+                    ))
+                };
                 let index = usize::try_from(w.branch()).map_err(|e| bad(e.to_string()))?;
                 if w.node() == SEQ_NODE {
-                    let range: SeqRange = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
+                    let range: SeqRange = serde_json::from_value(w.write().clone())
+                        .map_err(|e| bad(e.to_string()))?;
                     ranges.push(range.from);
                     continue;
                 }
                 if w.node() == CHILD_NODE {
-                    let child: MadeChild = serde_json::from_value(w.write().clone()).map_err(|e| bad(e.to_string()))?;
+                    let child: MadeChild = serde_json::from_value(w.write().clone())
+                        .map_err(|e| bad(e.to_string()))?;
                     let subflow = matches!(run.flow_kind(&child.node), Some(FlowKind::Flow { .. }));
-                    let ahead = child.nth.checked_sub(run.children).is_some_and(|d| d < CHILD_STRIDE);
+                    let ahead = child
+                        .nth
+                        .checked_sub(run.children)
+                        .is_some_and(|d| d < CHILD_STRIDE);
                     if subflow && ahead {
                         made.insert(child_id(run_id, &child.node, child.nth));
                     }
@@ -1758,12 +1883,15 @@ impl GraphRun {
             done.extend(kept.into_values());
         }
         if ranges.len() >= MAX_SEQ_RANGES {
-            return Err(GraphError::Checkpoint(format!("step {step} was restored {} times", ranges.len())));
+            return Err(GraphError::Checkpoint(format!(
+                "step {step} was restored {} times",
+                ranges.len()
+            )));
         }
         let floor = ranges.iter().copied().fold(run.seq, u64::max);
-        let from = floor
-            .checked_add(SEQ_STRIDE)
-            .ok_or_else(|| GraphError::Checkpoint(format!("event seq {floor} of step {step} is exhausted")))?;
+        let from = floor.checked_add(SEQ_STRIDE).ok_or_else(|| {
+            GraphError::Checkpoint(format!("event seq {floor} of step {step} is exhausted"))
+        })?;
         let branch = u32::MAX - u32::try_from(ranges.len()).expect("bounded by MAX_SEQ_RANGES");
         let base = run.seq;
         run.seq = from;
@@ -1777,7 +1905,11 @@ impl GraphRun {
             base,
         });
         if !done.is_empty() {
-            run.marks = Some(Marks { step, origins, done });
+            run.marks = Some(Marks {
+                step,
+                origins,
+                done,
+            });
         }
         run.made = made.into_iter().collect();
         run.mark_children(store).await?;
@@ -1791,7 +1923,8 @@ impl GraphRun {
     fn mark_children<'a>(
         &'a mut self,
         store: &'a dyn CheckpointStore,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>>
+    {
         Box::pin(async move {
             for b in &mut self.branches {
                 let At::Flow { run: child } = &mut b.at else {
@@ -1832,7 +1965,11 @@ impl GraphRun {
         }
         let queued = matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         let makes_children = queued
-            && run.workflow.nodes.iter().any(|n| matches!(run.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
+            && run
+                .workflow
+                .nodes
+                .iter()
+                .any(|n| matches!(run.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
         let marks = run.marks.take();
         let child_dropped = run.drop_child_marks()?;
         if marks.is_none() && child_dropped.is_empty() && !makes_children {
@@ -1840,16 +1977,14 @@ impl GraphRun {
         }
         let next = run.steps + 1;
         if makes_children {
-            run.children = run
-                .children
-                .checked_add(CHILD_STRIDE)
-                .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many child runs")))?;
+            run.children = run.children.checked_add(CHILD_STRIDE).ok_or_else(|| {
+                GraphError::Checkpoint(format!("run {run_id} made too many child runs"))
+            })?;
             run.gone = std::mem::take(&mut run.made);
         }
-        run.agents = run
-            .agents
-            .checked_add(CHILD_STRIDE)
-            .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many agent runs")))?;
+        run.agents = run.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
+            GraphError::Checkpoint(format!("run {run_id} made too many agent runs"))
+        })?;
         let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
@@ -1865,7 +2000,10 @@ impl GraphRun {
         run.recovered.clear();
         run.steps = next;
         run.status = GraphStatus::Queued;
-        assert!(run.kept_writes_from() > next, "no dropped write is read again");
+        assert!(
+            run.kept_writes_from() > next,
+            "no dropped write is read again"
+        );
         Ok((run, dropped))
     }
 
@@ -1897,7 +2035,9 @@ impl GraphRun {
                             .extend(kept.owed().iter().cloned().map(Owed::from));
                     }
                     match i.map(|i| &mut self.branches[i].at) {
-                        Some(At::Agent { run: current, .. }) if kept.run_id() == current.run_id() => {
+                        Some(At::Agent { run: current, .. })
+                            if kept.run_id() == current.run_id() =>
+                        {
                             let _settled = current.take_owed();
                             usage_past(kept.usage(), current.usage())
                         }
@@ -1906,10 +2046,12 @@ impl GraphRun {
                 }
                 Finished::Flow { run: kept, .. } => {
                     let mut kept = kept.clone();
-                    self.owed.extend(kept.take_owed(&mut OwedGuards::default(), &mut Vec::new()));
+                    self.owed
+                        .extend(kept.take_owed(&mut OwedGuards::default(), &mut Vec::new()));
                     match i.map(|i| &mut self.branches[i].at) {
                         Some(At::Flow { run: current }) if kept.run_id == current.run_id => {
-                            let _settled = current.take_owed(&mut OwedGuards::default(), &mut Vec::new());
+                            let _settled =
+                                current.take_owed(&mut OwedGuards::default(), &mut Vec::new());
                             usage_past(kept.usage(), current.usage())
                         }
                         _ => kept.usage(),
@@ -1952,23 +2094,24 @@ impl GraphRun {
                     .any(|n| matches!(child.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
                 if makes_children {
                     let id = child.run_id;
-                    child.children = child
-                        .children
-                        .checked_add(CHILD_STRIDE)
-                        .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many child runs")))?;
+                    child.children = child.children.checked_add(CHILD_STRIDE).ok_or_else(|| {
+                        GraphError::Checkpoint(format!("run {id} made too many child runs"))
+                    })?;
                     child.gone = std::mem::take(&mut child.made);
                 }
                 let id = child.run_id;
-                child.agents = child
-                    .agents
-                    .checked_add(CHILD_STRIDE)
-                    .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many agent runs")))?;
+                child.agents = child.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
+                    GraphError::Checkpoint(format!("run {id} made too many agent runs"))
+                })?;
                 if let Some(r) = child.reserve.as_mut().filter(|r| r.step == next) {
                     r.step += 1;
                 }
                 child.recovered.clear();
                 child.steps = next;
-                assert!(child.kept_writes_from() > next, "no dropped child write is read again");
+                assert!(
+                    child.kept_writes_from() > next,
+                    "no dropped child write is read again"
+                );
             }
             dropped.extend(nested);
             out.extend(dropped.into_iter().map(|n| format!("{}/{n}", b.node)));
@@ -2050,10 +2193,17 @@ impl GraphRun {
         self.recovered.clear();
         match (reserve, store) {
             (Some(r), Some(store)) if r.step == self.steps + 1 => {
-                assert_eq!(self.seq, r.range.from, "a reserved attempt emits from its range");
+                assert_eq!(
+                    self.seq, r.range.from,
+                    "a reserved attempt emits from its range"
+                );
                 let value = serde_json::to_value(r.range).expect("a seq range serializes");
                 let kept = store
-                    .save_branch(self.run_id, r.step, BranchWrite::new(r.branch, SEQ_NODE, value))
+                    .save_branch(
+                        self.run_id,
+                        r.step,
+                        BranchWrite::new(r.branch, SEQ_NODE, value),
+                    )
                     .await?;
                 if !kept {
                     self.seq = r.base;
@@ -2162,7 +2312,10 @@ impl GraphRun {
             m.step += 1;
             self.recovered.clone_from(&m.origins);
         } else if self.unread_kept {
-            assert!(self.recovered.last().is_none_or(|s| *s < next), "recovered steps precede the next step");
+            assert!(
+                self.recovered.last().is_none_or(|s| *s < next),
+                "recovered steps precede the next step"
+            );
             self.recovered.push(next);
         }
         self.unread_kept = false;
@@ -2220,7 +2373,10 @@ impl GraphRun {
             self.owed.extend(owed);
             self.owed_taken.push(slot);
         }
-        assert!(self.pending_kept_owed().next().is_none(), "every pending kept debt moved once");
+        assert!(
+            self.pending_kept_owed().next().is_none(),
+            "every pending kept debt moved once"
+        );
     }
 
     /// Records this run's own `owed` list, entry by entry, with
@@ -2273,7 +2429,11 @@ impl GraphRun {
     /// owes into this run's `owed`, so dropping the run never drops a cost
     /// the ledger has not taken, then marks the branch left.
     fn leave(&mut self, i: usize) {
-        let debt = take_branch_owed(&mut self.branches[i].at, &mut self.owed_guards, &mut self.rooms.0);
+        let debt = take_branch_owed(
+            &mut self.branches[i].at,
+            &mut self.owed_guards,
+            &mut self.rooms.0,
+        );
         self.owed.extend(debt);
         self.branches[i].at = At::Left;
     }
@@ -2314,7 +2474,10 @@ impl GraphRun {
             max_steps = self.workflow.max_steps,
         );
         if !held {
-            return Ok(GraphOutcome::Failed(format!("max_steps {} reached", self.workflow.max_steps)));
+            return Ok(GraphOutcome::Failed(format!(
+                "max_steps {} reached",
+                self.workflow.max_steps
+            )));
         }
         let had: BTreeSet<RunId> = self
             .branches
@@ -2338,14 +2501,24 @@ impl GraphRun {
                         .clone()
                         .find(|n| child_id(run_id, &b.node, *n) == child.run_id)
                         .expect("a child the settle made has an id from its count");
-                    let offset = u32::try_from(nth - base).ok().and_then(|o| CHILD_BRANCH.checked_add(o));
-                    let branch = offset.ok_or_else(|| GraphError::Checkpoint(format!("step {step} made too many child runs")))?;
-                    let value = serde_json::to_value(MadeChild { node: b.node.clone(), nth }).expect("a child write serializes");
+                    let offset = u32::try_from(nth - base)
+                        .ok()
+                        .and_then(|o| CHILD_BRANCH.checked_add(o));
+                    let branch = offset.ok_or_else(|| {
+                        GraphError::Checkpoint(format!("step {step} made too many child runs"))
+                    })?;
+                    let value = serde_json::to_value(MadeChild {
+                        node: b.node.clone(),
+                        nth,
+                    })
+                    .expect("a child write serializes");
                     let _kept = store
                         .save_branch(run_id, step, BranchWrite::new(branch, CHILD_NODE, value))
                         .await
                         .map_err(|e| match e {
-                            CoreError::Conflict { expected, actual } if expected == actual => other_child(child.run_id, &b.node),
+                            CoreError::Conflict { expected, actual } if expected == actual => {
+                                other_child(child.run_id, &b.node)
+                            }
                             e => GraphError::Store(e),
                         })?;
                     mark_child(child, &b.node, store, true).await?;
@@ -2368,7 +2541,8 @@ impl GraphRun {
             Some(m) => self.check_marks(m.done)?,
             None => BTreeMap::new(),
         };
-        let period = troupekit_agent::budget::period_room(&self.limits, io.agent().ledger()).await?;
+        let period =
+            troupekit_agent::budget::period_room(&self.limits, io.agent().ledger()).await?;
         let holds = match self.hold_tools(io, &done, period).await? {
             Ok(holds) => holds,
             Err(reason) => {
@@ -2399,13 +2573,21 @@ impl GraphRun {
     /// branch. A write with no live branch is traced as
     /// `graph.kept_dropped` and refused, as its row would conflict with the
     /// branch that reruns. Output: the kept results by branch index.
-    fn check_marks(&self, done: BTreeMap<Slot, Finished>) -> Result<BTreeMap<usize, Finished>, GraphError> {
+    fn check_marks(
+        &self,
+        done: BTreeMap<Slot, Finished>,
+    ) -> Result<BTreeMap<usize, Finished>, GraphError> {
         let mut out = BTreeMap::new();
         let workers = self.workers();
         let live = slots(&self.branches);
         for (slot, mut finished) in done {
             let node = slot.node.clone();
-            let bad = |m: String| GraphError::Checkpoint(format!("kept write for `{node}` at step {}: {m}", self.steps));
+            let bad = |m: String| {
+                GraphError::Checkpoint(format!(
+                    "kept write for `{node}` at step {}: {m}",
+                    self.steps
+                ))
+            };
             if self.workflow.node(&node).is_none() {
                 return Err(bad(format!("node `{node}` is not in the workflow")));
             }
@@ -2418,7 +2600,9 @@ impl GraphRun {
                     nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
                     mapped = slot.item.is_some(),
                 );
-                return Err(bad("it matches no branch of this step; restore_dropping_kept drops it".into()));
+                return Err(bad(
+                    "it matches no branch of this step; restore_dropping_kept drops it".into(),
+                ));
             };
             let b = &self.branches[i];
             if !workers[i] {
@@ -2429,7 +2613,9 @@ impl GraphRun {
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
                     AgentRun::from_checkpoint(&k).map_err(|e| bad(e.to_string()))?;
-                    let caps = |cp: &Checkpoint| serde_json::from_value::<Limits>(cp.state["limits"].clone()).ok();
+                    let caps = |cp: &Checkpoint| {
+                        serde_json::from_value::<Limits>(cp.state["limits"].clone()).ok()
+                    };
                     let same = k.run_id == c.run_id
                         && k.step >= c.step
                         && k.state["spec"] == c.state["spec"]
@@ -2448,7 +2634,9 @@ impl GraphRun {
                     );
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
-                    if kept.run_id == current.run_id && (kept.workflow != current.workflow || kept.flow != current.flow) {
+                    if kept.run_id == current.run_id
+                        && (kept.workflow != current.workflow || kept.flow != current.flow)
+                    {
                         return Err(changed_flow(current.run_id, &node));
                     }
                     let same = kept.status != GraphStatus::Running
@@ -2549,7 +2737,9 @@ impl GraphRun {
                         None => None,
                         Some(targets) => match goto_choice(&output, targets) {
                             Ok(t) => Some(t),
-                            Err(e) => return self.fail_after(reduced, format!("node `{}`: {e}", node.id)),
+                            Err(e) => {
+                                return self.fail_after(reduced, format!("node `{}`: {e}", node.id))
+                            }
                         },
                     };
                     if let Err(e) = self.write_sets(&node, i, &output, &mut reduced) {
@@ -2633,7 +2823,9 @@ impl GraphRun {
         }
         let child = self.branches.iter().find_map(|b| match &b.at {
             At::Flow { run } => match &run.status {
-                GraphStatus::WaitingHuman { reason } | GraphStatus::WaitingBudget { reason } => Some(reason),
+                GraphStatus::WaitingHuman { reason } | GraphStatus::WaitingBudget { reason } => {
+                    Some(reason)
+                }
                 _ => None,
             },
             _ => None,
@@ -2648,7 +2840,9 @@ impl GraphRun {
         match &b.at {
             At::Agent { run, .. } => run.owes() || b.budget_paused().is_none(),
             At::Enter => matches!(self.node(&b.node).kind, NodeKind::Tool { .. }),
-            At::Flow { run } => matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed),
+            At::Flow { run } => {
+                matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed)
+            }
             At::Human { .. } | At::Joined | At::Left => false,
         }
     }
@@ -2670,7 +2864,10 @@ impl GraphRun {
     /// one. Fails once the moves pass the flow's `max_gotos`, such as a
     /// handoff's `max_handoffs`. Output: nothing, or the cap reached.
     fn count_goto(&mut self, target: &str) -> Result<(), String> {
-        let ends = matches!(self.workflow.node(target).map(|n| &n.kind), Some(NodeKind::End));
+        let ends = matches!(
+            self.workflow.node(target).map(|n| &n.kind),
+            Some(NodeKind::End)
+        );
         if ends {
             return Ok(());
         }
@@ -2695,7 +2892,10 @@ impl GraphRun {
             Some(Value::Bool(v)) => v.to_string(),
             Some(Value::Null) | None => return Err(format!("reads `{on}`, which is not set")),
             Some(other) if self.untracked(on) => {
-                return Err(format!("`{on}` is not a string, enum or bool: {}", crate::flow::shape(other)))
+                return Err(format!(
+                    "`{on}` is not a string, enum or bool: {}",
+                    crate::flow::shape(other)
+                ))
             }
             Some(other) => return Err(format!("`{on}` is not a string, enum or bool: {other}")),
         };
@@ -2709,13 +2909,22 @@ impl GraphRun {
 
     fn deferred(&self, id: &str) -> bool {
         match self.flow_kind(id) {
-            Some(FlowKind::Agent { defer, .. } | FlowKind::Tool { defer, .. } | FlowKind::Flow { defer, .. }) => *defer,
+            Some(
+                FlowKind::Agent { defer, .. }
+                | FlowKind::Tool { defer, .. }
+                | FlowKind::Flow { defer, .. },
+            ) => *defer,
             _ => false,
         }
     }
 
     fn is_any(&self, id: &str) -> bool {
-        matches!(self.flow_kind(id), Some(FlowKind::Join { mode: JoinMode::Any }))
+        matches!(
+            self.flow_kind(id),
+            Some(FlowKind::Join {
+                mode: JoinMode::Any
+            })
+        )
     }
 
     fn openings(&self) -> Vec<bool> {
@@ -2741,7 +2950,10 @@ impl GraphRun {
     }
 
     fn join_of(&self, fork: &str, depth: usize) -> String {
-        assert!(depth <= self.workflow.nodes.len(), "fan-outs nest at most once per node");
+        assert!(
+            depth <= self.workflow.nodes.len(),
+            "fan-outs nest at most once per node"
+        );
         let outs = self.fork_outs(fork).expect("join_of walks from a fork");
         let mut cur = outs[0].clone();
         for _ in 0..=self.workflow.nodes.len() {
@@ -2761,7 +2973,10 @@ impl GraphRun {
     }
 
     fn region(&self, fork: &str, join: &str, out: &mut BTreeSet<String>, depth: usize) {
-        assert!(depth <= self.workflow.nodes.len(), "fan-outs nest at most once per node");
+        assert!(
+            depth <= self.workflow.nodes.len(),
+            "fan-outs nest at most once per node"
+        );
         for first in self.fork_outs(fork).expect("region walks from a fork") {
             let mut cur = first;
             for _ in 0..=self.workflow.nodes.len() {
@@ -2873,8 +3088,15 @@ impl GraphRun {
         let fail = |m: String| format!("node `{id}`: {m}");
         let list = match self.state.get(&over) {
             Some(Value::Array(list)) => list.clone(),
-            Some(Value::Null) | None => return Err(fail(format!("reads `{over}`, which is not set"))),
-            Some(other) => return Err(fail(format!("`{over}` is {}, not a list", crate::flow::shape(other)))),
+            Some(Value::Null) | None => {
+                return Err(fail(format!("reads `{over}`, which is not set")))
+            }
+            Some(other) => {
+                return Err(fail(format!(
+                    "`{over}` is {}, not a list",
+                    crate::flow::shape(other)
+                )))
+            }
         };
         if list.len() > max_items as usize {
             return Err(fail(format!(
@@ -2891,7 +3113,10 @@ impl GraphRun {
         for (index, value) in list.iter().enumerate() {
             let errs = self.workflow.check_value(&item, value);
             if !errs.is_empty() {
-                return Err(fail(format!("item {index} does not match `{item}`: {}", errs.join("; "))));
+                return Err(fail(format!(
+                    "item {index} does not match `{item}`: {}",
+                    errs.join("; ")
+                )));
             }
         }
         let items: Vec<Branch> = list
@@ -2920,8 +3145,11 @@ impl GraphRun {
             Some(_) if results.is_empty() => return Ok(()),
             Some(reducer) => {
                 let fail = |m: String| format!("node `{}`: reducing `{key}`: {m}", node.id);
-                let value = reducer.reduce(self.state.get(&key), &results).map_err(fail)?;
-                let writes: Vec<(&str, &Value)> = results.iter().map(|(_, v)| (node.id.as_str(), v)).collect();
+                let value = reducer
+                    .reduce(self.state.get(&key), &results)
+                    .map_err(fail)?;
+                let writes: Vec<(&str, &Value)> =
+                    results.iter().map(|(_, v)| (node.id.as_str(), v)).collect();
                 self.note_merge(&key, &writes).map_err(fail)?;
                 value
             }
@@ -2947,11 +3175,19 @@ impl GraphRun {
             .branches
             .iter()
             .filter_map(|b| b.item.as_ref().filter(|it| it.map == map))
-            .map(|it| (it.index, it.result.clone().expect("a finished item holds its result")))
+            .map(|it| {
+                (
+                    it.index,
+                    it.result.clone().expect("a finished item holds its result"),
+                )
+            })
             .collect();
         results.sort_by_key(|(index, _)| *index);
         assert!(
-            results.iter().enumerate().all(|(n, (index, _))| n == *index),
+            results
+                .iter()
+                .enumerate()
+                .all(|(n, (index, _))| n == *index),
             "a map collects every item exactly once"
         );
         let node = self.node(&map).clone();
@@ -3043,7 +3279,9 @@ impl GraphRun {
             let fail = |m: String| format!("node `{id}`: {m}");
             let p = io.persona(persona).await.map_err(|e| fail(e.to_string()))?;
             let delegates = node_delegates(self.flow.as_deref(), &id).to_vec();
-            let (reg, _) = node_registry(io, &delegates, &p.tools, &self.limits).await.map_err(fail)?;
+            let (reg, _) = node_registry(io, &delegates, &p.tools, &self.limits)
+                .await
+                .map_err(fail)?;
             self.registries.0.insert(id, Arc::new(reg));
         }
         Ok(())
@@ -3055,7 +3293,13 @@ impl GraphRun {
     fn tool_cap(&self, workers: &[bool], period: Option<u64>) -> Option<u64> {
         let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
             .expect("a step has far fewer than 2^64 branches");
-        let tool_cap = [self.tool_run_cap(workers), period.map(|room| room / working)].into_iter().flatten().min();
+        let tool_cap = [
+            self.tool_run_cap(workers),
+            period.map(|room| room / working),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         assert!(!self.even() || tool_cap.is_some_and(|c| c <= self.free(false)));
         tool_cap
     }
@@ -3091,7 +3335,10 @@ impl GraphRun {
         let ledger = io.agent().ledger();
         let mut holds: Vec<Option<PeriodHold>> = Vec::with_capacity(self.branches.len());
         for (i, (b, works)) in self.branches.iter().zip(&workers).enumerate() {
-            let node = self.workflow.node(&b.node).expect("branches sit at workflow nodes");
+            let node = self
+                .workflow
+                .node(&b.node)
+                .expect("branches sit at workflow nodes");
             let held = *works
                 && !done.contains_key(&i)
                 && matches!(b.at, At::Enter)
@@ -3110,7 +3357,9 @@ impl GraphRun {
                     holds.push(Some(hold));
                     continue;
                 }
-                Ok(Some(Err(layer))) => Ok(Err(PauseReason::Budget { limit: layer.into() })),
+                Ok(Some(Err(layer))) => Ok(Err(PauseReason::Budget {
+                    limit: layer.into(),
+                })),
                 Err(e) => Err(e),
             };
             for hold in holds.into_iter().flatten() {
@@ -3179,26 +3428,34 @@ impl GraphRun {
                     let (work, finished) = match (&mut b.at, &node.kind) {
                         (At::Flow { run }, _) => {
                             let out = match store {
-                                Some(store) => match Box::pin(run.step_with(io, Some(store))).await {
+                                Some(store) => match Box::pin(run.step_with(io, Some(store))).await
+                                {
                                     Ok(out) => out,
                                     Err(e) => return (Work::Idle, Some(e)),
                                 },
                                 None => Box::pin(run.step(io)).await,
                             };
-                            let finished = FlowDone::of(&out).filter(|_| keep).map(|outcome| Finished::Flow {
-                                run: run.clone(),
-                                outcome,
-                            });
+                            let finished =
+                                FlowDone::of(&out)
+                                    .filter(|_| keep)
+                                    .map(|outcome| Finished::Flow {
+                                        run: run.clone(),
+                                        outcome,
+                                    });
                             (Work::Flow(out), finished)
                         }
                         (At::Agent { run, .. }, NodeKind::Agent { persona, .. }) => {
-                            let nio = NodeIo::new(em, &node.id, persona).with_tools(regs.get(&node.id).map(|r| r.as_ref()));
+                            let nio = NodeIo::new(em, &node.id, persona)
+                                .with_tools(regs.get(&node.id).map(|r| r.as_ref()));
                             let span = graph_step_span(&node.id, "agent", step);
                             let outcome = span.instrument(run.step(&nio)).await;
-                            let finished = AgentDone::of(&outcome).filter(|_| keep).map(|outcome| Finished::Agent {
-                                run: run.clone(),
-                                outcome,
-                            });
+                            let finished =
+                                AgentDone::of(&outcome).filter(|_| keep).map(|outcome| {
+                                    Finished::Agent {
+                                        run: run.clone(),
+                                        outcome,
+                                    }
+                                });
                             (Work::Agent(outcome), finished)
                         }
                         (At::Enter, NodeKind::Tool { tool }) => {
@@ -3209,23 +3466,42 @@ impl GraphRun {
                                 .with_ledger(ledger, ledger_keys.clone())
                                 .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);
-                            let target = ToolNode { node, tool, item: b.item.as_deref() };
+                            let target = ToolNode {
+                                node,
+                                tool,
+                                item: b.item.as_deref(),
+                            };
                             let held = hold.take();
-                            let call = call_tool(io, em, wf, target, state, ctx, held.as_ref().and_then(PeriodHold::stored));
+                            let call = call_tool(
+                                io,
+                                em,
+                                wf,
+                                target,
+                                state,
+                                ctx,
+                                held.as_ref().and_then(PeriodHold::stored),
+                            );
                             let (result, spent, refused, room) = span.instrument(call).await;
                             match held {
-                                Some(held) if refused.is_empty() => release_hold(io.agent().ledger(), held).await,
-                                Some(held) => rooms.lock().unwrap_or_else(|p| p.into_inner()).push(HeldRoom(Arc::new(held))),
+                                Some(held) if refused.is_empty() => {
+                                    release_hold(io.agent().ledger(), held).await
+                                }
+                                Some(held) => rooms
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(HeldRoom(Arc::new(held))),
                                 None => {}
                             }
                             owed.lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .extend(refused.iter().cloned());
                             rooms.lock().unwrap_or_else(|p| p.into_inner()).extend(room);
-                            let finished = result.as_ref().ok().filter(|_| keep).map(|output| Finished::Tool {
-                                output: output.clone(),
-                                usage: spent,
-                                owed: refused,
+                            let finished = result.as_ref().ok().filter(|_| keep).map(|output| {
+                                Finished::Tool {
+                                    output: output.clone(),
+                                    usage: spent,
+                                    owed: refused,
+                                }
                             });
                             (Work::Tool(result, spent), finished)
                         }
@@ -3233,7 +3509,9 @@ impl GraphRun {
                     };
                     assert!(hold.is_none(), "only an entered tool node takes a hold");
                     let secret = node.writes.as_ref().is_some_and(|w| untracked.contains(w))
-                        || node_sets(flow, &node.id).values().any(|k| untracked.contains(k));
+                        || node_sets(flow, &node.id)
+                            .values()
+                            .any(|k| untracked.contains(k));
                     let (Some(store), Some(finished), false) = (store, finished, secret) else {
                         return (work, None);
                     };
@@ -3245,7 +3523,9 @@ impl GraphRun {
                         flow: print.cloned(),
                     };
                     let value = serde_json::to_value(&write).expect("a finished unit serializes");
-                    let saved = store.save_branch(run_id, step, BranchWrite::new(branch, &node.id, value)).await;
+                    let saved = store
+                        .save_branch(run_id, step, BranchWrite::new(branch, &node.id, value))
+                        .await;
                     (work, saved.err().map(GraphError::Store))
                 }
             });
@@ -3261,7 +3541,10 @@ impl GraphRun {
             works.push(work);
             failed = failed.or(error);
         }
-        assert!(done.is_empty(), "every kept write belongs to a branch of the step");
+        assert!(
+            done.is_empty(),
+            "every kept write belongs to a branch of the step"
+        );
         (works, failed)
     }
 
@@ -3340,9 +3623,14 @@ impl GraphRun {
     /// the key: the failure reason is checkpointed. Returns the text.
     fn mismatch(&self, id: &str, key: &str, errs: &[String]) -> String {
         if self.untracked(key) {
-            return format!("node `{id}`: output for untracked key `{key}` does not match its schema");
+            return format!(
+                "node `{id}`: output for untracked key `{key}` does not match its schema"
+            );
         }
-        format!("node `{id}`: output does not match `{key}`: {}", errs.join("; "))
+        format!(
+            "node `{id}`: output does not match `{key}`: {}",
+            errs.join("; ")
+        )
     }
 
     /// Replaces every untracked value held in memory with `[untracked]` in
@@ -3362,7 +3650,9 @@ impl GraphRun {
     }
 
     fn untracked(&self, key: &str) -> bool {
-        self.flow.as_ref().is_some_and(|f| f.untracked().iter().any(|k| k == key))
+        self.flow
+            .as_ref()
+            .is_some_and(|f| f.untracked().iter().any(|k| k == key))
     }
 
     fn view(&self) -> std::borrow::Cow<'_, Map<String, Value>> {
@@ -3413,14 +3703,21 @@ impl GraphRun {
             let reducer = self.reducer(&key).expect("only reducer keys are deferred");
             let group: Vec<&Reduced> = reduced.iter().filter(|r| r.key == key).collect();
             let last = group.last().expect("a reduced key has a write");
-            let writes: Vec<(usize, Value)> = group.iter().map(|r| (r.branch, r.value.clone())).collect();
+            let writes: Vec<(usize, Value)> =
+                group.iter().map(|r| (r.branch, r.value.clone())).collect();
             let fail = |m: String| format!("node `{}`: reducing `{key}`: {m}", last.node);
-            let value = reducer.reduce(self.state.get(&key), &writes).map_err(fail)?;
-            let noted: Vec<(&str, &Value)> = group.iter().map(|r| (r.node.as_str(), &r.value)).collect();
+            let value = reducer
+                .reduce(self.state.get(&key), &writes)
+                .map_err(fail)?;
+            let noted: Vec<(&str, &Value)> =
+                group.iter().map(|r| (r.node.as_str(), &r.value)).collect();
             self.note_merge(&key, &noted).map_err(fail)?;
             let errs = self.workflow.check_value(&key, &value);
             if !errs.is_empty() {
-                return Err(fail(format!("result does not match `{key}`: {}", errs.join("; "))));
+                return Err(fail(format!(
+                    "result does not match `{key}`: {}",
+                    errs.join("; ")
+                )));
             }
             self.state.insert(key, value);
         }
@@ -3438,7 +3735,10 @@ impl GraphRun {
                     continue;
                 }
                 changed = true;
-                assert!(self.goto(&b.node).is_none(), "goto agents route on their choice, never by leaving");
+                assert!(
+                    self.goto(&b.node).is_none(),
+                    "goto agents route on their choice, never by leaving"
+                );
                 let out = self.workflow.next(&b.node);
                 assert!(!out.is_empty(), "only end nodes have no out-edges");
                 for e in &out {
@@ -3449,7 +3749,11 @@ impl GraphRun {
             self.branches = next;
             let window = self.openings();
             let mut entering = (0..self.branches.len())
-                .filter(|&i| window[i] && self.branches[i].at == At::Enter && self.spends(&self.branches[i].node))
+                .filter(|&i| {
+                    window[i]
+                        && self.branches[i].at == At::Enter
+                        && self.spends(&self.branches[i].node)
+                })
                 .count();
             for i in 0..self.branches.len() {
                 if self.branches[i].at != At::Enter {
@@ -3471,7 +3775,9 @@ impl GraphRun {
                     }
                     let name = name.clone();
                     let item = self.branches[i].item.clone();
-                    let mut input = reads(&self.workflow, &self.state, &node.reads, item.as_deref()).map_err(fail)?;
+                    let mut input =
+                        reads(&self.workflow, &self.state, &node.reads, item.as_deref())
+                            .map_err(fail)?;
                     input.retain(|_, v| !v.is_null());
                     let child = io.flow(&name).await.map_err(|e| fail(e.to_string()))?;
                     let limits = match self.share(&mut entering) {
@@ -3481,10 +3787,17 @@ impl GraphRun {
                         },
                         None => node_limits(&self.limits, self.usage().cost_usd_micros, None, None),
                     };
-                    let mut child = GraphRun::start_child(child, input, limits, io).await.map_err(|e| fail(e.to_string()))?;
+                    let mut child = GraphRun::start_child(child, input, limits, io)
+                        .await
+                        .map_err(|e| fail(e.to_string()))?;
                     child.run_id = child_id(self.run_id, &node.id, self.children);
-                    self.children = self.children.checked_add(1).ok_or_else(|| fail("the run made too many child runs".into()))?;
-                    self.branches[i].at = At::Flow { run: Box::new(child) };
+                    self.children = self
+                        .children
+                        .checked_add(1)
+                        .ok_or_else(|| fail("the run made too many child runs".into()))?;
+                    self.branches[i].at = At::Flow {
+                        run: Box::new(child),
+                    };
                     changed = true;
                     continue;
                 }
@@ -3518,21 +3831,27 @@ impl GraphRun {
                         self.branches[i] = Branch::enter(&edge.to);
                     }
                     NodeKind::Human { .. } => {
-                        let data = reads(&self.workflow, &self.state, &node.reads, item.as_deref()).map_err(fail)?;
+                        let data = reads(&self.workflow, &self.state, &node.reads, item.as_deref())
+                            .map_err(fail)?;
                         self.branches[i].at = At::Human { data };
                     }
                     NodeKind::Agent { persona, prompt } => {
                         if !window[i] {
                             continue;
                         }
-                        let data = reads(&self.workflow, &self.state, &node.reads, item.as_deref()).map_err(fail)?;
+                        let data = reads(&self.workflow, &self.state, &node.reads, item.as_deref())
+                            .map_err(fail)?;
                         let p = io.persona(persona).await.map_err(|e| fail(e.to_string()))?;
-                        let mut p = node_persona(self.flow.as_deref(), io, &node.id, p).map_err(fail)?;
+                        let mut p =
+                            node_persona(self.flow.as_deref(), io, &node.id, p).map_err(fail)?;
                         let delegates = node_delegates(self.flow.as_deref(), &node.id).to_vec();
                         let tools = if delegates.is_empty() {
                             None
                         } else {
-                            let (reg, names) = node_registry(io, &delegates, &p.tools, &self.limits).await.map_err(fail)?;
+                            let (reg, names) =
+                                node_registry(io, &delegates, &p.tools, &self.limits)
+                                    .await
+                                    .map_err(fail)?;
                             p.tools.extend(names);
                             let reg = Arc::new(reg);
                             self.registries.0.insert(node.id.clone(), reg.clone());
@@ -3564,7 +3883,11 @@ impl GraphRun {
                             }
                         }
                         .map_err(|e| fail(e.to_string()))?
-                        .with_run_id(agent_id(self.run_id, &node.id, self.agents));
+                        .with_run_id(agent_id(
+                            self.run_id,
+                            &node.id,
+                            self.agents,
+                        ));
                         self.agents = self
                             .agents
                             .checked_add(1)
@@ -3606,8 +3929,10 @@ impl GraphRun {
                 .iter()
                 .filter(|o| o.node == b.node && o.at == At::Joined)
                 .count();
-            (b.at == At::Joined && !self.is_any(&b.node) && parked == self.workflow.in_degree(&b.node))
-                .then(|| b.node.clone())
+            (b.at == At::Joined
+                && !self.is_any(&b.node)
+                && parked == self.workflow.in_degree(&b.node))
+            .then(|| b.node.clone())
         });
         let Some(join) = ready else {
             return false;
@@ -3636,9 +3961,19 @@ impl GraphRun {
 /// run replaces the branch's run. Output: the work the result stands for.
 fn apply_finished(b: &mut Branch, finished: Finished, owed: &std::sync::Mutex<Vec<Owed>>) -> Work {
     match finished {
-        Finished::Tool { output, usage, owed: refused } => {
-            assert_eq!(b.at, At::Enter, "kept tool results apply to branches at their tool");
-            owed.lock().unwrap_or_else(|p| p.into_inner()).extend(refused);
+        Finished::Tool {
+            output,
+            usage,
+            owed: refused,
+        } => {
+            assert_eq!(
+                b.at,
+                At::Enter,
+                "kept tool results apply to branches at their tool"
+            );
+            owed.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(refused);
             Work::Tool(Ok(output), usage)
         }
         Finished::Agent { run: kept, outcome } => {
@@ -3665,13 +4000,27 @@ fn node_sets(flow: Option<&Flow>, id: &str) -> BTreeMap<String, String> {
     }
 }
 
-fn node_persona(flow: Option<&Flow>, io: &dyn GraphIo, id: &str, mut p: Persona) -> Result<Persona, String> {
-    let Some(FlowKind::Agent { goto, model, fields, .. }) = flow.and_then(|f| f.kind(id)) else {
+fn node_persona(
+    flow: Option<&Flow>,
+    io: &dyn GraphIo,
+    id: &str,
+    mut p: Persona,
+) -> Result<Persona, String> {
+    let Some(FlowKind::Agent {
+        goto,
+        model,
+        fields,
+        ..
+    }) = flow.and_then(|f| f.kind(id))
+    else {
         return Ok(p);
     };
     if let Some(model) = model.as_ref().filter(|m| **m != p.model) {
         io.allow_model(id, &p, model).map_err(|reason| {
-            format!("model override `{model}` is not allowed for persona `{}`: {reason}", p.name)
+            format!(
+                "model override `{model}` is not allowed for persona `{}`: {reason}",
+                p.name
+            )
         })?;
         p.model = model.clone();
     }
@@ -3681,7 +4030,10 @@ fn node_persona(flow: Option<&Flow>, io: &dyn GraphIo, id: &str, mut p: Persona)
             .map(|(k, v)| (k.clone(), toml::Value::String(v.clone())))
             .collect();
         if !goto.is_empty() {
-            table.insert("next".into(), toml::Value::String(format!("enum({})", goto.join(", "))));
+            table.insert(
+                "next".into(),
+                toml::Value::String(format!("enum({})", goto.join(", "))),
+            );
             table.insert("reason".into(), toml::Value::String("string".into()));
         }
         p.output = Some(compile_output(&table).map_err(|e| format!("reply fields: {e}"))?);
@@ -3718,7 +4070,10 @@ async fn node_registry(
     }
     let mut coworkers = Vec::with_capacity(delegates.len());
     for name in delegates {
-        let member = io.persona(name).await.map_err(|e| format!("delegate `{name}`: {e}"))?;
+        let member = io
+            .persona(name)
+            .await
+            .map_err(|e| format!("delegate `{name}`: {e}"))?;
         let description = format!("{}: {}", member.display_name, member.role);
         let tool = AgentTool::new(name, &description, member, shared.clone(), settings.clone())
             .map_err(|e| e.to_string())?;
@@ -3743,7 +4098,10 @@ async fn node_registry(
 }
 
 fn goto_choice(output: &Value, targets: &[String]) -> Result<String, String> {
-    let next = output.get("next").and_then(Value::as_str).unwrap_or_default();
+    let next = output
+        .get("next")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     targets
         .iter()
         .find(|t| t.as_str() == next)
@@ -3753,7 +4111,9 @@ fn goto_choice(output: &Value, targets: &[String]) -> Result<String, String> {
 
 fn run_plain(kind: &FlowKind) -> FlowKind {
     match kind.clone() {
-        FlowKind::Agent { persona, prompt, .. } => FlowKind::Agent {
+        FlowKind::Agent {
+            persona, prompt, ..
+        } => FlowKind::Agent {
             persona,
             prompt,
             goto: Vec::new(),
@@ -3764,7 +4124,9 @@ fn run_plain(kind: &FlowKind) -> FlowKind {
             sets: BTreeMap::new(),
         },
         FlowKind::Tool { tool, .. } => FlowKind::Tool { tool, defer: false },
-        FlowKind::Join { .. } => FlowKind::Join { mode: JoinMode::All },
+        FlowKind::Join { .. } => FlowKind::Join {
+            mode: JoinMode::All,
+        },
         other => other,
     }
 }
@@ -3775,11 +4137,18 @@ const MAX_SUBFLOW_DEPTH: usize = 4;
 /// personas, overrides, delegates and models load, tools and conditions
 /// are registered. Map, switch and flow nodes are checked elsewhere.
 /// Returns the failing node's id and why.
-async fn check_nodes(workflow: &Workflow, flow: Option<&Flow>, io: &dyn GraphIo) -> Result<(), (String, String)> {
+async fn check_nodes(
+    workflow: &Workflow,
+    flow: Option<&Flow>,
+    io: &dyn GraphIo,
+) -> Result<(), (String, String)> {
     let setup = |id: &str, m: String| (id.to_string(), m);
     for n in &workflow.nodes {
         if flow.is_some_and(|f| {
-            matches!(f.kind(&n.id), Some(FlowKind::Map { .. } | FlowKind::Switch { .. } | FlowKind::Flow { .. }))
+            matches!(
+                f.kind(&n.id),
+                Some(FlowKind::Map { .. } | FlowKind::Switch { .. } | FlowKind::Flow { .. })
+            )
         }) {
             continue;
         }
@@ -3810,9 +4179,7 @@ async fn check_nodes(workflow: &Workflow, flow: Option<&Flow>, io: &dyn GraphIo)
             NodeKind::Tool { tool } if io.agent().tools().get(tool).is_none() => {
                 return Err(setup(&n.id, format!("tool `{tool}` is not registered")));
             }
-            NodeKind::Router { condition }
-                if io.conditions().get(&condition.name).is_none() =>
-            {
+            NodeKind::Router { condition } if io.conditions().get(&condition.name).is_none() => {
                 return Err(setup(
                     &n.id,
                     format!("condition `{}` is not registered", condition.name),
@@ -3830,14 +4197,25 @@ fn check_children<'a>(
     path: &'a mut Vec<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>> {
     Box::pin(async move {
-        assert!(path.len() <= MAX_SUBFLOW_DEPTH + 1, "deeper paths are refused before recursing");
+        assert!(
+            path.len() <= MAX_SUBFLOW_DEPTH + 1,
+            "deeper paths are refused before recursing"
+        );
         for n in &flow.workflow().nodes {
-            let Some(FlowKind::Flow { flow: name, returns, .. }) = flow.kind(&n.id) else {
+            let Some(FlowKind::Flow {
+                flow: name,
+                returns,
+                ..
+            }) = flow.kind(&n.id)
+            else {
                 continue;
             };
             let setup = |m: String| GraphError::Setup(format!("node `{}`: {m}", n.id));
             if path.contains(name) {
-                return Err(setup(format!("flow `{name}` reaches itself: {} > {name}", path.join(" > "))));
+                return Err(setup(format!(
+                    "flow `{name}` reaches itself: {} > {name}",
+                    path.join(" > ")
+                )));
             }
             if path.len() > MAX_SUBFLOW_DEPTH {
                 return Err(setup(format!(
@@ -3847,13 +4225,17 @@ fn check_children<'a>(
             }
             let child = io.flow(name).await.map_err(|e| setup(e.to_string()))?;
             if let Some(feature) = unsupported(&child) {
-                return Err(setup(format!("flow `{name}`: {feature} is not run by this engine yet")));
+                return Err(setup(format!(
+                    "flow `{name}`: {feature} is not run by this engine yet"
+                )));
             }
             if let Some(m) = untracked_misuse(&child) {
                 return Err(setup(format!("flow `{name}`: {m}")));
             }
             if !child.workflow().state.contains_key(returns) {
-                return Err(setup(format!("flow `{name}` has no state key `{returns}` to return")));
+                return Err(setup(format!(
+                    "flow `{name}` has no state key `{returns}` to return"
+                )));
             }
             check_nodes(child.workflow(), Some(&child), io)
                 .await
@@ -3922,7 +4304,12 @@ const ALL_STEPS: u64 = i64::MAX.unsigned_abs();
 /// With `made`, the child was just made from the flow source, so a write
 /// stamped by another flow is refused rather than applied or re-run.
 /// Returns the store or checkpoint error.
-async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStore, made: bool) -> Result<(), GraphError> {
+async fn mark_child(
+    child: &mut GraphRun,
+    node: &str,
+    store: &dyn CheckpointStore,
+    made: bool,
+) -> Result<(), GraphError> {
     let step = child.steps + 1;
     let print = made.then(|| child.flow_print());
     let mut kept = BTreeMap::new();
@@ -3930,7 +4317,12 @@ async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStor
         if w.node() == SEQ_NODE || w.node() == CHILD_NODE {
             continue;
         }
-        let bad = |m: String| GraphError::Checkpoint(format!("branch write {} of child step {step} of node `{node}`: {m}", w.branch()));
+        let bad = |m: String| {
+            GraphError::Checkpoint(format!(
+                "branch write {} of child step {step} of node `{node}`: {m}",
+                w.branch()
+            ))
+        };
         let (slot, finished, flow) = decode_kept(&w).map_err(bad)?;
         if let (Some(now), Some(then)) = (&print, &flow) {
             if now != then {
@@ -3943,7 +4335,11 @@ async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStor
     }
     if !kept.is_empty() {
         let done: BTreeMap<Slot, Finished> = kept.into_values().collect();
-        child.marks = Some(Marks { step, origins: vec![step], done });
+        child.marks = Some(Marks {
+            step,
+            origins: vec![step],
+            done,
+        });
     }
     Ok(())
 }
@@ -3969,18 +4365,31 @@ fn take_branch_owed(at: &mut At, guards: &mut OwedGuards, rooms: &mut Vec<HeldRo
 fn decode_kept(w: &BranchWrite) -> Result<(Slot, Finished, Option<String>), String> {
     let write: KeptWrite = serde_json::from_value(w.write().clone()).map_err(|e| e.to_string())?;
     let (item, nth, finished, flow) = match write {
-        KeptWrite::Slotted { item, nth, finished, flow } => (item, nth, finished, flow),
+        KeptWrite::Slotted {
+            item,
+            nth,
+            finished,
+            flow,
+        } => (item, nth, finished, flow),
         KeptWrite::Plain(finished) => (None, 0, finished, None),
     };
-    Ok((Slot { node: w.node().to_string(), item, nth }, finished, flow))
+    Ok((
+        Slot {
+            node: w.node().to_string(),
+            item,
+            nth,
+        },
+        finished,
+        flow,
+    ))
 }
 
 /// Returns the 64-bit FNV-1a hash of `bytes`, stable across builds and
 /// platforms. Input: the bytes. Output: the hash.
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The error for child run `child` at parent node `node` when the kept
@@ -4004,7 +4413,9 @@ fn changed_flow(child: RunId, node: &str) -> GraphError {
 fn untracked_misuse(flow: &Flow) -> Option<String> {
     let secret = |k: &str| flow.untracked().iter().any(|u| u == k);
     if let Some(k) = flow.untracked().iter().find(|k| flow.reducer(k).is_some()) {
-        return Some(format!("untracked key `{k}` cannot have a reducer: reduced values are kept per step"));
+        return Some(format!(
+            "untracked key `{k}` cannot have a reducer: reduced values are kept per step"
+        ));
     }
     for n in &flow.workflow().nodes {
         let kind = flow.kind(&n.id);
@@ -4020,11 +4431,17 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
         }
         if let Some(FlowKind::Map { over, .. }) = kind {
             if secret(over) || n.writes.as_deref().is_some_and(secret) {
-                return Some(format!("map node `{}` cannot run over or write an untracked key", n.id));
+                return Some(format!(
+                    "map node `{}` cannot run over or write an untracked key",
+                    n.id
+                ));
             }
         }
         if matches!(kind, Some(FlowKind::Human { .. })) && n.writes.as_deref().is_some_and(secret) {
-            return Some(format!("human node `{}` cannot write untracked key: its answer is checkpointed", n.id));
+            return Some(format!(
+                "human node `{}` cannot write untracked key: its answer is checkpointed",
+                n.id
+            ));
         }
         if let Some(FlowKind::Agent { sets, .. }) = kind {
             if let Some(k) = n.writes.iter().chain(sets.values()).find(|k| secret(k)) {
@@ -4039,21 +4456,31 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
 }
 
 fn unsupported(flow: &Flow) -> Option<String> {
-    let node = flow.workflow().nodes.iter().find(|n| match flow.kind(&n.id) {
-        Some(FlowKind::Map { .. } | FlowKind::Switch { .. } | FlowKind::Flow { .. }) => false,
-        kind => kind.map(run_plain) != Some(FlowKind::from_v1(&n.kind)),
-    })?;
+    let node = flow
+        .workflow()
+        .nodes
+        .iter()
+        .find(|n| match flow.kind(&n.id) {
+            Some(FlowKind::Map { .. } | FlowKind::Switch { .. } | FlowKind::Flow { .. }) => false,
+            kind => kind.map(run_plain) != Some(FlowKind::from_v1(&n.kind)),
+        })?;
     Some(format!("node `{}` of a 0.5 kind or option", node.id))
 }
 
 const MAX_LINEAGE: usize = 64;
 
 fn check_grants(granted: u64, free: u64) {
-    assert!(granted <= free, "paused branches never get more than the free budget");
+    assert!(
+        granted <= free,
+        "paused branches never get more than the free budget"
+    );
 }
 
 fn check_seq_range(first: u64, last: u64) {
-    assert!(last - first < SEQ_STRIDE, "one attempt of a step stays inside its seq range");
+    assert!(
+        last - first < SEQ_STRIDE,
+        "one attempt of a step stays inside its seq range"
+    );
 }
 
 /// Returns what `kept` spent past `counted`, field by field, never below
@@ -4063,9 +4490,15 @@ fn usage_past(kept: Usage, counted: Usage) -> Usage {
         input_tokens: kept.input_tokens.saturating_sub(counted.input_tokens),
         output_tokens: kept.output_tokens.saturating_sub(counted.output_tokens),
         cost_usd_micros: kept.cost_usd_micros.saturating_sub(counted.cost_usd_micros),
-        cache_read_tokens: kept.cache_read_tokens.saturating_sub(counted.cache_read_tokens),
-        cache_write_tokens: kept.cache_write_tokens.saturating_sub(counted.cache_write_tokens),
-        local_cache_hits: kept.local_cache_hits.saturating_sub(counted.local_cache_hits),
+        cache_read_tokens: kept
+            .cache_read_tokens
+            .saturating_sub(counted.cache_read_tokens),
+        cache_write_tokens: kept
+            .cache_write_tokens
+            .saturating_sub(counted.cache_write_tokens),
+        local_cache_hits: kept
+            .local_cache_hits
+            .saturating_sub(counted.local_cache_hits),
         cache_write_1h_tokens: kept
             .cache_write_1h_tokens
             .saturating_sub(counted.cache_write_1h_tokens),
@@ -4074,7 +4507,8 @@ fn usage_past(kept: Usage, counted: Usage) -> Usage {
 
 fn check_kept_usage(before: &Usage, after: &Usage) {
     assert!(
-        after.cost_usd_micros >= before.cost_usd_micros && after.input_tokens >= before.input_tokens,
+        after.cost_usd_micros >= before.cost_usd_micros
+            && after.input_tokens >= before.input_tokens,
         "dropped branches keep their usage"
     );
 }
@@ -4083,13 +4517,25 @@ fn check_kept_usage(before: &Usage, after: &Usage) {
 /// Input: the node id, its kind name and the run step. Output: the span,
 /// disabled when the `graphs` category is off.
 fn graph_step_span(node: &str, kind: &'static str, step: u64) -> Span {
-    trace_span!(Trace::Graphs, "graph.step", node = node, kind = kind, step = step)
+    trace_span!(
+        Trace::Graphs,
+        "graph.step",
+        node = node,
+        kind = kind,
+        step = step
+    )
 }
 
 /// Writes one `graph.edge` event for the edge taken from `from` to `to`.
 /// Input: both node ids and the edge label, if any. Output: none.
 fn graph_edge(from: &str, to: &str, label: Option<&str>) {
-    trace!(Trace::Graphs, "graph.edge", from = from, to = to, label = label.unwrap_or(""));
+    trace!(
+        Trace::Graphs,
+        "graph.edge",
+        from = from,
+        to = to,
+        label = label.unwrap_or("")
+    );
 }
 
 fn node_limits(
@@ -4113,19 +4559,28 @@ fn reads(
     item: Option<&Item>,
 ) -> Result<Map<String, Value>, String> {
     keys.iter()
-        .map(|k| match item.filter(|it| &it.key == k).map(|it| &it.value).or_else(|| state.get(k)) {
-            Some(v) => Ok((k.clone(), v.clone())),
-            None if nullable(workflow, k) => Ok((k.clone(), Value::Null)),
-            None => Err(format!("reads `{k}`, which is not set")),
+        .map(|k| {
+            match item
+                .filter(|it| &it.key == k)
+                .map(|it| &it.value)
+                .or_else(|| state.get(k))
+            {
+                Some(v) => Ok((k.clone(), v.clone())),
+                None if nullable(workflow, k) => Ok((k.clone(), Value::Null)),
+                None => Err(format!("reads `{k}`, which is not set")),
+            }
         })
         .collect()
 }
 
 fn nullable(workflow: &Workflow, key: &str) -> bool {
-    workflow.state.get(key).is_some_and(|schema| match &schema["type"] {
-        Value::Array(types) => types.iter().any(|t| t == "null"),
-        _ => false,
-    })
+    workflow
+        .state
+        .get(key)
+        .is_some_and(|schema| match &schema["type"] {
+            Value::Array(types) => types.iter().any(|t| t == "null"),
+            _ => false,
+        })
 }
 
 fn agent_input(prompt: Option<&str>, data: Map<String, Value>) -> Message {
@@ -4162,7 +4617,12 @@ async fn call_tool(
     state: &Map<String, Value>,
     ctx: ToolContext,
     hold: Option<u64>,
-) -> (Result<Value, ToolFailure>, Usage, Vec<Owed>, Option<HeldRoom>) {
+) -> (
+    Result<Value, ToolFailure>,
+    Usage,
+    Vec<Owed>,
+    Option<HeldRoom>,
+) {
     let ToolNode { node, tool, item } = target;
     let idem = ctx.idempotency_key.clone();
     let args = match reads(workflow, state, &node.reads, item) {
@@ -4177,7 +4637,10 @@ async fn call_tool(
     };
     let key = ctx.idempotency_key.clone().expect("for_call sets the key");
     let step = format!("{}/tool", node.id);
-    em.emit(EventBody::StepStarted { step: step.clone(), persona: None });
+    em.emit(EventBody::StepStarted {
+        step: step.clone(),
+        persona: None,
+    });
     em.emit(EventBody::ToolCallStarted {
         call_id: key.clone(),
         name: tool.to_string(),
@@ -4216,7 +4679,9 @@ async fn call_tool(
         usage: Usage::default(),
     });
     let spent = result.as_ref().map_or(Usage::default(), |o| o.usage);
-    let recorded = result.as_ref().map_or(&[][..], |o| o.recorded_keys.as_slice());
+    let recorded = result
+        .as_ref()
+        .map_or(&[][..], |o| o.recorded_keys.as_slice());
     let handed = result.as_ref().map_or(&[][..], |o| o.owed.as_slice());
     let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
     let mut due: Vec<(String, Usage, Option<u64>)> = unrecorded
@@ -4249,7 +4714,11 @@ async fn call_tool(
             });
         }
     }
-    let room = result.as_ref().ok().and_then(|o| o.room.clone()).filter(|_| !refused.is_empty());
+    let room = result
+        .as_ref()
+        .ok()
+        .and_then(|o| o.room.clone())
+        .filter(|_| !refused.is_empty());
     let result = match result {
         Ok(out) if !out.is_error => {
             Ok(serde_json::from_str(&out.content).unwrap_or(Value::String(out.content)))
@@ -4270,7 +4739,12 @@ async fn call_tool(
 /// expires it then. Output: none.
 async fn release_hold(ledger: &dyn troupekit_core::store::UsageLedger, hold: PeriodHold) {
     if let Err(e) = hold.release(ledger).await {
-        trace!(Trace::Budget, "budget.release", ok = false, error = content(e.to_string()));
+        trace!(
+            Trace::Budget,
+            "budget.release",
+            ok = false,
+            error = content(e.to_string())
+        );
     }
 }
 
@@ -4327,8 +4801,12 @@ fn ready_map(branches: &[Branch]) -> Option<(String, usize)> {
 /// Returns true when `kept` fits inside `current`.
 fn limits_within(kept: &Limits, current: &Limits) -> bool {
     let cap = |k: Option<u64>, c: Option<u64>| c.is_none_or(|c| k.is_some_and(|k| k <= c));
-    let period = |k: &Option<troupekit_agent::budget::PeriodLimit>, c: &Option<troupekit_agent::budget::PeriodLimit>| {
-        c.as_ref().is_none_or(|c| k.as_ref().is_some_and(|k| k.key == c.key && k.max_usd_micros <= c.max_usd_micros))
+    let period = |k: &Option<troupekit_agent::budget::PeriodLimit>,
+                  c: &Option<troupekit_agent::budget::PeriodLimit>| {
+        c.as_ref().is_none_or(|c| {
+            k.as_ref()
+                .is_some_and(|k| k.key == c.key && k.max_usd_micros <= c.max_usd_micros)
+        })
     };
     cap(kept.call, current.call)
         && cap(kept.run, current.run)
@@ -4346,20 +4824,38 @@ mod tests {
         let l = |run: Option<u64>, scope: Option<u64>| Limits {
             call: None,
             run,
-            scope: scope.map(|m| PeriodLimit { key: "s".into(), max_usd_micros: m }),
+            scope: scope.map(|m| PeriodLimit {
+                key: "s".into(),
+                max_usd_micros: m,
+            }),
             user: None,
         };
-        assert!(limits_within(&l(Some(5), None), &l(Some(9), None)), "a raise keeps the old work");
+        assert!(
+            limits_within(&l(Some(5), None), &l(Some(9), None)),
+            "a raise keeps the old work"
+        );
         assert!(limits_within(&l(Some(9), None), &l(Some(9), None)));
-        assert!(limits_within(&l(Some(5), None), &l(None, None)), "no cap now fits any");
-        assert!(!limits_within(&l(Some(10), None), &l(Some(9), None)), "a larger cap is refused");
-        assert!(!limits_within(&l(None, None), &l(Some(9), None)), "an uncapped run is refused");
+        assert!(
+            limits_within(&l(Some(5), None), &l(None, None)),
+            "no cap now fits any"
+        );
+        assert!(
+            !limits_within(&l(Some(10), None), &l(Some(9), None)),
+            "a larger cap is refused"
+        );
+        assert!(
+            !limits_within(&l(None, None), &l(Some(9), None)),
+            "an uncapped run is refused"
+        );
         assert!(limits_within(&l(None, Some(3)), &l(None, Some(4))));
         assert!(!limits_within(&l(None, Some(5)), &l(None, Some(4))));
         assert!(!limits_within(&l(None, None), &l(None, Some(4))));
         let mut other = l(None, Some(3));
         other.scope.as_mut().unwrap().key = "t".into();
-        assert!(!limits_within(&other, &l(None, Some(4))), "another period key is refused");
+        assert!(
+            !limits_within(&other, &l(None, Some(4))),
+            "another period key is refused"
+        );
     }
 
     fn item(map: &str, index: usize, at: At) -> Branch {
@@ -4499,7 +4995,9 @@ mod tests {
                 ..Limits::default()
             };
             let input = vec![Message::text(Role::User, "Go.")];
-            let run = AgentRun::new(&persona, input, limits, io.agent()).await.unwrap();
+            let run = AgentRun::new(&persona, input, limits, io.agent())
+                .await
+                .unwrap();
             branch(
                 "a",
                 At::Agent {
@@ -4522,11 +5020,19 @@ mod tests {
             let mut run = run.with_budget_split(BudgetSplit::Even);
             run.branches = vec![unshared_agent(&io, Some(600)).await];
             assert_eq!(run.unspent(false), 600, "the old branch keeps its run cap");
-            assert_eq!(run.free(false), 400, "an entering branch splits only the rest");
+            assert_eq!(
+                run.free(false),
+                400,
+                "an entering branch splits only the rest"
+            );
             let mut entering = 1;
             assert_eq!(run.share(&mut entering), Some(400));
             run.branches = vec![unshared_agent(&io, None).await];
-            assert_eq!(run.free(false), 0, "an uncapped branch may spend all of the budget");
+            assert_eq!(
+                run.free(false),
+                0,
+                "an uncapped branch may spend all of the budget"
+            );
         }
 
         #[tokio::test]
