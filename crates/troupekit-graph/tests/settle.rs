@@ -86,3 +86,68 @@ async fn an_entry_the_ledger_refuses_is_named_in_the_text() {
     let settled = lost_text(run, &[]);
     assert!(settled.contains("in the ledger"), "{settled}");
 }
+
+/// A ledger whose `record_held` counts a hold on a key once when `once`
+/// is set, and says so; without it, it records each call, as the default.
+#[derive(Default)]
+struct Holds {
+    inner: InMemoryLedger,
+    once: bool,
+    ended: std::sync::Mutex<std::collections::BTreeSet<(u64, String)>>,
+}
+
+#[async_trait]
+impl UsageLedger for Holds {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.inner.record(key, usage).await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let first = self.ended.lock().unwrap().insert((hold, key.to_string()));
+        match first || !self.once {
+            true => self.inner.record(key, usage).await,
+            false => Ok(()),
+        }
+    }
+
+    fn records_held_once(&self) -> bool {
+        self.once
+    }
+}
+
+/// A held entry on a ledger that cannot record a hold once is named, not
+/// recorded: both holders recording it would count it twice.
+#[tokio::test]
+async fn a_held_entry_on_a_ledger_without_once_holds_is_named_not_recorded() {
+    let ledger = Holds::default();
+    let run = RunId::new();
+    let entry = OwedEntry::new("user-1", spend(), Some(7), None);
+    let unsettled = settle_lost(run, &ledger, vec![entry.clone()]).await;
+    assert_eq!(unsettled.len(), 1);
+    assert_eq!(unsettled[0].entry, entry);
+    assert!(unsettled[0]
+        .reason
+        .contains("cannot record a held entry once"));
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+}
+
+/// Two holders settling one held entry on a ledger that records a hold
+/// once record it once.
+#[tokio::test]
+async fn two_holders_settling_one_hold_record_it_once() {
+    let ledger = Holds {
+        once: true,
+        ..Default::default()
+    };
+    let run = RunId::new();
+    let entry = OwedEntry::new("user-1", spend(), Some(7), None);
+    assert!(settle_lost(run, &ledger, vec![entry.clone()])
+        .await
+        .is_empty());
+    assert!(settle_lost(run, &ledger, vec![entry]).await.is_empty());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+}
