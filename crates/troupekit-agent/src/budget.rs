@@ -518,6 +518,49 @@ pub async fn period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Op
     Ok(room)
 }
 
+/// A hold on the room left under the period caps of some limits, from
+/// `hold_period_room`. `release` ends it once the spend it covered is
+/// recorded. Dropping it keeps a store hold until the store expires it,
+/// and ends a hold kept in this process at once.
+#[must_use = "dropping the hold ends an in-process hold before the spend is recorded"]
+#[derive(Debug)]
+pub struct PeriodHold(Reservation);
+
+impl PeriodHold {
+    /// The amount held in USD micros: the most its holder may spend.
+    pub fn amount(&self) -> u64 {
+        self.0.amount
+    }
+
+    /// Ends the hold after the spend it covered is recorded.
+    /// Input: the ledger it was taken on. Output: the store's error.
+    pub async fn release(self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
+        self.0.release(ledger).await
+    }
+}
+
+/// Holds all the room left under the scope and user caps of `limits` on
+/// `ledger`, in the store when it keeps holds, else in this process, so
+/// a concurrent spender sees none of it until it is released. Output:
+/// `None` with no period cap, else the hold, of 0 when the room is gone
+/// or another admission took it between the read and the hold.
+pub async fn hold_period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<PeriodHold>, CoreError> {
+    let Some(room) = period_room(limits, ledger).await? else {
+        return Ok(None);
+    };
+    let periods = Limits {
+        scope: limits.scope.clone(),
+        user: limits.user.clone(),
+        ..Limits::default()
+    };
+    let held = match admit(&periods, &Price::FREE, 0, room, ledger).await? {
+        Ok(reservation) => reservation,
+        Err(_) => reserve(&periods, ledger_id(ledger), 0),
+    };
+    assert!(held.amount <= room, "a hold never passes the room it read");
+    Ok(Some(PeriodHold(held)))
+}
+
 /// Adds one call's `usage` to the ledger under the scope and user keys of
 /// `limits`, when they are set, once per distinct key, so scope and user
 /// caps on one key charge it once. Returns the first ledger failure.
