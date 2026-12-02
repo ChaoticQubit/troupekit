@@ -984,6 +984,7 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
     let mut run = GraphRun::start(flow, Map::new(), limits, &io)
         .await
         .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
     for _ in 0..2 {
         assert_eq!(
             run.step_durable(&io, &store).await.unwrap(),
