@@ -2275,9 +2275,12 @@ async fn a_kept_tool_write_carries_the_spend_its_ledger_refused() {
     let (store, gates, ledger, io, id) = crash_after_refused_a().await;
     let mut run = GraphRun::restore(&store, id).await.unwrap();
     gates.open("b");
-    assert_eq!(
-        run.step_durable(&io, &store).await.unwrap(),
-        GraphOutcome::Continue
+    assert!(
+        matches!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Done(_)
+        ),
+        "the step that ends the run returns Done while it still owes"
     );
     store.save(run.checkpoint()).await.unwrap();
     assert_eq!(

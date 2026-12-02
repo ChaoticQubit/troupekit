@@ -213,7 +213,10 @@ async fn a_tool_node_keeps_its_room_held_while_its_own_spend_is_owed() {
     let mut run = GraphRun::new(flow, Map::new(), limits.clone(), &io)
         .await
         .unwrap();
-    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(
+        matches!(run.step(&io).await, GraphOutcome::Done(_)),
+        "the step that ends the run returns Done while it still owes"
+    );
     assert!(run.owes(), "the refused spend is owed after the step");
     assert_eq!(ledger.cost("user:u"), 0);
     let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref())
