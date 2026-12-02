@@ -2086,6 +2086,70 @@ async fn a_kept_tool_debt_recorded_before_a_lost_save_counts_once() {
         "recorded once, not 1,400"
     );
 }
+/// Two hosts that restore one step at once reserve the same seq range;
+/// the per-restore token makes their `#seq` writes differ, so the second
+/// gets a conflict before any branch runs and records nothing, and a
+/// fresh restore applies the first host's kept write: 700 counts once.
+#[tokio::test]
+async fn a_second_restore_of_one_step_conflicts_and_records_nothing() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("a", move |_| ToolOutput::text("a1").with_usage(spend)))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        Vec::<(String, String)>::new(),
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/one.toml", ONE_SPEND).unwrap();
+    let run = GraphRun::new(workflow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    drop(run);
+    let mut first = GraphRun::restore(&store, id).await.unwrap();
+    let mut second = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("a");
+    let _lost = first.step_durable(&io, &store).await.unwrap();
+    drop(first);
+    let err = second.step_durable(&io, &store).await.unwrap_err();
+    assert!(
+        matches!(err, GraphError::Store(CoreError::Conflict { .. })),
+        "{err}"
+    );
+    assert_eq!(gates.calls("a").len(), 1, "the second host ran nothing");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    drop(second);
+    let mut retry = GraphRun::restore(&store, id).await.unwrap();
+    done(drive(&mut retry, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "the retry applies the kept write"
+    );
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}
 /// A run restored with a refused tool spend in its next step's kept write
 /// and then stopped owes that spend: the settle-only step moves it out of
 /// the kept write once, a run loaded without `restore` keeps that move

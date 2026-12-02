@@ -381,6 +381,70 @@ impl CheckpointStore for FailingBranches {
     }
 }
 
+/// Wraps an in-memory store and refuses the engine's `#seq` reserve with a
+/// conflict, as a store does when another host restored the same step
+/// first. Every other call goes to the wrapped store.
+struct SeqTaken(Arc<InMemCheckpoints>);
+
+#[async_trait::async_trait]
+impl CheckpointStore for SeqTaken {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.0.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.0.latest(run_id).await
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.0.history(run_id).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        if write.node() == "#seq" {
+            return Err(CoreError::Conflict {
+                expected: step,
+                actual: step,
+            });
+        }
+        self.0.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.0.branch_writes(run_id, step).await
+    }
+}
+
+#[tokio::test]
+async fn a_seq_reserve_another_host_took_loses_the_lease_and_never_fails_the_job() {
+    let (tools, fast, _slow) = fork_tools(|| None);
+    let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
+    let id = s.start(FORK, "g").await;
+    let before = s.checkpoints.history(id).await.unwrap();
+    let taken = Runner::new(
+        s.queue.clone(),
+        Arc::new(SeqTaken(s.checkpoints.clone())),
+        s.io.clone(),
+    );
+    let report = taken.tick(TickOptions::default()).await.unwrap();
+    assert_eq!((report.lost, report.errors.len()), (1, 0), "{report:?}");
+    assert!(
+        !matches!(s.queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
+    assert!(
+        fast.lock().unwrap().is_empty(),
+        "no branch ran before the reserve was kept"
+    );
+    assert_eq!(
+        s.checkpoints.history(id).await.unwrap(),
+        before,
+        "nothing was saved"
+    );
+}
+
 #[tokio::test]
 async fn branch_write_above_a_cap_fails_the_job_instead_of_looping() {
     let (tools, fast, _slow) = fork_tools(|| None);

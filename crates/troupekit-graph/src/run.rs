@@ -249,11 +249,16 @@ enum Finished {
 /// The event `seq` range one restored attempt of a step emits from, kept
 /// as a branch write of node `SEQ_NODE` before the attempt emits anything.
 /// Each attempt owns `[from, from + SEQ_STRIDE)`, so a later restore starts
-/// past every number an earlier attempt may have sent.
+/// past every number an earlier attempt may have sent. `by` is new for
+/// each restore, so two hosts that restore one step at once write
+/// different bytes and the store refuses the second with a conflict; a
+/// write from before `by` reads as `None`. Only `from` sets the ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SeqRange {
     from: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<RunId>,
 }
 
 const SEQ_NODE: &str = "#seq";
@@ -1690,7 +1695,10 @@ impl GraphRun {
         run.reserve = Some(Reserve {
             step,
             branch,
-            range: SeqRange { from },
+            range: SeqRange {
+                from,
+                by: Some(RunId::new()),
+            },
             base,
         });
         if !done.is_empty() {
@@ -4350,7 +4358,10 @@ mod tests {
             run.reserve = Some(Reserve {
                 step: run.steps + 1,
                 branch: 0,
-                range: SeqRange { from: run.seq + 5 },
+                range: SeqRange {
+                    from: run.seq + 5,
+                    by: None,
+                },
                 base: run.seq,
             });
             let store = InMemCheckpoints::default();
