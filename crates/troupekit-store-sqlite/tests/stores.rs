@@ -837,13 +837,54 @@ async fn a_record_against_a_live_hold_counts_once() {
     );
     store.record_held("user:3", usage, id).await.unwrap();
     assert_eq!(store.period_total("user:3").await.unwrap(), 40);
-    store.release(id).await.unwrap();
-    store.record_held("goal:3", usage, id).await.unwrap();
+    store
+        .record_held("goal:3", usage, id + 1_000)
+        .await
+        .unwrap();
     assert_eq!(
         store.period_total("goal:3").await.unwrap(),
         80,
         "a hold that is gone records as record does, never dropping a cost"
     );
+}
+
+#[tokio::test]
+async fn a_record_retried_after_its_hold_was_released_counts_once() {
+    let t = temp();
+    let store = t.open().await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:6", 1_000), ("user:6", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:6", usage, id).await.unwrap();
+    store.release(id).await.unwrap();
+    assert_eq!(
+        store.held("user:6").await.unwrap(),
+        0,
+        "a released hold holds nothing"
+    );
+    store.record_held("goal:6", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:6").await.unwrap(),
+        40,
+        "a settle restored from an older checkpoint after the release counts once"
+    );
+    store.record_held("user:6", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("user:6").await.unwrap(),
+        40,
+        "a key the released hold still names records, never dropping a cost"
+    );
+    store.record_held("user:6", usage, id).await.unwrap();
+    assert_eq!(store.period_total("user:6").await.unwrap(), 40);
 }
 
 #[tokio::test]

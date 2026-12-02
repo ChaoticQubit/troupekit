@@ -465,9 +465,10 @@ fn read_held(conn: &Connection, key: &str, now_ms: i64) -> Result<u64, CoreError
     from_sql_int("held", sum)
 }
 
-/// How long an expired hold row stays before `drop_expired` deletes it:
-/// 30 days. `read_held` already skips expired holds, so caps never see
-/// it; the row only tells `record_held` that a key was recorded once.
+/// How long an expired or released hold row stays before `drop_expired`
+/// deletes it: 30 days. `release` only ends a hold's expiry, and
+/// `read_held` skips ended holds, so caps never see it; the row only
+/// tells `record_held` which keys were already recorded.
 const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
 
 /// Deletes every hold that expired at or before `now_ms` minus
@@ -594,12 +595,17 @@ impl UsageLedger for SqliteStore {
         let Ok(id) = i64::try_from(id) else {
             return Ok(());
         };
+        let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            tx.execute("DELETE FROM usage_hold_key WHERE hold = ?1", [id])
+            let now_ms = clock.now_ms();
+            let ended = tx
+                .execute(
+                    "UPDATE usage_hold SET expires_at_ms = min(expires_at_ms, ?2) WHERE id = ?1",
+                    params![id, now_ms],
+                )
                 .map_err(db)?;
-            tx.execute("DELETE FROM usage_hold WHERE id = ?1", [id])
-                .map_err(db)?;
+            assert!(ended <= 1, "a hold id names one hold");
             tx.commit().map_err(db)
         })
         .await
