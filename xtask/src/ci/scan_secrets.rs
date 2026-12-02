@@ -168,10 +168,10 @@ fn cast_parts(text: &str) -> (Vec<String>, String) {
         .unwrap_or_default();
     let mut stream = String::new();
     for line in lines {
-        if let Ok(serde_json::Value::Array(event)) = serde_json::from_str(line) {
-            if let Some(data) = event.get(2).and_then(|d| d.as_str()) {
-                stream.push_str(data);
-            }
+        if let Ok(serde_json::Value::Array(event)) = serde_json::from_str(line)
+            && let Some(data) = event.get(2).and_then(|d| d.as_str())
+        {
+            stream.push_str(data);
         }
     }
     (env, stream)
@@ -683,7 +683,7 @@ mod tests {
         let exported =
             Regex::new(r#"([A-Z][A-Z0-9_]*)=([^"\s]+)"?\s*>>\s*"?\$GITHUB_ENV"#).expect("regex");
         let plain = |c: &Option<String>| {
-            c.as_deref().map_or(true, |c| {
+            c.as_deref().is_none_or(|c| {
                 c.trim_start_matches("${{").trim_end_matches("}}").trim() == "always()"
             })
         };
