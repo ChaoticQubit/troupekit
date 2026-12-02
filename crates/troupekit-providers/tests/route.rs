@@ -1079,6 +1079,53 @@ async fn in_flight_remote_call_holds_the_cap() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn an_in_flight_search_call_holds_the_cap_for_its_search_fees() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses: 1 };
+    let search = || {
+        let mut search = req();
+        search.tools = vec![ToolSpec {
+            name: hosted.name().into(),
+            description: "d".into(),
+            schema: serde_json::json!({"type": "object"}),
+            hosted: Some(hosted),
+        }];
+        search
+    };
+    let gate = Arc::new(Gated::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let fees_only = Price {
+        search_usd_micros: 1_000_000,
+        ..price(0, 0)
+    };
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), fees_only)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = search();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&search())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second = second.expect("the second call passed the cap and waited on the cloud");
+    assert_eq!(
+        text(&second.unwrap()),
+        "local",
+        "the reservation left out the search fees"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
 const LOCAL_FIRST: &str = r#"
 name = "office"
 default = "local"

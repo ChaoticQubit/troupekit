@@ -395,6 +395,33 @@ impl BlobStore for SqliteStore {
     }
 }
 
+/// Adds `usage` to the total of `key` inside `tx`, refusing a counter
+/// that would pass `i64::MAX`. Input: the open write. Output: the error.
+fn add_usage(tx: &Transaction<'_>, key: &str, usage: Usage) -> Result<(), CoreError> {
+    let total = read_usage(tx, key)?;
+    let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
+    let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
+    let cost = add_counter(
+        "cost_usd_micros",
+        total.cost_usd_micros,
+        usage.cost_usd_micros,
+    )?;
+    let written = tx
+        .execute(
+            "INSERT INTO usage_total \
+             (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
+             input_tokens = excluded.input_tokens, \
+             output_tokens = excluded.output_tokens, \
+             cost_usd_micros = excluded.cost_usd_micros",
+            params![key, input, output, cost],
+        )
+        .map_err(db)?;
+    assert_eq!(written, 1);
+    assert_eq!(read_usage(tx, key)?, total + usage);
+    Ok(())
+}
+
 fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
     let row: Option<(i64, i64, i64)> = conn
         .query_row(
@@ -438,16 +465,25 @@ fn read_held(conn: &Connection, key: &str, now_ms: i64) -> Result<u64, CoreError
     from_sql_int("held", sum)
 }
 
-/// Deletes every hold that expired at or before `now_ms`, with its keys.
+/// How long an expired hold row stays before `drop_expired` deletes it:
+/// 30 days. `read_held` already skips expired holds, so caps never see
+/// it; the row only tells `record_held` that a key was recorded once.
+const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
+
+/// Deletes every hold that expired at or before `now_ms` minus
+/// `HOLD_RETENTION_MS`, with its keys, so a settle retried after its hold
+/// expired still finds the hold and never records a key twice.
 /// Input: the open transaction and the time. Output: `Ok` or the error.
 fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
+    let cutoff = now_ms.saturating_sub(HOLD_RETENTION_MS);
+    assert!(cutoff <= now_ms);
     tx.execute(
         "DELETE FROM usage_hold_key WHERE hold IN \
          (SELECT id FROM usage_hold WHERE expires_at_ms <= ?1)",
-        [now_ms],
+        [cutoff],
     )
     .map_err(db)?;
-    tx.execute("DELETE FROM usage_hold WHERE expires_at_ms <= ?1", [now_ms])
+    tx.execute("DELETE FROM usage_hold WHERE expires_at_ms <= ?1", [cutoff])
         .map_err(db)?;
     Ok(())
 }
@@ -464,27 +500,37 @@ impl UsageLedger for SqliteStore {
         let key = key.to_string();
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let total = read_usage(&tx, &key)?;
-            let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
-            let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
-            let cost = add_counter(
-                "cost_usd_micros",
-                total.cost_usd_micros,
-                usage.cost_usd_micros,
-            )?;
-            let written = tx
-                .execute(
-                    "INSERT INTO usage_total \
-                     (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
-                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
-                     input_tokens = excluded.input_tokens, \
-                     output_tokens = excluded.output_tokens, \
-                     cost_usd_micros = excluded.cost_usd_micros",
-                    params![key, input, output, cost],
+            add_usage(&tx, &key, usage)?;
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let Ok(id) = i64::try_from(hold) else {
+            return self.record(key, usage).await;
+        };
+        let key = key.to_string();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let live: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM usage_hold WHERE id = ?1)",
+                    [id],
+                    |r| r.get(0),
                 )
                 .map_err(db)?;
-            assert_eq!(written, 1);
-            assert_eq!(read_usage(&tx, &key)?, total + usage);
+            let ended = tx
+                .execute(
+                    "DELETE FROM usage_hold_key WHERE hold = ?1 AND ledger_key = ?2",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            assert!(ended <= 1, "a hold holds a key once");
+            if live && ended == 0 {
+                return Ok(());
+            }
+            add_usage(&tx, &key, usage)?;
             tx.commit().map_err(db)
         })
         .await

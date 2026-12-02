@@ -217,4 +217,15 @@ pub trait UsageLedger: Send + Sync {
         let _ = id;
         Ok(())
     }
+
+    /// Records `usage` under `key` for the call hold `hold` covers, at
+    /// most once: in one write it adds the usage and ends the hold on
+    /// `key`, and does nothing when the hold is still live but no longer
+    /// holds `key`, so a record repeated after a cancelled settle never
+    /// counts twice. A hold that is gone records as `record` does.
+    /// Default: `record`, for a ledger that keeps no holds.
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let _ = hold;
+        self.record(key, usage).await
+    }
 }

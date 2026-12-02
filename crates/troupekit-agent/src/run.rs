@@ -130,7 +130,7 @@ pub struct AgentRun {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_failed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unrecorded: Vec<(String, Usage)>,
+    unrecorded: Vec<(String, Usage, Option<u64>)>,
     #[serde(skip)]
     kept: KeptHolds,
 }
@@ -700,7 +700,9 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
-        let result = self.call_admitted(io, handle, req, stream, used).await;
+        let result = self
+            .call_admitted(io, handle, req, stream, used, reservation.stored())
+            .await;
         if self.unrecorded.is_empty() {
             release(io, reservation).await;
         } else {
@@ -712,22 +714,42 @@ impl AgentRun {
     /// Records the cost the ledger has not taken yet, key by key, dropping
     /// each entry once its key took it, so a key already charged is never
     /// charged again. When nothing is left, releases the holds kept for
-    /// that cost. Output: the first ledger failure, with the rest kept.
+    /// that cost, and the store holds named by the owed entries, which a
+    /// restored or cancelled run only knows by the id saved with each
+    /// entry. Output: the first ledger failure, with the rest kept.
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
-        while let Some((key, usage)) = self.unrecorded.first().cloned() {
-            io.ledger().record(&key, usage).await?;
+        let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
+        ids.dedup();
+        while let Some((key, usage, hold)) = self.unrecorded.first().cloned() {
+            match hold {
+                Some(id) => io.ledger().record_held(&key, usage, id).await?,
+                None => io.ledger().record(&key, usage).await?,
+            }
             self.unrecorded.remove(0);
         }
         assert!(self.unrecorded.is_empty());
         for reservation in std::mem::take(&mut self.kept.0) {
+            ids.retain(|id| Some(*id) != reservation.stored());
             release(io, reservation).await;
         }
+        for id in ids {
+            if let Err(e) = io.ledger().release(id).await {
+                trace!(
+                    Trace::Budget,
+                    "budget.release",
+                    ok = false,
+                    error = content(e.to_string()),
+                );
+            }
+        }
+        assert!(self.kept.0.is_empty());
         Ok(())
     }
 
     /// Makes one admitted model call and bills it, on success and on a
     /// failed call that reported usage, before the caller releases the
-    /// call's reservation. Output: the reply, or the step outcome.
+    /// call's reservation, whose store hold id is `hold`.
+    /// Output: the reply, or the step outcome.
     async fn call_admitted(
         &mut self,
         io: &dyn AgentIo,
@@ -735,6 +757,7 @@ impl AgentRun {
         req: &CompletionRequest,
         stream: bool,
         used: &mut Usage,
+        hold: Option<u64>,
     ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
@@ -784,7 +807,7 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, priced_failure(handle, req, usage), used)
+                    self.bill(io, priced_failure(handle, req, usage), used, hold)
                         .await;
                 }
                 if e.is_retryable() {
@@ -806,7 +829,7 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, reply.usage, used).await;
+        self.bill(io, reply.usage, used, hold).await;
         Ok(reply)
     }
 
@@ -815,13 +838,13 @@ impl AgentRun {
     /// ledger. A key the ledger fails to take stays in `unrecorded`, saved
     /// with the run, and its hold is kept; the next step records it before
     /// anything else, so the paid call is never made again. Output: none.
-    async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage) {
+    async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage, hold: Option<u64>) {
         self.usage += usage;
         *used += usage;
         self.unrecorded.extend(
             budget::ledger_keys(&self.limits)
                 .into_iter()
-                .map(|k| (k, usage)),
+                .map(|k| (k, usage, hold)),
         );
         if let Err(e) = self.settle(io).await {
             trace!(
