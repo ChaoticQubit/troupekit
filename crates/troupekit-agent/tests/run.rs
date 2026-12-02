@@ -2850,7 +2850,8 @@ async fn a_fork_never_owes_its_parents_unrecorded_spend() {
 /// A ledger over `InMemoryLedger` whose writes can be refused: every write
 /// while `down` is set, plain `record` while `plain_down` is set, and the
 /// `fail_once_at`-th `record_once` call, counted from 1; the `hang_at`-th
-/// writes and never returns. `record_once` keeps the inner dedupe.
+/// writes and never returns, and so does the next write of either kind
+/// while `hang_next` is set. `record_once` keeps the inner dedupe.
 #[derive(Default)]
 struct OpLedger {
     inner: InMemoryLedger,
@@ -2859,6 +2860,7 @@ struct OpLedger {
     fail_once_at: AtomicUsize,
     hang_at: AtomicUsize,
     once_calls: AtomicUsize,
+    hang_next: std::sync::atomic::AtomicBool,
 }
 
 impl OpLedger {
@@ -2885,7 +2887,11 @@ impl UsageLedger for OpLedger {
         if self.down.load(Ordering::SeqCst) || self.plain_down.load(Ordering::SeqCst) {
             return Err(Self::refused());
         }
-        self.inner.record(key, usage).await
+        self.inner.record(key, usage).await?;
+        if self.hang_next.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
     }
 
     async fn record_once(
@@ -2899,7 +2905,9 @@ impl UsageLedger for OpLedger {
             return Err(Self::refused());
         }
         self.inner.record_once(key, usage, op).await?;
-        if call == self.hang_at.load(Ordering::SeqCst) {
+        if call == self.hang_at.load(Ordering::SeqCst)
+            || self.hang_next.swap(false, Ordering::SeqCst)
+        {
             std::future::pending::<()>().await;
         }
         Ok(())
@@ -3192,5 +3200,30 @@ async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
         ledger.total("u6"),
         cost,
         "an entry left by a cut settle_owed was recorded again under the next step's op"
+    );
+}
+
+#[tokio::test]
+async fn a_run_saved_after_a_step_cut_inside_its_bill_records_the_bill_once() {
+    let mut s = setup(vec![text("Monday: plan."), text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:7", None), &s.io)
+        .await
+        .unwrap();
+    ledger.hang_next.store(true, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(200), run.step(&s.io)).await;
+    assert!(cut.is_err(), "the step was cut inside its bill's record");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.total("goal:7"), cost, "the cut record was written");
+    assert!(run.owes(), "the cut record is still owed in memory");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    let out = step_to_end(&mut restored, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(
+        ledger.total("goal:7"),
+        restored.usage().cost_usd_micros,
+        "the bill a cut step had recorded was recorded again from the saved run"
     );
 }
