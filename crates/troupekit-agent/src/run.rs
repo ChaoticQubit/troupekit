@@ -1721,6 +1721,7 @@ impl AgentRun {
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
+                .with_max_run_usd_micros(run.map(|room| room / count))
                 .with_ledger(ledger, keys.clone())
                 .with_periods(scope.clone(), user.clone());
             async move {

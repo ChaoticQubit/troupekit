@@ -2845,17 +2845,24 @@ impl GraphRun {
     fn tool_cap(&self, workers: &[bool], period: Option<u64>) -> Option<u64> {
         let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
             .expect("a step has far fewer than 2^64 branches");
-        let even = self.even();
-        let tool_cap = self.limits.run.map(|max| {
-            let left = match even {
+        let tool_cap = [self.tool_run_cap(workers), period.map(|room| room / working)].into_iter().flatten().min();
+        assert!(!self.even() || tool_cap.is_some_and(|c| c <= self.free(false)));
+        tool_cap
+    }
+
+    /// The run part of `tool_cap`: an even part of the run's room among
+    /// the `workers`, without the period room. A member run a tool starts
+    /// takes it as its run cap. Output: the part, `None` with no run cap.
+    fn tool_run_cap(&self, workers: &[bool]) -> Option<u64> {
+        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
+            .expect("a step has far fewer than 2^64 branches");
+        self.limits.run.map(|max| {
+            let left = match self.even() {
                 true => self.free(false),
                 false => max.saturating_sub(self.usage().cost_usd_micros),
             };
             left / working
-        });
-        let tool_cap = [tool_cap, period.map(|room| room / working)].into_iter().flatten().min();
-        assert!(!even || tool_cap.is_some_and(|c| c <= self.free(false)));
-        tool_cap
+        })
     }
 
     /// Holds the tool cap under the period caps once per tool branch that
@@ -2917,6 +2924,7 @@ impl GraphRun {
         let workers = self.workers();
         assert_eq!(holds.len(), workers.len(), "one hold entry per branch");
         let tool_cap = self.tool_cap(&workers, period);
+        let run_cap = self.tool_run_cap(&workers);
         self.worked |= workers.iter().any(|w| *w);
         let live = slots(&self.branches);
         let ledger = LedgerId::of(io.agent().ledger());
@@ -2987,6 +2995,7 @@ impl GraphRun {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index)
                                 .with_max_usd_micros(tool_cap)
+                                .with_max_run_usd_micros(run_cap)
                                 .with_ledger(ledger, ledger_keys.clone())
                                 .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);

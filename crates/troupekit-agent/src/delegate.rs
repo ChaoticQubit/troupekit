@@ -383,7 +383,7 @@ impl AgentTool {
     }
 
     /// Runs or resumes member run `member` on `task` and `context` within
-    /// `ctx.max_usd_micros` and the caller's period limits. Returns the
+    /// `ctx.max_run_usd_micros()` and the caller's period limits. Returns the
     /// fenced reply with the member run's whole usage, not yet counted by
     /// the caller, and the caller keys the member already recorded it under
     /// when both write one ledger. What the member still owes under those
@@ -400,7 +400,7 @@ impl AgentTool {
         let none = Usage::default();
         let same_ledger = ctx.ledger == Some(LedgerId::of(self.io.ledger()));
         let limits = match member_caps(
-            self.settings.member_limits(ctx.max_usd_micros),
+            self.settings.member_limits(ctx.max_run_usd_micros()),
             ctx,
             same_ledger,
         ) {
@@ -422,7 +422,7 @@ impl AgentTool {
             },
         };
         assert!(
-            ctx.max_usd_micros
+            ctx.max_run_usd_micros()
                 .is_none_or(|max| run.limits().run.is_some_and(|r| r <= max)),
             "a member never spends past the caller's share"
         );
