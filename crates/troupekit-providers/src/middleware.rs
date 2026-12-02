@@ -319,7 +319,9 @@ fn spent_on(error: ProviderError, spent: Usage) -> FailedCall {
 ///
 /// A stream moves on only while no delta has reached the caller.
 /// `complete` and `stream` return the reply's own usage; the `*_billed`
-/// methods add every failed model's usage. See [`RetryModel`] for an
+/// methods add every failed model's usage. `extra_calls` counts a call to
+/// every model in the chain, each with its own extra calls, so a run
+/// reserves the worst case of all of them. See [`RetryModel`] for an
 /// example that chains both.
 pub struct FallbackModel {
     id: String,
@@ -421,11 +423,11 @@ impl Model for FallbackModel {
     }
 
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
-        self.models
-            .iter()
-            .map(|m| m.extra_calls(req))
-            .max()
-            .unwrap_or(0)
+        let calls = self.models.iter().fold(0u32, |sum, m| {
+            sum.saturating_add(m.extra_calls(req).saturating_add(1))
+        });
+        assert!(calls >= 1, "a fallback chain always holds a model");
+        calls - 1
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
