@@ -785,7 +785,7 @@ jobs:
 
   bindings-msrv:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -811,7 +811,7 @@ jobs:
 
   bindings-drift:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -867,7 +867,7 @@ jobs:
 
   kotlin-jvm:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -918,7 +918,7 @@ jobs:
 
   android-contract:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -962,7 +962,7 @@ jobs:
 
   swift:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && needs.changes.outputs.code != 'false' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -984,7 +984,7 @@ jobs:
   wheels:
     name: wheel ${{ matrix.name }}
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     strategy:
