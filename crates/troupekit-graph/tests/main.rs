@@ -7,5 +7,6 @@ mod patterns;
 mod pending;
 mod routing;
 mod run;
+mod settle;
 mod subflow;
 mod workflow;
