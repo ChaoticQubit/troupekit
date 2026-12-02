@@ -569,7 +569,7 @@ impl RoutedModel {
             }
             drop(io);
             if free {
-                let _ = shared.ledger.release(id).await;
+                release_hold(&shared, id).await;
             }
         });
         drop(held);
