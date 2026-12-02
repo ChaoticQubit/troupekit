@@ -134,22 +134,13 @@ impl Price {
         u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
     }
 
-    /// Worst-case cost of `usage` before the call is made: `cost_usd_micros`,
-    /// or, when the model prices cache writes, the whole prompt written to a
-    /// cold cache, as 5-minute or as 1-hour writes, if that costs more. Pre-flight budget checks use it so a
-    /// cache write never pushes the real bill past the estimate.
-    /// Output: the cost in millionths of a dollar.
+    /// Worst-case cost of `usage` before the call is made: the larger of
+    /// `cost_usd_micros` and the whole prompt written to a cold cache, as
+    /// 5-minute or as 1-hour writes. An unset write price bills writes at
+    /// twice the input, so the bound holds for every model. Pre-flight budget
+    /// checks use it so a cache write never pushes the bill past the estimate.
     pub fn worst_case_cost_usd_micros(&self, usage: &Usage) -> u64 {
         let plain = self.cost_usd_micros(usage);
-        let writes_priced = match self.long_context {
-            Some(lc) if usage.input_tokens > lc.above_input_tokens => {
-                lc.cache_write_usd_micros_per_mtok.is_some()
-            }
-            _ => self.cache_write_usd_micros_per_mtok.is_some(),
-        };
-        if !writes_priced {
-            return plain;
-        }
         let cold = |write_1h_tokens| {
             self.cost_usd_micros(&Usage {
                 cache_read_tokens: 0,
@@ -158,7 +149,9 @@ impl Price {
                 ..*usage
             })
         };
-        plain.max(cold(0)).max(cold(usage.input_tokens))
+        let worst = plain.max(cold(0)).max(cold(usage.input_tokens));
+        assert!(worst >= plain, "the bound never falls below the plain cost");
+        worst
     }
 
     /// The per-million-token rates that apply to a call with

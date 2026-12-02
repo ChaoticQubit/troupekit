@@ -131,7 +131,7 @@ impl UsageLedger for InMemoryLedger {
 /// tokens, one per request byte plus the provider overhead, `max_tokens`
 /// output tokens and every web search the hosted tools allow. It does not
 /// count the search results a hosted search adds to the input. The prompt
-/// is priced as a cold cache write when the model prices cache writes.
+/// is priced as a cold cache write.
 pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
     priced_with(req, price, 0)
 }
@@ -799,13 +799,19 @@ mod tests {
             ..PRICE
         };
         let r = req();
-        let prompt = estimate(&r, &PRICE) - 2_000;
+        let bytes = serde_json::to_string(&r.messages).unwrap().len() + 2;
+        let input = bytes as u64 + REQUEST_OVERHEAD_TOKENS;
         assert_eq!(
             estimate(&r, &cached),
-            prompt * 2 + 2_000,
+            input * 2 + 2_000,
             "a cold 1-hour write costs twice the input"
         );
-        assert!(estimate_calls(&r, &cached, 1) > estimate_calls(&r, &PRICE, 1));
+        assert_eq!(
+            estimate(&r, &PRICE),
+            input * 2 + 2_000,
+            "an unset write price bills a cold write at twice the input, so the bound does too"
+        );
+        assert_eq!(estimate_calls(&r, &cached, 1), estimate_calls(&r, &PRICE, 1));
     }
 
     fn req() -> CompletionRequest {
@@ -818,8 +824,8 @@ mod tests {
         let one = estimate(&r, &PRICE);
         assert_eq!(estimate_calls(&r, &PRICE, 0), one);
         let resend = (1000 + RESEND_NOTE_BYTES) as u64;
-        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + resend);
-        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + resend));
+        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + 2 * resend);
+        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + 2 * resend));
         assert_eq!(estimate_calls(&r, &Price::FREE, 3), 0);
     }
 
@@ -834,6 +840,7 @@ mod tests {
                 input_tokens: input,
                 output_tokens: 1000,
                 cost_usd_micros: 0,
+                cache_write_tokens: input,
                 ..Default::default()
             })
         );
@@ -858,7 +865,7 @@ mod tests {
         });
         let tools = serde_json::to_string(&r.tools).unwrap().len() as u64;
         assert!(estimate(&r, &priced) >= base + 30_000);
-        assert!(estimate(&r, &priced) <= base + 30_000 + tools);
+        assert!(estimate(&r, &priced) <= base + 30_000 + 2 * tools);
     }
 
     #[test]
@@ -885,7 +892,7 @@ mod tests {
         let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
         let schema_bytes = serde_json::to_string(&schema).unwrap().len() as u64;
         r.output_schema = Some(schema);
-        assert_eq!(estimate(&r, &PRICE), base + schema_bytes);
+        assert_eq!(estimate(&r, &PRICE), base + 2 * schema_bytes);
         let with_schema = estimate(&r, &PRICE);
         r.messages.push(
             Message::new(
