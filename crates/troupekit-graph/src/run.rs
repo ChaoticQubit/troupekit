@@ -1815,10 +1815,19 @@ impl GraphRun {
         let taken = std::mem::take(&mut self.owed_taken);
         if let Some(m) = marks.as_mut().filter(|m| m.step == self.steps + 1) {
             for slot in &taken {
-                let Some(Finished::Tool { owed, .. }) = m.done.get_mut(slot) else {
-                    unreachable!("a taken slot names a kept tool result of the next step");
+                let kind = match m.done.get_mut(slot) {
+                    None => continue,
+                    Some(Finished::Tool { owed, .. }) => {
+                        owed.clear();
+                        continue;
+                    }
+                    Some(Finished::Agent { .. }) => "agent",
+                    Some(Finished::Flow { .. }) => "flow",
                 };
-                owed.clear();
+                return Err(GraphError::Checkpoint(format!(
+                    "run {}: owed slot {slot:?} holds a kept {kind} result, not a tool result",
+                    self.run_id
+                )));
             }
         }
         let reserve = self.reserve.take();
@@ -1939,15 +1948,7 @@ impl GraphRun {
         io: &'a dyn GraphIo,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            let pending: Vec<(Slot, Vec<Owed>)> = self
-                .pending_kept_owed()
-                .map(|(slot, owed)| (slot.clone(), owed.clone()))
-                .collect();
-            for (slot, owed) in pending {
-                self.owed.extend(owed);
-                self.owed_taken.push(slot);
-            }
-            assert!(self.pending_kept_owed().next().is_none(), "every pending kept debt moved once");
+            self.take_pending_kept_owed();
             let mut tried = !self.owed.is_empty();
             self.settle_own_owed(io).await;
             for branch in &mut self.branches {
@@ -1971,6 +1972,21 @@ impl GraphRun {
         })
     }
 
+    /// Moves the refused spend of each pending kept tool result into `owed`
+    /// and names its slot in `owed_taken`, so the step that later applies
+    /// or drops that result never moves it again. Output: none.
+    fn take_pending_kept_owed(&mut self) {
+        let pending: Vec<(Slot, Vec<Owed>)> = self
+            .pending_kept_owed()
+            .map(|(slot, owed)| (slot.clone(), owed.clone()))
+            .collect();
+        for (slot, owed) in pending {
+            self.owed.extend(owed);
+            self.owed_taken.push(slot);
+        }
+        assert!(self.pending_kept_owed().next().is_none(), "every pending kept debt moved once");
+    }
+
     /// Records this run's own `owed` list, entry by entry, with
     /// `record_held` for an entry a hold covers, dropping each once its
     /// key took it; agent and child branches settle on their own. Stops at
@@ -1990,10 +2006,12 @@ impl GraphRun {
     }
 
     /// Removes and returns everything this run owes: its own refused tool
-    /// spend and what its agent and child flow branches owe at any depth,
+    /// spend, the refused spend of its pending kept tool results, and what
+    /// its agent and child flow branches owe at any depth,
     /// per key with its hold id, for a parent that drops this run. The run
     /// then owes nothing. Output: the entries.
     fn take_owed(&mut self) -> Vec<Owed> {
+        self.take_pending_kept_owed();
         let mut out = std::mem::take(&mut self.owed);
         for b in &mut self.branches {
             out.extend(take_branch_owed(&mut b.at));
