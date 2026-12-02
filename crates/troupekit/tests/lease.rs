@@ -35,13 +35,31 @@ struct Gate {
     run: Mutex<Option<RunId>>,
 }
 
-/// Lends a test tool to a kit graph step.
-struct Step(Arc<dyn troupekit::Tool>);
+/// Lends a test tool to a kit graph step fed by the graph's input, so
+/// its spec takes the one string argument `input`.
+struct Step {
+    tool: Arc<dyn troupekit::Tool>,
+    spec: troupekit::tools::ToolSpec,
+}
+
+impl Step {
+    fn new(tool: Arc<dyn troupekit::Tool>) -> Self {
+        let spec = troupekit::tools::ToolSpec {
+            schema: json!({
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+                "required": ["input"]
+            }),
+            ..tool.spec().clone()
+        };
+        Step { tool, spec }
+    }
+}
 
 #[async_trait]
 impl troupekit::Tool for Step {
     fn spec(&self) -> &troupekit::tools::ToolSpec {
-        self.0.spec()
+        &self.spec
     }
 
     async fn call(
@@ -49,7 +67,7 @@ impl troupekit::Tool for Step {
         args: serde_json::Value,
         ctx: &troupekit::ToolContext,
     ) -> Result<ToolOutput, troupekit::tools::ToolError> {
-        self.0.call(args, ctx).await
+        self.tool.call(args, ctx).await
     }
 }
 
@@ -96,7 +114,7 @@ impl Shared {
             }
         });
         Graph::new("lease")
-            .step("a", Step(step))
+            .step("a", Step::new(step))
             .checkpoints(Storage::custom_with_queue(self.store.clone(), queue))
             .lease_ms(LEASE_MS)
             .ledger(self.ledger.clone())
