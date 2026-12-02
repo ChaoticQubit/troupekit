@@ -760,13 +760,11 @@ impl AgentRun {
             .collect()
     }
 
-    /// Records each entry this run handed over in earlier calls with
-    /// `record_held` under its hold id, for a restored run before it steps
-    /// again. A caller that crashed before recording never ends the hold,
-    /// which keeps the call's whole room share and would pause this run;
-    /// `record_held` counts a key once per hold, so a caller that already
-    /// recorded, or records later, adds nothing. Stops at the first ledger
-    /// refusal and leaves the rest to the caller. Output: none.
+    /// Records each entry this run handed over earlier with `record_held`
+    /// under its hold id, so a restored run frees the room share a crashed
+    /// caller never ended. `record_held` counts a key once per hold, so a
+    /// caller recording before or after adds nothing. Stops at the first
+    /// ledger refusal, leaving the rest to the caller. Output: none.
     pub(crate) async fn record_handed(&self, io: &dyn AgentIo) {
         for (key, usage, id) in &self.handed_out {
             if let Err(e) = io.ledger().record_held(key, *usage, *id).await {

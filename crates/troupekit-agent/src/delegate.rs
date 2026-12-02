@@ -391,8 +391,7 @@ impl AgentTool {
     /// when both write one ledger. What the member still owes under those
     /// keys is handed over per key, so the caller records only that part. A
     /// resumed member takes the same limits, so a new period key or a
-    /// lowered cap binds it, and first records the debt it handed over in
-    /// earlier calls, so a hold its caller never ended cannot pause it.
+    /// lowered cap binds it, and records its earlier hand-overs first.
     async fn run_member(
         &self,
         member: RunId,
