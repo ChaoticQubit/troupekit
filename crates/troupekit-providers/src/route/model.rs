@@ -306,8 +306,10 @@ impl RoutedModelBuilder {
 /// even when every local one fails. Unlike `RetryModel` and
 /// `FallbackModel`, a plain `complete` or `stream` returns the billed sum:
 /// the reply's usage plus every failed try and target before it, the same
-/// usage `complete_billed` returns and the ledger records, since a target's
-/// reply already carries its retries. With `[fallback] on_error`,
+/// usage `complete_billed` returns, since a target's reply already carries
+/// its retries. The route's spend ledger records only the part spent on
+/// remote targets: a priced on-device reply counts in the billed sum but
+/// not against `cloud_usd_per_day`. With `[fallback] on_error`,
 /// `extra_calls` counts a call to every reachable target that is priced or
 /// prices its own replies, each with its own extra calls, so a run reserves
 /// every target a failure can move the call to.
