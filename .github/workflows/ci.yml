@@ -688,7 +688,7 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
