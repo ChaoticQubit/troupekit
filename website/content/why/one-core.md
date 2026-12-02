@@ -19,7 +19,7 @@ Since 0.4 an app can call troupekit from Swift and Kotlin, and a script from Pyt
 - [`troupekit-ffi`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-ffi/Cargo.toml), the UniFFI adapter for Swift and Kotlin;
 - [`troupekit-py`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-py/Cargo.toml), the PyO3 adapter for Python.
 
-Because there is one core, a fix or a new feature lands once, and the durable runs, spend limits and route policy behave the same from every language. The bindings are built from source; no SPM, Maven or PyPI package is published yet. Build them from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`.
+Because there is one core, a fix or a new feature lands once, and the durable runs and a persona's spend limits behave the same from every language. The route policy is Rust only: the bindings have no route API, so a Swift, Kotlin or Python app picks its model when it builds the agent, and plugs in an on-device model through `HostModel`. The bindings are built from source; no SPM, Maven or PyPI package is published yet. Build them from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`.
 
 ## What it does not do
 

@@ -131,14 +131,14 @@ fn v1_rows(path: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn v1_file_migrates_to_v2_and_keeps_rows() {
+async fn v1_file_migrates_to_v3_and_keeps_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.db");
     write_v1_file(&path);
     let before = v1_rows(&path);
     assert_eq!(before.len(), 6);
     drop(SqliteStore::open(&path).await.unwrap());
-    assert_eq!(pragma_i64(&path, "user_version"), 2);
+    assert_eq!(pragma_i64(&path, "user_version"), 3);
     assert_eq!(v1_rows(&path), before);
     let tables = table_names(&path);
     for table in [
@@ -219,7 +219,7 @@ async fn file_reopens_at_the_same_version() {
     let tables = table_names(&path);
     drop(SqliteStore::open(&path).await.unwrap());
     assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     assert_eq!(table_names(&path), tables);
     assert_eq!(
         tables,
@@ -239,6 +239,8 @@ async fn file_reopens_at_the_same_version() {
             "lease_token",
             "memory_entry",
             "sqlite_sequence",
+            "usage_hold",
+            "usage_hold_key",
             "usage_total",
             "vector_index"
         ]

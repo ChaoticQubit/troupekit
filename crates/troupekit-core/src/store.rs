@@ -174,11 +174,62 @@ pub trait JobQueue: Send + Sync {
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
 }
 
+/// What `UsageLedger::hold` did with an amount.
+/// `Held` names the hold to release; `Crossed` gives the index of the
+/// first cap the amount would cross; `Unsupported` means the ledger keeps
+/// no holds, so the caller has to hold the amount itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Held(u64),
+    Crossed(usize),
+    Unsupported,
+}
+
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
-/// of a US dollar spent so far; `record` adds one call's usage.
+/// of a US dollar spent so far; `record` adds one call's usage. A ledger
+/// shared by several processes overrides `hold`, `held` and `release`, so
+/// a call's worst case is held where every process sees it.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
+
+    /// Checks `amount`, above zero, against each `(key, max)` cap: the
+    /// period total plus the live holds on the key plus `amount` must not
+    /// pass `max`. When every cap fits, holds `amount` once under each
+    /// distinct key, in the same step. Default: `Hold::Unsupported`.
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        let _ = (caps, amount);
+        Ok(Hold::Unsupported)
+    }
+
+    /// The sum of the live holds on `key`, in millionths of a US dollar.
+    /// Default 0, for a ledger that keeps no holds.
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        let _ = key;
+        Ok(0)
+    }
+
+    /// Ends the hold `id` that `hold` returned, so it no longer counts
+    /// against any cap. A ledger that implements `record_held` keeps what
+    /// the hold already recorded, so a later `record_held` for a key the
+    /// hold recorded still does nothing. An unknown or expired id is a
+    /// no-op. Default: a no-op.
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// Records `usage` under `key` for the call hold `hold` covers, at
+    /// most once: in one write it adds the usage and ends the hold on
+    /// `key`, and does nothing when the hold, live, expired or released,
+    /// no longer holds `key`, so a record repeated after a cancelled
+    /// settle or a restored checkpoint never counts twice. A hold the
+    /// ledger no longer knows records as `record` does.
+    /// Default: `record`, for a ledger that keeps no holds.
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let _ = hold;
+        self.record(key, usage).await
+    }
 }

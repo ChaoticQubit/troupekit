@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["job-queue", "workflow", "serverless", "llm", "agents"]
 categories = ["asynchronous"]
@@ -12,10 +13,10 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.0", default-features = false }
-troupekit-graph = { path = "../troupekit-graph", version = "0.4.0", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.1", default-features = false }
+troupekit-graph = { path = "../troupekit-graph", version = "0.4.1", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
