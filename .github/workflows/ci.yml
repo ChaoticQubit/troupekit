@@ -582,6 +582,10 @@ jobs:
         if: env.CODE != 'false'
         shell: bash
         run: cargo xtask no-warnings cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
+      - name: keyed store rows
+        if: env.CODE != 'false' && matrix.feature == 'sqlcipher'
+        shell: bash
+        run: cargo xtask no-warnings cargo test -p troupekit-ffi-core --no-default-features --features sqlcipher --locked --test main store_key
 
   cipher-build:
     name: cipher-build ${{ matrix.target }}
