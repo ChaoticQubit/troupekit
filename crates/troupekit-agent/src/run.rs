@@ -1323,8 +1323,11 @@ impl AgentRun {
     /// Dropping this future during a model, tool, embed or judge call loses
     /// that call's spend from the run cap. Dropping it while it settles can
     /// record an owed entry again on a ledger that does not override
-    /// `record_once`. Use the kit runners (builders, bindings, host) for
-    /// cancel-safe spend.
+    /// `record_once`. The kit builders and the bindings run each step on a
+    /// task the kit never aborts, so dropping their futures only stops the
+    /// run after the step in flight. The host's `Runner::process`,
+    /// `Runner::tick` and `Runner::work` step inline: dropping their
+    /// futures is the same as dropping this one.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
