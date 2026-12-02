@@ -1,4 +1,4 @@
-use super::{input_state, start, BuiltGraph, Graph, GraphReport};
+use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
     detached, Cancel, Progress, Queue, RunStream, StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW,
 };
@@ -72,10 +72,11 @@ impl BuiltGraph {
             .now_ms()
             .saturating_add(budget_ms);
         let store = self.durable("resume_for")?;
+        let busy = self.busy(run_id)?;
         let run = self.load(run_id).await?;
         let graph = self.clone();
         detached(run_id, move |stop| async move {
-            graph.window(run, store, deadline_ms, &stop).await
+            graph.window(run, store, deadline_ms, &stop, busy).await
         })
         .await
     }
@@ -83,17 +84,19 @@ impl BuiltGraph {
     /// Steps `run` until it ends, the io clock reaches `deadline_ms`,
     /// `MAX_STEPS_PER_WINDOW` steps ran or `cancel` is set after a step,
     /// saving after each step. Input: the restored run, its store, the
-    /// deadline and the stop flag. Output: the progress or the error.
+    /// deadline, the stop flag and the guard taken before the run was
+    /// loaded. Output: the progress or the error.
     async fn window(
         &self,
         mut run: GraphRun,
         store: Arc<dyn CheckpointStore>,
         deadline_ms: i64,
         cancel: &Cancel,
+        busy: Busy,
     ) -> Result<Progress, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
-        let _busy = self.busy(run_id).map_err(|e| KitError::in_run(run_id, e))?;
+        assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
         let clock = inner.io.base.agent.clock();
         let settled = !matches!(
             run.status(),
@@ -191,11 +194,12 @@ impl BuiltGraph {
         )
         .await?;
         let run_id = run.run_id();
+        let busy = self.busy(run_id)?;
         self.keep(&run).await?;
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { graph.finish(&io, &mut run, &stop).await };
+        let task = async move { graph.finish(&io, &mut run, &stop, busy).await };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
