@@ -1400,3 +1400,289 @@ async fn kept_agent_write_survives_a_load_time_tighten() {
     assert_eq!(state["x"], json!("written"));
     assert_eq!(model.calls(), calls, "the reload pays no model call again");
 }
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: troupekit_core::event::Usage) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+const OWING_FAN: &str = "name = 'owing'\nstart = 's'\n[state]\nseed = 'string'\nmore = 'string'\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'g'\nkind = 'agent'\npersona = 'writer'\nreads = ['seed']\nwrites = 'x'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'more'\n[[nodes]]\nid = 'bn'\nkind = 'tool'\ntool = 'a'\nwrites = 'y'\n[[nodes]]\nid = 'dn'\nkind = 'tool'\ntool = 'b'\nwrites = 'z'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'g'\n[[edges]]\nfrom = 's'\nto = 'p'\n[[edges]]\nfrom = 'p'\nto = 'bn'\n[[edges]]\nfrom = 'p'\nto = 'dn'\n[[edges]]\nfrom = 'g'\nto = 'j'\n[[edges]]\nfrom = 'bn'\nto = 'j'\n[[edges]]\nfrom = 'dn'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// A stopped run whose agent still owes, picked up on a down ledger,
+/// takes a settle-only step: that step keeps the kept result of the step
+/// it stopped in, so the host's save does not drop it and the retry
+/// applies it instead of running its tool again.
+#[tokio::test]
+async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("a", |_| ToolOutput::text("a1")))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "writer.toml".to_string(),
+            "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n".to_string(),
+        )],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/owing.toml", OWING_FAN).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io).await.unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+    store.save(run.checkpoint()).await.unwrap();
+    ledger.down.store(true, Ordering::SeqCst);
+    assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(run.steps(), 2);
+    assert!(run.owes(), "the agent's cost is refused");
+    gates.open("a");
+    let bn_kept = || store.writes.lock().unwrap().iter().any(|((r, step, _), w)| *r == id && *step == 3 && w.node() == "bn");
+    let kept = async {
+        while !bn_kept() {
+            tokio::task::yield_now().await;
+        }
+    };
+    bounded("bn's kept write", || format!("a finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while dn waits: {out:?}"),
+            () = kept => {}
+        }
+    })
+    .await;
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.stop(Stop::Cancelled).unwrap();
+    let mut run = restart(&store, &run).await;
+    assert!(run.owes());
+    assert!(matches!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Failed(_)));
+    assert!(run.owes(), "the ledger is still down");
+    store.save(run.checkpoint()).await.unwrap();
+    store.drop_branch_writes(id, run.kept_writes_from()).await.unwrap();
+    assert!(bn_kept(), "the settle-only step keeps bn's result");
+    ledger.down.store(false, Ordering::SeqCst);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.retry(None).unwrap();
+    let mut run = restart(&store, &run).await;
+    gates.open("b");
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 1, "bn's kept result is applied, not re-run");
+    assert_eq!(state["y"], json!("a1"));
+    assert!(!run.owes());
+}
+
+struct Nested {
+    inner: SimpleGraphIo,
+}
+
+#[async_trait]
+impl troupekit_graph::GraphIo for Nested {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.inner.agent()
+    }
+
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.inner.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.inner.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, GraphError> {
+        let text = match name {
+            "kid" => KID_NESTS,
+            "grandkid" => GRANDKID,
+            _ => panic!("no flow `{name}`"),
+        };
+        troupekit_graph::Flow::parse(&format!("test/{name}.toml"), text)
+            .map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+const KID_NESTS: &str = "name = 'kid'\nstart = 'p'\n[state]\nseed = 'string?'\nmore = 'string?'\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'gk'\nkind = 'flow'\nflow = 'grandkid'\nreturns = 'out'\nwrites = 'out'\n[[nodes]]\nid = 'q'\nkind = 'tool'\ntool = 's'\nwrites = 'more'\n[[nodes]]\nid = 'kb'\nkind = 'tool'\ntool = 'b'\nwrites = 'other'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'p'\nto = 'gk'\n[[edges]]\nfrom = 'p'\nto = 'q'\n[[edges]]\nfrom = 'q'\nto = 'kb'\n[[edges]]\nfrom = 'gk'\nto = 'j'\n[[edges]]\nfrom = 'kb'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+const GRANDKID: &str = "name = 'grandkid'\nstart = 'ga'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'ga'\nkind = 'agent'\npersona = 'judged'\nprompt = 'Write.'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'ga'\nto = 'e'\n";
+
+/// Dropping the kept results of a step cut two subflows deep counts the
+/// grandchild's dropped judge call once: the grandchild's own dropped
+/// result is counted before the child's kept copy of the grandchild, so
+/// the child counts only what the grandchild does not already hold.
+#[tokio::test]
+async fn dropped_kept_results_two_subflows_deep_count_each_call_once() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("{\"score\": 9}", 10)));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("s", |_| ToolOutput::text("seeded")))
+        .unwrap();
+    tools
+        .register(gates.tool("b", |_| ToolOutput::text("b")))
+        .unwrap();
+    let agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [(
+            "judged.toml".to_string(),
+            "name = 'judged'\ndisplay_name = 'J'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\nevals = [\"judge('Short', 5)\"]\n".to_string(),
+        )],
+    ))]);
+    let io = Nested {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+    };
+    let flow = troupekit_graph::Flow::parse("test/line.toml", SUB_LINE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    gates.open("s");
+    for _ in 0..6 {
+        let out = run.step_durable(&io, &store).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(out, GraphOutcome::Continue);
+        if gates.calls("s").len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(gates.calls("s").len(), 3, "the parent seed and the child's p and q ran");
+    assert_eq!(model.calls(), 1, "the grandchild's agent answered");
+    let gk_kept = || store.writes.lock().unwrap().values().any(|w| w.node() == "gk");
+    bounded("the grandchild's kept result", || format!("finished: {:?}", gates.finished()), async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(&io, &store) => panic!("the step must not finish while kb waits: {out:?}"),
+            () = async {
+                while !gk_kept() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await;
+    drop(run);
+    assert_eq!(model.calls(), 2, "the judge call ran in the cut step");
+    let before = GraphRun::restore(&store, id).await.unwrap().usage();
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert!(dropped.contains(&"f/gk".to_string()), "{dropped:?}");
+    assert_eq!(
+        run.usage().input_tokens,
+        before.input_tokens + 10,
+        "the dropped judge call counts once"
+    );
+}
+
+/// An agent made in the step that crashed keeps its id across a budget
+/// raise between the restore and the next step, which moves the step on:
+/// the kept write still matches and no model call is paid again.
+#[tokio::test]
+async fn agent_made_in_the_crashed_step_survives_a_budget_raise_before_the_re_run() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let workflow = Workflow::parse("test/solo.toml", AGENT_START).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let id = run.run_id();
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 1, 0), "the agent's finished write is kept");
+    let calls = model.calls();
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.raise_budget(Limits::default()).unwrap();
+    let mut run = restart(&store, &run).await;
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert_eq!(model.calls(), calls, "the restore pays no model call again");
+}
+
+fn run_ids(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                match x.as_str() {
+                    Some(id) if k == "run_id" => out.push(id.to_string()),
+                    _ => run_ids(x, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| run_ids(x, out)),
+        _ => {}
+    }
+}
+
+/// After `restore_dropping_kept` the re-run agent gets a new id, never the
+/// id of the agent whose kept result was dropped.
+#[tokio::test]
+async fn a_re_run_after_dropping_kept_makes_a_new_agent_id() {
+    let model = model();
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model.clone());
+    let workflow = Workflow::parse("test/solo.toml", AGENT_START).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let id = run.run_id();
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 1, 0), "the agent's finished write is kept");
+    drop(run);
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["a".to_string()]);
+    let mut run = restart(&store, &run).await;
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(store.has(id, 2, 0), "the re-run agent's write is kept");
+    let mut first = Vec::new();
+    run_ids(store.take(id, 1, 0).write(), &mut first);
+    let mut again = Vec::new();
+    run_ids(store.take(id, 2, 0).write(), &mut again);
+    let graph = id.to_string();
+    first.retain(|r| *r != graph);
+    again.retain(|r| *r != graph);
+    assert!(!first.is_empty() && !again.is_empty(), "{first:?} {again:?}");
+    assert!(
+        first.iter().all(|r| !again.contains(r)),
+        "the re-run agent reuses the dropped agent's id: {first:?} {again:?}"
+    );
+}

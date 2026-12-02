@@ -329,6 +329,7 @@ impl Graph {
                 laws,
                 tasks: pattern.is_some_and(|p| p.tasks),
                 trace: traced,
+                busy: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             }),
         })
     }
@@ -972,9 +973,42 @@ struct Inner {
     laws: Laws,
     tasks: bool,
     trace: Option<crate::trace::Traced>,
+    busy: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
+}
+
+/// Holds run `run_id` as stepped or edited by one call of this graph in
+/// this process; dropping it lets the next call take the run.
+pub(crate) struct Busy {
+    inner: Arc<Inner>,
+    run_id: RunId,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
+        let held = busy.remove(&self.run_id);
+        assert!(held, "a busy run is in the set until its guard drops");
+    }
 }
 
 impl BuiltGraph {
+    /// Takes run `run_id` for one step loop or edit in this process, so an
+    /// edit never saves over a step in flight and drops its kept branch
+    /// writes. Output: the guard, or `Config` while another call holds it.
+    pub(crate) fn busy(&self, run_id: RunId) -> Result<Busy, KitError> {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
+        if !busy.insert(run_id) {
+            return Err(KitError::config(
+                &self.inner.owner,
+                format!("run {run_id} is in flight in this process; wait for it or cancel it first"),
+            ));
+        }
+        Ok(Busy {
+            inner: self.inner.clone(),
+            run_id,
+        })
+    }
+
     /// Returns the trace file this graph writes, one root span per run.
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
@@ -1076,9 +1110,11 @@ impl BuiltGraph {
         node: &str,
         value: Value,
     ) -> Result<Value, KitError> {
+        let busy = self.busy(run_id)?;
         let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
         self.keep(&run).await?;
+        drop(busy);
         let graph = self.clone();
         let report = detached(run_id, move |stop| async move {
             let mut run = run;
@@ -1152,6 +1188,7 @@ impl BuiltGraph {
         let inner = &self.inner;
         let run_id = run.run_id();
         let in_run = |e: KitError| KitError::in_run(run_id, e);
+        let _busy = self.busy(run_id).map_err(in_run)?;
         if inner
             .store
             .latest(run_id)

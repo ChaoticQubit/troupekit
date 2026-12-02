@@ -283,11 +283,13 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
 }
 
 /// Returns the run id of the agent run that run `parent` makes at agent
-/// node `node` in step `step` with agent count `nth`. A restore makes the
-/// same id again, so a kept write of that agent still matches it, and a
-/// step that `restore_dropping_kept` moves on makes a new one.
-fn agent_id(parent: RunId, node: &str, step: u64, nth: u64) -> RunId {
-    RunId::derived(parent, &format!("{node}:agent:{step}:{nth}"))
+/// node `node` with agent count `nth`. The id does not depend on the step,
+/// so a restore makes the same id again even after an edit, a budget
+/// raise or a stop moved the step on, and a kept write of that agent still
+/// matches it; `restore_dropping_kept` skips the count ahead, so the re-run
+/// makes a new one.
+fn agent_id(parent: RunId, node: &str, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:agent:{nth}"))
 }
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
@@ -871,13 +873,16 @@ impl GraphRun {
         self.owed_tries
     }
 
-    /// Returns true while an agent node holds a call cost the ledger has
-    /// not taken: the next `step` records it first, even on a failed run,
-    /// so a host keeps the job queued until it does.
+    /// Returns true while an agent node, at any depth of child flows,
+    /// holds a call cost the ledger has not taken: the next `step` records
+    /// it first, even on a failed run, so a host keeps the job queued until
+    /// it does.
     pub fn owes(&self) -> bool {
-        self.branches
-            .iter()
-            .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
+        self.branches.iter().any(|b| match &b.at {
+            At::Agent { run, .. } => run.owes(),
+            At::Flow { run } => run.owes(),
+            _ => false,
+        })
     }
 
     /// Returns the step number: how many durable changes the run has had.
@@ -1581,6 +1586,10 @@ impl GraphRun {
                 .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many child runs")))?;
             run.gone = std::mem::take(&mut run.made);
         }
+        run.agents = run
+            .agents
+            .checked_add(CHILD_STRIDE)
+            .ok_or_else(|| GraphError::Checkpoint(format!("run {run_id} made too many agent runs")))?;
         let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
@@ -1633,15 +1642,18 @@ impl GraphRun {
     /// it took on by one step, so `child_writes` drops them after the save
     /// and no restore reads them again. A moved child that makes child runs
     /// of its own skips its child ids ahead, as the parent does, so the
-    /// re-run never reads rows of a grandchild the cut step began. Returns
-    /// the dropped nodes as `parent node/child node` paths, or the error
-    /// when a child has made too many child runs.
+    /// re-run never reads rows of a grandchild the cut step began. A child's
+    /// own children are dropped first, so the child's kept copy of a
+    /// grandchild counts only the usage that grandchild does not hold yet.
+    /// Returns the dropped nodes as `parent node/child node` paths, or the
+    /// error when a child has made too many child runs.
     fn drop_child_marks(&mut self) -> Result<Vec<String>, GraphError> {
         let mut out = Vec::new();
         for b in &mut self.branches {
             let At::Flow { run: child } = &mut b.at else {
                 continue;
             };
+            let nested = child.drop_child_marks()?;
             let mut dropped = Vec::new();
             if let Some(m) = child.marks.take() {
                 let next = child.steps + 1;
@@ -1661,6 +1673,11 @@ impl GraphRun {
                         .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many child runs")))?;
                     child.gone = std::mem::take(&mut child.made);
                 }
+                let id = child.run_id;
+                child.agents = child
+                    .agents
+                    .checked_add(CHILD_STRIDE)
+                    .ok_or_else(|| GraphError::Checkpoint(format!("run {id} made too many agent runs")))?;
                 if let Some(r) = child.reserve.as_mut().filter(|r| r.step == next) {
                     r.step += 1;
                 }
@@ -1668,7 +1685,7 @@ impl GraphRun {
                 child.steps = next;
                 assert!(child.kept_writes_from() > next, "no dropped child write is read again");
             }
-            dropped.extend(child.drop_child_marks()?);
+            dropped.extend(nested);
             out.extend(dropped.into_iter().map(|n| format!("{}/{n}", b.node)));
         }
         Ok(out)
@@ -1706,6 +1723,7 @@ impl GraphRun {
     ) -> Result<GraphOutcome, GraphError> {
         let finished = !matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         if finished && self.settle_owed(io).await {
+            self.carry_recovered();
             self.steps += 1;
         }
         match &self.status {
@@ -1820,27 +1838,36 @@ impl GraphRun {
         }
     }
 
-    /// Records what the agent nodes of a finished run still owe, so a
-    /// resumed run that failed or waits charges every call it made.
-    /// Output: true when a node owed a cost, so the caller saves the run
-    /// even when only some keys took it; a ledger that still fails keeps
-    /// the rest owed for the next resume.
-    async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
-        let mut tried = false;
-        for branch in &mut self.branches {
-            if let At::Agent { run, .. } = &mut branch.at {
-                if run.owes() {
-                    let _still_owed = run.settle_owed(io.agent()).await;
-                    tried = true;
+    /// Records what the agent nodes of a finished run still owe, at any
+    /// depth of child flows, so a resumed run that failed or waits charges
+    /// every call it made. Output: true when a node owed a cost, so the
+    /// caller saves the run even when only some keys took it; a ledger that
+    /// still fails keeps the rest owed for the next resume.
+    fn settle_owed<'a>(
+        &'a mut self,
+        io: &'a dyn GraphIo,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let mut tried = false;
+            for branch in &mut self.branches {
+                match &mut branch.at {
+                    At::Agent { run, .. } if run.owes() => {
+                        let _still_owed = run.settle_owed(io.agent()).await;
+                        tried = true;
+                    }
+                    At::Flow { run } if run.owes() => {
+                        tried |= run.settle_owed(io).await;
+                    }
+                    _ => {}
                 }
             }
-        }
-        self.owed_tries = if self.owes() {
-            self.owed_tries.saturating_add(1)
-        } else {
-            0
-        };
-        tried
+            self.owed_tries = if self.owes() {
+                self.owed_tries.saturating_add(1)
+            } else {
+                0
+            };
+            tried
+        })
     }
 
     fn queue(&mut self) {
@@ -2953,12 +2980,7 @@ impl GraphRun {
                             }
                         }
                         .map_err(|e| fail(e.to_string()))?
-                        .with_run_id(agent_id(
-                            self.run_id,
-                            &node.id,
-                            self.steps,
-                            self.agents,
-                        ));
+                        .with_run_id(agent_id(self.run_id, &node.id, self.agents));
                         self.agents = self
                             .agents
                             .checked_add(1)
@@ -3297,8 +3319,9 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// How far `restore_dropping_kept` moves the child count, so every child
-/// id the next step makes is new: far more children than one step makes.
+/// How far `restore_dropping_kept` moves the child and agent counts, so
+/// every child and agent id the next step makes is new: far more than one
+/// step makes.
 const CHILD_STRIDE: u64 = 1 << 32;
 
 /// The `below` bound that drops every kept write of a run: `i64::MAX`,
