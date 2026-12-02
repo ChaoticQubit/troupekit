@@ -4691,8 +4691,8 @@ async fn call_tool(
     due.extend(
         handed
             .iter()
-            .filter(|(k, _, _)| ctx.ledger_keys.contains(k))
-            .cloned(),
+            .filter(|e| ctx.ledger_keys.contains(&e.key))
+            .map(|e| (e.key.clone(), e.usage, e.hold)),
     );
     let mut refused: Vec<Owed> = Vec::new();
     for (n, (k, usage, hold)) in due.into_iter().enumerate() {

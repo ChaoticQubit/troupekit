@@ -733,7 +733,9 @@ fn handing_member(input: String) -> troupekit::ToolOutput {
     troupekit::ToolOutput::text(input)
         .with_usage(spent)
         .with_recorded_keys(vec!["user-1".into()])
-        .with_owed(vec![("user-1".into(), spent, None)])
+        .with_owed(vec![troupekit_tools::OwedEntry::new(
+            "user-1", spent, None, None,
+        )])
 }
 
 fn user_cap() -> troupekit_agent::Limits {

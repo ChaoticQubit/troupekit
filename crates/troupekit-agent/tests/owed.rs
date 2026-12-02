@@ -12,7 +12,9 @@ use troupekit_core::event::Usage;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::UsageLedger;
 use troupekit_core::tool::ToolSpec;
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry};
+use troupekit_tools::{
+    typed_tool, OwedEntry, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry,
+};
 
 /// A ledger whose record number `fail_at`, counted from 1, fails once
 /// with a store error; every other record reaches the in-memory totals.
@@ -209,7 +211,7 @@ async fn a_stored_member_is_saved_without_the_debt_it_hands_over() {
         .unwrap();
     assert_eq!(out.recorded_keys, ["goal:1"]);
     assert_eq!(
-        out.owed,
+        owed_tuples(&out),
         [("goal:1".to_string(), out.usage, None)],
         "the stored member kept the debt instead of handing it over"
     );
@@ -472,7 +474,10 @@ async fn a_live_member_hands_its_kept_hold_over_with_its_debt() {
     let out = r.call(&["goal:1", "user:1"]).await;
     r.member = member_of(&out);
     assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
-    assert_eq!(out.owed, [("user:1".to_string(), out.usage, Some(1))]);
+    assert_eq!(
+        owed_tuples(&out),
+        [("user:1".to_string(), out.usage, Some(1))]
+    );
     assert!(
         r.ledger.released().is_empty(),
         "the member released the hold it handed over"
@@ -507,7 +512,10 @@ async fn a_restored_member_records_what_it_handed_before_it_steps() {
     r.ledger.refused.lock().unwrap().push("user:1".into());
     let first = r.call(&["goal:1", "user:1"]).await;
     r.member = member_of(&first);
-    assert_eq!(first.owed, [("user:1".to_string(), first.usage, Some(1))]);
+    assert_eq!(
+        owed_tuples(&first),
+        [("user:1".to_string(), first.usage, Some(1))]
+    );
     let share = r.ledger.held("user:1").await.unwrap();
     assert!(share > 0, "the handed debt lost its hold");
     assert_eq!(r.ledger.cost("user:1"), 0);
@@ -528,7 +536,7 @@ async fn a_restored_member_records_what_it_handed_before_it_steps() {
         "a recorded entry was handed again: {:?}",
         again.owed
     );
-    for (key, usage, id) in &first.owed {
+    for (key, usage, id) in &owed_tuples(&first) {
         r.ledger
             .record_held(key, *usage, id.unwrap())
             .await
@@ -553,7 +561,10 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
     r.ledger.refused.lock().unwrap().push("goal:1".into());
     let out = r.call(&["user:1"]).await;
     r.member = member_of(&out);
-    assert_eq!(out.owed, [("user:1".to_string(), out.usage, Some(1))]);
+    assert_eq!(
+        owed_tuples(&out),
+        [("user:1".to_string(), out.usage, Some(1))]
+    );
     assert!(
         r.ledger.released().is_empty(),
         "hold 1 ended while goal:1 owes under it"
@@ -572,7 +583,7 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
         "the restored member did not record the user:1 it handed before"
     );
     assert_eq!(
-        out.owed,
+        owed_tuples(&out),
         [("goal:1".to_string(), out.usage, Some(1))],
         "the second call hands goal:1 and never again the user:1 it recorded"
     );
@@ -595,7 +606,7 @@ async fn a_restored_member_hands_the_store_hold_over_with_its_debt() {
     let out = r.call(&["goal:1", "user:1"]).await;
     assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
     assert_eq!(out.owed.len(), 2, "the member hands over both keys");
-    assert!(out.owed.iter().all(|(_, _, h)| *h == Some(1)));
+    assert!(owed_tuples(&out).iter().all(|(_, _, h)| *h == Some(1)));
     assert!(
         r.ledger.released().is_empty(),
         "the member released the hold it handed over"
@@ -716,7 +727,7 @@ async fn a_caller_settle_retried_after_the_write_counts_a_handed_debt_once() {
                     Ok(ToolOutput::text("ok")
                         .with_usage(owed)
                         .with_recorded_keys(vec!["goal:1".into()])
-                        .with_owed(vec![("goal:1".into(), owed, Some(id))]))
+                        .with_owed(vec![OwedEntry::new("goal:1", owed, Some(id), None)]))
                 }
             },
         )))
@@ -1306,7 +1317,8 @@ async fn a_member_restored_past_the_hold_retention_never_records_its_handed_debt
         );
     let call = || troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx);
     let first = call().await.unwrap();
-    let [(key, usage, Some(hold))] = first.owed.as_slice() else {
+    let handed = owed_tuples(&first);
+    let [(key, usage, Some(hold))] = handed.as_slice() else {
         panic!("the member hands one entry with its hold: {:?}", first.owed);
     };
     let spend = usage.cost_usd_micros;
@@ -1329,7 +1341,7 @@ async fn a_member_restored_past_the_hold_retention_never_records_its_handed_debt
         .unwrap();
     for _ in 0..2 {
         let out = tracer.in_scope(call()).await.unwrap();
-        for (k, u, h) in &out.owed {
+        for (k, u, h) in &owed_tuples(&out) {
             ledger.record_held(k, *u, h.unwrap()).await.unwrap();
         }
     }
@@ -1419,7 +1431,8 @@ async fn a_member_on_a_ledger_without_held_once_leaves_its_handed_debt_to_the_ca
         );
     let call = || troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx);
     let first = call().await.unwrap();
-    let [(key, usage, Some(hold))] = first.owed.as_slice() else {
+    let handed = owed_tuples(&first);
+    let [(key, usage, Some(hold))] = handed.as_slice() else {
         panic!("the member hands one entry with its hold: {:?}", first.owed);
     };
     assert!(
@@ -1493,7 +1506,8 @@ async fn a_debt_handed_days_after_its_spend_ages_from_the_spend() {
     let first = troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx(&["user:1"]))
         .await
         .unwrap();
-    let [(key, usage, Some(hold))] = first.owed.as_slice() else {
+    let handed = owed_tuples(&first);
+    let [(key, usage, Some(hold))] = handed.as_slice() else {
         panic!("the member hands one entry with its hold: {:?}", first.owed);
     };
     let spend = usage.cost_usd_micros;
@@ -1518,7 +1532,7 @@ async fn a_debt_handed_days_after_its_spend_ages_from_the_spend() {
         let shared = ctx(&["user:1"]);
         let call = troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &shared);
         let out = tracer.in_scope(call).await.unwrap();
-        for (k, u, h) in &out.owed {
+        for (k, u, h) in &owed_tuples(&out) {
             ledger.record_held(k, *u, h.unwrap()).await.unwrap();
         }
     }
@@ -1540,5 +1554,189 @@ async fn a_debt_handed_days_after_its_spend_ages_from_the_spend() {
         "the stale entry is reported once: {reports:?}"
     );
     assert_eq!(reports[0]["fields"]["hold"], *hold);
+    assert!(reports[0]["fields"]["age_ms"].as_i64().unwrap() >= 30 * DAY_MS);
+}
+
+/// The owed entries of `out` as key, usage and hold id, for asserts that
+/// do not check spend times. Output: the entries in order.
+fn owed_tuples(out: &ToolOutput) -> Vec<(String, Usage, Option<u64>)> {
+    out.owed
+        .iter()
+        .map(|e| (e.key.clone(), e.usage, e.hold))
+        .collect()
+}
+
+/// A member tool in C's registry that, on its first call, copies C's saved
+/// checkpoint from before the tool step and then refuses `user:1`, so the
+/// member's record and C's settle after it are refused. Never holds room.
+struct LosesStep {
+    member: Arc<dyn Tool>,
+    c_store: Arc<Saves>,
+    ledger: Arc<RefusingSqlite>,
+    before: std::sync::Mutex<Option<troupekit_core::store::Checkpoint>>,
+}
+
+#[async_trait]
+impl Tool for LosesStep {
+    fn spec(&self) -> &ToolSpec {
+        self.member.spec()
+    }
+
+    async fn call(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        {
+            let mut before = self.before.lock().unwrap();
+            if before.is_none() {
+                let saved = self.c_store.latest.lock().unwrap();
+                assert_eq!(saved.len(), 1, "only C saves to its store");
+                *before = saved.values().next().cloned();
+            }
+        }
+        self.ledger.refused.lock().unwrap().push("user:1".into());
+        self.member.call(args, ctx).await
+    }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
+}
+
+/// Residual-1 nested, P to C to M on SQLite, one fake clock. M spends at
+/// t0 while `user:1` is refused and hands the debt to C, which loses that
+/// step. Two days later C reruns it: M hands the debt again, C hands it
+/// to P, and P records it. Past the hold's retention and a sweep, two
+/// restores of C drop the entry by M's spend time and never count it again.
+#[tokio::test]
+async fn a_debt_handed_through_two_members_days_late_ages_from_the_spend() {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_700_000_000_000));
+    let ledger = Arc::new(RefusingSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db"))
+            .clock(clock.clone())
+            .hold_ms(60_000)
+            .open()
+            .await
+            .unwrap(),
+        refused: std::sync::Mutex::new(Vec::new()),
+    });
+    let m_model = FakeModel::new(vec![text("member answer")]);
+    let mut m_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", m_model, PRICE);
+    m_io.ledger = ledger.clone();
+    m_io.clock = clock.clone();
+    let member = AgentTool::new(
+        "inner",
+        "Asks the inner helper.",
+        helper(),
+        Arc::new(m_io),
+        DelegateSettings::default().with_store(Arc::new(Saves::default())),
+    )
+    .unwrap();
+    let c_store = Arc::new(Saves::default());
+    let loses = Arc::new(LosesStep {
+        member: Arc::new(member),
+        c_store: c_store.clone(),
+        ledger: ledger.clone(),
+        before: std::sync::Mutex::new(None),
+    });
+    let mut c_tools = ToolRegistry::new();
+    c_tools.register(loses.clone()).unwrap();
+    let c_model = FakeModel::new(vec![calls(&[("m1", "inner")]), text("middle answer")]);
+    let mut c_io = SimpleIo::new(c_tools).with_model("fake/m", c_model, PRICE);
+    c_io.ledger = ledger.clone();
+    c_io.clock = clock.clone();
+    let c_persona = Persona::parse(
+        "test/middle.toml",
+        "name = 'middle'\ndisplay_name = 'middle'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+         instructions = 'Answer it.'\nmodel = 'fake/m'\ntools = ['inner']\n",
+    )
+    .unwrap();
+    let middle = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        c_persona,
+        Arc::new(c_io),
+        DelegateSettings::default().with_store(c_store.clone()),
+    )
+    .unwrap();
+    let caller = troupekit_core::ids::RunId::new();
+    let ctx = ToolContext::for_call(caller, 3, 0)
+        .with_ledger(
+            troupekit_core::store::LedgerId::of(ledger.as_ref()),
+            vec!["user:1".into()],
+        )
+        .with_periods(
+            None,
+            Some(PeriodLimit {
+                key: "user:1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+        );
+    let lost = troupekit_tools::Tool::call(&middle, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(lost.owed.len(), 1, "C hands M's debt: {:?}", lost.owed);
+    let before = loses.before.lock().unwrap().clone().unwrap();
+    c_store.latest.lock().unwrap().insert(before.run_id, before);
+    clock.advance(2 * DAY_MS);
+    let out = troupekit_tools::Tool::call(&middle, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    let [entry] = out.owed.as_slice() else {
+        panic!("C hands M's debt once: {:?}", out.owed);
+    };
+    let hold = entry.hold.expect("M's debt keeps its hold");
+    ledger.refused.lock().unwrap().clear();
+    ledger
+        .record_held(&entry.key, entry.usage, hold)
+        .await
+        .unwrap();
+    let recorded = ledger.period_total("user:1").await.unwrap();
+    clock.advance(28 * DAY_MS + 120_000);
+    let troupekit_core::store::Hold::Held(sweep) =
+        ledger.hold(&[("user:1", 1_000_000)], 1).await.unwrap()
+    else {
+        panic!("the sweeping hold fits");
+    };
+    ledger.release(sweep).await.unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let mut finished = Usage::default();
+    for _ in 0..2 {
+        let call = troupekit_tools::Tool::call(&middle, json!({"task": "Go"}), &ctx);
+        let again = tracer.in_scope(call).await.unwrap();
+        for e in &again.owed {
+            ledger
+                .record_held(&e.key, e.usage, e.hold.unwrap())
+                .await
+                .unwrap();
+        }
+        finished = again.usage;
+    }
+    drop(tracer);
+    let c_last = finished.cost_usd_micros - out.usage.cost_usd_micros;
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        recorded + c_last,
+        "M's debt, aged from C's take-over, outlived its swept hold"
+    );
+    let reports: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["name"] == "budget.handed" && r["fields"]["hold"] == hold)
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "M's stale entry is reported once: {reports:?}"
+    );
     assert!(reports[0]["fields"]["age_ms"].as_i64().unwrap() >= 30 * DAY_MS);
 }

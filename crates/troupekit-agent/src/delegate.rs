@@ -14,7 +14,7 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{
-    fence_capped, valid_tool_name, HeldRoom, Tool, ToolContext, ToolError, ToolOutput,
+    fence_capped, valid_tool_name, HeldRoom, OwedEntry, Tool, ToolContext, ToolError, ToolOutput,
 };
 
 /// Name of the tool a leader uses to hand a task to a coworker.
@@ -454,7 +454,7 @@ impl AgentTool {
         let (recorded, owed, room) = self.hand_over(&mut run, shared).await;
         assert!(
             recorded.iter().all(|k| ctx.ledger_keys.contains(k))
-                && owed.iter().all(|(k, _, _)| recorded.contains(k)),
+                && owed.iter().all(|e| recorded.contains(&e.key)),
             "only caller keys are reported as recorded or owed"
         );
         let out = self
@@ -485,11 +485,7 @@ impl AgentTool {
         &self,
         run: &mut AgentRun,
         shared: Vec<String>,
-    ) -> (
-        Vec<String>,
-        Vec<(String, Usage, Option<u64>)>,
-        Vec<Reservation>,
-    ) {
+    ) -> (Vec<String>, Vec<OwedEntry>, Vec<Reservation>) {
         let kept_at =
             Some(self.io.clock().now_ms()).filter(|_| self.io.ledger().records_held_once());
         let again = match kept_at {
@@ -500,7 +496,7 @@ impl AgentTool {
         if owed.is_empty() {
             return (shared, again, Vec::new());
         }
-        let keys: Vec<String> = owed.iter().map(|(k, _, _)| k.clone()).collect();
+        let keys: Vec<String> = owed.iter().map(|e| e.key.clone()).collect();
         if let Some(store) = &self.settings.store {
             if store.save(run.checkpoint()).await.is_err() {
                 run.take_back_owed(owed, kept_at.is_some());
@@ -509,7 +505,7 @@ impl AgentTool {
                     shared.into_iter().filter(|k| !keys.contains(k)).collect();
                 let again = again
                     .into_iter()
-                    .filter(|(k, _, _)| recorded.contains(k))
+                    .filter(|e| recorded.contains(&e.key))
                     .collect();
                 return (recorded, again, room);
             }

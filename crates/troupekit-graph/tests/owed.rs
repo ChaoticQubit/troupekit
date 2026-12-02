@@ -10,7 +10,7 @@ use troupekit_core::store::UsageLedger;
 use troupekit_graph::testing::{text_reply, FnModel, FnTool};
 use troupekit_graph::{GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
 use troupekit_providers::{CompletionResponse, Price, StopReason};
-use troupekit_tools::{ToolOutput, ToolRegistry};
+use troupekit_tools::{OwedEntry, ToolOutput, ToolRegistry};
 
 const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -355,7 +355,7 @@ async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
             Ok(ToolOutput::text("ok")
                 .with_usage(spend)
                 .with_recorded_keys(vec!["goal:1".into()])
-                .with_owed(vec![("goal:1".into(), owed, None)]))
+                .with_owed(vec![OwedEntry::new("goal:1", owed, None, None)]))
         }))
         .unwrap();
     let io = io(calls_then_answers(), tools, ledger.clone(), "");
@@ -479,7 +479,7 @@ async fn a_graph_settle_retried_after_the_write_counts_a_handed_debt_once() {
                 Ok(ToolOutput::text("ok")
                     .with_usage(owed)
                     .with_recorded_keys(vec!["goal:1".into()])
-                    .with_owed(vec![("goal:1".into(), owed, Some(id))]))
+                    .with_owed(vec![OwedEntry::new("goal:1", owed, Some(id), None)]))
             }
         }))
         .unwrap();

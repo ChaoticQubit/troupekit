@@ -38,7 +38,7 @@ pub use text::{
 };
 #[doc(hidden)]
 pub use tool::HeldRoom;
-pub use tool::{hosted, Tool, ToolContext, ToolError, ToolOutput};
+pub use tool::{hosted, OwedEntry, Tool, ToolContext, ToolError, ToolOutput};
 pub use troupekit_core::tool::HostedTool;
 pub use troupekit_core::tool::ToolSpec;
 pub use troupekit_macros::JsonSchema;

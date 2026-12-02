@@ -104,9 +104,41 @@ pub struct ToolOutput {
     pub is_error: bool,
     pub usage: Usage,
     pub recorded_keys: Vec<String>,
-    pub owed: Vec<(String, Usage, Option<u64>)>,
+    pub owed: Vec<OwedEntry>,
     #[doc(hidden)]
     pub room: Option<HeldRoom>,
+}
+
+/// One debt a tool hands its caller in `ToolOutput::owed`: the caller
+/// ledger key, the usage the ledger has not taken, the id of the store
+/// hold it was admitted under, and the io clock time in Unix ms it was
+/// spent, `None` when unknown. Fields are public and read-only by
+/// convention, as on `ToolOutput`; build one with `OwedEntry::new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwedEntry {
+    pub key: String,
+    pub usage: Usage,
+    pub hold: Option<u64>,
+    pub spent_at_ms: Option<i64>,
+}
+
+impl OwedEntry {
+    /// Builds an entry from its key, usage, hold id and spend time.
+    /// Output: the entry.
+    pub fn new(
+        key: impl Into<String>,
+        usage: Usage,
+        hold: Option<u64>,
+        spent_at_ms: Option<i64>,
+    ) -> OwedEntry {
+        OwedEntry {
+            key: key.into(),
+            usage,
+            hold,
+            spent_at_ms,
+        }
+    }
 }
 
 /// Budget room a member run hands its caller with the debt in `owed`, so
@@ -178,8 +210,9 @@ impl ToolOutput {
     /// reports as recorded: per key, the part the ledger has not taken, and
     /// the id of the live store hold on the caller's ledger it was admitted
     /// under, if any. The caller records it with `record_held` when an id
-    /// is given, so it counts once, and never releases that hold.
-    pub fn with_owed(mut self, owed: Vec<(String, Usage, Option<u64>)>) -> Self {
+    /// is given, so it counts once, and never releases that hold. An
+    /// entry's spend time lets the caller age it; `None` ages from take-over.
+    pub fn with_owed(mut self, owed: Vec<OwedEntry>) -> Self {
         self.owed = owed;
         self
     }

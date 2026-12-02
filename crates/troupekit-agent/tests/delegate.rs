@@ -857,8 +857,17 @@ async fn a_member_hands_what_it_still_owes_to_the_caller() {
     assert_eq!(down.inner.usage("goal:1").cost_usd_micros, 0);
     assert_eq!(out.recorded_keys, ["goal:1"]);
     assert_eq!(
-        out.owed,
+        owed_tuples(&out),
         [("goal:1".to_string(), out.usage, None)],
         "the owed call is the caller's to record"
     );
+}
+
+/// The owed entries of `out` as key, usage and hold id, for asserts that
+/// do not check spend times. Output: the entries in order.
+fn owed_tuples(out: &ToolOutput) -> Vec<(String, Usage, Option<u64>)> {
+    out.owed
+        .iter()
+        .map(|e| (e.key.clone(), e.usage, e.hold))
+        .collect()
 }

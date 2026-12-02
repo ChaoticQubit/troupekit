@@ -24,7 +24,7 @@ use troupekit_core::store::{
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
-use troupekit_tools::{ToolContext, ToolOutput};
+use troupekit_tools::{OwedEntry, ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
 /// Version of the serialized run.
@@ -258,8 +258,6 @@ pub struct AgentRun {
     handed_out: Vec<Handed>,
     #[serde(skip)]
     passed: Vec<u64>,
-    #[serde(skip)]
-    taken_at: Vec<Option<i64>>,
     #[serde(skip)]
     kept: KeptHolds,
     #[serde(skip)]
@@ -516,7 +514,6 @@ impl AgentRun {
             handed: Vec::new(),
             handed_out: Vec::new(),
             passed: Vec::new(),
-            taken_at: Vec::new(),
             kept: KeptHolds::default(),
             last_embed: EmbedMemo::default(),
         })
@@ -777,7 +774,7 @@ impl AgentRun {
         &mut self,
         keys: &[String],
         kept_at: Option<i64>,
-    ) -> Vec<(String, Usage, Option<u64>)> {
+    ) -> Vec<OwedEntry> {
         self.align_owed_at();
         let before = self.unrecorded.len();
         let (taken, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
@@ -808,11 +805,14 @@ impl AgentRun {
             .filter(|id| !self.handed.contains(id))
             .collect();
         assert_eq!(taken.len() + self.unrecorded.len(), before);
-        self.taken_at = taken_at;
         if !taken.is_empty() {
             self.steps += 1;
         }
         taken
+            .into_iter()
+            .zip(taken_at)
+            .map(|((k, u, h), at)| OwedEntry::new(k, u, h, at))
+            .collect()
     }
 
     /// Puts back entries `hand_over_owed` took, hold ids included, when the
@@ -821,13 +821,13 @@ impl AgentRun {
     /// it marked handed stays marked: never released here, it ends per
     /// key on record or expires. `kept` says `hand_over_owed` kept the
     /// entries with a hold id in `handed_out`. Output: none.
-    pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>, kept: bool) {
-        for (k, u, h) in &owed {
-            let Some(id) = h else { continue };
+    pub(crate) fn take_back_owed(&mut self, owed: Vec<OwedEntry>, kept: bool) {
+        for e in &owed {
+            let Some(id) = e.hold else { continue };
             let at = self
                 .handed_out
                 .iter()
-                .rposition(|h| h.key == *k && h.usage == *u && h.hold == *id);
+                .rposition(|h| h.key == e.key && h.usage == e.usage && h.hold == id);
             match at {
                 Some(at) => {
                     self.handed_out.remove(at);
@@ -836,14 +836,10 @@ impl AgentRun {
             }
         }
         self.align_owed_at();
-        let taken_at = std::mem::take(&mut self.taken_at);
-        assert_eq!(
-            taken_at.len(),
-            owed.len(),
-            "one spend time per entry taken back"
-        );
-        self.unrecorded_at.splice(0..0, taken_at);
-        self.unrecorded.splice(0..0, owed);
+        self.unrecorded_at
+            .splice(0..0, owed.iter().map(|e| e.spent_at_ms));
+        self.unrecorded
+            .splice(0..0, owed.into_iter().map(|e| (e.key, e.usage, e.hold)));
         self.handed.append(&mut self.passed);
     }
 
@@ -852,16 +848,12 @@ impl AgentRun {
     /// ones as `drop_stale_handed` does at `now_ms`. A caller that crashed
     /// before saving its step reruns the call and gets them again.
     /// Output: the entries, with hold ids, in the order handed.
-    pub(crate) fn handed_again(
-        &mut self,
-        keys: &[String],
-        now_ms: i64,
-    ) -> Vec<(String, Usage, Option<u64>)> {
+    pub(crate) fn handed_again(&mut self, keys: &[String], now_ms: i64) -> Vec<OwedEntry> {
         self.drop_stale_handed(now_ms);
         self.handed_out
             .iter()
             .filter(|h| keys.contains(&h.key))
-            .map(|h| (h.key.clone(), h.usage, Some(h.hold)))
+            .map(|h| OwedEntry::new(h.key.clone(), h.usage, Some(h.hold), h.at_ms))
             .collect()
     }
 
@@ -958,14 +950,14 @@ impl AgentRun {
     /// key in `keys`, with the hold id each entry was admitted under. The
     /// id lets `settle` record it with `record_held`, so a retried settle
     /// counts it once; the hold belongs to the run that took it, so this
-    /// run never releases it. Each entry is stamped `at_ms`, the take-over
-    /// time, as `ToolOutput` carries no spend time. Output: none.
-    fn take_over(&mut self, owed: &[(String, Usage, Option<u64>)], keys: &[String], at_ms: i64) {
+    /// run never releases it. Each entry keeps its spend time, or takes
+    /// `at_ms`, the take-over time, when it has none. Output: none.
+    fn take_over(&mut self, owed: &[OwedEntry], keys: &[String], at_ms: i64) {
         self.align_owed_at();
-        for (k, u, h) in owed.iter().filter(|(k, _, _)| keys.contains(k)) {
-            self.unrecorded.push((k.clone(), *u, *h));
-            self.unrecorded_at.push(Some(at_ms));
-            if let Some(id) = h.filter(|id| !self.handed.contains(id)) {
+        for e in owed.iter().filter(|e| keys.contains(&e.key)) {
+            self.unrecorded.push((e.key.clone(), e.usage, e.hold));
+            self.unrecorded_at.push(e.spent_at_ms.or(Some(at_ms)));
+            if let Some(id) = e.hold.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
             }
         }
@@ -1001,13 +993,9 @@ impl AgentRun {
     /// room until whoever records a key ends it there with `record_held`,
     /// or it expires; `hand_over_owed` already marked a hold this run still
     /// owes under. Once nothing is owed, settles to end the rest.
-    pub(crate) async fn hand_holds_over(
-        &mut self,
-        io: &dyn AgentIo,
-        handed: &[(String, Usage, Option<u64>)],
-    ) {
+    pub(crate) async fn hand_holds_over(&mut self, io: &dyn AgentIo, handed: &[OwedEntry]) {
         self.passed.clear();
-        let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
+        let mut ids: Vec<u64> = handed.iter().filter_map(|e| e.hold).collect();
         ids.sort_unstable();
         ids.dedup();
         for id in ids {
@@ -1030,13 +1018,9 @@ impl AgentRun {
     /// still owed here names is released, kept or known only by id, so its
     /// room frees now and the caller records the debt itself. Once nothing
     /// is owed, settles to end the rest. Output: none.
-    pub(crate) async fn release_handed_holds(
-        &mut self,
-        io: &dyn AgentIo,
-        handed: &[(String, Usage, Option<u64>)],
-    ) {
+    pub(crate) async fn release_handed_holds(&mut self, io: &dyn AgentIo, handed: &[OwedEntry]) {
         self.passed.clear();
-        let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
+        let mut ids: Vec<u64> = handed.iter().filter_map(|e| e.hold).collect();
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|id| self.unrecorded.iter().all(|(_, _, h)| *h != Some(*id)));
