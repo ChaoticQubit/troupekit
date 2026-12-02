@@ -8,7 +8,8 @@ use tokio::sync::watch;
 use troupekit_agent::Limits;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{CheckpointStore, ForkLink};
+use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper};
+use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
 use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 
@@ -175,8 +176,9 @@ impl Runner {
         }
     }
 
-    /// Sets the lease length to `lease_ms`, which must be positive and
-    /// longer than one step takes.
+    /// Sets the lease length to `lease_ms`, which must be positive. A job
+    /// in progress renews its lease every third of it, so a step may take
+    /// longer; a worker that stops renewing loses the job once it expires.
     /// Returns the runner.
     pub fn with_lease_ms(mut self, lease_ms: i64) -> Self {
         assert!(lease_ms > 0, "a lease lasts some time");
@@ -199,10 +201,12 @@ impl Runner {
         Ok(())
     }
 
-    /// Processes one claimed `lease`: restore with its kept branch writes,
-    /// step durably (timed as active work, or stopped once over its time
-    /// limit), save when it moved, then queue the outcome. A conflict
-    /// returns `Lost`; backend store errors reschedule after one second,
+    /// Processes one claimed `lease`: fail its job on a queue that cannot
+    /// renew, else renew the lease and keep renewing it while it runs; restore with its kept
+    /// branch writes, step durably (timed as active work, or stopped once
+    /// over its time limit), save when it moved and the lease is still
+    /// held, then queue the outcome. A conflict or a lost lease returns
+    /// `Lost`; backend store errors reschedule after one second,
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
@@ -218,6 +222,21 @@ impl Runner {
     }
 
     async fn process_leased(&self, lease: &Lease) -> Result<Processed, HostError> {
+        if !self.queue.renews() {
+            let error = match self.queue.renew(lease, self.lease_ms).await {
+                Err(e) => e,
+                Ok(()) => CoreError::Store("the job queue does not renew leases".into()),
+            };
+            self.queue.fail(lease, &error.to_string()).await?;
+            return Err(error.into());
+        }
+        let keeper = match LeaseKeeper::start(self.queue.clone(), lease.clone(), self.lease_ms)
+            .await
+        {
+            Ok(keeper) => keeper,
+            Err(CoreError::Conflict { .. } | CoreError::NotFound(_)) => return Ok(Processed::Lost),
+            Err(e) => return Err(e.into()),
+        };
         match self.checkpoints.latest(lease.run_id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -250,7 +269,7 @@ impl Runner {
         };
         let outcome = match stepped {
             Ok(outcome) => outcome,
-            Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
+            Err(GraphError::Store(CoreError::Conflict { .. })) => return self.lost(&run).await,
             Err(GraphError::Store(e)) => {
                 let owing = (owed && run.owes()).then_some(&run);
                 return Err(self
@@ -261,9 +280,12 @@ impl Runner {
         };
         let moved = run.steps() != before;
         if moved {
+            if keeper.check().await.is_err() {
+                return self.lost(&run).await;
+            }
             match self.save_run(&run).await {
                 Ok(()) => {}
-                Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
+                Err(CoreError::Conflict { .. }) => return self.lost(&run).await,
                 Err(e) => {
                     let owing = (owed && run.owes()).then_some(&run);
                     return Err(self
@@ -272,6 +294,7 @@ impl Runner {
                 }
             }
         }
+        keeper.stop();
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
@@ -308,6 +331,21 @@ impl Runner {
 
     async fn store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
         self.step_failed(lease, e.into()).await
+    }
+
+    /// Settles once what `run` owed after another holder took the run
+    /// before its step was saved, as `settle_lost` does, leaving the job to
+    /// that holder. Output: `Lost`, or the store error naming each entry the
+    /// ledger did not record.
+    async fn lost(&self, run: &GraphRun) -> Result<Processed, HostError> {
+        let run_id = run.run_id();
+        let unsettled = settle_lost(run_id, self.io.agent().ledger(), run.owed_entries()).await;
+        if unsettled.is_empty() {
+            return Ok(Processed::Lost);
+        }
+        Err(HostError::Store(CoreError::Store(lost_text(
+            run_id, &unsettled,
+        ))))
     }
 
     /// Queues a store failure `e` of a step attempt. A non-backend error,

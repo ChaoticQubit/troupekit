@@ -1103,6 +1103,34 @@ impl GraphRun {
         out
     }
 
+    /// Returns every entry `owes` counts, in the order `debts` lists them,
+    /// with the hold or op each records under, for a caller that settles
+    /// the debt of a run another holder took before its step was saved.
+    /// Read only: the run is unchanged.
+    pub fn owed_entries(&self) -> Vec<OwedEntry> {
+        let settled = self.kept_settled();
+        let mut out: Vec<OwedEntry> = self
+            .owed
+            .iter()
+            .cloned()
+            .chain(self.pending_kept_owed().flat_map(|(_, owed)| owed))
+            .map(|o| {
+                let mut entry = OwedEntry::new(o.key, o.usage, o.hold, None);
+                entry.op = o.op;
+                entry
+            })
+            .collect();
+        for (b, settled) in self.branches.iter().zip(settled) {
+            match &b.at {
+                At::Agent { run, .. } if !settled => out.extend(run.owed_entries()),
+                At::Flow { run } => out.extend(run.owed_entries()),
+                _ => {}
+            }
+        }
+        assert_eq!(out.len(), self.debts().len(), "every debt is one entry");
+        out
+    }
+
     /// Names what this owing run still owes after `tries` owing steps in a
     /// row: the run id, each key and amount from `debts`, at most
     /// `DEBTS_LISTED_MAX` of them, and the total, for a caller that stops

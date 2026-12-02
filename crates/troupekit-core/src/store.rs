@@ -358,6 +358,128 @@ pub trait JobQueue: Send + Sync {
         run_id: RunId,
         lease_ms: i64,
     ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
+    /// Reports whether `renew` works on this queue. A host fails a job it
+    /// cannot keep leased instead of stepping it. Override it to return
+    /// true together with `renew`. Read only.
+    fn renews(&self) -> bool {
+        false
+    }
+
+    /// Extends `lease` to end `lease_ms` from now, keeping its token, so
+    /// a step longer than one lease keeps the run. Returns `Conflict` for
+    /// a stale or ended lease, or `NotFound` once a private lease ended.
+    /// The default returns `Store` naming the queue type, which hosts and
+    /// kit graphs refuse at start.
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        let _ = (lease, lease_ms);
+        Err(CoreError::Store(format!(
+            "job queue {} does not renew leases",
+            std::any::type_name::<Self>()
+        )))
+    }
+
+    /// Returns the ms the live lease on run `run_id`'s job has left, on
+    /// this queue's own clock, for a caller that `claim` refused; a renew
+    /// resets it. `None` when no lease is live. The default `None` is for
+    /// a queue that cannot tell. Read only.
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let _ = run_id;
+        Ok(None)
+    }
+}
+
+/// Keeps a lease alive while its holder steps the run: `start` renews it
+/// once, so a queue that cannot renew is refused before any step, then a
+/// task renews it every third of `lease_ms`. `check` renews it before a
+/// save. Clones share one keeper; dropping the last stops the renewals,
+/// also on a panic.
+#[derive(Clone)]
+pub struct LeaseKeeper {
+    kept: std::sync::Arc<Kept>,
+}
+
+struct Kept {
+    queue: std::sync::Arc<dyn JobQueue>,
+    lease: Lease,
+    lease_ms: i64,
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    beat: tokio::task::AbortHandle,
+}
+
+impl Drop for Kept {
+    /// Stops the renewal task. Output: none.
+    fn drop(&mut self) {
+        self.beat.abort();
+    }
+}
+
+impl LeaseKeeper {
+    /// Renews `lease` on `queue` for `lease_ms` now and starts renewing it
+    /// every third of `lease_ms`. Input: the queue, its lease and the
+    /// lease length. Output: the keeper, or the first renew's error.
+    pub async fn start(
+        queue: std::sync::Arc<dyn JobQueue>,
+        lease: Lease,
+        lease_ms: i64,
+    ) -> Result<LeaseKeeper, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        queue.renew(&lease, lease_ms).await?;
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let every = Duration::from_millis(u64::try_from(lease_ms / 3).unwrap_or(0).max(1));
+        let beat = tokio::spawn({
+            let queue = queue.clone();
+            let lease = lease.clone();
+            let lost = lost.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    if queue.renew(&lease, lease_ms).await.is_err() {
+                        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        Ok(LeaseKeeper {
+            kept: std::sync::Arc::new(Kept {
+                queue,
+                lease,
+                lease_ms,
+                lost,
+                beat,
+            }),
+        })
+    }
+
+    /// Renews the lease now, before its holder saves a step. Output: `Ok`
+    /// while the lease is held, or `Conflict` once any renew failed, so
+    /// the step is not saved over a run another holder may step.
+    pub async fn check(&self) -> Result<(), CoreError> {
+        let kept = &self.kept;
+        let lost = || CoreError::Conflict {
+            expected: 0,
+            actual: kept.lease.token,
+        };
+        if kept.lost.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(lost());
+        }
+        if kept.queue.renew(&kept.lease, kept.lease_ms).await.is_err() {
+            kept.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(lost());
+        }
+        Ok(())
+    }
+
+    /// Stops the renewals, before the holder ends the lease. Output: none.
+    pub fn stop(&self) {
+        self.kept.beat.abort();
+    }
+
+    /// Returns the kept lease. Read only.
+    pub fn lease(&self) -> &Lease {
+        &self.kept.lease
+    }
 }
 
 /// A spend limit for one period, such as a goal's or a user's month.
@@ -462,12 +584,11 @@ pub trait UsageLedger: Send + Sync {
         self.record(key, usage).await
     }
 
-    /// Records `usage` under `key` for the operation `op` names, at most
-    /// once per `(op, key)`: a repeat, such as a record retried after a
-    /// failed checkpoint save restored older state, adds nothing. A ledger
-    /// keeps an op for at least 30 days and at least its longest hold.
-    /// Default: falls back to `record`, so a ledger that does not override
-    /// it gets no record-once protection and a repeat adds again.
+    /// Records `usage` under `key` for operation `op` at most once per
+    /// `(op, key)`, keeping the op 30 days and at least its longest hold.
+    /// The default falls back to `record`, so a repeat adds again: a ledger
+    /// shared by several processes must override it, or an op settled by
+    /// two of them counts twice and a run stops early, never late.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
         check_record_op(op)?;
         self.record(key, usage).await

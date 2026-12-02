@@ -430,6 +430,71 @@ async fn update_state_of_a_run_in_flight_is_refused() {
     }
 }
 
+/// A second `build()` of the graph in the same process shares no busy set
+/// with the first, so only the process-wide claim the step loops hold keeps
+/// its edit off a run the first is stepping: the edit is refused, the step
+/// in flight keeps its kept write, no step is saved over it, and once it
+/// is let go the run finishes with that step's work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_from_a_second_build_of_a_run_in_flight_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.db");
+    let calls = Arc::new(Calls::default());
+    let first = fan(Storage::sqlite(&path), calls.clone())
+        .build()
+        .await
+        .unwrap();
+    let second = fan(Storage::sqlite(&path), Arc::new(Calls::default()))
+        .build()
+        .await
+        .unwrap();
+    let running = first.clone();
+    let stepping = tokio::spawn(async move { running.run_with("  hi  ").await });
+    let store = SqliteStore::open(&path).await.unwrap();
+    let begin = Instant::now();
+    let (id, next) = loop {
+        assert!(begin.elapsed() < WAIT, "fast's write never became durable");
+        let run = *calls.run.lock().unwrap();
+        if let Some(id) = run {
+            let next = store.latest(id).await.unwrap().map_or(0, |cp| cp.step + 1);
+            let writes = store.branch_writes(id, next).await.unwrap();
+            if writes.iter().any(|w| w.node() == "fast") && calls.slow.load(Ordering::SeqCst) == 1 {
+                break (id, next);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    let edit = second
+        .update_state(id, "clean", serde_json::json!("edited"))
+        .await;
+    assert!(
+        matches!(&edit, Err(troupekit::KitError::Config { message, .. }) if message.contains("in flight")),
+        "{edit:?}"
+    );
+    let writes = store.branch_writes(id, next).await.unwrap();
+    assert!(
+        writes.iter().any(|w| w.node() == "fast"),
+        "the step in flight keeps its kept write"
+    );
+    assert_eq!(
+        store.latest(id).await.unwrap().unwrap().step + 1,
+        next,
+        "no step was saved over it"
+    );
+    calls.release.notify_one();
+    let report = tokio::time::timeout(WAIT, stepping)
+        .await
+        .expect("the released run finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.output(), &serde_json::json!("HI|2"));
+    assert_eq!(
+        calls.slow.load(Ordering::SeqCst),
+        1,
+        "the step was not run again"
+    );
+}
+
 /// Delegates to an in-memory store; while `armed`, the next `latest`
 /// signals `entered` and takes one `gate` permit for good, so a test
 /// holds a resume between taking the run and stepping it, and each

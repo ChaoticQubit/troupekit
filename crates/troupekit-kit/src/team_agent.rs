@@ -1,5 +1,7 @@
 use crate::agent::Agent;
-use crate::built::{describe, member_settings, BuiltAgent, Input, RunOutcome};
+use crate::built::{
+    describe, member_settings, settle_if_lost, BuiltAgent, Cancel, Input, RunOutcome,
+};
 use crate::error::KitError;
 use crate::graph::{cap_failed, keep_run, owed_retry_at, KitIo};
 use async_trait::async_trait;
@@ -13,12 +15,11 @@ use troupekit_agent::{
     AgentIo, EvalFn, InMemoryLedger, MemorySource, PersonaLoader, SimpleIo, UsageLedger,
 };
 use troupekit_core::ids::RunId;
-use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LeaseKeeper};
 use troupekit_graph::flow::Flow;
 use troupekit_graph::patterns;
-use troupekit_graph::{GraphOutcome, GraphRun, SimpleGraphIo};
+use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, SimpleGraphIo};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 
 const MEMBERS_MAX: usize = 64;
@@ -522,14 +523,20 @@ fn input_state(text: &str) -> Map<String, Value> {
 }
 
 impl TeamFlow {
-    /// Starts a team run on `input`, one user text, and runs it to its end.
-    /// Returns the outcome with the `output` key as the answer; fails like
-    /// `BuiltAgent::run_with`, or for an input that is not one text.
-    pub(crate) async fn run(
+    /// Returns the team's io with its members' store behind `keeper`, the
+    /// lease of the team run they step under. Output: the io for one run.
+    pub(crate) fn kept_io(&self, keeper: Option<LeaseKeeper>) -> KitIo {
+        self.io.kept(keeper)
+    }
+
+    /// Starts a team run on `input`, one user text, for `finish` to run
+    /// under the run's claim and lease. Output: the run and the input text,
+    /// or `Config` for an input that is not one text.
+    pub(crate) async fn start(
         &self,
         agent: &BuiltAgent,
         input: Input,
-    ) -> Result<RunOutcome, KitError> {
+    ) -> Result<(GraphRun, String), KitError> {
         let name = &agent.persona().name;
         let messages = input.into_messages();
         let text = match messages.as_slice() {
@@ -538,23 +545,21 @@ impl TeamFlow {
         };
         let state = input_state(&text);
         let limits = agent.limits().clone();
-        let mut run = GraphRun::start(self.flow.clone(), state, limits, &self.io).await?;
-        let store: Arc<dyn CheckpointStore> = match agent.store() {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
-        };
-        self.finish(&mut run, store.as_ref(), &text).await
+        let run = GraphRun::start(self.flow.clone(), state, limits, &self.io).await?;
+        Ok((run, text))
     }
 
     /// Continues team run `run_id` from its latest checkpoint in `store`
-    /// under the stricter of its saved limits and the agent's current ones,
-    /// the limits a new team run starts with, and returns the answer. Fails when the
-    /// checkpoint is not a run of this team's flow.
+    /// on `io`, under the stricter of its saved limits and the agent's
+    /// current ones, and stops once `cancel` is set. Output: the answer,
+    /// or `Config` when the checkpoint is not a run of this team's flow.
     pub(crate) async fn resume(
         &self,
+        io: &KitIo,
         agent: &BuiltAgent,
         store: &dyn CheckpointStore,
         run_id: RunId,
+        cancel: &Cancel,
     ) -> Result<String, KitError> {
         let mut run = GraphRun::restore(store, run_id).await?;
         if run.flow() != self.flow {
@@ -570,42 +575,65 @@ impl TeamFlow {
             .unwrap_or_default();
         let input = input.to_string();
         Ok(self
-            .finish(&mut run, store, &input)
+            .finish(io, &mut run, store, &input, cancel)
             .await?
             .text()
             .to_string())
     }
 
-    async fn finish(
+    /// Steps team run `run` on `io` to its end, saving each step to
+    /// `store`, and stops between member steps and during waits once
+    /// `cancel` is set.
+    /// A step another holder took is settled as `settle_if_lost` does.
+    /// Output: the outcome, or the run's pause, failure or cancel error.
+    pub(crate) async fn finish(
         &self,
+        io: &KitIo,
         run: &mut GraphRun,
         store: &dyn CheckpointStore,
         input: &str,
+        cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
-        if store.latest(run.run_id()).await?.is_none() {
+        let run_id = run.run_id();
+        if store.latest(run_id).await?.is_none() {
             store.save(run.checkpoint()).await?;
         }
         let workflow = self.flow.workflow();
         let cap = 2 * u64::from(workflow.max_steps) + u64::from(workflow.max_retries) + 8;
+        let cancelled = || Err(KitError::Cancelled { run_id });
         for _ in 0..cap {
-            let before = run.steps();
-            let outcome = run.step_durable(&self.io, store).await?;
-            if run.steps() != before {
-                keep_run(store, run).await?;
+            if cancel.is_set() {
+                return cancelled();
             }
-            let clock = self.io.base.agent.clock();
+            let before = run.steps();
+            let stepped = match run.step_durable(io, store).await {
+                Ok(outcome) if run.steps() == before => Ok(outcome),
+                Ok(outcome) => keep_run(store, run).await.map(|()| outcome),
+                Err(e) => Err(e.into()),
+            };
+            let outcome = match stepped {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let ledger = io.agent().ledger();
+                    return Err(settle_if_lost(run_id, ledger, run.owed_entries(), e).await);
+                }
+            };
+            if cancel.is_set() {
+                return cancelled();
+            }
+            let clock = io.base.agent.clock();
             if let Some(at_ms) = owed_retry_at(run, &outcome, workflow.max_retries, clock)? {
-                let wait = at_ms.saturating_sub(clock.now_ms());
-                let wait = u64::try_from(wait.clamp(0, RETRY_WAIT_MAX_MS)).expect("clamped");
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if cancel.sleep(retry_wait(at_ms, clock.now_ms())).await {
+                    return cancelled();
+                }
                 continue;
             }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    let wait = at_ms.saturating_sub(self.io.base.agent.clock().now_ms());
-                    let wait = u64::try_from(wait.clamp(0, RETRY_WAIT_MAX_MS)).expect("clamped");
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    if cancel.sleep(retry_wait(at_ms, clock.now_ms())).await {
+                        return cancelled();
+                    }
                 }
                 GraphOutcome::Waiting(reason) => {
                     return Err(KitError::Paused {
@@ -634,6 +662,13 @@ impl TeamFlow {
     }
 }
 
+/// Returns the wait from `now_ms` to `at_ms`, at most `RETRY_WAIT_MAX_MS`
+/// and never below zero. Output: the wait.
+fn retry_wait(at_ms: i64, now_ms: i64) -> Duration {
+    let wait = at_ms.saturating_sub(now_ms).clamp(0, RETRY_WAIT_MAX_MS);
+    Duration::from_millis(u64::try_from(wait).expect("clamped to a non-negative wait"))
+}
+
 fn team_outcome(
     run: &GraphRun,
     mut state: Map<String, Value>,
@@ -658,6 +693,7 @@ mod tests {
     use super::*;
     use troupekit_core::error::CoreError;
     use troupekit_core::event::Usage;
+    use troupekit_core::inmem::InMemCheckpoints;
     use troupekit_core::store::UsageLedger;
     use troupekit_graph::testing::{text_reply, FnModel};
 

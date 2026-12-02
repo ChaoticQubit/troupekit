@@ -1,7 +1,7 @@
 use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
 use crate::built::{
-    detached, Cancel, Claim, Progress, Queue, RunStream, StreamIo, StreamSettings,
-    MAX_STEPS_PER_WINDOW,
+    detached, leased, settle_if_lost, Cancel, Claim, Held, Progress, Queue, RunStream, StreamIo,
+    StreamSettings, MAX_STEPS_PER_WINDOW,
 };
 use crate::error::KitError;
 use async_trait::async_trait;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
 use troupekit_core::ids::RunId;
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LeaseKeeper};
 use troupekit_graph::{Conditions, Flow, GraphError, GraphIo};
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
 use troupekit_trace::TraceSpec;
@@ -78,10 +78,19 @@ impl BuiltGraph {
             return Ok(Progress::Pending { run_id });
         };
         let busy = self.busy(run_id)?;
-        let run = self.load(run_id).await?;
         let graph = self.clone();
         detached(claim, move |stop| async move {
-            graph.window(run, store, deadline_ms, &stop, busy).await
+            let Some(held) = graph.try_hold(run_id).await? else {
+                return Ok(Progress::Pending { run_id });
+            };
+            let keeper = held.as_ref().map(Held::keeper);
+            leased(run_id, held, async move {
+                let run = graph.load(run_id).await?;
+                graph
+                    .window(run, store, deadline_ms, &stop, busy, keeper)
+                    .await
+            })
+            .await
         })
         .await
     }
@@ -98,9 +107,11 @@ impl BuiltGraph {
         deadline_ms: i64,
         cancel: &Cancel,
         busy: Busy,
+        keeper: Option<LeaseKeeper>,
     ) -> Result<Progress, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
+        let keeper = keeper.as_ref();
         assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
         let clock = inner.io.base.agent.clock();
         let settled = !matches!(
@@ -113,16 +124,23 @@ impl BuiltGraph {
                 return Err(KitError::Cancelled { run_id });
             }
             let before = run.steps();
-            let outcome = run
-                .step_durable(&inner.io, store.as_ref())
-                .await
-                .map_err(|e| KitError::in_run(run_id, e.into()))?;
-            if run.steps() != before {
-                assert_eq!(run.steps(), before + 1);
-                self.keep(&run)
-                    .await
-                    .map_err(|e| KitError::in_run(run_id, e))?;
-            }
+            let stepped = match run.step_durable(&inner.io, store.as_ref()).await {
+                Ok(outcome) if run.steps() == before => Ok(outcome),
+                Ok(outcome) => {
+                    assert_eq!(run.steps(), before + 1);
+                    self.keep_held(&run, keeper).await.map(|()| outcome)
+                }
+                Err(e) => Err(e.into()),
+            };
+            let outcome = match stepped {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let owed = run.owed_entries();
+                    let ledger = inner.io.agent().ledger();
+                    let e = settle_if_lost(run_id, ledger, owed, e).await;
+                    return Err(KitError::in_run(run_id, e));
+                }
+            };
             steps += 1;
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
@@ -217,7 +235,12 @@ impl BuiltGraph {
         let stop = cancel.clone();
         let task = async move {
             let _claim = claim;
-            graph.finish(&io, &mut run, &stop, busy).await
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
+                })
+                .await
         };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))

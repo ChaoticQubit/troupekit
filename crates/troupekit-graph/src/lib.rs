@@ -15,6 +15,7 @@ mod flow_check;
 pub mod io;
 pub mod patterns;
 pub mod run;
+pub mod settle;
 pub mod testing;
 pub mod workflow;
 

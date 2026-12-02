@@ -20,7 +20,7 @@ thiserror.workspace = true
 regex.workspace = true
 getrandom.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

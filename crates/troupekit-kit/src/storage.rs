@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use troupekit_core::store::{
-    CheckpointStore, InteractionStore, ResponseCache, UsageLedger, VectorStore,
+    CheckpointStore, InteractionStore, JobQueue, ResponseCache, UsageLedger, VectorStore,
 };
 #[cfg(feature = "sqlite")]
 use troupekit_store_sqlite::{SqliteStore, SqliteStoreBuilder};
@@ -14,6 +14,7 @@ pub(crate) type Opened = (
     Option<Arc<dyn UsageLedger>>,
     Option<Arc<dyn InteractionStore>>,
     Option<Arc<dyn ResponseCache>>,
+    Option<Arc<dyn JobQueue>>,
 );
 
 /// Where an agent or graph keeps run checkpoints. `memory()` (the
@@ -30,7 +31,7 @@ enum Kind {
     Sqlite(Box<SqliteStoreBuilder>),
     #[cfg(feature = "postgres")]
     Postgres(Arc<PgSlot>),
-    Custom(Arc<dyn CheckpointStore>),
+    Custom(Arc<dyn CheckpointStore>, Option<Arc<dyn JobQueue>>),
 }
 
 /// The settings of a Postgres store and the store once opened, shared by
@@ -115,24 +116,36 @@ impl Storage {
     }
 
     /// Keeps checkpoints in `store`, shared by every run.
-    /// Enables `resume(run_id)`.
-    /// Use it for a store the host already opened.
+    /// Enables `resume(run_id)`. Runs are held against other callers in
+    /// this process only; use `custom_with_queue` to hold them across
+    /// processes and host workers. Use it for a store the host opened.
     pub fn custom(store: Arc<dyn CheckpointStore>) -> Self {
-        Storage(Kind::Custom(store))
+        Storage(Kind::Custom(store, None))
+    }
+
+    /// Keeps checkpoints in `store` and leases each run's job on `queue`
+    /// while a graph steps or edits it, so other processes and host
+    /// workers on that queue never step it meanwhile. `queue` must renew
+    /// leases. Input: the store and its queue. Output: the storage.
+    pub fn custom_with_queue(store: Arc<dyn CheckpointStore>, queue: Arc<dyn JobQueue>) -> Self {
+        Storage(Kind::Custom(store, Some(queue)))
     }
 
     /// Opens the checkpoint store and, for `sqlite`, the same file as the
     /// durable default ledger for a route's daily cloud spend and as the
-    /// interaction record and the local response cache. Output: the store,
-    /// the ledger, the record store and the response cache; `postgres`
-    /// gives the store and the ledger, `memory` and `custom` only the store.
+    /// interaction record, the local response cache and the job queue.
+    /// Output: the store, the ledger, the record store, the response cache
+    /// and the job queue: all five for `sqlite`; the store, ledger and queue
+    /// for `postgres`; the store and its queue if given for `custom`;
+    /// nothing for `memory`.
     pub(crate) async fn open(&self) -> Result<Opened, KitError> {
         match &self.0 {
-            Kind::Memory => Ok((None, None, None, None)),
+            Kind::Memory => Ok((None, None, None, None, None)),
             #[cfg(feature = "sqlite")]
             Kind::Sqlite(store) => {
                 let store = Arc::new(store.as_ref().clone().open().await?);
                 Ok((
+                    Some(store.clone()),
                     Some(store.clone()),
                     Some(store.clone()),
                     Some(store.clone()),
@@ -146,9 +159,17 @@ impl Storage {
                     .get_or_try_init(|| async { slot.builder.clone().open().await.map(Arc::new) })
                     .await?
                     .clone();
-                Ok((Some(store.clone()), Some(store), None, None))
+                Ok((
+                    Some(store.clone()),
+                    Some(store.clone()),
+                    None,
+                    None,
+                    Some(store),
+                ))
             }
-            Kind::Custom(store) => Ok((Some(store.clone()), None, None, None)),
+            Kind::Custom(store, queue) => {
+                Ok((Some(store.clone()), None, None, None, queue.clone()))
+            }
         }
     }
 }
@@ -214,7 +235,8 @@ impl fmt::Debug for Storage {
             Kind::Sqlite(store) => write!(f, "Storage::sqlite({:?})", store.path()),
             #[cfg(feature = "postgres")]
             Kind::Postgres(_) => f.write_str("Storage::postgres(..)"),
-            Kind::Custom(_) => f.write_str("Storage::custom(..)"),
+            Kind::Custom(_, None) => f.write_str("Storage::custom(..)"),
+            Kind::Custom(_, Some(_)) => f.write_str("Storage::custom_with_queue(..)"),
         }
     }
 }
@@ -264,8 +286,8 @@ mod tests {
                 .url(Secret::new(url).unwrap())
                 .schema(&schema),
         );
-        let (first, first_ledger, _, _) = storage.open().await.unwrap();
-        let (second, second_ledger, _, _) = storage.clone().open().await.unwrap();
+        let (first, first_ledger, _, _, _) = storage.open().await.unwrap();
+        let (second, second_ledger, _, _, _) = storage.clone().open().await.unwrap();
         let (first, second) = (first.unwrap(), second.unwrap());
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),

@@ -11,7 +11,7 @@ use troupekit_core::store::{
 };
 use troupekit_host::InMemQueue;
 use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, START_MS};
-use troupekit_store_shard::{Directory, Router, Shard, Sharded};
+use troupekit_store_shard::{Directory, Router, Shard, ShardOpener, Sharded};
 
 /// The one suite case that assumes a single queue: it expects due jobs
 /// earliest first across runs, while shards are visited in rotation.
@@ -901,4 +901,118 @@ async fn a_lease_naming_another_shard_reads_like_a_wrong_token() {
         ));
     }
     store.complete(&lease).await.unwrap();
+}
+
+/// Delegates to an in-memory queue and keeps the default `renew`, as a
+/// third-party queue written before leases were renewed does.
+struct NoRenewQueue(InMemQueue);
+
+#[async_trait]
+impl JobQueue for NoRenewQueue {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        self.0.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        self.0.claim_due(limit, lease_ms).await
+    }
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        self.0.complete(lease).await
+    }
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        self.0.fail(lease, error).await
+    }
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.0.reschedule(lease, due_ms).await
+    }
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.0.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<troupekit_core::store::JobState>)>, CoreError> {
+        self.0.claim(run_id, lease_ms).await
+    }
+}
+
+/// Opens each shard in memory on `clock`; the shards named in `no_renew`
+/// get a queue that cannot renew.
+struct Opener {
+    clock: Arc<FixedClock>,
+    no_renew: &'static [&'static str],
+}
+
+#[async_trait]
+impl ShardOpener for Opener {
+    async fn open(&self, name: &str) -> Result<Shard, CoreError> {
+        let inner = InMemQueue::new(self.clock.clone());
+        let queue: Arc<dyn JobQueue> = if self.no_renew.contains(&name) {
+            Arc::new(NoRenewQueue(inner))
+        } else {
+            Arc::new(inner)
+        };
+        Ok(Shard::from_parts(
+            name,
+            Arc::new(InMemCheckpoints::with_history()),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            queue,
+        ))
+    }
+}
+
+/// A lazy store says it renews only when its shards' queues do, so a
+/// host fails a job on queues that cannot renew instead of leaving it
+/// leased to be refused every lease.
+#[tokio::test]
+async fn a_lazy_store_renews_only_when_its_shard_queues_do() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let names = vec!["s0".to_string(), "s1".to_string()];
+    let opener = |no_renew| {
+        Arc::new(Opener {
+            clock: clock.clone(),
+            no_renew,
+        })
+    };
+    let renewing = Sharded::open_lazy(names.clone(), opener(&[]), 2, Router::Hash)
+        .await
+        .unwrap();
+    assert!(renewing.renews());
+    let stuck = Sharded::open_lazy(names, opener(&["s0", "s1"]), 2, Router::Hash)
+        .await
+        .unwrap();
+    assert!(
+        !stuck.renews(),
+        "a lazy store over queues that cannot renew said it renews"
+    );
+}
+
+/// A lazy shard whose queue renews unlike the first shard's is refused
+/// when it opens, naming it, so the store never says it renews for a
+/// shard that cannot.
+#[tokio::test]
+async fn a_lazy_shard_that_renews_unlike_the_first_is_refused() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let names = vec!["s0".to_string(), "s1".to_string()];
+    let opener = Arc::new(Opener {
+        clock: clock.clone(),
+        no_renew: &["s1"],
+    });
+    let store = Sharded::open_lazy(names, opener, 2, Router::Hash)
+        .await
+        .unwrap();
+    assert!(store.renews());
+    let mut refused = None;
+    for _ in 0..64 {
+        if let Err(e) = store.enqueue(RunId::new(), START_MS).await {
+            refused = Some(e.to_string());
+            break;
+        }
+    }
+    let refused = refused.expect("no run reached shard s1");
+    assert!(
+        refused.contains("s1") && refused.contains("renew"),
+        "{refused}"
+    );
 }

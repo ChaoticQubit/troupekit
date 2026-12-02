@@ -5,7 +5,7 @@ use troupekit_core::error::CoreError;
 /// The migration steps, in order. Step `i` moves a schema from version `i`
 /// to `i + 1`. `{s}` stands for the quoted schema name. A released step is
 /// never edited: a change is a new step at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5];
 
 const STEP_1: &str = "
 CREATE TABLE {s}.checkpoint (
@@ -118,6 +118,11 @@ CREATE TABLE {s}.usage_op (
     PRIMARY KEY (op, ledger_key)
 );
 CREATE INDEX usage_op_at ON {s}.usage_op (at_ms);
+";
+
+const STEP_5: &str = "
+ALTER TABLE {s}.job ADD COLUMN private boolean NOT NULL DEFAULT false
+    CHECK (NOT private OR state = 'failed' OR (state = 'leased' AND next_due_ms IS NULL));
 ";
 
 const APPLICATION: &str = "troupekit";

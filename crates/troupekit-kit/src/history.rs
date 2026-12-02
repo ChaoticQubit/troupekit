@@ -1,3 +1,4 @@
+use crate::built::detached;
 use crate::error::KitError;
 use crate::graph::BuiltGraph;
 use serde_json::Value;
@@ -73,20 +74,32 @@ impl BuiltGraph {
     /// Sets the output of node `node` of paused or unfinished run `run_id`
     /// to `value` (text for a step or agent) and keeps it as one step;
     /// `resume` continues from it. A finished run is forked first.
-    /// Returns the graph error for a refused edit, or `Config` while this
-    /// graph steps or edits the run in this process.
+    /// Returns the graph error for a refused edit, or `Config` while any
+    /// graph built in this process, another process or a host worker on
+    /// this storage's job queue steps or edits the run.
     pub async fn update_state(
         &self,
         run_id: RunId,
         node: &str,
         value: Value,
     ) -> Result<(), KitError> {
-        let _busy = self.busy(run_id)?;
-        let mut run = self.load(run_id).await?;
-        let before = run.steps();
-        run.update_state(node, value, Some(node))?;
-        assert_eq!(run.steps(), before + 1, "an edit is one step");
-        self.keep(&run).await
+        let (busy, claim) = self.hold_for_edit(run_id)?;
+        let node = node.to_string();
+        let graph = self.clone();
+        detached(claim, move |_stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    let _busy = busy;
+                    let mut run = graph.load(run_id).await?;
+                    let before = run.steps();
+                    run.update_state(&node, value, Some(&node))?;
+                    assert_eq!(run.steps(), before + 1, "an edit is one step");
+                    graph.keep_held(&run, keeper.as_ref()).await
+                })
+                .await
+        })
+        .await
     }
 
     /// Forks run `run_id` at the last checkpoint before node `node` first

@@ -231,6 +231,7 @@ enum Source {
         opener: Arc<dyn ShardOpener>,
         max_open: usize,
         set: Mutex<OpenSet>,
+        renews: std::sync::OnceLock<bool>,
     },
 }
 
@@ -397,6 +398,7 @@ impl Sharded {
             opener,
             max_open,
             set: Mutex::new(OpenSet::default()),
+            renews: std::sync::OnceLock::new(),
         };
         let store = Sharded::build(names, source, route);
         store.shard(first).await?;
@@ -456,13 +458,14 @@ impl Sharded {
     /// reached; callers still holding it finish their call.
     async fn shard(&self, index: usize) -> Result<Shard, CoreError> {
         assert!(index < self.n());
-        let (opener, max_open, set) = match &self.inner.source {
+        let (opener, max_open, set, renews) = match &self.inner.source {
             Source::Fixed(shards) => return Ok(shards[index].clone()),
             Source::Lazy {
                 opener,
                 max_open,
                 set,
-            } => (opener, *max_open, set),
+                renews,
+            } => (opener, *max_open, set, renews),
         };
         {
             let mut set = set.lock().expect("open set lock");
@@ -474,6 +477,14 @@ impl Sharded {
             }
         }
         let shard = opener.open(self.name(index)).await?;
+        let first = *renews.get_or_init(|| shard.queue.renews());
+        if shard.queue.renews() != first {
+            return Err(CoreError::Store(format!(
+                "shard `{}`'s job queue {} leases, unlike the first shard opened",
+                self.name(index),
+                if first { "does not renew" } else { "renews" }
+            )));
+        }
         self.check_marker(index, &shard).await?;
         let mut set = set.lock().expect("open set lock");
         set.tick += 1;
@@ -970,6 +981,28 @@ impl JobQueue for Sharded {
             Some((lease, prior)) => Ok(Some((self.outer_lease(lease, index)?, prior))),
             None => Ok(None),
         }
+    }
+
+    /// Reports whether every shard's queue renews. A lazy store reports
+    /// the first shard it opened, at `open_lazy`, and refuses to open a
+    /// later shard whose queue differs.
+    fn renews(&self) -> bool {
+        match &self.inner.source {
+            Source::Fixed(shards) => shards.iter().all(|s| s.queue.renews()),
+            Source::Lazy { renews, .. } => *renews
+                .get()
+                .expect("open_lazy opens its first shard before it returns"),
+        }
+    }
+
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index).await?.queue.renew(&inner, lease_ms).await
+    }
+
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index).await?.queue.lease_left_ms(run_id).await
     }
 }
 

@@ -1,6 +1,7 @@
 //! Job queue cases: one job per run, due order, lease expiry, stale
 //! tokens, enqueue during a lease, one lease per job across handles and
-//! claiming one run between steps.
+//! claiming one run between steps, renewing a lease, the time a live
+//! lease has left and leases on runs no worker queued.
 
 use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
 use std::collections::BTreeSet;
@@ -65,6 +66,36 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "claim_holds_one_run_unless_a_live_lease_does",
             needs: &[Cap::Queue],
             body: claim_one_run,
+        },
+        Case {
+            name: "a_queue_that_renews_says_so",
+            needs: &[Cap::Queue],
+            body: renews_says_so,
+        },
+        Case {
+            name: "a_live_lease_reports_the_time_it_has_left",
+            needs: &[Cap::Queue],
+            body: lease_left,
+        },
+        Case {
+            name: "renew_keeps_a_lease_past_its_length",
+            needs: &[Cap::Queue],
+            body: renew_keeps_lease,
+        },
+        Case {
+            name: "a_private_lease_is_never_due",
+            needs: &[Cap::Queue],
+            body: private_never_due,
+        },
+        Case {
+            name: "enqueue_makes_a_held_run_a_job",
+            needs: &[Cap::Queue],
+            body: enqueue_makes_job,
+        },
+        Case {
+            name: "completing_a_private_lease_removes_the_job",
+            needs: &[Cap::Queue],
+            body: private_complete_removes,
         },
     ]
 }
@@ -433,6 +464,237 @@ fn four_claimers(opened: &dyn Opened) -> CaseFuture<'_> {
         ensure!(ids == runs, "the claimed jobs are not the enqueued ones");
         let tokens: BTreeSet<u64> = claimed.iter().map(|l| l.token).collect();
         ensure!(tokens.len() == RACE_JOBS, "two leases share a token");
+        Ok(())
+    })
+}
+
+fn renew_keeps_lease(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms()).await, "enqueue")?;
+        let first = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the due job was not claimed")?;
+        opened.advance(LEASE_MS - 1);
+        ok(q.renew(&first, LEASE_MS).await, "renew")?;
+        opened.advance(LEASE_MS - 1);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a renewed lease was claimed past its first length"
+        );
+        ensure!(
+            claim_run(q.as_ref(), run).await?.is_none(),
+            "claim took a renewed lease"
+        );
+        opened.advance(1);
+        let second = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("the lease no renew kept was not reclaimed")?;
+        ensure!(second.run_id == run, "the reclaim took another run");
+        ensure!(
+            is_conflict(&q.renew(&first, LEASE_MS).await),
+            "a stale lease was renewed"
+        );
+        ok(q.renew(&second, LEASE_MS).await, "renew")?;
+        ok(q.complete(&second).await, "complete after renew")?;
+        ensure!(
+            is_conflict(&q.renew(&second, LEASE_MS).await),
+            "an ended lease was renewed"
+        );
+        Ok(())
+    })
+}
+
+fn private_never_due(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let (held, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ensure!(prior.is_none(), "a run never enqueued had a job: {prior:?}");
+        ok(q.renew(&held, LEASE_MS).await, "renew")?;
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker adopted an expired lease on a run no worker queued"
+        );
+        let (taken, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("an expired private lease was not claimed")?;
+        ensure!(
+            prior.is_none(),
+            "an expired private lease was reported as a job: {prior:?}"
+        );
+        ensure!(taken.token > held.token, "the new token does not rise");
+        ensure!(
+            is_conflict(&q.complete(&held).await),
+            "the expired private lease still ended the job"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker adopted a reclaimed private lease"
+        );
+        let (again, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("the expired private lease was not claimed again")?;
+        ok(q.reschedule(&again, opened.now_ms()).await, "reschedule")?;
+        let worker = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("a rescheduled private lease did not become a job")?;
+        ensure!(worker.run_id == run, "the worker claimed another run");
+        ok(q.complete(&worker).await, "complete")?;
+        Ok(())
+    })
+}
+
+fn enqueue_makes_job(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let crashed = RunId::new();
+        let _held = claim_run(q.as_ref(), crashed)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ok(q.enqueue(crashed, opened.now_ms()).await, "enqueue")?;
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker claimed a live lease"
+        );
+        let ended = RunId::new();
+        let (held, _) = claim_run(q.as_ref(), ended)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ok(q.enqueue(ended, opened.now_ms()).await, "enqueue")?;
+        ok(q.complete(&held).await, "complete")?;
+        let due = claim(q.as_ref()).await?;
+        ensure!(
+            due.len() == 1 && due[0].run_id == ended,
+            "a job queued during a private lease was not due when it ended: {due:?}"
+        );
+        ok(q.complete(&due[0]).await, "complete")?;
+        opened.advance(LEASE_MS);
+        let adopted = claim(q.as_ref()).await?;
+        ensure!(
+            adopted.len() == 1 && adopted[0].run_id == crashed,
+            "a queued run's expired lease was not adopted: {adopted:?}"
+        );
+        ok(q.complete(&adopted[0]).await, "complete")?;
+        Ok(())
+    })
+}
+
+fn private_complete_removes(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ok(q.complete(&held).await, "complete")?;
+        let (again, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run whose private lease ended was not claimed")?;
+        ensure!(
+            prior.is_none(),
+            "a completed private lease left a job: {prior:?}"
+        );
+        ok(q.fail(&again, "kept").await, "fail")?;
+        let (last, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a failed private lease was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Failed { .. })),
+            "a failed private lease left no failed job: {prior:?}"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker adopted an expired lease on a run whose private lease failed"
+        );
+        let (retried, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("an expired lease on a failed private job was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Failed { .. })),
+            "a failed private job lost its failure: {prior:?}"
+        );
+        ensure!(
+            is_conflict(&q.complete(&last).await),
+            "the expired lease still ended the job"
+        );
+        ok(q.complete(&retried).await, "complete")?;
+        ensure!(
+            claim_run(q.as_ref(), run)
+                .await?
+                .is_some_and(|(_, prior)| prior.is_none()),
+            "a completed private lease on a failed job left a job"
+        );
+        Ok(())
+    })
+}
+
+fn lease_left(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let left =
+            |q: Arc<dyn JobQueue>| async move { ok(q.lease_left_ms(run).await, "lease_left_ms") };
+        ensure!(
+            left(q.clone()).await?.is_none(),
+            "a run with no job reports a lease"
+        );
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ensure!(
+            left(q.clone()).await? == Some(LEASE_MS),
+            "a new lease does not report its whole length left"
+        );
+        opened.advance(LEASE_MS - 1);
+        ensure!(
+            left(q.clone()).await? == Some(1),
+            "a lease does not count down on the queue's clock"
+        );
+        ok(q.renew(&held, LEASE_MS).await, "renew")?;
+        ensure!(
+            left(q.clone()).await? == Some(LEASE_MS),
+            "a renewed lease does not report its new length left"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            left(q.clone()).await?.is_none(),
+            "an expired lease reports time left"
+        );
+        let (again, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("an expired lease was not claimed")?;
+        ok(q.complete(&again).await, "complete")?;
+        ensure!(
+            left(q.clone()).await?.is_none(),
+            "an ended lease reports time left"
+        );
+        Ok(())
+    })
+}
+
+fn renews_says_so(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a run never enqueued was not claimed")?;
+        ok(q.renew(&held, LEASE_MS).await, "renew")?;
+        ensure!(
+            q.renews(),
+            "a queue whose renew works says it does not renew, so hosts fail its jobs"
+        );
+        ok(q.complete(&held).await, "complete")?;
         Ok(())
     })
 }

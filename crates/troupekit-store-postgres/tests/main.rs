@@ -369,6 +369,72 @@ async fn hosts_opening_together_migrate_once() {
     store.put("k", vec![1]).await.unwrap();
 }
 
+/// A schema one step behind the newest, holding a pending and a leased
+/// job, migrates to `SCHEMA_VERSION` with both jobs kept and neither
+/// private, so workers still take them. A fresh schema is at
+/// `SCHEMA_VERSION` with the private job column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_before_private_jobs_keeps_its_jobs_for_workers() {
+    let Some(url) = url("a_schema_before_private_jobs_keeps_its_jobs_for_workers") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let pending = RunId::new();
+    let leased = RunId::new();
+    store.enqueue(pending, 0).await.unwrap();
+    store.enqueue(leased, 0).await.unwrap();
+    drop(store);
+    let before = troupekit_store_postgres::SCHEMA_VERSION - 1;
+    raw(
+        &url,
+        &format!(
+            "ALTER TABLE {schema}.job DROP COLUMN private; \
+             UPDATE {schema}.job SET state = 'leased', claim_at_ms = 1, token = 1 \
+             WHERE run_id = '{leased}'; \
+             UPDATE {schema}.troupekit_meta SET value = '{before}' WHERE key = 'schema_version';"
+        ),
+    )
+    .await;
+    let store = builder(&url, &schema).open().await.unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let task = tokio::spawn(conn);
+    let version: String = client
+        .query_one(
+            &format!("SELECT value FROM {schema}.troupekit_meta WHERE key = 'schema_version'"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        version,
+        troupekit_store_postgres::SCHEMA_VERSION.to_string()
+    );
+    let private: i64 = client
+        .query_one(
+            &format!("SELECT count(*) FROM {schema}.job WHERE private"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(private, 0, "an upgraded job became private");
+    drop(client);
+    task.await.unwrap().unwrap();
+    let mut taken: Vec<RunId> = store
+        .claim_due(10, 60_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.run_id)
+        .collect();
+    taken.sort();
+    let mut want = vec![pending, leased];
+    want.sort();
+    assert_eq!(taken, want, "a worker did not take an upgraded job");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn foreign_and_newer_schemas_are_refused() {
     let Some(url) = url("foreign_and_newer_schemas_are_refused") else {
