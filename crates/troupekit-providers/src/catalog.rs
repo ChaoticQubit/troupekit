@@ -253,7 +253,7 @@ pub const BUILTIN_CATALOG: &str = include_str!("../catalog/providers.toml");
 /// The provider catalog: vendors as data.
 ///
 /// Loaded from TOML `[[vendor]]` tables with `[[vendor.model]]` rows and
-/// top-level `[[embedding]]` rows. [`connect`](Catalog::connect) turns a
+/// top-level `[[embedding]]` rows. `connect` turns a
 /// `vendor/model` choice into a ready [`Model`].
 ///
 /// # Examples

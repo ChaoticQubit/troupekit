@@ -463,7 +463,7 @@ impl Model for FallbackModel {
 
 /// Fills in `usage.cost_usd_micros` from catalog prices on every reply.
 ///
-/// [`Catalog::connect`](crate::Catalog::connect) wraps each model in one;
+/// `Catalog::connect` wraps each model in one;
 /// [`price`](MeteredModel::price) exposes the rates and whether they were
 /// verified. It prices its own replies, so a retry or fallback over it
 /// bills the sum of its priced tries.

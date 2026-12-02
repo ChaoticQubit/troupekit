@@ -32,7 +32,7 @@ pub const RESEND_NOTE_BYTES: usize = 512;
 ///
 /// Providers, fakes and middleware all implement it, so callers hold
 /// `Box<dyn Model>`. Build one from the catalog with
-/// [`Catalog::connect`](crate::Catalog::connect), or directly with
+/// `Catalog::connect`, or directly with
 /// [`HttpModel::new`].
 #[async_trait]
 pub trait Model: Send + Sync {

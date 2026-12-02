@@ -3,7 +3,7 @@
 //! Four wire protocols (Anthropic, OpenAI, OpenAI-compatible and Gemini), a
 //! provider catalog, injected transports and middleware sit behind one
 //! [`Model`] trait. Start with [`Catalog::load`] and
-//! [`Catalog::connect`], which turns a `vendor/model` choice into a
+//! `Catalog::connect`, which turns a `vendor/model` choice into a
 //! metered model; wrap it in [`RetryModel`] or [`FallbackModel`] as needed.
 //! The [`route`] module picks a model per request.
 //!
@@ -15,7 +15,7 @@
 //! # Features
 //!
 //! - `reqwest` (default): adds the reqwest [`Transport`]
-//!   (`reqwest_transport::ReqwestTransport`) and [`Catalog::connect`], which
+//!   (`reqwest_transport::ReqwestTransport`) and `Catalog::connect`, which
 //!   uses it. Without it, pass your own transport to
 //!   [`Catalog::connect_with`].
 //! - `embeddings`: adds `HttpEmbedder` and the catalog's embedding
