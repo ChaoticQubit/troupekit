@@ -195,6 +195,21 @@ pub struct AgentRun {
     unrecorded: Vec<(String, Usage)>,
     #[serde(skip)]
     kept: KeptHolds,
+    #[serde(skip)]
+    last_embed: EmbedMemo,
+}
+
+/// The last text this run embedded for a lookup by meaning, keyed by the
+/// embedder's id and size, with its vector, so the model calls of one
+/// tool loop embed the same user text once. Kept in this process only: a
+/// restored run embeds once more. Two runs compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct EmbedMemo(Option<(String, usize, String, Vec<f32>)>);
+
+impl PartialEq for EmbedMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The reservations of calls whose cost the ledger has not taken yet,
@@ -388,6 +403,7 @@ impl AgentRun {
             record_error: None,
             unrecorded: Vec::new(),
             kept: KeptHolds::default(),
+            last_embed: EmbedMemo::default(),
         })
     }
 
@@ -1227,7 +1243,8 @@ impl AgentRun {
 
     /// Looks `k` up in the host's response cache, before the model call
     /// is admitted. Matching by meaning embeds the text through
-    /// `embed_admitted`, keeps the vector in `k` for storing, and takes the
+    /// `embed_admitted`, or reuses the run's last vector for the same text
+    /// and embedder, keeps the vector in `k` for storing, and takes the
     /// first live entry among the nearest at or above the threshold. A
     /// refused or failed embed, a store error or a stored reply that no
     /// longer decodes is a miss. Output: the reply, or `None`.
@@ -1241,11 +1258,16 @@ impl AgentRun {
         let (Some(embedder), Some(vectors)) = (io.cache_embedder(), io.cache_vectors()) else {
             return None;
         };
-        similar
-            .filter
-            .0
-            .insert("cache_embedder".to_string(), embedder.id().unwrap_or_default());
-        let vector = self.embed_admitted(io, embedder, &similar.text, used).await?;
+        let id = embedder.id().unwrap_or_default();
+        similar.filter.0.insert("cache_embedder".to_string(), id.clone());
+        let vector = match &self.last_embed.0 {
+            Some((was, dims, text, v)) if *was == id && *dims == embedder.dims() && *text == similar.text => v.clone(),
+            _ => {
+                let v = self.embed_admitted(io, embedder, &similar.text, used).await?;
+                self.last_embed.0 = Some((id, embedder.dims(), similar.text.clone(), v.clone()));
+                v
+            }
+        };
         let found = similar_hit(store, vectors, &k.scope, &vector, similar, now).await;
         similar.vector = Some(vector);
         found

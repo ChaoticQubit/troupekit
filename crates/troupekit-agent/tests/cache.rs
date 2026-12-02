@@ -445,6 +445,60 @@ async fn the_cache_embed_and_the_model_call_never_pass_the_run_cap_together() {
     assert!(c.s.model.seen().is_empty(), "the call the embed left no room for is never made");
 }
 
+struct CountedEmbeds(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl Embedder for CountedEmbeds {
+    fn dims(&self) -> usize {
+        256
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        HashingEmbedder::new(256).embed(texts).await
+    }
+
+    async fn embed_metered(
+        &self,
+        texts: &[String],
+    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Priced.embed_metered(texts).await
+    }
+}
+
+#[tokio::test]
+async fn one_user_text_is_embedded_once_per_run() {
+    use troupekit_agent::budget::PeriodLimit;
+    let embedder = Arc::new(CountedEmbeds(std::sync::atomic::AtomicUsize::new(0)));
+    let c = similar(
+        vec![
+            calls(&[("c1", "echo")]),
+            text("{\"n\": \"x\", \"items\": []}"),
+            text("{\"n\": 1, \"items\": [\"a\"]}"),
+        ],
+        embedder.clone(),
+    );
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let p = persona(&format!("tools = ['echo']\n[output]\nn = 'int'\nitems = 'list'\n{SIMILAR}"));
+    let mut run = AgentRun::new(&p, crate::run::ask(), limits, &c.s.io).await.unwrap();
+    assert!(matches!(run_to_end(&mut run, &c.s.io).await, StepOutcome::Done(_)));
+    assert_eq!(c.s.model.seen().len(), 3, "tool call, bad answer, repaired answer");
+    assert_eq!(
+        embedder.0.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the first two calls share the user text; the repair prompt is new text"
+    );
+    let model_calls = 3 * PRICE.cost_usd_micros(&usage(10, 5));
+    assert_eq!(run.usage().cost_usd_micros, model_calls + 2 * 3, "two embeds billed");
+    assert_eq!(c.s.ledger.usage("team").cost_usd_micros, run.usage().cost_usd_micros);
+}
+
 struct Unconfirmed;
 
 #[async_trait::async_trait]
