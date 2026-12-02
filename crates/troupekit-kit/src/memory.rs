@@ -319,7 +319,16 @@ pub(crate) async fn attach(
                 None => agent.knowledge_embedder(k).await?,
             };
             Some((
-                open_knowledge(&name, k, embedder, &store_path, spent, cap, recorder).await?,
+                open_knowledge(
+                    &name,
+                    k,
+                    embedder,
+                    agent.storage.open_sqlite(&store_path).await?,
+                    spent,
+                    cap,
+                    recorder,
+                )
+                .await?,
                 store_path,
             ))
         }
@@ -330,7 +339,7 @@ pub(crate) async fn attach(
             let path = m.sqlite.as_ref().expect("checked by the guard");
             match &found {
                 Some((opened, store_path)) if store_path == path => opened.store.clone(),
-                _ => SqliteStore::open(path).await?,
+                _ => agent.storage.open_sqlite(path).await?,
             }
         }
         (Some(_), Some((opened, _))) | (None, Some((opened, _))) => opened.store.clone(),
@@ -391,12 +400,11 @@ async fn open_knowledge(
     name: &str,
     k: &Knowledge,
     embedder: Arc<dyn Embedder>,
-    path: &Path,
+    store: SqliteStore,
     spent: &Mutex<Usage>,
     cap: Option<u64>,
     recorder: &Recorder<'_>,
 ) -> Result<Opened, KitError> {
-    let store = SqliteStore::open(path).await?;
     let mut settings = VectorSettings::new(embedder.dims());
     if let Some(id) = embedder.id() {
         settings = settings.with_embedder(id);

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use troupekit_core::store::{
     CheckpointStore, InteractionStore, ResponseCache, UsageLedger, VectorStore,
 };
+#[cfg(feature = "sqlite")]
+use troupekit_store_sqlite::{SqliteStore, SqliteStoreBuilder};
 
 pub(crate) type Opened = (
     Option<Arc<dyn CheckpointStore>>,
@@ -25,7 +27,7 @@ pub struct Storage(Kind);
 enum Kind {
     Memory,
     #[cfg(feature = "sqlite")]
-    Sqlite(PathBuf),
+    Sqlite(Box<SqliteStoreBuilder>),
     #[cfg(feature = "postgres")]
     Postgres(Arc<PgSlot>),
     Custom(Arc<dyn CheckpointStore>),
@@ -51,8 +53,25 @@ impl Storage {
     #[cfg(feature = "knowledge")]
     pub(crate) fn sqlite_path(&self) -> Option<&std::path::Path> {
         match &self.0 {
-            Kind::Sqlite(path) => Some(path),
+            Kind::Sqlite(store) => Some(store.path()),
             _ => None,
+        }
+    }
+
+    /// Opens the SQLite file at `path`: with this storage's settings and
+    /// key when it is the storage file, plain and default otherwise, so a
+    /// knowledge or memory file of its own is never encrypted.
+    /// Input: the path. Output: the store.
+    #[cfg(feature = "knowledge")]
+    pub(crate) async fn open_sqlite(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<SqliteStore, KitError> {
+        match &self.0 {
+            Kind::Sqlite(store) if store.path() == path => {
+                Ok(store.as_ref().clone().open().await?)
+            }
+            _ => Ok(SqliteStore::open(path).await?),
         }
     }
 
@@ -68,7 +87,17 @@ impl Storage {
     /// cloud spend is kept there too. Needs the `sqlite` feature, on by default.
     #[cfg(feature = "sqlite")]
     pub fn sqlite(path: impl Into<PathBuf>) -> Self {
-        Storage(Kind::Sqlite(path.into()))
+        Storage(Kind::Sqlite(Box::new(SqliteStore::builder(path.into()))))
+    }
+
+    /// Keeps checkpoints in the SQLite file `store` describes, with its
+    /// durability and, on a `sqlcipher` build, its key. The ledger, record,
+    /// cache and knowledge or memory sharing that file open it the same
+    /// way; knowledge or memory on a file of their own stay plain. The key
+    /// is a `Secret`, which does not zeroize. Input: the store builder.
+    #[cfg(feature = "sqlite")]
+    pub fn sqlite_store(store: SqliteStoreBuilder) -> Self {
+        Storage(Kind::Sqlite(Box::new(store)))
     }
 
     /// Keeps checkpoints in the Postgres database `store` describes, opened
@@ -101,8 +130,8 @@ impl Storage {
         match &self.0 {
             Kind::Memory => Ok((None, None, None, None)),
             #[cfg(feature = "sqlite")]
-            Kind::Sqlite(path) => {
-                let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(path).await?);
+            Kind::Sqlite(store) => {
+                let store = Arc::new(store.as_ref().clone().open().await?);
                 Ok((
                     Some(store.clone()),
                     Some(store.clone()),
@@ -138,9 +167,9 @@ impl Storage {
         assert!(dims > 0, "a cache embedder has a size");
         match &self.0 {
             #[cfg(feature = "sqlite")]
-            Kind::Sqlite(path) => {
-                use troupekit_store_sqlite::{SqliteStore, VectorSettings};
-                let store = SqliteStore::open(path).await?;
+            Kind::Sqlite(store) => {
+                use troupekit_store_sqlite::VectorSettings;
+                let store = store.as_ref().clone().open().await?;
                 let mut settings = VectorSettings::new(dims);
                 if let Some(id) = embedder {
                     settings = settings.with_embedder(id);
@@ -182,7 +211,7 @@ impl fmt::Debug for Storage {
         match &self.0 {
             Kind::Memory => f.write_str("Storage::memory()"),
             #[cfg(feature = "sqlite")]
-            Kind::Sqlite(path) => write!(f, "Storage::sqlite({path:?})"),
+            Kind::Sqlite(store) => write!(f, "Storage::sqlite({:?})", store.path()),
             #[cfg(feature = "postgres")]
             Kind::Postgres(_) => f.write_str("Storage::postgres(..)"),
             Kind::Custom(_) => f.write_str("Storage::custom(..)"),

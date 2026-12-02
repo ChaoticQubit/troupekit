@@ -112,6 +112,12 @@ impl SqliteStoreBuilder {
         self
     }
 
+    /// Returns the file this builder opens, as given to `builder`.
+    /// Input: none. Output: the path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Sets the time source of the job queue. Share it with the runner's io
     /// so leases and due times agree. Input: the clock. Output: the builder.
     /// Default `SystemClock`.

@@ -47,15 +47,15 @@ impl fmt::Debug for StoreKey {
 
 /// Builds the SQLite checkpoint storage of `sqlite_with`. Input: the file,
 /// the options and the optional key. Output: the storage, or
-/// `Unsupported` without the `sqlite` feature.
+/// `Unsupported` without the `sqlite` feature or for a key without the
+/// `sqlcipher` feature, so a keyed store is never opened plain.
 #[cfg(feature = "sqlite")]
 pub(crate) fn storage(
     path: &str,
     options: SqliteOptions,
     key: Option<&StoreKey>,
 ) -> Result<troupekit_kit::Storage, FfiError> {
-    let _ = sqlite_builder(path, options, key)?;
-    Ok(troupekit_kit::Storage::sqlite(path))
+    sqlite_builder(path, options, key).map(troupekit_kit::Storage::sqlite_store)
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -78,8 +78,21 @@ fn sqlite_builder(
     options: SqliteOptions,
     key: Option<&StoreKey>,
 ) -> Result<troupekit_store_sqlite::SqliteStoreBuilder, FfiError> {
-    let _ = (options, key);
-    Ok(troupekit_store_sqlite::SqliteStore::builder(path))
+    let durability = match options.durability {
+        StoreDurability::Full => troupekit_store_sqlite::Durability::Full,
+        StoreDurability::Normal => troupekit_store_sqlite::Durability::Normal,
+    };
+    let builder = troupekit_store_sqlite::SqliteStore::builder(path).durability(durability);
+    match key {
+        None => Ok(builder),
+        #[cfg(feature = "sqlcipher")]
+        Some(key) => Ok(builder.key(key.secret.clone())),
+        #[cfg(not(feature = "sqlcipher"))]
+        Some(_) => Err(FfiError::new(
+            ErrorCode::Unsupported,
+            "an encryption key needs troupekit built with the sqlcipher feature (#239)",
+        )),
+    }
 }
 
 #[cfg(all(test, feature = "sqlite"))]
