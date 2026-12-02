@@ -188,3 +188,204 @@ async fn a_stored_member_is_saved_without_the_debt_it_hands_over() {
     );
     assert_eq!(ledger.cost("goal:1"), 0);
 }
+
+/// A ledger with store holds that refuses every record while `down` is set
+/// and logs each hold it is asked to release, so a test sees which holds a
+/// member ends after it hands its debt over.
+#[derive(Default)]
+struct Holding {
+    inner: InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+    next: std::sync::atomic::AtomicU64,
+    released: std::sync::Mutex<Vec<u64>>,
+}
+
+impl Holding {
+    fn released(&self) -> Vec<u64> {
+        self.released.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Holding {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        _caps: &[(&str, u64)],
+        _amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.released.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+/// A checkpoint store that keeps the last checkpoint per run, lets a test
+/// replace it, and refuses every save while `down` is set.
+#[derive(Default)]
+struct Saves {
+    latest: std::sync::Mutex<std::collections::HashMap<troupekit_core::ids::RunId, troupekit_core::store::Checkpoint>>,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::CheckpointStore for Saves {
+    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("disk full".into()));
+        }
+        self.latest.lock().unwrap().insert(cp.run_id, cp);
+        Ok(())
+    }
+
+    async fn latest(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, CoreError> {
+        Ok(self.latest.lock().unwrap().get(&run_id).cloned())
+    }
+}
+
+/// A stored member on a holding ledger, and a call context for it whose
+/// caller writes `goal:1` and `user:1`. The first call, with no shared
+/// caller key, leaves the member done and owing both keys under hold 1,
+/// saved with that id; later calls with `shared` restore it from the store.
+struct Restored {
+    ledger: Arc<Holding>,
+    store: Arc<Saves>,
+    tool: AgentTool,
+    caller: troupekit_core::ids::RunId,
+    member: troupekit_core::ids::RunId,
+}
+
+impl Restored {
+    async fn new() -> Restored {
+        let ledger = Arc::new(Holding::default());
+        ledger.down.store(true, Ordering::SeqCst);
+        let model = FakeModel::new(vec![text("member answer")]);
+        let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        member_io.ledger = ledger.clone();
+        let store = Arc::new(Saves::default());
+        let tool = AgentTool::new(
+            "helper",
+            "Asks the helper.",
+            helper(),
+            Arc::new(member_io),
+            DelegateSettings::default().with_store(store.clone()),
+        )
+        .unwrap();
+        let caller = troupekit_core::ids::RunId::new();
+        let mut r = Restored {
+            ledger,
+            store,
+            tool,
+            caller,
+            member: caller,
+        };
+        let out = r.call(&[]).await;
+        assert!(out.owed.is_empty() && out.recorded_keys.is_empty());
+        let body: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+        r.member = body["member_run_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            r.unrecorded(),
+            json!([["goal:1", out.usage, 1], ["user:1", out.usage, 1]]),
+            "the member saves its owed cost with the hold id"
+        );
+        assert!(r.ledger.released().is_empty());
+        r
+    }
+
+    async fn call(&self, shared: &[&str]) -> ToolOutput {
+        let ctx = ToolContext::for_call(self.caller, 3, 0)
+            .with_ledger(
+                troupekit_core::store::LedgerId::of(self.ledger.as_ref()),
+                shared.iter().map(|k| k.to_string()).collect(),
+            )
+            .with_periods(
+                goal().scope,
+                Some(PeriodLimit {
+                    key: "user:1".into(),
+                    max_usd_micros: 1_000_000,
+                }),
+            );
+        troupekit_tools::Tool::call(&self.tool, json!({"task": "Go"}), &ctx)
+            .await
+            .unwrap()
+    }
+
+    fn unrecorded(&self) -> serde_json::Value {
+        let saved = self.store.latest.lock().unwrap();
+        saved[&self.member].state["unrecorded"].clone()
+    }
+
+    fn set_unrecorded(&self, value: serde_json::Value) {
+        let mut saved = self.store.latest.lock().unwrap();
+        saved.get_mut(&self.member).unwrap().state["unrecorded"] = value;
+    }
+}
+
+/// A restored member, with no hold of its own in memory, hands its whole
+/// debt over. It must end the store hold its saved entries name, which it
+/// only knows by id, or the hold fills the cap until it expires.
+#[tokio::test]
+async fn a_restored_member_ends_the_store_hold_of_the_debt_it_hands_over() {
+    let r = Restored::new().await;
+    let out = r.call(&["goal:1", "user:1"]).await;
+    assert_eq!(out.recorded_keys, ["goal:1", "user:1"]);
+    assert_eq!(out.owed.len(), 2, "the member hands over both keys");
+    assert_eq!(r.ledger.released(), [1], "the handed debt's hold was left live");
+    assert!(r.unrecorded().is_null(), "the member was saved without the debt");
+}
+
+/// The member cannot be saved without the debt, so it keeps the debt and
+/// the hold it is recorded against: nothing is released, and the caller
+/// is told the shared key is not recorded, so it records the cost itself.
+#[tokio::test]
+async fn a_member_that_cannot_save_keeps_its_debt_and_its_hold() {
+    let r = Restored::new().await;
+    r.store.down.store(true, Ordering::SeqCst);
+    let out = r.call(&["goal:1", "user:1"]).await;
+    assert!(out.recorded_keys.is_empty(), "{:?}", out.recorded_keys);
+    assert!(out.owed.is_empty());
+    assert!(r.ledger.released().is_empty(), "a hold the member still owes under was released");
+    assert_eq!(r.unrecorded().as_array().unwrap().len(), 2, "the saved member still owes");
+}
+
+/// A restored member hands over `goal:1` and still owes `user:1`. The
+/// handed entry's hold ends when no entry still owed names it; a hold an
+/// owed entry names stays, so its later `record_held` counts once.
+#[tokio::test]
+async fn a_partial_hand_over_ends_only_the_holds_no_owed_entry_names() {
+    let r = Restored::new().await;
+    let usage = r.unrecorded()[0][1].clone();
+    r.set_unrecorded(json!([["goal:1", usage, 7], ["user:1", usage, 9]]));
+    let out = r.call(&["goal:1"]).await;
+    assert_eq!(out.recorded_keys, ["goal:1"]);
+    assert_eq!(out.owed.len(), 1);
+    assert_eq!(r.ledger.released(), [7], "the handed hold stays live while the member owes");
+    assert_eq!(r.unrecorded(), json!([["user:1", usage, 9]]));
+
+    let r = Restored::new().await;
+    let usage = r.unrecorded()[0][1].clone();
+    let out = r.call(&["goal:1"]).await;
+    assert_eq!(out.owed.len(), 1);
+    assert!(
+        r.ledger.released().is_empty(),
+        "hold 1 was released while user:1 still owes under it"
+    );
+    assert_eq!(r.unrecorded(), json!([["user:1", usage, 1]]));
+}

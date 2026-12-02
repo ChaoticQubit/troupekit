@@ -464,21 +464,22 @@ impl AgentRun {
         self.unrecorded.splice(0..0, owed);
     }
 
-    /// Releases the holds kept for owed cost once nothing is owed, after
-    /// the debt in `handed` was handed over: the kept holds, and the store
-    /// holds `handed` names that no kept hold covers, which a restored run
-    /// only knows by those ids. Input: the io and the handed entries.
+    /// Releases the holds the debt in `handed` was held under once this run
+    /// no longer needs them: each store hold `handed` names that no entry
+    /// still owed here names, kept or known only by id, as a restored run
+    /// knows it, and every kept hold once nothing is owed. A hold an owed
+    /// entry still names stays, so its `record_held` counts once.
     pub(crate) async fn release_if_settled(&mut self, io: &dyn AgentIo, handed: &[(String, Usage, Option<u64>)]) {
-        if self.owes() {
-            return;
-        }
         let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
         ids.sort_unstable();
         ids.dedup();
-        ids.retain(|id| self.kept.0.iter().all(|r| r.stored() != Some(*id)));
-        let settled = self.settle(io).await;
-        assert!(settled.is_ok(), "settling nothing records nothing");
+        ids.retain(|id| self.unrecorded.iter().all(|(_, _, h)| *h != Some(*id)));
         for id in ids {
+            let at = self.kept.0.iter().position(|r| r.stored() == Some(id));
+            if let Some(at) = at {
+                release(io, self.kept.0.remove(at)).await;
+                continue;
+            }
             if let Err(e) = io.ledger().release(id).await {
                 trace!(
                     Trace::Budget,
@@ -487,6 +488,11 @@ impl AgentRun {
                     error = content(e.to_string()),
                 );
             }
+        }
+        if !self.owes() {
+            let settled = self.settle(io).await;
+            assert!(settled.is_ok(), "settling nothing records nothing");
+            assert!(self.kept.0.is_empty(), "a settled run keeps no hold");
         }
     }
 
