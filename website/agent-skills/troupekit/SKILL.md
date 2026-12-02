@@ -95,7 +95,7 @@ The macro takes the same keys as the builder: `tools = [order_status]`, `max_tok
 Spend limits:
 
 - All money is whole millionths of a US dollar (`u64`). `call` caps one model call, `run` caps the whole run. `None` means no limit.
-- Before every model call the run estimates the worst case: the request's input plus `max_tokens` of output, at the catalog price. If the estimate could cross a limit, the call is not made and the run returns `KitError::Paused { run_id, reason }`.
+- Before every model call the run estimates the call's cost at the catalog price: the request's input, counted as one token per byte of its JSON plus a fixed allowance, and `max_tokens` of output. The estimate leaves out the search results a hosted web search adds to the input. If the call could cross a limit, it is not made and the run returns `KitError::Paused { run_id, reason }`.
 - Set `max_tokens` to what the answer needs. A large `max_tokens` makes a tight `call` limit pause every run.
 - `Limits` also has `scope` and `user` layers that count spend across runs. Read https://troupekit.org/course/shared-budgets.html before you rely on them.
 
@@ -143,7 +143,7 @@ async fn main() -> Result<(), KitError> {
 
 ## A graph with checkpoints and resume
 
-`Graph` chains nodes. `.step(id, tool_fn)` runs a `#[tool]` fn, `.agent(id, agent)` runs an agent. A fn argument is the wiring: `input` reads the run's input, any other argument reads the output of the node with that id. An agent node reads the output of the node before it. An argument cannot share a name with a `#[tool]` fn, so give nodes ids that differ from the fn names.
+`Graph` chains nodes. `.step(id, tool_fn)` runs a `#[tool]` fn, `.agent(id, agent)` runs an agent. A fn argument is the wiring: `input` reads the run's input, any other argument reads the output of the node with that id. An agent node reads the output of the node before it. An argument cannot share a name with a `#[tool]` fn, so a node that a later fn reads needs an id that differs from every `#[tool]` fn name.
 
 `Storage::sqlite(path)` makes the run durable. `start(input)` saves the first checkpoint and returns the run id before any node runs. `resume(run_id)` runs it to the end and, after a crash, continues from the last finished step.
 
