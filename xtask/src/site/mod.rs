@@ -7,5 +7,6 @@ pub mod pdf_check;
 pub mod pdf_front;
 pub mod samples;
 pub mod seo;
+pub mod skill;
 pub mod versions;
 pub mod workflow;

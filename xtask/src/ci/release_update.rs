@@ -50,7 +50,7 @@ pub fn main(args: &[String]) -> Result<u8, String> {
 
 /// The first `version` in the [workspace.package] table, like the sed
 /// range the script used. Input: Cargo.toml text. Output: the version or "".
-fn workspace_version(manifest: &str) -> String {
+pub(crate) fn workspace_version(manifest: &str) -> String {
     let mut inside = false;
     for line in manifest.lines() {
         if !inside {

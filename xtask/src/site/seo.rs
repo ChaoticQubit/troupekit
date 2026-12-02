@@ -1,8 +1,10 @@
 //! `cargo xtask seo <root> [--check]`: adds search-engine files to the built
 //! docs site. Write mode gives every page from website/build/src a canonical
-//! link and an og:url in its head, and writes sitemap.xml and robots.txt.
+//! link and an og:url in its head, and writes sitemap.xml, robots.txt and
+//! the agent skills under .well-known/agent-skills/.
 //! Check mode exits 1 unless every built HTML page is in sitemap.xml with a
-//! canonical link to its own URL and robots.txt matches the generated one.
+//! canonical link to its own URL, robots.txt matches the generated one and
+//! every agent skill matches its source filled with the workspace version.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -11,6 +13,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::compat::{posix, read, rglob, write};
+use super::skill;
 
 const BASE: &str = "https://troupekit.org/";
 const NOT_PAGES: [&str; 3] = ["print.html", "404.html", "toc.html"];
@@ -160,6 +163,7 @@ fn write_mode(root: &Path) -> Result<u8, String> {
     }
     write(&html.join("sitemap.xml"), &sitemap(&urls))?;
     write(&html.join("robots.txt"), &robots())?;
+    skill::write_all(root, &html)?;
     println!("sitemap.xml lists {} pages", urls.len());
     Ok(0)
 }
@@ -194,6 +198,7 @@ fn check_mode(root: &Path) -> Result<u8, String> {
     if !robots_txt.is_file() || read(&robots_txt)? != robots() {
         bad.push("FAIL: robots.txt is missing or lacks the Content-Signal or Sitemap line".into());
     }
+    bad.extend(skill::check_all(root, &html)?);
     for rel in stray_hidden(&html)? {
         bad.push(format!(
             "FAIL: hidden entry {rel} would ship in the Pages artifact"
@@ -266,6 +271,20 @@ mod tests {
         }
         fs::write(src.join("SUMMARY.md"), "").unwrap();
         fs::write(html.join("print.html"), "").unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.4.3\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("website/agent-skills/troupekit")).unwrap();
+        fs::write(
+            root.join("website/agent-skills/troupekit/SKILL.md"),
+            format!(
+                "---\nname: troupekit\ndescription: d\n---\n\ntroupekit {}\n",
+                skill::PLACEHOLDER
+            ),
+        )
+        .unwrap();
         fs::write(html.join(".nojekyll"), "").unwrap();
         fs::create_dir_all(html.join(".well-known/agent-skills")).unwrap();
         fs::write(html.join(".well-known/agent-skills/index.json"), "{}").unwrap();
@@ -275,6 +294,18 @@ mod tests {
         assert!(main(std::slice::from_ref(&r))
             .unwrap_err()
             .ends_with("already has a canonical link"));
+        let built = html.join(skill::served("troupekit"));
+        let good = "---\nname: troupekit\ndescription: d\n---\n\ntroupekit 0.4.3\n";
+        assert_eq!(fs::read_to_string(&built).unwrap(), good);
+        for wrong in [
+            good.replace("0.4.3", skill::PLACEHOLDER),
+            good.replace("0.4.3", "0.4.2"),
+        ] {
+            fs::write(&built, wrong).unwrap();
+            assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        }
+        fs::write(&built, good).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
         fs::write(
             html.join("robots.txt"),
             format!("User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n"),
