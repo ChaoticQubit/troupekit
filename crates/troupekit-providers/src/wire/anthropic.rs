@@ -96,7 +96,8 @@ pub fn encode(
 
 /// Turns a whole Messages reply into the deltas its stream would yield.
 ///
-/// Thinking is skipped; server tool blocks become `Hosted`.
+/// Thinking and redacted thinking blocks become `ReasoningStarted`;
+/// server tool blocks become `Hosted`.
 ///
 /// # Errors
 ///

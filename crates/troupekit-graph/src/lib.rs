@@ -37,6 +37,8 @@
 //!     verified: true,
 //!     long_context: None,
 //!     search_usd_micros: 0,
+//!     cache_read_usd_micros_per_mtok: None,
+//!     cache_write_usd_micros_per_mtok: None,
 //! };
 //! let agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, price);
 //! let persona = "name = 'helper'\ndisplay_name = 'Helper'\nrole = 'Greets.'\n\

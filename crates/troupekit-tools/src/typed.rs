@@ -38,12 +38,12 @@ impl<A, F> TypedTool<A, F> {
 /// # Examples
 ///
 /// ```
-/// use schemars::JsonSchema;
 /// use serde::Deserialize;
 /// use std::sync::Arc;
-/// use troupekit_tools::{ToolContext, ToolOutput, ToolRegistry, typed_tool};
+/// use troupekit_tools::{JsonSchema, ToolContext, ToolOutput, ToolRegistry, typed_tool};
 ///
 /// #[derive(Deserialize, JsonSchema)]
+/// #[schema(crate = "::troupekit_tools")]
 /// struct Args {
 ///     city: String,
 /// }

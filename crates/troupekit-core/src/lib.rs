@@ -29,7 +29,7 @@
 //! };
 //! assert!(Message::new(Role::User, vec![call]).is_err());
 //!
-//! let step = Usage { input_tokens: 12, output_tokens: 3, cost_usd_micros: 40 };
+//! let step = Usage { input_tokens: 12, output_tokens: 3, cost_usd_micros: 40, ..Usage::default() };
 //! assert_eq!((step + step).cost_usd_micros, 80);
 //! # Ok(())
 //! # }

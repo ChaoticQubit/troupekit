@@ -54,7 +54,8 @@ impl<T: Tool + 'static> AsTool for T {
 /// ```
 /// use troupekit_kit::{Agent, tool};
 ///
-/// #[derive(serde::Deserialize, schemars::JsonSchema)]
+/// #[derive(serde::Deserialize, troupekit_kit::JsonSchema)]
+/// #[schema(crate = "::troupekit_kit::tools")]
 /// struct AddArgs {
 ///     a: i64,
 ///     b: i64,
