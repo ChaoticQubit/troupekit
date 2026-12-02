@@ -41,7 +41,7 @@ mod rusage {
         pub(super) rest: [i64; 13],
     }
 
-    extern "C" {
+    unsafe extern "C" {
         pub(super) fn getrusage(who: i32, usage: *mut Rusage) -> i32;
     }
 
