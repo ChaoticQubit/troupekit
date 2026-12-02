@@ -4,48 +4,64 @@ use troupekit_tools::OwedEntry;
 use troupekit_trace::{content, trace, Trace};
 
 /// An owed entry of a lost run that `settle_lost` could not record, and
-/// why: the ledger's error, or that it has neither a hold nor an op.
+/// why: the ledger's error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsettled {
     pub entry: OwedEntry,
     pub reason: String,
 }
 
-/// Settles once each entry `run_id` owed when another holder took the run
-/// before its step was saved: a hold with `record_held` on a ledger that
-/// records holds once, else an op with `record_once`, so the holder that
-/// settles the same entry counts it once. Any other entry is never
-/// recorded plainly. Each unsettled one is traced once. Output: the
-/// unsettled entries, in order.
+/// Records each entry `run_id` owed when another holder took the run
+/// before its step was saved: by its hold on a ledger that records holds
+/// once, else by its op with `record_once`, else by its hold, else, for
+/// a legacy entry with neither, plainly. One trace lists each entry and
+/// how it was recorded. Output: the entries the ledger refused, in order.
 pub async fn settle_lost(
     run_id: RunId,
     ledger: &dyn UsageLedger,
     entries: Vec<OwedEntry>,
 ) -> Vec<Unsettled> {
+    let held_once = ledger.records_held_once();
     let mut unsettled = Vec::new();
+    let mut settled = Vec::new();
     for entry in entries {
-        let held_once = ledger.records_held_once();
-        let recorded = match (entry.hold, entry.op.as_deref()) {
-            (Some(hold), _) if held_once => ledger.record_held(&entry.key, entry.usage, hold).await,
-            (_, Some(op)) => ledger.record_once(&entry.key, entry.usage, op).await,
-            (hold, None) => {
-                let reason = match hold {
-                    Some(_) => "the ledger cannot record a held entry once",
-                    None => "it has no hold or op to record it once",
-                };
-                unsettled.push(Unsettled {
-                    entry,
-                    reason: reason.into(),
-                });
-                continue;
-            }
+        let (key, usage) = (entry.key.as_str(), entry.usage);
+        let by_hold = entry.hold.filter(|_| held_once || entry.op.is_none());
+        let (method, id, recorded) = match (by_hold, entry.op.as_deref()) {
+            (Some(hold), _) => (
+                "record_held",
+                format!("hold {hold}"),
+                ledger.record_held(key, usage, hold).await,
+            ),
+            (_, Some(op)) => (
+                "record_once",
+                format!("op {op}"),
+                ledger.record_once(key, usage, op).await,
+            ),
+            (None, None) => (
+                "record",
+                "with no op or hold".to_string(),
+                ledger.record(key, usage).await,
+            ),
         };
-        if let Err(e) = recorded {
-            unsettled.push(Unsettled {
+        match recorded {
+            Ok(()) => settled.push(format!(
+                "{method} {key} {} micro-USD {id}",
+                usage.cost_usd_micros
+            )),
+            Err(e) => unsettled.push(Unsettled {
                 entry,
                 reason: e.to_string(),
-            });
+            }),
         }
+    }
+    if !settled.is_empty() {
+        trace!(
+            Trace::Budget,
+            "budget.settled",
+            run = run_id.to_string(),
+            entries = settled.join("; ")
+        );
     }
     for u in &unsettled {
         trace!(

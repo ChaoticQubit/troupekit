@@ -58,8 +58,8 @@ pub enum KitError {
     },
     /// Run `run_id` lost its lease or save to another holder before its
     /// step was saved, so the saved run is the other holder's. What it
-    /// owed was settled once in the ledger by hold or op; `unsettled`
-    /// names each entry the ledger refused or that had neither.
+    /// owed was recorded in the ledger, by hold or op where it had one;
+    /// `unsettled` names each entry the ledger refused.
     #[error("{}: {source}", troupekit_graph::settle::lost_text(*.run_id, .unsettled))]
     LeaseLost {
         run_id: RunId,
