@@ -2,7 +2,7 @@
 //! docs site. Write mode gives every page from website/build/src a canonical
 //! link and an og:url in its head, and writes sitemap.xml and robots.txt.
 //! Check mode exits 1 unless every built HTML page is in sitemap.xml with a
-//! canonical link to its own URL.
+//! canonical link to its own URL and robots.txt matches the generated one.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -103,6 +103,13 @@ fn sitemap(urls: &[String]) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{rows}</urlset>\n")
 }
 
+/// The robots.txt text. Input: none. Output: one group for every agent that
+/// allows the whole site and carries the Content Signals line in the form
+/// contentsignals.org serves, then the sitemap line.
+fn robots() -> String {
+    format!("User-agent: *\nContent-Signal: ai-train=yes, search=yes, ai-input=yes\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n")
+}
+
 /// Write mode. Input: repo root. Output: pages, sitemap.xml and robots.txt
 /// in website/build/html, and a count on stdout.
 fn write_mode(root: &Path) -> Result<u8, String> {
@@ -122,10 +129,7 @@ fn write_mode(root: &Path) -> Result<u8, String> {
         return Err("two pages share a URL".into());
     }
     write(&html.join("sitemap.xml"), &sitemap(&urls))?;
-    write(
-        &html.join("robots.txt"),
-        &format!("User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n"),
-    )?;
+    write(&html.join("robots.txt"), &robots())?;
     println!("sitemap.xml lists {} pages", urls.len());
     Ok(0)
 }
@@ -156,9 +160,9 @@ fn check_mode(root: &Path) -> Result<u8, String> {
             bad.push(format!("FAIL: {rel} has no canonical link to {url}"));
         }
     }
-    let robots = html.join("robots.txt");
-    if !robots.is_file() || !read(&robots)?.contains(&format!("Sitemap: {BASE}sitemap.xml")) {
-        bad.push("FAIL: robots.txt is missing or has no Sitemap line".into());
+    let robots_txt = html.join("robots.txt");
+    if !robots_txt.is_file() || read(&robots_txt)? != robots() {
+        bad.push("FAIL: robots.txt is missing or lacks the Content-Signal or Sitemap line".into());
     }
     for line in &bad {
         println!("{line}");
@@ -204,6 +208,9 @@ mod tests {
         );
         assert!(url_of("/a.html").is_err());
         assert!(url_of("a.md").is_err());
+        assert!(robots().starts_with(
+            "User-agent: *\nContent-Signal: ai-train=yes, search=yes, ai-input=yes\nAllow: /\n"
+        ));
     }
 
     #[test]
@@ -230,6 +237,14 @@ mod tests {
         assert!(main(std::slice::from_ref(&r))
             .unwrap_err()
             .ends_with("already has a canonical link"));
+        fs::write(
+            html.join("robots.txt"),
+            format!("User-agent: *\nAllow: /\n\nSitemap: {BASE}sitemap.xml\n"),
+        )
+        .unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::write(html.join("robots.txt"), robots()).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
         fs::write(html.join("c/b.html"), "<head></head>").unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         assert_eq!(main(&[r, "--chek".into()]).unwrap_err(), "--chek");
