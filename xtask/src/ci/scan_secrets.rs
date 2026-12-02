@@ -481,6 +481,31 @@ mod tests {
         );
     }
 
+    /// Splits a workflow into its top part and its jobs. Input: the text.
+    /// Output: the text before `jobs:` and (job, parts) per job, where
+    /// part 0 is the job-level text and each later part is one step.
+    fn jobs_of(workflow: &str) -> (&str, Vec<(String, Vec<String>)>) {
+        let (top, jobs) = workflow
+            .split_once("\njobs:\n")
+            .expect("a workflow has jobs");
+        let job_header = Regex::new(r"^  ([A-Za-z0-9_-]+):\s*$").expect("regex");
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for line in jobs.lines() {
+            if let Some(c) = job_header.captures(line) {
+                out.push((c[1].to_string(), vec![String::new()]));
+                continue;
+            }
+            let parts = &mut out.last_mut().expect("lines follow a job").1;
+            if line.starts_with("      - ") {
+                parts.push(String::new());
+            }
+            let part = parts.last_mut().expect("one part at least");
+            part.push_str(line);
+            part.push('\n');
+        }
+        (top, out)
+    }
+
     /// Finds the secrets a job reads that its scan-secrets step does not
     /// get. Input: a workflow's text. Output: (job, secret) per gap.
     fn scan_env_gaps(workflow: &str) -> Vec<(String, String)> {
@@ -492,31 +517,12 @@ mod tests {
                 .filter(|n| n != "GITHUB_TOKEN")
                 .collect()
         };
-        let (top, jobs) = workflow
-            .split_once("\njobs:\n")
-            .expect("a workflow has jobs");
-        let job_header = Regex::new(r"^  ([A-Za-z0-9_-]+):\s*$").expect("regex");
-        let mut bodies: Vec<(String, Vec<&str>)> = Vec::new();
-        for line in jobs.lines() {
-            match job_header.captures(line) {
-                Some(c) => bodies.push((c[1].to_string(), Vec::new())),
-                None => bodies.last_mut().expect("lines follow a job").1.push(line),
-            }
-        }
+        let (top, jobs) = jobs_of(workflow);
         let mut gaps = Vec::new();
-        for (job, lines) in bodies {
-            let mut steps: Vec<String> = vec![String::new()];
-            for line in &lines {
-                if line.starts_with("      - ") {
-                    steps.push(String::new());
-                }
-                let step = steps.last_mut().expect("one part at least");
-                step.push_str(line);
-                step.push('\n');
-            }
-            let shared: HashSet<String> = names(top).union(&names(&steps[0])).cloned().collect();
-            let read = names(&lines.join("\n"));
-            for scan in steps[1..].iter().filter(|s| s.contains("scan-secrets")) {
+        for (job, parts) in jobs {
+            let shared: HashSet<String> = names(top).union(&names(&parts[0])).cloned().collect();
+            let read = names(&parts.concat());
+            for scan in parts[1..].iter().filter(|s| s.contains("scan-secrets")) {
                 let got: HashSet<String> = shared.union(&names(scan)).cloned().collect();
                 let mut missing: Vec<&String> = read.difference(&got).collect();
                 missing.sort();
@@ -524,6 +530,73 @@ mod tests {
             }
         }
         gaps
+    }
+
+    /// Finds the uploads not gated on an earlier scan-secrets step of
+    /// their job. Input: a workflow's text. Output: "job: artifact" per
+    /// upload whose `if` lacks `steps.<scan>.outcome == 'success'` or has
+    /// an `||` around it; an upload with no `if` needs an earlier scan.
+    fn ungated_uploads(workflow: &str) -> Vec<String> {
+        let id = Regex::new(r"(?m)^\s+id:\s*(\S+)\s*$").expect("regex");
+        let name = Regex::new(r"(?m)^\s+name:\s*(\S+)\s*$").expect("regex");
+        let condition = Regex::new(r"(?m)^\s+if:\s*(.+)$").expect("regex");
+        let mut out = Vec::new();
+        for (job, parts) in jobs_of(workflow).1 {
+            let mut scans: Vec<String> = Vec::new();
+            for step in &parts[1..] {
+                if step.contains("scan-secrets") {
+                    scans.push(
+                        id.captures(step)
+                            .map_or(String::new(), |c| c[1].to_string()),
+                    );
+                    continue;
+                }
+                if !step.contains("actions/upload-artifact@") {
+                    continue;
+                }
+                let gated = match condition.captures(step) {
+                    None => !scans.is_empty(),
+                    Some(c) => {
+                        let rule = &c[1];
+                        !rule.contains("||")
+                            && scans.iter().any(|s| {
+                                !s.is_empty()
+                                    && rule.contains(&format!("steps.{s}.outcome == 'success'"))
+                            })
+                    }
+                };
+                if !gated {
+                    let artifact = name.captures(step).map_or("?".into(), |c| c[1].to_string());
+                    out.push(format!("{job}: {artifact}"));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_upload_guard_names_an_ungated_upload() {
+        let workflow = "jobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@x\n        with:\n          name: early\n      - name: scan\n        id: scan\n        run: cargo xtask scan-secrets out\n      - uses: actions/upload-artifact@x\n        if: always() && steps.scan.outcome == 'success'\n        with:\n          name: kept\n      - uses: actions/upload-artifact@x\n        if: always() && (env.R != 'true' || steps.scan.outcome == 'success')\n        with:\n          name: bypass\n      - uses: actions/upload-artifact@x\n        with:\n          name: implicit\n";
+        assert_eq!(
+            ungated_uploads(&format!("x\n{workflow}")),
+            ["a: early", "a: bypass"]
+        );
+    }
+
+    #[test]
+    fn every_e2e_and_mobile_upload_waits_for_a_clean_scan() {
+        let root = super::super::repo_root().join(".github/workflows");
+        let mut ungated = Vec::new();
+        for file in ["e2e.yml", "mobile.yml"] {
+            let text = std::fs::read_to_string(root.join(file)).expect("workflow");
+            assert!(text.contains("actions/upload-artifact@"), "{file} uploads");
+            ungated.extend(
+                ungated_uploads(&text)
+                    .into_iter()
+                    .map(|u| format!("{file} {u}")),
+            );
+        }
+        assert!(ungated.is_empty(), "{ungated:#?}");
     }
 
     #[test]
