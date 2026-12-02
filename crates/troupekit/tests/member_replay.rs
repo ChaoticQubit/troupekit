@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use serde_json::{json, Map};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use troupekit::agent::{
     InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo,
 };
@@ -75,12 +76,14 @@ fn answered(req: &troupekit::providers::CompletionRequest) -> bool {
 }
 
 /// A ledger that refuses every plain `record` of `refused` micro-USD, a
-/// member's first reply, and counts each `record_once` of that amount it
-/// adds, so a test sees how many of those replies reached the ledger.
+/// member's first reply, and the first `record_once` of it per op and key,
+/// and counts each `record_once` of that amount it adds, so a test sees
+/// how many of those replies reached the ledger.
 /// It keeps no store holds, so the member's debt is hold-less.
 struct RefusesFirstReply {
     inner: InMemoryLedger,
     refused: u64,
+    refused_ops: Mutex<HashSet<(String, String)>>,
     counted: AtomicUsize,
 }
 
@@ -98,6 +101,15 @@ impl UsageLedger for RefusesFirstReply {
     }
 
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let first = usage.cost_usd_micros == self.refused
+            && self
+                .refused_ops
+                .lock()
+                .unwrap()
+                .insert((op.to_string(), key.to_string()));
+        if first {
+            return Err(CoreError::Store("database is locked".into()));
+        }
         let before = self.inner.period_total(key).await?;
         self.inner.record_once(key, usage, op).await?;
         let after = self.inner.period_total(key).await?;
@@ -168,6 +180,7 @@ async fn a_replayed_store_less_member_call_counts_both_real_replies() {
     let ledger = Arc::new(RefusesFirstReply {
         inner: InMemoryLedger::default(),
         refused,
+        refused_ops: Mutex::new(HashSet::new()),
         counted: AtomicUsize::new(0),
     });
     let store = Arc::new(LosesStepTwo {
