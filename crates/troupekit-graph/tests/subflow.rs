@@ -590,8 +590,9 @@ async fn step_until_done(run: &mut GraphRun, io: &Flows) {
 const ANY_RACE: &str = "name = 'race'\nstart = 'a'\n[state]\ntopic = 'string'\nseed = 'string?'\nb = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'b'\n[[nodes]]\nid = 'c'\nkind = 'agent'\npersona = 'writer'\nreads = ['topic']\nwrites = 'summary'\n[[nodes]]\nid = 'j'\nkind = 'join'\nmode = 'any'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
 
 /// An any-join that closes while its losing agent branch still owes a
-/// reply the ledger refused moves that debt into the run before it drops
-/// the branch, so the run owes it and records it once.
+/// reply the ledger refused moves that debt, and the reply's in-process
+/// hold, into the run before it drops the branch, so the run owes it,
+/// keeps it held until it records it, and records it once.
 #[tokio::test]
 async fn an_any_join_keeps_what_its_losing_agent_owes() {
     use troupekit_core::store::UsageLedger;
@@ -602,6 +603,7 @@ async fn an_any_join_keeps_what_its_losing_agent_owes() {
     let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
         .await
         .unwrap();
+    let held = || troupekit_agent::budget::reserved_in_process(ledger.as_ref(), "user-1");
     ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
     step_until_done(&mut run, &io).await;
     assert_eq!(
@@ -614,11 +616,16 @@ async fn an_any_join_keeps_what_its_losing_agent_owes() {
         "the dropped loser's refused reply is owed by the run"
     );
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    assert!(
+        held() > 0,
+        "the dropped loser's reply stays held in this process"
+    );
     ledger
         .down
         .store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
     assert!(!run.owes());
+    assert_eq!(held(), 0, "recording the reply ends its hold");
     let paid = ledger.period_total("user-1").await.unwrap();
     assert!(paid > 0, "the loser's reply is recorded");
     assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));

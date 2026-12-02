@@ -150,6 +150,21 @@ impl Clone for KeptHolds {
     }
 }
 
+/// The in-process holds of calls whose cost a caller took over with
+/// `take_owed_with_holds`, kept by that caller until it records the cost,
+/// so a concurrent run in this process still sees the spend held. A clone
+/// starts empty, so only the original releases them; dropping releases.
+#[derive(Debug, Default)]
+pub struct OwedHolds {
+    _held: Vec<budget::Reservation>,
+}
+
+impl Clone for OwedHolds {
+    fn clone(&self) -> Self {
+        OwedHolds::default()
+    }
+}
+
 impl PartialEq for KeptHolds {
     fn eq(&self, _: &Self) -> bool {
         true
@@ -454,6 +469,19 @@ impl AgentRun {
         let taken = std::mem::take(&mut self.unrecorded);
         assert!(!self.owes());
         taken
+    }
+
+    /// Removes and returns everything this run owes, as `take_owed` does,
+    /// together with the in-process holds of the calls behind it, so a
+    /// caller that drops the run keeps the spend held until it records it.
+    /// Output: the entries in the order owed, and the holds.
+    pub fn take_owed_with_holds(&mut self) -> (Vec<(String, Usage, Option<u64>)>, OwedHolds) {
+        let holds = OwedHolds {
+            _held: std::mem::take(&mut self.kept.0),
+        };
+        let owed = self.take_owed();
+        assert!(self.kept.0.is_empty());
+        (owed, holds)
     }
 
     /// Removes and returns what this run owes under `keys`, per key, for

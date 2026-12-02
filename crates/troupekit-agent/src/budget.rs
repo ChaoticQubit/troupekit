@@ -286,6 +286,13 @@ fn reserved(id: usize, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the in-process reservations on `key` of `ledger`: the
+/// estimates of calls admitted in this process whose cost is not recorded
+/// yet, for a ledger that keeps no holds of its own. Read only.
+pub fn reserved_in_process(ledger: &dyn UsageLedger, key: &str) -> u64 {
+    reserved(ledger_id(ledger), key)
+}
+
 /// Checks a call costing up to `estimate` against every layer of `limits`,
 /// given `run_spent` so far and the ledger's period totals plus in-flight
 /// holds, in this process and in the store, and reserves nothing. Returns

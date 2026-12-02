@@ -487,6 +487,27 @@ pub struct GraphRun {
     owed: Vec<Owed>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owed_taken: Vec<Slot>,
+    #[serde(skip)]
+    owed_guards: OwedGuards,
+}
+
+/// The in-process holds of agent runs whose debt moved into `owed`, kept
+/// until `owed` is recorded. Process memory only: a checkpoint leaves
+/// them out, a clone starts empty, and runs compare equal whatever they
+/// hold.
+#[derive(Debug, Default)]
+struct OwedGuards(Vec<troupekit_agent::run::OwedHolds>);
+
+impl Clone for OwedGuards {
+    fn clone(&self) -> Self {
+        OwedGuards::default()
+    }
+}
+
+impl PartialEq for OwedGuards {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// One cost the ledger has not taken: its key, the usage, and the id of
@@ -577,6 +598,7 @@ impl GraphRun {
             gotos: 0,
             owed: Vec::new(),
             owed_taken: Vec::new(),
+            owed_guards: OwedGuards::default(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -1734,10 +1756,10 @@ impl GraphRun {
                 }
                 Finished::Flow { run: kept, .. } => {
                     let mut kept = kept.clone();
-                    self.owed.extend(kept.take_owed());
+                    self.owed.extend(kept.take_owed(&mut OwedGuards::default()));
                     match i.map(|i| &mut self.branches[i].at) {
                         Some(At::Flow { run: current }) if kept.run_id == current.run_id => {
-                            let _settled = current.take_owed();
+                            let _settled = current.take_owed(&mut OwedGuards::default());
                             usage_past(kept.usage(), current.usage())
                         }
                         _ => kept.usage(),
@@ -2050,18 +2072,21 @@ impl GraphRun {
             }
             self.owed.remove(0);
         }
+        self.owed_guards.0.clear();
     }
 
     /// Removes and returns everything this run owes: its own refused tool
     /// spend, the refused spend of its pending kept tool results, and what
     /// its agent and child flow branches owe at any depth,
-    /// per key with its hold id, for a parent that drops this run. The run
-    /// then owes nothing. Output: the entries.
-    fn take_owed(&mut self) -> Vec<Owed> {
+    /// per key with its hold id, for a parent that drops this run. The
+    /// in-process holds behind them move to `guards`. The run then owes
+    /// nothing. Output: the entries.
+    fn take_owed(&mut self, guards: &mut OwedGuards) -> Vec<Owed> {
         self.take_pending_kept_owed();
         let mut out = std::mem::take(&mut self.owed);
+        guards.0.append(&mut self.owed_guards.0);
         for b in &mut self.branches {
-            out.extend(take_branch_owed(&mut b.at));
+            out.extend(take_branch_owed(&mut b.at, guards));
         }
         assert!(!self.owes(), "a run that gave up its debt owes nothing");
         out
@@ -2071,7 +2096,7 @@ impl GraphRun {
     /// owes into this run's `owed`, so dropping the run never drops a cost
     /// the ledger has not taken, then marks the branch left.
     fn leave(&mut self, i: usize) {
-        let debt = take_branch_owed(&mut self.branches[i].at);
+        let debt = take_branch_owed(&mut self.branches[i].at, &mut self.owed_guards);
         self.owed.extend(debt);
         self.branches[i].at = At::Left;
     }
@@ -2608,7 +2633,8 @@ impl GraphRun {
                 At::Flow { run } => self.usage += run.usage(),
                 _ => {}
             }
-            self.owed.extend(take_branch_owed(&mut b.at));
+            let debt = take_branch_owed(&mut b.at, &mut self.owed_guards);
+            self.owed.extend(debt);
         }
         let at = first.expect("the join has a parked branch");
         kept.insert(
@@ -3641,12 +3667,17 @@ async fn mark_child(child: &mut GraphRun, node: &str, store: &dyn CheckpointStor
 }
 
 /// Removes and returns what the agent or child flow run at `at` owes, per
-/// key with its hold id; other branches owe nothing. Input: the branch's
-/// place. Output: the entries, empty when nothing is owed.
-fn take_branch_owed(at: &mut At) -> Vec<Owed> {
+/// key with its hold id, and moves the in-process holds behind it to
+/// `guards`; other branches owe nothing. Input: the branch's place and the
+/// guards. Output: the entries, empty when nothing is owed.
+fn take_branch_owed(at: &mut At, guards: &mut OwedGuards) -> Vec<Owed> {
     match at {
-        At::Agent { run, .. } => run.take_owed(),
-        At::Flow { run } => run.take_owed(),
+        At::Agent { run, .. } => {
+            let (owed, holds) = run.take_owed_with_holds();
+            guards.0.push(holds);
+            owed
+        }
+        At::Flow { run } => run.take_owed(guards),
         _ => Vec::new(),
     }
 }
