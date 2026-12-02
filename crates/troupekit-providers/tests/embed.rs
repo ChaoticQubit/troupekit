@@ -188,8 +188,7 @@ async fn a_failed_batch_keeps_what_the_earlier_batches_cost() {
     let first = r#"{"data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[0.0,1.0]}],"usage":{"prompt_tokens":5}}"#;
     let second = r#"{"data":[],"usage":{"prompt_tokens":3}}"#;
     let e = priced_small(vec![Scripted::body(200, first), Scripted::body(200, second)]);
-    let err = e.embed_metered(&texts(3)).await.unwrap_err();
-    let (error, spent) = err.split();
+    let troupekit_context::embed::EmbedFailure { error, usage: spent } = e.embed_metered(&texts(3)).await.unwrap_err();
     assert!(matches!(error, ContextError::Embed(_)), "{error:?}");
     assert_eq!((spent.input_tokens, spent.cost_usd_micros), (8, 8));
 }

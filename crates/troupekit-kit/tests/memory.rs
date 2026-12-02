@@ -240,7 +240,7 @@ impl Embedder for PerByte {
         self.inner.embed(texts).await
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let bytes: u64 = texts.iter().map(|t| t.len() as u64).sum();
         let usage = Usage { input_tokens: bytes, cost_usd_micros: bytes, ..Default::default() };
         Ok(troupekit_context::embed::Embedded { vectors: self.inner.embed(texts).await?, usage })
@@ -522,7 +522,7 @@ impl Embedder for Priced {
     async fn embed_metered(
         &self,
         texts: &[String],
-    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let usage = Usage {
             input_tokens: 10,
             cost_usd_micros: 9,

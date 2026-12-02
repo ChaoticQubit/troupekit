@@ -166,7 +166,7 @@ impl Embedder for Priced {
         self.0.embed(texts).await
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let usage = troupekit_core::event::Usage { input_tokens: 3, cost_usd_micros: 5, ..Default::default() };
         Ok(troupekit_context::embed::Embedded { vectors: self.0.embed(texts).await?, usage })
     }

@@ -355,7 +355,7 @@ impl Embedder for Priced {
     async fn embed_metered(
         &self,
         texts: &[String],
-    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let usage = troupekit_core::event::Usage {
             input_tokens: 4,
             cost_usd_micros: 3,
@@ -412,7 +412,7 @@ impl Embedder for WholeCap {
     async fn embed_metered(
         &self,
         texts: &[String],
-    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         let usage = troupekit_core::event::Usage {
             input_tokens: 12,
             cost_usd_micros: 1_000_000,
@@ -460,7 +460,7 @@ impl Embedder for CountedEmbeds {
     async fn embed_metered(
         &self,
         texts: &[String],
-    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Priced.embed_metered(texts).await
     }
@@ -514,7 +514,7 @@ impl Embedder for Unconfirmed {
     async fn embed_metered(
         &self,
         texts: &[String],
-    ) -> Result<troupekit_context::embed::Embedded, ContextError> {
+    ) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
         Priced.embed_metered(texts).await
     }
 

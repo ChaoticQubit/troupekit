@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use troupekit_context::embed::{Embedded, Embedder};
+use troupekit_context::embed::{EmbedFailure, Embedded, Embedder};
 use troupekit_context::ContextError;
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
@@ -222,7 +222,7 @@ impl HttpEmbedder {
         Ok(out)
     }
 
-    async fn embed_batch(&self, batch: &[String]) -> Result<Embedded, ContextError> {
+    async fn embed_batch(&self, batch: &[String]) -> Result<Embedded, EmbedFailure> {
         assert!(
             !batch.is_empty() && batch.len() <= self.max_batch,
             "batch size out of range"
@@ -233,11 +233,12 @@ impl HttpEmbedder {
             .await
             .map_err(|e| self.fail(format!("transport: {:?}", e.kind)))?;
         let paid = (200..300).contains(&reply.status);
+        let charged = |error: ContextError| EmbedFailure { error, usage: self.batch_usage(&Value::Null, batch) };
         let body = read_body(reply.body.as_mut(), self.reply_limit(batch.len()))
             .await
             .map_err(|e| {
                 let error = self.fail(e.message);
-                if paid { error.billed(self.batch_usage(&Value::Null, batch)) } else { error }
+                if paid { charged(error) } else { error.into() }
             })?;
         if !paid {
             let text: String = self
@@ -245,14 +246,13 @@ impl HttpEmbedder {
                 .chars()
                 .take(ERROR_SNIPPET_CHARS)
                 .collect();
-            return Err(self.fail(format!("HTTP {}: {text}", reply.status)));
+            return Err(self.fail(format!("HTTP {}: {text}", reply.status)).into());
         }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| {
-            self.fail("reply is not JSON")
-                .billed(self.batch_usage(&Value::Null, batch))
-        })?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| charged(self.fail("reply is not JSON")))?;
         let usage = self.batch_usage(&value, batch);
-        let vectors = self.decode(&value, batch.len()).map_err(|e| e.billed(usage))?;
+        let vectors = self
+            .decode(&value, batch.len())
+            .map_err(|error| EmbedFailure { error, usage })?;
         Ok(Embedded { vectors, usage })
     }
 }
@@ -271,20 +271,23 @@ impl Embedder for HttpEmbedder {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         match self.embed_metered(texts).await {
             Ok(out) => Ok(out.vectors),
-            Err(e) => Err(e.split().0),
+            Err(failure) => Err(failure.error),
         }
     }
 
     /// Embeds in requests of at most `max_batch` texts and adds up what
     /// each reply says it used, priced at the catalog rate. A failure
     /// carries what the earlier batches and a paid failing reply cost.
-    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
         if texts.iter().any(|t| t.trim().is_empty()) {
-            return Err(ContextError::Invalid("cannot embed a blank text".into()));
+            return Err(ContextError::Invalid("cannot embed a blank text".into()).into());
         }
         let mut out = Embedded::default();
         for batch in texts.chunks(self.max_batch) {
-            let one = self.embed_batch(batch).await.map_err(|e| e.billed(out.usage))?;
+            let one = self.embed_batch(batch).await.map_err(|failure| EmbedFailure {
+                error: failure.error,
+                usage: out.usage + failure.usage,
+            })?;
             out.vectors.extend(one.vectors);
             out.usage += one.usage;
         }

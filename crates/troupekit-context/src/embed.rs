@@ -12,6 +12,33 @@ pub struct Embedded {
     pub usage: Usage,
 }
 
+/// A failed `embed_metered` call and what the vendor still charged for
+/// it, zero when nothing was charged, so a metered caller bills a paid
+/// failure. `?` turns any `ContextError` into one with zero usage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbedFailure {
+    pub error: ContextError,
+    pub usage: Usage,
+}
+
+impl From<ContextError> for EmbedFailure {
+    fn from(error: ContextError) -> Self {
+        EmbedFailure { error, usage: Usage::default() }
+    }
+}
+
+impl std::fmt::Display for EmbedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for EmbedFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Turns texts into fixed-length vectors for a `VectorStore`.
 /// Object safe, so the model can be chosen at runtime as `Arc<dyn Embedder>`.
 /// `embed` returns one vector of `dims()` floats per input text, in order.
@@ -30,9 +57,9 @@ pub trait Embedder: Send + Sync {
     /// Embeds like `embed` and reports what the call cost. Default: the
     /// vectors of `embed` with zero usage, right for an embedder that runs
     /// on this device; an embedder that bills per token overrides it and
-    /// returns a failure it was charged for as `ContextError::Billed`.
-    /// Output: the vectors and usage, or the error.
-    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+    /// returns a failure with what it was charged for it.
+    /// Output: the vectors and usage, or the failure.
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
         Ok(Embedded { vectors: self.embed(texts).await?, usage: Usage::default() })
     }
 
@@ -115,7 +142,7 @@ impl Embedder for Meter<'_> {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         match self.embed_metered(texts).await {
             Ok(out) => Ok(out.vectors),
-            Err(e) => Err(e.split().0),
+            Err(failure) => Err(failure.error),
         }
     }
 
@@ -123,25 +150,26 @@ impl Embedder for Meter<'_> {
         self.inner.max_batch()
     }
 
-    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
         let size = self.inner.max_batch().filter(|n| *n > 0).unwrap_or(texts.len().max(1));
         let mut all = Embedded::default();
         for batch in texts.chunks(size) {
             if let Some(cap) = self.cap_usd_micros {
                 if !self.inner.price_verified() {
-                    return Err(ContextError::Embed("the embedder's price is not confirmed, so it cannot run under a spend cap".into()));
+                    let error = ContextError::Embed("the embedder's price is not confirmed, so it cannot run under a spend cap".into());
+                    return Err(EmbedFailure { error, usage: all.usage });
                 }
                 let worst = worst_cost_usd_micros(batch, self.inner.price_usd_micros_per_mtok());
                 if self.spent().cost_usd_micros.saturating_add(worst) > cap {
-                    return Err(ContextError::Embed(format!("embedding would pass the spend cap of {cap} USD micros")));
+                    let error = ContextError::Embed(format!("embedding would pass the spend cap of {cap} USD micros"));
+                    return Err(EmbedFailure { error, usage: all.usage });
                 }
             }
             let out = match self.inner.embed_metered(batch).await {
                 Ok(out) => out,
-                Err(e) => {
-                    let (error, spent) = e.split();
-                    *self.used.lock().unwrap_or_else(|p| p.into_inner()) += spent;
-                    return Err(error.billed(all.usage + spent));
+                Err(failure) => {
+                    *self.used.lock().unwrap_or_else(|p| p.into_inner()) += failure.usage;
+                    return Err(EmbedFailure { error: failure.error, usage: all.usage + failure.usage });
                 }
             };
             *self.used.lock().unwrap_or_else(|p| p.into_inner()) += out.usage;
@@ -284,7 +312,7 @@ mod tests {
             Ok(vec![vec![1.0, 0.0]; texts.len()])
         }
 
-        async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
+        async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
             let usage = Usage { input_tokens: 10, cost_usd_micros: 7, ..Usage::default() };
             Ok(Embedded { vectors: self.embed(texts).await?, usage })
         }
