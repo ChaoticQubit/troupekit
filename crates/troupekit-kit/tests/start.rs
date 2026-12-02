@@ -593,6 +593,16 @@ async fn paying_graph(
     store: Arc<InMemCheckpoints>,
     ledger: Arc<Downable>,
 ) -> troupekit::BuiltGraph {
+    paying_graph_with(store, ledger, None).await
+}
+
+/// `paying_graph` with `retries` tries in a row, when given, in place of
+/// the builder's default. Output: the built graph.
+async fn paying_graph_with(
+    store: Arc<InMemCheckpoints>,
+    ledger: Arc<Downable>,
+    retries: Option<u32>,
+) -> troupekit::BuiltGraph {
     let pay = troupekit_tools::typed_tool(
         "pay",
         "pays for the input",
@@ -604,7 +614,7 @@ async fn paying_graph(
             Ok(troupekit_tools::ToolOutput::text(args.input).with_usage(spend))
         },
     );
-    troupekit::Graph::new("payer")
+    let graph = troupekit::Graph::new("payer")
         .step("pay", pay)
         .limits(troupekit_agent::Limits {
             user: Some(troupekit_agent::PeriodLimit {
@@ -614,10 +624,12 @@ async fn paying_graph(
             ..Default::default()
         })
         .ledger(ledger)
-        .checkpoints(Storage::custom(store))
-        .build()
-        .await
-        .unwrap()
+        .checkpoints(Storage::custom(store));
+    let graph = match retries {
+        Some(n) => graph.retries(n),
+        None => graph,
+    };
+    graph.build().await.unwrap()
 }
 
 /// A graph run that ends while its tool's spend is refused is not
@@ -671,5 +683,44 @@ async fn graph_run_returns_after_its_owed_spend_is_recorded() {
         ledger.period_total("user-1").await.unwrap(),
         700,
         "the owed spend is recorded before the run returns"
+    );
+}
+/// A graph `run_with` whose tool's 700 the ledger refuses past the retry
+/// cap fails with `Retries` naming the run, the key and the amount, and a
+/// later `resume_for`, once the ledger is back, records the 700 once.
+#[tokio::test]
+async fn graph_run_with_names_the_debt_it_still_owes_when_its_tries_run_out() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let built = paying_graph_with(
+        Arc::new(InMemCheckpoints::default()),
+        ledger.clone(),
+        Some(0),
+    )
+    .await;
+    let err = built.run_with("hi").await.unwrap_err();
+    let KitError::Retries {
+        run_id, last_error, ..
+    } = err
+    else {
+        panic!("expected Retries, got {err}");
+    };
+    assert!(last_error.starts_with("usage ledger: "), "{last_error}");
+    assert!(last_error.contains(&run_id.to_string()), "{last_error}");
+    assert!(last_error.contains("user-1 700 micro-USD"), "{last_error}");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let progress = built.resume_for(run_id, LONG).await.unwrap();
+    assert!(matches!(progress, Progress::Done(_)), "{progress:?}");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    let again = built.resume_for(run_id, LONG).await.unwrap();
+    assert!(matches!(again, Progress::Done(_)), "{again:?}");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
     );
 }

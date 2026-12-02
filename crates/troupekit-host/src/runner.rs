@@ -36,31 +36,10 @@ fn owed_retry_ms(tries: u32) -> i64 {
 /// ledger outage of hours is still recorded. The debt stays in the run.
 const OWED_TRIES_MAX: u32 = 295;
 
-/// The most owed entries a failed job's error lists by name.
-const OWED_LISTED_MAX: usize = 16;
-
 /// The error a job fails with when `run` still owes after `tries` tries:
-/// `base`, when given, then the run id, each key and amount up to
-/// `OWED_LISTED_MAX` and the total. Output: the error text.
+/// `base`, when given, then `GraphRun::debt_text`. Output: the error text.
 fn owed_error(run: &GraphRun, tries: u32, base: Option<&str>) -> String {
-    let debts = run.debts();
-    assert!(!debts.is_empty(), "only an owing run fails on its debt");
-    let total = debts
-        .iter()
-        .fold(0u64, |sum, (_, micros)| sum.saturating_add(*micros));
-    let mut listed: Vec<String> = debts
-        .iter()
-        .take(OWED_LISTED_MAX)
-        .map(|(key, micros)| format!("{key} {micros} micro-USD"))
-        .collect();
-    if debts.len() > OWED_LISTED_MAX {
-        listed.push(format!("and {} more", debts.len() - OWED_LISTED_MAX));
-    }
-    let owed = format!(
-        "run {} still owes after {tries} tries to record it: {}; total {total} micro-USD",
-        run.run_id(),
-        listed.join(", ")
-    );
+    let owed = run.debt_text(tries);
     match base {
         Some(base) => format!("{base}; {owed}"),
         None => owed,

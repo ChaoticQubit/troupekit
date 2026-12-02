@@ -1359,8 +1359,9 @@ impl Tool for StepTool {
 /// still owes a cost the ledger refused: the next step records it first.
 /// `None` when the run goes on or owes nothing, so no call reports an
 /// ended run while its cost is outside the ledger. Fails with `Retries`
-/// once more than `max_retries` tries in a row were refused; the
-/// checkpoint keeps the debt for a later resume.
+/// once more than `max_retries` tries in a row were refused, naming the
+/// run and each key and amount it owes; the checkpoint keeps the debt for
+/// a later resume.
 fn owed_retry_at(
     run: &GraphRun,
     outcome: &GraphOutcome,
@@ -1383,7 +1384,7 @@ fn owed_retry_at(
         return Err(KitError::Retries {
             run_id: run.run_id(),
             attempts: tries,
-            last_error: "usage ledger: the run's cost is not recorded yet".into(),
+            last_error: format!("usage ledger: {}", run.debt_text(tries)),
         });
     }
     let wait = crate::built::retry_delay(tries - 1, None);

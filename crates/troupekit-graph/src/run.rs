@@ -494,6 +494,9 @@ pub struct GraphRun {
 /// and a repeated record never counts twice.
 type Owed = (String, Usage, Option<u64>);
 
+/// The most owed entries `GraphRun::debt_text` lists by name.
+const DEBTS_LISTED_MAX: usize = 16;
+
 /// Whether a count is zero, such as owed settle tries or goto moves, so
 /// a checkpoint without them keeps the 0.4.0 shape. Input: the count.
 fn no_tries(n: &u32) -> bool {
@@ -944,6 +947,31 @@ impl GraphRun {
             }
         }
         out
+    }
+
+    /// Names what this owing run still owes after `tries` tries to record
+    /// it: the run id, each key and amount from `debts`, at most
+    /// `DEBTS_LISTED_MAX` of them, and the total, for a caller that stops
+    /// retrying. Output: the text.
+    pub fn debt_text(&self, tries: u32) -> String {
+        let debts = self.debts();
+        assert!(!debts.is_empty(), "only an owing run names its debt");
+        let total = debts
+            .iter()
+            .fold(0u64, |sum, (_, micros)| sum.saturating_add(*micros));
+        let mut listed: Vec<String> = debts
+            .iter()
+            .take(DEBTS_LISTED_MAX)
+            .map(|(key, micros)| format!("{key} {micros} micro-USD"))
+            .collect();
+        if debts.len() > DEBTS_LISTED_MAX {
+            listed.push(format!("and {} more", debts.len() - DEBTS_LISTED_MAX));
+        }
+        format!(
+            "run {} still owes after {tries} tries to record it: {}; total {total} micro-USD",
+            self.run_id,
+            listed.join(", ")
+        )
     }
 
     /// Returns, per branch, whether the next step's kept writes hold a
