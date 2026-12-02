@@ -425,14 +425,24 @@ impl SqliteStore {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, CoreError> + Send + 'static,
     {
+        self.spawn(f).await.unwrap_or_else(join_failed)
+    }
+
+    /// Starts `f` on the blocking pool with the locked connection, as
+    /// `call` does, at once and without waiting: the job runs to its end
+    /// whether or not the handle is awaited. Needs a tokio runtime.
+    /// Output: the job's handle.
+    pub(crate) fn spawn<T, F>(&self, f: F) -> tokio::task::JoinHandle<Result<T, CoreError>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, CoreError> + Send + 'static,
+    {
         let inner = Arc::clone(&self.inner);
         let scope = troupekit_trace::current();
         tokio::task::spawn_blocking(move || match scope {
             Some(scope) => scope.enter(|| run_locked(&inner, f)),
             None => run_locked(&inner, f),
         })
-        .await
-        .unwrap_or_else(|e| join_failed(e))
     }
 }
 

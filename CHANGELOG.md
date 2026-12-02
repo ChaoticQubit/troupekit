@@ -3,6 +3,17 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.4.2](https://github.com/ChaoticQubit/troupekit/compare/v0.4.1...v0.4.2) - 2026-12-02
+
+### Fixed
+
+- End a hold whose caller stopped waiting
+- Pass join_failed without a closure
+- Claim a run in this process before stepping it (#136)
+- Budget a routed call for its targets' extra calls
+- Tell a budget pause held by another call from a spent cap
+- Bound a capped admission by the ledger's admission timeout (#86)
+- Pin a stale read as held and say a held pause can clear
 ## [0.4.1](https://github.com/ChaoticQubit/troupekit/compare/v0.4.0...v0.4.1) - 2026-12-01
 
 ### Fixed

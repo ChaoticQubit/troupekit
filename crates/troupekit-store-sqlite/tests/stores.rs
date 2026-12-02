@@ -758,6 +758,70 @@ async fn two_handles_cannot_both_hold_the_last_room() {
 }
 
 #[tokio::test]
+async fn a_hold_its_caller_gave_up_on_holds_nothing() {
+    let t = temp();
+    let store = t.open().await;
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let caps = [("user:5", 1_000)];
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        store.hold(&caps, 100),
+    )
+    .await;
+    assert!(waited.is_err(), "the hold waited on the write lock");
+    lock.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        store.held("user:5").await.unwrap(),
+        0,
+        "a hold whose caller gave up kept the room"
+    );
+    assert!(matches!(
+        store.hold(&caps, 1_000).await.unwrap(),
+        Hold::Held(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_hold_its_caller_gave_up_before_the_commit_writes_no_row() {
+    let wait = std::time::Duration::from_millis(50);
+    let t = temp();
+    let store = t.with(|b| b.busy_timeout_ms(60_000)).await;
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let caps = [("user:6", 1_000)];
+    let mut hold = Box::pin(store.hold(&caps, 100));
+    assert!(
+        tokio::time::timeout(wait, hold.as_mut()).await.is_err(),
+        "the hold waited on the write lock"
+    );
+    let mut probe = None;
+    for _ in 0..200 {
+        let mut next = Box::pin(store.held("user:6"));
+        if tokio::time::timeout(wait, next.as_mut()).await.is_err() {
+            probe = Some(next);
+            break;
+        }
+    }
+    let probe = probe.expect("the hold job never took the store's connection");
+    drop(hold);
+    lock.execute_batch("COMMIT").unwrap();
+    assert_eq!(probe.await.unwrap(), 0);
+    let rows: i64 = lock
+        .query_row("SELECT count(*) FROM usage_hold", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "the hold was written and ended, not rolled back");
+    let sequenced: i64 = lock
+        .query_row(
+            "SELECT count(*) FROM sqlite_sequence WHERE name = 'usage_hold'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sequenced, 0, "a hold row was inserted and committed");
+}
+
+#[tokio::test]
 async fn a_hold_checks_every_cap_and_holds_each_key_once() {
     let t = temp();
     let store = t.open().await;
