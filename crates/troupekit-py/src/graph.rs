@@ -65,6 +65,10 @@ impl GraphBuilder {
         GraphBuilder(self.0.sqlite(path))
     }
 
+    fn lease_ms(&self, lease_ms: u64) -> Self {
+        GraphBuilder(self.0.lease_ms(lease_ms))
+    }
+
     #[pyo3(signature = (path, options=None, key=None))]
     fn sqlite_with(
         &self,

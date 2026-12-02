@@ -1,6 +1,8 @@
 package dev.troupekit.contract
 
 import dev.troupekit.AgentBuilder
+import dev.troupekit.AgentHandle
+import dev.troupekit.TroupekitException
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
@@ -155,7 +157,7 @@ class RealModelTest {
             worker.destroyForcibly().waitFor()
             val code = "K" + UUID.randomUUID().toString().take(8)
             val tool = LockboxTool(code)
-            val answer = keeper(database.path, tool).resume(idFile.readText().trim())
+            val answer = resumeAfterLease(keeper(database.path, tool), idFile.readText().trim())
             assertTrue("the resumed run never ran the tool", tool.calls >= 1)
             assertTrue("the resumed run did not answer from the tool: $answer", answer.contains(code))
         } catch (e: Throwable) {
@@ -167,3 +169,31 @@ class RealModelTest {
 }
 
 private const val KILL_WAIT_MS = 120_000L
+
+/**
+ * Resumes `runId` once the killed worker's 1 s lease ends. A refusal must
+ * be Config naming the held lease; it waits the "about N s" left plus 2 s,
+ * at most 10 s, and tries again, within KILL_WAIT_MS in all.
+ * Input: the agent and the run id. Output: the answer.
+ */
+private suspend fun resumeAfterLease(agent: AgentHandle, runId: String): String {
+    val deadline = System.currentTimeMillis() + KILL_WAIT_MS
+    while (true) {
+        try {
+            return agent.resume(runId)
+        } catch (error: TroupekitException.Failure) {
+            val held = error.code == 1u && error.detail.contains("held by another worker")
+            if (!held || System.currentTimeMillis() >= deadline) throw error
+            Thread.sleep(leaseWaitMs(error.detail))
+        }
+    }
+}
+
+/**
+ * Reads the seconds a lease refusal says are left, plus 2 s, at most 10 s.
+ * Input: the refusal text. Output: the wait in ms.
+ */
+private fun leaseWaitMs(message: String): Long {
+    val seconds = Regex("""about (\d+) s""").find(message)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+    return minOf(seconds + 2, 10L) * 1_000
+}

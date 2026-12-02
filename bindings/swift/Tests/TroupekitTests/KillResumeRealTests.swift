@@ -66,8 +66,38 @@ func keeper(_ database: String, _ tool: LockboxTool) async throws -> AgentHandle
     try await AgentBuilder.fromToml(text: keeperPersona)
         .apiKeyEnv(name: realKeyEnv)
         .sqlite(path: database)
+        .leaseMs(leaseMs: 1_000)
         .tool(tool: tool)
         .build()
+}
+
+/// Resumes `runId` once the killed worker's 1 s lease ends. A refusal must
+/// be `Config` naming the held lease; it waits the "about N s" left plus 2 s,
+/// at most 10 s, and tries again, within `killWaitSeconds` in all.
+/// Input: the agent and the run id. Output: the answer.
+func resumeAfterLease(_ agent: AgentHandle, _ runId: String) async throws -> String {
+    let deadline = Date().addingTimeInterval(killWaitSeconds)
+    while true {
+        do {
+            return try await agent.resume(runId: runId)
+        } catch {
+            let (code, message) = failure(error)
+            guard code == codes["Config"], message.contains("held by another worker"), Date() < deadline else {
+                throw error
+            }
+            try await Task.sleep(nanoseconds: UInt64(leaseWait(message) * 1_000_000_000))
+        }
+    }
+}
+
+/// Reads the seconds a lease refusal says are left, plus 2 s, at most 10 s.
+/// Input: the refusal text. Output: the wait in seconds.
+func leaseWait(_ message: String) -> Double {
+    guard let range = message.range(of: #"about \d+ s"#, options: .regularExpression),
+          let seconds = Double(message[range].split(separator: " ")[1]) else {
+        return 2
+    }
+    return min(seconds + 2, 10)
 }
 
 /// A run killed with SIGKILL inside a tool call in one process resumes
@@ -110,7 +140,8 @@ final class KillResumeRealTests: XCTestCase {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let code = "K\(ProcessInfo.processInfo.processIdentifier)\(Int(Date().timeIntervalSince1970))"
             let tool = LockboxTool(code: code)
-            let answer = try await keeper(dir.appendingPathComponent("runs.db").path, tool).resume(runId: runId)
+            let resumer = try await keeper(dir.appendingPathComponent("runs.db").path, tool)
+            let answer = try await resumeAfterLease(resumer, runId)
             XCTAssertGreaterThanOrEqual(tool.calls, 1, "the resumed run never ran the tool")
             XCTAssertTrue(answer.contains(code), "the resumed run did not answer from the tool: \(answer)")
             let ok = tool.calls >= 1 && answer.contains(code)

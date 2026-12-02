@@ -70,6 +70,10 @@ impl GraphBuilder {
         Self::wrap(self.0.sqlite(path))
     }
 
+    pub fn lease_ms(&self, lease_ms: u64) -> Arc<Self> {
+        Self::wrap(self.0.lease_ms(lease_ms))
+    }
+
     #[uniffi::method(default(key = None))]
     pub fn sqlite_with(
         &self,

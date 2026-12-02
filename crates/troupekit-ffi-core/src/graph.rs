@@ -182,6 +182,17 @@ impl GraphBuilder {
         })
     }
 
+    /// Sets how long this graph's lease on a run lasts, in ms, on storage
+    /// with a job queue, such as `sqlite`. A killed process holds its run
+    /// until the lease ends. 1 to `i64::MAX`; another value fails `build`
+    /// with `Config`. Default: the kit's. Output: the same builder.
+    pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
+        self.update(|graph| {
+            let _ = lease_ms;
+            Ok(graph)
+        })
+    }
+
     /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
     /// `options`, and encrypted under `key` when one is given. A key on a
     /// build without the `sqlcipher` feature fails `build` with

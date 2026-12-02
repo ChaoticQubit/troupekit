@@ -501,3 +501,73 @@ async fn store_key_locks_the_file() {
     let progress = handle.resume_for(run_id.clone(), 0).await.unwrap();
     assert_eq!(progress, Progress::Pending { run_id });
 }
+
+#[tokio::test]
+async fn lease_ms_out_of_range_is_config_at_build() {
+    for lease_ms in [0, i64::MAX as u64 + 1, u64::MAX] {
+        let err = calc().lease_ms(lease_ms).build().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Config, "{lease_ms}: {err}");
+        assert!(err.message.contains("lease_ms"), "{err}");
+    }
+    calc().lease_ms(1_000).build().await.unwrap();
+}
+
+#[tokio::test]
+async fn graph_lease_ms_out_of_range_is_config_at_build() {
+    let graph = GraphBuilder::new("g".into())
+        .agent("a".into(), calc())
+        .lease_ms(0);
+    let err = graph.build().await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Config, "{err}");
+    assert!(err.message.contains("lease_ms"), "{err}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn lease_ms_reaches_the_kit_lease() {
+    use troupekit_core::store::JobQueue;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.db");
+    let (open, gate) = std::sync::mpsc::channel();
+    let model = Arc::new(GatedEcho {
+        gate: std::sync::Mutex::new(gate),
+        calls: AtomicU32::new(0),
+    });
+    let handle = AgentBuilder::new("helper".into())
+        .instructions("Use the echo tool, then answer.".into())
+        .host_model(model.clone())
+        .tool(Arc::new(Echo))
+        .max_turns(4)
+        .lease_ms(1_000)
+        .sqlite(path.to_string_lossy().into_owned())
+        .build()
+        .await
+        .unwrap();
+    let run_id = handle.start("hi".into()).await.unwrap();
+    let call = tokio::spawn({
+        let handle = handle.clone();
+        let run_id = run_id.clone();
+        async move { handle.resume(run_id).await }
+    });
+    for _ in 0..500 {
+        if model.calls.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "the first call waits"
+    );
+    let other = troupekit_store_sqlite::SqliteStore::open(&path)
+        .await
+        .unwrap();
+    let left = other.lease_left_ms(run_id.parse().unwrap()).await.unwrap();
+    assert!(
+        left.is_some_and(|ms| ms > 0 && ms <= 1_000),
+        "the run's lease is not the 1 s it was given: {left:?}"
+    );
+    open.send(()).unwrap();
+    assert_eq!(call.await.unwrap().unwrap(), "back");
+}

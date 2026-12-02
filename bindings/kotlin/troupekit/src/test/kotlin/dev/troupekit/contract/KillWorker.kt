@@ -54,6 +54,7 @@ internal suspend fun keeper(database: String, tool: LockboxTool): AgentHandle =
     AgentBuilder.fromToml(KEEPER.trimIndent())
         .apiKeyEnv("ANTHROPIC_API_KEY")
         .sqlite(database)
+        .leaseMs(1_000uL)
         .tool(tool)
         .build()
 

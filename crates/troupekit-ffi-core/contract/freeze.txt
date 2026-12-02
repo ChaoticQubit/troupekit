@@ -131,3 +131,5 @@ StoreKey
 StoreKey::new
 AgentBuilder::sqlite_with
 GraphBuilder::sqlite_with
+AgentBuilder::lease_ms
+GraphBuilder::lease_ms

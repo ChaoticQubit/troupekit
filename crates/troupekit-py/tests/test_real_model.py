@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -329,9 +330,30 @@ def keeper(database, tool):
         troupekit.AgentBuilder.from_toml(KEEPER)
         .api_key_env(KEY_ENV)
         .sqlite(str(database))
+        .lease_ms(1_000)
         .tool(tool)
         .build()
     )
+
+
+def resume_after_lease(agent, run_id):
+    """Resumes `run_id` once the killed worker's 1 s lease ends.
+
+    Input: the agent and the run id. Output: the answer. A refusal must be
+    `Config` naming the held lease; it waits the "about N s" left plus 2 s,
+    at most 10 s, and tries again, within KILL_WAIT_S in all.
+    """
+    deadline = time.monotonic() + KILL_WAIT_S
+    while True:
+        try:
+            return agent.resume(run_id)
+        except troupekit.TroupekitError as error:
+            held = error.code == 1 and "held by another worker" in error.message
+            if not held or time.monotonic() >= deadline:
+                raise
+            found = re.search(r"about (\d+) s", error.message)
+            seconds = int(found.group(1)) if found else 0
+            time.sleep(min(seconds + 2, 10))
 
 
 def keeper_worker(database, marker, id_file):
@@ -373,7 +395,8 @@ def test_python_killed_run_resumes_in_a_new_process(tmp_path):
         worker.wait()
         code = f"K{os.getpid()}{int(time.time())}"
         tool = LockboxTool(code)
-        answer = keeper(database, tool).resume(id_file.read_text(encoding="utf-8").strip())
+        run_id = id_file.read_text(encoding="utf-8").strip()
+        answer = resume_after_lease(keeper(database, tool), run_id)
         assert tool.calls >= 1, "the resumed run never ran the tool"
         assert code in answer, f"the resumed run did not answer from the tool: {answer!r}"
     except BaseException:
