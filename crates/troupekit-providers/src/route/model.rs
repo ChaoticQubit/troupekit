@@ -101,11 +101,13 @@ struct Reservation<'a> {
 
 impl Reservation<'_> {
     /// Ends the hold of a call that spent nothing: the store's hold now,
-    /// the in-process amount on drop. A failed release leaves the store's
-    /// hold to expire.
+    /// the in-process amount on drop. The id stays set until the store
+    /// answers, so a caller cancelled during the release leaves `Drop` to
+    /// release it. A failed release leaves the store's hold to expire.
     async fn release(mut self) {
-        if let Some((id, _)) = self.stored.take() {
+        if let Some((id, _)) = self.stored {
             release_hold(self.shared, id).await;
+            self.stored = None;
         }
     }
 }

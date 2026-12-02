@@ -2353,6 +2353,86 @@ async fn a_cloud_call_that_spent_nothing_releases_its_store_hold() {
     );
 }
 
+/// A hold store whose first `release` signals `entered` and then waits
+/// for `gate`, so a test can cancel a call while its release is pending.
+struct SlowRelease {
+    store: HoldHandle,
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+    releases: AtomicUsize,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowRelease {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.store.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.store.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        if self.releases.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            let _open = self.gate.acquire().await.unwrap();
+        }
+        self.store.release(id).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_cancelled_during_its_hold_release_still_releases_the_hold() {
+    use troupekit_core::store::UsageLedger;
+    let store = HoldHandle::default();
+    let slow = Arc::new(SlowRelease {
+        store: store.clone(),
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        releases: AtomicUsize::new(0),
+    });
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
+    let model = cloud_only(cloud, slow.clone());
+    let request = req();
+    {
+        let call = model.complete(&request);
+        tokio::pin!(call);
+        tokio::select! {
+            done = &mut call => panic!("the call ended with the release shut: {done:?}"),
+            () = slow.entered.notified() => {}
+        }
+        assert_eq!(store.0.lock().unwrap().holds.len(), 1);
+    }
+    for _ in 0..100 {
+        if store.0.lock().unwrap().holds.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        store.0.lock().unwrap().holds.is_empty(),
+        "a call cancelled during its release kept its hold until expiry"
+    );
+    assert_eq!(slow.releases.load(Ordering::SeqCst), 2);
+    assert_eq!(store.period_total("any").await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn a_failed_remote_call_bills_the_search_allowance() {
     use troupekit_core::tool::{HostedTool, ToolSpec};
