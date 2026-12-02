@@ -316,6 +316,25 @@ async fn continue_from_and_fork_refuse_another_agents_run() {
 }
 
 #[tokio::test]
+async fn history_refuses_another_agents_run() {
+    let store = Arc::new(InMemCheckpoints::with_history());
+    let built = durable_calc(store.clone()).build().await.unwrap();
+    let out = built.run_with("Add 2 and 40").await.unwrap();
+    let other = Agent::new("other")
+        .instructions("Add.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(crate::common::add_tool())
+        .checkpoints(Storage::custom(store.clone()))
+        .build()
+        .await
+        .unwrap();
+    let err = other.history(out.run_id()).await.unwrap_err();
+    assert!(config_message(err).contains("started by agent `calc`"));
+    assert!(other.history(RunId::new()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn continue_from_keeps_the_persona_budget() {
     let store = Arc::new(InMemCheckpoints::with_history());
     let built = durable_calc(store.clone()).build().await.unwrap();

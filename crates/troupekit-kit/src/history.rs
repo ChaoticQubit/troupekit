@@ -8,16 +8,18 @@ use troupekit_graph::GraphRun;
 impl BuiltGraph {
     /// Returns every kept checkpoint of run `run_id`, lowest step first:
     /// step 0 is the run as started, each later one the run after a step.
-    /// Returns `Config` for a run this graph's storage does not hold.
+    /// Returns `Config` for a run this graph's storage does not hold or
+    /// another workflow started.
     pub async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, KitError> {
         let (store, owner) = self.kept_in();
         let history = store.history(run_id).await?;
-        if history.is_empty() {
+        let Some(first) = history.first() else {
             return Err(KitError::config(
                 owner,
                 format!("no checkpoint for run {run_id}"),
             ));
-        }
+        };
+        self.own_checkpoint(first)?;
         assert!(
             history.windows(2).all(|w| w[0].step < w[1].step),
             "history is in step order"
@@ -42,10 +44,30 @@ impl BuiltGraph {
 
     /// Returns the runs forked from run `run_id`, by `fork` or
     /// `replay_from`, as links to their parent step. Children of children
-    /// are not listed. An unknown run has none.
+    /// are not listed. An unknown run has none; a run another workflow
+    /// started returns `Config`.
     pub async fn forks(&self, run_id: RunId) -> Result<Vec<ForkLink>, KitError> {
         let (store, _) = self.kept_in();
+        if let Some(cp) = store.latest(run_id).await? {
+            self.own_checkpoint(&cp)?;
+        }
         Ok(store.forks(run_id).await?)
+    }
+
+    /// Checks that checkpoint `cp` holds a run this workflow started, as
+    /// `resume` and `fork` do, so one graph never reads another's state on
+    /// a shared store. Returns `Config` naming the other run otherwise.
+    fn own_checkpoint(&self, cp: &Checkpoint) -> Result<(), KitError> {
+        let run = GraphRun::from_checkpoint(cp)?;
+        if run.workflow() != self.workflow() {
+            let (_, owner) = self.kept_in();
+            return Err(KitError::config(
+                owner,
+                format!("run {} was started by a different workflow", cp.run_id),
+            ));
+        }
+        assert_eq!(run.run_id(), cp.run_id, "a checkpoint restores its own run");
+        Ok(())
     }
 
     /// Sets the output of node `node` of paused or unfinished run `run_id`

@@ -200,12 +200,7 @@ pub fn each(args: &[String]) -> Result<u8, String> {
                 return Err("record-each pytest -- <python> <test file>".into());
             };
             let tests = pytest_tests(python, file)?;
-            (
-                tests,
-                Box::new(move |t: &str| {
-                    vec![python.clone(), "-m".into(), "pytest".into(), t.into()]
-                }),
-            )
+            (tests, Box::new(move |t: &str| pytest_one(python, file, t)))
         }
         _ => return Err(usage.to_string()),
     };
@@ -282,6 +277,19 @@ fn cargo_one(args: &[String], test: &str) -> Vec<String> {
         .collect()
 }
 
+/// The command that runs one pytest node of `file` alone. `node` is the
+/// id `--collect-only` printed, relative to pytest's rootdir, so the rerun
+/// names `file` itself plus the id's `::` part and works from any folder.
+/// Output: its argv.
+fn pytest_one(python: &str, file: &str, node: &str) -> Vec<String> {
+    let (_, test) = node
+        .split_once("::")
+        .expect("a collected pytest node id holds ::");
+    let target = format!("{file}::{test}");
+    assert!(target.starts_with(file), "the rerun names the given file");
+    vec![python.into(), "-m".into(), "pytest".into(), target]
+}
+
 /// Lists the pytest node ids of one file. Output: the ids.
 fn pytest_tests(python: &str, file: &str) -> Result<Vec<String>, String> {
     let out = Command::new(python)
@@ -341,6 +349,28 @@ mod tests {
     #[test]
     fn quote_survives_a_single_quote() {
         assert_eq!(quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn pytest_one_reruns_the_node_by_the_absolute_file() {
+        let file = "/w/crates/troupekit-py/tests/test_real_model.py";
+        assert_eq!(
+            pytest_one(
+                "/t/py/bin/python",
+                file,
+                "tests/test_real_model.py::test_a[x::y]"
+            ),
+            [
+                "/t/py/bin/python",
+                "-m",
+                "pytest",
+                "/w/crates/troupekit-py/tests/test_real_model.py::test_a[x::y]"
+            ]
+        );
+        assert_eq!(
+            pytest_one("python", file, "test_real_model.py::Rows::test_b")[3],
+            "/w/crates/troupekit-py/tests/test_real_model.py::Rows::test_b"
+        );
     }
 
     #[test]
