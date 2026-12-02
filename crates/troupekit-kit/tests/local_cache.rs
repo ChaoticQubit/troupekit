@@ -8,7 +8,11 @@ const ID: &str = "smollm2-135m-instruct-q2k";
 #[tokio::test]
 async fn agent_build_refuses_a_planted_cache_file() {
     let dir = tempfile::tempdir().expect("tempdir");
-    unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
+    // SAFETY: this is the only test in its binary and it sets the variable before it starts any thread, so nothing reads the environment concurrently.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path())
+    };
     let spec = LocalCatalog::builtin().get(ID).expect("catalog row");
     let planted = dir.path().join(format!("{ID}-{}.gguf", spec.sha256()));
     std::fs::File::create(&planted)

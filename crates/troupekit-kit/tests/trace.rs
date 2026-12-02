@@ -181,7 +181,11 @@ async fn api_key_is_scrubbed_from_spans() {
 async fn toml_persona_env_key_is_scrubbed_from_spans() {
     let key = "sk-kit-toml-trace-canary-8830";
     let var = "TROUPEKIT_TEST_TOML_TRACE_KEY";
-    unsafe { std::env::set_var(var, key) };
+    // SAFETY: std orders this write against Rust env reads, but other tests in this binary run on parallel threads and may read the environment from C code, so this is not shown free of a data race.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var(var, key)
+    };
     let sink = Arc::new(MemorySink::default());
     Agent::from_toml(
         "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\

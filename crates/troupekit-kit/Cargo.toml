@@ -56,3 +56,6 @@ required-features = ["local"]
 [package.metadata.docs.rs]
 features = ["knowledge", "local", "llama"]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

@@ -34,3 +34,6 @@ bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[lints]
+workspace = true
