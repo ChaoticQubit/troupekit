@@ -217,6 +217,48 @@ async fn stream_maps_statuses_and_truncation() {
 }
 
 #[tokio::test]
+async fn a_cut_off_stream_keeps_the_cache_write_it_reported() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_1h_input_tokens\":1000}}}}\n\n";
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![Scripted::chunked(start, 4)]);
+    let req = CompletionRequest::user("hi", 10);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(failed.usage.input_tokens, 4003u64.max(req.max_input_tokens()));
+    assert_eq!(failed.usage.output_tokens, 10);
+    assert_eq!(
+        (failed.usage.cache_write_tokens, failed.usage.cache_write_1h_tokens),
+        (4000, 1000),
+        "a cut-off stream bills the cold write it reported at the write rate"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_off_stream_that_reported_no_cache_write_bills_none() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n\n";
+    let (model, _) = scripted_model(Protocol::Anthropic, vec![Scripted::chunked(start, 4)]);
+    let req = CompletionRequest::user("hi", 10);
+    assert!(req.cache.unwrap_or_default().uses_provider());
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
+            cost_usd_micros: 0,
+            ..Default::default()
+        },
+        "a prompt the vendor reported it did not cache was billed a cold write"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_call_keeps_the_usage_it_reported() {
     let (model, _) = scripted_model(Protocol::Anthropic, vec![
         Scripted::chunked("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n", 4),
@@ -233,7 +275,8 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
         Usage {
             input_tokens: req.max_input_tokens(),
             output_tokens: 10,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         },
         "a stream cut before its stop is billed the most it can cost"
     );
@@ -266,6 +309,7 @@ async fn an_accepted_reply_cut_off_or_unread_bills_the_most_it_can_cost() {
         input_tokens: req.max_input_tokens(),
         output_tokens: 10,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     let (model, _) = scripted_model(
         Protocol::OpenAi,
@@ -310,7 +354,8 @@ async fn an_accepted_unary_reply_with_usage_but_no_stop_bills_the_bound() {
         Usage {
             input_tokens: req.max_input_tokens(),
             output_tokens: 10,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         },
         "a reply with no stop was billed only its partial counts"
     );
@@ -323,6 +368,7 @@ async fn an_accepted_reply_that_reports_no_usage_bills_the_bound() {
         input_tokens: req.max_input_tokens(),
         output_tokens: 10,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     let no_usage = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
     let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::body(200, no_usage)]);
@@ -362,7 +408,8 @@ async fn a_malformed_accepted_reply_keeps_the_input_it_reported() {
         Usage {
             input_tokens: reported,
             output_tokens: 10,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         },
         "a malformed reply dropped the input it reported"
     );
@@ -389,7 +436,8 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
         Usage {
             input_tokens: 7,
             output_tokens: 0,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         },
         "a declared error was billed as a cut-off reply"
     );
@@ -449,6 +497,7 @@ async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
         input_tokens: req.max_input_tokens(),
         output_tokens: 10,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     for kind in [
         HttpErrorKind::Rejected,
@@ -514,7 +563,8 @@ async fn a_unary_error_the_provider_declares_bills_the_usage_it_reported() {
             Usage {
                 input_tokens: 7,
                 output_tokens: 2,
-                cost_usd_micros: 0
+                cost_usd_micros: 0,
+                ..Default::default()
             },
             "{protocol:?}: a declared error dropped the usage it reported"
         );

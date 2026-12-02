@@ -3,11 +3,15 @@ use std::fmt;
 #[cfg(feature = "sqlite")]
 use std::path::PathBuf;
 use std::sync::Arc;
-use troupekit_core::store::{CheckpointStore, UsageLedger};
+use troupekit_core::store::{
+    CheckpointStore, InteractionStore, ResponseCache, UsageLedger, VectorStore,
+};
 
 pub(crate) type Opened = (
     Option<Arc<dyn CheckpointStore>>,
     Option<Arc<dyn UsageLedger>>,
+    Option<Arc<dyn InteractionStore>>,
+    Option<Arc<dyn ResponseCache>>,
 );
 
 /// Where an agent or graph keeps run checkpoints. `memory()` (the
@@ -89,15 +93,22 @@ impl Storage {
     }
 
     /// Opens the checkpoint store and, for `sqlite`, the same file as the
-    /// durable default ledger for a route's daily cloud spend. Output: the
-    /// store and the ledger; `memory` and `custom` give no ledger.
+    /// durable default ledger for a route's daily cloud spend and as the
+    /// interaction record and the local response cache. Output: the store,
+    /// the ledger, the record store and the response cache; `postgres`
+    /// gives the store and the ledger, `memory` and `custom` only the store.
     pub(crate) async fn open(&self) -> Result<Opened, KitError> {
         match &self.0 {
-            Kind::Memory => Ok((None, None)),
+            Kind::Memory => Ok((None, None, None, None)),
             #[cfg(feature = "sqlite")]
             Kind::Sqlite(path) => {
                 let store = Arc::new(troupekit_store_sqlite::SqliteStore::open(path).await?);
-                Ok((Some(store.clone()), Some(store)))
+                Ok((
+                    Some(store.clone()),
+                    Some(store.clone()),
+                    Some(store.clone()),
+                    Some(store),
+                ))
             }
             #[cfg(feature = "postgres")]
             Kind::Postgres(slot) => {
@@ -106,11 +117,58 @@ impl Storage {
                     .get_or_try_init(|| async { slot.builder.clone().open().await.map(Arc::new) })
                     .await?
                     .clone();
-                Ok((Some(store.clone()), Some(store)))
+                Ok((Some(store.clone()), Some(store), None, None))
             }
-            Kind::Custom(store) => Ok((Some(store.clone()), None)),
+            Kind::Custom(store) => Ok((Some(store.clone()), None, None, None)),
         }
     }
+}
+
+impl Storage {
+    /// Opens the vectors of matches by meaning in the `sqlite` file, in an
+    /// index named by the embedder's size and id, so vectors of another
+    /// embedder never meet them and no knowledge index shares them.
+    /// Input: the embedder's dims and id. Output: the store, or `None`
+    /// for `memory` and `custom` storage.
+    pub(crate) async fn cache_vectors(
+        &self,
+        dims: usize,
+        embedder: Option<&str>,
+    ) -> Result<Option<Arc<dyn VectorStore>>, KitError> {
+        assert!(dims > 0, "a cache embedder has a size");
+        match &self.0 {
+            #[cfg(feature = "sqlite")]
+            Kind::Sqlite(path) => {
+                use troupekit_store_sqlite::{SqliteStore, VectorSettings};
+                let store = SqliteStore::open(path).await?;
+                let mut settings = VectorSettings::new(dims);
+                if let Some(id) = embedder {
+                    settings = settings.with_embedder(id);
+                }
+                let name = cache_index_name(dims, embedder);
+                Ok(Some(Arc::new(store.vectors(&name, settings).await?)))
+            }
+            _ => {
+                let _ = embedder;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Names the SQLite index of cache vectors for an embedder: `_cache_`,
+/// the dims and a fixed FNV-1a hash of the id, which stays the same
+/// across builds and Rust versions. Output: a valid index name.
+#[cfg(feature = "sqlite")]
+fn cache_index_name(dims: usize, embedder: Option<&str>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in embedder.unwrap_or("").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let name = format!("_cache_{dims}_{hash:016x}");
+    assert!(name.len() <= 64);
+    name
 }
 
 impl Default for Storage {
@@ -177,8 +235,8 @@ mod tests {
                 .url(Secret::new(url).unwrap())
                 .schema(&schema),
         );
-        let (first, first_ledger) = storage.open().await.unwrap();
-        let (second, second_ledger) = storage.clone().open().await.unwrap();
+        let (first, first_ledger, _, _) = storage.open().await.unwrap();
+        let (second, second_ledger, _, _) = storage.clone().open().await.unwrap();
         let (first, second) = (first.unwrap(), second.unwrap());
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),

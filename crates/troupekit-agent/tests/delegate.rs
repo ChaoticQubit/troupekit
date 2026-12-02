@@ -39,6 +39,7 @@ fn tool_call(id: &str, name: &str, arguments: Value) -> Reply {
             input_tokens: 10,
             output_tokens: 5,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::ToolUse,
     })
@@ -690,13 +691,46 @@ async fn a_member_without_limits_pauses_on_the_leaders_user_cap() {
         "the member estimate is above what the user has left"
     );
     let error = tool_results(&run)[0].clone();
-    assert!(error.contains(r#""limit":"user""#), "{error}");
+    assert!(
+        error.contains(r#""limit":"user""#),
+        "the member pauses on the user cap that binds, not a run cap it never had: {error}"
+    );
     assert_eq!(
         shared.usage("user:u").cost_usd_micros,
         run.usage().cost_usd_micros,
         "the user key is charged once for what ran"
     );
     assert!(shared.usage("user:u").cost_usd_micros <= 12_000);
+}
+
+#[tokio::test]
+async fn a_member_under_the_leaders_user_room_runs_unheld_and_is_counted_once() {
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let shared = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (mut run, leader_side, member_side) = leader_over(
+        limits,
+        "max_tokens = 64",
+        DelegateSettings::default(),
+        Some(shared.clone()),
+    )
+    .await;
+    assert!(
+        matches!(crate::run::run_to_end(&mut run, &leader_side.io).await, troupekit_agent::run::StepOutcome::Done(_)),
+        "a member below the room paused: {:?}",
+        run.state()
+    );
+    assert_eq!(member_side.model.seen().len(), 1, "the member ran once");
+    assert_eq!(
+        shared.usage("user:u").cost_usd_micros,
+        run.usage().cost_usd_micros,
+        "the member's spend is counted once under the user key"
+    );
 }
 
 #[tokio::test]

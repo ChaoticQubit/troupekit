@@ -274,7 +274,7 @@ impl Graph {
             Some(flow) => flow.workflow().clone(),
             None => self.workflow(&order, &names, &outputs)?,
         };
-        let (opened, durable_ledger) = self.storage.open().await?;
+        let (opened, durable_ledger, _, _) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()
@@ -1353,6 +1353,10 @@ impl Tool for StepTool {
         }
         out.content = Value::String(std::mem::take(&mut out.content)).to_string();
         Ok(out)
+    }
+
+    fn needs_held_room(&self) -> bool {
+        self.inner.needs_held_room()
     }
 }
 

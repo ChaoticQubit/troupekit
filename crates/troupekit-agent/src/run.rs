@@ -3,7 +3,8 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::persona::{open_trace, Persona, SavedTrace};
+use crate::record::{self, Shrink};
+use crate::persona::{open_trace, CacheMatch, CacheSettings, Persona, SavedTrace};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -13,8 +14,14 @@ use troupekit_core::error::{CoreError, ProviderErrorKind};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::{Checkpoint, CheckpointStore, LedgerId};
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, StopReason};
+use troupekit_core::redact::{RedactConfig, Redactor};
+use std::collections::BTreeMap;
+use troupekit_context::embed::{embed_checked, worst_cost_usd_micros, Embedder, Meter};
+use troupekit_core::store::{
+    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource, ResponseCache, ToolRow,
+    VectorRecord, VectorStore,
+};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason};
 use troupekit_tools::{ToolContext, ToolOutput};
 use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
 
@@ -102,7 +109,54 @@ struct RunSpec {
     output: Option<Value>,
     max_turns: u32,
     max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<RedactConfig>,
+    #[serde(default, skip_serializing_if = "is_default_cache")]
+    cache: CacheSettings,
 }
+
+/// Leaves default cache settings out of the checkpoint, so a run that
+/// sets none saves the same state as before. Input: the settings.
+fn is_default_cache(c: &CacheSettings) -> bool {
+    *c == CacheSettings::default()
+}
+
+/// Where a request's reply lives in the local response cache: the
+/// agent's scope, the request's canonical bytes and their index hash.
+struct LocalKey {
+    scope: String,
+    hash: u64,
+    key: Vec<u8>,
+    similar: Option<SimilarKey>,
+}
+
+/// What a lookup by meaning needs: the threshold, the request's text to
+/// embed, the exact-match filter on everything else, and the vector once
+/// the text is embedded.
+struct SimilarKey {
+    threshold: f32,
+    text: String,
+    filter: Filter,
+    vector: Option<Vec<f32>>,
+}
+
+/// How many nearest entries one search of a lookup by meaning checks.
+const SIMILAR_CANDIDATES: usize = 8;
+
+/// Most searches one lookup by meaning runs. Each search after the first
+/// follows the deletion of expired near matches, so expired entries do
+/// not hide a live one below them.
+const SIMILAR_ROUNDS: usize = 4;
+
+/// How many expired similar entries one batch of the sweep takes.
+const EXPIRED_VECTORS_BATCH: usize = 64;
+
+/// Most batches one stored reply sweeps before it leaves the rest of the
+/// expired similar entries, and the prune, to the next stored reply.
+const EXPIRED_VECTORS_ROUNDS: usize = 16;
+
+/// The key prefix of every entry stored for matching by meaning.
+const SIMILAR_PREFIX: &str = "similar:";
 
 /// One agent run as plain serializable data: the persona snapshot, the
 /// conversation, the state, counters, usage and the event sequence. The
@@ -131,6 +185,12 @@ pub struct AgentRun {
     host_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<(RunId, u64)>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    replies: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unrecorded_rows: Vec<Unrecorded>,
+    #[serde(skip)]
+    record_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unrecorded: Vec<(String, Usage, Option<u64>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +201,21 @@ pub struct AgentRun {
     passed: Vec<u64>,
     #[serde(skip)]
     kept: KeptHolds,
+    #[serde(skip)]
+    last_embed: EmbedMemo,
+}
+
+/// The last text this run embedded for a lookup by meaning, keyed by the
+/// embedder's id and size, with its vector, so the model calls of one
+/// tool loop embed the same user text once. Kept in this process only: a
+/// restored run embeds once more. Two runs compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct EmbedMemo(Option<(String, usize, String, Vec<f32>)>);
+
+impl PartialEq for EmbedMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The reservations of calls whose cost the ledger has not taken yet,
@@ -177,6 +252,22 @@ impl PartialEq for KeptHolds {
     }
 }
 
+/// A record row the store refused, kept in the checkpoint so the next
+/// step writes it before anything else and the billed call that produced
+/// it is never made again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Unrecorded {
+    Call(InteractionRow),
+    Tool(ToolRow),
+}
+
+/// Leaves a zero reply count out of the checkpoint, so a run without the
+/// record saves the same state as before. Input: the count.
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Tells serde to leave a zero retry count out of the checkpoint, so a
 /// run that never retried saves the same state as before the count.
 /// Input: the count. Output: whether it is zero.
@@ -195,6 +286,22 @@ async fn release(io: &dyn AgentIo, reservation: budget::Reservation) {
             error = content(e.to_string()),
         );
     }
+}
+
+/// The warning for a local cache that matches by meaning under `limits`
+/// with neither a user key nor a scope key: such a cache is shared by
+/// every caller of the agent, so one user's answer may be served to
+/// another. Input: the persona and the run's limits. Output: the warning
+/// naming the setting and the fix, or `None`.
+pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String> {
+    let similar = matches!(persona.cache.matching, CacheMatch::Similar(_));
+    let keyed = limits.user.is_some() || limits.scope.is_some();
+    (similar && persona.cache.mode.uses_local() && !keyed).then(|| {
+        format!(
+            "{}: cache.match similar is on with no user or scope key, so cached answers may be shared across users; set a user or scope limit key, or turn similar matching off",
+            persona.source
+        )
+    })
 }
 
 /// The retry of a step that could not record a call's cost: the run waits
@@ -242,6 +349,48 @@ impl AgentRun {
         for m in &models {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
+        let cache = persona.cache;
+        if let Some(warning) = shared_cache_warning(persona, &limits) {
+            trace!(Trace::Agents, "cache.shared_across_users", level = "warn", persona = persona.name.as_str(), warning = warning);
+        }
+        if let CacheMatch::Similar(threshold) = cache.matching {
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(setup(format!("cache.match similar = {threshold} is outside 0.0 to 1.0")));
+            }
+            let Some(embedder) = io.cache_embedder() else {
+                return Err(setup("cache.match similar needs an embedder; none is configured".into()));
+            };
+            let Some(vectors) = io.cache_vectors() else {
+                return Err(setup("cache.match similar needs a vector store; none is configured".into()));
+            };
+            if embedder.dims() != vectors.dims() {
+                return Err(setup(format!(
+                    "cache.match similar: the embedder gives {} dimensions but the vector store holds {}",
+                    embedder.dims(),
+                    vectors.dims()
+                )));
+            }
+        }
+        if cache.mode.uses_local() {
+            let missing = match (persona.record.is_some(), cache.ttl_ms.is_some()) {
+                (false, _) => Some("the record is off"),
+                (true, false) => Some("cache.ttl is not set"),
+                (true, true) => None,
+            };
+            match missing {
+                Some(why) => trace!(Trace::Agents, "cache.local_inactive", persona = persona.name.as_str(), missing = why),
+                None if io.response_cache().is_none() => {
+                    return Err(setup("the local cache is on but the host gives no response cache store".into()));
+                }
+                None => {}
+            }
+        }
+        if let Some(config) = &persona.record {
+            Redactor::new(config).map_err(|e| setup(format!("record.redact: {e}")))?;
+            if io.interactions().is_none() {
+                return Err(setup("record is on but the host gives no interaction store".into()));
+            }
+        }
         Ok(AgentRun {
             format: RUN_FORMAT,
             run_id: RunId::new(),
@@ -254,6 +403,8 @@ impl AgentRun {
                 output: persona.output.clone(),
                 max_turns: persona.max_turns,
                 max_tokens: persona.max_tokens,
+                record: persona.record.clone(),
+                cache: persona.cache,
             },
             limits: limits.with_budget(&persona.budget),
             messages: input,
@@ -268,11 +419,15 @@ impl AgentRun {
             trace: None,
             host_failed: false,
             parent: None,
+            replies: 0,
+            unrecorded_rows: Vec::new(),
+            record_error: None,
             unrecorded: Vec::new(),
             handed: Vec::new(),
             handed_out: Vec::new(),
             passed: Vec::new(),
             kept: KeptHolds::default(),
+            last_embed: EmbedMemo::default(),
         })
     }
 
@@ -299,6 +454,8 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
+        child.unrecorded_rows.clear();
+        child.replies = 0;
         child.handed.clear();
         child.handed_out.clear();
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
@@ -744,11 +901,17 @@ impl AgentRun {
     }
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
-        if !self.unrecorded.is_empty() {
+        if self.owes() || !self.unrecorded_rows.is_empty() {
             if let Err(e) = self.settle(io).await {
                 self.steps += 1;
                 self.retries = self.retries.saturating_add(1);
                 return unrecorded_retry(&e);
+            }
+            for row in std::mem::take(&mut self.unrecorded_rows) {
+                self.write_row(io, row).await;
+            }
+            if let Some(outcome) = self.record_retry() {
+                return outcome;
             }
             if let Some(outcome) = self.finished_outcome() {
                 self.steps += 1;
@@ -826,6 +989,11 @@ impl AgentRun {
                 usage: used,
             },
         );
+        if !matches!(outcome, StepOutcome::Retry { .. }) {
+            if let Some(retry) = self.record_retry() {
+                return retry;
+            }
+        }
         match &outcome {
             StepOutcome::Retry { .. } => self.retries = self.retries.saturating_add(1),
             StepOutcome::Continue => {}
@@ -873,6 +1041,56 @@ impl AgentRun {
         }
     }
 
+    /// Turns record rows the store refused into a `Retry`, so the host
+    /// steps again and the rows are written before any more work.
+    /// Output: the retry, or `None` when every row was written.
+    fn record_retry(&mut self) -> Option<StepOutcome> {
+        if self.unrecorded_rows.is_empty() {
+            self.record_error = None;
+            return None;
+        }
+        self.retries = self.retries.saturating_add(1);
+        let error = self.record_error.take().unwrap_or_else(|| "store refused a row".into());
+        Some(StepOutcome::Retry {
+            error: format!("interaction record: {error}"),
+            retry_after_ms: None,
+        })
+    }
+
+    /// Writes one record row. A row above the store's size cap is written
+    /// again with images dropped, then with its bodies omitted, each with a
+    /// marker saying so; any other refusal keeps the row for the next step.
+    async fn write_row(&mut self, io: &dyn AgentIo, row: Unrecorded) {
+        let Some(store) = io.interactions() else {
+            self.record_error = Some("the host gives no interaction store".into());
+            self.unrecorded_rows.push(row);
+            return;
+        };
+        let mut last = row.clone();
+        for shrink in [Shrink::Keep, Shrink::Images, Shrink::Bodies] {
+            let Some(next) = (match &row {
+                Unrecorded::Call(r) => record::shrink_call(r, shrink).map(Unrecorded::Call),
+                Unrecorded::Tool(r) => record::shrink_tool(r, shrink).map(Unrecorded::Tool),
+            }) else {
+                continue;
+            };
+            let result = match &next {
+                Unrecorded::Call(r) => store.record_call(r.clone()).await,
+                Unrecorded::Tool(r) => store.record_tool(r.clone()).await,
+            };
+            last = next;
+            match result {
+                Ok(_) => return,
+                Err(CoreError::TooLarge(e)) => self.record_error = Some(e),
+                Err(e) => {
+                    self.record_error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        self.unrecorded_rows.push(last);
+    }
+
     fn emit(&mut self, io: &dyn AgentIo, body: EventBody) {
         io.events().emit(Event {
             run_id: self.run_id,
@@ -918,6 +1136,9 @@ impl AgentRun {
             max_tokens: self.spec.max_tokens,
             temperature: None,
             output_schema: self.spec.output.clone(),
+            cache: Some(self.spec.cache.mode),
+            cache_scope: Some(self.spec.persona.clone()),
+            keep_reasoning: self.spec.record.is_some(),
         }
     }
 
@@ -984,6 +1205,13 @@ impl AgentRun {
         used: &mut Usage,
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
+        let started_ms = io.clock().now_ms();
+        let mut local = self.local_key(handle, req)?;
+        if let Some(k) = &mut local {
+            if let Some(hit) = self.cached_reply(io, k, used).await {
+                return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
+            }
+        }
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
         let reservation = match budget::admit(
             &self.limits,
@@ -1013,14 +1241,21 @@ impl AgentRun {
             Ok(Ok(reservation)) => reservation,
         };
         let result = self
-            .call_admitted(io, handle, req, stream, used, reservation.stored())
+            .call_admitted(io, handle, req, stream, used, local, started_ms, reservation.stored())
             .await;
+        self.end_hold(io, reservation).await;
+        result
+    }
+
+    /// Ends the hold `reservation` once its cost is in the ledger, or
+    /// keeps it with the run until `settle` records what is still owed.
+    /// Output: none.
+    async fn end_hold(&mut self, io: &dyn AgentIo, reservation: budget::Reservation) {
         if self.unrecorded.is_empty() {
             release(io, reservation).await;
         } else {
             self.kept.0.push(reservation);
         }
-        result
     }
 
     /// Records the cost the ledger has not taken yet, key by key, dropping
@@ -1068,8 +1303,10 @@ impl AgentRun {
 
     /// Makes one admitted model call and bills it, on success and on a
     /// failed call that reported usage, before the caller releases the
-    /// call's reservation, whose store hold id is `hold`.
-    /// Output: the reply, or the step outcome.
+    /// call's reservation, whose store hold id is `hold`; a fresh reply is
+    /// stored under the missed `local` key. Output: the reply, or the step
+    /// outcome.
+    #[allow(clippy::too_many_arguments)]
     async fn call_admitted(
         &mut self,
         io: &dyn AgentIo,
@@ -1077,6 +1314,8 @@ impl AgentRun {
         req: &CompletionRequest,
         stream: bool,
         used: &mut Usage,
+        local: Option<LocalKey>,
+        started_ms: i64,
         hold: Option<u64>,
     ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
@@ -1127,8 +1366,11 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    self.bill(io, priced_failure(handle, req, usage), used, hold)
-                        .await;
+                    let billed = priced_failure(handle, req, usage);
+                    self.bill(io, billed, used, hold).await;
+                    let error = e.to_string();
+                    self.record_call(io, handle, req, Err(&error), billed, started_ms, ReplySource::Model)
+                        .await?;
                 }
                 if e.is_retryable() {
                     return Err(StepOutcome::Retry {
@@ -1150,7 +1392,302 @@ impl AgentRun {
         }
         drop(span);
         self.bill(io, reply.usage, used, hold).await;
+        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::Model)
+            .await?;
+        if let Some(k) = local {
+            self.cache_reply(io, k, &reply).await;
+        }
         Ok(reply)
+    }
+
+    /// The local cache key of `req`, when the local cache is active: the
+    /// request's mode `local` or `both` (a judge request sets none, so a
+    /// verdict is never replayed), the record on and a TTL set. A request that
+    /// redaction would change has no key, so it is never looked up or
+    /// stored and no stored key holds what redaction removes. The scope
+    /// holds the run's scope and user limit keys when set, so callers with
+    /// other keys never share an entry. Matching by
+    /// meaning keys the entry by scope and request hash, embeds the latest
+    /// user text, and filters on the exact bytes of everything else; a
+    /// request with no user text has no key.
+    /// Output: the key, `None`, or the failed outcome for a bad redactor.
+    fn local_key(&mut self, handle: &ModelHandle, req: &CompletionRequest) -> Result<Option<LocalKey>, StepOutcome> {
+        let cache = self.spec.cache;
+        if !req.cache.unwrap_or_default().uses_local() || cache.ttl_ms.is_none() {
+            return Ok(None);
+        }
+        let Some(redactor) = self.redactor()? else {
+            return Ok(None);
+        };
+        if record::request(&redactor, req).1 {
+            return Ok(None);
+        }
+        let key = serde_json::to_vec(&serde_json::json!({"model": handle.model.id(), "request": req}))
+            .expect("a request serializes");
+        let spec = serde_json::to_vec(&self.spec).expect("a run spec serializes");
+        let mut scope = format!("{}:{:016x}", self.spec.persona, sip(&spec));
+        let keys = [&self.limits.scope, &self.limits.user].map(|l| l.as_ref().map(|l| l.key.as_str()));
+        if keys.iter().any(Option::is_some) {
+            let keyed = serde_json::to_vec(&keys).expect("period keys serialize");
+            scope = format!("{scope}:{:016x}", sip(&keyed));
+        }
+        let CacheMatch::Similar(threshold) = cache.matching else {
+            return Ok(Some(LocalKey {
+                scope,
+                hash: sip(&key),
+                key,
+                similar: None,
+            }));
+        };
+        let text = request_text(req);
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let reference = format!("{SIMILAR_PREFIX}{scope}:{:016x}", sip(&key)).into_bytes();
+        let shape = format!("{:016x}", sip(&request_shape(handle.model.id(), req)));
+        let filter = Filter(BTreeMap::from([
+            ("cache_scope".to_string(), scope.clone()),
+            ("cache_shape".to_string(), shape),
+        ]));
+        Ok(Some(LocalKey {
+            scope,
+            hash: sip(&reference),
+            key: reference,
+            similar: Some(SimilarKey {
+                threshold,
+                text,
+                filter,
+                vector: None,
+            }),
+        }))
+    }
+
+    /// Looks `k` up in the host's response cache, before the model call
+    /// is admitted. Matching by meaning embeds the text through
+    /// `embed_admitted`, or reuses the run's last vector for the same text
+    /// and embedder, keeps the vector in `k` for storing, and takes the
+    /// first live entry among the nearest at or above the threshold. A
+    /// refused or failed embed, a store error or a stored reply that no
+    /// longer decodes is a miss. Output: the reply, or `None`.
+    async fn cached_reply(&mut self, io: &dyn AgentIo, k: &mut LocalKey, used: &mut Usage) -> Option<CompletionResponse> {
+        let store = io.response_cache()?;
+        let now = io.clock().now_ms();
+        let Some(similar) = &mut k.similar else {
+            let found = store.cached(&k.scope, k.hash, &k.key, now).await.ok().flatten();
+            return found.and_then(|v| serde_json::from_value(v).ok());
+        };
+        let (Some(embedder), Some(vectors)) = (io.cache_embedder(), io.cache_vectors()) else {
+            return None;
+        };
+        let id = embedder.id().unwrap_or_default();
+        similar.filter.0.insert("cache_embedder".to_string(), id.clone());
+        let vector = match &self.last_embed.0 {
+            Some((was, dims, text, v)) if *was == id && *dims == embedder.dims() && *text == similar.text => v.clone(),
+            _ => {
+                let v = self.embed_admitted(io, embedder, &similar.text, used).await?;
+                self.last_embed.0 = Some((id, embedder.dims(), similar.text.clone(), v.clone()));
+                v
+            }
+        };
+        let found = similar_hit(store, vectors, &k.scope, &vector, similar, now).await;
+        similar.vector = Some(vector);
+        found
+    }
+
+    /// Embeds `text` for a lookup by meaning as its own admitted spend:
+    /// its worst cost, one token per byte at the embedder's price, is
+    /// admitted against every layer of the run's limits and held under
+    /// the period keys, so the embed and the model call after it never
+    /// pass a cap together. What it costs is billed to the run, `used` and
+    /// the ledger. Output: the vector, or `None` when refused or failed.
+    async fn embed_admitted(
+        &mut self,
+        io: &dyn AgentIo,
+        embedder: &dyn Embedder,
+        text: &str,
+        used: &mut Usage,
+    ) -> Option<Vec<f32>> {
+        let texts = [text.to_string()];
+        let rate = embedder.price_usd_micros_per_mtok();
+        let estimate = worst_cost_usd_micros(&texts, rate);
+        let price = Price {
+            input_usd_micros_per_mtok: rate,
+            output_usd_micros_per_mtok: 0,
+            verified: embedder.price_verified(),
+            long_context: None,
+            search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
+        };
+        let admitted = budget::admit(&self.limits, &price, self.usage.cost_usd_micros, estimate, io.ledger()).await;
+        let reservation = match admitted {
+            Ok(Ok(reservation)) => reservation,
+            Ok(Err(layer)) => {
+                trace!(Trace::Agents, "cache.embed_refused", layer = layer);
+                return None;
+            }
+            Err(e) => {
+                trace!(Trace::Agents, "cache.embed_refused", error = e.to_string());
+                return None;
+            }
+        };
+        let spent = std::sync::Mutex::new(Usage::default());
+        let meter = Meter::new(embedder, &spent).with_cap((!self.limits.is_empty()).then_some(estimate));
+        let embedded = embed_checked(&meter, &texts).await;
+        let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
+        if spent != Usage::default() {
+            self.bill(io, spent, used, reservation.stored()).await;
+        }
+        self.end_hold(io, reservation).await;
+        match embedded {
+            Ok(mut v) => Some(v.pop().expect("one vector per text")),
+            Err(e) => {
+                trace!(Trace::Agents, "cache.embed_failed", error = e.to_string());
+                None
+            }
+        }
+    }
+
+    /// Answers from the local cache without a model call: replays the
+    /// text as a delta event when streaming, bills the original token
+    /// counts at cost 0 with one local hit, and records a `local_cache`
+    /// row. Output: the reply, or the failed outcome of billing.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_hit(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        mut reply: CompletionResponse,
+        stream: bool,
+        used: &mut Usage,
+        started_ms: i64,
+    ) -> Result<CompletionResponse, StepOutcome> {
+        reply.usage = Usage {
+            cost_usd_micros: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            local_cache_hits: 1,
+            ..reply.usage
+        };
+        let text = reply.message.text_content();
+        if stream && !text.is_empty() {
+            self.emit(io, EventBody::TextDelta { text });
+        }
+        self.bill(io, reply.usage, used, None).await;
+        self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::LocalCache)
+            .await?;
+        Ok(reply)
+    }
+
+    /// Stores a fresh reply under `k` until the TTL passes, unless it is
+    /// a stop other than an end of turn or a tool call, holds hosted tool
+    /// blocks, or redaction would change it. Matching by meaning stores
+    /// only end-of-turn replies whose text was embedded, so a near match
+    /// never replays another prompt's tool calls, and adds the vector
+    /// beside the entry. A store error only loses the entry; expired
+    /// entries are pruned on the way.
+    async fn cache_reply(&mut self, io: &dyn AgentIo, k: LocalKey, reply: &CompletionResponse) {
+        let Some(store) = io.response_cache() else { return };
+        let Ok(Some(redactor)) = self.redactor() else { return };
+        let vector = match &k.similar {
+            None => None,
+            Some(similar) => match (&similar.vector, io.cache_vectors()) {
+                (Some(v), Some(vectors)) if reply.stop == StopReason::EndTurn => Some((v.clone(), vectors)),
+                _ => return,
+            },
+        };
+        let stop_ok = matches!(reply.stop, StopReason::EndTurn | StopReason::ToolUse);
+        let hosted = reply.message.parts.iter().any(|p| matches!(p, ContentPart::Hosted { .. }));
+        if !stop_ok || hosted || record::response(&redactor, reply).1 {
+            return;
+        }
+        let ttl = self.spec.cache.ttl_ms.expect("a local key needs a TTL");
+        let now = io.clock().now_ms();
+        let similar = vector.zip(k.similar).map(|((vector, vectors), similar)| {
+            let record = VectorRecord {
+                id: String::from_utf8(k.key.clone()).expect("a similar reference is text"),
+                vector,
+                text: String::new(),
+                meta: similar.filter.0,
+            };
+            (record, vectors)
+        });
+        let entry = CacheEntry {
+            scope: k.scope,
+            hash: k.hash,
+            key: k.key,
+            reply: serde_json::to_value(reply).expect("a reply serializes"),
+            expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
+        };
+        let swept = match io.cache_vectors() {
+            Some(vectors) => delete_expired_vectors(store, vectors, now).await,
+            None => true,
+        };
+        if swept {
+            let _ = store.prune_cache(now).await;
+        }
+        if store.cache(entry).await.is_err() {
+            return;
+        }
+        if let Some((record, vectors)) = similar {
+            let _ = vectors.upsert(vec![record]).await;
+        }
+    }
+
+    /// Compiles the redactor of a run with the record on. Output: `None`
+    /// with the record off, else the redactor or the failed outcome.
+    fn redactor(&mut self) -> Result<Option<Redactor>, StepOutcome> {
+        let Some(config) = &self.spec.record else {
+            return Ok(None);
+        };
+        match Redactor::new(config) {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => Err(self.fail(format!("record.redact: {e}"))),
+        }
+    }
+
+    /// Writes one billed call to the interaction record, redacted, when
+    /// the record is on: the reply, or the error of a failed call that
+    /// reached the vendor. Every billed call of the run gets the next
+    /// sequence number, so a resumed step writes the same keys and changes
+    /// nothing. A refused row waits in `unrecorded_rows`; only a redaction
+    /// config that does not compile fails the step.
+    async fn record_call(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        reply: Result<&CompletionResponse, &str>,
+        usage: Usage,
+        started_ms: i64,
+        source: ReplySource,
+    ) -> Result<(), StepOutcome> {
+        let Some(redactor) = self.redactor()? else {
+            return Ok(());
+        };
+        let seq = self.replies;
+        self.replies += 1;
+        let response = match reply {
+            Ok(reply) => record::response(&redactor, reply).0,
+            Err(error) => serde_json::json!({"error": redactor.text(error)}),
+        };
+        let row = InteractionRow {
+            run_id: self.run_id,
+            step: self.steps,
+            seq,
+            persona: self.spec.persona.clone(),
+            model: handle.model.id().to_string(),
+            source,
+            request: record::request(&redactor, req).0,
+            response,
+            usage,
+            started_ms,
+            finished_ms: io.clock().now_ms(),
+        };
+        self.write_row(io, Unrecorded::Call(row)).await;
+        Ok(())
     }
 
     /// Adds `usage`, a reply's or a failed call's, already priced by
@@ -1177,17 +1714,29 @@ impl AgentRun {
     }
 
     /// Runs the step's tool `calls` at once, each allowed an even part of
-    /// the remaining run budget, then adds the spend they report to the run
-    /// and to each ledger key the tool did not record already, plus what a
-    /// tool hands over as owed. A key the ledger refuses stays owed, as in
-    /// `bill`, and the next step records it first. Returns `Continue`.
+    /// the smaller of the run's and the periods' remaining room, then adds
+    /// the spend they report to the run and to each ledger key the tool did
+    /// not record already, plus what a tool hands over as owed. A key the
+    /// ledger refuses stays owed, as in `bill`, and the next step records
+    /// it first. Returns `Continue`, or `Retry` when the ledger cannot be
+    /// read.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
         let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
-        let each = self
+        let period = match budget::period_room(&self.limits, io.ledger()).await {
+            Ok(room) => room,
+            Err(e) => return unrecorded_retry(&e),
+        };
+        let run = self
             .limits
             .run
-            .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
+            .map(|max| max.saturating_sub(self.usage.cost_usd_micros));
+        let each = [run, period].into_iter().flatten().min().map(|room| room / count);
+        let holds = match self.hold_tools(io, calls, each).await {
+            Ok(holds) => holds,
+            Err(outcome) => return outcome,
+        };
+        assert_eq!(holds.len(), calls.len());
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
         let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());
@@ -1202,10 +1751,12 @@ impl AgentRun {
             );
         }
         let (run_id, step) = (self.run_id, self.steps);
+        let started_ms = io.clock().now_ms();
         let allowed = &self.spec.tools;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
+                .with_max_run_usd_micros(run.map(|room| room / count))
                 .with_ledger(ledger, keys.clone())
                 .with_periods(scope.clone(), user.clone());
             async move {
@@ -1226,10 +1777,17 @@ impl AgentRun {
                     span.record("is_error", out.is_error);
                     span.record("output", content(out.content.as_str()));
                 }
-                out
+                (out, io.clock().now_ms())
             }
         }))
         .await;
+        let (outputs, finished): (Vec<ToolOutput>, Vec<i64>) = outputs.into_iter().unzip();
+        if let Err(outcome) = self.record_tools(io, calls, &outputs, started_ms, &finished).await {
+            for reservation in holds.into_iter().flatten() {
+                release(io, reservation).await;
+            }
+            return outcome;
+        }
         assert_eq!(outputs.len(), calls.len());
         let spent = outputs
             .iter()
@@ -1237,11 +1795,12 @@ impl AgentRun {
         let before = self.usage.cost_usd_micros;
         self.usage += spent;
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
-        for out in &outputs {
+        for (out, held) in outputs.iter().zip(&holds) {
+            let hold = held.as_ref().and_then(budget::Reservation::stored);
             let unrecorded = keys.iter().filter(|k| !out.recorded_keys.contains(k));
             let spent = unrecorded.filter(|_| out.usage != Usage::default());
             self.unrecorded
-                .extend(spent.map(|k| (k.clone(), out.usage, None)));
+                .extend(spent.map(|k| (k.clone(), out.usage, hold)));
             self.take_room(out.room.as_ref());
             self.take_over(&out.owed, &keys);
         }
@@ -1252,6 +1811,9 @@ impl AgentRun {
                 ok = false,
                 error = content(e.to_string()),
             );
+        }
+        for reservation in holds.into_iter().flatten() {
+            self.end_hold(io, reservation).await;
         }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
@@ -1272,6 +1834,95 @@ impl AgentRun {
             .push(Message::new(Role::Tool, parts).expect("tool results form a valid tool message"));
         self.state = RunState::CallModel;
         StepOutcome::Continue
+    }
+
+    /// Holds `each` under the period caps, once per call in `calls` whose
+    /// allowed tool `needs_held_room`, so another run of the same user
+    /// cannot spend that room while the tools run. Each call gets its own
+    /// hold, since `record_held` ends a hold on a key at its first record.
+    /// Output: the holds by call index, or `Retry` when the ledger fails and
+    /// `Paused` when another run took the room, with every hold released.
+    async fn hold_tools(
+        &mut self,
+        io: &dyn AgentIo,
+        calls: &[PendingCall],
+        each: Option<u64>,
+    ) -> Result<Vec<Option<budget::Reservation>>, StepOutcome> {
+        let periods = Limits {
+            scope: self.limits.scope.clone(),
+            user: self.limits.user.clone(),
+            ..Limits::default()
+        };
+        let amount = match each {
+            Some(each) if each > 0 && (periods.scope.is_some() || periods.user.is_some()) => {
+                each.min(i64::MAX as u64)
+            }
+            _ => return Ok(calls.iter().map(|_| None).collect()),
+        };
+        let mut holds = Vec::with_capacity(calls.len());
+        for c in calls {
+            let held = self.spec.tools.contains(&c.name)
+                && io.tools().get(&c.name).is_some_and(|t| t.needs_held_room());
+            if !held {
+                holds.push(None);
+                continue;
+            }
+            let failed = match budget::admit(&periods, &Price::FREE, 0, amount, io.ledger()).await {
+                Ok(Ok(reservation)) => {
+                    holds.push(Some(reservation));
+                    continue;
+                }
+                Ok(Err(layer)) => {
+                    let reason = PauseReason::Budget { limit: layer.into() };
+                    assert!(matches!(self.state, RunState::CallTools { .. }), "tools are held in a tool step");
+                    self.state = RunState::Paused {
+                        reason: reason.clone(),
+                        resume: Box::new(self.state.clone()),
+                    };
+                    StepOutcome::Paused(reason)
+                }
+                Err(e) => unrecorded_retry(&e),
+            };
+            for reservation in holds.into_iter().flatten() {
+                release(io, reservation).await;
+            }
+            return Err(failed);
+        }
+        assert_eq!(holds.len(), calls.len(), "one entry per call");
+        Ok(holds)
+    }
+
+    /// Writes the step's tool calls to the interaction record, redacted,
+    /// when the record is on; a refused row waits in `unrecorded_rows`.
+    /// Output: the failed outcome when the redaction config is bad.
+    async fn record_tools(
+        &mut self,
+        io: &dyn AgentIo,
+        calls: &[PendingCall],
+        outputs: &[ToolOutput],
+        started_ms: i64,
+        finished: &[i64],
+    ) -> Result<(), StepOutcome> {
+        assert_eq!(calls.len(), outputs.len());
+        assert_eq!(calls.len(), finished.len());
+        let Some(redactor) = self.redactor()? else {
+            return Ok(());
+        };
+        for ((c, out), &finished_ms) in calls.iter().zip(outputs).zip(finished) {
+            let row = ToolRow {
+                run_id: self.run_id,
+                step: self.steps,
+                call_id: c.id.clone(),
+                name: c.name.clone(),
+                arguments: redactor.value(&c.arguments).0,
+                result: record::tool_result(&redactor, &out.content).0,
+                is_error: out.is_error,
+                started_ms,
+                finished_ms,
+            };
+            self.write_row(io, Unrecorded::Tool(row)).await;
+        }
+        Ok(())
     }
 
     async fn check(&mut self, io: &dyn AgentIo, answer: &str, used: &mut Usage) -> StepOutcome {
@@ -1471,4 +2122,119 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
         .tool_calls()
         .map(|(id, _, _)| id)
         .find(|id| !answered.contains(id))
+}
+
+/// Index hash of the local cache: std SipHash with fixed zero keys. A
+/// toolchain that changes it only makes old entries miss, since a hit
+/// also compares the stored bytes. Input: the bytes. Output: the hash.
+/// The position of the latest user message, the one a lookup by meaning
+/// compares. Output: the index, or `None` without a user message.
+fn last_user(req: &CompletionRequest) -> Option<usize> {
+    req.messages.iter().rposition(|m| m.role == Role::User)
+}
+
+/// Searches `vectors` for the first live entry of `scope` near `vector`
+/// at or above the threshold, in at most `SIMILAR_ROUNDS` searches with
+/// one embedded vector. Near matches whose entry the cache no longer
+/// holds are deleted, also on a hit, and the search runs again while a
+/// full page of candidates held some and the delete removed any. A store
+/// error never deletes a vector. Output: the stored reply, or `None`.
+async fn similar_hit(
+    store: &dyn ResponseCache,
+    vectors: &dyn VectorStore,
+    scope: &str,
+    vector: &[f32],
+    similar: &SimilarKey,
+    now: i64,
+) -> Option<CompletionResponse> {
+    for _ in 0..SIMILAR_ROUNDS {
+        let mut hits = vectors.search(vector, SIMILAR_CANDIDATES, &similar.filter).await.ok()?;
+        let full = hits.len() >= SIMILAR_CANDIDATES;
+        hits.truncate(SIMILAR_CANDIDATES);
+        let mut dead = Vec::new();
+        let mut found = None;
+        for hit in hits.into_iter().filter(|h| h.score >= similar.threshold) {
+            let reference = hit.id.as_bytes();
+            match store.cached(scope, sip(reference), reference, now).await {
+                Ok(Some(value)) => {
+                    if let Ok(reply) = serde_json::from_value(value) {
+                        found = Some(reply);
+                        break;
+                    }
+                }
+                Ok(None) => dead.push(hit.id),
+                Err(_) => {}
+            }
+        }
+        if dead.is_empty() {
+            return found;
+        }
+        let removed = vectors.delete(&dead).await.unwrap_or(0);
+        if found.is_some() || !full || removed == 0 {
+            return found;
+        }
+    }
+    None
+}
+
+/// Takes expired entries stored for matching by meaning out of the cache
+/// in batches of `EXPIRED_VECTORS_BATCH`, at most `EXPIRED_VECTORS_ROUNDS`
+/// times, and deletes their vectors, so no expired entry is pruned
+/// before its vector is deleted. Output: true when every expired similar
+/// entry was taken, so the caller may prune the rest; false on an error
+/// or when entries are left for the next stored reply.
+async fn delete_expired_vectors(store: &dyn ResponseCache, vectors: &dyn VectorStore, now: i64) -> bool {
+    for _ in 0..EXPIRED_VECTORS_ROUNDS {
+        let Ok(mut keys) = store.take_expired(now, SIMILAR_PREFIX.as_bytes(), EXPIRED_VECTORS_BATCH).await else {
+            return false;
+        };
+        let full = keys.len() >= EXPIRED_VECTORS_BATCH;
+        keys.truncate(EXPIRED_VECTORS_BATCH);
+        let ids: Vec<String> = keys.into_iter().filter_map(|k| String::from_utf8(k).ok()).collect();
+        if !ids.is_empty() && vectors.delete(&ids).await.is_err() {
+            return false;
+        }
+        if !full {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text a lookup by meaning embeds: the text parts of the latest user
+/// message, one blank line apart. Everything before it must match exactly,
+/// so a shared history never makes two different questions look alike.
+/// Output: the text, empty when there is none.
+fn request_text(req: &CompletionRequest) -> String {
+    let Some(i) = last_user(req) else {
+        return String::new();
+    };
+    let parts = req.messages[i].parts.iter().filter_map(|p| match p {
+        ContentPart::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    parts.collect::<Vec<_>>().join("\n\n")
+}
+
+/// The canonical bytes of everything a lookup by meaning matches
+/// exactly: the model id and the request with the text parts of its
+/// latest user message blanked, so the system prompt, the history, tool
+/// calls, tool results, images, tools, schema and parameters must all be
+/// equal. Output: the bytes.
+fn request_shape(model: &str, req: &CompletionRequest) -> Vec<u8> {
+    let mut value = serde_json::to_value(req).expect("a request serializes");
+    let parts = last_user(req).and_then(|i| value.pointer_mut(&format!("/messages/{i}/parts")));
+    for part in parts.and_then(Value::as_array_mut).into_iter().flatten() {
+        if part["type"] == "text" {
+            part["text"] = Value::from("");
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({"model": model, "request": value})).expect("a request serializes")
+}
+
+fn sip(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
 }

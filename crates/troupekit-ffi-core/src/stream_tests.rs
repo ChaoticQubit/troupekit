@@ -164,6 +164,7 @@ fn mirror_covers_every_event_body() {
         input_tokens: 3,
         output_tokens: 4,
         cost_usd_micros: 5,
+        ..Default::default()
     };
     let mirrored = FfiUsage {
         input_tokens: 3,

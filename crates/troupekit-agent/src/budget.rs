@@ -142,6 +142,7 @@ impl InMemoryLedger {
                 total.cost_usd_micros,
                 usage.cost_usd_micros,
             )?,
+            ..total + usage
         };
         assert!(sum.cost_usd_micros >= total.cost_usd_micros);
         totals.insert(key.to_string(), sum);
@@ -152,7 +153,8 @@ impl InMemoryLedger {
 /// Cost bound of sending `req` at `price`: `max_input_tokens` input
 /// tokens, one per request byte plus the provider overhead, `max_tokens`
 /// output tokens and every web search the hosted tools allow. It does not
-/// count the search results a hosted search adds to the input.
+/// count the search results a hosted search adds to the input. The prompt
+/// is priced as a cold cache write.
 pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
     priced_with(req, price, 0)
 }
@@ -164,10 +166,11 @@ pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
 fn priced_with(req: &CompletionRequest, price: &Price, extra_input: u64) -> u64 {
     let searches = req.max_web_searches();
     price
-        .cost_usd_micros(&Usage {
+        .worst_case_cost_usd_micros(&Usage {
             input_tokens: req.max_input_tokens().saturating_add(extra_input),
             output_tokens: u64::from(req.max_tokens),
             cost_usd_micros: 0,
+            ..Default::default()
         })
         .saturating_add(searches.saturating_mul(price.search_usd_micros))
 }
@@ -574,6 +577,100 @@ async fn period_crossed(
     Ok(None)
 }
 
+/// The room left under the scope and user caps of `limits`: each cap
+/// minus its ledger total and its holds, in this process and in the
+/// store, and the smaller of the two. Read only, so a caller that spends
+/// it must still record what it spent. Output: the room, or `None` when
+/// no period cap is set.
+pub async fn period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<u64>, CoreError> {
+    let id = ledger_id(ledger);
+    let mut room: Option<u64> = None;
+    for cap in [&limits.scope, &limits.user].into_iter().flatten() {
+        let held = reserved(id, &cap.key).saturating_add(ledger.held(&cap.key).await?);
+        let used = ledger.period_total(&cap.key).await?.saturating_add(held);
+        let left = cap.max_usd_micros.saturating_sub(used);
+        room = Some(room.map_or(left, |r| r.min(left)));
+    }
+    assert!(room.is_some() == (limits.scope.is_some() || limits.user.is_some()));
+    Ok(room)
+}
+
+/// A hold on the room left under the period caps of some limits, from
+/// `hold_period_room`. `release` ends it once the spend it covered is
+/// recorded. Dropping it keeps a store hold until the store expires it,
+/// and ends a hold kept in this process at once.
+#[must_use = "dropping the hold ends an in-process hold before the spend is recorded"]
+#[derive(Debug)]
+pub struct PeriodHold(Reservation);
+
+impl PeriodHold {
+    /// The amount held in USD micros: the most its holder may spend.
+    pub fn amount(&self) -> u64 {
+        self.0.amount
+    }
+
+    /// The id of the store's hold, `None` for one kept in this process.
+    /// Spend recorded with `UsageLedger::record_held` under this id ends
+    /// the hold on each key it records.
+    pub fn stored(&self) -> Option<u64> {
+        self.0.stored()
+    }
+
+    /// Ends the hold after the spend it covered is recorded.
+    /// Input: the ledger it was taken on. Output: the store's error.
+    pub async fn release(self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
+        self.0.release(ledger).await
+    }
+}
+
+/// Holds all the room left under the scope and user caps of `limits` on
+/// `ledger`, in the store when it keeps holds, else in this process, so
+/// a concurrent spender sees none of it until it is released; a room
+/// above `i64::MAX`, more than a SQL store holds, is held as `i64::MAX`.
+/// Output: `None` with no period cap, else the hold, of 0 when the room
+/// is gone or another admission took it between the read and the hold.
+pub async fn hold_period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<PeriodHold>, CoreError> {
+    let Some(room) = period_room(limits, ledger).await? else {
+        return Ok(None);
+    };
+    let room = room.min(i64::MAX as u64);
+    let periods = Limits {
+        scope: limits.scope.clone(),
+        user: limits.user.clone(),
+        ..Limits::default()
+    };
+    let held = match admit(&periods, &Price::FREE, 0, room, ledger).await? {
+        Ok(reservation) => reservation,
+        Err(_) => reserve(&periods, ledger_id(ledger), 0),
+    };
+    assert!(held.amount <= room, "a hold never passes the room it read");
+    Ok(Some(PeriodHold(held)))
+}
+
+/// Holds `amount` under the scope and user caps of `limits` on `ledger`,
+/// as `admit` holds a call, for a spender outside a run such as a graph
+/// tool node. Input: limits, amount (clamped to `i64::MAX`), ledger.
+/// Output: `None` with no period cap or an amount of 0, else the hold or
+/// the crossed layer.
+pub async fn hold_room(
+    limits: &Limits,
+    amount: u64,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<Result<PeriodHold, &'static str>>, CoreError> {
+    if (limits.scope.is_none() && limits.user.is_none()) || amount == 0 {
+        return Ok(None);
+    }
+    let periods = Limits {
+        scope: limits.scope.clone(),
+        user: limits.user.clone(),
+        ..Limits::default()
+    };
+    let amount = amount.min(i64::MAX as u64);
+    let held = admit(&periods, &Price::FREE, 0, amount, ledger).await?;
+    assert!(held.as_ref().is_ok_and(|r| r.amount == amount) || held.is_err(), "a hold is the amount asked");
+    Ok(Some(held.map(PeriodHold)))
+}
+
 /// Adds one call's `usage` to the ledger under the scope and user keys of
 /// `limits`, when they are set, once per distinct key, so scope and user
 /// caps on one key charge it once. Returns the first ledger failure.
@@ -862,7 +959,31 @@ mod tests {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
+
+    #[test]
+    fn estimate_prices_the_prompt_as_a_cold_cache_write() {
+        let cached = Price {
+            cache_write_usd_micros_per_mtok: Some(1_250_000),
+            ..PRICE
+        };
+        let r = req();
+        let bytes = serde_json::to_string(&r.messages).unwrap().len() + 2;
+        let input = bytes as u64 + REQUEST_OVERHEAD_TOKENS;
+        assert_eq!(
+            estimate(&r, &cached),
+            input * 2 + 2_000,
+            "a cold 1-hour write costs twice the input"
+        );
+        assert_eq!(
+            estimate(&r, &PRICE),
+            input * 2 + 2_000,
+            "an unset write price bills a cold write at twice the input, so the bound does too"
+        );
+        assert_eq!(estimate_calls(&r, &cached, 1), estimate_calls(&r, &PRICE, 1));
+    }
 
     fn req() -> CompletionRequest {
         CompletionRequest::user("x".repeat(400), 1000)
@@ -874,8 +995,8 @@ mod tests {
         let one = estimate(&r, &PRICE);
         assert_eq!(estimate_calls(&r, &PRICE, 0), one);
         let resend = (1000 + RESEND_NOTE_BYTES) as u64;
-        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + resend);
-        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + resend));
+        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + 2 * resend);
+        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + 2 * resend));
         assert_eq!(estimate_calls(&r, &Price::FREE, 3), 0);
     }
 
@@ -889,7 +1010,9 @@ mod tests {
             PRICE.cost_usd_micros(&Usage {
                 input_tokens: input,
                 output_tokens: 1000,
-                cost_usd_micros: 0
+                cost_usd_micros: 0,
+                cache_write_tokens: input,
+                ..Default::default()
             })
         );
         assert!(estimate(&r, &PRICE) >= 2000 + 100);
@@ -913,7 +1036,7 @@ mod tests {
         });
         let tools = serde_json::to_string(&r.tools).unwrap().len() as u64;
         assert!(estimate(&r, &priced) >= base + 30_000);
-        assert!(estimate(&r, &priced) <= base + 30_000 + tools);
+        assert!(estimate(&r, &priced) <= base + 30_000 + 2 * tools);
     }
 
     #[test]
@@ -924,6 +1047,7 @@ mod tests {
             input_tokens: text.len() as u64 + REQUEST_OVERHEAD_TOKENS,
             output_tokens: 1,
             cost_usd_micros: 0,
+            ..Default::default()
         });
         assert!(
             estimate(&r, &PRICE) >= floor,
@@ -939,7 +1063,7 @@ mod tests {
         let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
         let schema_bytes = serde_json::to_string(&schema).unwrap().len() as u64;
         r.output_schema = Some(schema);
-        assert_eq!(estimate(&r, &PRICE), base + schema_bytes);
+        assert_eq!(estimate(&r, &PRICE), base + 2 * schema_bytes);
         let with_schema = estimate(&r, &PRICE);
         r.messages.push(
             Message::new(
@@ -1244,6 +1368,7 @@ mod tests {
             input_tokens: 3,
             output_tokens: 4,
             cost_usd_micros: 7,
+            ..Default::default()
         };
         record(&limits, &ledger, u).await.unwrap();
         record(&limits, &ledger, u).await.unwrap();

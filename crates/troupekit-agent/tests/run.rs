@@ -30,6 +30,8 @@ pub(crate) const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 pub(crate) type Reply = Result<CompletionResponse, ProviderError>;
@@ -91,6 +93,7 @@ pub(crate) fn usage(input: u64, output: u64) -> Usage {
         input_tokens: input,
         output_tokens: output,
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
@@ -274,7 +277,8 @@ async fn answers_without_tools_and_streams_events() {
         Usage {
             input_tokens: 10,
             output_tokens: 5,
-            cost_usd_micros: cost
+            cost_usd_micros: cost,
+            ..Default::default()
         }
     );
     let req = &s.model.seen()[0];
@@ -615,6 +619,40 @@ async fn non_json_is_a_validation_failure() {
 }
 
 #[tokio::test]
+async fn a_tool_under_period_caps_only_is_capped_at_the_period_room() {
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let mut s = setup(vec![calls(&[("c1", "cap")]), text("done")], PRICE);
+    let seen = caps.clone();
+    s.io.tools
+        .register(Arc::new(typed_tool("cap", "records its cap", move |_: Q, ctx: ToolContext| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(ctx.max_usd_micros);
+                Ok(ToolOutput::text("ok"))
+            }
+        })))
+        .unwrap();
+    s.ledger.record("team", Usage { cost_usd_micros: 400_000, ..Default::default() }).await.unwrap();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['cap']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert!(matches!(run_to_end(&mut run, &s.io).await, StepOutcome::Done(_)));
+    let caps = caps.lock().unwrap().clone();
+    assert_eq!(caps.len(), 1);
+    assert!(
+        matches!(caps[0], Some(cap) if cap > 0 && cap <= 600_000),
+        "a tool spends within what the period has left: {caps:?}"
+    );
+}
+
+#[tokio::test]
 async fn judge_eval_runs_and_counts_usage() {
     let judge = Ok(CompletionResponse {
         message: Message::text(Role::Assistant, "{\"score\": 8, \"reason\": \"short\"}"),
@@ -648,7 +686,8 @@ async fn judge_eval_runs_and_counts_usage() {
         Usage {
             input_tokens: 13,
             output_tokens: 7,
-            cost_usd_micros: total
+            cost_usd_micros: total,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), total);
@@ -911,6 +950,8 @@ async fn max_tokens_fits_a_tight_call_budget() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let s = setup(vec![text("hi")], opus);
     let mut run = AgentRun::new(
@@ -1070,7 +1111,8 @@ async fn a_failed_call_that_reported_usage_is_billed() {
         Usage {
             input_tokens: 20,
             output_tokens: 10,
-            cost_usd_micros: 2 * one
+            cost_usd_micros: 2 * one,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
@@ -1167,6 +1209,8 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             above_input_tokens: 15,
             input_usd_micros_per_mtok: 4_000_000,
             output_usd_micros_per_mtok: 8_000_000,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         }),
         ..PRICE
     };
@@ -1181,6 +1225,7 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             input_tokens: 2 * tokens.input_tokens,
             output_tokens: 2 * tokens.output_tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         };
         assert_ne!(
             price.cost_usd_micros(&summed),
@@ -1896,6 +1941,7 @@ async fn run_usage_saturates_instead_of_wrapping() {
             input_tokens: u64::MAX,
             output_tokens: u64::MAX,
             cost_usd_micros: u64::MAX,
+            ..Default::default()
         }
     );
 }

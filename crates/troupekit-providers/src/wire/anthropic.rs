@@ -21,7 +21,16 @@ pub const WEB_SEARCH_TYPE: &str = "web_search_20250305";
 /// Its page size is capped by the tool's `max_content_tokens`.
 pub const WEB_FETCH_TYPE: &str = "web_fetch_20250910";
 
-/// Encodes `req` as an Anthropic Messages body for `model`.
+/// The prompt-cache marker with the default 5-minute TTL.
+/// Output: `{"type": "ephemeral"}`.
+fn ephemeral() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+/// Encodes `req` as an Anthropic Messages body for `model`. When the
+/// request's cache mode uses the vendor cache (the default), it marks the
+/// last tool and the system block, and adds the top-level marker that
+/// moves along the growing history: three of the four breakpoints.
 /// Tool results ride in user turns and same-role turns are merged.
 /// Hosted tools become server tools and drop `output_config`, since
 /// cited search results cannot be combined with a JSON output format.
@@ -46,11 +55,23 @@ pub fn encode(
         );
     }
     let mut body = json!({"model": model, "max_tokens": req.max_tokens, "messages": messages});
+    let cached = req.cache.unwrap_or_default().uses_provider();
     if let Some(system) = req.system_text() {
-        body["system"] = json!(system);
+        body["system"] = if cached {
+            json!([{"type": "text", "text": system, "cache_control": ephemeral()}])
+        } else {
+            json!(system)
+        };
     }
     if !req.tools.is_empty() {
-        body["tools"] = req.tools.iter().map(tool).collect();
+        let mut tools: Vec<Value> = req.tools.iter().map(tool).collect();
+        if let (true, Some(last)) = (cached, tools.last_mut()) {
+            last["cache_control"] = ephemeral();
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    if cached {
+        body["cache_control"] = ephemeral();
     }
     if let (true, Some(t)) = (quirks.temperature, req.temperature) {
         body["temperature"] = json!(t);
@@ -91,7 +112,10 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
                     json: b["input"].to_string(),
                 });
             }
-            Some("thinking") | Some("redacted_thinking") => {}
+            Some("thinking") | Some("redacted_thinking") => out.push(Delta::ReasoningStarted {
+                index,
+                block: b.clone(),
+            }),
             Some(_) => out.push(hosted(index, b)),
             None => {}
         }
@@ -103,24 +127,56 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 }
 
 /// Decodes one Anthropic Messages stream. Wire block indexes key tool
-/// calls; thinking, signature, ping and stop events yield nothing.
-/// Make one per streamed reply.
+/// calls and thinking blocks; ping and stop events yield nothing.
+/// Remembers whether the stream reported the cache-write TTL split, so a
+/// later usage update without it keeps that split. Make one per reply.
 #[derive(Debug, Default)]
-pub struct StreamDecoder;
+pub struct StreamDecoder {
+    split_seen: bool,
+}
 
 impl StreamDecoder {
     /// Decodes one event's parsed `data`.
     /// Returns its deltas, or the mapped error for an `error` event.
     /// Usage arrives in message_start and message_delta.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.decode(data)
+    }
+
+    /// Maps one usage object, keeping a TTL split seen earlier in the
+    /// stream when this object has none. Output: the usage delta.
+    fn usage(&mut self, u: &Value) -> Delta {
+        let has_split = u.get("cache_creation").is_some_and(Value::is_object);
+        let mut delta = usage(u);
+        if has_split {
+            self.split_seen = true;
+        } else if self.split_seen {
+            if let Delta::Usage {
+                cache_write_1h_tokens,
+                ..
+            } = &mut delta
+            {
+                *cache_write_1h_tokens = None;
+            }
+        }
+        delta
+    }
+
+    fn decode(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         Ok(match str_at(data, "/type").unwrap_or("") {
-            "message_start" => vec![usage(&data["message"]["usage"])],
+            "message_start" => vec![self.usage(&data["message"]["usage"])],
             "content_block_start" => {
                 let b = &data["content_block"];
                 match str_at(b, "/type") {
                     Some("tool_use") => vec![started(index_at(data, "/index")?, b)],
                     Some("text") => text_delta(str_at(b, "/text")).into_iter().collect(),
-                    Some("thinking") | Some("redacted_thinking") | None => Vec::new(),
+                    Some("thinking") | Some("redacted_thinking") => {
+                        vec![Delta::ReasoningStarted {
+                            index: index_at(data, "/index")?,
+                            block: b.clone(),
+                        }]
+                    }
+                    None => Vec::new(),
                     Some(_) => vec![hosted(index_at(data, "/index")?, b)],
                 }
             }
@@ -128,6 +184,18 @@ impl StreamDecoder {
                 Some("text_delta") => text_delta(str_at(data, "/delta/text"))
                     .into_iter()
                     .collect(),
+                Some("thinking_delta") => vec![Delta::ReasoningDelta {
+                    index: index_at(data, "/index")?,
+                    text: str_at(data, "/delta/thinking")
+                        .unwrap_or_default()
+                        .to_owned(),
+                }],
+                Some("signature_delta") => vec![Delta::ReasoningSignature {
+                    index: index_at(data, "/index")?,
+                    signature: str_at(data, "/delta/signature")
+                        .unwrap_or_default()
+                        .to_owned(),
+                }],
                 Some("input_json_delta") => vec![Delta::ToolCallArgs {
                     index: index_at(data, "/index")?,
                     json: str_at(data, "/delta/partial_json")
@@ -137,7 +205,7 @@ impl StreamDecoder {
                 _ => Vec::new(),
             },
             "message_delta" => {
-                let mut out = vec![usage(&data["usage"])];
+                let mut out = vec![self.usage(&data["usage"])];
                 if let Some(reason) = str_at(data, "/delta/stop_reason") {
                     out.push(Delta::Stop {
                         reason: stop_reason(reason),
@@ -167,7 +235,7 @@ fn tool(t: &ToolSpec) -> Value {
 
 fn block(part: &ContentPart) -> Value {
     match part {
-        ContentPart::Hosted { block, .. } => block.clone(),
+        ContentPart::Hosted { block, .. } | ContentPart::Reasoning { block, .. } => block.clone(),
         ContentPart::Text { text } => json!({"type": "text", "text": text}),
         ContentPart::Image {
             source: MediaSource::Url { url },
@@ -222,18 +290,28 @@ pub(crate) fn body_usage(body: &Value) -> Delta {
     usage(&body["usage"])
 }
 
+/// Maps an Anthropic `usage` object to a usage delta. Anthropic reports
+/// the uncached prompt, cache reads and cache writes apart; the delta's
+/// input is their sum and the two cache counts say how much of it each
+/// cache part was. Input: the `usage` JSON. Output: the delta, with
+/// `None` for counts the object does not carry.
 fn usage(u: &Value) -> Delta {
-    let input = [
-        "/input_tokens",
-        "/cache_creation_input_tokens",
-        "/cache_read_input_tokens",
-    ]
-    .iter()
-    .filter_map(|p| u64_at(u, p))
-    .reduce(u64::saturating_add);
+    let read = u64_at(u, "/cache_read_input_tokens");
+    let write = u64_at(u, "/cache_creation_input_tokens");
+    let write_1h = match u.get("cache_creation").filter(|c| c.is_object()) {
+        Some(c) => u64_at(c, "/ephemeral_1h_input_tokens").or(write.map(|_| 0)),
+        None => write,
+    };
+    let input = [u64_at(u, "/input_tokens"), read, write]
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add);
     Delta::Usage {
         input_tokens: input,
         output_tokens: u64_at(u, "/output_tokens"),
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        cache_write_1h_tokens: write_1h,
     }
 }
 

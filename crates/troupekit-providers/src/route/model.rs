@@ -558,6 +558,7 @@ async fn write_parked(shared: &Shared) {
             input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
             output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
             cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+            ..Default::default()
         };
         if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
             owed.remove(&key);
@@ -606,6 +607,7 @@ impl RoutedModel {
                 input_tokens: req.max_input_tokens(),
                 output_tokens: u64::from(req.max_tokens),
                 cost_usd_micros: 0,
+                ..Default::default()
             };
             let Some(spent) = spent else {
                 return Err(unread_cap());
@@ -619,7 +621,7 @@ impl RoutedModel {
                 .saturating_mul(b.price.search_usd_micros);
             let worst = b
                 .price
-                .cost_usd_micros(&worst)
+                .worst_case_cost_usd_micros(&worst)
                 .saturating_add(fees)
                 .min(cap);
             let local = *shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
@@ -1100,7 +1102,7 @@ mod tests {
     async fn day_ledger_refuses_a_total_above_i64_max() {
         let ledger = DayLedger::default();
         let most = u64::try_from(i64::MAX).unwrap();
-        let spend = |cost_usd_micros| Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros };
+        let spend = |cost_usd_micros| Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros, ..Default::default() };
         ledger.record("day", spend(most)).await.unwrap();
         let refused = ledger.record("day", spend(1)).await;
         assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");

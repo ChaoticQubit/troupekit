@@ -40,6 +40,7 @@ fn call_then_answer(tool: &'static str, args: Value) -> Arc<dyn Model> {
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),
@@ -403,6 +404,7 @@ fn delegate_then_answer() -> Arc<dyn Model> {
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),
@@ -807,6 +809,8 @@ const PAID: troupekit_providers::Price = troupekit_providers::Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 #[tokio::test]

@@ -48,10 +48,16 @@ fn joins_text_and_keeps_part_order() {
         Delta::Usage {
             input_tokens: Some(5),
             output_tokens: Some(1),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         },
         Delta::Usage {
             input_tokens: None,
             output_tokens: Some(9),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         },
         stop(StopReason::EndTurn),
     ])
@@ -80,7 +86,8 @@ fn joins_text_and_keeps_part_order() {
         Usage {
             input_tokens: 5,
             output_tokens: 9,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         }
     );
     assert_eq!(r.stop, StopReason::ToolUse);

@@ -29,6 +29,7 @@ struct Scripted {
     saw_grammar: Mutex<Option<Grammar>>,
     generate_calls: Mutex<usize>,
     saw_cancel: AtomicBool,
+    reused: usize,
 }
 
 impl Scripted {
@@ -45,6 +46,7 @@ impl Scripted {
             saw_grammar: Mutex::new(None),
             generate_calls: Mutex::new(0),
             saw_cancel: AtomicBool::new(false),
+            reused: 0,
         }
     }
 }
@@ -119,7 +121,7 @@ impl LocalModel for Scripted {
             pieces.len(),
             self.stop,
             self.logprob,
-            LocalMetrics::default(),
+            LocalMetrics::default().with_reused_prefix_tokens(self.reused),
         ))
     }
 
@@ -895,4 +897,17 @@ async fn temperature_and_seed_settings_reach_the_sampler() {
     req.temperature = Some(0.5);
     chat.complete(&req).await.expect("complete");
     assert_eq!(*model.saw_sampling.lock().expect("lock"), Some((0.5, 42)));
+}
+
+#[tokio::test]
+async fn reused_prompt_prefix_is_reported_as_cache_reads() {
+    let mut model = Scripted::new("done");
+    model.reused = 7;
+    let chat = chat(Arc::new(model));
+    let resp = chat
+        .complete(&CompletionRequest::user("hi", 64))
+        .await
+        .unwrap();
+    assert_eq!(resp.usage.cache_read_tokens, 7);
+    assert!(resp.usage.input_tokens >= 7, "reads are part of the prompt");
 }

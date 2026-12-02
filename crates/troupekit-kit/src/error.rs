@@ -1,6 +1,6 @@
 use troupekit_agent::{AgentError, PersonaError};
 use troupekit_core::error::CoreError;
-use troupekit_core::event::PauseReason;
+use troupekit_core::event::{PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, WorkflowError};
 use troupekit_providers::CatalogError;
@@ -61,6 +61,28 @@ pub enum KitError {
         run_id: RunId,
         source: Box<KitError>,
     },
+    /// A build's knowledge ingest paid for embeds the ledger would not
+    /// record. `owed` names each period key and the usage it misses;
+    /// `debt_holds` pairs each paid key with the debt hold that keeps it
+    /// counted. Settle each with `record_held(key, usage, hold)`; release
+    /// is cleanup. Never re-run a settle that succeeded. A retried one is
+    /// safe while the store keeps the released hold (30 days on SQLite and
+    /// Postgres); after that `record_held` records as `record` does.
+    #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted): {source}", owed_text(.owed), .debt_holds.len())]
+    SpendNotRecorded {
+        owed: Vec<(String, Usage)>,
+        debt_holds: Vec<(String, u64)>,
+        source: CoreError,
+    },
+}
+
+/// Names each owed key with its USD micros, for `SpendNotRecorded`.
+fn owed_text(owed: &[(String, Usage)]) -> String {
+    let each: Vec<String> = owed
+        .iter()
+        .map(|(key, usage)| format!("{} USD micros under `{key}`", usage.cost_usd_micros))
+        .collect();
+    each.join(", ")
 }
 
 impl KitError {

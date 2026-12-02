@@ -198,6 +198,7 @@ fn spend(micros: u64) -> Usage {
         input_tokens: 10,
         output_tokens: 2,
         cost_usd_micros: micros,
+        ..Default::default()
     }
 }
 
@@ -257,6 +258,7 @@ fn refuses_overflow(opened: &dyn Opened) -> CaseFuture<'_> {
             input_tokens: u64::MAX,
             output_tokens: 0,
             cost_usd_micros: 5,
+            ..Default::default()
         };
         ensure!(
             matches!(l.record("user:other", huge).await, Err(CoreError::Store(_))),

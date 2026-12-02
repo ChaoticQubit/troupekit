@@ -16,11 +16,13 @@ pub mod eval;
 pub mod io;
 pub mod loader;
 pub mod persona;
+mod record;
 pub mod run;
 pub mod schema;
 
 pub use io::{AgentIo, EventSink, ModelHandle, SimpleIo, VecSink};
-pub use run::{drive, AgentRun, PendingCall, RunState, StepOutcome, RUN_FORMAT};
+pub use troupekit_context::embed::Embedder;
+pub use run::{drive, shared_cache_warning, AgentRun, PendingCall, RunState, StepOutcome, RUN_FORMAT};
 
 pub use delegate::{AgentTool, DelegateSettings, DelegationTools};
 pub use budget::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
@@ -28,5 +30,5 @@ pub use dsl::{parse_call, Call};
 pub use error::{AgentError, PersonaError};
 pub use eval::{EvalFn, EvalRegistry};
 pub use loader::{builtin, DirSource, MemorySource, PersonaLoader, PersonaSource};
-pub use persona::{Budget, Persona, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS};
+pub use persona::{Budget, CacheMatch, CacheSettings, Persona, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS};
 pub use schema::{compile_output, validate};

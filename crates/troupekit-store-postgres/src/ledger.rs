@@ -403,6 +403,41 @@ impl UsageLedger for PgStore {
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         self.release_hold(id).await
     }
+
+    /// Writes the debt as a hold row that expires at `i64::MAX`, so the
+    /// expiry sweep never deletes it and every host counts it.
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a debt amount must be above zero".into()));
+        }
+        let amount_sql = to_sql_int("debt amount", amount)?;
+        let s = self.schema();
+        let keys = lock_order(keys.iter().copied());
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        lock_keys(&tx, s, &keys).await?;
+        let id: i64 = tx
+            .query_typed_one(
+                &format!("INSERT INTO {s}.usage_hold (amount, expires_at_ms) VALUES ($1, $2) RETURNING id"),
+                &[(&amount_sql, INT8), (&i64::MAX, INT8)],
+            )
+            .await
+            .map_err(pg)?
+            .try_get(0)
+            .map_err(pg)?;
+        for key in &keys {
+            tx.execute_typed(
+                &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),
+                &[(&id, INT8), (key, TEXT)],
+            )
+            .await
+            .map_err(pg)?;
+        }
+        tx.commit().await.map_err(pg)?;
+        Ok(Some(from_sql_int("hold id", id)?))
+    }
 }
 
 #[cfg(test)]

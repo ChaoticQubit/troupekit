@@ -15,6 +15,7 @@ use troupekit_core::message::{Message, Role};
 use std::collections::{BTreeMap, BTreeSet};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId};
 use troupekit_tools::{fence_untrusted, HeldRoom, ToolContext, ToolError, ToolRegistry};
+use troupekit_agent::budget::PeriodHold;
 use troupekit_agent::persona::{open_trace, SavedTrace};
 use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
 
@@ -2288,7 +2289,12 @@ impl GraphRun {
             Some(m) => self.check_marks(m.done)?,
             None => BTreeMap::new(),
         };
-        let (results, failed_save) = self.run_branches(io, em, store, done).await;
+        let period = troupekit_agent::budget::period_room(&self.limits, io.agent().ledger()).await?;
+        let holds = match self.hold_tools(io, &done, period).await? {
+            Ok(holds) => holds,
+            Err(reason) => return Ok(GraphOutcome::Waiting(reason)),
+        };
+        let (results, failed_save) = self.run_branches(io, em, store, done, period, holds).await;
         if let Some(e) = failed_save {
             return Err(e);
         }
@@ -2953,27 +2959,94 @@ impl GraphRun {
         Ok(())
     }
 
+    /// The cap of each tool node entered this step: an even part of the
+    /// run's room among the `workers`, at most an even part of the
+    /// `period` room. Output: the cap, `None` when nothing caps it.
+    fn tool_cap(&self, workers: &[bool], period: Option<u64>) -> Option<u64> {
+        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
+            .expect("a step has far fewer than 2^64 branches");
+        let tool_cap = [self.tool_run_cap(workers), period.map(|room| room / working)].into_iter().flatten().min();
+        assert!(!self.even() || tool_cap.is_some_and(|c| c <= self.free(false)));
+        tool_cap
+    }
+
+    /// The run part of `tool_cap`: an even part of the run's room among
+    /// the `workers`, without the period room. A member run a tool starts
+    /// takes it as its run cap. Output: the part, `None` with no run cap.
+    fn tool_run_cap(&self, workers: &[bool]) -> Option<u64> {
+        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
+            .expect("a step has far fewer than 2^64 branches");
+        self.limits.run.map(|max| {
+            let left = match self.even() {
+                true => self.free(false),
+                false => max.saturating_sub(self.usage().cost_usd_micros),
+            };
+            left / working
+        })
+    }
+
+    /// Holds the tool cap under the period caps once per tool branch that
+    /// enters this step with a tool that `needs_held_room`, so another run
+    /// of the same user cannot spend that room while the tools run. Output:
+    /// the holds by branch, or the budget pause when another run took the
+    /// room, with every hold taken released.
+    async fn hold_tools(
+        &self,
+        io: &dyn GraphIo,
+        done: &BTreeMap<usize, Finished>,
+        period: Option<u64>,
+    ) -> Result<Result<Vec<Option<PeriodHold>>, PauseReason>, CoreError> {
+        let workers = self.workers();
+        let tool_cap = self.tool_cap(&workers, period).unwrap_or(0);
+        let ledger = io.agent().ledger();
+        let mut holds: Vec<Option<PeriodHold>> = Vec::with_capacity(self.branches.len());
+        for (i, (b, works)) in self.branches.iter().zip(&workers).enumerate() {
+            let node = self.workflow.node(&b.node).expect("branches sit at workflow nodes");
+            let held = *works
+                && !done.contains_key(&i)
+                && matches!(b.at, At::Enter)
+                && matches!(&node.kind, NodeKind::Tool { tool }
+                    if io.agent().tools().get(tool).is_some_and(|t| t.needs_held_room()));
+            let taken = match held {
+                true => troupekit_agent::budget::hold_room(&self.limits, tool_cap, ledger).await,
+                false => Ok(None),
+            };
+            let failed = match taken {
+                Ok(None) => {
+                    holds.push(None);
+                    continue;
+                }
+                Ok(Some(Ok(hold))) => {
+                    holds.push(Some(hold));
+                    continue;
+                }
+                Ok(Some(Err(layer))) => Ok(Err(PauseReason::Budget { limit: layer.into() })),
+                Err(e) => Err(e),
+            };
+            for hold in holds.into_iter().flatten() {
+                release_hold(ledger, hold).await;
+            }
+            return failed;
+        }
+        assert_eq!(holds.len(), self.branches.len(), "one entry per branch");
+        Ok(Ok(holds))
+    }
+
     async fn run_branches(
         &mut self,
         io: &dyn GraphIo,
         em: &Emitter<'_>,
         store: Option<&dyn CheckpointStore>,
         mut done: BTreeMap<usize, Finished>,
+        period: Option<u64>,
+        holds: Vec<Option<PeriodHold>>,
     ) -> (Vec<Work>, Option<GraphError>) {
         let workers = self.workers();
+        assert_eq!(holds.len(), workers.len(), "one hold entry per branch");
+        let tool_cap = self.tool_cap(&workers, period);
+        let run_cap = self.tool_run_cap(&workers);
         self.worked |= workers.iter().any(|w| *w);
         let live = slots(&self.branches);
-        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
-            .expect("a step has far fewer than 2^64 branches");
-        let even = self.even();
-        let tool_cap = self.limits.run.map(|max| {
-            let left = match even {
-                true => self.free(false),
-                false => max.saturating_sub(self.usage().cost_usd_micros),
-            };
-            left / working
-        });
-        assert!(!even || tool_cap.is_some_and(|c| c <= self.free(false)));
         let ledger = LedgerId::of(io.agent().ledger());
         let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
         let ledger_keys = &ledger_keys;
@@ -3000,8 +3073,9 @@ impl GraphRun {
             .branches
             .iter_mut()
             .zip(workers)
+            .zip(holds)
             .enumerate()
-            .map(|(i, (b, works))| {
+            .map(|(i, ((b, works), mut hold))| {
                 let kept = done.remove(&i);
                 let slot = live[i].clone();
                 async move {
@@ -3041,12 +3115,19 @@ impl GraphRun {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index)
                                 .with_max_usd_micros(tool_cap)
+                                .with_max_run_usd_micros(run_cap)
                                 .with_ledger(ledger, ledger_keys.clone())
                                 .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);
                             let target = ToolNode { node, tool, item: b.item.as_deref() };
-                            let call = call_tool(io, em, wf, target, state, ctx);
+                            let held = hold.take();
+                            let call = call_tool(io, em, wf, target, state, ctx, held.as_ref().and_then(PeriodHold::stored));
                             let (result, spent, refused, room) = span.instrument(call).await;
+                            match held {
+                                Some(held) if refused.is_empty() => release_hold(io.agent().ledger(), held).await,
+                                Some(held) => rooms.lock().unwrap_or_else(|p| p.into_inner()).push(HeldRoom(Arc::new(held))),
+                                None => {}
+                            }
                             owed.lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .extend(refused.iter().cloned());
@@ -3060,6 +3141,7 @@ impl GraphRun {
                         }
                         _ => unreachable!("only agent and tool branches work"),
                     };
+                    assert!(hold.is_none(), "only an entered tool node takes a hold");
                     let secret = node.writes.as_ref().is_some_and(|w| untracked.contains(w))
                         || node_sets(flow, &node.id).values().any(|k| untracked.contains(k));
                     let (Some(store), Some(finished), false) = (store, finished, secret) else {
@@ -3891,6 +3973,12 @@ fn usage_past(kept: Usage, counted: Usage) -> Usage {
         input_tokens: kept.input_tokens.saturating_sub(counted.input_tokens),
         output_tokens: kept.output_tokens.saturating_sub(counted.output_tokens),
         cost_usd_micros: kept.cost_usd_micros.saturating_sub(counted.cost_usd_micros),
+        cache_read_tokens: kept.cache_read_tokens.saturating_sub(counted.cache_read_tokens),
+        cache_write_tokens: kept.cache_write_tokens.saturating_sub(counted.cache_write_tokens),
+        local_cache_hits: kept.local_cache_hits.saturating_sub(counted.local_cache_hits),
+        cache_write_1h_tokens: kept
+            .cache_write_1h_tokens
+            .saturating_sub(counted.cache_write_1h_tokens),
     }
 }
 
@@ -3983,6 +4071,7 @@ async fn call_tool(
     target: ToolNode<'_>,
     state: &Map<String, Value>,
     ctx: ToolContext,
+    hold: Option<u64>,
 ) -> (Result<Value, ToolFailure>, Usage, Vec<Owed>, Option<HeldRoom>) {
     let ToolNode { node, tool, item } = target;
     let idem = ctx.idempotency_key.clone();
@@ -4042,7 +4131,7 @@ async fn call_tool(
     let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
     let mut due: Vec<(String, Usage, Option<u64>)> = unrecorded
         .filter(|_| spent != Usage::default())
-        .map(|k| (k.clone(), spent, None))
+        .map(|k| (k.clone(), spent, hold))
         .collect();
     due.extend(
         handed
@@ -4085,6 +4174,14 @@ async fn call_tool(
         }),
     };
     (result, spent, refused, room)
+}
+
+/// Ends `hold` on `ledger`, tracing a store that fails to; the store
+/// expires it then. Output: none.
+async fn release_hold(ledger: &dyn troupekit_core::store::UsageLedger, hold: PeriodHold) {
+    if let Err(e) = hold.release(ledger).await {
+        trace!(Trace::Budget, "budget.release", ok = false, error = content(e.to_string()));
+    }
 }
 
 fn windows(branches: &[Branch], cap: impl Fn(&str) -> usize) -> Vec<bool> {
@@ -4245,6 +4342,8 @@ mod tests {
             verified: true,
             long_context: None,
             search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         };
 
         const WRITER: &str = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
@@ -4460,6 +4559,7 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 0,
                 cost_usd_micros: 5,
+                ..Default::default()
             };
             check_kept_usage(&before, &Usage::default());
         }
@@ -4505,7 +4605,8 @@ mod tests {
                     owed: Vec::new(),
                 },
             );
-            let _ = run.run_branches(&io, &em, None, done).await;
+            let holds = run.branches.iter().map(|_| None).collect();
+            let _ = run.run_branches(&io, &em, None, done, None, holds).await;
         }
 
         #[tokio::test]

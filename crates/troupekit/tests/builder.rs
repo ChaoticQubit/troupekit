@@ -43,6 +43,7 @@ async fn builder_without_sqlite_uses_memory_stores() {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd_micros: 5,
+                ..Default::default()
             },
         )
         .await
@@ -146,6 +147,7 @@ async fn troupe_ledger_plugged_into_the_io_is_durable() {
         input_tokens: 10,
         output_tokens: 20,
         cost_usd_micros: 30,
+        ..Default::default()
     };
     {
         let troupe = Troupe::builder().sqlite(&path).build().await.unwrap();
@@ -244,6 +246,7 @@ async fn slot_setters_replace_the_shortcut_store() {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 7,
+        ..Default::default()
     };
     troupe.ledger().record("k", usage).await.unwrap();
     assert_eq!(ledger.period_total("k").await.unwrap(), 7);
@@ -297,6 +300,7 @@ async fn postgres_slots_survive_a_rebuild_on_the_same_schema() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: 9,
+        ..Default::default()
     };
     {
         let troupe = open().await;

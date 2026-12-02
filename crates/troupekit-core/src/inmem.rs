@@ -3,6 +3,7 @@ use crate::ids::RunId;
 use crate::message::Message;
 use crate::store::*;
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
 use troupekit_trace::{trace_span, Trace};
@@ -242,6 +243,12 @@ impl VectorStore for InMemVectors {
         hits.truncate(k);
         Ok(hits)
     }
+
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let mut map = self.records.lock().await;
+        let removed = ids.iter().filter(|id| map.remove(id.as_str()).is_some()).count();
+        Ok(u64::try_from(removed).expect("record count fits in u64"))
+    }
 }
 
 /// In-memory `BlobStore` for tests and examples.
@@ -259,5 +266,102 @@ impl BlobStore for InMemBlobs {
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
         self.0.lock().await.get(path).cloned().ok_or_else(|| CoreError::NotFound(path.to_string()))
+    }
+}
+
+/// In-memory `InteractionStore` for tests and the mobile kits. Holds every
+/// row in insertion order and keeps the first of duplicates like durable stores.
+#[derive(Default)]
+pub struct InMemInteractions {
+    calls: Mutex<Vec<InteractionRow>>,
+    tools: Mutex<Vec<ToolRow>>,
+}
+
+#[async_trait]
+impl InteractionStore for InMemInteractions {
+    async fn record_call(&self, row: InteractionRow) -> Result<bool, CoreError> {
+        let mut calls = self.calls.lock().await;
+        if calls.iter().any(|r| (r.run_id, r.step, r.seq) == (row.run_id, row.step, row.seq)) {
+            return Ok(false);
+        }
+        calls.push(row);
+        Ok(true)
+    }
+
+    async fn record_tool(&self, row: ToolRow) -> Result<bool, CoreError> {
+        let mut tools = self.tools.lock().await;
+        if tools.iter().any(|r| r.run_id == row.run_id && r.step == row.step && r.call_id == row.call_id) {
+            return Ok(false);
+        }
+        tools.push(row);
+        Ok(true)
+    }
+
+    async fn interactions(&self, run_id: RunId) -> Result<Vec<InteractionRow>, CoreError> {
+        let mut rows: Vec<_> = self.calls.lock().await.iter().filter(|r| r.run_id == run_id).cloned().collect();
+        rows.sort_by_key(|r| (r.step, r.seq));
+        Ok(rows)
+    }
+
+    async fn tool_calls(&self, run_id: RunId) -> Result<Vec<ToolRow>, CoreError> {
+        let mut rows: Vec<_> = self.tools.lock().await.iter().filter(|r| r.run_id == run_id).cloned().collect();
+        rows.sort_by(|a, b| (a.step, &a.call_id).cmp(&(b.step, &b.call_id)));
+        Ok(rows)
+    }
+
+    async fn delete_run(&self, run_id: RunId) -> Result<u64, CoreError> {
+        let mut calls = self.calls.lock().await;
+        let mut tools = self.tools.lock().await;
+        let before = calls.len() + tools.len();
+        calls.retain(|r| r.run_id != run_id);
+        tools.retain(|r| r.run_id != run_id);
+        let removed = before - calls.len() - tools.len();
+        Ok(u64::try_from(removed).expect("row count fits in u64"))
+    }
+}
+
+/// In-memory `ResponseCache` for tests and the mobile kits. Entries are
+/// keyed by scope and the full key bytes; the hash is kept but never
+/// trusted alone.
+#[derive(Default)]
+pub struct InMemResponseCache(Mutex<HashMap<(String, Vec<u8>), CacheEntry>>);
+
+#[async_trait]
+impl ResponseCache for InMemResponseCache {
+    async fn cached(&self, scope: &str, hash: u64, key: &[u8], now_ms: i64) -> Result<Option<Value>, CoreError> {
+        let entries = self.0.lock().await;
+        Ok(entries
+            .get(&(scope.to_string(), key.to_vec()))
+            .filter(|e| e.hash == hash && now_ms < e.expires_ms)
+            .map(|e| e.reply.clone()))
+    }
+
+    async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError> {
+        self.0.lock().await.insert((entry.scope.clone(), entry.key.clone()), entry);
+        Ok(())
+    }
+
+    async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError> {
+        let mut entries = self.0.lock().await;
+        let before = entries.len();
+        entries.retain(|_, e| now_ms < e.expires_ms);
+        Ok(u64::try_from(before - entries.len()).expect("entry count fits in u64"))
+    }
+
+    async fn take_expired(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+        let mut entries = self.0.lock().await;
+        let mut expired: Vec<(i64, (String, Vec<u8>))> = entries
+            .iter()
+            .filter(|(_, e)| e.expires_ms <= now_ms && e.key.starts_with(prefix))
+            .map(|(k, e)| (e.expires_ms, k.clone()))
+            .collect();
+        expired.sort();
+        expired.truncate(limit);
+        let keys: Vec<Vec<u8>> = expired
+            .into_iter()
+            .filter_map(|(_, k)| entries.remove(&k).map(|e| e.key))
+            .collect();
+        assert!(keys.len() <= limit);
+        Ok(keys)
     }
 }

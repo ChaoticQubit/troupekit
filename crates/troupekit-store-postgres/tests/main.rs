@@ -492,6 +492,7 @@ fn cost(micros: u64) -> Usage {
         input_tokens: 1,
         output_tokens: 2,
         cost_usd_micros: micros,
+        ..Default::default()
     }
 }
 
@@ -1024,6 +1025,7 @@ impl troupekit_providers::model::Model for Slow {
                 input_tokens: 10,
                 output_tokens: 5,
                 cost_usd_micros: 0,
+                ..Default::default()
             },
             stop: troupekit_providers::request::StopReason::EndTurn,
         })

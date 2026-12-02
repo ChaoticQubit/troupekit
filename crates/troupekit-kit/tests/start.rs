@@ -344,6 +344,7 @@ async fn spend_past_the_cap(ledger: &troupekit_agent::InMemoryLedger) {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1_000,
+        ..Default::default()
     };
     ledger.record("user-1", spent).await.unwrap();
 }

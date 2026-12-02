@@ -4,8 +4,10 @@ use crate::eval::EvalRegistry;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use troupekit_context::embed::Embedder;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::event::Event;
+use troupekit_core::store::{InteractionStore, ResponseCache, VectorStore};
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;
 
@@ -58,6 +60,31 @@ pub trait AgentIo: Send + Sync {
     fn ledger(&self) -> &dyn UsageLedger;
     fn events(&self) -> &dyn EventSink;
     fn clock(&self) -> &dyn Clock;
+
+    /// The store the interaction record of a persona with `record` on is
+    /// written to. Default: none, and such a persona fails to start.
+    fn interactions(&self) -> Option<&dyn InteractionStore> {
+        None
+    }
+
+    /// The local response cache of personas whose cache mode is `local`
+    /// or `both`. Default: none, and such a persona fails to start.
+    fn response_cache(&self) -> Option<&dyn ResponseCache> {
+        None
+    }
+
+    /// The embedder of personas whose cache matches by meaning
+    /// (`similar`). Default: none, and such a persona fails to start.
+    fn cache_embedder(&self) -> Option<&dyn Embedder> {
+        None
+    }
+
+    /// The vector store of personas whose cache matches by meaning. It
+    /// should hold nothing else, so other searches never see its entries.
+    /// Default: none, and such a persona fails to start.
+    fn cache_vectors(&self) -> Option<&dyn VectorStore> {
+        None
+    }
 }
 
 /// An `AgentIo` built from plain fields: models by exact selector, a tool
@@ -70,6 +97,10 @@ pub struct SimpleIo {
     pub ledger: Arc<dyn UsageLedger>,
     pub events: Arc<dyn EventSink>,
     pub clock: Arc<dyn Clock>,
+    pub interactions: Option<Arc<dyn InteractionStore>>,
+    pub response_cache: Option<Arc<dyn ResponseCache>>,
+    pub cache_embedder: Option<Arc<dyn Embedder>>,
+    pub cache_vectors: Option<Arc<dyn VectorStore>>,
 }
 
 impl SimpleIo {
@@ -84,6 +115,10 @@ impl SimpleIo {
             ledger: Arc::new(InMemoryLedger::default()),
             events: Arc::new(VecSink::default()),
             clock: Arc::new(SystemClock),
+            interactions: None,
+            response_cache: None,
+            cache_embedder: None,
+            cache_vectors: None,
         }
     }
 
@@ -93,6 +128,13 @@ impl SimpleIo {
     pub fn with_model(mut self, selector: &str, model: Arc<dyn Model>, price: Price) -> Self {
         self.models
             .insert(selector.to_string(), ModelHandle { model, price });
+        self
+    }
+
+    /// Writes the interaction record of personas with `record` on to
+    /// `store`. Returns the io.
+    pub fn with_interactions(mut self, store: Arc<dyn InteractionStore>) -> Self {
+        self.interactions = Some(store);
         self
     }
 }
@@ -124,5 +166,21 @@ impl AgentIo for SimpleIo {
 
     fn clock(&self) -> &dyn Clock {
         self.clock.as_ref()
+    }
+
+    fn interactions(&self) -> Option<&dyn InteractionStore> {
+        self.interactions.as_deref()
+    }
+
+    fn response_cache(&self) -> Option<&dyn ResponseCache> {
+        self.response_cache.as_deref()
+    }
+
+    fn cache_embedder(&self) -> Option<&dyn Embedder> {
+        self.cache_embedder.as_deref()
+    }
+
+    fn cache_vectors(&self) -> Option<&dyn VectorStore> {
+        self.cache_vectors.as_deref()
     }
 }

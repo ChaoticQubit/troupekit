@@ -232,12 +232,18 @@ impl Filter {
 
 /// Object-safe vector index of a fixed dimension, so a store can be chosen
 /// at runtime. `upsert` and `search` return `CoreError::DimensionMismatch`
-/// for vectors whose length is not `dims`.
+/// for vectors whose length is not `dims`. `delete` removes the records
+/// with the given ids, skips unknown ids and returns how many it removed;
+/// the default removes nothing, so a store without it keeps every record.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
     fn dims(&self) -> usize;
     async fn upsert(&self, records: Vec<VectorRecord>) -> Result<(), CoreError>;
     async fn search(&self, query: &[f32], k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError>;
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let _ = ids;
+        Ok(0)
+    }
 }
 
 /// Object-safe keyword search over stored text, so a store can be chosen
@@ -376,11 +382,11 @@ pub trait UsageLedger: Send + Sync {
         Ok(0)
     }
 
-    /// Ends the hold `id` that `hold` returned, so it no longer counts
-    /// against any cap. A ledger that implements `record_held` keeps what
-    /// the hold already recorded, so a later `record_held` for a key the
-    /// hold recorded still does nothing. An unknown or expired id is a
-    /// no-op. Default: a no-op.
+    /// Ends the hold `id` that `hold` or `hold_debt` returned, so it no
+    /// longer counts against any cap. A ledger that implements
+    /// `record_held` keeps what the hold already recorded, so a later
+    /// `record_held` for a key the hold recorded still does nothing. An
+    /// unknown or expired id is a no-op. Default: a no-op.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
@@ -407,6 +413,19 @@ pub trait UsageLedger: Send + Sync {
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
         let _ = op;
         self.record(key, usage).await
+    }
+
+    /// Holds `amount`, above zero, once under each distinct key with no
+    /// expiry and no cap check, for spend already paid that `record` could
+    /// not write, so the caps keep counting it until `record_held(key,
+    /// usage, id)` records and ends it on each key, or `release(id)`. A
+    /// settle that succeeded is never re-run: a retry counts once only
+    /// while the store keeps the released hold (30 days on SQLite).
+    /// Output: the hold id, or `None` for a ledger with no durable holds
+    /// (the default).
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        let _ = (keys, amount);
+        Ok(None)
     }
 }
 
@@ -484,5 +503,94 @@ mod tests {
         assert_eq!((link.child(), link.parent(), link.parent_step()), (run, parent, 7));
         assert!(!store.link_fork(link).await.unwrap());
         assert!(store.forks(parent).await.unwrap().is_empty());
+    }
+}
+
+/// Where a recorded reply came from: the model, or the local response
+/// cache without a model call. Serializes in snake case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    Model,
+    LocalCache,
+}
+
+/// One recorded model call of a run. `request` and `response` are the
+/// provider-neutral request and reply as JSON, already redacted, so any
+/// store keeps them without knowing their types. `seq` orders the calls
+/// of one step; times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InteractionRow {
+    pub run_id: RunId,
+    pub step: u64,
+    pub seq: u64,
+    pub persona: String,
+    pub model: String,
+    pub source: ReplySource,
+    pub request: Value,
+    pub response: Value,
+    pub usage: Usage,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+}
+
+/// One recorded tool call of a run: its arguments and its result, already
+/// redacted. Times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolRow {
+    pub run_id: RunId,
+    pub step: u64,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub result: String,
+    pub is_error: bool,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+}
+
+/// The record of every model and tool call of a run. `record_call` keeps the
+/// first row for a run, step and seq and `record_tool` the first for a
+/// run, step and call id; both return false for a later duplicate, so a
+/// resumed step that records again changes nothing. Reads list rows in
+/// step order, then seq or call id order; `delete_run` returns the rows
+/// it removed.
+#[async_trait]
+pub trait InteractionStore: Send + Sync {
+    async fn record_call(&self, row: InteractionRow) -> Result<bool, CoreError>;
+    async fn record_tool(&self, row: ToolRow) -> Result<bool, CoreError>;
+    async fn interactions(&self, run_id: RunId) -> Result<Vec<InteractionRow>, CoreError>;
+    async fn tool_calls(&self, run_id: RunId) -> Result<Vec<ToolRow>, CoreError>;
+    async fn delete_run(&self, run_id: RunId) -> Result<u64, CoreError>;
+}
+
+/// One stored reply of the local response cache. `key` is the canonical
+/// request bytes and `hash` an index over them; a lookup compares `key`
+/// byte for byte, so two keys with one hash never share a reply.
+/// `expires_ms` is when the entry stops answering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheEntry {
+    pub scope: String,
+    pub hash: u64,
+    pub key: Vec<u8>,
+    pub reply: Value,
+    pub expires_ms: i64,
+}
+
+/// Local response cache, partitioned by `scope`. `cached` returns the reply
+/// stored under exactly `key` in `scope` while `now_ms` is before its
+/// expiry; `cache` replaces any entry with the same scope and key;
+/// `prune_cache` deletes every entry expired at `now_ms` and returns how many.
+/// `take_expired` deletes at most `limit` entries expired at `now_ms`
+/// whose key starts with `prefix`, oldest expiry first, and returns their
+/// keys; the default deletes and returns none.
+#[async_trait]
+pub trait ResponseCache: Send + Sync {
+    async fn cached(&self, scope: &str, hash: u64, key: &[u8], now_ms: i64) -> Result<Option<Value>, CoreError>;
+    async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError>;
+    async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError>;
+    async fn take_expired(&self, now_ms: i64, prefix: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, CoreError> {
+        let _ = (now_ms, prefix, limit);
+        Ok(Vec::new())
     }
 }

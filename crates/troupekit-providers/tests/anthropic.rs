@@ -3,7 +3,7 @@ use crate::common;
 use common::*;
 use serde_json::json;
 use troupekit_core::error::ProviderErrorKind;
-use troupekit_core::message::{Message, Role};
+use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 use troupekit_providers::wire::{decode_body, encode, Decoder, Protocol, Quirks, SchemaMode};
 
@@ -173,6 +173,45 @@ fn never_sends_a_blank_text_block() {
     assert_eq!(err.kind, ProviderErrorKind::BadRequest);
 }
 
+#[test]
+fn request_marks_tools_system_and_history_only_when_the_vendor_cache_is_on() {
+    use troupekit_providers::CacheMode;
+    let marker = json!({"type": "ephemeral"});
+    for (mode, marked) in [
+        (None, true),
+        (Some(CacheMode::Provider), true),
+        (Some(CacheMode::Both), true),
+        (Some(CacheMode::Off), false),
+        (Some(CacheMode::Local), false),
+    ] {
+        let mut req = rich_request();
+        req.cache = mode;
+        let body = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req, false).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        if marked {
+            assert_eq!(body["cache_control"], marker, "{mode:?}");
+            assert_eq!(tools.last().unwrap()["cache_control"], marker, "{mode:?}");
+            assert_eq!(
+                body["system"],
+                json!([{"type": "text", "text": "You plan workouts.", "cache_control": marker}]),
+                "{mode:?}"
+            );
+        } else {
+            assert!(body.get("cache_control").is_none(), "{mode:?}");
+            assert!(tools.iter().all(|t| t.get("cache_control").is_none()), "{mode:?}");
+            assert_eq!(body["system"], json!("You plan workouts."), "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn the_same_request_encodes_to_the_same_bytes() {
+    let req = rich_request();
+    let one = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req, false).unwrap();
+    let two = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req.clone(), false).unwrap();
+    assert_eq!(serde_json::to_vec(&one).unwrap(), serde_json::to_vec(&two).unwrap());
+}
+
 fn hosted_request() -> CompletionRequest {
     use troupekit_core::tool::{HostedTool, ToolSpec};
     let mut req = CompletionRequest::user("research", 100);
@@ -207,7 +246,8 @@ fn hosted_tools_encode_as_server_tools_without_output_format() {
         body["tools"],
         json!([
             {"type": "web_search_20250305", "name": "web_search", "max_uses": 5},
-            {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3, "max_content_tokens": 8000}
+            {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3, "max_content_tokens": 8000,
+                "cache_control": {"type": "ephemeral"}}
         ])
     );
     assert!(body.get("output_config").is_none());
@@ -272,4 +312,247 @@ fn pause_turn_keeps_the_hosted_call() {
     let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
     assert_eq!(reply.stop, StopReason::PauseTurn);
     assert_eq!(reply.message.hosted_calls("web_search"), 1);
+}
+
+/// Decodes a reply with no content whose `usage` is `usage`.
+/// Returns the usage delta the wire reports for it.
+fn usage_delta_of(usage: serde_json::Value) -> Delta {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn", "usage": usage});
+    decode_body(Protocol::Anthropic, &body)
+        .unwrap()
+        .into_iter()
+        .find(|d| matches!(d, Delta::Usage { .. }))
+        .unwrap()
+}
+
+#[test]
+fn reports_cache_reads_and_writes_apart_inside_the_input_total() {
+    let usage = json!({
+        "input_tokens": 10,
+        "cache_read_input_tokens": 7,
+        "cache_creation_input_tokens": 100,
+        "output_tokens": 5
+    });
+    assert_eq!(
+        usage_delta_of(usage),
+        Delta::Usage {
+            input_tokens: Some(117),
+            output_tokens: Some(5),
+            cache_read_tokens: Some(7),
+            cache_write_tokens: Some(100),
+            cache_write_1h_tokens: Some(100),
+        }
+    );
+}
+
+#[test]
+fn the_golden_reply_reports_its_cache_read() {
+    let reply =
+        fold_all(&decode_body(Protocol::Anthropic, &golden("anthropic_reply.json")).unwrap());
+    assert_eq!(reply.usage.input_tokens, 12);
+    assert_eq!(reply.usage.cache_read_tokens, 2);
+    assert_eq!(reply.usage.cache_write_tokens, 0);
+}
+
+#[test]
+fn streamed_cache_counts_match_the_reply() {
+    let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [],
+        "usage": {"input_tokens": 10, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 100, "output_tokens": 1}}});
+    let deltas = Decoder::new(Protocol::Anthropic).event(&start).unwrap();
+    assert!(deltas.contains(&Delta::Usage {
+        input_tokens: Some(117),
+        output_tokens: Some(1),
+        cache_read_tokens: Some(7),
+        cache_write_tokens: Some(100),
+        cache_write_1h_tokens: Some(100),
+    }));
+}
+
+/// Opus 5.5 list prices: $4 in, $20 out, $5 per million 5-minute cache
+/// writes (1.25x) and $0.20 per million cache reads.
+fn opus_5_5() -> troupekit_providers::catalog::Price {
+    troupekit_providers::catalog::Price {
+        input_usd_micros_per_mtok: 4_000_000,
+        output_usd_micros_per_mtok: 20_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: Some(200_000),
+        cache_write_usd_micros_per_mtok: Some(5_000_000),
+    }
+}
+
+#[test]
+fn cache_writes_and_reads_are_charged_at_their_own_prices() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000,
+            "cache_creation_input_tokens": 1_000_000, "output_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 0}}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(
+        opus_5_5().reply_cost_usd_micros(&reply),
+        4_000_000 + 200_000 + 5_000_000,
+        "1M plain at $4, 1M read at $0.20, 1M written at $5"
+    );
+}
+
+#[test]
+fn an_unpriced_cache_write_is_charged_at_twice_the_input_price() {
+    let price = troupekit_providers::catalog::Price {
+        cache_write_usd_micros_per_mtok: None,
+        cache_read_usd_micros_per_mtok: None,
+        ..opus_5_5()
+    };
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_read_input_tokens": 1_000_000,
+            "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(price.reply_cost_usd_micros(&reply), 4_000_000 + 8_000_000);
+}
+
+#[test]
+fn a_stream_keeps_the_ttl_split_of_message_start() {
+    let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [],
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 100, "output_tokens": 1,
+            "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 0}}}});
+    let delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 100, "output_tokens": 5}});
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut deltas = decoder.event(&start).unwrap();
+    deltas.extend(decoder.event(&delta).unwrap());
+    let reply = fold_all(&deltas);
+    assert_eq!(reply.usage.cache_write_tokens, 100);
+    assert_eq!(reply.usage.cache_write_1h_tokens, 0, "a 5-minute write stays 5-minute");
+}
+
+#[test]
+fn one_hour_cache_writes_are_charged_at_twice_the_input_price() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 3_000_000, "output_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 2_000_000}}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(reply.usage.cache_write_tokens, 3_000_000);
+    assert_eq!(reply.usage.cache_write_1h_tokens, 2_000_000);
+    assert_eq!(
+        opus_5_5().reply_cost_usd_micros(&reply),
+        5_000_000 + 2 * 8_000_000,
+        "1M 5-minute writes at $5, 2M 1-hour writes at $8"
+    );
+}
+
+#[test]
+fn cache_writes_without_a_ttl_breakdown_are_charged_as_one_hour_writes() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(opus_5_5().reply_cost_usd_micros(&reply), 8_000_000);
+}
+
+#[test]
+fn the_worst_case_estimate_covers_a_one_hour_cold_write() {
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(opus_5_5().worst_case_cost_usd_micros(&usage), 8_000_000);
+}
+
+/// A reply that thinks, hides part of its thinking and calls a tool.
+fn thinking_reply() -> serde_json::Value {
+    json!({"type": "message", "stop_reason": "tool_use", "usage": {"input_tokens": 5, "output_tokens": 9},
+    "content": [
+        {"type": "thinking", "thinking": "Check the calendar.", "signature": "sig-1"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "tool_use", "id": "toolu_1", "name": "calendar", "input": {"days": 3}}
+    ]})
+}
+
+#[test]
+fn thinking_blocks_are_kept_as_reasoning() {
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &thinking_reply()).unwrap());
+    let blocks = thinking_reply()["content"].clone();
+    assert_eq!(
+        reply.message.parts[..2],
+        [
+            ContentPart::Reasoning {
+                text: "Check the calendar.".into(),
+                block: blocks[0].clone()
+            },
+            ContentPart::Reasoning {
+                text: String::new(),
+                block: blocks[1].clone()
+            },
+        ]
+    );
+    assert_eq!(reply.message.final_text(), "");
+}
+
+#[test]
+fn streamed_thinking_folds_like_the_reply() {
+    let events = [
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Check the "}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "calendar."}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "opaque"}}),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "calendar", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"days\": 3}"}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}}),
+    ];
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut deltas = vec![Delta::Usage {
+        input_tokens: Some(5),
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        cache_write_1h_tokens: None,
+    }];
+    for e in &events {
+        deltas.extend(decoder.event(e).unwrap());
+    }
+    let unary = fold_all(&decode_body(Protocol::Anthropic, &thinking_reply()).unwrap());
+    assert_eq!(fold_all(&deltas), unary);
+}
+
+#[test]
+fn thinking_blocks_are_sent_back_unchanged_before_the_tool_call() {
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &thinking_reply()).unwrap());
+    let mut req = CompletionRequest::user("plan my week", 100);
+    req.messages.push(reply.message);
+    req.messages.push(
+        Message::new(
+            Role::Tool,
+            vec![ContentPart::ToolResult {
+                call_id: "toolu_1".into(),
+                content: "free".into(),
+                is_error: false,
+            }],
+        )
+        .unwrap(),
+    );
+    let body = encode(
+        Protocol::Anthropic,
+        &anthropic_quirks(),
+        "claude-opus-5-5",
+        &req,
+        false,
+    )
+    .unwrap();
+    let sent = &body["messages"][1]["content"];
+    let blocks = thinking_reply()["content"].clone();
+    assert_eq!(sent[0], blocks[0]);
+    assert_eq!(sent[1], blocks[1]);
+    assert_eq!(sent[2]["type"], "tool_use");
+}
+
+#[test]
+fn reasoning_for_an_unknown_block_is_a_decode_error() {
+    let mut fold = troupekit_providers::fold::Fold::new();
+    let err = fold
+        .push(&Delta::ReasoningDelta {
+            index: 4,
+            text: "x".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Decode);
 }

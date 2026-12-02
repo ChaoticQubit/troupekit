@@ -78,6 +78,7 @@ pub struct Quirks {
     pub stream_usage: bool,
     pub output_schema: SchemaMode,
     pub temperature: bool,
+    pub prompt_cache_key: bool,
 }
 
 impl Default for Quirks {
@@ -87,6 +88,7 @@ impl Default for Quirks {
             stream_usage: true,
             output_schema: SchemaMode::JsonSchema,
             temperature: true,
+            prompt_cache_key: false,
         }
     }
 }

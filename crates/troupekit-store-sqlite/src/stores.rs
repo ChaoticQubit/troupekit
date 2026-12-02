@@ -64,7 +64,7 @@ fn fits_depth(value: &Value, levels_left: usize) -> bool {
 /// Refuses JSON the read path could not decode because it nests too
 /// deep. Input: the value and what it is, for the message. Output: `Ok`
 /// when it fits, `CoreError::TooLarge` naming the limit otherwise.
-fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
+pub(crate) fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
     if fits_depth(value, STATE_DEPTH_MAX) {
         return Ok(());
     }
@@ -666,6 +666,7 @@ fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
         input_tokens: from_sql_int("input_tokens", input)?,
         output_tokens: from_sql_int("output_tokens", output)?,
         cost_usd_micros: from_sql_int("cost_usd_micros", cost)?,
+        ..Default::default()
     })
 }
 
@@ -882,6 +883,42 @@ impl UsageLedger for SqliteStore {
                 .map_err(db)?;
             assert!(ended <= 1, "a hold id names one hold");
             tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    /// Writes the debt as a hold row that expires at `i64::MAX`, so the
+    /// expiry sweep never drops it and every process counts it.
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a debt amount must be above zero".into()));
+        }
+        let held_amount = to_sql_int("debt amount", amount)?;
+        let mut keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            tx.execute(
+                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
+                params![held_amount, i64::MAX],
+            )
+            .map_err(db)?;
+            let id = tx.last_insert_rowid();
+            for key in &keys {
+                tx.execute(
+                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            }
+            let now_ms = clock.now_ms();
+            for key in &keys {
+                assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
+            }
+            tx.commit().map_err(db)?;
+            Ok(Some(from_sql_int("hold id", id)?))
         })
         .await
     }

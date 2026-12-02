@@ -756,6 +756,7 @@ const FREE: troupekit_providers::Price = troupekit_providers::Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None, cache_write_usd_micros_per_mtok: None,
 };
 
 /// A free caller whose one call asks a stored member on a holding
@@ -861,4 +862,140 @@ async fn a_rerun_after_the_caller_crashed_before_its_settle_counts_a_handed_debt
     assert_eq!(r.ledger.cost("goal:1"), 20, "the handed debt was lost with the caller's step");
     r.crash_after_step().await;
     assert_eq!(r.ledger.cost("goal:1"), 20, "a second rerun counted the debt twice");
+}
+
+/// The real SQLite ledger, refusing every record, held or not, under a
+/// key listed in `refused`; everything else reaches the store.
+struct RefusingSqlite {
+    inner: troupekit_store_sqlite::SqliteStore,
+    refused: std::sync::Mutex<Vec<String>>,
+}
+
+impl RefusingSqlite {
+    fn refuses(&self, key: &str) -> bool {
+        self.refused.lock().unwrap().iter().any(|k| k == key)
+    }
+}
+
+#[async_trait]
+impl UsageLedger for RefusingSqlite {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.refuses(key) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<troupekit_core::store::Hold, CoreError> {
+        self.inner.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.inner.release(id).await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        if self.refuses(key) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record_held(key, usage, hold).await
+    }
+
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        self.inner.hold_debt(keys, amount).await
+    }
+}
+
+/// rev-01 RH1-a on SQLite: a stored member's paid tool spends 500, the
+/// ledger refuses that record, the member hands the debt over and saves,
+/// and its caller crashes before saving its step, its own record refused
+/// too. Each rerun restores the member, which hands the debt again with
+/// the tool call's hold id, so the 500 counts once and no hold is left.
+#[tokio::test]
+async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(RefusingSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
+        refused: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut member_tools = ToolRegistry::new();
+    let refusing = ledger.clone();
+    member_tools
+        .register(Arc::new(typed_tool("pay", "spends 500", move |_: Q, _ctx: ToolContext| {
+            let refusing = refusing.clone();
+            async move {
+                refusing.refused.lock().unwrap().push("goal:1".into());
+                Ok(ToolOutput::text("paid").with_usage(Usage { cost_usd_micros: 500, ..Default::default() }))
+            }
+        })))
+        .unwrap();
+    let model = FakeModel::new(vec![calls(&[("m1", "pay")]), text("member answer")]);
+    let mut member_io = SimpleIo::new(member_tools).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let text = "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+                instructions = 'Answer it.'\nmodel = 'fake/m'\ntools = ['pay']\n";
+    let member = Arc::new(
+        AgentTool::new(
+            "inner",
+            "Asks the helper.",
+            Persona::parse("test/helper.toml", text).unwrap(),
+            Arc::new(member_io),
+            DelegateSettings::default().with_store(Arc::new(Saves::default())),
+        )
+        .unwrap(),
+    );
+    let replies = (0..4).map(|_| calls(&[("c1", "helper")])).collect();
+    let mut s = setup(replies, FREE);
+    s.io.ledger = ledger.clone();
+    let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (l, keep) = (ledger.clone(), keep_refused.clone());
+    s.io.tools
+        .register(Arc::new(typed_tool("helper", "asks the member", move |_: Q, ctx: ToolContext| {
+            let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+            async move {
+                let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
+                if !keep.load(Ordering::SeqCst) {
+                    l.refused.lock().unwrap().clear();
+                }
+                out
+            }
+        })))
+        .unwrap();
+    let start = AgentRun::new(
+        &persona("tools = ['helper']"),
+        vec![Message::text(Role::User, "Plan it")],
+        goal(),
+        &s.io,
+    )
+    .await
+    .unwrap()
+    .checkpoint();
+    let crash_after_step = || async {
+        let mut run = AgentRun::from_checkpoint(&start).unwrap();
+        assert_eq!(run.step(&s.io).await, troupekit_agent::StepOutcome::Continue);
+    };
+    crash_after_step().await;
+    assert_eq!(ledger.period_total("goal:1").await.unwrap(), 20, "only the member's first call was recorded");
+    assert!(ledger.held("goal:1").await.unwrap() >= 500, "the refused tool spend lost its hold");
+    ledger.refused.lock().unwrap().clear();
+    keep_refused.store(false, Ordering::SeqCst);
+    crash_after_step().await;
+    assert_eq!(
+        ledger.period_total("goal:1").await.unwrap(),
+        540,
+        "the member's tool spend was lost with the caller's step"
+    );
+    crash_after_step().await;
+    assert_eq!(ledger.period_total("goal:1").await.unwrap(), 540, "a second rerun counted it twice");
+    assert_eq!(ledger.held("goal:1").await.unwrap(), 0, "a hold outlived the recorded spend");
 }

@@ -105,6 +105,27 @@ async fn config_error(agent: Agent) -> String {
 }
 
 #[tokio::test]
+async fn a_private_agent_takes_only_an_on_device_cache_embedder() {
+    use troupekit_context::embed::HashingEmbedder;
+    let embedder = Arc::new(HashingEmbedder::new(64));
+    let err = cloud_agent("private")
+        .local(on_device("from the device", 0))
+        .private(true)
+        .cache_embedder(embedder.clone())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("on_device_cache_embedder"), "{err}");
+    cloud_agent("private")
+        .local(on_device("from the device", 0))
+        .private(true)
+        .on_device_cache_embedder(embedder)
+        .build()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn private_agent_never_calls_cloud_transport() {
     let transport = scripted();
     let text = cloud_agent("private")

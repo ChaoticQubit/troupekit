@@ -217,7 +217,7 @@ impl LocalChat {
                             "local models do not take images",
                         ))
                     }
-                    ContentPart::Hosted { .. } => {}
+                    ContentPart::Hosted { .. } | ContentPart::Reasoning { .. } => {}
                 }
             }
             if !lines.is_empty() {
@@ -326,14 +326,23 @@ impl LocalChat {
             (false, GenStop::Cancelled) => StopReason::Other("cancelled".into()),
             (false, _) => StopReason::EndTurn,
         };
+        let reused = generation
+            .metrics()
+            .reused_prefix_tokens()
+            .min(prompt_tokens);
         let usage = Usage {
             input_tokens: prompt_tokens as u64,
             output_tokens: generation.tokens() as u64,
             cost_usd_micros: 0,
+            cache_read_tokens: reused as u64,
+            ..Default::default()
         };
         on_delta(&Delta::Usage {
             input_tokens: Some(usage.input_tokens),
             output_tokens: Some(usage.output_tokens),
+            cache_read_tokens: Some(usage.cache_read_tokens),
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         });
         on_delta(&Delta::Stop {
             reason: stop.clone(),

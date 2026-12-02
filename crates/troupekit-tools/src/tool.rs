@@ -12,7 +12,8 @@ use troupekit_core::tool::{HostedTool, ToolSpec};
 /// replayed call and new for every other; `max_usd_micros` caps the call's
 /// spend; `ledger` and `ledger_keys` name the caller's ledger and keys;
 /// `scope` and `user` are the caller's period caps, which a member run
-/// started by the tool keeps too.
+/// started by the tool keeps too; `max_run_usd_micros()` is the part of
+/// the cap that comes from the caller's run budget alone.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ToolContext {
@@ -23,6 +24,7 @@ pub struct ToolContext {
     pub ledger_keys: Vec<String>,
     pub scope: Option<PeriodLimit>,
     pub user: Option<PeriodLimit>,
+    run_share: Option<Option<u64>>,
 }
 
 impl ToolContext {
@@ -38,6 +40,7 @@ impl ToolContext {
             ledger_keys: Vec::new(),
             scope: None,
             user: None,
+            run_share: None,
         }
     }
 
@@ -47,6 +50,22 @@ impl ToolContext {
     pub fn with_max_usd_micros(mut self, max: Option<u64>) -> ToolContext {
         self.max_usd_micros = max;
         self
+    }
+
+    /// Sets the call's share of the caller's run budget alone, without its
+    /// period room; `None` when the caller has no run cap. A member run the
+    /// tool starts takes it as its run cap and checks the period caps
+    /// itself, so its pause names the cap that binds. Returns the context.
+    pub fn with_max_run_usd_micros(mut self, max: Option<u64>) -> ToolContext {
+        self.run_share = Some(max);
+        self
+    }
+
+    /// The call's share of the caller's run budget: what
+    /// `with_max_run_usd_micros` set, else `max_usd_micros`, so a caller
+    /// that sets only the overall cap still caps a member run by it.
+    pub fn max_run_usd_micros(&self) -> Option<u64> {
+        self.run_share.unwrap_or(self.max_usd_micros)
     }
 
     /// Names the caller's ledger and the period keys the caller records the
@@ -235,6 +254,15 @@ pub trait Tool: Send + Sync {
     fn uses_network(&self) -> bool {
         false
     }
+
+    /// Reports whether a call may spend money it does not admit itself, as
+    /// a tool returning `with_usage` does, so the calling run holds the
+    /// call's cap against its period caps while it runs. Default true.
+    /// Free tools and tools that admit their own spend, such as a member
+    /// agent run, return false and take no hold.
+    fn needs_held_room(&self) -> bool {
+        true
+    }
 }
 
 struct Networked(Arc<dyn Tool>);
@@ -251,6 +279,10 @@ impl Tool for Networked {
 
     fn uses_network(&self) -> bool {
         true
+    }
+
+    fn needs_held_room(&self) -> bool {
+        self.0.needs_held_room()
     }
 }
 
@@ -280,6 +312,10 @@ impl Tool for Hosted {
 
     fn uses_network(&self) -> bool {
         true
+    }
+
+    fn needs_held_room(&self) -> bool {
+        self.inner.needs_held_room()
     }
 }
 

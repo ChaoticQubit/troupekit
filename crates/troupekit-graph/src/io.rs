@@ -228,6 +228,22 @@ impl AgentIo for ToolsIo<'_> {
     fn clock(&self) -> &dyn Clock {
         self.inner.clock()
     }
+
+    fn interactions(&self) -> Option<&dyn troupekit_core::store::InteractionStore> {
+        self.inner.interactions()
+    }
+
+    fn response_cache(&self) -> Option<&dyn troupekit_core::store::ResponseCache> {
+        self.inner.response_cache()
+    }
+
+    fn cache_embedder(&self) -> Option<&dyn troupekit_agent::Embedder> {
+        self.inner.cache_embedder()
+    }
+
+    fn cache_vectors(&self) -> Option<&dyn troupekit_core::store::VectorStore> {
+        self.inner.cache_vectors()
+    }
 }
 
 #[async_trait]
@@ -254,5 +270,21 @@ impl AgentIo for NodeIo<'_> {
 
     fn clock(&self) -> &dyn Clock {
         self.inner.clock()
+    }
+
+    fn interactions(&self) -> Option<&dyn troupekit_core::store::InteractionStore> {
+        self.inner.interactions()
+    }
+
+    fn response_cache(&self) -> Option<&dyn troupekit_core::store::ResponseCache> {
+        self.inner.response_cache()
+    }
+
+    fn cache_embedder(&self) -> Option<&dyn troupekit_agent::Embedder> {
+        self.inner.cache_embedder()
+    }
+
+    fn cache_vectors(&self) -> Option<&dyn troupekit_core::store::VectorStore> {
+        self.inner.cache_vectors()
     }
 }

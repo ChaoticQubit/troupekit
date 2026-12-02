@@ -58,6 +58,7 @@ pub async fn serve_peer(role: &str, stores: Stores) -> Result<Vec<String>, CoreE
                     input_tokens: 0,
                     output_tokens: 0,
                     cost_usd_micros: 1,
+                    ..Default::default()
                 };
                 ledger.record(PEER_KEY, one).await?;
             }

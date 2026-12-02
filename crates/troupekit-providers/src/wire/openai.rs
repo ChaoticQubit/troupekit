@@ -70,6 +70,13 @@ pub fn encode(
             SchemaMode::Unsupported => {}
         }
     }
+    if let (true, true, Some(scope)) = (
+        quirks.prompt_cache_key,
+        req.cache.unwrap_or_default().uses_provider(),
+        req.cache_scope.as_deref(),
+    ) {
+        body["prompt_cache_key"] = json!(prompt_cache_key(scope, model));
+    }
     if stream {
         body["stream"] = json!(true);
         if quirks.stream_usage {
@@ -234,6 +241,19 @@ fn arguments(raw: &Value) -> String {
     }
 }
 
+/// The OpenAI `prompt_cache_key` for one agent and model: the 64-bit
+/// FNV-1a hash of the cache scope, a zero byte and the model id, as 16 hex
+/// digits. It holds no user text and no run id, so every run of the agent
+/// shares one cache routing key. Input: the scope and model. Output: the key.
+pub(crate) fn prompt_cache_key(scope: &str, model: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in scope.bytes().chain([0]).chain(model.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// The usage a whole reply `body` reports, read even when the body is an
 /// error, so a declared error is billed what it reported.
 /// Output: a usage delta, empty when the body reports none.
@@ -241,10 +261,17 @@ pub(crate) fn body_usage(body: &Value) -> Delta {
     usage(&body["usage"])
 }
 
+/// Maps a Chat Completions `usage` object to a usage delta. The prompt
+/// count already includes cached tokens; `prompt_tokens_details` says how
+/// many were read from or written to the cache. Input: the `usage` JSON.
+/// Output: the delta, with `None` for counts the object does not carry.
 fn usage(u: &Value) -> Delta {
     Delta::Usage {
         input_tokens: u64_at(u, "/prompt_tokens"),
         output_tokens: u64_at(u, "/completion_tokens"),
+        cache_read_tokens: u64_at(u, "/prompt_tokens_details/cached_tokens"),
+        cache_write_tokens: u64_at(u, "/prompt_tokens_details/cache_write_tokens"),
+        cache_write_1h_tokens: None,
     }
 }
 

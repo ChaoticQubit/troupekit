@@ -428,6 +428,10 @@ impl Tool for HostToolAdapter {
         assert!(output.content.len() <= MAX_TOOL_OUTPUT_BYTES);
         Ok(output)
     }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
 }
 
 /// Checks host embedder `host` and wraps it as a kit embedder: `dims`

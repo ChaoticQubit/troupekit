@@ -12,6 +12,33 @@ use troupekit_core::tool::{ToolSpec, WEB_SEARCH};
 /// Used by `CompletionRequest::sendable`.
 pub const NO_OUTPUT: &str = "(no output)";
 
+/// Which caches a call may use: none, the local response cache, the
+/// vendor's prompt cache, or both. `CompletionRequest::cache` of `None`
+/// means `Provider`. Serializes in snake case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMode {
+    Off,
+    Local,
+    #[default]
+    Provider,
+    Both,
+}
+
+impl CacheMode {
+    /// Whether the vendor's prompt cache is asked for. Output: true for
+    /// `Provider` and `Both`.
+    pub fn uses_provider(self) -> bool {
+        matches!(self, CacheMode::Provider | CacheMode::Both)
+    }
+
+    /// Whether the local response cache is used. Output: true for
+    /// `Local` and `Both`.
+    pub fn uses_local(self) -> bool {
+        matches!(self, CacheMode::Local | CacheMode::Both)
+    }
+}
+
 /// Input tokens `CompletionRequest::max_input_tokens` adds once per
 /// request for what a provider puts around it: its tool-use system
 /// prompt, role markers and message framing.
@@ -33,6 +60,12 @@ pub struct CompletionRequest {
     pub max_tokens: u32,
     pub temperature: Option<f64>,
     pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_reasoning: bool,
 }
 
 /// Whether `media_type` names an image: `image/` (any case) followed by
@@ -56,6 +89,9 @@ impl CompletionRequest {
             max_tokens,
             temperature: None,
             output_schema: None,
+            cache: None,
+            cache_scope: None,
+            keep_reasoning: false,
         }
     }
 
@@ -148,7 +184,8 @@ impl CompletionRequest {
     }
 
     /// Returns the copy a wire sends: blank text parts are dropped, hosted
-    /// blocks too unless `keep_hosted`, a message left with no part is
+    /// blocks too unless `keep_hosted`, reasoning unless `keep_hosted` and
+    /// it is an Anthropic thinking block, a message left with no part is
     /// dropped, and a blank tool result reads `(no output)` so it still
     /// answers its call. Returns `BadRequest` when no message is left.
     pub fn sendable(&self, keep_hosted: bool) -> Result<CompletionRequest, ProviderError> {
@@ -162,6 +199,16 @@ impl CompletionRequest {
                     .iter()
                     .filter(|p| !matches!(p, ContentPart::Text { text } if text.trim().is_empty()))
                     .filter(|p| keep_hosted || !matches!(p, ContentPart::Hosted { .. }))
+                    .filter(|p| match p {
+                        ContentPart::Reasoning { block, .. } => {
+                            keep_hosted
+                                && matches!(
+                                    block["type"].as_str(),
+                                    Some("thinking") | Some("redacted_thinking")
+                                )
+                        }
+                        _ => true,
+                    })
                     .cloned()
                     .map(|p| match p {
                         ContentPart::ToolResult {
@@ -241,9 +288,11 @@ pub struct CompletionResponse {
     pub stop: StopReason,
 }
 
-/// One piece of a reply as it arrives. Tool calls and hosted tool blocks
-/// are keyed by `index`, and their JSON arguments arrive as fragments;
-/// usage values are running totals. Serializes with a `type` tag.
+/// One piece of a reply as it arrives. Tool calls, hosted tool blocks and
+/// reasoning blocks are keyed by `index`; JSON arguments and reasoning
+/// text arrive as fragments, and a reasoning signature replaces the one
+/// its block started with. Usage values are running totals. Serializes
+/// with a `type` tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
@@ -264,9 +313,27 @@ pub enum Delta {
         tool: Option<String>,
         block: Value,
     },
+    ReasoningStarted {
+        index: u32,
+        block: Value,
+    },
+    ReasoningDelta {
+        index: u32,
+        text: String,
+    },
+    ReasoningSignature {
+        index: u32,
+        signature: String,
+    },
     Usage {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_1h_tokens: Option<u64>,
     },
     Stop {
         reason: StopReason,

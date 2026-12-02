@@ -117,6 +117,8 @@ async fn crew_stops_at_its_run_cap_before_a_call_it_cannot_afford() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let (_dir, troupe, io, transport) = priced_desk(&[FACTS, CHECKED, REPORT], price).await;
     let id = flows::start(

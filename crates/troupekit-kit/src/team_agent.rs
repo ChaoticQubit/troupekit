@@ -283,6 +283,10 @@ impl Tool for BuiltAgent {
     fn uses_network(&self) -> bool {
         !self.is_private()
     }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
 }
 
 const TEAM_MEMBERS_MAX: usize = 32;

@@ -28,6 +28,9 @@ pub enum MediaSource {
 /// tool calls and tool results are never squeezed into one string.
 /// `Hosted` is a vendor block of a server-side tool (call or result),
 /// kept unchanged so it can be sent back; `tool` names the tool of a call.
+/// `Reasoning` is model reasoning the vendor returned: `text` is its
+/// readable form (empty when redacted) and `block` the vendor block, kept
+/// unchanged so it can be sent back.
 /// Serializes with a `type` tag in snake case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -37,6 +40,7 @@ pub enum ContentPart {
     ToolCall { id: String, name: String, arguments: Value },
     ToolResult { call_id: String, content: String, is_error: bool },
     Hosted { tool: Option<String>, block: Value },
+    Reasoning { text: String, block: Value },
 }
 
 /// A provider-neutral chat message: a role and one or more content parts.
@@ -66,6 +70,9 @@ impl Message {
                 }
                 ContentPart::Hosted { .. } if role != Role::Assistant => {
                     return Err(CoreError::InvalidMessage("hosted tool block outside assistant message".into()))
+                }
+                ContentPart::Reasoning { .. } if role != Role::Assistant => {
+                    return Err(CoreError::InvalidMessage("reasoning outside assistant message".into()))
                 }
                 _ => {}
             }
@@ -183,6 +190,16 @@ mod tests {
             ContentPart::Text { text: "b".into() },
         ]).unwrap();
         assert_eq!(m.text_content(), "a\nb");
+    }
+
+    #[test]
+    fn reasoning_lives_only_in_assistant_messages_and_round_trips() {
+        let part = ContentPart::Reasoning { text: "t".into(), block: json!({"type": "thinking", "thinking": "t", "signature": "s"}) };
+        assert!(Message::new(Role::User, vec![part.clone()]).is_err());
+        let m = Message::new(Role::Assistant, vec![part, ContentPart::Text { text: "a".into() }]).unwrap();
+        let back: Message = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(m.text_content(), "a");
     }
 
     #[test]
