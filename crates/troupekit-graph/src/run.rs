@@ -2174,9 +2174,7 @@ impl GraphRun {
             Ok(holds) => holds,
             Err(reason) => return Ok(GraphOutcome::Waiting(reason)),
         };
-        let ids: Vec<Option<u64>> = holds.iter().map(|h| h.as_ref().and_then(PeriodHold::stored)).collect();
-        let (results, failed_save) = self.run_branches(io, em, store, done, period, &ids).await;
-        self.end_tool_holds(io, holds).await;
+        let (results, failed_save) = self.run_branches(io, em, store, done, period, holds).await;
         if let Some(e) = failed_save {
             return Err(e);
         }
@@ -2907,24 +2905,6 @@ impl GraphRun {
         Ok(Ok(holds))
     }
 
-    /// Ends each tool hold of the step once its node recorded its spend. A
-    /// store hold that an owed entry still names stays, so `record_held`
-    /// later counts that debt under it; the store expires it at the latest.
-    async fn end_tool_holds(&self, io: &dyn GraphIo, holds: Vec<Option<PeriodHold>>) {
-        let owing: BTreeSet<u64> = self
-            .owed
-            .iter()
-            .chain(self.pending_kept_owed().flat_map(|(_, owed)| owed.iter()))
-            .filter_map(|(_, _, hold)| *hold)
-            .collect();
-        for hold in holds.into_iter().flatten() {
-            match hold.stored() {
-                Some(id) if owing.contains(&id) => drop(hold),
-                _ => release_hold(io.agent().ledger(), hold).await,
-            }
-        }
-    }
-
     async fn run_branches(
         &mut self,
         io: &dyn GraphIo,
@@ -2932,7 +2912,7 @@ impl GraphRun {
         store: Option<&dyn CheckpointStore>,
         mut done: BTreeMap<usize, Finished>,
         period: Option<u64>,
-        holds: &[Option<u64>],
+        holds: Vec<Option<PeriodHold>>,
     ) -> (Vec<Work>, Option<GraphError>) {
         let workers = self.workers();
         assert_eq!(holds.len(), workers.len(), "one hold entry per branch");
@@ -2965,11 +2945,11 @@ impl GraphRun {
             .branches
             .iter_mut()
             .zip(workers)
+            .zip(holds)
             .enumerate()
-            .map(|(i, (b, works))| {
+            .map(|(i, ((b, works), mut hold))| {
                 let kept = done.remove(&i);
                 let slot = live[i].clone();
-                let hold = holds[i];
                 async move {
                     if let Some(finished) = kept {
                         return (apply_finished(b, finished, owed), None);
@@ -3011,8 +2991,14 @@ impl GraphRun {
                                 .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);
                             let target = ToolNode { node, tool, item: b.item.as_deref() };
-                            let call = call_tool(io, em, wf, target, state, ctx, hold);
+                            let held = hold.take();
+                            let call = call_tool(io, em, wf, target, state, ctx, held.as_ref().and_then(PeriodHold::stored));
                             let (result, spent, refused, room) = span.instrument(call).await;
+                            match held {
+                                Some(held) if refused.is_empty() => release_hold(io.agent().ledger(), held).await,
+                                Some(held) => rooms.lock().unwrap_or_else(|p| p.into_inner()).push(HeldRoom(Arc::new(held))),
+                                None => {}
+                            }
                             owed.lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .extend(refused.iter().cloned());
@@ -3026,6 +3012,7 @@ impl GraphRun {
                         }
                         _ => unreachable!("only agent and tool branches work"),
                     };
+                    assert!(hold.is_none(), "only an entered tool node takes a hold");
                     let secret = node.writes.as_ref().is_some_and(|w| untracked.contains(w))
                         || node_sets(flow, &node.id).values().any(|k| untracked.contains(k));
                     let (Some(store), Some(finished), false) = (store, finished, secret) else {
@@ -4448,8 +4435,8 @@ mod tests {
                     owed: Vec::new(),
                 },
             );
-            let holds = vec![None; run.branches.len()];
-            let _ = run.run_branches(&io, &em, None, done, None, &holds).await;
+            let holds = run.branches.iter().map(|_| None).collect();
+            let _ = run.run_branches(&io, &em, None, done, None, holds).await;
         }
 
         #[tokio::test]

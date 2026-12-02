@@ -186,6 +186,45 @@ async fn tool_node_spend_the_ledger_refuses_is_recorded_before_the_run_ends() {
     );
 }
 
+/// A tool node's own spend the in-process ledger refuses keeps the room
+/// the node was held under until the spend is recorded, so another run of
+/// the same user cannot be admitted into it meanwhile; once recorded, the
+/// hold ends and only the spend counts.
+#[tokio::test]
+async fn a_tool_node_keeps_its_room_held_while_its_own_spend_is_owed() {
+    let ledger = FailsOnce::span(1, 2);
+    let mut tools = ToolRegistry::new();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        user: period("user:u"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits.clone(), &io).await.unwrap();
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(run.owes(), "the refused spend is owed after the step");
+    assert_eq!(ledger.cost("user:u"), 0);
+    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref()).await.unwrap();
+    assert!(
+        room.is_some_and(|r| r < 1_000_000 - 700),
+        "the node's room was freed while its spend is owed: {room:?}"
+    );
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.cost("user:u"), 700, "the owed spend is recorded once");
+    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref()).await.unwrap();
+    assert_eq!(room, Some(1_000_000 - 700), "a hold outlived the recorded spend");
+}
+
 const THREE_TOOLS: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'u'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 'u'\nwrites = 'z'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'c'\n[[edges]]\nfrom = 'c'\nto = 'e'\n";
 
 /// A running graph retries its owed tool spend at the end of each step,
