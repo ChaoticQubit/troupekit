@@ -14,6 +14,7 @@ use troupekit_agent::delegate::{AgentTool, DelegateSettings, DelegationTools};
 use troupekit_agent::{
     AgentIo, EvalFn, InMemoryLedger, MemorySource, PersonaLoader, SimpleIo, UsageLedger,
 };
+use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LeaseKeeper};
@@ -583,9 +584,9 @@ impl TeamFlow {
 
     /// Steps team run `run` on `io` to its end, saving each step to
     /// `store`, and stops between member steps and during waits once
-    /// `cancel` is set.
-    /// A step another holder took is settled as `settle_if_lost` does.
-    /// Output: the outcome, or the run's pause, failure or cancel error.
+    /// `cancel` is set. A step another holder took is settled as
+    /// `settle_if_lost` does. Output: the outcome, or an error naming the
+    /// run: its pause, failure, cancel, lost lease or store error.
     pub(crate) async fn finish(
         &self,
         io: &KitIo,
@@ -595,8 +596,9 @@ impl TeamFlow {
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
         let run_id = run.run_id();
-        if store.latest(run_id).await?.is_none() {
-            store.save(run.checkpoint()).await?;
+        let in_run = |e: CoreError| KitError::in_run(run_id, e.into());
+        if store.latest(run_id).await.map_err(in_run)?.is_none() {
+            store.save(run.checkpoint()).await.map_err(in_run)?;
         }
         let workflow = self.flow.workflow();
         let cap = 2 * u64::from(workflow.max_steps) + u64::from(workflow.max_retries) + 8;
@@ -615,7 +617,8 @@ impl TeamFlow {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     let ledger = io.agent().ledger();
-                    return Err(settle_if_lost(run_id, ledger, run.owed_entries(), e).await);
+                    let e = settle_if_lost(run_id, ledger, run.owed_entries(), e).await;
+                    return Err(KitError::in_run(run_id, e));
                 }
             };
             if cancel.is_set() {
