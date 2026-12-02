@@ -46,8 +46,7 @@ impl ReqwestTransport {
 
     /// Wraps an existing `client`, keeping its own settings.
     ///
-    /// Timeouts and redirect handling are whatever the client was built
-    /// with.
+    /// Timeouts are whatever the client was built with.
     pub fn from_client(client: reqwest::Client) -> Self {
         Self { client }
     }

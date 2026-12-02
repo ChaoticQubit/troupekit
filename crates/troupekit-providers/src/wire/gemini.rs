@@ -134,7 +134,7 @@ impl StreamDecoder {
     /// # Errors
     ///
     /// Returns the error an error chunk carries, or a [`ProviderError`] of
-    /// kind `Decode` for a malformed chunk.
+    /// kind `Decode` for a reply with too many function calls.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
