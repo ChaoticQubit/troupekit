@@ -45,9 +45,23 @@ impl<T: Tool + 'static> AsTool for T {
 }
 
 /// Builds a tool from argument type `A` and async fn `f`, without a macro.
-/// `f` takes the parsed arguments and returns any `IntoToolOutput` value;
-/// `name` and `description` are what the model sees. The schema is the
-/// same one `typed_tool` derives from `A`.
+///
+/// `f` takes the parsed arguments and returns any [`IntoToolOutput`]
+/// value; `name` and `description` are what the model sees. The schema is
+/// the same one [`typed_tool`] derives from `A`.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_kit::{Agent, tool};
+///
+/// let echo = tool(
+///     "echo",
+///     "Repeats the JSON it is given.",
+///     |args: serde_json::Value| async move { args.to_string() },
+/// );
+/// let agent = Agent::new("echoer").tool(echo);
+/// ```
 pub fn tool<A, F, Fut>(name: &str, description: &str, f: F) -> impl Tool + 'static + use<A, F, Fut>
 where
     A: DeserializeOwned + JsonSchema + Send + 'static,
