@@ -64,8 +64,10 @@ pub enum KitError {
     /// A build's knowledge ingest paid for embeds the ledger would not
     /// record. `owed` names each period key and the usage it misses;
     /// `debt_holds` pairs each paid key with the debt hold that keeps it
-    /// counted. Settle each with `record_held(key, usage, hold)`, which
-    /// counts it once however often it is retried; release is cleanup.
+    /// counted. Settle each with `record_held(key, usage, hold)`; release
+    /// is cleanup. Never re-run a settle that succeeded. A retried one is
+    /// safe while the store keeps the released hold (30 days on SQLite and
+    /// Postgres); after that `record_held` records as `record` does.
     #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted): {source}", owed_text(.owed), .debt_holds.len())]
     SpendNotRecorded {
         owed: Vec<(String, Usage)>,
