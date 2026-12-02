@@ -67,8 +67,19 @@ jobs:
           set -euo pipefail
           ./gradlew --no-daemon --dry-run --write-verification-metadata sha256 :troupekit-android:testDebugUnitTest
           test -f gradle/verification-metadata.dryrun.xml
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: scan the files below for secrets
+        id: scan-dryrun
         if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in bindings/kotlin/gradle/verification-metadata.dryrun.xml; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          if [ "${#paths[@]}" -gt 0 ]; then cargo xtask scan-secrets "${paths[@]}"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan-dryrun.outcome == 'success'
         with:
           name: android-verification-metadata-dryrun
           path: bindings/kotlin/gradle/verification-metadata.dryrun.xml
@@ -79,8 +90,19 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew --no-daemon :troupekit-android:testDebugUnitTest
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: scan the files below for secrets
+        id: scan-reports
         if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in bindings/kotlin/troupekit-android/build/reports/tests/; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          if [ "${#paths[@]}" -gt 0 ]; then cargo xtask scan-secrets "${paths[@]}"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan-reports.outcome == 'success'
         with:
           name: android-adapter-test-reports
           path: bindings/kotlin/troupekit-android/build/reports/tests/
@@ -112,8 +134,19 @@ jobs:
           set -euo pipefail
           ../../bindings/kotlin/gradlew --no-daemon --dry-run --write-verification-metadata sha256 :app:assembleDebug
           test -f gradle/verification-metadata.dryrun.xml
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: scan the files below for secrets
+        id: scan-dryrun
         if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in examples/android/gradle/verification-metadata.dryrun.xml; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          if [ "${#paths[@]}" -gt 0 ]; then cargo xtask scan-secrets "${paths[@]}"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan-dryrun.outcome == 'success'
         with:
           name: example-android-verification-metadata-dryrun
           path: examples/android/gradle/verification-metadata.dryrun.xml
@@ -146,8 +179,19 @@ jobs:
           set -euo pipefail
           ../../bindings/kotlin/gradlew --no-daemon --dry-run --write-verification-metadata sha256 :app:testDebugUnitTest :e2e:connectedAndroidTest
           test -f gradle/verification-metadata.dryrun.xml
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: scan the files below for secrets
+        id: scan-dryrun
         if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in examples/android/gradle/verification-metadata.dryrun.xml; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          if [ "${#paths[@]}" -gt 0 ]; then cargo xtask scan-secrets "${paths[@]}"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan-dryrun.outcome == 'success'
         with:
           name: example-android-e2e-verification-metadata-dryrun
           path: examples/android/gradle/verification-metadata.dryrun.xml
@@ -234,7 +278,7 @@ jobs:
         run: timeout 60 "$ANDROID_HOME/platform-tools/adb" logcat -d -v threadtime > "$RUNNER_TEMP/logcat.txt" 2>&1 || true
       - name: scan recordings, reports and logs for secrets
         id: scan
-        if: ${{ always() && inputs.record }}
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -244,7 +288,7 @@ jobs:
             examples/android/e2e/build/reports/androidTests examples/android/e2e/build/outputs/androidTest-results; do
             if [ -e "$p" ]; then paths+=("$p"); fi
           done
-          cargo xtask scan-secrets "${paths[@]}"
+          if [ "${#paths[@]}" -gt 0 ]; then cargo xtask scan-secrets "${paths[@]}"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && inputs.record && steps.scan.outcome == 'success' }}
         with:
@@ -253,7 +297,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ always() && (!inputs.record || steps.scan.outcome == 'success') }}
+        if: ${{ always() && steps.scan.outcome == 'success' }}
         with:
           name: example-android-e2e-reports
           path: |
@@ -319,23 +363,6 @@ jobs:
             TroupekitDemoUITests/KillResumeTests/test_ios_key_changed_mid_run_rebuilds_next_call \
             TroupekitDemoUITests/KillResumeTests/test_ios_stream_shows_deltas \
             TroupekitDemoUITests/KillResumeTests/test_ios_resume_for_returns_pending_on_zero_budget
-      - name: scan recordings and logs for secrets
-        id: scan
-        if: ${{ always() && inputs.record }}
-        run: |
-          set -euo pipefail
-          paths=()
-          for p in "$RUNNER_TEMP/recordings/ios" build/ios-demo.log build/ios-demo-tests.log build/ios-demo-tests.xcresult; do
-            if [ -e "$p" ]; then paths+=("$p"); fi
-          done
-          cargo xtask scan-secrets "${paths[@]}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ always() && inputs.record && steps.scan.outcome == 'success' }}
-        with:
-          name: recordings-ios
-          path: ${{ runner.temp }}/recordings/ios
-          retention-days: 30
-          if-no-files-found: error
       - name: run the UI tests on an iPhone simulator
         if: ${{ !inputs.record }}
         timeout-minutes: 30
@@ -352,8 +379,25 @@ jobs:
           tail -n 60 build/ios-demo-tests.log
           grep -E 'error: |failed \(' build/ios-demo-tests.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
           exit "$status"
+      - name: scan recordings and logs for secrets
+        id: scan
+        if: always()
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in "$RUNNER_TEMP/recordings/ios" build/ios-demo.log build/ios-demo-tests.log build/ios-demo-tests.xcresult; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          if [ "${#paths[@]}" -gt 0 ]; then cargo xtask scan-secrets "${paths[@]}"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ always() && (!inputs.record || steps.scan.outcome == 'success') }}
+        if: ${{ always() && inputs.record && steps.scan.outcome == 'success' }}
+        with:
+          name: recordings-ios
+          path: ${{ runner.temp }}/recordings/ios
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && steps.scan.outcome == 'success' }}
         with:
           name: ios-demo-test-results
           path: |

@@ -358,10 +358,14 @@ jobs:
           fi
       - name: scan results and recordings for secrets
         id: scan
-        if: always() && env.E2E_RECORD == 'true'
+        if: always()
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: target/debug/xtask scan-secrets "$RUNNER_TEMP/recordings/swift" "$RUNNER_TEMP/e2e-results-swift.jsonl"
+        run: |
+          set -euo pipefail
+          paths=("$RUNNER_TEMP/e2e-results-swift.jsonl")
+          if [ "$E2E_RECORD" = true ]; then paths+=("$RUNNER_TEMP/recordings/swift"); fi
+          cargo xtask scan-secrets "${paths[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'
         with:
@@ -370,7 +374,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always() && (env.E2E_RECORD != 'true' || steps.scan.outcome == 'success')
+        if: always() && steps.scan.outcome == 'success'
         with:
           name: e2e-results-swift
           path: ${{ runner.temp }}/e2e-results-swift.jsonl
