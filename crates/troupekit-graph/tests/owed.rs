@@ -1035,3 +1035,119 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
         "a hold outlived the recorded spend"
     );
 }
+
+/// The any-join loser's lost save on a store that keeps whole steps only:
+/// no kept write survives, so the restore re-runs the loser's tool step
+/// under the same idempotency key and records its fresh 777 once, in that
+/// step; the lost step's refused 777 is lost with its save. A tool that
+/// ignores the key spends twice, and that spend is the tool's own.
+#[tokio::test]
+async fn an_any_join_losers_tool_step_replays_under_its_key_after_a_lost_whole_step_save() {
+    use troupekit_core::store::CheckpointStore;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(RefusesOnceSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
+        refuse_cost: 777,
+        refused: std::sync::atomic::AtomicBool::new(false),
+    });
+    let keys: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = keys.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("fast"))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("spend", move |_, ctx| {
+            seen.lock().unwrap().push(ctx.idempotency_key.clone());
+            async {
+                Ok(ToolOutput::text("spent").with_usage(Usage {
+                    cost_usd_micros: 777,
+                    ..Usage::default()
+                }))
+            }
+        }))
+        .unwrap();
+    let model = Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("done", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts: vec![ContentPart::ToolCall {
+                    id: "c1".into(),
+                    name: "spend".into(),
+                    arguments: json!({}),
+                }],
+            },
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            },
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let io = io(model, tools, ledger.clone(), "tools = ['spend']");
+    let limits = Limits {
+        user: period("user:1"),
+        ..Limits::default()
+    };
+    let store = troupekit_core::inmem::InMemCheckpoints::default();
+    let flow = troupekit_graph::Flow::parse("test/race.toml", ANY_LOSER).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
+        store.save(run.checkpoint()).await.unwrap();
+    }
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(
+        ledger.refused.load(Ordering::SeqCst),
+        "the loser's tool spend was never refused"
+    );
+    let paid = ledger.period_total("user:1").await.unwrap();
+    assert!(paid < 777, "the lost step recorded the 777: {paid}");
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.step_durable(&io, &store).await.unwrap();
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        paid + 777,
+        "the replayed tool step records its own 777 in its step"
+    );
+    for _ in 0..20 {
+        store.save(run.checkpoint()).await.unwrap();
+        if let GraphOutcome::Done(_) = run.step_durable(&io, &store).await.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        paid + 777,
+        "the 777 is recorded exactly once"
+    );
+    let keys = keys.lock().unwrap().clone();
+    assert_eq!(
+        keys.len(),
+        2,
+        "the lost step and its replay each call the tool: {keys:?}"
+    );
+    assert!(keys[0].is_some(), "the tool call has a key: {keys:?}");
+    assert_eq!(keys[0], keys[1], "the replay keeps the lost call's key");
+}
