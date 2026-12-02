@@ -67,6 +67,11 @@ pub(crate) fn cases() -> Vec<Case> {
             body: records_once,
         },
         Case {
+            name: "ledger_refuses_a_record_once_op_outside_1_to_512_characters",
+            needs: &[Cap::Ledger],
+            body: refuses_bad_ops,
+        },
+        Case {
             name: "ledger_keeps_an_op_for_thirty_days",
             needs: &[Cap::Ledger],
             body: keeps_ops,
@@ -404,6 +409,39 @@ fn records_once(opened: &dyn Opened) -> CaseFuture<'_> {
         ensure!(
             ok(l.period_total("user:ada").await, "period_total")? == 750,
             "another handle recorded a kept op again"
+        );
+        Ok(())
+    })
+}
+
+/// Refuses an empty op and one over 512 characters, multi-byte too, and
+/// records nothing for them; takes an op of 512 characters, even when it
+/// is over 512 bytes, once per key.
+fn refuses_bad_ops(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        for op in [String::new(), "x".repeat(513), "é".repeat(513)] {
+            let chars = op.chars().count();
+            ensure!(
+                l.record_once("user:ada", spend(700), &op).await.is_err(),
+                "a record-once op of {chars} characters was taken"
+            );
+        }
+        ensure!(
+            ok(l.period_total("user:ada").await, "period_total")? == 0,
+            "a refused op recorded spend"
+        );
+        for op in ["x".repeat(512), "é".repeat(512)] {
+            for _ in 0..2 {
+                ok(
+                    l.record_once("user:ada", spend(700), &op).await,
+                    "record_once",
+                )?;
+            }
+        }
+        ensure!(
+            ok(l.period_total("user:ada").await, "period_total")? == 1_400,
+            "a 512-character op was not recorded exactly once"
         );
         Ok(())
     })

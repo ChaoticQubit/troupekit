@@ -117,6 +117,7 @@ impl UsageLedger for InMemoryLedger {
     }
 
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        troupekit_core::store::check_record_op(op)?;
         let mut ops = self.1.lock().unwrap_or_else(|p| p.into_inner());
         let id = (op.to_string(), key.to_string());
         if ops.contains(&id) {

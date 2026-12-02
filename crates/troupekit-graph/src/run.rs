@@ -18,7 +18,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId};
+use troupekit_core::store::{check_record_op, BranchWrite, Checkpoint, CheckpointStore, LedgerId};
 use troupekit_tools::{fence_untrusted, HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry};
 use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
 
@@ -547,12 +547,6 @@ impl PartialEq for OwedGuards {
     }
 }
 
-/// One cost the ledger has not taken: its key, the usage, and the id of
-/// the store hold that covers it, if any, so recording it ends that hold
-/// and a repeated record never counts twice.
-/// The longest record-once op a SQL ledger keeps, matching its `CHECK`.
-const MAX_OP_LEN: usize = 512;
-
 /// One debt the ledger has not taken: the ledger key, the usage, the id
 /// of the hold that covers it and the record-once op that names it. A
 /// checkpoint keeps it as `[key, usage, hold]`, the 0.5 shape, or with the
@@ -568,8 +562,7 @@ struct Owed {
 impl From<OwedEntry> for Owed {
     fn from(e: OwedEntry) -> Owed {
         assert!(
-            e.op.as_ref()
-                .is_none_or(|op| !op.is_empty() && op.len() <= MAX_OP_LEN),
+            e.op.as_deref().is_none_or(|op| check_record_op(op).is_ok()),
             "an agent's record-once op fits the saved bound"
         );
         Owed {
@@ -599,18 +592,20 @@ impl<'de> Deserialize<'de> for Owed {
             Plain(String, Usage, Option<u64>),
         }
         Ok(match Shape::deserialize(d)? {
-            Shape::WithOp(_, _, _, op) if op.is_empty() || op.len() > MAX_OP_LEN => {
-                return Err(serde::de::Error::custom(format!(
-                    "a record-once op is 1 to {MAX_OP_LEN} bytes, got {}",
-                    op.len()
-                )));
+            Shape::WithOp(key, usage, hold, op) => {
+                check_record_op(&op).map_err(|e| {
+                    let CoreError::InvalidMessage(message) = e else {
+                        unreachable!("the op check fails only with InvalidMessage");
+                    };
+                    serde::de::Error::custom(message)
+                })?;
+                Owed {
+                    key,
+                    usage,
+                    hold,
+                    op: Some(op),
+                }
             }
-            Shape::WithOp(key, usage, hold, op) => Owed {
-                key,
-                usage,
-                hold,
-                op: Some(op),
-            },
             Shape::Plain(key, usage, hold) => Owed {
                 key,
                 usage,
@@ -5099,10 +5094,15 @@ mod tests {
             let value = serde_json::to_value(&with_op).unwrap();
             assert_eq!(serde_json::from_value::<Owed>(value).unwrap(), with_op);
             assert_eq!(serde_json::from_value::<Owed>(plain).unwrap().op, None);
-            for op in [String::new(), "x".repeat(MAX_OP_LEN + 1)] {
+            let max = troupekit_core::store::RECORD_OP_MAX_CHARS;
+            for op in [String::new(), "x".repeat(max + 1), "é".repeat(max + 1)] {
                 let bad = serde_json::json!(["k", usage, null, op]);
                 assert!(serde_json::from_value::<Owed>(bad).is_err());
             }
+            let wide = "é".repeat(max);
+            assert!(wide.len() > max, "the multi-byte op is over 512 bytes");
+            let taken = serde_json::from_value::<Owed>(serde_json::json!(["k", usage, null, wide]));
+            assert_eq!(taken.unwrap().op, Some(wide));
         }
         #[tokio::test]
         #[should_panic(expected = "a reserved attempt emits from its range")]

@@ -792,6 +792,7 @@ impl UsageLedger for SqliteStore {
     /// kept pair adds nothing. Ops older than 30 days and older than the
     /// store's `hold_ms` are dropped in the same transaction.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        troupekit_core::store::check_record_op(op)?;
         let (key, op) = (key.to_string(), op.to_string());
         let clock = std::sync::Arc::clone(&self.inner.clock);
         let horizon_ms = HOLD_RETENTION_MS.max(self.inner.hold_ms);
@@ -801,7 +802,8 @@ impl UsageLedger for SqliteStore {
             drop_old_ops(&tx, now_ms, horizon_ms)?;
             let new = tx
                 .execute(
-                    "INSERT OR IGNORE INTO usage_op (op, ledger_key, at_ms) VALUES (?1, ?2, ?3)",
+                    "INSERT INTO usage_op (op, ledger_key, at_ms) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (op, ledger_key) DO NOTHING",
                     params![op, key, now_ms],
                 )
                 .map_err(db)?;

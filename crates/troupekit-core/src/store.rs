@@ -455,7 +455,7 @@ pub trait UsageLedger: Send + Sync {
     /// Default: falls back to `record`, so a ledger that does not override
     /// it gets no record-once protection and a repeat adds again.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
-        let _ = op;
+        check_record_op(op)?;
         self.record(key, usage).await
     }
 

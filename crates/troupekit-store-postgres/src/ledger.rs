@@ -314,6 +314,7 @@ impl UsageLedger for PgStore {
     /// store's `hold_ms` are dropped in the same transaction, a bounded
     /// batch at a time. Output: `Ok` or a store error.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        troupekit_core::store::check_record_op(op)?;
         let s = self.schema();
         let horizon = HOLD_RETENTION_MS.max(self.hold_ms());
         let mut client = self.client().await?;
