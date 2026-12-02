@@ -227,6 +227,10 @@ impl Embedder for HttpEmbedder {
         self.dims
     }
 
+    fn id(&self) -> Option<String> {
+        Some(format!("{}@{}", self.selector, self.dims))
+    }
+
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         if texts.iter().any(|t| t.trim().is_empty()) {
             return Err(ContextError::Invalid("cannot embed a blank text".into()));

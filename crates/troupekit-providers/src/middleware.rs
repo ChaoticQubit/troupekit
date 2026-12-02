@@ -73,7 +73,9 @@ impl RetryPolicy {
 
 /// Retries an inner model on transient failures, honouring server retry
 /// delays. A stream is retried only while no delta has reached the
-/// caller, so a UI never sees a reply twice.
+/// caller, so a UI never sees a reply twice. `complete` and `stream`
+/// return the reply's own usage; `complete_billed` and `stream_billed`
+/// add every failed try's usage, which the run records in the ledger.
 pub struct RetryModel {
     inner: Box<dyn Model>,
     policy: RetryPolicy,
@@ -118,6 +120,73 @@ impl RetryModel {
     }
 }
 
+impl RetryModel {
+    /// Runs every try of `req` and returns the reply with `spent`, the
+    /// usage of the failed tries before it, kept apart so `complete` returns
+    /// the reply's own usage and `complete_billed` bills every try. Output:
+    /// the reply and the spend, or the last failure billed with all of it.
+    async fn complete_tries(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        let mut failures = 0;
+        let mut spent = Usage::default();
+        loop {
+            let failed = match self.inner.complete_billed(req).await {
+                Ok(reply) => return Ok((reply, spent)),
+                Err(failed) => failed,
+            };
+            spent += failed.usage;
+            failures += 1;
+            match self.policy.next_delay_ms(failures, &failed.error) {
+                Some(ms) => {
+                    self.trace_retry(failures, ms, &failed.error);
+                    self.sleep.sleep(ms).await
+                }
+                None => return Err(spent_on(failed.error, spent)),
+            }
+        }
+    }
+
+    /// Streams every try of `req` as `complete_tries` runs them, moving on
+    /// only while no delta has reached `on_delta`. Output: the reply and the
+    /// spend of the failed tries, or the last failure billed with all of it.
+    async fn stream_tries(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        let mut failures = 0;
+        let mut spent = Usage::default();
+        loop {
+            let mut emitted = false;
+            let result = self
+                .inner
+                .stream_billed(req, &mut |d: &Delta| {
+                    emitted = true;
+                    on_delta(d);
+                })
+                .await;
+            let failed = match result {
+                Ok(reply) => return Ok((reply, spent)),
+                Err(failed) => failed,
+            };
+            spent += failed.usage;
+            if emitted {
+                return Err(spent_on(failed.error, spent));
+            }
+            failures += 1;
+            match self.policy.next_delay_ms(failures, &failed.error) {
+                Some(ms) => {
+                    self.trace_retry(failures, ms, &failed.error);
+                    self.sleep.sleep(ms).await
+                }
+                None => return Err(spent_on(failed.error, spent)),
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Model for RetryModel {
     fn id(&self) -> &str {
@@ -137,7 +206,10 @@ impl Model for RetryModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_tries(req)
+            .await
+            .map(|(reply, _)| reply)
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -145,8 +217,9 @@ impl Model for RetryModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
-        self.stream_billed(req, on_delta)
+        self.stream_tries(req, on_delta)
             .await
+            .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
     }
 
@@ -154,23 +227,9 @@ impl Model for RetryModel {
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        let mut failures = 0;
-        let mut spent = Usage::default();
-        loop {
-            let failed = match self.inner.complete_billed(req).await {
-                Ok(reply) => return Ok(with_spent(reply, spent)),
-                Err(failed) => failed,
-            };
-            spent += failed.usage;
-            failures += 1;
-            match self.policy.next_delay_ms(failures, &failed.error) {
-                Some(ms) => {
-                    self.trace_retry(failures, ms, &failed.error);
-                    self.sleep.sleep(ms).await
-                }
-                None => return Err(spent_on(failed.error, spent)),
-            }
-        }
+        self.complete_tries(req)
+            .await
+            .map(|(reply, spent)| with_spent(reply, spent))
     }
 
     async fn stream_billed(
@@ -178,34 +237,9 @@ impl Model for RetryModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        let mut failures = 0;
-        let mut spent = Usage::default();
-        loop {
-            let mut emitted = false;
-            let result = self
-                .inner
-                .stream_billed(req, &mut |d: &Delta| {
-                    emitted = true;
-                    on_delta(d);
-                })
-                .await;
-            let failed = match result {
-                Ok(reply) => return Ok(with_spent(reply, spent)),
-                Err(failed) => failed,
-            };
-            spent += failed.usage;
-            if emitted {
-                return Err(spent_on(failed.error, spent));
-            }
-            failures += 1;
-            match self.policy.next_delay_ms(failures, &failed.error) {
-                Some(ms) => {
-                    self.trace_retry(failures, ms, &failed.error);
-                    self.sleep.sleep(ms).await
-                }
-                None => return Err(spent_on(failed.error, spent)),
-            }
-        }
+        self.stream_tries(req, on_delta)
+            .await
+            .map(|(reply, spent)| with_spent(reply, spent))
     }
 }
 
@@ -227,7 +261,8 @@ fn spent_on(error: ProviderError, spent: Usage) -> FailedCall {
 
 /// Tries an ordered list of models and returns the first success, or
 /// the last error when all fail. A stream moves on only while no delta
-/// has reached the caller.
+/// has reached the caller. `complete` and `stream` return the reply's own
+/// usage; the `*_billed` methods add every failed model's usage.
 pub struct FallbackModel {
     id: String,
     models: Vec<Box<dyn Model>>,
@@ -242,6 +277,70 @@ impl FallbackModel {
         models.extend(rest);
         let id = models.iter().map(|m| m.id()).collect::<Vec<_>>().join(",");
         Self { id, models }
+    }
+}
+
+impl FallbackModel {
+    /// Runs every try of `req` and returns the reply with `spent`, the
+    /// usage of the failed tries before it, kept apart so `complete` returns
+    /// the reply's own usage and `complete_billed` bills every try. Output:
+    /// the reply and the spend, or the last failure billed with all of it.
+    async fn complete_tries(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        assert!(
+            !self.models.is_empty(),
+            "a fallback chain always holds a model"
+        );
+        let mut spent = Usage::default();
+        let mut last = None;
+        for model in &self.models {
+            match model.complete_billed(req).await {
+                Ok(reply) => return Ok((reply, spent)),
+                Err(failed) => {
+                    spent += failed.usage;
+                    last = Some(failed.error);
+                }
+            }
+        }
+        Err(spent_on(last.expect("the loop ran at least once"), spent))
+    }
+
+    /// Streams every try of `req` as `complete_tries` runs them, moving on
+    /// only while no delta has reached `on_delta`. Output: the reply and the
+    /// spend of the failed tries, or the last failure billed with all of it.
+    async fn stream_tries(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        assert!(
+            !self.models.is_empty(),
+            "a fallback chain always holds a model"
+        );
+        let mut spent = Usage::default();
+        let mut last = None;
+        for model in &self.models {
+            let mut emitted = false;
+            let result = model
+                .stream_billed(req, &mut |d: &Delta| {
+                    emitted = true;
+                    on_delta(d);
+                })
+                .await;
+            match result {
+                Ok(reply) => return Ok((reply, spent)),
+                Err(failed) => {
+                    spent += failed.usage;
+                    if emitted {
+                        return Err(spent_on(failed.error, spent));
+                    }
+                    last = Some(failed.error);
+                }
+            }
+        }
+        Err(spent_on(last.expect("the loop ran at least once"), spent))
     }
 }
 
@@ -270,7 +369,10 @@ impl Model for FallbackModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_tries(req)
+            .await
+            .map(|(reply, _)| reply)
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -278,8 +380,9 @@ impl Model for FallbackModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
-        self.stream_billed(req, on_delta)
+        self.stream_tries(req, on_delta)
             .await
+            .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
     }
 
@@ -287,22 +390,9 @@ impl Model for FallbackModel {
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        assert!(
-            !self.models.is_empty(),
-            "a fallback chain always holds a model"
-        );
-        let mut spent = Usage::default();
-        let mut last = None;
-        for model in &self.models {
-            match model.complete_billed(req).await {
-                Ok(reply) => return Ok(with_spent(reply, spent)),
-                Err(failed) => {
-                    spent += failed.usage;
-                    last = Some(failed.error);
-                }
-            }
-        }
-        Err(spent_on(last.expect("the loop ran at least once"), spent))
+        self.complete_tries(req)
+            .await
+            .map(|(reply, spent)| with_spent(reply, spent))
     }
 
     async fn stream_billed(
@@ -310,32 +400,9 @@ impl Model for FallbackModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        assert!(
-            !self.models.is_empty(),
-            "a fallback chain always holds a model"
-        );
-        let mut spent = Usage::default();
-        let mut last = None;
-        for model in &self.models {
-            let mut emitted = false;
-            let result = model
-                .stream_billed(req, &mut |d: &Delta| {
-                    emitted = true;
-                    on_delta(d);
-                })
-                .await;
-            match result {
-                Ok(reply) => return Ok(with_spent(reply, spent)),
-                Err(failed) => {
-                    spent += failed.usage;
-                    if emitted {
-                        return Err(spent_on(failed.error, spent));
-                    }
-                    last = Some(failed.error);
-                }
-            }
-        }
-        Err(spent_on(last.expect("the loop ran at least once"), spent))
+        self.stream_tries(req, on_delta)
+            .await
+            .map(|(reply, spent)| with_spent(reply, spent))
     }
 }
 
@@ -368,8 +435,12 @@ impl MeteredModel {
         reply
     }
 
-    fn priced_failure(&self, mut failed: FailedCall) -> FailedCall {
-        failed.usage.cost_usd_micros = self.price.cost_usd_micros(&failed.usage);
+    /// Prices a failed call at this price with
+    /// `Price::failure_cost_usd_micros`: its tokens plus the fee of every
+    /// web search `req` allows, or 0 when it reported no usage.
+    /// Input: the request and the failed call. Output: the priced call.
+    fn priced_failure(&self, req: &CompletionRequest, mut failed: FailedCall) -> FailedCall {
+        failed.usage.cost_usd_micros = self.price.failure_cost_usd_micros(req, &failed.usage);
         failed
     }
 }
@@ -414,7 +485,7 @@ impl Model for MeteredModel {
             .complete_billed(req)
             .await
             .map(|reply| self.priced(reply))
-            .map_err(|failed| self.priced_failure(failed))
+            .map_err(|failed| self.priced_failure(req, failed))
     }
 
     async fn stream_billed(
@@ -426,6 +497,6 @@ impl Model for MeteredModel {
             .stream_billed(req, on_delta)
             .await
             .map(|reply| self.priced(reply))
-            .map_err(|failed| self.priced_failure(failed))
+            .map_err(|failed| self.priced_failure(req, failed))
     }
 }

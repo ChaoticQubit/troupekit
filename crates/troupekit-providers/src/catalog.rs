@@ -1,6 +1,6 @@
 use crate::middleware::MeteredModel;
 use crate::model::{valid_model_id, Endpoint, HttpModel, Model};
-use crate::request::CompletionResponse;
+use crate::request::{CompletionRequest, CompletionResponse};
 use crate::transport::Transport;
 use crate::wire::{AuthStyle, Protocol, Quirks};
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,21 @@ impl Price {
         let searches = reply.message.hosted_calls(WEB_SEARCH);
         self.cost_usd_micros(&reply.usage)
             .saturating_add(searches.saturating_mul(self.search_usd_micros))
+    }
+
+    /// Cost of a failed call to `req` that reported `usage`: its tokens
+    /// plus the fee of every hosted web search `req` allows, since the
+    /// vendor may have run them and no reply says how many. A call that
+    /// reported no usage never reached the vendor and costs 0.
+    /// Saturates at `u64::MAX`.
+    pub fn failure_cost_usd_micros(&self, req: &CompletionRequest, usage: &Usage) -> u64 {
+        if *usage == Usage::default() {
+            return 0;
+        }
+        let fees = req
+            .max_web_searches()
+            .saturating_mul(self.search_usd_micros);
+        self.cost_usd_micros(usage).saturating_add(fees)
     }
 
     /// Cost of `usage` in millionths of a dollar, rounded up so budgets

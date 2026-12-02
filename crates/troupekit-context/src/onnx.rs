@@ -39,6 +39,10 @@ impl Embedder for OnnxEmbedder {
         ONNX_DIMS
     }
 
+    fn id(&self) -> Option<String> {
+        Some(format!("onnx/multilingual-e5-small@{ONNX_DIMS}"))
+    }
+
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
         let inputs: Vec<String> = texts.iter().map(|t| format!("{E5_PREFIX}{t}")).collect();
         let model = self.model.clone();

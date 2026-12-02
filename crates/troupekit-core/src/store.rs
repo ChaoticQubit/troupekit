@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Saved state of a run after one step.
 /// Steps start at 0 and rise by one per saved checkpoint.
@@ -185,20 +186,51 @@ pub enum Hold {
     Unsupported,
 }
 
+/// The most characters a record-once op may hold: the `usage_op` CHECK
+/// `length(op) BETWEEN 1 AND 512` of the SQLite and Postgres stores,
+/// which count characters, not bytes.
+pub const RECORD_OP_MAX_CHARS: usize = 512;
+
+/// Checks that `op` is 1 to `RECORD_OP_MAX_CHARS` characters, the rule
+/// every `record_once` applies before it writes anything. Input: the op.
+/// Output: `InvalidMessage` naming the character count when it is outside.
+pub fn check_record_op(op: &str) -> Result<(), CoreError> {
+    let chars = op.chars().count();
+    if chars == 0 || chars > RECORD_OP_MAX_CHARS {
+        return Err(CoreError::InvalidMessage(format!(
+            "a record-once op is 1 to {RECORD_OP_MAX_CHARS} characters, got {chars}"
+        )));
+    }
+    Ok(())
+}
+
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A ledger
-/// shared by several processes overrides `hold`, `held` and `release`, so
-/// a call's worst case is held where every process sees it.
+/// shared by several processes overrides `hold`, `held`, `release` and
+/// `record_held`, so a call's worst case is held where every process sees
+/// it and its cost replaces the hold on each key in one write.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 
+    /// How long one capped admission may wait on this ledger: its turn
+    /// behind other admissions on it plus its `hold`, `held` and
+    /// `period_total` calls. Past it the admission fails as a ledger error,
+    /// holds nothing and no model call is made. Defaults to 30 seconds; a
+    /// slow remote ledger may return more. A read that awaits needs a Tokio
+    /// runtime with timers (`enable_time`).
+    fn admission_timeout(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+
     /// Checks `amount`, above zero, against each `(key, max)` cap: the
     /// period total plus the live holds on the key plus `amount` must not
     /// pass `max`. When every cap fits, holds `amount` once under each
-    /// distinct key, in the same step. Default: `Hold::Unsupported`.
+    /// distinct key, in the same step. A call dropped before it returns,
+    /// as past `admission_timeout`, must leave no hold behind. Default:
+    /// `Hold::Unsupported`.
     async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
         let _ = (caps, amount);
         Ok(Hold::Unsupported)
@@ -211,10 +243,36 @@ pub trait UsageLedger: Send + Sync {
         Ok(0)
     }
 
-    /// Ends the hold `id` that `hold` returned. An unknown or expired id
-    /// is a no-op. Default: a no-op.
+    /// Ends the hold `id` that `hold` returned, so it no longer counts
+    /// against any cap. A ledger that implements `record_held` keeps what
+    /// the hold already recorded, so a later `record_held` for a key the
+    /// hold recorded still does nothing. An unknown or expired id is a
+    /// no-op. Default: a no-op.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
+    }
+
+    /// Records `usage` under `key` for the call hold `hold` covers, at
+    /// most once: in one write it adds the usage and ends the hold on
+    /// `key`, and does nothing when the hold, live, expired or released,
+    /// no longer holds `key`, so a record repeated after a cancelled
+    /// settle or a restored checkpoint never counts twice. A hold the
+    /// ledger no longer knows records as `record` does.
+    /// Default: `record`, for a ledger that keeps no holds.
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let _ = hold;
+        self.record(key, usage).await
+    }
+
+    /// Records `usage` under `key` for the operation `op` names, at most
+    /// once per `(op, key)`: a repeat, such as a record retried after a
+    /// failed checkpoint save restored older state, adds nothing. A ledger
+    /// keeps an op for at least 30 days and at least its longest hold.
+    /// Default: falls back to `record`, so a ledger that does not override
+    /// it gets no record-once protection and a repeat adds again.
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let _ = op;
+        self.record(key, usage).await
     }
 }

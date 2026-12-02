@@ -21,7 +21,7 @@ mod start;
 mod stream;
 
 pub use start::{Progress, MAX_STEPS_PER_WINDOW};
-pub(crate) use stream::{detached, Cancel, Queue, StreamIo};
+pub(crate) use stream::{detached, Cancel, Claim, Queue, StreamIo};
 pub use stream::{RunStream, StreamSettings};
 
 const BASE_RETRY_MS: u64 = 500;
@@ -245,8 +245,9 @@ impl BuiltAgent {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
         };
+        let claim = Claim::wait(run.run_id()).await;
         let agent = self.clone();
-        detached(run.run_id(), move |stop| async move {
+        detached(claim, move |stop| async move {
             let mut run = run;
             agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
         })
@@ -258,6 +259,7 @@ impl BuiltAgent {
     /// answer again. Needs `Storage::sqlite(..)` or `Storage::custom(..)`.
     /// Refuses another agent's run; limits become the stricter of the
     /// run's and this agent's, and the retry budget counts across resumes.
+    /// Waits while another call in this process steps the run.
     pub async fn resume(&self, run_id: RunId) -> Result<String, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
@@ -271,6 +273,7 @@ impl BuiltAgent {
                 "resume needs Storage::sqlite(..) or Storage::custom(..) checkpoints",
             ));
         };
+        let claim = Claim::wait(run_id).await;
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 name,
@@ -291,7 +294,7 @@ impl BuiltAgent {
         run.tighten(&current);
         let agent = self.clone();
         let store = store.clone();
-        let outcome = detached(run_id, move |stop| async move {
+        let outcome = detached(claim, move |stop| async move {
             let mut run = run;
             agent.finish(&agent.inner.io, &mut run, store.as_ref(), &stop).await
         })
@@ -316,6 +319,7 @@ impl BuiltAgent {
     /// Refuses a restored run whose saved retry count is past this agent's
     /// cap, before any step: an earlier call already ended it with
     /// `Retries`. A count equal to the cap may still take its last retry.
+    /// `settle_exhausted` runs first, so what such a run owes is recorded.
     fn refuse_exhausted(&self, run: &AgentRun) -> Result<(), KitError> {
         let retries = run.retries();
         if retries <= self.inner.retries {
@@ -329,6 +333,25 @@ impl BuiltAgent {
         })
     }
 
+    /// Records what a run past this agent's retry cap still owes, without
+    /// a step, and saves it: a resume of an exhausted run never makes a new
+    /// model or tool call. Input: the restored run and its store. Output:
+    /// the store's error; a ledger that still fails keeps the cost owed.
+    pub(crate) async fn settle_exhausted(
+        &self,
+        run: &mut AgentRun,
+        store: &dyn CheckpointStore,
+    ) -> Result<(), KitError> {
+        if run.retries() <= self.inner.retries || !run.owes() {
+            return Ok(());
+        }
+        let _still_owed = run.settle_owed(&self.inner.io).await;
+        store
+            .save(run.checkpoint())
+            .await
+            .map_err(|e| KitError::in_run(run.run_id(), e.into()))
+    }
+
     async fn finish(
         &self,
         io: &dyn AgentIo,
@@ -336,12 +359,14 @@ impl BuiltAgent {
         store: &dyn CheckpointStore,
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
-        match run.state().clone() {
-            RunState::Done { output } => return Ok(self.outcome(run, output)),
-            RunState::Failed { error } => {
+        self.settle_exhausted(run, store).await?;
+        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        match settled {
+            Some(RunState::Done { output }) => return Ok(self.outcome(run, output)),
+            Some(RunState::Failed { error }) => {
                 return Err(KitError::failed(run.run_id(), error, run.host_failed()))
             }
-            RunState::Paused { reason, .. } => {
+            Some(RunState::Paused { reason, .. }) => {
                 return Err(KitError::Paused {
                     run_id: run.run_id(),
                     reason,

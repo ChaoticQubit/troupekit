@@ -3,7 +3,7 @@ use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
 use super::RouteError;
 use crate::catalog::Price;
-use crate::model::{FailedCall, Model};
+use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
-use troupekit_core::store::UsageLedger;
+use troupekit_core::store::{Hold, UsageLedger};
 use troupekit_trace::{trace, trace_span, Span, Trace};
 
 const DAY_MS: i64 = 86_400_000;
@@ -49,7 +49,7 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
-    unrecorded: Mutex<HashMap<String, Usage>>,
+    unrecorded: Mutex<Parked>,
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
     ledger_io: Arc<tokio::sync::Mutex<()>>,
@@ -57,16 +57,93 @@ struct Shared {
     clock: Arc<dyn Clock>,
 }
 
+/// Spend parked and not yet written. `loose` sums per day key the spend
+/// of calls the ledger keeps no hold for, written with `record`; `held`
+/// keeps each held call's spend with its hold id and the day key the hold
+/// was taken under, written with `record_held`, so a write retried after
+/// it landed records nothing.
+#[derive(Debug, Default)]
+struct Parked {
+    loose: HashMap<String, Usage>,
+    held: Vec<(u64, String, Usage)>,
+}
+
+impl Parked {
+    /// Sums the spend parked under `key`, loose and held. Output: the sum.
+    fn usage(&self, key: &str) -> Usage {
+        let held = self.held.iter().filter(|(_, k, _)| k == key);
+        held.fold(
+            self.loose.get(key).copied().unwrap_or_default(),
+            |sum, (_, _, u)| sum + *u,
+        )
+    }
+
+    /// Whether nothing is parked. Output: true when both parts are empty.
+    fn is_empty(&self) -> bool {
+        self.loose.is_empty() && self.held.is_empty()
+    }
+}
+
 /// Worst-case spend of one in-flight remote call, held against the daily
 /// cap from dispatch until its reply is charged, so concurrent requests
-/// see it. Dropping it releases the amount.
+/// see it. When the ledger keeps holds, `stored` names the hold in the
+/// store and the day key it holds, which other processes on the store see: `charge` hands it to
+/// the parked spend, which releases it once written, and `release` ends
+/// it for a call that spent nothing. A stored hold dropped any other way,
+/// as by a cancelled call, is released by a spawned task, and the store
+/// expires it after a crash or a failed release. Otherwise `amount` is
+/// held in this process, and dropping releases it.
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
+    stored: Option<(u64, String)>,
+}
+
+impl Reservation<'_> {
+    /// Ends the hold of a call that spent nothing: the store's hold now,
+    /// the in-process amount on drop. A failed release leaves the store's
+    /// hold to expire. Output: none.
+    async fn release(mut self) {
+        if let Some((id, _)) = self.stored.take() {
+            release_hold(self.shared, id).await;
+        }
+    }
+}
+
+/// Ends the store hold `id`, tracing a failure; the hold then expires in
+/// the store, which refuses more than it must until then. Output: none.
+async fn release_hold(shared: &Shared, id: u64) {
+    if shared.ledger.release(id).await.is_err() {
+        trace!(
+            Trace::Laws,
+            "law.check",
+            law = "route_hold_released",
+            held = false,
+        );
+    }
 }
 
 impl Drop for Reservation<'_> {
+    /// Releases the in-process amount, and a store hold that `charge` or
+    /// `release` did not take, such as a cancelled call's: the release is
+    /// spawned on the current runtime, best effort. Without a runtime, or
+    /// when that release fails, the store expires the hold. Output: none.
     fn drop(&mut self) {
+        if let Some((id, _)) = self.stored.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let ledger = Arc::clone(&self.shared.ledger);
+                runtime.spawn(async move {
+                    if ledger.release(id).await.is_err() {
+                        trace!(
+                            Trace::Laws,
+                            "law.check",
+                            law = "route_hold_released",
+                            held = false,
+                        );
+                    }
+                });
+            }
+        }
         let mut reserved = self
             .shared
             .reserved
@@ -195,7 +272,7 @@ impl RoutedModelBuilder {
             ledger: self
                 .ledger
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
-            unrecorded: Mutex::new(HashMap::new()),
+            unrecorded: Mutex::new(Parked::default()),
             reserved: Mutex::new(0),
             admit: tokio::sync::Mutex::new(()),
             ledger_io: Arc::new(tokio::sync::Mutex::new(())),
@@ -213,6 +290,10 @@ impl RoutedModelBuilder {
 /// A `Model` that routes each request by a `RoutePolicy`: it plans the
 /// eligible targets with `decide` and tries them in order. A private
 /// request never reaches a remote target, even when every local one fails.
+/// Unlike `RetryModel` and `FallbackModel`, a plain `complete` or `stream`
+/// returns the billed sum: the reply's usage plus every failed try and
+/// target before it, the same usage `complete_billed` returns and the
+/// ledger records, since a target's reply already carries its retries.
 #[derive(Clone)]
 pub struct RoutedModel {
     shared: Arc<Shared>,
@@ -249,6 +330,26 @@ fn estimate_prompt_tokens(req: &CompletionRequest) -> u64 {
         + serde_json::to_string(&req.messages).map_or(0, |s| s.len())
         + serde_json::to_string(&req.tools).map_or(0, |s| s.len());
     u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
+}
+
+/// Usage of one call with `req` that makes `extra` more provider calls:
+/// `max_input_tokens` in for the first, and for each extra one the same
+/// input plus the previous reply (`max_tokens`) and `RESEND_NOTE_BYTES` of
+/// note, one token per note byte. Output: the summed input and output
+/// tokens, so its cost never prices fewer calls or a smaller prompt.
+fn worst_usage(req: &CompletionRequest, extra: u32) -> Usage {
+    let prompt = req.max_input_tokens();
+    let reply = u64::from(req.max_tokens);
+    let note = u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
+    let calls = u64::from(extra).saturating_add(1);
+    let resent = prompt.saturating_add(reply).saturating_add(note);
+    let usage = Usage {
+        input_tokens: prompt.saturating_add(resent.saturating_mul(u64::from(extra))),
+        output_tokens: reply.saturating_mul(calls),
+        cost_usd_micros: 0,
+    };
+    assert!(usage.input_tokens >= prompt && usage.output_tokens >= reply);
+    usage
 }
 
 impl RoutedModel {
@@ -339,8 +440,15 @@ impl RoutedModel {
     /// only when private, only targets serving the tier when one is set.
     /// Budgets charge it, so they never under-count.
     pub fn price(&self) -> Price {
+        max_price(self.reachable().map(|b| b.price))
+    }
+
+    /// The bound targets this view can plan: on-device only when private,
+    /// only targets serving the tier when one is set, as `decide` drops
+    /// the rest. Output: those targets in binding order.
+    fn reachable(&self) -> impl Iterator<Item = &Bound> {
         let shared = &self.shared;
-        let reaches = |b: &&Bound| {
+        shared.bound.iter().filter(move |b| {
             let serves = self.tags.tier.as_ref().is_none_or(|tier| {
                 shared
                     .policy
@@ -348,8 +456,7 @@ impl RoutedModel {
                     .is_some_and(|t| t.tiers().contains(tier))
             });
             serves && (!self.tags.private || b.target.is_on_device())
-        };
-        max_price(shared.bound.iter().filter(reaches).map(|b| b.price))
+        })
     }
 
     fn day_key(&self) -> String {
@@ -399,22 +506,28 @@ impl RoutedModel {
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        owed.get(key).copied().unwrap_or_default()
+        owed.usage(key)
     }
 
-    /// Parks one remote reply's `usage` under today's key before any await,
-    /// so a cancelled call never drops it, then writes the parked totals and
-    /// releases `held` under the admission lock, so an admission sees the
-    /// charge or the reservation. Reads count parked spend until written.
-    async fn charge(&self, usage: Usage, held: Reservation<'_>) {
-        let key = self.day_key();
-        *self
-            .shared
-            .unrecorded
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(key)
-            .or_default() += usage;
+    /// Parks `usage` before any await, so a cancelled call never drops it:
+    /// with `held`'s store hold under its day key, else, or when that hold
+    /// id is already parked, under today's key. Then writes it and releases
+    /// `held` under the admission lock, so an admission sees the charge or
+    /// the reservation. Reads count parked spend until written.
+    async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
+        {
+            let mut owed = self
+                .shared
+                .unrecorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match held.stored.take() {
+                Some((id, key)) if owed.held.iter().all(|(at, _, _)| *at != id) => {
+                    owed.held.push((id, key, usage));
+                }
+                _ => *owed.loose.entry(self.day_key()).or_default() += usage,
+            }
+        }
         let _admit = self.shared.admit.lock().await;
         self.flush().await;
         drop(held);
@@ -461,44 +574,72 @@ impl RoutedModel {
     }
 }
 
-/// Writes every parked total in `shared` to its ledger. An amount leaves
+/// A copy of the parked spend, taken under the lock so `write_parked`
+/// writes without it: loose spend per day key, then each held call's
+/// hold id, hold key and spend.
+type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
+
+/// Traces a parked write that failed and stays parked:
+/// `law.check route_spend_recorded held=false`. Input: the usage.
+/// Output: none.
+fn trace_unwritten(usage: Usage) {
+    trace!(
+        Trace::Laws,
+        "law.check",
+        law = "route_spend_recorded",
+        held = false,
+        owed_usd_micros = usage.cost_usd_micros,
+    );
+}
+
+/// Writes every parked amount in `shared` to its ledger. An amount leaves
 /// the parked map only after its write succeeds; a failed write stays
-/// parked, is retried on the next read or charge, and traces
-/// `law.check route_spend_recorded held=false`. Output: none.
+/// parked, is retried on the next read or charge, and is traced. A held
+/// call's spend is written with `record_held` under its hold, at most
+/// once, then the hold is released; loose spend is written with `record`.
+/// Output: none.
 async fn write_parked(shared: &Shared) {
-    let parked: Vec<(String, Usage)> = shared
-        .unrecorded
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .map(|(k, u)| (k.clone(), *u))
-        .collect();
-    for (key, usage) in parked {
-        if shared.ledger.record(&key, usage).await.is_err() {
-            trace!(
-                Trace::Laws,
-                "law.check",
-                law = "route_spend_recorded",
-                held = false,
-                owed_usd_micros = usage.cost_usd_micros,
-            );
+    let (loose, held): ParkedSnapshot = {
+        let owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+        let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
+        (loose, owed.held.clone())
+    };
+    for (id, key, usage) in held {
+        if shared.ledger.record_held(&key, usage, id).await.is_err() {
+            trace_unwritten(usage);
             continue;
         }
-        let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-        let left = owed.get(&key).copied().unwrap_or_default();
-        assert!(
-            left.cost_usd_micros >= usage.cost_usd_micros,
-            "only the flush removes parked spend"
-        );
-        let rest = Usage {
-            input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
-            output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
-            cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
-        };
-        if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
-            owed.remove(&key);
-        } else {
-            owed.insert(key, rest);
+        shared
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held
+            .retain(|(at, _, _)| *at != id);
+        release_hold(shared, id).await;
+    }
+    for (key, usage) in loose {
+        if shared.ledger.record(&key, usage).await.is_err() {
+            trace_unwritten(usage);
+            continue;
+        }
+        {
+            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let owed = &mut owed.loose;
+            let left = owed.get(&key).copied().unwrap_or_default();
+            assert!(
+                left.cost_usd_micros >= usage.cost_usd_micros,
+                "only the flush removes parked spend"
+            );
+            let rest = Usage {
+                input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
+                output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
+                cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
+            };
+            if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
+                owed.remove(&key);
+            } else {
+                owed.insert(key.clone(), rest);
+            }
         }
     }
 }
@@ -506,10 +647,17 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost. The spend is read under the admission
-    /// lock `charge` holds and the ledger lock, and parked spend is read
-    /// after the reservations are locked: a charge parks before it releases
-    /// its reservation, so a cancelled charge is seen as one or the other.
+    /// reserves its worst-case cost: the token bound of the call and of each
+    /// of the target's extra calls, plus the fee of every hosted web search
+    /// the request allows on each of those calls. A ledger that keeps holds
+    /// checks and holds that cost in one store step, with the limit set so
+    /// the call starts while written, parked and held spend stay under the
+    /// cap, so a request in another process on the store sees it; any other
+    /// ledger reserves it in this process. The spend is read under the
+    /// admission lock `charge` holds and the ledger lock, and parked spend is
+    /// read after the reservations are locked: a charge parks before it
+    /// releases its reservation, so a cancelled charge is seen as one or the
+    /// other.
     /// Emits `route.fallback` after a failure.
     /// Output: the reservation to hold until the reply is charged, or the
     /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
@@ -534,29 +682,67 @@ impl RoutedModel {
         ) {
             let _admit = shared.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
-            let worst = Usage {
-                input_tokens: req.max_input_tokens(),
-                output_tokens: u64::from(req.max_tokens),
-                cost_usd_micros: 0,
-            };
-            let Some(spent) = spent else {
+            let extra = b.model.extra_calls(req);
+            let worst = worst_usage(req, extra);
+            let Some(written) = spent else {
                 return Err(unread_cap());
             };
-            let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
-            let spent = spent.saturating_add(self.unrecorded(&key).cost_usd_micros);
+            let parked = self.unrecorded(&key).cost_usd_micros;
+            let spent = written.saturating_add(parked);
             if spent >= cap {
                 return Err(over_cap());
             }
-            if spent.saturating_add(*reserved) >= cap {
+            let fees = req
+                .max_web_searches()
+                .saturating_mul(b.price.search_usd_micros)
+                .saturating_mul(u64::from(extra).saturating_add(1));
+            let worst = b
+                .price
+                .cost_usd_micros(&worst)
+                .saturating_add(fees)
+                .min(cap);
+            if worst > 0 {
+                assert!(parked < cap, "spent under the cap bounds parked spend");
+                let room = cap - 1 - parked;
+                let limit = room.saturating_add(worst);
+                match shared.ledger.hold(&[(key.as_str(), limit)], worst).await {
+                    Ok(Hold::Held(id)) => {
+                        if let Some((from, err)) = failed {
+                            trace_fallback(from, err);
+                        }
+                        return Ok(Reservation {
+                            shared,
+                            amount: 0,
+                            stored: Some((id, key)),
+                        });
+                    }
+                    Ok(Hold::Crossed(_)) => return Err(held_cap()),
+                    Ok(Hold::Unsupported) => {}
+                    Err(_) => return Err(unread_cap()),
+                }
+            }
+            let Ok(stored) = shared.ledger.held(&key).await else {
+                return Err(unread_cap());
+            };
+            let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            let spent = written.saturating_add(self.unrecorded(&key).cost_usd_micros);
+            if spent >= cap {
+                return Err(over_cap());
+            }
+            if spent.saturating_add(stored).saturating_add(*reserved) >= cap {
                 return Err(held_cap());
             }
-            amount = b.price.cost_usd_micros(&worst).min(cap);
+            amount = worst;
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {
             trace_fallback(from, err);
         }
-        Ok(Reservation { shared, amount })
+        Ok(Reservation {
+            shared,
+            amount,
+            stored: None,
+        })
     }
 
     fn online(&self) -> Option<bool> {
@@ -651,7 +837,7 @@ impl RoutedModel {
                 }
             };
             let result = b.model.complete_billed(req).await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -702,7 +888,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -744,16 +930,20 @@ impl RoutedModel {
         b
     }
 
-    /// Prices a reply, or the usage a failed call reported, at the target
-    /// that served it, so the run bills that target and not the view's
-    /// highest price, then charges remote spend and tells the probes. A
+    /// Prices a reply, or a failed call to `req` (its usage plus the
+    /// search allowance of `req`), at the target that served it, so the
+    /// run bills that target and not the view's highest price, then
+    /// charges remote spend and tells the probes. A
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
-    /// target is never billed below its declared price. `held` is released
-    /// with the charge. Output: `result` with the cost set.
+    /// target is never billed below its declared price. A failed call that
+    /// carries usage also bills the fee of every hosted web search `req`
+    /// allows. `held` is released with the charge. Output: `result` with
+    /// the cost set.
     async fn settle(
         &self,
         b: &Bound,
+        req: &CompletionRequest,
         held: Reservation<'_>,
         result: Result<CompletionResponse, FailedCall>,
     ) -> Result<CompletionResponse, FailedCall> {
@@ -770,7 +960,7 @@ impl RoutedModel {
                     }
                 }
                 if !own {
-                    let cost = b.price.cost_usd_micros(&failed.usage);
+                    let cost = b.price.failure_cost_usd_micros(req, &failed.usage);
                     failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
                     assert!(
                         failed.usage.cost_usd_micros >= cost,
@@ -779,6 +969,8 @@ impl RoutedModel {
                 }
                 if remote && failed.usage != Usage::default() {
                     self.charge(failed.usage, held).await;
+                } else {
+                    held.release().await;
                 }
                 return Err(failed);
             }
@@ -902,6 +1094,13 @@ impl Model for RoutedModel {
 
     fn prices_replies(&self) -> bool {
         true
+    }
+
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.reachable()
+            .map(|b| b.model.extra_calls(req))
+            .max()
+            .unwrap_or(0)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

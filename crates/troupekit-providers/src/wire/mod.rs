@@ -92,9 +92,10 @@ impl Default for Quirks {
 }
 
 /// Encodes `req` as the JSON body `protocol` expects for wire `model`.
-/// Pure, so goldens pin the exact shape. GPT-6 Luna and GPT-6.1 Terra accept
-/// tools on Chat Completions only with `reasoning_effort` set to `none`, so
-/// such a body carries it; GPT-6.2 Sol rejects `none` and is left unchanged.
+/// Pure, so goldens pin the exact shape. OpenAI documents that GPT-6 Luna
+/// accepts tools on Chat Completions only with `reasoning_effort` set to
+/// `none`, so such a body carries it; GPT-6.1 Terra gets the same as a safe
+/// default. GPT-6.2 Sol rejects `none` and is left unchanged.
 /// Returns `BadRequest` when the request cannot be expressed.
 pub fn encode(
     protocol: Protocol,
@@ -126,6 +127,17 @@ pub fn decode_body(protocol: Protocol, body: &Value) -> Result<Vec<Delta>, Provi
         Protocol::Anthropic => anthropic::decode_body(body),
         Protocol::OpenAi | Protocol::OpenAiCompatible => openai::decode_body(body),
         Protocol::Gemini => gemini::decode_body(body),
+    }
+}
+
+/// The usage a whole reply `body` of `protocol` reports, read even when
+/// the body declares an error. Output: a usage delta, empty when the
+/// body reports none.
+pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
+    match protocol {
+        Protocol::Anthropic => anthropic::body_usage(body),
+        Protocol::OpenAi | Protocol::OpenAiCompatible => openai::body_usage(body),
+        Protocol::Gemini => gemini::body_usage(body),
     }
 }
 
