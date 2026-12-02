@@ -31,6 +31,8 @@ reqwest = ["troupekit-agent/reqwest", "troupekit-tools/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite" }
+tempfile = "3"
 
 [[test]]
 name = "main"

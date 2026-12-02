@@ -758,3 +758,131 @@ async fn a_dropped_graph_frees_the_room_of_the_debt_it_still_owed() {
     let _ = ask(&probe, &probe_ctx(1)).await;
     assert_eq!(probe_model.calls(), 1, "the dropped run's room was never freed");
 }
+
+/// The real SQLite ledger, refusing once the first record, held or not,
+/// of a usage costing `refuse_cost`; everything else reaches the store.
+struct RefusesOnceSqlite {
+    inner: troupekit_store_sqlite::SqliteStore,
+    refuse_cost: u64,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl RefusesOnceSqlite {
+    fn refuses(&self, usage: &Usage) -> bool {
+        usage.cost_usd_micros == self.refuse_cost && !self.refused.swap(true, Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl UsageLedger for RefusesOnceSqlite {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.refuses(&usage) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<troupekit_core::store::Hold, CoreError> {
+        self.inner.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.inner.release(id).await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        if self.refuses(&usage) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record_held(key, usage, hold).await
+    }
+}
+
+const ANY_LOSER: &str = "name = 'race'\nstart = 'a'\n[state]\nseed = 'string?'\nb1 = 'string?'\nb2 = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'seed'\n[[nodes]]\nid = 'b1'\nkind = 'tool'\ntool = 't'\nwrites = 'b1'\n[[nodes]]\nid = 'b2'\nkind = 'tool'\ntool = 't'\nwrites = 'b2'\n[[nodes]]\nid = 'c'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'summary'\n[[nodes]]\nid = 'j'\nkind = 'join'\nmode = 'any'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b1'\n[[edges]]\nfrom = 'b1'\nto = 'b2'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b2'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// rev-01 GR5-1 on SQLite: an any-join closes in the step where its losing
+/// agent branch `c` paid 777 in a tool step its ledger refused. The close
+/// moves that debt into the run and the step's settle records it, but the
+/// checkpoint save is lost; the restore applies the step's kept writes and
+/// closes the join again. The 777 carries the tool call's hold id, so
+/// `record_held` counts it once.
+#[tokio::test]
+async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
+    use troupekit_core::store::CheckpointStore;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(RefusesOnceSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db")).await.unwrap(),
+        refuse_cost: 777,
+        refused: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", |_, _| async { Ok(ToolOutput::text("fast")) }))
+        .unwrap();
+    tools
+        .register(FnTool::new("spend", |_, _| async {
+            Ok(ToolOutput::text("spent").with_usage(Usage { cost_usd_micros: 777, ..Usage::default() }))
+        }))
+        .unwrap();
+    let model = Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("done", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts: vec![ContentPart::ToolCall {
+                    id: "c1".into(),
+                    name: "spend".into(),
+                    arguments: json!({}),
+                }],
+            },
+            usage: Usage { input_tokens: 10, output_tokens: 5, ..Default::default() },
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let io = io(model, tools, ledger.clone(), "tools = ['spend']");
+    let limits = Limits {
+        user: period("user:1"),
+        ..Limits::default()
+    };
+    let store = troupekit_core::inmem::InMemCheckpoints::default();
+    let flow = Workflow::parse("test/wf.toml", ANY_LOSER).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+        store.save(run.checkpoint()).await.unwrap();
+    }
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(ledger.refused.load(Ordering::SeqCst), "the loser's tool spend was never refused");
+    let paid = ledger.period_total("user:1").await.unwrap();
+    assert!(paid >= 777, "the close dropped the loser's refused spend: {paid}");
+    let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
+    run.step_durable(&io, &store).await.unwrap();
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        paid,
+        "the restored close counted the loser's tool spend again"
+    );
+    for _ in 0..20 {
+        store.save(run.checkpoint()).await.unwrap();
+        if let GraphOutcome::Done(_) = run.step_durable(&io, &store).await.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(ledger.period_total("user:1").await.unwrap(), paid, "only once");
+    assert_eq!(ledger.held("user:1").await.unwrap(), 0, "a hold outlived the recorded spend");
+}
