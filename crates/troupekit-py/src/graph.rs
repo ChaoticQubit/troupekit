@@ -178,14 +178,16 @@ impl GraphHandle {
         wait(py, self.0.replay_from(run_id, node))
     }
 
+    #[pyo3(signature = (run_id, node, value_json, *, _cancel=None))]
     fn answer(
         &self,
         py: Python<'_>,
         run_id: String,
         node: String,
         value_json: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<String> {
-        wait(py, self.0.answer(run_id, node, value_json))
+        wait_or_cancel(py, self.0.answer(run_id, node, value_json), flag(_cancel))
     }
 
     fn update_state(

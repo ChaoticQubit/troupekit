@@ -250,14 +250,21 @@ impl AgentHandle {
         wait(py, self.0.fork(run_id, step))
     }
 
+    #[pyo3(signature = (run_id, message_index, input, *, _cancel=None))]
     fn continue_from(
         &self,
         py: Python<'_>,
         run_id: String,
         message_index: u64,
         input: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<RunResult> {
-        wait(py, self.0.continue_from(run_id, message_index, input)).map(Into::into)
+        wait_or_cancel(
+            py,
+            self.0.continue_from(run_id, message_index, input),
+            flag(_cancel),
+        )
+        .map(Into::into)
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

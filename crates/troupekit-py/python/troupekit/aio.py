@@ -180,11 +180,12 @@ class AgentHandle:
         return await asyncio.to_thread(self._inner.fork, run_id, step)
 
     async def continue_from(self, run_id, message_index, input):
-        """Continues a run from one of its messages as a new run.
+        """Continues a run from one of its messages as a new run;
+        cancelling the awaiting task stops the new run.
 
         Input: run id, message index, text. Output: a `RunResult`.
         """
-        return await asyncio.to_thread(self._inner.continue_from, run_id, message_index, input)
+        return await _until_cancelled(self._inner.continue_from, run_id, message_index, input)
 
     async def stream(self, input):
         """Starts a streamed run once its run id is known.
@@ -313,11 +314,12 @@ class GraphHandle:
         return await asyncio.to_thread(self._inner.replay_from, run_id, node)
 
     async def answer(self, run_id, node, value_json):
-        """Answers a paused human node and continues the run.
+        """Answers a paused human node and continues the run; cancelling
+        the awaiting task stops the run.
 
         Input: run id, node id, JSON text. Output: the output text.
         """
-        return await asyncio.to_thread(self._inner.answer, run_id, node, value_json)
+        return await _until_cancelled(self._inner.answer, run_id, node, value_json)
 
     async def update_state(self, run_id, node, value_json):
         """Sets a node's output in a graph run.
