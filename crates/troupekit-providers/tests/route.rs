@@ -2621,10 +2621,10 @@ async fn held_spend_whose_write_answer_was_lost_is_recorded_once() {
 }
 
 /// A spend store whose holds each hold one key, as `SqliteStore`'s do:
-/// `record_held` on a live hold adds the spend only under the key the hold
-/// holds, once, and does nothing for any other key. `same_id` makes every
-/// hold return id 1, the first `failures` writes are refused before they
-/// land, and `at_hold` keeps the recorded total seen by each hold.
+/// `record_held` adds the spend once, only under the key a live hold holds.
+/// `same_id` makes every hold return id 1, the first `failures` writes are
+/// refused, `at_hold` keeps the total each hold saw, and `keep_released`
+/// keeps a released hold holding no key, so it records nothing after.
 #[derive(Default)]
 struct KeyedHolds {
     totals: Mutex<std::collections::BTreeMap<String, u64>>,
@@ -2633,6 +2633,7 @@ struct KeyedHolds {
     same_id: bool,
     failures: AtomicUsize,
     at_hold: Mutex<Vec<u64>>,
+    keep_released: bool,
 }
 
 impl KeyedHolds {
@@ -2694,7 +2695,13 @@ impl troupekit_core::store::UsageLedger for KeyedHolds {
     }
 
     async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
-        self.holds.lock().unwrap().remove(&id);
+        let mut holds = self.holds.lock().unwrap();
+        match holds.get_mut(&id) {
+            Some((key, _)) if self.keep_released => key.clear(),
+            _ => {
+                holds.remove(&id);
+            }
+        }
         Ok(())
     }
 
@@ -2785,4 +2792,59 @@ async fn a_ledger_that_reuses_a_parked_hold_id_records_both_calls() {
         "the second hold reused id 1 while the first call's spend was parked"
     );
     assert_eq!(ledger.total(), 500, "a reused hold id lost a call's spend");
+}
+
+/// A cloud model whose first reply costs 300 and whose later replies use
+/// nothing, so their charge costs 0.
+#[derive(Default)]
+struct ThenFree(AtomicUsize);
+
+#[async_trait]
+impl Model for ThenFree {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let mut reply = answer("cloud", 300);
+        if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            reply.usage = Usage::default();
+        }
+        Ok(reply)
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_free_call_on_a_reused_parked_hold_id_keeps_the_first_spend() {
+    let ledger = Arc::new(KeyedHolds {
+        same_id: true,
+        failures: AtomicUsize::new(4),
+        keep_released: true,
+        ..KeyedHolds::default()
+    });
+    let cloud = Arc::new(ThenFree::default());
+    let model = cloud_only(cloud.clone(), ledger.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(ledger.total(), 0, "every write so far was refused");
+    assert_eq!(
+        ledger.at_hold.lock().unwrap()[..],
+        [0, 0],
+        "the free call reused id 1 while the first call's spend was parked"
+    );
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud.0.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        ledger.total(),
+        300,
+        "the free call released the parked hold, so its spend recorded nothing"
+    );
 }
