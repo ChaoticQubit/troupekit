@@ -44,10 +44,10 @@ fn span_counts(text: &str) -> BTreeMap<String, usize> {
         let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if record["t"] == "start" {
-            if let Some(name) = record["name"].as_str() {
-                *counts.entry(name.to_string()).or_insert(0) += 1;
-            }
+        if record["t"] == "start"
+            && let Some(name) = record["name"].as_str()
+        {
+            *counts.entry(name.to_string()).or_insert(0) += 1;
         }
     }
     counts

@@ -86,9 +86,17 @@ The keyword list comes from SQLite FTS5 and the vector list from `troupekit-inde
 You can also skip the builder and drive the engine crates yourself. Here the support example opens the store and ingests a folder:
 
 ```rust
-pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
+pub async fn open(
+    db: &Path,
+    docs: &Path,
+    embedder: &dyn Embedder,
+) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
     let store = SqliteStore::open(db).await?;
-    let vectors = Arc::new(store.vectors(INDEX, VectorSettings::new(embedder.dims())).await?);
+    let vectors = Arc::new(
+        store
+            .vectors(INDEX, VectorSettings::new(embedder.dims()))
+            .await?,
+    );
     let report = ingest_dir(&vectors, embedder, docs, &IngestSettings::default()).await?;
     Ok((store, vectors, report))
 }
