@@ -532,54 +532,15 @@ mod tests {
         gaps
     }
 
-    /// Finds the uploads not gated on an earlier scan-secrets step of
-    /// their job. Input: a workflow's text. Output: "job: artifact" per
-    /// upload whose `if` lacks `steps.<scan>.outcome == 'success'` or has
-    /// an `||` around it; an upload with no `if` needs an earlier scan.
-    fn ungated_uploads(workflow: &str) -> Vec<String> {
-        let id = Regex::new(r"(?m)^\s+id:\s*(\S+)\s*$").expect("regex");
-        let name = Regex::new(r"(?m)^\s+name:\s*(\S+)\s*$").expect("regex");
-        let condition = Regex::new(r"(?m)^\s+if:\s*(.+)$").expect("regex");
-        let mut out = Vec::new();
-        for (job, parts) in jobs_of(workflow).1 {
-            let mut scans: Vec<String> = Vec::new();
-            for step in &parts[1..] {
-                if step.contains("scan-secrets") {
-                    scans.push(
-                        id.captures(step)
-                            .map_or(String::new(), |c| c[1].to_string()),
-                    );
-                    continue;
-                }
-                if !step.contains("actions/upload-artifact@") {
-                    continue;
-                }
-                let gated = match condition.captures(step) {
-                    None => !scans.is_empty(),
-                    Some(c) => {
-                        let rule = &c[1];
-                        !rule.contains("||")
-                            && scans.iter().any(|s| {
-                                !s.is_empty()
-                                    && rule.contains(&format!("steps.{s}.outcome == 'success'"))
-                            })
-                    }
-                };
-                if !gated {
-                    let artifact = name.captures(step).map_or("?".into(), |c| c[1].to_string());
-                    out.push(format!("{job}: {artifact}"));
-                }
-            }
-        }
-        out
-    }
-
     #[test]
     fn the_upload_guard_names_an_ungated_upload() {
         let workflow = "jobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@x\n        with:\n          name: early\n      - name: scan\n        id: scan\n        run: cargo xtask scan-secrets out\n      - uses: actions/upload-artifact@x\n        if: always() && steps.scan.outcome == 'success'\n        with:\n          name: kept\n      - uses: actions/upload-artifact@x\n        if: always() && (env.R != 'true' || steps.scan.outcome == 'success')\n        with:\n          name: bypass\n      - uses: actions/upload-artifact@x\n        with:\n          name: implicit\n";
         assert_eq!(
-            ungated_uploads(&format!("x\n{workflow}")),
-            ["a: early", "a: bypass"]
+            upload_gaps(&format!("x\n{workflow}")),
+            [
+                "a: early: no clean scan gates it",
+                "a: bypass: its if has || around the scan check",
+            ]
         );
     }
 
@@ -591,7 +552,7 @@ mod tests {
             let text = std::fs::read_to_string(root.join(file)).expect("workflow");
             assert!(text.contains("actions/upload-artifact@"), "{file} uploads");
             ungated.extend(
-                ungated_uploads(&text)
+                upload_gaps(&text)
                     .into_iter()
                     .map(|u| format!("{file} {u}")),
             );
@@ -630,11 +591,176 @@ mod tests {
         assert!(gaps.is_empty(), "{gaps:#?}");
     }
 
-    /// Lists every problem of each upload in a workflow. Input: the text.
+    /// One scan-secrets step: its id, its `if`, and what can make it
+    /// pass without scanning. Paths are as `normal_path` writes them.
+    struct Scan {
+        id: String,
+        condition: Option<String>,
+        soft: bool,
+        masked: bool,
+        paths: Vec<String>,
+    }
+
+    /// Writes a workflow path one way: quotes dropped, the job's
+    /// `$GITHUB_ENV` variables put in, `${{ runner.temp }}` as
+    /// `$RUNNER_TEMP`, no trailing slash. Input: a path and the variables.
+    /// Output: the path.
+    fn normal_path(raw: &str, vars: &[(String, String)]) -> String {
+        let mut path = raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string();
+        for (name, value) in vars {
+            for form in [
+                format!("${{{name}:-}}"),
+                format!("${{{name}}}"),
+                format!("${name}"),
+            ] {
+                path = path.replace(&form, value);
+            }
+        }
+        path.replace("${{ runner.temp }}", "$RUNNER_TEMP")
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    /// Reads one scan-secrets step. Input: the step text and the job's
+    /// `$GITHUB_ENV` variables. Output: the `Scan`; its paths are the
+    /// words of `paths=(..)`, `paths+=(..)`, `for p in ..;` and the
+    /// literal arguments of `scan-secrets`, up to `||`, `&&` or `;`.
+    fn scan_of(step: &str, vars: &[(String, String)]) -> Scan {
+        let text = step.replace("\\\n", " ");
+        let field = |key: &str| {
+            Regex::new(&format!(r"(?m)^\s+(?:- )?{key}:\s*(.+?)\s*$"))
+                .expect("regex")
+                .captures(&text)
+                .map(|c| c[1].to_string())
+        };
+        let lists = [
+            r"paths\+?=\(([^)]*)\)",
+            r"for p in ([^;\n]+);",
+            r"scan-secrets\s+([^\n]*)",
+        ];
+        let mut paths = Vec::new();
+        for list in lists {
+            for c in Regex::new(list).expect("regex").captures_iter(&text) {
+                let words = c[1].split(['|', '&', ';']).next().unwrap_or_default();
+                paths.extend(
+                    words
+                        .split_whitespace()
+                        .filter(|w| !w.contains("paths[@]"))
+                        .map(|w| normal_path(w, vars)),
+                );
+            }
+        }
+        let masked = Regex::new(r"(?m)\|\|\s*(?:true|:|exit\s+0)(?:\s|;|$)").expect("regex");
+        Scan {
+            id: field("id").unwrap_or_default(),
+            condition: field("if"),
+            soft: text.contains("continue-on-error"),
+            masked: masked.is_match(&text),
+            paths,
+        }
+    }
+
+    /// Lists every problem of each upload-artifact step in a workflow.
+    /// Rule: an upload with an `if` must require
+    /// `steps.<scan>.outcome == 'success'` of an earlier scan of its job,
+    /// with no `||` in that `if` (a skipped scan's outcome is 'skipped',
+    /// so the scan's own `if` may be narrower). An upload with no `if`
+    /// runs on success(), which a skipped scan does not stop, so it needs
+    /// an earlier scan whose `if` is absent or `always()`. A gating scan
+    /// must not have `continue-on-error` or end a command with `|| true`,
+    /// `|| :` or `|| exit 0`, and each upload path must equal or sit
+    /// under a path of its gating scans. Input: the workflow text.
     /// Output: "job: artifact: problem" lines.
     fn upload_gaps(workflow: &str) -> Vec<String> {
-        let _ = workflow;
-        Vec::new()
+        let name = Regex::new(r"(?m)^\s+name:\s*(\S+)\s*$").expect("regex");
+        let condition = Regex::new(r"(?m)^\s+if:\s*(.+?)\s*$").expect("regex");
+        let path = Regex::new(r"(?m)^(\s+)path:\s*(.*?)\s*$").expect("regex");
+        let exported =
+            Regex::new(r#"([A-Z][A-Z0-9_]*)=([^"\s]+)"?\s*>>\s*"?\$GITHUB_ENV"#).expect("regex");
+        let plain = |c: &Option<String>| {
+            c.as_deref().map_or(true, |c| {
+                c.trim_start_matches("${{").trim_end_matches("}}").trim() == "always()"
+            })
+        };
+        let mut out = Vec::new();
+        for (job, parts) in jobs_of(workflow).1 {
+            let vars: Vec<(String, String)> = exported
+                .captures_iter(&parts.concat())
+                .map(|c| (c[1].to_string(), c[2].to_string()))
+                .collect();
+            let mut scans: Vec<Scan> = Vec::new();
+            for step in &parts[1..] {
+                if step.contains("scan-secrets") {
+                    scans.push(scan_of(step, &vars));
+                    continue;
+                }
+                if !step.contains("actions/upload-artifact@") {
+                    continue;
+                }
+                let artifact = name.captures(step).map_or("?".into(), |c| c[1].to_string());
+                let mut problem = |p: String| out.push(format!("{job}: {artifact}: {p}"));
+                let gates: Vec<&Scan> = match condition.captures(step) {
+                    Some(c) if c[1].contains("||") => {
+                        problem("its if has || around the scan check".into());
+                        continue;
+                    }
+                    Some(c) => scans
+                        .iter()
+                        .filter(|s| {
+                            !s.id.is_empty()
+                                && c[1].contains(&format!("steps.{}.outcome == 'success'", s.id))
+                        })
+                        .collect(),
+                    None if !scans.is_empty() && !scans.iter().any(|s| plain(&s.condition)) => {
+                        problem("no clean scan gates it: its scans run under a narrower if".into());
+                        continue;
+                    }
+                    None => scans.iter().filter(|s| plain(&s.condition)).collect(),
+                };
+                if gates.is_empty() {
+                    problem("no clean scan gates it".into());
+                    continue;
+                }
+                for scan in &gates {
+                    if scan.soft {
+                        problem(format!("its scan {} has continue-on-error", scan.id));
+                    }
+                    if scan.masked {
+                        problem(format!(
+                            "its scan {} hides a failure with || true, || : or || exit 0",
+                            scan.id
+                        ));
+                    }
+                }
+                let Some(c) = path.captures(step) else {
+                    continue;
+                };
+                let lines: Vec<String> = if &c[2] == "|" {
+                    let indent = c[1].len();
+                    step[c.get(0).expect("match").end()..]
+                        .lines()
+                        .skip(1)
+                        .take_while(|l| l.len() - l.trim_start().len() > indent)
+                        .map(|l| normal_path(l, &vars))
+                        .collect()
+                } else {
+                    vec![normal_path(&c[2], &vars)]
+                };
+                for wanted in lines {
+                    let covered = gates
+                        .iter()
+                        .flat_map(|s| &s.paths)
+                        .any(|have| wanted == *have || wanted.starts_with(&format!("{have}/")));
+                    if !covered {
+                        problem(format!("path {wanted} is not in its scan's path list"));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Builds a one-job workflow from its steps. Input: the step texts.
