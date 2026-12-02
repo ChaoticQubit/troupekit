@@ -379,7 +379,15 @@ fn team_agent(name: &str, model: Arc<dyn Model>) -> Agent {
 }
 
 fn delegate_then_answer() -> Arc<dyn Model> {
-    Arc::new(FnModel::new("fake/m", |req| {
+    counted_manager(Arc::new(AtomicUsize::new(0)))
+}
+
+/// A manager model that delegates to `tech` once, then answers with the
+/// tool result, adding one to `count` on every call it is sent.
+/// Output: the model.
+fn counted_manager(count: Arc<AtomicUsize>) -> Arc<dyn Model> {
+    Arc::new(FnModel::new("fake/m", move |req| {
+        count.fetch_add(1, Ordering::SeqCst);
         let result = req
             .messages
             .iter()
@@ -819,7 +827,8 @@ async fn team_members_stay_within_the_leader_run_cap() {
     let member = team_agent("tech", counted_echo(tech.clone()))
         .price(PAID)
         .max_tokens(8192);
-    let built = team_agent("manager", delegate_then_answer())
+    let manager = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", counted_manager(manager.clone()))
         .price(PAID)
         .limits(Limits {
             run: Some(12_000),
@@ -829,7 +838,16 @@ async fn team_members_stay_within_the_leader_run_cap() {
         .build()
         .await
         .unwrap();
-    let out = built.run_with("The cable is loose").await.unwrap();
+    let out = built
+        .run_with("The cable is loose")
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the manager answers within its run cap: {e:?}, manager calls {}, tech calls {}",
+                manager.load(Ordering::SeqCst),
+                tech.load(Ordering::SeqCst)
+            )
+        });
     assert_eq!(
         tech.load(Ordering::SeqCst),
         0,
@@ -903,14 +921,24 @@ async fn a_tool_member_without_limits_stays_within_the_leader_user_cap() {
 #[tokio::test]
 async fn a_managed_member_stays_within_the_manager_user_cap() {
     let tech = Arc::new(AtomicUsize::new(0));
-    let built = team_agent("manager", delegate_then_answer())
+    let manager = Arc::new(AtomicUsize::new(0));
+    let built = team_agent("manager", counted_manager(manager.clone()))
         .price(PAID)
         .limits(user_cap(12_000))
         .manages([costly_member(tech.clone())])
         .build()
         .await
         .unwrap();
-    let out = built.run_with("The cable is loose").await.unwrap();
+    let out = built
+        .run_with("The cable is loose")
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the manager answers within the user cap: {e:?}, manager calls {}, tech calls {}",
+                manager.load(Ordering::SeqCst),
+                tech.load(Ordering::SeqCst)
+            )
+        });
     assert_eq!(
         tech.load(Ordering::SeqCst),
         0,
