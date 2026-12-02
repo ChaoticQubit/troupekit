@@ -396,7 +396,9 @@ jobs:
             target
           key: ${{ runner.os }}-clippy-${{ hashFiles('Cargo.lock') }}
       - name: clippy component
-        run: rustup component add clippy
+        run: rustup component add clippy rustfmt
+      - name: rustfmt
+        run: cargo fmt --all --check
       - name: clippy
         shell: bash
         run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
