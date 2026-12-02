@@ -122,7 +122,7 @@ jobs:
       - name: store test on Windows
         if: env.CODE != 'false' && (matrix.target == 'x86_64-pc-windows-msvc')
         shell: bash
-        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
+        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --no-fail-fast --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
@@ -163,7 +163,7 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
       - name: check every troupekit example
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
 
@@ -374,13 +374,13 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: cargo xtask no-warnings cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
 
   clippy:
     needs: changes
@@ -791,7 +791,7 @@ jobs:
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: cargo xtask no-warnings cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
 
   publish-dry-run:
     name: publish dry run
