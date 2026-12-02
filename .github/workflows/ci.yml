@@ -67,7 +67,7 @@ jobs:
             cross: false
             phone: false
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             cross: false
             phone: false
           - target: aarch64-linux-android
@@ -411,10 +411,10 @@ jobs:
         id: deny-cache
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-cargo-deny-0.22.1
+          key: ${{ runner.os }}-cargo-deny-0.22.2
       - name: install cargo-deny
         if: steps.deny-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-deny --version 0.22.1 --locked
+        run: cargo install cargo-deny --version 0.22.2 --locked
       - name: check
         run: cargo deny check
       - name: binding crates stay outside the core
@@ -503,7 +503,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
@@ -542,7 +542,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
@@ -590,7 +590,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
@@ -702,7 +702,7 @@ jobs:
             python: /opt/python/cp311-cp311/bin/python3
             compat: manylinux_2_28
           - name: linux-aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             container: quay.io/pypa/manylinux_2_28_aarch64
             python: /opt/python/cp311-cp311/bin/python3
             compat: manylinux_2_28
@@ -843,7 +843,7 @@ jobs:
           done
           echo "exclude: $exclude"
           echo "exclude=$exclude" >> "$GITHUB_OUTPUT"
-      - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d
         with:
           baseline-rev: ${{ steps.baseline.outputs.tag }}
           exclude: ${{ steps.baseline.outputs.exclude }}
