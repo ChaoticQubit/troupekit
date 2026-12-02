@@ -81,6 +81,30 @@ It has two commands. `troupekit ingest` builds a searchable index from a folder 
 
 <p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
+## How the crates fit together
+
+Most programs depend on `troupekit` alone. It re-exports the engines as modules (`agent`, `core`, `graph`, `host`, `providers`, `tools` and `trace`, plus `local` with the `local` feature and `context` with `knowledge`), and its feature flags turn the optional crates on, so one dependency line brings in a matching set. Three other entry points sit beside it: `troupekit-cli` for the command line, `troupekit-ffi` for Swift and Kotlin, and `troupekit-py` for Python.
+
+The 17 crates on crates.io stack in layers. A crate depends only on crates in its own layer or a lower one:
+
+| Layer | Crates |
+|---|---|
+| Entry points | `troupekit`, `troupekit-cli`, `troupekit-ffi` |
+| APIs over the engines | `troupekit-kit`, `troupekit-macros`, `troupekit-ffi-core` |
+| Runs | `troupekit-host` runs graphs from a job queue, `troupekit-graph` runs workflows of agents, `troupekit-agent` runs one agent |
+| Engines | `troupekit-providers`, `troupekit-local`, `troupekit-tools`, `troupekit-context` |
+| Storage | `troupekit-store-sqlite`, which implements the storage traits of `troupekit-core` and keeps vectors through `troupekit-index` |
+| Foundation | `troupekit-core`, `troupekit-index`, `troupekit-trace` |
+
+`troupekit-py` is built from source and is not on crates.io, and `troupekit-e2e` is the end-to-end test suite, also unpublished.
+
+Why the split:
+
+- **Native code stays opt-in.** SQLite is compiled only by `troupekit-store-sqlite`, llama.cpp only by `troupekit-local` with its `llama` feature, SQLCipher only with the `sqlcipher` or `sqlcipher-system` feature (the first also compiles OpenSSL), the HTTP and TLS stack only with `reqwest`, and ONNX embeddings only with the `onnx` feature of `troupekit-context`, which no other crate turns on. With these features off, none of that code is built.
+- **Macros need a crate of their own.** Rust builds procedural macros as a separate crate type, so `#[agent]` and `#[tool]` live in `troupekit-macros`, which depends on nothing but the compiler's `proc_macro` crate.
+- **Engines work alone.** A program that only needs vector search can depend on `troupekit-index`, and one that runs persona TOML agents without the builders can depend on `troupekit-agent` and `troupekit-providers`.
+- **One API for every language.** `troupekit-ffi-core` holds the binding-neutral handles, records and host traits once. `troupekit-ffi` (UniFFI) and `troupekit-py` (PyO3) only translate them, so Swift, Kotlin and Python share one implementation.
+
 ## Crates
 
 | Crate | What |
