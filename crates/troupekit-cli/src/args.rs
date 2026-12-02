@@ -91,9 +91,9 @@ fn embedder(value: &str) -> Result<EmbedderChoice, String> {
     }
 }
 
-/// Parses the arguments after the program name.
-/// Input: e.g. `["ingest", "docs", "--embedder", "hashing:256"]`.
-/// Output: the call with defaults, or a message for exit code 2.
+/// Parses the arguments after the program name, such as
+/// `["ingest", "docs", "--embedder", "hashing:256"]`, into the call with
+/// defaults, or a message for exit code 2.
 pub fn parse(args: &[String]) -> Result<IngestArgs, String> {
     let mut it = args.iter();
     match it.next().map(String::as_str) {
@@ -210,9 +210,9 @@ pub enum Command {
     Trace(TraceArgs),
 }
 
-/// Parses the arguments after the program name into a command.
-/// Input: e.g. `["trace", "run.jsonl", "--html"]`. Output: the command,
-/// or a message for exit code 2. Anything but `trace` goes to `parse`.
+/// Parses the arguments after the program name, such as
+/// `["trace", "run.jsonl", "--html"]`, into a command, or a message for
+/// exit code 2. Anything but `trace` goes to `parse`.
 pub fn command(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         Some("trace") => trace(&args[1..]).map(Command::Trace),
@@ -236,7 +236,7 @@ fn categories(value: &str) -> Result<TraceSet, String> {
 /// Reports whether an input operand follows `from`: an argument that is
 /// not a flag and not the value of `--only`. Lets `--html` know whether
 /// the next path is its output or the input file.
-/// Input: the trace arguments and a start index. Output: true when one does.
+/// Scans the trace arguments from index `from`.
 fn operand_after(args: &[String], from: usize) -> bool {
     let mut i = from;
     while i < args.len() {

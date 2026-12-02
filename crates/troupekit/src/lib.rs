@@ -3,11 +3,44 @@
 //! persona TOML file, give it tools, memory and documents, and run it in graph
 //! workflows that survive a restart. Guide: <https://troupekit.org/>.
 //!
-//! This is the entry crate. `use troupekit::prelude::*;` gives the `#[agent]`
-//! and `#[tool]` macros and the `Agent` and `Graph` builders (feature `kit`,
-//! on by default). `Troupe::builder()` wires the five stores, in memory by
-//! default or in one SQLite file with `sqlite(path)`, and hands out a
-//! `Runner` over them. The engines are re-exported as modules.
+//! This is the entry crate and the one most programs depend on.
+//! `use troupekit::prelude::*;` gives the `#[agent]` and `#[tool]` macros and
+//! the [`Agent`] and [`Graph`] builders. [`Troupe::builder`] wires the five
+//! stores, in memory by default or in one SQLite file with
+//! [`TroupeBuilder::sqlite`], and hands out a [`host::Runner`] over them. The
+//! engine crates are re-exported as modules ([`agent`](mod@agent), [`core`], [`graph`],
+//! [`host`], [`providers`], [`tools`], [`trace`]) for programs that need
+//! more than the builders.
+//!
+//! # Features
+//!
+//! - `kit` (default): the builders, macros and prelude from `troupekit-kit`.
+//! - `sqlite` (default): [`SqliteStore`] and the SQLite-backed [`Troupe`].
+//! - `reqwest` (default): the HTTP transport for cloud models.
+//! - `knowledge`: agent memory, document search, the `context` module and
+//!   the SQLite vector store.
+//! - `sqlcipher`: an encrypted SQLite file, with SQLCipher and OpenSSL
+//!   vendored; `sqlcipher-system` links the system crypto library instead.
+//! - `local`: on-device models, the `local` module and `LocalChoice`;
+//!   `llama` adds the llama.cpp backend and compiles C++ code.
+//!
+//! # Examples
+//!
+//! An agent written as a function. The doc comment is its instructions.
+//!
+//! ```no_run
+//! use troupekit::prelude::*;
+//!
+//! /// Greet the user by name.
+//! #[agent(model = "openai/gpt-6-luna")]
+//! fn greeter() {}
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), KitError> {
+//! println!("{}", greeter().run("I am Ada").await?);
+//! # Ok(())
+//! # }
+//! ```
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/brand/logo-mark.svg",
@@ -61,17 +94,31 @@ enum Store {
     Sqlite(Box<SqliteStoreBuilder>),
 }
 
-/// Settings for a `Troupe`. With no store chosen the five stores live in
-/// memory and nothing survives a restart. `sqlite` and `sqlite_with` put
-/// all five in one file. `clock` sets the job queue's time source.
+/// Builder for a [`Troupe`].
+///
+/// With no store chosen the five stores live in memory and nothing survives
+/// a restart. [`sqlite`](Self::sqlite) and [`sqlite_with`](Self::sqlite_with)
+/// put all five in one file. [`clock`](Self::clock) sets the job queue's time
+/// source.
 pub struct TroupeBuilder {
     store: Store,
     clock: Option<Arc<dyn Clock>>,
 }
 
 impl TroupeBuilder {
-    /// Keeps every store in one SQLite file at `path` with every store
-    /// setting at its default. Input: the file path. Output: the builder.
+    /// Keeps every store in one SQLite file at `path`, with every store
+    /// setting at its default.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let troupe = troupekit::Troupe::builder().sqlite("app.db").build().await?;
+    /// let checkpoints = troupe.checkpoints();
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "sqlite")]
     pub fn sqlite(self, path: impl AsRef<std::path::Path>) -> Self {
         self.sqlite_with(SqliteStore::builder(path))
@@ -79,24 +126,28 @@ impl TroupeBuilder {
 
     /// Keeps every store in one SQLite file opened from `store`, so any
     /// store setting (durability, caps, busy timeout, key) applies.
-    /// Input: the store builder. Output: the builder.
     #[cfg(feature = "sqlite")]
     pub fn sqlite_with(mut self, store: SqliteStoreBuilder) -> Self {
         self.store = Store::Sqlite(Box::new(store));
         self
     }
 
-    /// Sets the job queue's clock, in memory or SQLite. It replaces the
-    /// clock of a builder given to `sqlite_with`. Use the clock of the
-    /// runner's io. Input: the clock. Output: the builder.
+    /// Sets the job queue's clock, in memory or SQLite.
+    ///
+    /// It replaces the clock of a builder given to
+    /// [`sqlite_with`](Self::sqlite_with). Use the clock of the runner's io.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
         self
     }
 
     /// Opens the chosen stores. Needs a tokio runtime for SQLite.
-    /// Output: the troupe, or `CoreError::Store` when the file cannot be
-    /// created, is foreign or newer, or a setting is out of range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the SQLite file cannot be created,
+    /// is foreign or newer, or a store setting is out of range. The
+    /// in-memory stores never fail.
     pub async fn build(self) -> Result<Troupe, CoreError> {
         match self.store {
             Store::Memory => {
@@ -129,7 +180,21 @@ impl TroupeBuilder {
 }
 
 /// The five stores of one Troupekit host, shared by every runner built
-/// from it. Cheap to clone. Build it with `Troupe::builder()`.
+/// from it.
+///
+/// Cheap to clone. Build it with [`Troupe::builder`].
+///
+/// # Examples
+///
+/// ```
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let troupe = troupekit::Troupe::builder().build().await?;
+/// let queue = troupe.queue();
+/// let ledger = troupe.ledger();
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Troupe {
     checkpoints: Arc<dyn CheckpointStore>,
@@ -141,7 +206,8 @@ pub struct Troupe {
 
 impl Troupe {
     /// Starts a builder with in-memory stores and the system clock.
-    /// Output: the builder; nothing opens until `build`.
+    ///
+    /// Nothing opens until [`TroupeBuilder::build`].
     pub fn builder() -> TroupeBuilder {
         TroupeBuilder {
             store: Store::Memory,
@@ -169,16 +235,19 @@ impl Troupe {
         self.queue.clone()
     }
 
-    /// Returns the usage ledger. The builder does not plug it in: set
-    /// `io.ledger = troupe.ledger()` on the `SimpleIo` given to the runner,
-    /// or spend totals stay in memory and reset on restart.
+    /// Returns the usage ledger.
+    ///
+    /// The builder does not plug it in: set `io.ledger = troupe.ledger()` on
+    /// the [`agent::SimpleIo`] behind the runner's io, or spend totals stay in
+    /// memory and reset on restart.
     pub fn ledger(&self) -> Arc<dyn UsageLedger> {
         self.ledger.clone()
     }
 
-    /// Builds a runner over this troupe's queue and checkpoints with `io`.
+    /// Builds a runner with the default lease over this troupe's queue and
+    /// checkpoints, using `io`.
+    ///
     /// Call it again for another worker on the same stores.
-    /// Output: the runner with the default lease.
     pub fn runner(&self, io: Arc<dyn GraphIo>) -> Runner {
         Runner::new(self.queue.clone(), self.checkpoints.clone(), io)
     }

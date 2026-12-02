@@ -24,7 +24,7 @@ pub(crate) struct Head {
 /// Wraps host transport `host` as a core transport for one vendor: it
 /// sends only to URLs under `base`, plain `http` only when `plain_ok`,
 /// refuses a reported redirect and a final URL on another origin, and
-/// ends a body past `cap` bytes with `Rejected`. Output: the transport.
+/// ends a body past `cap` bytes with `Rejected`.
 pub(crate) fn wrap_transport(
     host: Arc<dyn HostTransport>,
     base: &str,
