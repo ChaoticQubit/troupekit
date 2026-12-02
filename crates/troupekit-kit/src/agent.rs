@@ -380,7 +380,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// Returns the first problem found:
+    /// Returns the first problem found, including:
     ///
     /// - [`KitError::Config`] for a bad setting: no instructions or no
     ///   model, more than 32 retries, a model alias without
@@ -393,6 +393,10 @@ impl Agent {
     ///   catalog, and [`KitError::MissingKey`] when its vendor needs an API
     ///   key that is not set.
     /// - [`KitError::Store`] when the checkpoint store cannot be opened.
+    /// - [`KitError::Route`] for a route policy that does not fit the
+    ///   agent; `KitError::Local` when an on-device model cannot be loaded
+    ///   (feature `local`); `KitError::Context` when memory or knowledge
+    ///   cannot be set up (feature `knowledge`).
     pub async fn build(self) -> Result<BuiltAgent, KitError> {
         let secrets: Vec<Secret> = self.trace_secret().into_iter().collect();
         let traced = self.trace.open(&self.name, &self.name, &secrets)?;

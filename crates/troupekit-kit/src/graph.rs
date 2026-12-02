@@ -206,7 +206,7 @@ impl Graph {
     ///
     /// # Errors
     ///
-    /// Returns the first problem found:
+    /// Returns the first problem found, including:
     ///
     /// - [`KitError::Config`] for a bad graph: no nodes or too many, a
     ///   reserved or duplicate node id, edges that do not form one chain,

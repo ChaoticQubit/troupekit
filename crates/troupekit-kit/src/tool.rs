@@ -55,12 +55,14 @@ impl<T: Tool + 'static> AsTool for T {
 /// ```
 /// use troupekit_kit::{Agent, tool};
 ///
-/// let echo = tool(
-///     "echo",
-///     "Repeats the JSON it is given.",
-///     |args: serde_json::Value| async move { args.to_string() },
-/// );
-/// let agent = Agent::new("echoer").tool(echo);
+/// #[derive(serde::Deserialize, schemars::JsonSchema)]
+/// struct AddArgs {
+///     a: i64,
+///     b: i64,
+/// }
+///
+/// let add = tool("add", "Adds a and b.", |x: AddArgs| async move { x.a + x.b });
+/// let agent = Agent::new("calc").tool(add);
 /// ```
 pub fn tool<A, F, Fut>(name: &str, description: &str, f: F) -> impl Tool + 'static + use<A, F, Fut>
 where

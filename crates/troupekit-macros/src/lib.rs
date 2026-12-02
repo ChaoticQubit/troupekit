@@ -8,7 +8,8 @@
 //! # Examples
 //!
 //! The example below needs the `troupekit` crate, so it is shown as text
-//! here; the same code compiles as the crate example of `troupekit`.
+//! here; the `course_tools` example of `troupekit` compiles the same
+//! pattern.
 //!
 //! ```text
 //! use troupekit::prelude::*;
