@@ -33,8 +33,10 @@ fn local_draft(_agent: Agent, _path: PathBuf) -> Agent {
 const DEADLINE: Duration = Duration::from_secs(180);
 
 /// How long the durable rows' graphs lease a run, in ms: short, so a
-/// second worker waits out a killed worker's lease in seconds.
-const LEASE_MS: i64 = 8_000;
+/// second worker waits out a killed worker's lease in seconds, and longer
+/// than a second worker's start, model load included, so its first resume
+/// meets the lease.
+const LEASE_MS: i64 = 20_000;
 
 /// Appends one line to the stamp file and passes the input on, so the
 /// test can count how often the first step ran across both processes.
