@@ -3008,8 +3008,8 @@ fn user_limits() -> Limits {
 }
 
 /// An io whose `writer` persona calls tool `pay` once, which reports 30
-/// micro-dollars, then answers; each model call costs 20. Records on
-/// `ledger`. Output: the io.
+/// micro-dollars, then answers; each model call costs 20. Tool `t` is free.
+/// Records on `ledger`. Output: the io.
 fn paying_io(ledger: Arc<RefusesAt>) -> SimpleGraphIo {
     use troupekit_core::message::{ContentPart, Message, Role};
     let model = Arc::new(FnModel::new("fake/m", |req| {
@@ -3046,6 +3046,11 @@ fn paying_io(ledger: Arc<RefusesAt>) -> SimpleGraphIo {
                 ..Default::default()
             };
             Ok(ToolOutput::text("paid").with_usage(spend))
+        }))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("fast"))
         }))
         .unwrap();
     let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
@@ -3146,14 +3151,14 @@ async fn a_re_run_agent_under_a_new_id_keeps_its_caps_and_usage() {
     }
 }
 
-/// An agent node whose model call the ledger refuses, then its retry and
-/// the failed run's try, ends the run Failed owing 20. A settle-only step
-/// records it and its save is lost; the step run again from the saved
-/// run takes the same op, so the 20 counts once.
+/// An agent node whose model call the ledger refuses, then its retry, ends
+/// the run Failed owing 20; the ending step leaves that debt to the next.
+/// A settle-only step records it and its save is lost; the step run again
+/// from the saved run takes the same op, so the 20 counts once.
 #[tokio::test]
 async fn a_graph_settle_whose_save_was_lost_counts_the_agent_debt_once() {
     use troupekit_core::store::UsageLedger;
-    let ledger = RefusesAt::new(&[1, 2, 3]);
+    let ledger = RefusesAt::new(&[1, 2]);
     let io = paying_io(ledger.clone());
     let store = Store::default();
     let flow = format!("max_retries = 0\n{AGENT_START}");
@@ -3177,5 +3182,104 @@ async fn a_graph_settle_whose_save_was_lost_counts_the_agent_debt_once() {
         ledger.period_total("user:1").await.unwrap(),
         20,
         "the repeated settle counted the agent's debt again"
+    );
+}
+
+/// An agent node's model call and its retry are refused, so graph step 2
+/// fails while the agent owes 20 at its saved step 1. The ending step
+/// leaves agent debt to the next step, so when its save is lost nothing is
+/// recorded, and the step run again from step 1 records the 20 once.
+#[tokio::test]
+async fn a_lost_ending_step_never_records_the_agent_debt_its_rerun_records() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = RefusesAt::new(&[1, 2]);
+    let io = paying_io(ledger.clone());
+    let store = Store::default();
+    let flow = format!("max_retries = 0\n{AGENT_START}");
+    let workflow = Workflow::parse("test/solo.toml", &flow).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), user_limits(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    let out = run.step_durable(&io, &store).await.unwrap();
+    assert!(matches!(out, GraphOutcome::Failed(_)), "{out:?}");
+    assert!(run.owes());
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        0,
+        "the ending step recorded agent debt before its save"
+    );
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        20 + 30,
+        "the refused 20 counted twice or not at all"
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user:1").await.unwrap(), 20 + 30 + 20);
+}
+
+const LOSER_RACE: &str = "name = 'race'\nstart = 'a'\n[state]\nseed = 'string?'\nb1 = 'string?'\nb2 = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'seed'\n[[nodes]]\nid = 'b1'\nkind = 'tool'\ntool = 't'\nwrites = 'b1'\n[[nodes]]\nid = 'b2'\nkind = 'tool'\ntool = 't'\nwrites = 'b2'\n[[nodes]]\nid = 'c'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'summary'\n[[nodes]]\nid = 'j'\nkind = 'join'\nmode = 'any'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b1'\n[[edges]]\nfrom = 'b1'\nto = 'b2'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b2'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// On a hold-less ledger, an any-join's losing agent `c` owes its refused
+/// 20 at its saved step 1; in graph step 3 its settle is refused again and
+/// the join closes, taking that debt. The step's save is lost. The step run
+/// again records the 20 once under `c`'s step-1 op, as the taken debt was
+/// left to the next step and not recorded under a second op.
+#[tokio::test]
+async fn an_any_join_losers_hold_less_debt_counts_once_after_a_lost_save() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = RefusesAt::new(&[1, 2]);
+    let io = paying_io(ledger.clone());
+    let store = Store::default();
+    let flow = troupekit_graph::Flow::parse("test/race.toml", LOSER_RACE).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), user_limits(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
+        store.save(run.checkpoint()).await.unwrap();
+    }
+    run.step_durable(&io, &store).await.unwrap();
+    assert!(run.owes(), "the close dropped the loser's refused 20");
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        0,
+        "the step that took the loser's debt recorded it before its save"
+    );
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    run.step_durable(&io, &store).await.unwrap();
+    for _ in 0..20 {
+        store.save(run.checkpoint()).await.unwrap();
+        if !run.owes() {
+            break;
+        }
+        run.step_durable(&io, &store).await.unwrap();
+    }
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        20 + 30,
+        "the loser's 20 counted twice or not at all"
     );
 }

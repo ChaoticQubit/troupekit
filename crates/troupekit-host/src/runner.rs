@@ -36,7 +36,7 @@ fn owed_retry_ms(tries: u32) -> i64 {
 /// ledger outage of hours is still recorded. The debt stays in the run.
 const OWED_TRIES_MAX: u32 = 295;
 
-/// The error a job fails with when `run` still owes after `tries` tries:
+/// The error a job fails with when `run` still owes after `tries` owing steps:
 /// `base`, when given, then `GraphRun::debt_text`. Output: the error text.
 fn owed_error(run: &GraphRun, tries: u32, base: Option<&str>) -> String {
     let owed = run.debt_text(tries);

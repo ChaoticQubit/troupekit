@@ -1382,9 +1382,9 @@ pub(crate) fn cap_failed(run: &GraphRun, cap: u64) -> KitError {
 /// still owes a cost the ledger refused: the next step records it first.
 /// `None` when the run goes on or owes nothing, so no call reports an
 /// ended run while its cost is outside the ledger. Fails with `Retries`
-/// once more than `max_retries` tries in a row were refused, naming the
-/// run and each key and amount it owes; the checkpoint keeps the debt for
-/// a later resume.
+/// once the run has owed for more than `max_retries` steps in a row,
+/// naming the run and each key and amount it owes; the checkpoint keeps
+/// the debt for a later resume.
 pub(crate) fn owed_retry_at(
     run: &GraphRun,
     outcome: &GraphOutcome,
@@ -1399,10 +1399,7 @@ pub(crate) fn owed_retry_at(
         return Ok(None);
     }
     let tries = run.owed_tries();
-    assert!(
-        tries > 0,
-        "an ended run that owes tried the ledger in its step"
-    );
+    assert!(tries > 0, "an ended run that owes counted its ending step");
     if tries > max_retries {
         return Err(KitError::Retries {
             run_id: run.run_id(),

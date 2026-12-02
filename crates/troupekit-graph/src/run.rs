@@ -127,8 +127,9 @@ struct ToolFailure {
 
 /// What one `step` did. `Continue`: step again now. `RetryAt`: a transient
 /// failure; step again at `at_ms`. `Waiting`, `Done` and `Failed` repeat on
-/// every further step until a resume or budget raise. A Done step may still
-/// owe, as may Waiting and Failed; keep stepping until `owes()` is false.
+/// every further step until a resume or budget raise. Any of them may still
+/// owe, and an agent node's debt always waits for the next step: keep
+/// stepping until `owes()` is false.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphOutcome {
     Continue,
@@ -550,13 +551,22 @@ impl PartialEq for OwedGuards {
 /// One debt the ledger has not taken: the ledger key, the usage, the id
 /// of the hold that covers it and the record-once op that names it. A
 /// checkpoint keeps it as `[key, usage, hold]`, the 0.5 shape, or with the
-/// op as a fourth element.
-#[derive(Debug, Clone, PartialEq)]
+/// op as a fourth element. `taken`, never saved, marks an agent debt taken
+/// during the current step, which is recorded only from the next step on.
+#[derive(Debug, Clone)]
 struct Owed {
     key: String,
     usage: Usage,
     hold: Option<u64>,
     op: Option<String>,
+    taken: bool,
+}
+
+impl PartialEq for Owed {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.key, &self.usage, &self.hold, &self.op)
+            == (&other.key, &other.usage, &other.hold, &other.op)
+    }
 }
 
 impl From<OwedEntry> for Owed {
@@ -570,6 +580,7 @@ impl From<OwedEntry> for Owed {
             usage: e.usage,
             hold: e.hold,
             op: e.op,
+            taken: false,
         }
     }
 }
@@ -604,6 +615,7 @@ impl<'de> Deserialize<'de> for Owed {
                     usage,
                     hold,
                     op: Some(op),
+                    taken: false,
                 }
             }
             Shape::Plain(key, usage, hold) => Owed {
@@ -611,6 +623,7 @@ impl<'de> Deserialize<'de> for Owed {
                 usage,
                 hold,
                 op: None,
+                taken: false,
             },
         })
     }
@@ -1026,9 +1039,10 @@ impl GraphRun {
         })
     }
 
-    /// Returns how many tries in a row to record an owed cost have failed
-    /// since the run finished; 0 once nothing is owed. A host backs off
-    /// on it. Saved in the checkpoint.
+    /// Returns how many steps in a row the finished run has owed a cost:
+    /// the step that ends it counts, though it leaves agent debt to the
+    /// next; 0 once nothing is owed. A host backs off on it. Saved in the
+    /// checkpoint.
     pub fn owed_tries(&self) -> u32 {
         self.owed_tries
     }
@@ -1041,11 +1055,11 @@ impl GraphRun {
         self.worked
     }
 
-    /// Returns true while an agent node, at any depth of child flows, or
-    /// tool node spend the run keeps, holds a cost the ledger has not
-    /// taken: a step that ends the run tries it once, and the next `step`
-    /// records it first, even on a done, failed or waiting run, so a host
-    /// keeps the job queued until it does.
+    /// True while an agent node at any depth of child flows, or tool node
+    /// spend the run keeps, holds a cost the ledger has not taken. The next
+    /// `step` records it first, even on a done, failed or waiting run, so a
+    /// host keeps the job queued; the step that ends the run tries only the
+    /// tool node spend, as 0.4.1 left agent debt to the next step.
     pub fn owes(&self) -> bool {
         let settled = self.kept_settled();
         !self.owed.is_empty()
@@ -1089,8 +1103,8 @@ impl GraphRun {
         out
     }
 
-    /// Names what this owing run still owes after `tries` tries to record
-    /// it: the run id, each key and amount from `debts`, at most
+    /// Names what this owing run still owes after `tries` owing steps in a
+    /// row: the run id, each key and amount from `debts`, at most
     /// `DEBTS_LISTED_MAX` of them, and the total, for a caller that stops
     /// retrying. Output: the text.
     pub fn debt_text(&self, tries: u32) -> String {
@@ -1108,7 +1122,7 @@ impl GraphRun {
             listed.push(format!("and {} more", debts.len() - DEBTS_LISTED_MAX));
         }
         format!(
-            "run {} still owes after {tries} tries to record it: {}; total {total} micro-USD",
+            "run {} still owes after {tries} owing steps: {}; total {total} micro-USD",
             self.run_id,
             listed.join(", ")
         )
@@ -2166,7 +2180,8 @@ impl GraphRun {
         store: Option<&dyn CheckpointStore>,
     ) -> Result<GraphOutcome, GraphError> {
         let finished = !matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
-        if finished && self.settle_owed(io).await {
+        self.clear_taken();
+        if finished && self.settle_owed(io, true).await {
             self.carry_recovered();
             self.steps += 1;
         }
@@ -2309,7 +2324,7 @@ impl GraphRun {
             GraphOutcome::Continue | GraphOutcome::RetryAt { .. }
         );
         if ended && self.owes() {
-            let _tried = self.settle_owed(io).await;
+            let _tried = self.settle_owed(io, false).await;
         } else if !ended && !self.owed.is_empty() {
             self.settle_own_owed(io).await;
         }
@@ -2340,16 +2355,15 @@ impl GraphRun {
         }
     }
 
-    /// Records what the agent nodes and kept tool node spend of a finished
-    /// run still owe, at any depth of child flows, so a resumed run that
-    /// failed or waits charges every call it made; an agent node whose kept
-    /// write for the next step already recorded it is skipped. Output: true
-    /// when a cost was owed, so the caller saves the run even when only some
-    /// keys took it; a ledger that still fails keeps the rest owed for the
-    /// next resume.
+    /// Records what the kept tool node spend and, with `agents`, the agent
+    /// nodes of a finished run still owe, at any depth of child flows; an
+    /// agent node whose kept write for the next step recorded it is skipped.
+    /// The step that ends a run passes `agents` false: its agents are not at
+    /// rest. Output: true when a cost was owed, so the caller saves the run.
     fn settle_owed<'a>(
         &'a mut self,
         io: &'a dyn GraphIo,
+        agents: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             self.take_pending_kept_owed();
@@ -2358,12 +2372,12 @@ impl GraphRun {
             let settled = self.kept_settled();
             for (branch, settled) in self.branches.iter_mut().zip(settled) {
                 match &mut branch.at {
-                    At::Agent { run, .. } if run.owes() && !settled => {
+                    At::Agent { run, .. } if agents && run.owes() && !settled => {
                         let _still_owed = run.settle_owed(io.agent()).await;
                         tried = true;
                     }
                     At::Flow { run } if run.owes() => {
-                        tried |= run.settle_owed(io).await;
+                        tried |= run.settle_owed(io, agents).await;
                     }
                     _ => {}
                 }
@@ -2395,18 +2409,25 @@ impl GraphRun {
         );
     }
 
-    /// Records this run's own `owed` list, entry by entry, with
-    /// `record_held` for an entry a hold covers, dropping each once its
-    /// key took it; agent and child branches settle on their own. Stops at
-    /// the first ledger failure and keeps the rest owed. Output: none.
+    /// Records this run's own `owed` list in order, by hold, op or plainly,
+    /// dropping each entry its key took and leaving agent debt taken in this
+    /// step owed; agent and child branches settle on their own. Stops at the
+    /// first ledger failure; the holds behind the debt end once none is left.
+    /// Output: none.
     async fn settle_own_owed(&mut self, io: &dyn GraphIo) {
+        let mut at = 0;
         while let Some(Owed {
             key,
             usage,
             hold,
             op,
-        }) = self.owed.first().cloned()
+            taken,
+        }) = self.owed.get(at).cloned()
         {
+            if taken {
+                at += 1;
+                continue;
+            }
             let ledger = io.agent().ledger();
             let recorded = match (hold, op) {
                 (Some(id), _) => ledger.record_held(&key, usage, id).await,
@@ -2416,10 +2437,32 @@ impl GraphRun {
             if recorded.is_err() {
                 return;
             }
-            self.owed.remove(0);
+            self.owed.remove(at);
         }
-        self.rooms.0.clear();
-        self.owed_guards.0.clear();
+        assert!(
+            self.owed.iter().all(|o| o.taken),
+            "only debt taken in this step is left"
+        );
+        if self.owed.is_empty() {
+            self.rooms.0.clear();
+            self.owed_guards.0.clear();
+        }
+    }
+
+    /// Clears the `taken` mark of every owed entry at any depth of child
+    /// flows, at the start of a step, once the step that took the debt is
+    /// behind its saved checkpoint, so this step may record it under the op
+    /// that checkpoint holds. Output: none.
+    fn clear_taken(&mut self) {
+        for o in &mut self.owed {
+            o.taken = false;
+        }
+        for b in &mut self.branches {
+            if let At::Flow { run } = &mut b.at {
+                run.clear_taken();
+            }
+        }
+        assert!(self.owed.iter().all(|o| !o.taken));
     }
 
     /// Removes and returns everything this run owes: its own refused tool
@@ -4362,14 +4405,20 @@ async fn mark_child(
 
 /// Removes and returns what the agent or child flow run at `at` owes, per
 /// key with its hold id, and moves the in-process holds and handed rooms
-/// behind it to `guards` and `rooms`; other branches owe nothing. Input:
-/// the branch's place, the guards and the rooms. Output: the entries.
+/// behind it to `guards` and `rooms`; other branches owe nothing. An agent's
+/// entries come marked `taken`. Input: the branch's place, the guards and
+/// the rooms. Output: the entries.
 fn take_branch_owed(at: &mut At, guards: &mut OwedGuards, rooms: &mut Vec<HeldRoom>) -> Vec<Owed> {
     match at {
         At::Agent { run, .. } => {
             let (owed, holds) = run.take_owed_entries_with_holds();
             guards.0.push(holds);
-            owed.into_iter().map(Owed::from).collect()
+            owed.into_iter()
+                .map(|e| Owed {
+                    taken: true,
+                    ..Owed::from(e)
+                })
+                .collect()
         }
         At::Flow { run } => run.take_owed(guards, rooms),
         _ => Vec::new(),
@@ -4727,6 +4776,7 @@ async fn call_tool(
                 usage,
                 hold,
                 op,
+                taken: false,
             });
         }
     }
@@ -5090,6 +5140,7 @@ mod tests {
                 usage,
                 hold: None,
                 op: Some("r:1:0@7#0".into()),
+                taken: false,
             };
             let value = serde_json::to_value(&with_op).unwrap();
             assert_eq!(serde_json::from_value::<Owed>(value).unwrap(), with_op);

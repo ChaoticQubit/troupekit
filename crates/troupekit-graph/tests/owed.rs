@@ -920,10 +920,9 @@ const ANY_LOSER: &str = "name = 'race'\nstart = 'a'\n[state]\nseed = 'string?'\n
 
 /// rev-01 GR5-1 on SQLite: an any-join closes in the step where its losing
 /// agent branch `c` paid 777 in a tool step its ledger refused. The close
-/// moves that debt into the run and the step's settle records it, but the
-/// checkpoint save is lost; the restore applies the step's kept writes and
-/// closes the join again. The 777 carries the tool call's hold id, so
-/// `record_held` counts it once.
+/// moves that debt into the run, recorded from the next step on, and the
+/// save is lost; the restore re-applies the kept writes and closes again.
+/// The 777 keeps the tool call's hold id, so `record_held` counts it once.
 #[tokio::test]
 async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
     use troupekit_core::store::CheckpointStore;
@@ -998,16 +997,17 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
         "the loser's tool spend was never refused"
     );
     let paid = ledger.period_total("user:1").await.unwrap();
+    assert!(run.owes(), "the close dropped the loser's refused spend");
     assert!(
-        paid >= 777,
-        "the close dropped the loser's refused spend: {paid}"
+        paid < 777,
+        "the step that took the loser's debt recorded it: {paid}"
     );
     let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
     run.step_durable(&io, &store).await.unwrap();
     assert_eq!(
         ledger.period_total("user:1").await.unwrap(),
         paid,
-        "the restored close counted the loser's tool spend again"
+        "the restored close recorded the loser's debt in its own step"
     );
     for _ in 0..20 {
         store.save(run.checkpoint()).await.unwrap();
@@ -1017,7 +1017,7 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
     }
     assert_eq!(
         ledger.period_total("user:1").await.unwrap(),
-        paid,
+        paid + 777,
         "only once"
     );
     assert_eq!(
