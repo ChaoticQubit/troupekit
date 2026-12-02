@@ -133,6 +133,21 @@ pub struct AgentRun {
     unrecorded: Vec<(String, Usage, Option<u64>)>,
     #[serde(skip)]
     kept: KeptHolds,
+    #[serde(skip)]
+    taken: Taken,
+}
+
+/// How many entries of the owed list saved at step `.0` this run took
+/// since, in memory only: a step cut inside its settle leaves the run at
+/// that step, and the entries left keep their index in the saved list.
+/// Two runs compare equal whatever it holds.
+#[derive(Debug, Clone, Copy, Default)]
+struct Taken(Option<(u64, usize)>);
+
+impl PartialEq for Taken {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The reservations of calls whose cost the ledger has not taken yet,
@@ -250,6 +265,7 @@ impl AgentRun {
             host_failed: false,
             unrecorded: Vec::new(),
             kept: KeptHolds::default(),
+            taken: Taken::default(),
         })
     }
 
@@ -731,9 +747,13 @@ impl AgentRun {
     async fn settle(&mut self, io: &dyn AgentIo, at: Option<u64>) -> Result<(), CoreError> {
         let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
         ids.dedup();
-        let saved = at.map(|at| (at, self.unrecorded.len()));
+        let before = match (at, self.taken.0) {
+            (Some(at), Some((step, taken))) if step == at => taken,
+            _ => 0,
+        };
+        let saved = at.map(|at| (at, before + self.unrecorded.len()));
         let turn = budget::settling(&self.kept.0).await;
-        let mut index = 0;
+        let mut index = before;
         while let Some((key, usage, hold)) = self.unrecorded.first().cloned() {
             match (hold, saved) {
                 (Some(id), _) => io.ledger().record_held(&key, usage, id).await?,
@@ -745,6 +765,9 @@ impl AgentRun {
             }
             self.unrecorded.remove(0);
             index += 1;
+            if let Some((at, _)) = saved {
+                self.taken = Taken(Some((at, index)));
+            }
         }
         assert!(self.unrecorded.is_empty());
         for reservation in std::mem::take(&mut self.kept.0) {
