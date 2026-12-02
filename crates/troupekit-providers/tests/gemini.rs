@@ -61,7 +61,7 @@ fn tool_results_need_an_earlier_call_and_take_its_latest_name() {
 fn unary_and_stream_fold_to_the_same_reply() {
     let unary = fold_all(&decode_body(Protocol::Gemini, &golden("gemini_reply.json")).unwrap());
     let (deltas, streamed) = stream_deltas(Protocol::Gemini, &golden_text("gemini_stream.sse"));
-    assert_eq!(unary, expected_reply("call_0"));
+    assert_eq!(unary, expected_reply(Protocol::Gemini, "call_0"));
     assert_eq!(streamed, unary);
     assert!(deltas.contains(&Delta::TextDelta {
         text: "Mon: run ".into()

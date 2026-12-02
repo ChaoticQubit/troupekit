@@ -128,7 +128,7 @@ async fn complete_sends_one_unary_request_and_folds_the_body() {
     assert_eq!(model.id(), "vendor/m-1");
     assert_eq!(
         model.complete(&rich_request()).await.unwrap(),
-        expected_reply("toolu_1")
+        expected_reply(Protocol::OpenAi, "toolu_1")
     );
     let sent = transport.sent();
     assert_eq!(sent.len(), 1);
@@ -152,7 +152,7 @@ async fn stream_hands_out_deltas_and_returns_the_unary_reply() {
             .stream(&rich_request(), &mut |d: &Delta| seen.push(d.clone()))
             .await
             .unwrap();
-        assert_eq!(reply, expected_reply(call_id), "{fixture}");
+        assert_eq!(reply, expected_reply(protocol, call_id), "{fixture}");
         assert_eq!(fold_all(&seen), reply, "{fixture}");
         assert_eq!(
             transport.sent()[0].header("accept"),

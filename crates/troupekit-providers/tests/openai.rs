@@ -135,7 +135,7 @@ fn rejects_parts_the_wire_cannot_carry() {
 fn unary_and_stream_fold_to_the_same_reply() {
     let unary = fold_all(&decode_body(Protocol::OpenAi, &golden("openai_reply.json")).unwrap());
     let (deltas, streamed) = stream_deltas(Protocol::OpenAi, &golden_text("openai_stream.sse"));
-    assert_eq!(unary, expected_reply("toolu_1"));
+    assert_eq!(unary, expected_reply(Protocol::OpenAi, "toolu_1"));
     assert_eq!(streamed, unary);
     assert!(deltas.contains(&Delta::TextDelta { text: "5k.".into() }));
 }
