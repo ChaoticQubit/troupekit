@@ -20,7 +20,7 @@ pub(crate) enum ParseError {
 }
 
 /// Parses one JSON text whose arrays and objects nest at most `depth_max`
-/// levels deep. Input: the text and limit. Output: the value or the error.
+/// levels deep.
 /// Never panics; recursion depth is bounded by `depth_max`.
 pub(crate) fn parse(text: &str, depth_max: usize) -> Result<Json, ParseError> {
     assert!(depth_max > 0);
@@ -241,7 +241,6 @@ impl Parser<'_> {
 /// Reports whether `text` follows the JSON number grammar:
 /// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
 /// Rust's float parser also takes `1.`, `.5`, `+1` and `01`; JSON does not.
-/// Input: the scanned number text. Output: true when it is valid JSON.
 fn json_number(text: &str) -> bool {
     fn digits(b: &[u8], mut i: usize) -> usize {
         while b.get(i).is_some_and(u8::is_ascii_digit) {

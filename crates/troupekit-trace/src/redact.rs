@@ -26,7 +26,6 @@ pub(crate) enum Clean {
 }
 
 /// What redaction needs from the scope: secrets and the content flag.
-/// Input: built by the record writer per record.
 pub(crate) struct Policy<'a> {
     pub(crate) secrets: &'a [String],
     pub(crate) content: bool,
@@ -35,7 +34,10 @@ pub(crate) struct Policy<'a> {
 /// Replaces every occurrence of every secret in `text` with `[redacted]`.
 /// Matches are found in the original text and their union is replaced,
 /// so overlapping secrets and the marker itself never leave a fragment.
-/// Input: the text and non-empty secrets. Output: the scrubbed text.
+///
+/// # Panics
+///
+/// Panics when a secret is empty.
 pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for secret in secrets {
@@ -72,7 +74,6 @@ pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
 
 /// Returns whether a field named `name` must never show a string value.
 /// ASCII case-insensitive, and `-` counts as `_`, so `X-Api-Key` matches.
-/// Input: the field name. Output: true when denied.
 pub(crate) fn is_denied(name: &str) -> bool {
     let folded: String = name
         .chars()
@@ -89,7 +90,7 @@ pub(crate) fn is_denied(name: &str) -> bool {
 }
 
 /// Cuts `text` past 16 KiB at a char boundary and appends `...[cut N bytes]`.
-/// Input: the text. Output: the text and whether it was cut.
+/// Returns the text and whether it was cut.
 pub(crate) fn cut(text: String) -> (String, bool) {
     if text.len() <= FIELD_BYTES_MAX {
         return (text, false);
@@ -101,7 +102,6 @@ pub(crate) fn cut(text: String) -> (String, bool) {
 }
 
 /// Returns a field name scrubbed and cut to 64 bytes.
-/// Input: the raw name and secrets. Output: the clean name.
 pub(crate) fn name(raw: &str, secrets: &[String]) -> String {
     let scrubbed = scrub(raw, secrets);
     let clean = cut_to(&scrubbed, NAME_BYTES_MAX).to_owned();
@@ -111,8 +111,8 @@ pub(crate) fn name(raw: &str, secrets: &[String]) -> String {
 
 /// Returns `name`, or when `taken` already holds it, the name cut to make
 /// room for a `~N` suffix that no taken name has, so the JSON object never
-/// repeats a member. Input: the clean name and the names written so far,
-/// at most `FIELDS_MAX`. Output: a unique name of at most 64 bytes.
+/// repeats a member. `taken` holds at most `FIELDS_MAX` names; the result
+/// is at most 64 bytes.
 pub(crate) fn unique_name(name: String, taken: &[String]) -> String {
     assert!(taken.len() <= FIELDS_MAX);
     if !taken.contains(&name) {
@@ -131,7 +131,7 @@ pub(crate) fn unique_name(name: String, taken: &[String]) -> String {
 
 /// Redacts one field value in the fixed order: scrub secrets, deny by
 /// field name, withhold content, then cut long strings.
-/// Input: field name, value and policy. Output: the clean value and cut flag.
+/// Returns the clean value and whether it was cut.
 pub(crate) fn value(name: &str, value: Value, policy: &Policy<'_>) -> (Clean, bool) {
     let text = match value {
         Value::Int(n) => return (Clean::Int(n), false),
@@ -156,6 +156,15 @@ pub(crate) fn value(name: &str, value: Value, policy: &Policy<'_>) -> (Clean, bo
 /// the result holds userinfo. A malformed authority, such as a password
 /// cut by `/`, `?` or `#` before its `@`, becomes `[redacted]` with the
 /// path dropped. Use it for every URL written to a trace.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_trace::url_for_trace;
+///
+/// let clean = url_for_trace("https://user:pw@host:8080/p?q=1#f");
+/// assert_eq!(clean, "https://host:8080/p");
+/// ```
 pub fn url_for_trace(url: &str) -> String {
     let mut out: String = url
         .trim_matches(|c: char| c <= ' ')
@@ -177,7 +186,7 @@ pub fn url_for_trace(url: &str) -> String {
 
 /// One reduction step of `url_for_trace` on cleaned text: drops query and
 /// fragment, skips any run of `/` or `\\` before the authority, ends it at
-/// `/` or `\\` and drops it through its last `@`. Output: the new text.
+/// `/` or `\\` and drops it through its last `@`.
 fn reduce_once(url: &str) -> String {
     let end = url.find(['?', '#']).unwrap_or(url.len());
     let url = &url[..end];
@@ -206,7 +215,7 @@ fn reduce_once(url: &str) -> String {
 /// optional port: a bracketed IPv6 literal or text without `:`, then at
 /// most one `:` and digits (empty when there is no port). `None` means a
 /// cut userinfo, such as `user:pa` from `user:pa?ss@host`.
-/// Input: the authority after its last `@`. Output: the port or `None`.
+/// Takes the authority after its last `@`.
 fn port_of(host: &str) -> Option<&str> {
     let rest = match host.strip_prefix('[') {
         Some(inner) => inner.split_once(']')?.1,
@@ -221,7 +230,7 @@ fn port_of(host: &str) -> Option<&str> {
 
 /// Splits `url` into `scheme:` and the rest when it starts with a scheme
 /// (a letter, then letters, digits, `+`, `-` or `.`) followed by `:` and
-/// a `/` or `\\`. Output: the two parts, or `None` for any other text.
+/// a `/` or `\\`; returns `None` for any other text.
 fn split_scheme(url: &str) -> Option<(&str, &str)> {
     let colon = url.find(':')?;
     let name = &url[..colon];

@@ -12,7 +12,7 @@ const RED: &str = "\u{1b}[31m";
 const YELLOW: &str = "\u{1b}[33m";
 const RESET: &str = "\u{1b}[0m";
 
-/// Settings for `render_terminal`. Defaults: 100 columns, no color, every
+/// Settings for [`render_terminal`]. Defaults: 100 columns, no color, every
 /// category, at most 2 000 rows per section. The CLI turns color on when
 /// its output is a terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,7 +36,7 @@ impl Default for TermOptions {
 }
 
 impl TermOptions {
-    /// Sets the line width, at least 37 columns.
+    /// Sets the line width; values below 37 columns count as 37.
     pub fn with_width(mut self, width: usize) -> TermOptions {
         self.width = width;
         self
@@ -54,7 +54,7 @@ impl TermOptions {
         self
     }
 
-    /// Sets the most rows per section, at least 1.
+    /// Sets the most rows per section; 0 counts as 1.
     pub fn with_max_rows(mut self, max_rows: usize) -> TermOptions {
         self.max_rows = max_rows.max(1);
         self
@@ -105,7 +105,6 @@ pub fn render_terminal(tree: &SpanTree, options: &TermOptions) -> String {
 
 /// Writes the first `max_rows` items formatted by `format`, then counts the
 /// rest without formatting them into one `... N more` line.
-/// Input: output, items, the cap and the formatter. Output: none.
 fn push_capped<T>(
     out: &mut String,
     mut items: impl Iterator<Item = T>,
@@ -193,7 +192,7 @@ fn timeline_row(tree: &SpanTree, node: &Node, depth: usize, options: &TermOption
 
 /// Returns the terminal columns `ch` takes: 0 for combining marks and
 /// zero-width characters, 2 for East Asian wide and fullwidth characters
-/// and common emoji, 1 for the rest. Input: a char. Output: 0, 1 or 2.
+/// and common emoji, 1 for the rest.
 fn char_width(ch: char) -> usize {
     match u32::from(ch) {
         0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
@@ -266,7 +265,6 @@ fn cut(text: &str) -> &str {
 
 /// Returns `text` with every control character written out: C0 and DEL
 /// as `\xNN`, C1 as `\u{NN}`, so traced text cannot move the cursor.
-/// Input: any text. Output: text with no control characters.
 pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
