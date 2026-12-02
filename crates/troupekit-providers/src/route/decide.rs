@@ -173,26 +173,26 @@ pub fn decide(
             .is_some_and(|limit| limit < needed)
     });
     let device = policy.device();
-    if let (Some(min), Some(level)) = (device.min_battery_percent(), signals.battery_percent) {
-        if level < min {
-            pass.drop_if("battery", |t| t.on_device);
-        }
+    if let (Some(min), Some(level)) = (device.min_battery_percent(), signals.battery_percent)
+        && level < min
+    {
+        pass.drop_if("battery", |t| t.on_device);
     }
-    if let (Some(max), Some(now)) = (device.max_thermal(), signals.thermal) {
-        if now > max {
-            pass.drop_if("thermal", |t| t.on_device);
-        }
+    if let (Some(max), Some(now)) = (device.max_thermal(), signals.thermal)
+        && now > max
+    {
+        pass.drop_if("thermal", |t| t.on_device);
     }
-    if let Some(cap) = policy.budget().cloud_usd_micros_per_day() {
-        if signals.cloud_spent_today_usd_micros >= cap {
-            pass.drop_if("budget", |t| !t.on_device);
-        }
+    if let Some(cap) = policy.budget().cloud_usd_micros_per_day()
+        && signals.cloud_spent_today_usd_micros >= cap
+    {
+        pass.drop_if("budget", |t| !t.on_device);
     }
-    if let Some(first) = policy.default_target() {
-        if let Some(at) = pass.kept.iter().position(|t| t.id == first) {
-            let target = pass.kept.remove(at);
-            pass.kept.insert(0, target);
-        }
+    if let Some(first) = policy.default_target()
+        && let Some(at) = pass.kept.iter().position(|t| t.id == first)
+    {
+        let target = pass.kept.remove(at);
+        pass.kept.insert(0, target);
     }
     let over_budget = pass.reasons.contains(&"budget");
     let plan = RoutePlan {

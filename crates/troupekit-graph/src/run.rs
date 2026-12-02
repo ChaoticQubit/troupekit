@@ -738,11 +738,11 @@ impl GraphRun {
     async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
         let mut tried = false;
         for branch in &mut self.branches {
-            if let At::Agent { run, .. } = &mut branch.at {
-                if run.owes() {
-                    let _still_owed = run.settle_owed(io.agent()).await;
-                    tried = true;
-                }
+            if let At::Agent { run, .. } = &mut branch.at
+                && run.owes()
+            {
+                let _still_owed = run.settle_owed(io.agent()).await;
+                tried = true;
             }
         }
         self.owed_tries = if self.owes() {

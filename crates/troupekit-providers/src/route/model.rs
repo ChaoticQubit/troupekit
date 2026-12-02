@@ -479,10 +479,10 @@ impl RoutedModel {
         if waits {
             return;
         }
-        if let Err(e) = write.await {
-            if e.is_panic() {
-                std::panic::resume_unwind(e.into_panic());
-            }
+        if let Err(e) = write.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
         }
     }
 }

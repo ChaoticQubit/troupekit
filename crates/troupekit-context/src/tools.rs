@@ -305,14 +305,14 @@ impl KnowledgeKitBuilder {
         };
         let log = self.log.ok_or_else(|| missing("a memory log"))?;
         let blobs = self.blobs.ok_or_else(|| missing("a blob store"))?;
-        if let Some(search) = &search {
-            if search.embedder.dims() != search.vectors.dims() {
-                return Err(ContextError::Invalid(format!(
-                    "embedder has {} dimensions, store has {}",
-                    search.embedder.dims(),
-                    search.vectors.dims()
-                )));
-            }
+        if let Some(search) = &search
+            && search.embedder.dims() != search.vectors.dims()
+        {
+            return Err(ContextError::Invalid(format!(
+                "embedder has {} dimensions, store has {}",
+                search.embedder.dims(),
+                search.vectors.dims()
+            )));
         }
         assert!(
             search.is_some() || !searches,

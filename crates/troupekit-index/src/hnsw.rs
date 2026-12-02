@@ -160,12 +160,11 @@ impl Hnsw {
                 pops <= self.node_count(),
                 "beam search popped more than the node count"
             );
-            if best.len() >= ef {
-                if let Some(Reverse(worst)) = best.peek() {
-                    if c < *worst {
-                        break;
-                    }
-                }
+            if best.len() >= ef
+                && let Some(Reverse(worst)) = best.peek()
+                && c < *worst
+            {
+                break;
             }
             let Some(neighbors) = self.links[c.slot as usize].get(layer) else {
                 continue;

@@ -468,10 +468,10 @@ mod tests {
             if pred(t) {
                 return Some(t.span());
             }
-            if let Tok::Group(_, inner, _) = t {
-                if let Some(s) = find(inner, pred) {
-                    return Some(s);
-                }
+            if let Tok::Group(_, inner, _) = t
+                && let Some(s) = find(inner, pred)
+            {
+                return Some(s);
             }
         }
         None

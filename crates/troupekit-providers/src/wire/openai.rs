@@ -141,14 +141,14 @@ impl StreamDecoder {
                     } else {
                         position(i)?
                     };
-                    if let Some(id) = str_at(c, "/id").filter(|id| !id.is_empty()) {
-                        if self.started.insert(index) {
-                            out.push(Delta::ToolCallStarted {
-                                index,
-                                id: id.to_owned(),
-                                name: str_at(c, "/function/name").unwrap_or_default().to_owned(),
-                            });
-                        }
+                    if let Some(id) = str_at(c, "/id").filter(|id| !id.is_empty())
+                        && self.started.insert(index)
+                    {
+                        out.push(Delta::ToolCallStarted {
+                            index,
+                            id: id.to_owned(),
+                            name: str_at(c, "/function/name").unwrap_or_default().to_owned(),
+                        });
                     }
                     let json = arguments(&c["function"]["arguments"]);
                     if !json.is_empty() {

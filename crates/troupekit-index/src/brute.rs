@@ -59,11 +59,11 @@ impl TopK {
         let r = Ranked(n);
         if self.heap.len() < self.k {
             self.heap.push(Reverse(r));
-        } else if let Some(Reverse(worst)) = self.heap.peek() {
-            if r > *worst {
-                self.heap.pop();
-                self.heap.push(Reverse(r));
-            }
+        } else if let Some(Reverse(worst)) = self.heap.peek()
+            && r > *worst
+        {
+            self.heap.pop();
+            self.heap.push(Reverse(r));
         }
         assert!(self.heap.len() <= self.k, "top-k heap exceeds k");
     }
