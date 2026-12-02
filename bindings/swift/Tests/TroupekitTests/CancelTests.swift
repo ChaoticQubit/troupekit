@@ -122,6 +122,8 @@ final class CancelTests: XCTestCase {
         task.cancel()
         assertCancelled(await task.result)
         model.release.signal()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(model.calls, 1, "the run stopped after its call in flight")
         let answer = try await agent.resume(runId: runId)
         XCTAssertEqual(answer, "back")
         XCTAssertEqual(model.calls, 2, "the call in flight is never sent again")

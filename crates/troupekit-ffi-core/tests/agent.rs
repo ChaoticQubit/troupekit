@@ -403,6 +403,12 @@ async fn cancel_token_stops_run_before_next_model_call() {
         .unwrap();
     assert_eq!(cancelled.unwrap_err().code, ErrorCode::Cancelled);
     open.send(()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "the run stopped after its call in flight"
+    );
     assert_eq!(handle.resume(run_id.clone()).await.unwrap(), "back");
     assert_eq!(
         model.calls.load(Ordering::SeqCst),
@@ -414,4 +420,26 @@ async fn cancel_token_stops_run_before_next_model_call() {
     let state: serde_json::Value = serde_json::from_str(&last.state_json).unwrap();
     assert_eq!(state["usage"]["input_tokens"], 6, "each call billed once");
     assert_eq!(state["usage"]["output_tokens"], 2, "each call billed once");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn cancel_token_stops_every_call_it_guards() {
+    let token = CancelToken::new();
+    let guarded = |token: Arc<CancelToken>| {
+        tokio::spawn(async move {
+            until_cancelled(Some(&token), std::future::pending::<Result<(), _>>()).await
+        })
+    };
+    let first = guarded(token.clone());
+    let second = guarded(token.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    token.cancel();
+    for call in [first, second] {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("a set token ends every call it guards")
+            .unwrap();
+        assert_eq!(ended.unwrap_err().code, ErrorCode::Cancelled);
+    }
 }
