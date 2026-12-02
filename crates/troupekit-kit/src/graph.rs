@@ -24,7 +24,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, JobQueue};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };
@@ -36,6 +36,9 @@ mod run_api;
 pub(crate) const MAX_NODES: usize = 64;
 const MAX_GRAPH_RETRIES: u32 = 50;
 const DEFAULT_GRAPH_RETRIES: u32 = 3;
+
+/// How long a graph's lease on a run's job lasts by default, in ms.
+const DEFAULT_LEASE_MS: i64 = 300_000;
 const RETRY_WAIT_CHUNK_MS: i64 = 300_000;
 pub(crate) const INPUT: &str = "input";
 pub(crate) const END: &str = "end";
@@ -58,6 +61,7 @@ pub struct Graph {
     pub(crate) edges: Vec<(String, String)>,
     pub(crate) parts: Vec<Part>,
     storage: Storage,
+    lease_ms: i64,
     limits: Limits,
     ledger: Option<Arc<dyn UsageLedger>>,
     max_steps: Option<u32>,
@@ -83,6 +87,7 @@ impl Graph {
             edges: Vec::new(),
             parts: Vec::new(),
             storage: Storage::memory(),
+            lease_ms: DEFAULT_LEASE_MS,
             limits: Limits::default(),
             ledger: None,
             max_steps: None,
@@ -129,6 +134,16 @@ impl Graph {
     /// Returns the builder.
     pub fn checkpoints(mut self, storage: Storage) -> Self {
         self.storage = storage;
+        self
+    }
+
+    /// Sets how long this graph's lease on a run's job lasts, in ms, on
+    /// storage with a job queue. It is renewed every third of `lease_ms`
+    /// while the graph holds the run, so a step may take longer. Defaults
+    /// to 300_000. Panics when `lease_ms` is not positive.
+    pub fn lease_ms(mut self, lease_ms: i64) -> Self {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        self.lease_ms = lease_ms;
         self
     }
 
@@ -274,7 +289,7 @@ impl Graph {
             Some(flow) => flow.workflow().clone(),
             None => self.workflow(&order, &names, &outputs)?,
         };
-        let (opened, durable_ledger, _, _) = self.storage.open().await?;
+        let (opened, durable_ledger, _, _, queue) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()
@@ -330,6 +345,8 @@ impl Graph {
                 tasks: pattern.is_some_and(|p| p.tasks),
                 trace: traced,
                 busy: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+                queue,
+                lease_ms: self.lease_ms,
             }),
         })
     }
@@ -974,6 +991,8 @@ struct Inner {
     tasks: bool,
     trace: Option<crate::trace::Traced>,
     busy: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
+    queue: Option<Arc<dyn JobQueue>>,
+    lease_ms: i64,
 }
 
 /// Holds run `run_id` as stepped or edited by one call of this graph in

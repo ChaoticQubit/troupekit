@@ -546,7 +546,7 @@ impl Agent {
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
         let this = self;
-        let (store, durable, opened_record, opened_cache) = this.storage.open().await?;
+        let (store, durable, opened_record, opened_cache, _) = this.storage.open().await?;
         let ledger = this
             .ledger
             .clone()
