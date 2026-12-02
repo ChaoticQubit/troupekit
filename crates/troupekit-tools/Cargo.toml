@@ -12,7 +12,7 @@ categories = ["web-programming::http-client"]
 rust-version.workspace = true
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.2" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
 troupekit-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
