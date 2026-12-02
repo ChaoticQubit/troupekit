@@ -442,4 +442,27 @@ mod tests {
         assert_eq!(header.application_id, 0);
         assert!(tables(&conn).is_empty());
     }
+
+    #[test]
+    fn usage_op_in_place_is_checked_without_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+        migrate(&mut conn, STEPS).unwrap();
+        make_usage_op(&mut conn, crate::SCHEMA_VERSION).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        make_usage_op(&mut conn, crate::SCHEMA_VERSION).unwrap();
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            read_header(&conn).unwrap().user_version,
+            crate::SCHEMA_VERSION
+        );
+    }
 }
