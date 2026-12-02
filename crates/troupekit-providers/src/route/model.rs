@@ -251,12 +251,13 @@ fn estimate_prompt_tokens(req: &CompletionRequest) -> u64 {
     u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
-/// Usage of one call with `req` that makes `extra` more provider calls,
-/// each resending the prompt with the previous reply (`max_tokens`) and
-/// `RESEND_NOTE_BYTES` of note, one token per note byte. Output: the
-/// summed input and output tokens, so its cost never prices fewer calls.
+/// Usage of one call with `req` that makes `extra` more provider calls:
+/// `max_input_tokens` in for the first, and for each extra one the same
+/// input plus the previous reply (`max_tokens`) and `RESEND_NOTE_BYTES` of
+/// note, one token per note byte. Output: the summed input and output
+/// tokens, so its cost never prices fewer calls or a smaller prompt.
 fn worst_usage(req: &CompletionRequest, extra: u32) -> Usage {
-    let prompt = estimate_prompt_tokens(req);
+    let prompt = req.max_input_tokens();
     let reply = u64::from(req.max_tokens);
     let note = u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
     let calls = u64::from(extra).saturating_add(1);
@@ -384,18 +385,19 @@ impl RoutedModel {
 
     /// Reads today's remote spend: the ledger total plus spend parked for
     /// today. Both are read under the ledger lock every write holds, so an
-    /// amount is counted parked or written, once. Output: the total.
-    async fn spent_today(&self) -> u64 {
+    /// amount is counted parked or written, once. Output: the total, or
+    /// `None` when the ledger read failed.
+    async fn spent_today(&self) -> Option<u64> {
         let (spent, key, _io) = self.ledger_today().await;
-        spent.saturating_add(self.unrecorded(&key).cost_usd_micros)
+        spent.map(|s| s.saturating_add(self.unrecorded(&key).cost_usd_micros))
     }
 
     /// Reads today's ledger total, after starting a write of parked spend,
     /// and keeps the ledger lock so no write moves parked spend into the
     /// ledger before the caller reads it. When the UTC day changes during
     /// the read the new day is read, so yesterday's spend never routes
-    /// today. A failed read is `u64::MAX`. Output: total, day key, lock.
-    async fn ledger_today(&self) -> (u64, String, tokio::sync::OwnedMutexGuard<()>) {
+    /// today. A failed read is `None`. Output: total, day key, lock.
+    async fn ledger_today(&self) -> (Option<u64>, String, tokio::sync::OwnedMutexGuard<()>) {
         let parked = !self
             .shared
             .unrecorded
@@ -408,12 +410,12 @@ impl RoutedModel {
         let io = Arc::clone(&self.shared.ledger_io).lock_owned().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
-        let spent = ledger.period_total(&key).await.unwrap_or(u64::MAX);
+        let spent = ledger.period_total(&key).await.ok();
         let now = self.day_key();
         if now == key {
             return (spent, key, io);
         }
-        let spent = ledger.period_total(&now).await.unwrap_or(u64::MAX);
+        let spent = ledger.period_total(&now).await.ok();
         (spent, now, io)
     }
 
@@ -530,20 +532,25 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost, the target's extra calls included.
-    /// The spend is read under the admission lock `charge` holds and the
-    /// ledger lock, and parked spend is read after the reservations are
-    /// locked: a charge parks before it releases its reservation, so a
-    /// cancelled charge is seen as one or the other.
+    /// reserves its worst-case cost: the token bound of the call and of each
+    /// of the target's extra calls, plus the fee of every hosted web search
+    /// the request allows on each of those calls. The spend is read under
+    /// the admission lock `charge` holds and the ledger lock, and parked
+    /// spend is read after the reservations are locked: a charge parks
+    /// before it releases its reservation, so a cancelled charge is seen as
+    /// one or the other.
     /// Emits `route.fallback` after a failure.
-    /// Output: the reservation to hold until the reply is charged, or `None`.
+    /// Output: the reservation to hold until the reply is charged, or the
+    /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
+    /// when in-flight reservations fill the rest, `unread_cap` when the
+    /// ledger read failed.
     async fn starts(
         &self,
         at: usize,
         b: &Bound,
         req: &CompletionRequest,
         failed: Option<&(&BoundTarget, ProviderError)>,
-    ) -> Option<Reservation<'_>> {
+    ) -> Result<Reservation<'_>, ProviderError> {
         assert!(
             at > 0 || failed.is_none(),
             "only a fallback follows a failure"
@@ -556,19 +563,34 @@ impl RoutedModel {
         ) {
             let _admit = shared.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
-            let worst = worst_usage(req, b.model.extra_calls(req));
+            let extra = b.model.extra_calls(req);
+            let worst = worst_usage(req, extra);
+            let Some(spent) = spent else {
+                return Err(unread_cap());
+            };
             let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
             let spent = spent.saturating_add(self.unrecorded(&key).cost_usd_micros);
-            if spent.saturating_add(*reserved) >= cap {
-                return None;
+            if spent >= cap {
+                return Err(over_cap());
             }
-            amount = b.price.cost_usd_micros(&worst).min(cap);
+            if spent.saturating_add(*reserved) >= cap {
+                return Err(held_cap());
+            }
+            let fees = req
+                .max_web_searches()
+                .saturating_mul(b.price.search_usd_micros)
+                .saturating_mul(u64::from(extra).saturating_add(1));
+            amount = b
+                .price
+                .cost_usd_micros(&worst)
+                .saturating_add(fees)
+                .min(cap);
             *reserved = reserved.saturating_add(amount);
         }
         if let Some((from, err)) = failed {
             trace_fallback(from, err);
         }
-        Some(Reservation { shared, amount })
+        Ok(Reservation { shared, amount })
     }
 
     fn online(&self) -> Option<bool> {
@@ -595,9 +617,10 @@ impl RoutedModel {
             _ => None,
         };
         stats.spent_read = spent.is_some();
+        let unread = spent == Some(None);
         let mut signals = Signals::default()
             .with_online(self.online())
-            .with_cloud_spent_today_usd_micros(spent.unwrap_or(0))
+            .with_cloud_spent_today_usd_micros(spent.map_or(0, |s| s.unwrap_or(u64::MAX)))
             .with_prompt_tokens(estimate_prompt_tokens(req))
             .with_max_tokens(u64::from(req.max_tokens));
         if let Some(device) = &shared.device {
@@ -619,7 +642,12 @@ impl RoutedModel {
         stats.planned(&plan, signals);
         if plan.is_empty() {
             let message = format!("no route: {}", plan.reason());
-            return Err(ProviderError::new(ProviderErrorKind::Network, message));
+            let kind = if plan.over_budget() && !unread {
+                ProviderErrorKind::BadRequest
+            } else {
+                ProviderErrorKind::Network
+            };
+            return Err(ProviderError::new(kind, message));
         }
         Ok(plan)
     }
@@ -646,13 +674,18 @@ impl RoutedModel {
         let fallback = self.shared.policy.fallback().on_error();
         let mut spent = Usage::default();
         let mut last = None;
+        let mut refused = None;
         for (at, target) in plan.targets().iter().enumerate() {
             let b = self.bound(target);
-            let Some(held) = self.starts(at, b, req, last.as_ref()).await else {
-                continue;
+            let held = match self.starts(at, b, req, last.as_ref()).await {
+                Ok(held) => held,
+                Err(refusal) => {
+                    refused = Some(refusal);
+                    continue;
+                }
             };
             let result = b.model.complete_billed(req).await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -668,7 +701,10 @@ impl RoutedModel {
                 }
             }
         }
-        let error = last.map_or_else(over_cap, |(_, err)| err);
+        let error = last
+            .map(|(_, err)| err)
+            .or(refused)
+            .expect("a planned target either ran or was refused");
         Err(FailedCall { error, usage: spent })
     }
 
@@ -682,10 +718,15 @@ impl RoutedModel {
         let fallback = self.shared.policy.fallback().on_error();
         let mut spent = Usage::default();
         let mut last = None;
+        let mut refused = None;
         for (at, target) in plan.targets().iter().enumerate() {
             let b = self.bound(target);
-            let Some(held) = self.starts(at, b, req, last.as_ref()).await else {
-                continue;
+            let held = match self.starts(at, b, req, last.as_ref()).await {
+                Ok(held) => held,
+                Err(refusal) => {
+                    refused = Some(refusal);
+                    continue;
+                }
             };
             let mut emitted = false;
             let result = b
@@ -695,7 +736,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            let result = self.settle(b, held, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -711,7 +752,10 @@ impl RoutedModel {
                 }
             }
         }
-        let error = last.map_or_else(over_cap, |(_, err)| err);
+        let error = last
+            .map(|(_, err)| err)
+            .or(refused)
+            .expect("a planned target either ran or was refused");
         Err(FailedCall { error, usage: spent })
     }
 
@@ -734,9 +778,10 @@ impl RoutedModel {
         b
     }
 
-    /// Prices a reply, or the usage a failed call reported, at the target
-    /// that served it, so the run bills that target and not the view's
-    /// highest price, then charges remote spend and tells the probes. A
+    /// Prices a reply, or a failed call to `req` (its usage plus the
+    /// search allowance of `req`), at the target that served it, so the
+    /// run bills that target and not the view's highest price, then
+    /// charges remote spend and tells the probes. A
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
     /// target is never billed below its declared price. `held` is released
@@ -744,6 +789,7 @@ impl RoutedModel {
     async fn settle(
         &self,
         b: &Bound,
+        req: &CompletionRequest,
         held: Reservation<'_>,
         result: Result<CompletionResponse, FailedCall>,
     ) -> Result<CompletionResponse, FailedCall> {
@@ -760,7 +806,7 @@ impl RoutedModel {
                     }
                 }
                 if !own {
-                    let cost = b.price.cost_usd_micros(&failed.usage);
+                    let cost = b.price.failure_cost_usd_micros(req, &failed.usage);
                     failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
                     assert!(
                         failed.usage.cost_usd_micros >= cost,
@@ -792,10 +838,33 @@ impl RoutedModel {
     }
 }
 
+/// The refusal when today's remote spend has reached the daily cloud
+/// budget. `BadRequest`, so no retry spends the run's retries on a cap
+/// that holds until the next UTC day. Output: the error.
 fn over_cap() -> ProviderError {
     ProviderError::new(
+        ProviderErrorKind::BadRequest,
+        "no route: budget, today's remote spend has reached cloud_usd_per_day",
+    )
+}
+
+/// The refusal when today's remote spend could not be read. `Network`,
+/// as before, so a run retries once the ledger answers. Output: the error.
+fn unread_cap() -> ProviderError {
+    ProviderError::new(
         ProviderErrorKind::Network,
-        "no route: budget, in-flight remote calls hold the cap",
+        "no route: budget, today's remote spend could not be read",
+    )
+}
+
+/// The refusal when only in-flight remote calls hold the rest of the
+/// daily cloud budget. Their room can come back once they are billed, so
+/// it is `RateLimited`, which a run retries, not `Network`, which would
+/// mark the network as down. Output: the error.
+fn held_cap() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::RateLimited,
+        "no route: budget, in-flight remote calls hold the rest of cloud_usd_per_day",
     )
 }
 

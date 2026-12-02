@@ -1473,3 +1473,99 @@ async fn only_a_host_kind_marks_the_graph_host_failed() {
         assert_eq!(back.host_failed(), host, "{kind:?}");
     }
 }
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// An agent node whose first judge's cost the ledger refuses and whose
+/// second judge then pauses on budget still owes that cost: the graph
+/// keeps stepping the node until the cost is recorded, and only then
+/// waits on the budget.
+#[tokio::test]
+async fn a_budget_paused_node_that_owes_is_charged_before_the_graph_waits() {
+    use troupekit_core::store::UsageLedger;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            return text_reply("ok", 10);
+        }
+        text_reply("{\"score\": 9, \"reason\": \"fine\"}", 10)
+    }));
+    let pricey = Price {
+        output_usd_micros_per_mtok: 1_000_000_000_000,
+        ..PRICE
+    };
+    let ledger = Arc::new(Downable::default());
+    let mut agent = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", model.clone(), PRICE)
+        .with_model("pricey/m", model, pricey);
+    agent.ledger = ledger.clone();
+    agent.clock = Arc::new(FixedClock::new(1_000_000));
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [persona(
+            "judged",
+            "evals = [\"judge('Short', 5)\", \"judge('Clear', 5, 'pricey/m')\"]",
+        )],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let text = "name = 'one'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'judged'\nprompt = 'One.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let limits = Limits {
+        run: Some(1_000_000),
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = GraphRun::new(wf(text), Map::new(), limits, &io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    let answered = ledger.period_total("user-1").await.unwrap();
+    assert!(answered > 0);
+    ledger.down.store(true, Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::RetryAt { .. }));
+    assert!(run.owes(), "the first judge's cost is refused");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the second judge never runs");
+    let out = run.step(&io).await;
+    assert!(
+        matches!(out, GraphOutcome::RetryAt { .. }),
+        "a node that owes is stepped again, not left waiting: {out:?}"
+    );
+    assert!(run.owes());
+    ledger.down.store(false, Ordering::SeqCst);
+    let out = run.step(&io).await;
+    assert_eq!(
+        out,
+        GraphOutcome::Waiting(PauseReason::Budget {
+            limit: "run".into()
+        })
+    );
+    assert!(!run.owes());
+    assert!(ledger.period_total("user-1").await.unwrap() > answered);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "no paid call is made again");
+}

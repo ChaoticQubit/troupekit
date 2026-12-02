@@ -9,6 +9,7 @@ pub mod build_aar;
 pub mod build_wheel;
 pub mod build_xcframework;
 pub mod changed_crates;
+pub mod code_changed;
 pub mod check_boundary;
 pub mod check_commits;
 pub mod check_dev_deps;
@@ -26,6 +27,7 @@ pub mod size_report;
 
 pub const USAGE: &str = "repository and CI commands:
   changed-crates [base]             -p flags for crates changed since base
+  code-changed <base>               true unless only docs changed since base
   check-boundary                    no reference to the host app
   check-commits <base> <head>       Conventional Commits, no tool credit
   check-dev-deps [dir]              no versioned path dev-deps
@@ -49,6 +51,7 @@ pub const USAGE: &str = "repository and CI commands:
 pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
     let result = match cmd {
         "changed-crates" => changed_crates::main(args),
+        "code-changed" => code_changed::main(args),
         "check-boundary" => check_boundary::main(args),
         "check-commits" => check_commits::main(args),
         "check-dev-deps" => check_dev_deps::main(args),

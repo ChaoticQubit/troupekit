@@ -157,7 +157,7 @@ impl Model for HostModelAdapter {
 impl HostModelAdapter {
     /// The usage of one `generate` call: the host's counts, raised for a
     /// priced model to a quarter of the request and reply bytes, rounded
-    /// up, as the budget estimate counts them.
+    /// up.
     /// Input: the request sent and the reply. Output: the usage, unpriced.
     fn usage_of(&self, request: &HostRequest, reply: &HostReply) -> Usage {
         let mut usage = Usage {

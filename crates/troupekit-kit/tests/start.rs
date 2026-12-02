@@ -518,6 +518,61 @@ async fn gated_agent(model: &Arc<FirstCallGated>) -> troupekit::BuiltAgent {
         .unwrap()
 }
 
+/// A ledger that refuses every record while `down` is set, as a SQLite
+/// ledger does when another process holds the lock past its timeout.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), CoreError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// An agent paying 10 micro-dollars a reply, recording under `user-1` in
+/// `ledger` and saving to `store`, with no retries, so a failed record
+/// ends the first call with `KitError::Retries`.
+async fn owing_agent(store: Arc<InMemCheckpoints>, ledger: Arc<Downable>) -> troupekit::BuiltAgent {
+    Agent::new("payer")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(Arc::new(FnModel::new("fake/m", |_req| {
+            text_reply("paid", 10)
+        })))
+        .price(troupekit_providers::Price {
+            input_usd_micros_per_mtok: 1_000_000,
+            ..troupekit_providers::Price::FREE
+        })
+        .limits(troupekit_agent::Limits {
+            user: Some(troupekit_agent::PeriodLimit {
+                key: "user-1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Default::default()
+        })
+        .ledger(ledger)
+        .retries(0)
+        .checkpoints(Storage::custom(store))
+        .build()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_second_resume_for_on_a_run_in_flight_is_pending() {
     let model = Arc::new(FirstCallGated::default());
@@ -613,6 +668,45 @@ async fn resume_waits_for_a_resume_for_in_flight() {
     );
 }
 
+/// Ends a run whose final reply's cost the ledger refused, past the retry
+/// cap, then brings the ledger back. Output: the agent, the run id and the
+/// ledger, with the run saved done and still owing.
+async fn run_that_owes() -> (troupekit::BuiltAgent, RunId, Arc<Downable>) {
+    let store = Arc::new(InMemCheckpoints::default());
+    let ledger = Arc::new(Downable::default());
+    let built = owing_agent(store.clone(), ledger.clone()).await;
+    let run_id = built.start("hi").await.unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = built.resume(run_id).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "{err}");
+    use troupekit_core::store::UsageLedger;
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    (built, run_id, ledger)
+}
+
+#[tokio::test]
+async fn resume_records_the_cost_a_run_still_owes_after_its_retries_ran_out() {
+    use troupekit_core::store::UsageLedger;
+    let (built, run_id, ledger) = run_that_owes().await;
+    let err = built.resume(run_id).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "an exhausted run is not stepped: {err}");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        10,
+        "the owed reply is charged"
+    );
+    let err = built.resume(run_id).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "{err}");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        10,
+        "and charged once"
+    );
+}
+
 #[tokio::test]
 async fn a_second_graph_resume_for_on_a_run_in_flight_is_pending() {
     let model = Arc::new(FirstCallGated::default());
@@ -649,4 +743,17 @@ async fn a_second_graph_resume_for_on_a_run_in_flight_is_pending() {
         Progress::Done("answered".into())
     );
     assert_eq!(model.calls(), 1);
+}
+
+#[tokio::test]
+async fn resume_for_records_the_cost_a_run_still_owes() {
+    use troupekit_core::store::UsageLedger;
+    let (built, run_id, ledger) = run_that_owes().await;
+    let err = built.resume_for(run_id, LONG).await.unwrap_err();
+    assert!(matches!(err, KitError::Retries { .. }), "an exhausted run is not stepped: {err}");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        10,
+        "the owed reply is charged"
+    );
 }
