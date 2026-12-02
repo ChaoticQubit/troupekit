@@ -51,20 +51,6 @@ async fn two_holders_settling_one_op_record_it_once() {
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }
 
-/// An entry with neither a hold nor an op, a form only an old checkpoint
-/// holds, is never recorded plainly, which could count it twice; it is
-/// named instead.
-#[tokio::test]
-async fn an_entry_without_an_op_or_hold_is_named_not_recorded() {
-    let ledger = InMemoryLedger::default();
-    let run = RunId::new();
-    let entry = OwedEntry::new("user-1", spend(), None, None);
-    let unsettled = settle_lost(run, &ledger, vec![entry.clone()]).await;
-    assert_eq!(unsettled.len(), 1);
-    assert_eq!(unsettled[0].entry, entry);
-    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
-}
-
 /// An entry the ledger still refuses is named with its key, cost, op and
 /// the ledger's error, and the text of the lost run says the rest of its
 /// spend is in the ledger, not in its cap.
@@ -114,25 +100,13 @@ impl UsageLedger for Holds {
         }
     }
 
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.inner.record_once(key, usage, op).await
+    }
+
     fn records_held_once(&self) -> bool {
         self.once
     }
-}
-
-/// A held entry on a ledger that cannot record a hold once is named, not
-/// recorded: both holders recording it would count it twice.
-#[tokio::test]
-async fn a_held_entry_on_a_ledger_without_once_holds_is_named_not_recorded() {
-    let ledger = Holds::default();
-    let run = RunId::new();
-    let entry = OwedEntry::new("user-1", spend(), Some(7), None);
-    let unsettled = settle_lost(run, &ledger, vec![entry.clone()]).await;
-    assert_eq!(unsettled.len(), 1);
-    assert_eq!(unsettled[0].entry, entry);
-    assert!(unsettled[0]
-        .reason
-        .contains("cannot record a held entry once"));
-    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
 }
 
 /// Two holders settling one held entry on a ledger that records a hold
@@ -152,21 +126,51 @@ async fn two_holders_settling_one_hold_record_it_once() {
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }
 
-/// One budget trace of a settle names the run and each op it settled,
-/// so a reader can match the records to the lost run.
+/// An entry with neither a hold nor an op, a form only an old checkpoint
+/// holds, is recorded plainly by the one holder that settles it: a run
+/// that lost its lease never drops spend.
 #[tokio::test]
-async fn a_settle_traces_the_ops_it_settled() {
+async fn a_legacy_entry_is_recorded_plainly() {
     let ledger = InMemoryLedger::default();
+    let run = RunId::new();
+    let entry = OwedEntry::new("user-1", spend(), None, None);
+    assert!(settle_lost(run, &ledger, vec![entry]).await.is_empty());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+}
+
+/// A held entry without an op on a ledger that cannot record a hold once
+/// is still recorded by its hold, once on a single holder.
+#[tokio::test]
+async fn a_held_entry_without_an_op_is_recorded_on_any_ledger() {
+    let ledger = Holds::default();
+    let run = RunId::new();
+    let entry = OwedEntry::new("user-1", spend(), Some(7), None);
+    assert!(settle_lost(run, &ledger, vec![entry]).await.is_empty());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+}
+
+/// One budget trace of a settle names the run and, for each entry, its
+/// key, cost, op or hold and how it was recorded, so a reader can match
+/// the records to the lost run.
+#[tokio::test]
+async fn a_settle_traces_each_entry_and_how_it_was_recorded() {
+    let ledger = Holds::default();
     let run = RunId::new();
     let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
     let tracer = troupekit_trace::Tracer::builder()
         .sink(sink.clone())
         .build()
         .unwrap();
-    let entries = vec![with_op("run-a@1#0"), with_op("run-a@1#1")];
+    let entries = vec![
+        with_op("run-a@1#0"),
+        with_op("run-a@1#1"),
+        OwedEntry::new("user-1", spend(), Some(7), None),
+        OwedEntry::new("user-1", spend(), None, None),
+    ];
     let unsettled = tracer.in_scope(settle_lost(run, &ledger, entries)).await;
     drop(tracer);
     assert!(unsettled.is_empty());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 4 * COST);
     let settled: Vec<serde_json::Value> = sink
         .lines()
         .iter()
@@ -175,9 +179,13 @@ async fn a_settle_traces_the_ops_it_settled() {
         .collect();
     assert_eq!(settled.len(), 1, "{settled:?}");
     assert_eq!(settled[0]["fields"]["run"], run.to_string());
-    let ops = settled[0]["fields"]["ops"].as_str().unwrap();
-    assert!(
-        ops.contains("run-a@1#0") && ops.contains("run-a@1#1"),
-        "{ops}"
-    );
+    let listed = settled[0]["fields"]["entries"].as_str().unwrap();
+    for part in [
+        "record_once user-1 700 micro-USD op run-a@1#0",
+        "record_once user-1 700 micro-USD op run-a@1#1",
+        "record_held user-1 700 micro-USD hold 7",
+        "record user-1 700 micro-USD with no op or hold",
+    ] {
+        assert!(listed.contains(part), "{part} missing from: {listed}");
+    }
 }
