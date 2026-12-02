@@ -668,3 +668,48 @@ async fn a_join_over_owing_child_flows_keeps_both_debts() {
         "each once"
     );
 }
+const SPEND_THEN_TOOL: &str = "name = 'slow_spender'\nstart = 's'\n[state]\ntopic = 'string'\nmid = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'spend'\nreads = ['topic']\nwrites = 'mid'\n[[nodes]]\nid = 'm'\nkind = 'tool'\ntool = 't'\nreads = ['mid']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'm'\n[[edges]]\nfrom = 'm'\nto = 'e'\n";
+
+/// A live child flow holding tool spend the ledger refused makes the
+/// running parent owe it, and the child records it once when the ledger
+/// is back, before the parent ends.
+#[tokio::test]
+async fn a_running_parent_owes_what_its_live_child_flow_owes() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let io = spending_io(
+        ledger.clone(),
+        model(),
+        &[
+            ("parent", parent("slow_spender")),
+            ("slow_spender", SPEND_THEN_TOOL.into()),
+        ],
+    );
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
+        .await
+        .unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut steps = 0;
+    while !run.owes() {
+        assert!(steps < 5, "the child's tool never spent");
+        assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+        steps += 1;
+    }
+    assert!(
+        matches!(run.status(), troupekit_graph::GraphStatus::Checkpointed),
+        "the parent still runs: {:?}",
+        run.status()
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}
