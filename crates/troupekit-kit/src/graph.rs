@@ -1,6 +1,6 @@
 use crate::agent::Agent;
 use crate::built::{
-    detached, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Discard, Held,
+    detached, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Discard, Held,
 };
 use crate::error::KitError;
 use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
@@ -829,9 +829,10 @@ impl Graph {
 /// nodes, and the durable store delegated members checkpoint to, so a
 /// member resumes after a restart instead of paying again. Every other
 /// call goes to the simple io unchanged.
+#[derive(Clone)]
 pub(crate) struct KitIo {
-    pub(crate) base: SimpleGraphIo,
-    flows: BTreeMap<String, Flow>,
+    pub(crate) base: Arc<SimpleGraphIo>,
+    flows: Arc<BTreeMap<String, Flow>>,
     store: Option<Arc<dyn CheckpointStore>>,
 }
 
@@ -844,7 +845,22 @@ impl KitIo {
         flows: BTreeMap<String, Flow>,
         store: Option<Arc<dyn CheckpointStore>>,
     ) -> KitIo {
-        KitIo { base, flows, store }
+        KitIo {
+            base: Arc::new(base),
+            flows: Arc::new(flows),
+            store,
+        }
+    }
+
+    /// Returns this io with its members' store behind `keeper`, the lease
+    /// of the run they step under, so a member never saves after that run
+    /// was lost. Output: the io for one held run.
+    pub(crate) fn kept(&self, keeper: Option<LeaseKeeper>) -> KitIo {
+        let store = self.store.clone().map(|store| kept_store(store, keeper));
+        KitIo {
+            store,
+            ..self.clone()
+        }
     }
 }
 

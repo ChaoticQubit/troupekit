@@ -152,7 +152,7 @@ impl BuiltAgent {
         detached(claim, move |stop| async move {
             let lessor = agent.clone();
             lessor
-                .with_lease(child.run_id(), store, move |store| async move {
+                .with_lease(child.run_id(), store, move |store, _| async move {
                     let mut run = child;
                     agent
                         .finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop)

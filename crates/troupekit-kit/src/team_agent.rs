@@ -16,7 +16,7 @@ use troupekit_agent::{
 };
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, LeaseKeeper};
 use troupekit_graph::flow::Flow;
 use troupekit_graph::patterns;
 use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, SimpleGraphIo};
@@ -523,6 +523,12 @@ fn input_state(text: &str) -> Map<String, Value> {
 }
 
 impl TeamFlow {
+    /// Returns the team's io with its members' store behind `keeper`, the
+    /// lease of the team run they step under. Output: the io for one run.
+    pub(crate) fn kept_io(&self, keeper: Option<LeaseKeeper>) -> KitIo {
+        self.io.kept(keeper)
+    }
+
     /// Starts a team run on `input`, one user text, for `finish` to run
     /// under the run's claim and lease. Output: the run and the input text,
     /// or `Config` for an input that is not one text.
@@ -544,11 +550,12 @@ impl TeamFlow {
     }
 
     /// Continues team run `run_id` from its latest checkpoint in `store`
-    /// under the stricter of its saved limits and the agent's current ones,
-    /// the limits a new team run starts with, and returns the answer. Fails when the
-    /// checkpoint is not a run of this team's flow.
+    /// on `io`, under the stricter of its saved limits and the agent's
+    /// current ones, and stops once `cancel` is set. Output: the answer,
+    /// or `Config` when the checkpoint is not a run of this team's flow.
     pub(crate) async fn resume(
         &self,
+        io: &KitIo,
         agent: &BuiltAgent,
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -568,18 +575,20 @@ impl TeamFlow {
             .unwrap_or_default();
         let input = input.to_string();
         Ok(self
-            .finish(&mut run, store, &input, cancel)
+            .finish(io, &mut run, store, &input, cancel)
             .await?
             .text()
             .to_string())
     }
 
-    /// Steps team run `run` to its end, saving each step to `store`, and
-    /// stops between member steps and during waits once `cancel` is set.
+    /// Steps team run `run` on `io` to its end, saving each step to
+    /// `store`, and stops between member steps and during waits once
+    /// `cancel` is set.
     /// A step another holder took is settled as `settle_if_lost` does.
     /// Output: the outcome, or the run's pause, failure or cancel error.
     pub(crate) async fn finish(
         &self,
+        io: &KitIo,
         run: &mut GraphRun,
         store: &dyn CheckpointStore,
         input: &str,
@@ -597,7 +606,7 @@ impl TeamFlow {
                 return cancelled();
             }
             let before = run.steps();
-            let stepped = match run.step_durable(&self.io, store).await {
+            let stepped = match run.step_durable(io, store).await {
                 Ok(outcome) if run.steps() == before => Ok(outcome),
                 Ok(outcome) => keep_run(store, run).await.map(|()| outcome),
                 Err(e) => Err(e.into()),
@@ -605,15 +614,14 @@ impl TeamFlow {
             let outcome = match stepped {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    let ledger = self.io.agent().ledger();
-                    let e = KitError::in_run(run_id, e);
+                    let ledger = io.agent().ledger();
                     return Err(settle_if_lost(run_id, ledger, run.owed_entries(), e).await);
                 }
             };
             if cancel.is_set() {
                 return cancelled();
             }
-            let clock = self.io.base.agent.clock();
+            let clock = io.base.agent.clock();
             if let Some(at_ms) = owed_retry_at(run, &outcome, workflow.max_retries, clock)? {
                 if cancel.sleep(retry_wait(at_ms, clock.now_ms())).await {
                     return cancelled();

@@ -16,7 +16,7 @@ use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::{CheckpointStore, JobQueue};
+use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper};
 use troupekit_tools::Tool;
 use troupekit_trace::Trace;
 
@@ -239,15 +239,16 @@ impl BuiltAgent {
         &self,
         run_id: RunId,
         store: Arc<dyn CheckpointStore>,
-        work: impl FnOnce(Arc<dyn CheckpointStore>) -> F,
+        work: impl FnOnce(Arc<dyn CheckpointStore>, Option<LeaseKeeper>) -> F,
     ) -> Result<T, KitError>
     where
         F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
         T: Send + 'static,
     {
         let held = self.lease(run_id).await?;
-        let store = kept_store(store, held.as_ref().map(Held::keeper));
-        leased(run_id, held, work(store)).await
+        let keeper = held.as_ref().map(Held::keeper);
+        let store = kept_store(store, keeper.clone());
+        leased(run_id, held, work(store, keeper)).await
     }
 
     /// Leases run `run_id` as `with_lease` does. Output: the lease, `None`
@@ -357,10 +358,12 @@ impl BuiltAgent {
             return detached(claim, move |stop| async move {
                 let lessor = agent.clone();
                 lessor
-                    .with_lease(run.run_id(), store, move |store| async move {
+                    .with_lease(run.run_id(), store, move |store, keeper| async move {
                         let team = agent.inner.team.as_ref().expect("a team agent");
                         let mut run = run;
-                        team.finish(&mut run, store.as_ref(), &text, &stop).await
+                        let io = team.kept_io(keeper);
+                        team.finish(&io, &mut run, store.as_ref(), &text, &stop)
+                            .await
                     })
                     .await
             })
@@ -379,7 +382,7 @@ impl BuiltAgent {
         detached(claim, move |stop| async move {
             let lessor = agent.clone();
             lessor
-                .with_lease(run.run_id(), store, move |store| async move {
+                .with_lease(run.run_id(), store, move |store, _| async move {
                     let mut run = run;
                     agent
                         .finish(agent.inner.io.as_ref(), &mut run, store.as_ref(), &stop)
@@ -420,8 +423,10 @@ impl BuiltAgent {
         detached(claim, move |stop| async move {
             let lessor = agent.clone();
             lessor
-                .with_lease(run_id, store, move |store| async move {
-                    agent.resume_held(run_id, store.as_ref(), &stop).await
+                .with_lease(run_id, store, move |store, keeper| async move {
+                    agent
+                        .resume_held(run_id, store.as_ref(), keeper, &stop)
+                        .await
                 })
                 .await
         })
@@ -436,11 +441,13 @@ impl BuiltAgent {
         &self,
         run_id: RunId,
         store: &dyn CheckpointStore,
+        keeper: Option<LeaseKeeper>,
         cancel: &Cancel,
     ) -> Result<String, KitError> {
         let name = self.inner.persona.name.as_str();
         if let Some(team) = &self.inner.team {
-            return team.resume(self, store, run_id, cancel).await;
+            let io = team.kept_io(keeper);
+            return team.resume(&io, self, store, run_id, cancel).await;
         }
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(

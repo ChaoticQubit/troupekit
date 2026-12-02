@@ -319,9 +319,10 @@ fn lost_conflict(e: KitError) -> Result<CoreError, KitError> {
     }
 }
 
-/// A checkpoint store whose saves first renew the run's lease, so a step
-/// is never saved after another holder took the run. Branch writes and
-/// reads pass through: a finished branch stays kept for the next holder.
+/// A checkpoint store whose saves, prunes and branch-write drops first
+/// renew the run's lease, so a holder that lost the run never saves a step
+/// or deletes data the next holder reads. Branch writes and reads pass
+/// through: a finished branch stays kept for the next holder.
 pub(crate) struct LeasedStore {
     inner: Arc<dyn CheckpointStore>,
     keeper: LeaseKeeper,
@@ -362,6 +363,7 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
+        self.keeper.check().await?;
         self.inner.prune(run_id, keep_last).await
     }
 
@@ -379,6 +381,7 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.keeper.check().await?;
         self.inner.drop_branch_writes(run_id, below).await
     }
 
@@ -662,7 +665,7 @@ impl BuiltAgent {
             let _claim = claim;
             let lessor = agent.clone();
             lessor
-                .with_lease(run_id, store, move |store| async move {
+                .with_lease(run_id, store, move |store, _| async move {
                     agent.finish(&io, &mut run, store.as_ref(), &stop).await
                 })
                 .await
