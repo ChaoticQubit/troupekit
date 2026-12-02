@@ -1,0 +1,321 @@
+use async_trait::async_trait;
+use serde_json::{json, Map};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use troupekit_agent::{InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo};
+use troupekit_core::error::CoreError;
+use troupekit_core::event::{PauseReason, Usage};
+use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::store::UsageLedger;
+use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::{GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
+use troupekit_providers::{CompletionResponse, Price, StopReason};
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const PRICE: Price = Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None, cache_write_usd_micros_per_mtok: None,
+};
+
+const TOOL_FLOW: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+const AGENT_FLOW: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+/// A ledger whose records number `fail_at` to `fail_last`, counted from
+/// 1, fail with a store error; every other record reaches the in-memory
+/// totals.
+struct FailsOnce {
+    inner: InMemoryLedger,
+    fail_at: usize,
+    fail_last: usize,
+    seen: AtomicUsize,
+}
+
+impl FailsOnce {
+    fn new(fail_at: usize) -> Arc<FailsOnce> {
+        FailsOnce::span(fail_at, fail_at)
+    }
+
+    fn span(fail_at: usize, fail_last: usize) -> Arc<FailsOnce> {
+        assert!(fail_at <= fail_last);
+        Arc::new(FailsOnce {
+            inner: InMemoryLedger::default(),
+            fail_at,
+            fail_last,
+            seen: AtomicUsize::new(0),
+        })
+    }
+
+    fn cost(&self, key: &str) -> u64 {
+        self.inner.usage(key).cost_usd_micros
+    }
+}
+
+#[async_trait]
+impl UsageLedger for FailsOnce {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        if (self.fail_at..=self.fail_last).contains(&n) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A model that asks for tool `t` until a tool result is in the request,
+/// then answers, so an agent branch stays in flight between its calls.
+fn calls_then_answers() -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("done", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message {
+                role: Role::Assistant,
+                parts: vec![ContentPart::ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    arguments: json!({}),
+                }],
+            },
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd_micros: 0,
+                ..Default::default()
+            },
+            stop: StopReason::ToolUse,
+        })
+    }))
+}
+
+fn io(
+    model: Arc<FnModel>,
+    tools: ToolRegistry,
+    ledger: Arc<dyn UsageLedger>,
+    writer: &str,
+) -> SimpleGraphIo {
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let text = format!(
+        "name = 'writer'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\n\
+         instructions = 'Do it.'\nmodel = 'fake/m'\n{writer}"
+    );
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), text)],
+    ))]);
+    SimpleGraphIo::new(Arc::new(agent), personas)
+}
+
+fn period(key: &str) -> Option<PeriodLimit> {
+    Some(PeriodLimit {
+        key: key.into(),
+        max_usd_micros: 1_000_000,
+    })
+}
+
+async fn drive(run: &mut GraphRun, io: &SimpleGraphIo) -> GraphOutcome {
+    for _ in 0..100 {
+        let out = run.step(io).await;
+        if out != GraphOutcome::Continue {
+            return out;
+        }
+    }
+    panic!("the run did not stop in 100 steps");
+}
+
+async fn first_call(run: &mut GraphRun, io: &SimpleGraphIo, model: &FnModel) {
+    for _ in 0..10 {
+        assert_eq!(run.step(io).await, GraphOutcome::Continue);
+        if model.calls() == 1 {
+            return;
+        }
+    }
+    panic!("the agent never made its first call");
+}
+
+/// A tool's spend the ledger refuses is owed, and the step that ends the
+/// run `Done` records it before it returns, so a host that completes a
+/// done job leaves nothing outside the ledger.
+#[tokio::test]
+async fn tool_node_spend_the_ledger_refuses_is_recorded_before_the_run_ends() {
+    let ledger = FailsOnce::new(1);
+    let mut tools = ToolRegistry::new();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(
+        matches!(out, GraphOutcome::Done(_)),
+        "a ledger failure failed a tool that ran and paid: {out:?}"
+    );
+    assert!(!run.owes(), "the ending step records the refused spend");
+    assert_eq!(ledger.cost("goal:1"), 700);
+    run.step(&io).await;
+    assert_eq!(
+        ledger.cost("goal:1"),
+        700,
+        "the owed spend is recorded once"
+    );
+}
+
+const THREE_TOOLS: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'u'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 'u'\nwrites = 'z'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'c'\n[[edges]]\nfrom = 'c'\nto = 'e'\n";
+
+/// A running graph retries its owed tool spend at the end of each step,
+/// not only once it ends: refused at step 1 and on step 1's retry, the
+/// spend is recorded by the time step 2 returns, and the end of the run
+/// records nothing more.
+#[tokio::test]
+async fn owed_tool_spend_is_retried_at_the_next_step_of_a_running_graph() {
+    let ledger = FailsOnce::span(1, 2);
+    let mut tools = ToolRegistry::new();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("u", |_, _| async {
+            Ok(ToolOutput::text("free"))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", THREE_TOOLS).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(run.owes(), "step 1's spend is refused");
+    assert_eq!(ledger.cost("goal:1"), 0);
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(!run.owes(), "step 2 retried the owed spend");
+    assert_eq!(ledger.cost("goal:1"), 700);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(ledger.cost("goal:1"), 700, "recorded once");
+}
+#[tokio::test]
+async fn raise_budget_with_a_new_key_moves_a_running_agent_branch_to_it() {
+    let ledger = Arc::new(InMemoryLedger::default());
+    let model = calls_then_answers();
+    let io = io(model.clone(), ToolRegistry::new(), ledger.clone(), "");
+    let day = |key: &str| Limits {
+        scope: period(key),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", AGENT_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), day("day:1"), &io)
+        .await
+        .unwrap();
+    first_call(&mut run, &io, &model).await;
+    let before = ledger.usage("day:1").cost_usd_micros;
+    assert!(before > 0);
+    run.raise_budget(day("day:2")).unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.usage("day:1").cost_usd_micros,
+        before,
+        "spend after the raise stayed on the old key"
+    );
+    assert_eq!(
+        ledger.usage("day:2").cost_usd_micros,
+        run.usage().cost_usd_micros - before
+    );
+}
+
+#[tokio::test]
+async fn a_restored_agent_branch_takes_the_personas_current_caps() {
+    let ledger: Arc<dyn UsageLedger> = Arc::new(InMemoryLedger::default());
+    let model = calls_then_answers();
+    let before = io(model.clone(), ToolRegistry::new(), ledger.clone(), "");
+    let flow = Workflow::parse("test/wf.toml", AGENT_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), Limits::default(), &before)
+        .await
+        .unwrap();
+    first_call(&mut run, &before, &model).await;
+    let cp = run.checkpoint();
+    let lowered = io(
+        model.clone(),
+        ToolRegistry::new(),
+        ledger,
+        "[budget]\nrun_usd = 0.00001",
+    );
+    let mut restored = GraphRun::from_checkpoint(&cp).unwrap();
+    let out = drive(&mut restored, &lowered).await;
+    assert_eq!(
+        out,
+        GraphOutcome::Waiting(PauseReason::Budget {
+            limit: "run".into()
+        }),
+        "the branch kept the persona caps saved before the budget was lowered"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
+#[tokio::test]
+async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
+    let ledger = Arc::new(InMemoryLedger::default());
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok")
+                .with_usage(spend)
+                .with_recorded_keys(vec!["goal:1".into()])
+                .with_owed(vec![("goal:1".into(), owed)]))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.usage("goal:1").cost_usd_micros,
+        300,
+        "the tool recorded the rest itself"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}

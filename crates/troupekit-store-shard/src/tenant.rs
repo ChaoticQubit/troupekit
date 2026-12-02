@@ -12,8 +12,8 @@ use troupekit_core::store::{
 /// through it is assigned to the tenant at its first write, so runs the
 /// engines start, fork or derive while using this view (delegate member
 /// runs, forks, kit and runner starts) land on the tenant's shard without
-/// naming a tenant. A run of another tenant is refused, even on the same
-/// shard. Log names and blob paths are kept under `tenant:<id>:`. Use it
+/// naming a tenant. A run of another tenant reads as empty and refuses
+/// writes, even on the same shard. Log names and blob paths are kept under `tenant:<id>:`. Use it
 /// for every slot where a tenant's runs start, fork or run inline. Its
 /// job queue enqueues and settles this tenant's jobs but refuses
 /// `claim_due`: workers serve every tenant, so they work the queue on the
@@ -55,26 +55,42 @@ impl TenantView {
         &self.tenant
     }
 
-    /// Checks that run `run_id` is not another tenant's. Output: whether
-    /// it is already this tenant's, or `CoreError::Store`. Reads of a run
-    /// with no tenant yet see an empty run: its data, if any, lives
-    /// outside this tenant.
+    /// The tenant row of run `run_id` as this tenant sees it: `None` for a
+    /// run with no tenant, `Some(true)` for its own, `Some(false)` for
+    /// another tenant's. Output: that, or the store's error.
+    async fn tenancy(&self, run_id: RunId) -> Result<Option<bool>, CoreError> {
+        Ok(self
+            .store
+            .tenant_of(run_id)
+            .await?
+            .map(|t| t == self.tenant))
+    }
+
+    /// Whether run `run_id` is this tenant's. Reads of any other run see
+    /// an empty run, so they neither confirm that another tenant's run
+    /// exists nor name its tenant. Output: the answer, or the store's error.
     async fn owned(&self, run_id: RunId) -> Result<bool, CoreError> {
-        match self.store.tenant_of(run_id).await? {
-            None => Ok(false),
-            Some(t) if t == self.tenant => Ok(true),
-            Some(other) => Err(CoreError::Store(format!(
-                "run {run_id} belongs to tenant `{other}`, not `{}`",
-                self.tenant
-            ))),
-        }
+        Ok(self.tenancy(run_id).await? == Some(true))
+    }
+
+    /// The error for a write to run `run_id`, which is not this tenant's.
+    /// It names only this tenant.
+    fn foreign(&self, run_id: RunId) -> CoreError {
+        CoreError::Store(format!(
+            "run {run_id} is not a run of tenant `{}`",
+            self.tenant
+        ))
     }
 
     /// Assigns run `run_id` to this tenant unless it already is, then
-    /// checks the routing agrees. Called before every write.
+    /// checks the routing agrees. Called before every write. Output: `Ok`,
+    /// or `CoreError::Store` for another tenant's run or a run `assign`
+    /// refuses.
     async fn claim(&self, run_id: RunId) -> Result<(), CoreError> {
-        if !self.owned(run_id).await? {
-            self.store.assign(run_id, &self.tenant).await?;
+        match self.tenancy(run_id).await? {
+            Some(true) => {}
+            Some(false) => return Err(self.foreign(run_id)),
+            None => self.store.assign(run_id, &self.tenant).await?,
         }
         assert_eq!(self.store.tenant_index(&self.tenant)?, self.index);
         Ok(())
@@ -86,10 +102,7 @@ impl TenantView {
         if self.owned(run_id).await? {
             Ok(())
         } else {
-            Err(CoreError::Store(format!(
-                "run {run_id} is not a run of tenant `{}`",
-                self.tenant
-            )))
+            Err(self.foreign(run_id))
         }
     }
 
@@ -244,6 +257,11 @@ impl JobQueue for TenantView {
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
         self.own(lease.run_id).await?;
         self.store.fail(lease, error).await
+    }
+
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.own(lease.run_id).await?;
+        self.store.retry(lease, due_ms).await
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {

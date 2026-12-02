@@ -690,6 +690,93 @@ async fn holds_never_pass_the_cap_across_hosts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_against_a_live_hold_counts_once() {
+    let Some(url) = url("a_record_against_a_live_hold_counts_once") else {
+        return;
+    };
+    let stores = hosts(&url, 2, None).await;
+    let Hold::Held(id) = stores[0]
+        .hold(&[("goal", 1_000), ("user", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    stores[0].record_held("goal", cost(40), id).await.unwrap();
+    assert_eq!(stores[1].period_total("goal").await.unwrap(), 40);
+    assert_eq!(
+        stores[1].held("goal").await.unwrap(),
+        0,
+        "the record ends the key's hold"
+    );
+    assert_eq!(
+        stores[1].held("user").await.unwrap(),
+        100,
+        "the other key is still held"
+    );
+    stores[1].record_held("goal", cost(40), id).await.unwrap();
+    assert_eq!(
+        stores[0].period_total("goal").await.unwrap(),
+        40,
+        "a repeated record after a cancelled settle counts once, on any host"
+    );
+    stores[1].record_held("user", cost(40), id).await.unwrap();
+    assert_eq!(stores[0].period_total("user").await.unwrap(), 40);
+    stores[0].release(id).await.unwrap();
+    stores[0].record_held("goal", cost(40), id).await.unwrap();
+    assert_eq!(
+        stores[1].period_total("goal").await.unwrap(),
+        80,
+        "a hold that is gone records as record does, never dropping a cost"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_retried_after_its_hold_expired_counts_once() {
+    let Some(url) = url("a_record_retried_after_its_hold_expired_counts_once") else {
+        return;
+    };
+    let clock = Arc::new(FixedClock::new(1_000));
+    let schema = fresh_schema();
+    let store = builder(&url, &schema)
+        .clock(clock.clone())
+        .hold_ms(60_000)
+        .open()
+        .await
+        .unwrap();
+    let Hold::Held(id) = store
+        .hold(&[("goal", 1_000), ("user", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    store.record_held("goal", cost(40), id).await.unwrap();
+    clock.advance(60_001);
+    assert_eq!(
+        store.held("user").await.unwrap(),
+        0,
+        "an expired hold holds nothing"
+    );
+    assert!(matches!(
+        store.hold(&[("other", 1_000)], 1).await.unwrap(),
+        Hold::Held(_)
+    ));
+    store.record_held("goal", cost(40), id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal").await.unwrap(),
+        40,
+        "a settle retried after its hold expired and another admission swept counts once"
+    );
+    store.record_held("user", cost(40), id).await.unwrap();
+    assert_eq!(
+        store.period_total("user").await.unwrap(),
+        40,
+        "a key the expired hold still names records once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ledger_trait_holds_in_the_database_for_every_host() {
     let Some(url) = url("the_ledger_trait_holds_in_the_database_for_every_host") else {
         return;
@@ -997,4 +1084,144 @@ async fn keyword_search_ranks_by_the_fts5_bm25_formula() {
         .unwrap_err()
         .to_string()
         .contains("NUL"));
+}
+
+/// A paid model that takes 500 ms to answer, so every host's admission
+/// happens while the first admitted call is still in flight.
+#[derive(Default)]
+struct Slow(std::sync::atomic::AtomicUsize, &'static str);
+
+#[async_trait::async_trait]
+impl troupekit_providers::model::Model for Slow {
+    fn id(&self) -> &str {
+        self.1
+    }
+
+    async fn complete(
+        &self,
+        _: &troupekit_providers::request::CompletionRequest,
+    ) -> Result<
+        troupekit_providers::request::CompletionResponse,
+        troupekit_core::error::ProviderError,
+    > {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        Ok(troupekit_providers::request::CompletionResponse {
+            message: Message::text(Role::Assistant, "paid"),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd_micros: 0,
+                ..Default::default()
+            },
+            stop: troupekit_providers::request::StopReason::EndTurn,
+        })
+    }
+
+    async fn stream(
+        &self,
+        req: &troupekit_providers::request::CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d troupekit_providers::request::Delta) + Send),
+    ) -> Result<
+        troupekit_providers::request::CompletionResponse,
+        troupekit_core::error::ProviderError,
+    > {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_runs_on_two_pools_never_pass_the_user_cap_together() {
+    let Some(url) = url("agent_runs_on_two_pools_never_pass_the_user_cap_together") else {
+        return;
+    };
+    let stores = hosts(&url, 2, None).await;
+    let model = Arc::new(Slow(Default::default(), "fake/m"));
+    let mut agents = Vec::new();
+    for store in &stores {
+        let agent = troupekit_kit::Agent::new("payer")
+            .instructions("Answer.")
+            .model("fake/m")
+            .model_client(model.clone())
+            .price(troupekit_providers::catalog::Price {
+                output_usd_micros_per_mtok: 1_000_000,
+                ..troupekit_providers::catalog::Price::FREE
+            })
+            .max_tokens(1_000)
+            .limits(troupekit_agent::Limits {
+                user: Some(troupekit_agent::PeriodLimit {
+                    key: "user-1".into(),
+                    max_usd_micros: 1_500,
+                }),
+                ..Default::default()
+            })
+            .ledger(Arc::new(store.clone()))
+            .retries(0)
+            .build()
+            .await
+            .unwrap();
+        agents.push(agent);
+    }
+    let (a, b) = tokio::join!(agents[0].run_with("Pay"), agents[1].run_with("Pay"));
+    assert_eq!(
+        model.0.load(Ordering::SeqCst),
+        1,
+        "a 1000 worst case fits a 1500 cap once; the other pool sees the hold: {:?} {:?}",
+        a.as_ref().err(),
+        b.as_ref().err()
+    );
+    assert!(stores[0].period_total("user-1").await.unwrap() <= 1_500);
+    assert_eq!(
+        stores[1].held_total("user-1").await.unwrap(),
+        0,
+        "the settled hold is gone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routes_on_two_pools_never_pass_the_daily_cloud_cap_together() {
+    let Some(url) = url("routes_on_two_pools_never_pass_the_daily_cloud_cap_together") else {
+        return;
+    };
+    let stores = hosts(&url, 2, None).await;
+    let policy = troupekit_providers::route::RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\norder = [\"local\", \"cloud\"]\n\
+         [[target]]\nid = \"local\"\ntiers = [\"small\"]\n\
+         [[target]]\nid = \"cloud\"\ntiers = [\"large\"]\n\
+         [budget]\ncloud_usd_per_day = 1.0\n",
+    )
+    .unwrap();
+    let cloud = Arc::new(Slow(Default::default(), "cloud"));
+    let local = Arc::new(Slow(Default::default(), "local"));
+    let costly = troupekit_providers::catalog::Price {
+        output_usd_micros_per_mtok: 100_000_000_000,
+        ..troupekit_providers::catalog::Price::FREE
+    };
+    let routes: Vec<_> = stores
+        .iter()
+        .map(|store| {
+            troupekit_providers::route::RoutedModel::builder(policy.clone())
+                .on_device(
+                    "local",
+                    local.clone(),
+                    troupekit_providers::catalog::Price::FREE,
+                )
+                .remote("cloud", cloud.clone(), costly)
+                .ledger(Arc::new(store.clone()))
+                .build()
+                .unwrap()
+        })
+        .collect();
+    use troupekit_providers::model::Model;
+    let request = troupekit_providers::request::CompletionRequest::user("hi", 16);
+    let (a, b) = tokio::join!(routes[0].complete(&request), routes[1].complete(&request));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        cloud.0.load(Ordering::SeqCst),
+        1,
+        "the worst case of one call fills the cap; the other pool sees its hold"
+    );
+    assert_eq!(local.0.load(Ordering::SeqCst), 1);
 }

@@ -317,6 +317,11 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError>;
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError>;
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
+    /// Ends `lease` as `reschedule` does but keeps the job's attempt count,
+    /// so the next claim's `attempts` counts this try too: a host retrying
+    /// paid work that could not be saved bounds it across workers and
+    /// restarts. Returns `Conflict` for a stale or ended lease.
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
     /// Leases the job of `run_id` now for `lease_ms`, due or not, so a
     /// change made between steps holds the run as a worker does. Returns
     /// the lease and the state it replaced (`None` for a run never
@@ -377,11 +382,26 @@ pub trait UsageLedger: Send + Sync {
         Ok(0)
     }
 
-    /// Ends the hold `id` that `hold` or `hold_debt` returned. An unknown
-    /// or expired id is a no-op. Default: a no-op.
+    /// Ends the hold `id` that `hold` or `hold_debt` returned, so it no
+    /// longer counts against any cap. A ledger that implements
+    /// `record_held` keeps what the hold already recorded, so a later
+    /// `record_held` for a key the hold recorded still does nothing. An
+    /// unknown or expired id is a no-op. Default: a no-op.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
+    }
+
+    /// Records `usage` under `key` for the call hold `hold` covers, at
+    /// most once: in one write it adds the usage and ends the hold on
+    /// `key`, and does nothing when the hold, live, expired or released,
+    /// no longer holds `key`, so a record repeated after a cancelled
+    /// settle or a restored checkpoint never counts twice. A hold the
+    /// ledger no longer knows records as `record` does.
+    /// Default: `record`, for a ledger that keeps no holds.
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let _ = hold;
+        self.record(key, usage).await
     }
 
     /// Holds `amount`, above zero, once under each distinct key with no

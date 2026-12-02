@@ -192,7 +192,7 @@ pub struct AgentRun {
     #[serde(skip)]
     record_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unrecorded: Vec<(String, Usage)>,
+    unrecorded: Vec<(String, Usage, Option<u64>)>,
     #[serde(skip)]
     kept: KeptHolds,
     #[serde(skip)]
@@ -444,8 +444,11 @@ impl AgentRun {
     /// Forks the run saved in `cp`, keeps its first `index` messages, adds
     /// the user message `input` and leaves the fork ready for a model call.
     /// The cut follows a user or tool message with every earlier tool call
-    /// answered, so it never splits a tool exchange. Returns the fork, or
-    /// `Setup` for a bad cut or input and `Checkpoint` for a bad checkpoint.
+    /// answered, so it never splits a tool exchange. The fork's turn count is
+    /// the assistant turns kept, its retries and host failure are cleared,
+    /// and its usage stays the source's, so spend caps count the whole
+    /// history. Returns the fork, or `Setup` for a bad cut or input and
+    /// `Checkpoint` for a bad checkpoint.
     pub fn fork_at_message(
         cp: &Checkpoint,
         index: usize,
@@ -483,6 +486,11 @@ impl AgentRun {
         child.messages.extend(input);
         child.state = RunState::CallModel;
         child.repaired = false;
+        let turns = child.messages.iter().filter(|m| m.role == Role::Assistant).count();
+        child.model_calls = u32::try_from(turns).unwrap_or(u32::MAX).min(source.model_calls);
+        child.retries = 0;
+        child.retry_at_ms = None;
+        child.host_failed = false;
         assert!(child.messages.len() >= index, "the fork keeps the cut");
         assert!(
             child.messages.len() <= index + 1,
@@ -588,15 +596,71 @@ impl AgentRun {
         self.settle(io).await
     }
 
-    /// Returns the period keys this run still owes a recorded cost under,
-    /// without repeats. A member run reports only its other keys as
-    /// recorded, so its caller records these itself.
-    pub(crate) fn owed_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.unrecorded.iter().map(|(k, _)| k.clone()).collect();
-        keys.sort();
-        keys.dedup();
-        assert_eq!(keys.is_empty(), !self.owes());
-        keys
+    /// Removes and returns everything this run owes, per key with the id
+    /// of the hold that covers it, for a caller that drops the run and
+    /// takes the debt over, such as a graph leaving a node. The run then
+    /// owes nothing. Output: the entries in the order owed.
+    pub fn take_owed(&mut self) -> Vec<(String, Usage, Option<u64>)> {
+        let taken = std::mem::take(&mut self.unrecorded);
+        assert!(!self.owes());
+        taken
+    }
+
+    /// Removes and returns what this run owes under `keys`, per key, for
+    /// a caller that takes the debt over, such as the caller of a member
+    /// run on its ledger. Entries under other keys stay owed here. Taking
+    /// any moves the run to its next step, so the caller saves it as such.
+    /// Output: the entries taken with their hold ids, in the order owed.
+    pub(crate) fn hand_over_owed(&mut self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
+        let before = self.unrecorded.len();
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
+            .into_iter()
+            .partition(|(k, _, _)| keys.contains(k));
+        self.unrecorded = kept;
+        assert_eq!(taken.len() + self.unrecorded.len(), before);
+        if !taken.is_empty() {
+            self.steps += 1;
+        }
+        taken
+    }
+
+    /// Puts back entries `hand_over_owed` took, hold ids included, when the
+    /// caller could not take them over, such as when the member checkpoint
+    /// failed to save. Input: the entries. Output: none.
+    pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>) {
+        self.unrecorded.splice(0..0, owed);
+    }
+
+    /// Releases the holds the debt in `handed` was held under once this run
+    /// no longer needs them: each store hold `handed` names that no entry
+    /// still owed here names, kept or known only by id, as a restored run
+    /// knows it, and every kept hold once nothing is owed. A hold an owed
+    /// entry still names stays, so its `record_held` counts once.
+    pub(crate) async fn release_if_settled(&mut self, io: &dyn AgentIo, handed: &[(String, Usage, Option<u64>)]) {
+        let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|id| self.unrecorded.iter().all(|(_, _, h)| *h != Some(*id)));
+        for id in ids {
+            let at = self.kept.0.iter().position(|r| r.stored() == Some(id));
+            if let Some(at) = at {
+                release(io, self.kept.0.remove(at)).await;
+                continue;
+            }
+            if let Err(e) = io.ledger().release(id).await {
+                trace!(
+                    Trace::Budget,
+                    "budget.release",
+                    ok = false,
+                    error = content(e.to_string()),
+                );
+            }
+        }
+        if !self.owes() {
+            let settled = self.settle(io).await;
+            assert!(settled.is_ok(), "settling nothing records nothing");
+            assert!(self.kept.0.is_empty(), "a settled run keeps no hold");
+        }
     }
 
     /// Returns the run's id.
@@ -1049,7 +1113,7 @@ impl AgentRun {
             Ok(Ok(reservation)) => reservation,
         };
         let result = self
-            .call_admitted(io, handle, req, stream, used, local, started_ms)
+            .call_admitted(io, handle, req, stream, used, local, started_ms, reservation.stored())
             .await;
         self.end_hold(io, reservation).await;
         result
@@ -1069,23 +1133,43 @@ impl AgentRun {
     /// Records the cost the ledger has not taken yet, key by key, dropping
     /// each entry once its key took it, so a key already charged is never
     /// charged again. When nothing is left, releases the holds kept for
-    /// that cost. Output: the first ledger failure, with the rest kept.
+    /// that cost, and the store holds named by the owed entries, which a
+    /// restored or cancelled run only knows by the id saved with each
+    /// entry. Output: the first ledger failure, with the rest kept.
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
-        while let Some((key, usage)) = self.unrecorded.first().cloned() {
-            io.ledger().record(&key, usage).await?;
+        let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
+        ids.dedup();
+        while let Some((key, usage, hold)) = self.unrecorded.first().cloned() {
+            match hold {
+                Some(id) => io.ledger().record_held(&key, usage, id).await?,
+                None => io.ledger().record(&key, usage).await?,
+            }
             self.unrecorded.remove(0);
         }
         assert!(self.unrecorded.is_empty());
         for reservation in std::mem::take(&mut self.kept.0) {
+            ids.retain(|id| Some(*id) != reservation.stored());
             release(io, reservation).await;
         }
+        for id in ids {
+            if let Err(e) = io.ledger().release(id).await {
+                trace!(
+                    Trace::Budget,
+                    "budget.release",
+                    ok = false,
+                    error = content(e.to_string()),
+                );
+            }
+        }
+        assert!(self.kept.0.is_empty());
         Ok(())
     }
 
     /// Makes one admitted model call and bills it, on success and on a
     /// failed call that reported usage, before the caller releases the
-    /// call's reservation; a fresh reply is stored under the missed
-    /// `local` key. Output: the reply, or the step outcome.
+    /// call's reservation, whose store hold id is `hold`; a fresh reply is
+    /// stored under the missed `local` key. Output: the reply, or the step
+    /// outcome.
     #[allow(clippy::too_many_arguments)]
     async fn call_admitted(
         &mut self,
@@ -1096,6 +1180,7 @@ impl AgentRun {
         used: &mut Usage,
         local: Option<LocalKey>,
         started_ms: i64,
+        hold: Option<u64>,
     ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
@@ -1146,7 +1231,7 @@ impl AgentRun {
                 drop(span);
                 if usage != Usage::default() {
                     let billed = priced_failure(handle, req, usage);
-                    self.bill(io, billed, used).await;
+                    self.bill(io, billed, used, hold).await;
                     let error = e.to_string();
                     self.record_call(io, handle, req, Err(&error), billed, started_ms, ReplySource::Model)
                         .await?;
@@ -1170,7 +1255,7 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, reply.usage, used).await;
+        self.bill(io, reply.usage, used, hold).await;
         self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::Model)
             .await?;
         if let Some(k) = local {
@@ -1315,7 +1400,7 @@ impl AgentRun {
         let embedded = embed_checked(&meter, &texts).await;
         let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
         if spent != Usage::default() {
-            self.bill(io, spent, used).await;
+            self.bill(io, spent, used, reservation.stored()).await;
         }
         self.end_hold(io, reservation).await;
         match embedded {
@@ -1354,7 +1439,7 @@ impl AgentRun {
         if stream && !text.is_empty() {
             self.emit(io, EventBody::TextDelta { text });
         }
-        self.bill(io, reply.usage, used).await;
+        self.bill(io, reply.usage, used, None).await;
         self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::LocalCache)
             .await?;
         Ok(reply)
@@ -1474,13 +1559,13 @@ impl AgentRun {
     /// ledger. A key the ledger fails to take stays in `unrecorded`, saved
     /// with the run, and its hold is kept; the next step records it before
     /// anything else, so the paid call is never made again. Output: none.
-    async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage) {
+    async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage, hold: Option<u64>) {
         self.usage += usage;
         *used += usage;
         self.unrecorded.extend(
             budget::period_keys(&self.limits)
                 .into_iter()
-                .map(|k| (k, usage)),
+                .map(|k| (k, usage, hold)),
         );
         if let Err(e) = self.settle(io).await {
             trace!(
@@ -1495,8 +1580,10 @@ impl AgentRun {
     /// Runs the step's tool `calls` at once, each allowed an even part of
     /// the smaller of the run's and the periods' remaining room, then adds
     /// the spend they report to the run and to each ledger key the tool did
-    /// not record already. Returns `Continue`, `Retry` when the ledger
-    /// cannot be read, or `Failed` when the ledger refuses the spend.
+    /// not record already, plus what a tool hands over as owed. A key the
+    /// ledger refuses stays owed, as in `bill`, and the next step records
+    /// it first. Returns `Continue`, or `Retry` when the ledger cannot be
+    /// read.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
         let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
@@ -1563,11 +1650,25 @@ impl AgentRun {
         let before = self.usage.cost_usd_micros;
         self.usage += spent;
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
-        for out in outputs.iter().filter(|o| o.usage != Usage::default()) {
-            let skip = &out.recorded_keys;
-            if let Err(e) = budget::record_except(&self.limits, io.ledger(), out.usage, skip).await {
-                return self.fail(format!("usage ledger: {e}"));
-            }
+        for out in &outputs {
+            let unrecorded = keys.iter().filter(|k| !out.recorded_keys.contains(k));
+            let spent = unrecorded.filter(|_| out.usage != Usage::default());
+            self.unrecorded
+                .extend(spent.map(|k| (k.clone(), out.usage, None)));
+            self.unrecorded.extend(
+                out.owed
+                    .iter()
+                    .filter(|(k, _)| keys.contains(k))
+                    .map(|(k, u)| (k.clone(), *u, None)),
+            );
+        }
+        if let Err(e) = self.settle(io).await {
+            trace!(
+                Trace::Budget,
+                "budget.record",
+                ok = false,
+                error = content(e.to_string()),
+            );
         }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {

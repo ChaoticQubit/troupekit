@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, strings, FlowTable, END};
+use super::{agent, check_persona, from_toml, strings, when_bool, FlowTable, END};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -118,8 +118,8 @@ fn check_task(
         }
     }
     if let Some(w) = &t.when {
-        if !state.contains_key(w) {
-            return err("when", format!("`{w}` is not declared in [crew.state]"));
+        if let Err(m) = when_bool(state, w, "crew.state") {
+            return err("when", m);
         }
     }
     if t.when.is_some() && t.human_input && i + 1 < tasks.len() {
@@ -210,12 +210,30 @@ fn task_prompt(t: &Task) -> String {
     p
 }
 
+/// Returns the base: the last task without `when`. It and the last task
+/// both write `output`, so a skipped last task leaves the base's result as
+/// the crew's answer. `None` when every task has `when`.
+fn base(tasks: &[Task]) -> Option<usize> {
+    tasks.iter().rposition(|t| t.when.is_none())
+}
+
+/// Returns the key task `i` writes: `output` for the base and the last
+/// task, else the task's id.
 fn key_of(tasks: &[Task], i: usize) -> String {
-    if i + 1 == tasks.len() {
+    if i + 1 == tasks.len() || base(tasks) == Some(i) {
         "output".to_string()
     } else {
         tasks[i].id.clone()
     }
+}
+
+/// Returns the key holding task `name`'s result, as read by a later task.
+fn read_key(tasks: &[Task], name: &str) -> String {
+    let i = tasks
+        .iter()
+        .position(|t| t.id == name)
+        .expect("context names a checked task");
+    key_of(tasks, i)
 }
 
 /// Edges waiting for the next node: each from-node with its label, such
@@ -242,6 +260,11 @@ impl Wiring {
 
 fn sequential(file: &str, name: &str, crew: &CrewRaw) -> Result<Table, WorkflowError> {
     let tasks = &crew.tasks;
+    if base(tasks).is_none() {
+        let field = format!("crew.tasks[{}].when", tasks.len() - 1);
+        let m = "the crew answers with its last result, and `when` can skip every task";
+        return Err(WorkflowError::new(file, &field, m));
+    }
     let closers = check_spans(file, tasks)?;
     let first = entry(&tasks[0]);
     let mut t = FlowTable::new(file, name, &first);
@@ -257,7 +280,7 @@ fn sequential(file: &str, name: &str, crew: &CrewRaw) -> Result<Table, WorkflowE
             close_join(&mut t, &mut wiring, &open.take().expect("checked").0)?;
         }
         let field = format!("crew.tasks[{i}]");
-        if i + 1 < tasks.len() {
+        if key_of(tasks, i) != "output" {
             t.state(&field, &task.id, Value::String("string?".into()))?;
         }
         add_task(&mut t, &field, tasks, i)?;
@@ -321,11 +344,11 @@ fn close_join(t: &mut FlowTable, wiring: &mut Wiring, join: &str) -> Result<(), 
 /// Adds task `i`: its `when` switch, its agent node and its review node,
 /// with the edges between them. The agent reads `input`, its context keys
 /// and the previous task's feedback, and writes its own key, or `output`
-/// for the last task.
+/// for the base and the last task.
 fn add_task(t: &mut FlowTable, field: &str, tasks: &[Task], i: usize) -> Result<(), WorkflowError> {
     let task = &tasks[i];
     let mut reads = vec!["input".to_string()];
-    reads.extend(task.context.iter().cloned());
+    reads.extend(task.context.iter().map(|c| read_key(tasks, c)));
     if i > 0 && tasks[i - 1].human_input {
         reads.push(format!("{}_feedback", tasks[i - 1].id));
     }

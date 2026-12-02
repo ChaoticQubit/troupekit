@@ -287,6 +287,28 @@ async fn read_once(memory: &dyn MemoryLog, log: &str) -> Result<Option<String>, 
     Ok(memory.read(log).await?.first().map(Message::text_content))
 }
 
+/// Steps a run can hold branch writes at before its first checkpoint:
+/// step 0 has no checkpoint before it, and a run's first step is 1.
+const FIRST_STEPS: [u64; 2] = [0, 1];
+
+/// Whether run `run_id` already holds data in `checkpoints`: a
+/// checkpoint, a fork link from it, or a branch write at one of
+/// `FIRST_STEPS`. Output: the answer, or the store's error.
+async fn has_data(checkpoints: &dyn CheckpointStore, run_id: RunId) -> Result<bool, CoreError> {
+    if checkpoints.latest(run_id).await?.is_some() {
+        return Ok(true);
+    }
+    if !checkpoints.forks(run_id).await?.is_empty() {
+        return Ok(true);
+    }
+    for step in FIRST_STEPS {
+        if !checkpoints.branch_writes(run_id, step).await?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Checks the shard names and builds the route of `router` over them.
 /// Output: the route, or `CoreError::Store` naming the first bad shard or
 /// tenant.
@@ -471,9 +493,10 @@ impl Sharded {
 
     /// Records that run `run_id` belongs to `tenant`, once, on the default
     /// shard, before the run's first write. Assigning the same tenant again
-    /// is a no-op. Output: `Ok`, or `CoreError::Store` under `Router::Hash`,
-    /// for an unknown tenant, for a run already given another tenant, or
-    /// for a run that already has a checkpoint, on any tenant's shard.
+    /// is a no-op until the run holds data on the default shard. Output: `Ok`, or `CoreError::Store` under `Router::Hash`,
+    /// for an unknown tenant, for a run already given another tenant
+    /// (the error names only `tenant`), or for a run that already has a
+    /// checkpoint, fork link or first-step branch write, for every tenant.
     pub async fn assign(&self, run_id: RunId, tenant: &str) -> Result<(), CoreError> {
         let Route::Directory {
             default, tenants, ..
@@ -488,15 +511,16 @@ impl Sharded {
             )));
         }
         let home = self.shard(*default).await?;
-        if home.checkpoints.latest(run_id).await?.is_some() {
+        if has_data(home.checkpoints.as_ref(), run_id).await? {
             return Err(CoreError::Store(format!(
-                "run {run_id} already has a checkpoint on the default shard; assign a tenant before the first save"
+                "run {run_id} already has data on the default shard; assign a tenant before the first save"
             )));
         }
         let log = format!("{TENANT_LOG}{run_id}");
         if let Some(found) = write_once(home.memory.as_ref(), &log, tenant).await? {
+            assert_ne!(found, tenant, "write_once returns only another value");
             return Err(CoreError::Store(format!(
-                "run {run_id} belongs to tenant `{found}`, not `{tenant}`"
+                "run {run_id} is not a run of tenant `{tenant}`"
             )));
         }
         self.remember(run_id, tenant);
@@ -834,6 +858,11 @@ impl JobQueue for Sharded {
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
         let (index, inner) = self.inner_lease(lease).await?;
         self.shard(index).await?.queue.fail(&inner, error).await
+    }
+
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index).await?.queue.retry(&inner, due_ms).await
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {

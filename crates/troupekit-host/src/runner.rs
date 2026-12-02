@@ -2,8 +2,7 @@ use crate::error::HostError;
 use crate::queue::{JobQueue, JobState, Lease};
 use futures_util::future::join_all;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::Limits;
@@ -16,13 +15,13 @@ use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
 
-/// The longest wait before a failed run that still owes a cost is
-/// picked up again to record it, in milliseconds.
+/// The longest wait before a done, failed or waiting run that still owes
+/// a cost is picked up again to record it, in milliseconds.
 const MAX_OWED_RETRY_MS: i64 = 300_000;
 
-/// The wait before the next try to record what a failed run owes, after
-/// `tries` failed tries in a row: `STORE_RETRY_MS` doubled per try, at
-/// most `MAX_OWED_RETRY_MS`. Output: the wait in milliseconds.
+/// The wait before the next try to record what a done, failed or waiting
+/// run owes, after `tries` failed tries in a row: `STORE_RETRY_MS` doubled per
+/// try, at most `MAX_OWED_RETRY_MS`. Output: the wait in milliseconds.
 fn owed_retry_ms(tries: u32) -> i64 {
     let wait = STORE_RETRY_MS.saturating_mul(1i64 << tries.min(20));
     let wait = wait.min(MAX_OWED_RETRY_MS);
@@ -30,9 +29,10 @@ fn owed_retry_ms(tries: u32) -> i64 {
     wait
 }
 
-/// Store failures in a row after a step's paid work before the job fails:
-/// each retry runs the unsaved branches again and pays again, while the
-/// run total never records it.
+/// Paid tries in a row whose save failed before the job fails: each retry
+/// runs the unsaved branches again and pays again, while the run total
+/// never records it. Counted by the queue, so it holds across workers,
+/// restarts and step mode.
 const PAID_STORE_FAILURES_MAX: u32 = 5;
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
@@ -101,7 +101,6 @@ pub struct Runner {
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
     trace_content: bool,
-    paid_store_failures: Mutex<HashMap<RunId, u32>>,
 }
 
 impl Runner {
@@ -120,7 +119,6 @@ impl Runner {
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
             trace_content: false,
-            paid_store_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -187,8 +185,8 @@ impl Runner {
     /// step durably (timed as active work, or stopped once over its time
     /// limit), save when it moved, then queue the outcome. A conflict
     /// returns `Lost`; backend store errors reschedule after one second,
-    /// unsaved, at most five times in a row once the step's paid work ran;
-    /// an error no retry fixes fails the job.
+    /// unsaved, at most five tries in a row once branch work ran, unless
+    /// the run still owes a cost; an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
@@ -219,6 +217,7 @@ impl Runner {
             }
         };
         let before = run.steps();
+        let owed = run.owes();
         let stepped = if run.over_time() {
             let limit_ms = run
                 .time_limit_ms()
@@ -234,7 +233,9 @@ impl Runner {
         let outcome = match stepped {
             Ok(outcome) => outcome,
             Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
-            Err(GraphError::Store(e)) => return Err(self.paid_store_failed(lease, e).await),
+            Err(GraphError::Store(e)) => {
+                return Err(self.paid_store_failed(lease, e, run.ran_work(), owed && run.owes()).await)
+            }
             Err(e) => return Err(self.step_failed(lease, e).await),
         };
         let moved = run.steps() != before;
@@ -242,18 +243,19 @@ impl Runner {
             match self.save_run(&run).await {
                 Ok(()) => {}
                 Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
-                Err(e) => return Err(self.paid_store_failed(lease, e).await),
+                Err(e) => return Err(self.paid_store_failed(lease, e, run.ran_work(), owed && run.owes()).await),
             }
         }
-        self.paid_failures().remove(&lease.run_id);
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
-            GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => self.queue.complete(lease).await,
-            GraphOutcome::Failed(_) if run.owes() => {
+            GraphOutcome::Failed(_) | GraphOutcome::Waiting(_) | GraphOutcome::Done(_)
+                if run.owes() =>
+            {
                 let wait = owed_retry_ms(run.owed_tries());
                 self.queue.reschedule(lease, self.now() + wait).await
             }
+            GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => self.queue.complete(lease).await,
             GraphOutcome::Failed(error) => self.queue.fail(lease, error).await,
         };
         match queued {
@@ -272,35 +274,32 @@ impl Runner {
         self.step_failed(lease, e.into()).await
     }
 
-    /// Queues a store failure `e` that came after the step's paid work: a
-    /// backend error is retried as `step_failed` does until it has failed
-    /// `PAID_STORE_FAILURES_MAX` times in a row for this run on this
-    /// runner, then the job fails, so a store that keeps failing cannot
-    /// make the step pay again without end. Returns the error.
-    async fn paid_store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
-        if !matches!(e, CoreError::Store(_)) {
+    /// Queues a store failure `e` of a step attempt. A non-backend error,
+    /// or one before any branch work ran (`worked` false), goes to
+    /// `store_failed`, which resets the count. After work ran, the job is
+    /// retried keeping its attempt count, so `lease.attempts` counts paid
+    /// tries in a row across workers and restarts; at
+    /// `PAID_STORE_FAILURES_MAX` the job fails, unless the run's checkpoint
+    /// owed a cost the ledger refused again in this try (`owed`): that job
+    /// keeps retrying on the owed backoff, since a failed job never records
+    /// it. Returns the error.
+    async fn paid_store_failed(&self, lease: &Lease, e: CoreError, worked: bool, owed: bool) -> HostError {
+        if !worked || !matches!(e, CoreError::Store(_)) {
             return self.store_failed(lease, e).await;
         }
-        let failures = {
-            let mut counts = self.paid_failures();
-            let count = counts.entry(lease.run_id).or_insert(0);
-            *count = count.saturating_add(1);
-            *count
-        };
-        assert!(failures >= 1, "this failure is counted");
-        if failures < PAID_STORE_FAILURES_MAX {
-            return self.store_failed(lease, e).await;
+        let tries = lease.attempts.max(1);
+        if tries < PAID_STORE_FAILURES_MAX {
+            let _ = self.queue.retry(lease, self.now() + STORE_RETRY_MS).await;
+            return e.into();
         }
-        self.paid_failures().remove(&lease.run_id);
-        let error = format!("{e} ({failures} store failures in a row after paid work)");
+        if owed {
+            let wait = owed_retry_ms(tries - PAID_STORE_FAILURES_MAX + 1);
+            let _ = self.queue.retry(lease, self.now() + wait).await;
+            return e.into();
+        }
+        let error = format!("{e} ({tries} paid tries in a row could not be saved)");
         let _ = self.queue.fail(lease, &error).await;
         e.into()
-    }
-
-    fn paid_failures(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, u32>> {
-        self.paid_store_failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Queues the outcome of a failed step or store call `e` on `lease`: a

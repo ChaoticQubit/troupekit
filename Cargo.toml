@@ -7,6 +7,7 @@ edition = "2021"
 version = "0.4.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ChaoticQubit/troupekit"
+homepage = "https://troupekit.org"
 readme = "README.md"
 keywords = ["agents", "llm", "workflow", "toml", "ai"]
 categories = ["asynchronous", "development-tools"]

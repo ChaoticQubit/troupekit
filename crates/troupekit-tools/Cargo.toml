@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "tools", "tool-calling", "web-search", "agents"]
 categories = ["web-programming::http-client"]

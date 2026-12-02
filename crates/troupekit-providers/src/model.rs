@@ -391,11 +391,14 @@ impl HttpModel {
         let value: Value = serde_json::from_slice(&body)
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
+            let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
             if declared(&error) {
-                let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
                 FailedCall { error, usage }
             } else {
-                cut(error)
+                FailedCall {
+                    error,
+                    usage: cut_off(req, usage),
+                }
             }
         })?;
         let stopped = deltas.iter().any(|d| matches!(d, Delta::Stop { .. }));
@@ -408,6 +411,7 @@ impl HttpModel {
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
         folded
             .and_then(|()| fold.finish())
+            .map(|reply| billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
 
@@ -452,6 +456,7 @@ impl HttpModel {
         };
         read.map_err(|e| e.error)
             .and_then(|()| fold.finish())
+            .map(|reply| billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
 }
@@ -506,7 +511,7 @@ fn cut_off(req: &CompletionRequest, reported: Usage) -> Usage {
     }
 }
 
-/// The usage to bill for a reply that arrived whole but failed to fold:
+/// The usage to bill for a reply that arrived whole, folded or not:
 /// what it `reported`, or `cut_off` when it reported none.
 /// Output: the usage.
 fn whole(req: &CompletionRequest, reported: Usage) -> Usage {
@@ -515,6 +520,19 @@ fn whole(req: &CompletionRequest, reported: Usage) -> Usage {
     } else {
         reported
     }
+}
+
+/// A reply that arrived whole and folded, with its usage set to what
+/// `whole` bills, so a reply that reported no usage is billed the bound
+/// and never zero. Input: the request and the folded reply.
+/// Output: the reply.
+fn billed(req: &CompletionRequest, mut reply: CompletionResponse) -> CompletionResponse {
+    reply.usage = whole(req, reply.usage);
+    assert!(
+        reply.usage != Usage::default(),
+        "a whole reply is never billed zero"
+    );
+    reply
 }
 
 /// The usage the deltas of one reply report, totalled as a fold totals

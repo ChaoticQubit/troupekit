@@ -416,6 +416,194 @@ async fn a_failed_graph_that_owes_is_charged_before_its_job_fails() {
     );
 }
 
+/// A hosted graph that ends `Done` while its tool's spend is owed, on a
+/// ledger still down, keeps its job queued on the owed backoff; once the
+/// ledger is back, the next pickup records the spend once and only then
+/// completes the job.
+#[tokio::test]
+async fn a_done_graph_that_owes_keeps_its_job_until_it_records() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| async move {
+            Ok(troupekit_tools::ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let run = troupekit_graph::GraphRun::new(wf, Default::default(), limits, s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..10 {
+        if s.saved(id).await.status() == &GraphStatus::Done {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let done = s.saved(id).await;
+    assert_eq!(done.status(), &GraphStatus::Done);
+    assert!(done.owes(), "the refused spend is still owed");
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "a done graph that owes keeps its job: {:?}",
+        s.queue.job(id)
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    s.clock.advance(600_000);
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    assert!(!s.saved(id).await.owes());
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Done)),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
+/// A checkpoint store whose every save fails with a backend error, as a
+/// locked or full disk does; reads and branch writes go to `inner`.
+struct FailingSaves(Arc<troupekit_core::inmem::InMemCheckpoints>);
+
+#[async_trait::async_trait]
+impl troupekit_core::store::CheckpointStore for FailingSaves {
+    async fn save(
+        &self,
+        _cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        Err(troupekit_core::error::CoreError::Store("disk full".into()))
+    }
+    async fn latest(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.0.latest(run_id).await
+    }
+    async fn history(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.0.history(run_id).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: troupekit_core::store::BranchWrite,
+    ) -> Result<bool, troupekit_core::error::CoreError> {
+        self.0.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(
+        &self,
+        run_id: RunId,
+        step: u64,
+    ) -> Result<Vec<troupekit_core::store::BranchWrite>, troupekit_core::error::CoreError> {
+        self.0.branch_writes(run_id, step).await
+    }
+}
+
+fn owing_limits() -> troupekit_agent::Limits {
+    troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A run whose checkpoint owes a cost the ledger keeps refusing keeps its
+/// job past `PAID_STORE_FAILURES_MAX` failed saves, each worker starting
+/// fresh: a failed job would never record the cost.
+#[tokio::test]
+async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..10 {
+        if s.saved(id).await.owes() {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let owing = s.saved(id).await;
+    assert!(owing.owes(), "the refused cost is owed");
+    assert!(
+        !matches!(owing.status(), GraphStatus::Failed { .. } | GraphStatus::Done),
+        "the run is still in progress: {:?}",
+        owing.status()
+    );
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    for _ in 0..12 {
+        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
+        fresh.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "the owed cost keeps its job: {:?}",
+        s.queue.job(id)
+    );
+    assert!(s.saved(id).await.owes());
+}
+
+/// A plain run that owes nothing and whose saves keep failing fails its
+/// job after `PAID_STORE_FAILURES_MAX` paid tries, each on a fresh worker:
+/// a single-node step counts as paid work and the count is durable.
+#[tokio::test]
+async fn a_linear_graph_whose_saves_fail_fails_after_five_paid_tries() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, Default::default(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    for _ in 0..20 {
+        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
+        fresh.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(1_000);
+    }
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { error }) if error.contains("5 paid tries")),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
 /// A failed graph that owes a cost the ledger keeps refusing is picked up
 /// again after a wait that doubles per failed try, from one second, so a
 /// ledger that stays down costs one lease per backoff, not per second.

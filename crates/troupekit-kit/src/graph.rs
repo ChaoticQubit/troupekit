@@ -329,6 +329,7 @@ impl Graph {
                 laws,
                 tasks: pattern.is_some_and(|p| p.tasks),
                 trace: traced,
+                busy: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             }),
         })
     }
@@ -972,9 +973,44 @@ struct Inner {
     laws: Laws,
     tasks: bool,
     trace: Option<crate::trace::Traced>,
+    busy: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
+}
+
+/// Holds run `run_id` as stepped or edited by one call of this graph in
+/// this process; dropping it lets the next call take the run.
+pub(crate) struct Busy {
+    inner: Arc<Inner>,
+    run_id: RunId,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
+        let held = busy.remove(&self.run_id);
+        assert!(held, "a busy run is in the set until its guard drops");
+    }
 }
 
 impl BuiltGraph {
+    /// Takes run `run_id` for one step loop or edit in this process, so an
+    /// edit never saves over a step in flight and drops its kept branch
+    /// writes. Output: the guard, or `Config` while another call holds it.
+    pub(crate) fn busy(&self, run_id: RunId) -> Result<Busy, KitError> {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
+        if !busy.insert(run_id) {
+            return Err(KitError::config(
+                &self.inner.owner,
+                format!(
+                    "run {run_id} is in flight in this process; wait for it or cancel it first"
+                ),
+            ));
+        }
+        Ok(Busy {
+            inner: self.inner.clone(),
+            run_id,
+        })
+    }
+
     /// Returns the trace file this graph writes, one root span per run.
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
@@ -1028,10 +1064,11 @@ impl BuiltGraph {
             &inner.io,
         )
         .await?;
+        let busy = self.busy(run.run_id())?;
         let graph = self.clone();
         detached(run.run_id(), move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, &stop).await
+            graph.finish(&graph.inner.io, &mut run, &stop, busy).await
         })
         .await
     }
@@ -1047,11 +1084,12 @@ impl BuiltGraph {
     }
 
     async fn resume_untraced(&self, run_id: RunId) -> Result<Value, KitError> {
+        let busy = self.busy(run_id)?;
         let run = self.load(run_id).await?;
         let graph = self.clone();
         let report = detached(run_id, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, &stop).await
+            graph.finish(&graph.inner.io, &mut run, &stop, busy).await
         })
         .await?;
         Ok(report.output)
@@ -1076,13 +1114,14 @@ impl BuiltGraph {
         node: &str,
         value: Value,
     ) -> Result<Value, KitError> {
+        let busy = self.busy(run_id)?;
         let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
         self.keep(&run).await?;
         let graph = self.clone();
         let report = detached(run_id, move |stop| async move {
             let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, &stop).await
+            graph.finish(&graph.inner.io, &mut run, &stop, busy).await
         })
         .await?;
         Ok(report.output)
@@ -1143,15 +1182,21 @@ impl BuiltGraph {
         &self.inner.laws
     }
 
+    /// Steps `run` until it ends, saving after each step, under `busy`:
+    /// the guard its caller took before loading or starting the run, so no
+    /// edit saves a step between that load and these steps. Output: the
+    /// report, or the run's pause, failure or cancel error.
     pub(crate) async fn finish(
         &self,
         io: &dyn GraphIo,
         run: &mut GraphRun,
         cancel: &Cancel,
+        busy: Busy,
     ) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
         let in_run = |e: KitError| KitError::in_run(run_id, e);
+        assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
         if inner
             .store
             .latest(run_id)
@@ -1178,10 +1223,17 @@ impl BuiltGraph {
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
+            let clock = io.agent().clock();
+            if let Some(at_ms) = owed_retry_at(run, &outcome, inner.workflow.max_retries, clock)? {
+                if wait_until(clock, at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                    return Err(KitError::Cancelled { run_id });
+                }
+                continue;
+            }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    if wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                    if wait_until(clock, at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
                         return Err(KitError::Cancelled { run_id });
                     }
                 }
@@ -1301,6 +1353,42 @@ impl Tool for StepTool {
         }
         Ok(ToolOutput::text(Value::String(out.content).to_string()))
     }
+}
+
+/// Returns when to step `run` again because `outcome` ended it while it
+/// still owes a cost the ledger refused: the next step records it first.
+/// `None` when the run goes on or owes nothing, so no call reports an
+/// ended run while its cost is outside the ledger. Fails with `Retries`
+/// once more than `max_retries` tries in a row were refused; the
+/// checkpoint keeps the debt for a later resume.
+fn owed_retry_at(
+    run: &GraphRun,
+    outcome: &GraphOutcome,
+    max_retries: u32,
+    clock: &dyn Clock,
+) -> Result<Option<i64>, KitError> {
+    let ended = !matches!(
+        outcome,
+        GraphOutcome::Continue | GraphOutcome::RetryAt { .. }
+    );
+    if !ended || !run.owes() {
+        return Ok(None);
+    }
+    let tries = run.owed_tries();
+    assert!(
+        tries > 0,
+        "an ended run that owes tried the ledger in its step"
+    );
+    if tries > max_retries {
+        return Err(KitError::Retries {
+            run_id: run.run_id(),
+            attempts: tries,
+            last_error: "usage ledger: the run's cost is not recorded yet".into(),
+        });
+    }
+    let wait = crate::built::retry_delay(tries - 1, None);
+    let wait_ms = i64::try_from(wait.as_millis()).expect("a retry wait is capped");
+    Ok(Some(clock.now_ms().saturating_add(wait_ms)))
 }
 
 async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cancel) -> bool {

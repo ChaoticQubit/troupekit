@@ -167,6 +167,7 @@ impl PgStore {
     async fn end_lease(
         &self,
         lease: &Lease,
+        keep_attempts: bool,
         f: impl FnOnce(Option<i64>) -> JobState + Send,
     ) -> Result<(), CoreError> {
         let s = self.schema();
@@ -176,7 +177,7 @@ impl PgStore {
         let tx = self
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
-        let (state, _) = lock_job(&tx, s, &run)
+        let (state, attempts) = lock_job(&tx, s, &run)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("job for run {}", lease.run_id)))?;
         let JobState::Leased {
@@ -194,7 +195,8 @@ impl PgStore {
                 actual,
             });
         }
-        write_job(&tx, s, &run, &f(next_due_ms), 0).await?;
+        let attempts = if keep_attempts { attempts } else { 0 };
+        write_job(&tx, s, &run, &f(next_due_ms), attempts).await?;
         tx.commit().await.map_err(pg)
     }
 }
@@ -311,7 +313,7 @@ impl JobQueue for PgStore {
     }
 
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| match next {
+        self.end_lease(lease, false, |next| match next {
             Some(due_ms) => JobState::Pending { due_ms },
             None => JobState::Done,
         })
@@ -320,7 +322,7 @@ impl JobQueue for PgStore {
 
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
         let error = error.to_string();
-        self.end_lease(lease, move |_| JobState::Failed { error })
+        self.end_lease(lease, false, move |_| JobState::Failed { error })
             .await
     }
 
@@ -382,8 +384,15 @@ impl JobQueue for PgStore {
         Ok(Some((lease, prior)))
     }
 
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.end_lease(lease, true, move |next| JobState::Pending {
+            due_ms: earlier(next, due_ms),
+        })
+        .await
+    }
+
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
-        self.end_lease(lease, move |next| JobState::Pending {
+        self.end_lease(lease, false, move |next| JobState::Pending {
             due_ms: earlier(next, due_ms),
         })
         .await

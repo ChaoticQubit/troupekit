@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, node_id, FlowTable, END};
+use super::{agent, check_persona, from_toml, node_id, when_bool, FlowTable, END};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -101,9 +101,7 @@ fn check_step<'a>(
         ));
     }
     if let Some(w) = &s.when {
-        if !state.contains_key(w) {
-            return Err(err("when", format!("`{w}` is not declared in [state]")));
-        }
+        when_bool(state, w, "state").map_err(|m| err("when", m))?;
     }
     let after_agent = i > 0 && steps[i - 1].agent.is_some();
     if s.when.is_some() && s.agent.is_some() && !after_agent {

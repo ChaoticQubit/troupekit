@@ -15,4 +15,4 @@ smart-punctuation = false
 additional-css = ["assets/rust-dark.css"]
 additional-js = ["assets/troupekit.js"]
 git-repository-url = "https://github.com/ChaoticQubit/troupekit"
-site-url = "https://chaoticqubit.github.io/troupekit/"
+site-url = "https://troupekit.org/"
