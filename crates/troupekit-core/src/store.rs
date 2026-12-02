@@ -209,7 +209,9 @@ pub trait UsageLedger: Send + Sync {
     /// Checks `amount`, above zero, against each `(key, max)` cap: the
     /// period total plus the live holds on the key plus `amount` must not
     /// pass `max`. When every cap fits, holds `amount` once under each
-    /// distinct key, in the same step. Default: `Hold::Unsupported`.
+    /// distinct key, in the same step. A call dropped before it returns,
+    /// as past `admission_timeout`, must leave no hold behind. Default:
+    /// `Hold::Unsupported`.
     async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
         let _ = (caps, amount);
         Ok(Hold::Unsupported)
