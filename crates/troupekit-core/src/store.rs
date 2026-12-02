@@ -376,8 +376,11 @@ pub trait UsageLedger: Send + Sync {
         Ok(0)
     }
 
-    /// Ends the hold `id` that `hold` returned. An unknown or expired id
-    /// is a no-op. Default: a no-op.
+    /// Ends the hold `id` that `hold` returned, so it no longer counts
+    /// against any cap. A ledger that implements `record_held` keeps what
+    /// the hold already recorded, so a later `record_held` for a key the
+    /// hold recorded still does nothing. An unknown or expired id is a
+    /// no-op. Default: a no-op.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
@@ -385,9 +388,10 @@ pub trait UsageLedger: Send + Sync {
 
     /// Records `usage` under `key` for the call hold `hold` covers, at
     /// most once: in one write it adds the usage and ends the hold on
-    /// `key`, and does nothing when the hold is still live but no longer
-    /// holds `key`, so a record repeated after a cancelled settle never
-    /// counts twice. A hold that is gone records as `record` does.
+    /// `key`, and does nothing when the hold, live, expired or released,
+    /// no longer holds `key`, so a record repeated after a cancelled
+    /// settle or a restored checkpoint never counts twice. A hold the
+    /// ledger no longer knows records as `record` does.
     /// Default: `record`, for a ledger that keeps no holds.
     async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
         let _ = hold;

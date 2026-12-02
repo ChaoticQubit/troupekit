@@ -891,8 +891,8 @@ impl GraphRun {
 
     /// Returns true while an agent node, at any depth of child flows, or
     /// tool node spend the run keeps, holds a cost the ledger has not
-    /// taken: the next `step` of a finished run records it first, even on a
-    /// failed run, so a host keeps the job queued until it does.
+    /// taken: the next `step` records it first, even on a failed or waiting
+    /// run, so a host keeps the job queued until it does.
     pub fn owes(&self) -> bool {
         !self.owed.is_empty()
             || self.branches.iter().any(|b| match &b.at {
@@ -2258,7 +2258,7 @@ impl GraphRun {
 
     fn has_work(&self, b: &Branch) -> bool {
         match &b.at {
-            At::Agent { .. } => b.budget_paused().is_none(),
+            At::Agent { run, .. } => run.owes() || b.budget_paused().is_none(),
             At::Enter => matches!(self.node(&b.node).kind, NodeKind::Tool { .. }),
             At::Flow { run } => matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed),
             At::Human { .. } | At::Joined | At::Left => false,

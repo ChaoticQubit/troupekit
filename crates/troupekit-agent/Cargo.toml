@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "agents", "persona", "toml", "evals"]
 categories = ["asynchronous", "development-tools"]

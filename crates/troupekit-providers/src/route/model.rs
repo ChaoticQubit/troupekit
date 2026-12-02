@@ -570,9 +570,10 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost: in the ledger when it keeps holds, so
-    /// processes sharing it see each other's in-flight calls, else in this
-    /// process. A failed ledger hold refuses the target. The spend is read under the admission
+    /// reserves its worst-case cost, the token bound plus the fee of every
+    /// hosted web search the request allows: in the ledger when it keeps
+    /// holds, so processes sharing it see each other's in-flight calls,
+    /// else in this process. A failed ledger hold refuses the target. The spend is read under the admission
     /// lock `charge` holds and the ledger lock, and parked spend is read
     /// after the reservations are locked: a charge parks before it releases
     /// its reservation, so a cancelled charge is seen as one or the other.
@@ -613,7 +614,14 @@ impl RoutedModel {
             if spent >= cap {
                 return Err(over_cap());
             }
-            let worst = b.price.cost_usd_micros(&worst).min(cap);
+            let fees = req
+                .max_web_searches()
+                .saturating_mul(b.price.search_usd_micros);
+            let worst = b
+                .price
+                .cost_usd_micros(&worst)
+                .saturating_add(fees)
+                .min(cap);
             let local = *shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
             if spent.saturating_add(local) >= cap {
                 return Err(held_cap());

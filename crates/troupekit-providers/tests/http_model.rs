@@ -317,6 +317,58 @@ async fn an_accepted_unary_reply_with_usage_but_no_stop_bills_the_bound() {
 }
 
 #[tokio::test]
+async fn an_accepted_reply_that_reports_no_usage_bills_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: 10,
+        cost_usd_micros: 0,
+    };
+    let no_usage = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::body(200, no_usage)]);
+    let reply = model.complete_billed(&req).await.unwrap();
+    assert_eq!(
+        reply.usage, bound,
+        "a unary reply without usage was billed nothing"
+    );
+    let stream_no_usage = concat!(
+        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![Scripted::chunked(stream_no_usage, 16)],
+    );
+    let reply = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.usage, bound,
+        "a stream without usage was billed nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_accepted_reply_keeps_the_input_it_reported() {
+    let req = CompletionRequest::user("hi", 10);
+    let reported = req.max_input_tokens() + 5_000;
+    let no_choices = format!(r#"{{"usage":{{"prompt_tokens":{reported},"completion_tokens":3}}}}"#);
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::body(200, no_choices)]);
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Decode);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: reported,
+            output_tokens: 10,
+            cost_usd_micros: 0
+        },
+        "a malformed reply dropped the input it reported"
+    );
+}
+
+#[tokio::test]
 async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     let overloaded = concat!(
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",

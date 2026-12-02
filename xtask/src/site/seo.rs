@@ -12,7 +12,7 @@ use regex::Regex;
 
 use super::compat::{posix, read, rglob, write};
 
-const BASE: &str = "https://chaoticqubit.github.io/troupekit/";
+const BASE: &str = "https://troupekit.org/";
 const NOT_PAGES: [&str; 3] = ["print.html", "404.html", "toc.html"];
 static LOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<loc>([^<]+)</loc>").unwrap());
 
@@ -191,7 +191,7 @@ mod tests {
         let url = url_of("concepts/tools.html").unwrap();
         assert_eq!(
             tag(&url),
-            "<link rel=\"canonical\" href=\"https://chaoticqubit.github.io/troupekit/concepts/tools.html\">\n<meta property=\"og:url\" content=\"https://chaoticqubit.github.io/troupekit/concepts/tools.html\">\n"
+            "<link rel=\"canonical\" href=\"https://troupekit.org/concepts/tools.html\">\n<meta property=\"og:url\" content=\"https://troupekit.org/concepts/tools.html\">\n"
         );
         assert_eq!(tag("https://x/a&\"b.html"), "<link rel=\"canonical\" href=\"https://x/a&amp;&quot;b.html\">\n<meta property=\"og:url\" content=\"https://x/a&amp;&quot;b.html\">\n");
         let urls = vec![
@@ -200,7 +200,7 @@ mod tests {
         ];
         assert_eq!(
             sitemap(&urls),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://chaoticqubit.github.io/troupekit/</loc></url>\n  <url><loc>https://x/a&amp;b&lt;c&gt;.html</loc></url>\n</urlset>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://troupekit.org/</loc></url>\n  <url><loc>https://x/a&amp;b&lt;c&gt;.html</loc></url>\n</urlset>\n"
         );
         assert!(url_of("/a.html").is_err());
         assert!(url_of("a.md").is_err());
