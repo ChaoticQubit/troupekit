@@ -200,11 +200,19 @@ CREATE INDEX response_cache_hash ON response_cache (scope, key_hash);
 CREATE INDEX response_cache_expiry ON response_cache (expires_ms);
 ";
 
+const STEP_8: &str = "
+ALTER TABLE job ADD COLUMN private INTEGER NOT NULL DEFAULT 0
+  CHECK (private IN (0, 1) AND (private = 0 OR state = 'failed'
+    OR (state = 'leased' AND next_due_ms IS NULL)));
+";
+
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
 /// appended at the end. Step 3 is the step v0.4.1 released; 0.5's steps
 /// follow it, so a file opened by 0.4.1 gets every 0.5 table.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5, STEP_6, STEP_7];
+pub(crate) const STEPS: &[&str] = &[
+    STEP_1, STEP_2, STEP_3, STEP_4, STEP_5, STEP_6, STEP_7, STEP_8,
+];
 
 /// What the header of a store file says before any migration.
 /// Read by `read_header` on any connection, keyed or not.
@@ -502,6 +510,10 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
         .is_err(), "a private lease had an enqueue");
         insert(
             "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private) VALUES ('k', 'leased', 9, 5, 0, 1)",
+        )
+        .unwrap();
+        insert(
+            "INSERT INTO job (run_id, state, error, attempts, private) VALUES ('f', 'failed', 'x', 0, 1)",
         )
         .unwrap();
     }
