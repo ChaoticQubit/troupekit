@@ -13,10 +13,10 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.2" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.3", default-features = false }
-troupekit-graph = { path = "../troupekit-graph", version = "0.4.3", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.2", default-features = false }
+troupekit-graph = { path = "../troupekit-graph", version = "0.4.2", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
