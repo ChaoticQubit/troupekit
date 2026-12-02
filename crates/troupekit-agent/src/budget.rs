@@ -691,6 +691,30 @@ mod tests {
         assert_eq!(ledger.period_total("user:1").await.unwrap(), 20);
     }
 
+    #[tokio::test]
+    async fn in_memory_record_once_refuses_an_op_outside_1_to_512_chars() {
+        let ledger = InMemoryLedger::default();
+        let paid = Usage {
+            cost_usd_micros: 10,
+            ..Usage::default()
+        };
+        assert!(ledger.record_once("user:7", paid, "").await.is_err());
+        assert!(ledger
+            .record_once("user:7", paid, &"a".repeat(513))
+            .await
+            .is_err());
+        assert_eq!(
+            ledger.period_total("user:7").await.unwrap(),
+            0,
+            "a refused op recorded"
+        );
+        let wide = "é".repeat(512);
+        assert!(wide.len() > 512);
+        ledger.record_once("user:7", paid, &wide).await.unwrap();
+        ledger.record_once("user:7", paid, &wide).await.unwrap();
+        assert_eq!(ledger.period_total("user:7").await.unwrap(), 10);
+    }
+
     fn capped(key: &str, max_usd_micros: u64) -> Limits {
         Limits {
             scope: Some(PeriodLimit {

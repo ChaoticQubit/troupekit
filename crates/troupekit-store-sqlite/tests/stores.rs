@@ -1168,3 +1168,24 @@ async fn record_once_keeps_an_op_for_the_longer_of_30_days_and_the_hold() {
         "an op past the horizon was kept"
     );
 }
+
+#[tokio::test]
+async fn record_once_refuses_an_op_outside_1_to_512_chars() {
+    let t = temp();
+    let store = t.open().await;
+    assert!(store.record_once("user:7", paid(10), "").await.is_err());
+    assert!(store
+        .record_once("user:7", paid(10), &"a".repeat(513))
+        .await
+        .is_err());
+    assert_eq!(
+        store.period_total("user:7").await.unwrap(),
+        0,
+        "a refused op recorded"
+    );
+    let wide = "é".repeat(512);
+    assert!(wide.len() > 512);
+    store.record_once("user:7", paid(10), &wide).await.unwrap();
+    store.record_once("user:7", paid(10), &wide).await.unwrap();
+    assert_eq!(store.period_total("user:7").await.unwrap(), 10);
+}
