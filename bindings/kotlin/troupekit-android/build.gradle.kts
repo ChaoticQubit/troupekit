@@ -8,6 +8,9 @@ android {
 
     defaultConfig {
         minSdk = 26
+        aarMetadata {
+            minCompileSdk = 35
+        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
