@@ -2210,7 +2210,7 @@ async fn a_partial_settle_owed_then_a_resume_through_step_counts_each_once() {
 
 /// A checkpoint whose saved owed entry carries an op outside 1 to 512
 /// characters is refused at load with an error naming the run, never a
-/// later panic; a well-formed op loads.
+/// later panic; a well-formed op loads, one of 512 characters included.
 #[tokio::test]
 async fn a_saved_op_out_of_bounds_is_refused_at_load() {
     let leader = setup(vec![text("done")], PRICE);
@@ -2229,6 +2229,10 @@ async fn a_saved_op_out_of_bounds_is_refused_at_load() {
         cp
     };
     assert!(AgentRun::from_checkpoint(&with_op("op-1")).is_ok());
+    assert!(
+        AgentRun::from_checkpoint(&with_op(&"x".repeat(512))).is_ok(),
+        "a saved op of 512 characters, the bound, was refused"
+    );
     for op in ["x".repeat(513), String::new()] {
         let loaded = AgentRun::from_checkpoint(&with_op(&op));
         let Err(troupekit_agent::AgentError::Checkpoint(message)) = &loaded else {
