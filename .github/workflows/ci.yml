@@ -717,13 +717,14 @@ jobs:
             target
           key: ${{ runner.os }}-full-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-full-
-      - name: release-build assertions
-        run: cargo xtask check-asserts
       - name: full suite
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
         run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
+      - name: release-build assertions
+        if: ${{ !cancelled() }}
+        run: cargo xtask check-asserts
 
   publish-dry-run:
     name: publish dry run
