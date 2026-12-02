@@ -21,14 +21,12 @@ struct TroupekitDemoApp: App {
         )
         _model = StateObject(wrappedValue: model)
         self.controller = controller
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: AgentController.backgroundTaskId, using: nil) { task in
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: AgentController.backgroundTaskId, using: .main) { task in
             guard let task = task as? BGProcessingTask else {
                 task.setTaskCompleted(success: false)
                 return
             }
-            Task { @MainActor in
-                controller.runBackgroundWindow(task)
-            }
+            controller.runBackgroundWindow(task)
         }
     }
 

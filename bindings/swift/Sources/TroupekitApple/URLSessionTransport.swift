@@ -96,7 +96,7 @@ final class TransportRouter: NSObject, URLSessionDataDelegate, @unchecked Sendab
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         completionHandler(nil)
     }
@@ -105,7 +105,7 @@ final class TransportRouter: NSObject, URLSessionDataDelegate, @unchecked Sendab
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
         guard let entry = task(dataTask.taskIdentifier), let http = response as? HTTPURLResponse else {
             completionHandler(.cancel)
