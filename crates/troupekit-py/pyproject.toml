@@ -9,6 +9,11 @@ requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 dynamic = ["version"]
 
+[project.urls]
+Homepage = "https://troupekit.org"
+Documentation = "https://troupekit.org/"
+Repository = "https://github.com/ChaoticQubit/troupekit"
+
 [tool.maturin]
 python-source = "python"
 module-name = "troupekit._troupekit"

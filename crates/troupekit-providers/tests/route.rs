@@ -1063,12 +1063,17 @@ struct Gated {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     calls: AtomicUsize,
+    extra: u32,
 }
 
 #[async_trait]
 impl Model for Gated {
     fn id(&self) -> &str {
         "cloud"
+    }
+
+    fn extra_calls(&self, _: &CompletionRequest) -> u32 {
+        self.extra
     }
 
     async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
@@ -1117,6 +1122,164 @@ async fn in_flight_remote_call_holds_the_cap() {
     );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_in_flight_call_reserves_its_extra_calls_against_the_cap() {
+    let gate = Arc::new(Gated {
+        extra: 1,
+        ..Gated::default()
+    });
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let one_call_is_most_of_the_cap = price(0, 37_500_000_000);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), one_call_is_most_of_the_cap)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = req();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&req())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second = second.expect("the second call went to the cloud: one call was reserved, not two");
+    assert_eq!(text(&second.unwrap()), "local");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_in_flight_search_call_holds_the_cap_for_its_search_fees() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses: 1 };
+    let search = || {
+        let mut search = req();
+        search.tools = vec![ToolSpec {
+            name: hosted.name().into(),
+            description: "d".into(),
+            schema: serde_json::json!({"type": "object"}),
+            hosted: Some(hosted),
+        }];
+        search
+    };
+    let gate = Arc::new(Gated::default());
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let fees_only = Price {
+        search_usd_micros: 1_000_000,
+        ..price(0, 0)
+    };
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), fees_only)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = search();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&search())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second = second.expect("the second call passed the cap and waited on the cloud");
+    assert_eq!(
+        text(&second.unwrap()),
+        "local",
+        "the reservation left out the search fees"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_in_flight_call_holds_the_search_fees_of_its_extra_calls() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses: 1 };
+    let search = || {
+        let mut search = req();
+        search.tools = vec![ToolSpec {
+            name: hosted.name().into(),
+            description: "d".into(),
+            schema: serde_json::json!({"type": "object"}),
+            hosted: Some(hosted),
+        }];
+        search
+    };
+    let gate = Arc::new(Gated {
+        extra: 1,
+        ..Gated::default()
+    });
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let one_fee_is_most_of_the_cap = Price {
+        search_usd_micros: 600_000,
+        ..price(0, 0)
+    };
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate.clone(), one_fee_is_most_of_the_cap)
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .build()
+        .unwrap();
+    let request = search();
+    let first = model.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        let wait = std::time::Duration::from_secs(5);
+        let reply = tokio::time::timeout(wait, model.complete(&search())).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    let second =
+        second.expect("the second call went to the cloud: one call's fees were reserved, not two");
+    assert_eq!(text(&second.unwrap()), "local");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
+    let gate: Arc<dyn Model> = Arc::new(Gated {
+        extra: 1,
+        ..Gated::default()
+    });
+    let (local, _) = scripted("local", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", gate, price(1, 2))
+        .build()
+        .unwrap();
+    assert_eq!(
+        model.extra_calls(&req()),
+        1,
+        "a routed call was budgeted as one call"
+    );
+    let extra: Vec<(String, u32)> = model
+        .views("r")
+        .into_iter()
+        .map(|(name, view, _)| (name, view.extra_calls(&req())))
+        .collect();
+    assert_eq!(
+        extra,
+        [
+            ("r".to_owned(), 1),
+            ("r:private".to_owned(), 0),
+            ("r:small".to_owned(), 0),
+            ("r:large".to_owned(), 1),
+        ]
+    );
 }
 
 const LOCAL_FIRST: &str = r#"
@@ -2145,4 +2308,44 @@ async fn a_cloud_call_that_spent_nothing_releases_its_store_hold() {
     assert_eq!(err.kind, ProviderErrorKind::Server);
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
     assert!(store.0.lock().unwrap().holds.is_empty(), "a failed call with no usage holds nothing");
+}
+
+#[tokio::test]
+async fn a_failed_remote_call_bills_the_search_allowance() {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses: 2 };
+    let mut search = req();
+    search.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    for stream in [false, true] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let (local, _) = scripted("local", vec![]);
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let model = RoutedModel::builder(pair_policy("[fallback]\non_error = false\n"))
+            .on_device("local", local, Price::FREE)
+            .remote(
+                "cloud",
+                cloud,
+                Price {
+                    search_usd_micros: 10_000,
+                    ..price(1_000_000, 2_000_000)
+                },
+            )
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap();
+        let failed = if stream {
+            model.stream_billed(&search, &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&search).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "stream {stream}");
+        assert_eq!(ledger.costs(), [30 + 20_000], "stream {stream}");
+    }
 }

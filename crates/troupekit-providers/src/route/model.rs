@@ -3,7 +3,7 @@ use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
 use super::RouteError;
 use crate::catalog::Price;
-use crate::model::{FailedCall, Model};
+use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -307,6 +307,26 @@ fn estimate_prompt_tokens(req: &CompletionRequest) -> u64 {
     u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
+/// Usage of one call with `req` that makes `extra` more provider calls:
+/// `max_input_tokens` in for the first, and for each extra one the same
+/// input plus the previous reply (`max_tokens`) and `RESEND_NOTE_BYTES` of
+/// note, one token per note byte. Output: the summed input and output
+/// tokens, so its cost never prices fewer calls or a smaller prompt.
+fn worst_usage(req: &CompletionRequest, extra: u32) -> Usage {
+    let prompt = req.max_input_tokens();
+    let reply = u64::from(req.max_tokens);
+    let note = u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
+    let calls = u64::from(extra).saturating_add(1);
+    let resent = prompt.saturating_add(reply).saturating_add(note);
+    let usage = Usage {
+        input_tokens: prompt.saturating_add(resent.saturating_mul(u64::from(extra))),
+        output_tokens: reply.saturating_mul(calls),
+        cost_usd_micros: 0,
+    };
+    assert!(usage.input_tokens >= prompt && usage.output_tokens >= reply);
+    usage
+}
+
 impl RoutedModel {
     /// Starts a builder for `policy`. Every policy target must be bound
     /// with `on_device` or `remote` before `build`.
@@ -395,8 +415,15 @@ impl RoutedModel {
     /// only when private, only targets serving the tier when one is set.
     /// Budgets charge it, so they never under-count.
     pub fn price(&self) -> Price {
+        max_price(self.reachable().map(|b| b.price))
+    }
+
+    /// The bound targets this view can plan: on-device only when private,
+    /// only targets serving the tier when one is set, as `decide` drops
+    /// the rest. Output: those targets in binding order.
+    fn reachable(&self) -> impl Iterator<Item = &Bound> {
         let shared = &self.shared;
-        let reaches = |b: &&Bound| {
+        shared.bound.iter().filter(move |b| {
             let serves = self.tags.tier.as_ref().is_none_or(|tier| {
                 shared
                     .policy
@@ -404,8 +431,7 @@ impl RoutedModel {
                     .is_some_and(|t| t.tiers().contains(tier))
             });
             serves && (!self.tags.private || b.target.is_on_device())
-        };
-        max_price(shared.bound.iter().filter(reaches).map(|b| b.price))
+        })
     }
 
     fn day_key(&self) -> String {
@@ -602,14 +628,17 @@ async fn write_parked(shared: &Shared) {
 impl RoutedModel {
     /// Admits planned target `at`. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
-    /// reserves its worst-case cost. A ledger that keeps holds checks and
-    /// holds that cost in one store step, with the limit set so the call
-    /// starts while written, parked and held spend stay under the cap, so
-    /// a request in another process on the store sees it; any other ledger
-    /// reserves it in this process. The spend is read under the admission
-    /// lock `charge` holds and the ledger lock, and parked spend is read
-    /// after the reservations are locked: a charge parks before it releases
-    /// its reservation, so a cancelled charge is seen as one or the other.
+    /// reserves its worst-case cost: the token bound of the call and of each
+    /// of the target's extra calls, plus the fee of every hosted web search
+    /// the request allows on each of those calls. A ledger that keeps holds
+    /// checks and holds that cost in one store step, with the limit set so
+    /// the call starts while written, parked and held spend stay under the
+    /// cap, so a request in another process on the store sees it; any other
+    /// ledger reserves it in this process. The spend is read under the
+    /// admission lock `charge` holds and the ledger lock, and parked spend is
+    /// read after the reservations are locked: a charge parks before it
+    /// releases its reservation, so a cancelled charge is seen as one or the
+    /// other.
     /// Emits `route.fallback` after a failure.
     /// Output: the reservation to hold until the reply is charged, or the
     /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
@@ -634,11 +663,8 @@ impl RoutedModel {
         ) {
             let _admit = shared.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
-            let worst = Usage {
-                input_tokens: req.max_input_tokens(),
-                output_tokens: u64::from(req.max_tokens),
-                cost_usd_micros: 0,
-            };
+            let extra = b.model.extra_calls(req);
+            let worst = worst_usage(req, extra);
             let Some(written) = spent else {
                 return Err(unread_cap());
             };
@@ -649,7 +675,8 @@ impl RoutedModel {
             }
             let fees = req
                 .max_web_searches()
-                .saturating_mul(b.price.search_usd_micros);
+                .saturating_mul(b.price.search_usd_micros)
+                .saturating_mul(u64::from(extra).saturating_add(1));
             let worst = b
                 .price
                 .cost_usd_micros(&worst)
@@ -791,7 +818,7 @@ impl RoutedModel {
                 }
             };
             let result = b.model.complete_billed(req).await;
-            let result = self.settle(b, held, req, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -842,7 +869,7 @@ impl RoutedModel {
                     on_delta(d);
                 })
                 .await;
-            let result = self.settle(b, held, req, result).await;
+            let result = self.settle(b, req, held, result).await;
             match result {
                 Ok(mut reply) => {
                     stats.chosen = Some(target.id().to_owned());
@@ -884,9 +911,10 @@ impl RoutedModel {
         b
     }
 
-    /// Prices a reply, or the usage a failed call reported, at the target
-    /// that served it, so the run bills that target and not the view's
-    /// highest price, then charges remote spend and tells the probes. A
+    /// Prices a reply, or a failed call to `req` (its usage plus the
+    /// search allowance of `req`), at the target that served it, so the
+    /// run bills that target and not the view's highest price, then
+    /// charges remote spend and tells the probes. A
     /// target metered at its declared price keeps its cost, so a retried
     /// target is billed the sum of its tries at that price; any other
     /// target is never billed below its declared price. A failed call that
@@ -896,8 +924,8 @@ impl RoutedModel {
     async fn settle(
         &self,
         b: &Bound,
-        held: Reservation<'_>,
         req: &CompletionRequest,
+        held: Reservation<'_>,
         result: Result<CompletionResponse, FailedCall>,
     ) -> Result<CompletionResponse, FailedCall> {
         let shared = &self.shared;
@@ -913,16 +941,7 @@ impl RoutedModel {
                     }
                 }
                 if !own {
-                    let fees = if failed.usage == Usage::default() {
-                        0
-                    } else {
-                        req.max_web_searches()
-                            .saturating_mul(b.price.search_usd_micros)
-                    };
-                    let cost = b
-                        .price
-                        .cost_usd_micros(&failed.usage)
-                        .saturating_add(fees);
+                    let cost = b.price.failure_cost_usd_micros(req, &failed.usage);
                     failed.usage.cost_usd_micros = failed.usage.cost_usd_micros.max(cost);
                     assert!(
                         failed.usage.cost_usd_micros >= cost,
@@ -1056,6 +1075,13 @@ impl Model for RoutedModel {
 
     fn prices_replies(&self) -> bool {
         true
+    }
+
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.reachable()
+            .map(|b| b.model.extra_calls(req))
+            .max()
+            .unwrap_or(0)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

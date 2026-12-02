@@ -1,4 +1,4 @@
-use super::{detached, note_retry, outcome, retry_left, BuiltAgent, Cancel, Input};
+use super::{detached, note_retry, outcome, retry_left, BuiltAgent, Cancel, Claim, Input};
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,8 +39,13 @@ impl BuiltAgent {
     /// background window. Fails with `Failed`, `Paused` or `Retries` as
     /// `resume` does; a retry wait that would pass the budget is `Pending`
     /// and is saved, so the next window waits out what is left of it.
+    /// While another call in this process steps the run, it returns
+    /// `Pending` at once. Only one process may resume a run at a time.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
         let store = self.durable("resume_for")?;
+        let Some(claim) = Claim::try_take(run_id) else {
+            return Ok(Progress::Pending { run_id });
+        };
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 &self.inner.persona.name,
@@ -61,17 +66,23 @@ impl BuiltAgent {
         }
         let current = self.inner.limits.clone().with_budget(&self.inner.persona.budget);
         run.tighten(&current);
-        match run.state().clone() {
-            RunState::Done { output } => return Ok(Progress::Done(outcome(&run, output).text)),
-            RunState::Failed { error } => {
+        self.settle_exhausted(&mut run, store.as_ref()).await?;
+        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        match settled {
+            Some(RunState::Done { output }) => {
+                return Ok(Progress::Done(outcome(&run, output).text))
+            }
+            Some(RunState::Failed { error }) => {
                 return Err(KitError::failed(run_id, error, run.host_failed()))
             }
-            RunState::Paused { reason, .. } => return Err(KitError::Paused { run_id, reason }),
+            Some(RunState::Paused { reason, .. }) => {
+                return Err(KitError::Paused { run_id, reason })
+            }
             _ => {}
         }
         self.refuse_exhausted(&run)?;
         let agent = self.clone();
-        detached(run_id, move |stop| async move {
+        detached(claim, move |stop| async move {
             agent.window(run, store, deadline, &stop).await
         })
         .await

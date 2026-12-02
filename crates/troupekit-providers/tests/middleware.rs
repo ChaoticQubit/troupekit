@@ -485,24 +485,27 @@ fn a_meter_price_is_known_only_when_every_try_meters_at_one_price() {
     assert_eq!(mixed.meter_price(), None);
 }
 
+/// A request that allows `max_uses` hosted web searches.
+/// Output: the request.
+fn search_req(max_uses: u32) -> CompletionRequest {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses };
+    let mut req = req();
+    req.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    req
+}
+
 fn bound(req: &CompletionRequest) -> Usage {
     Usage {
         input_tokens: req.max_input_tokens(),
         output_tokens: u64::from(req.max_tokens),
         cost_usd_micros: 0,
     }
-}
-
-fn searching(max_uses: u32) -> CompletionRequest {
-    use troupekit_core::tool::{HostedTool, ToolSpec};
-    let mut r = req();
-    r.tools.push(ToolSpec {
-        name: "web_search".into(),
-        description: String::new(),
-        schema: serde_json::json!({}),
-        hosted: Some(HostedTool::WebSearch { max_uses }),
-    });
-    r
 }
 
 #[tokio::test]
@@ -558,7 +561,7 @@ async fn meter_bills_every_allowed_search_on_a_failed_call() {
         long_context: None,
         search_usd_micros: 10_000,
     };
-    let r = searching(3);
+    let r = search_req(3);
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&r).await.unwrap_err();
     assert_eq!(
@@ -577,4 +580,21 @@ async fn meter_bills_every_allowed_search_on_a_failed_call() {
     );
     let failed = refused.complete_billed(&r).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 0, "a refused call runs no search");
+}
+
+#[tokio::test]
+async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vendor() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 10_000,
+    };
+    let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
+    let model = MeteredModel::new(billed(script), price);
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "tokens plus 2 searches");
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
 }

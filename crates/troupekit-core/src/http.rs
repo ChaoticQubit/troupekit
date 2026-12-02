@@ -163,7 +163,8 @@ pub trait Transport: Send + Sync {
 
 /// Kind of a failed transport call.
 /// `Invalid` is a malformed request, `Blocked` a refused address or scheme,
-/// `Rejected` a reply that broke a request rule, `Timeout` a time limit.
+/// `Rejected` a reply that broke a request rule, such as one past a reply
+/// cap, `Timeout` a time limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpErrorKind {
     Invalid,
