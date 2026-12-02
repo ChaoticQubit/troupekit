@@ -2095,9 +2095,10 @@ async fn spending_run(
 }
 
 /// The model call's 20 is refused and saved owed at step 1; the next
-/// step records it and its save is lost. Resumed from step 1, in the
-/// 0.5 shape or with each owed entry cut to the 0.4 three items, the
-/// settle takes the same op and the 20 counts once.
+/// step records it and its save is lost. Resumed from step 1, the settle
+/// takes the same op and the 20 counts once: in the 0.5 shape, the call's
+/// saved op; cut to the 0.4 three items, as a 0.4 build saved and settled
+/// it, the step-index op, for the first settle and the resume alike.
 async fn a_lost_save_after_a_settle_counts_once(as_0_4: bool) {
     let ledger = Refuses::new(&[1]);
     let (s, mut run) = spending_run(vec![text("done")], ledger.clone()).await;
@@ -2111,6 +2112,7 @@ async fn a_lost_save_after_a_settle_counts_once(as_0_4: bool) {
         for e in saved.state["unrecorded"].as_array_mut().unwrap() {
             e.as_array_mut().unwrap().truncate(3);
         }
+        run = AgentRun::from_checkpoint(&saved).unwrap();
     }
     let _ = run.step(&s.io).await;
     assert!(!run.owes());
