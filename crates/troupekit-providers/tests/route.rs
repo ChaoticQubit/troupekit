@@ -2342,15 +2342,17 @@ async fn a_cloud_call_held_by_another_store_handle_takes_the_last_room() {
 #[tokio::test]
 async fn a_cloud_call_that_spent_nothing_releases_its_store_hold() {
     let store = HoldHandle::default();
-    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
     let model = cloud_only(cloud, Arc::new(store.clone()));
     let err = model.complete(&req()).await.unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Server);
+    assert_eq!(err.kind, ProviderErrorKind::Auth);
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    let left = store.0.lock().unwrap();
     assert!(
-        store.0.lock().unwrap().holds.is_empty(),
+        left.holds.is_empty(),
         "a failed call with no usage holds nothing"
     );
+    assert_eq!(left.total, 0, "a refused call records no spend");
 }
 
 /// A hold store whose first `release` signals `entered` and then waits
