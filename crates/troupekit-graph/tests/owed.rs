@@ -696,6 +696,30 @@ async fn ask(
     troupekit_tools::Tool::call(member, json!({"task": "Go"}), ctx).await
 }
 
+/// A tool node tool that runs a member agent, which admits its own spend,
+/// so the node holds no room share of its own (`needs_held_room` false),
+/// as an `AgentTool` or a `TypedTool::without_held_room` reports.
+struct RunsAMember(Arc<dyn troupekit_tools::Tool>);
+
+#[async_trait]
+impl troupekit_tools::Tool for RunsAMember {
+    fn spec(&self) -> &troupekit_core::tool::ToolSpec {
+        self.0.spec()
+    }
+
+    async fn call(
+        &self,
+        args: serde_json::Value,
+        ctx: &troupekit_tools::ToolContext,
+    ) -> Result<ToolOutput, troupekit_tools::ToolError> {
+        self.0.call(args, ctx).await
+    }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
+}
+
 /// A fan graph on a ledger without store holds, under a 30,000 user cap:
 /// tool nodes `a` and `b` each ask a big member in one step, and `b` starts
 /// only after `a`'s member returned. The ledger refuses records `1..=last`,
@@ -720,24 +744,24 @@ impl Fan {
             }))
             .unwrap();
         tools
-            .register(FnTool::new("a", move |_, ctx| {
+            .register(Arc::new(RunsAMember(FnTool::new("a", move |_, ctx| {
                 let (a, signal) = (a.clone(), signal.clone());
                 async move {
                     let out = ask(&a, &ctx).await;
                     signal.notify_one();
                     out
                 }
-            }))
+            }))))
             .unwrap();
         tools
-            .register(FnTool::new("b", move |_, ctx| {
+            .register(Arc::new(RunsAMember(FnTool::new("b", move |_, ctx| {
                 let (b, wait) = (b.clone(), a_done.clone());
                 async move {
                     wait.notified().await;
                     tokio::task::yield_now().await;
                     ask(&b, &ctx).await
                 }
-            }))
+            }))))
             .unwrap();
         let io = io(calls_then_answers(), tools, ledger.clone(), "");
         Fan {
