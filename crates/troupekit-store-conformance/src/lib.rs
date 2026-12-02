@@ -33,6 +33,10 @@ pub const DIMS: usize = 8;
 /// The blob size a factory declaring `Cap::BlobCap` caps `put` at, in bytes.
 pub const BLOB_CAP: u64 = 64 * 1024;
 
+/// How long a hold lasts in a store opened by a factory declaring
+/// `Cap::Holds`, in milliseconds: one hour, the stores' default.
+pub const HOLD_MS: i64 = 3_600_000;
+
 /// What a backend keeps. A case runs only when every capability it needs
 /// is declared; a store whose trait default keeps nothing declares none.
 #[non_exhaustive]
@@ -47,6 +51,7 @@ pub enum Cap {
     BlobCap,
     Queue,
     Ledger,
+    Holds,
     Vectors,
     Keyword,
     Processes,

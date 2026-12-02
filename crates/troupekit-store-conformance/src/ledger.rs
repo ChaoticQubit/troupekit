@@ -1,11 +1,15 @@
-//! Usage ledger cases: totals per key and racing recorders. Holds and
-//! `settle` join when the 0.4 ledger line merges into 0.5.
+//! Usage ledger cases: totals per key, racing recorders, and store holds
+//! that a record ends at most once per key, live, expired or released.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
+use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, HOLD_MS};
 use std::sync::Arc;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::store::UsageLedger;
+use troupekit_core::store::{Hold, UsageLedger};
+
+/// How long an ended hold's row stays before an admission sweeps it, in
+/// milliseconds: 30 days, the retention every hold-keeping store uses.
+const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
 
 /// Recorders racing on one key in `eight_recorders_lose_no_spend`.
 const RECORDERS: u64 = 8;
@@ -31,7 +35,148 @@ pub(crate) fn cases() -> Vec<Case> {
             needs: &[Cap::Ledger],
             body: eight_recorders,
         },
+        Case {
+            name: "ledger_record_against_a_live_hold_counts_once",
+            needs: &[Cap::Ledger, Cap::Holds],
+            body: live_hold,
+        },
+        Case {
+            name: "ledger_record_retried_after_its_hold_was_released_counts_once",
+            needs: &[Cap::Ledger, Cap::Holds],
+            body: released_hold,
+        },
+        Case {
+            name: "ledger_record_retried_after_its_hold_expired_counts_once",
+            needs: &[Cap::Ledger, Cap::Holds],
+            body: expired_hold,
+        },
+        Case {
+            name: "ledger_keeps_a_released_hold_30_days_from_its_first_release",
+            needs: &[Cap::Ledger, Cap::Holds],
+            body: retained_hold,
+        },
     ]
+}
+
+/// Holds `amount` on `goal` and `user`, each capped at 1,000. Output: the
+/// hold id, or a failure when the ledger refuses or keeps no holds.
+async fn hold_both(l: &dyn UsageLedger, goal: &str, user: &str) -> Result<u64, String> {
+    match ok(l.hold(&[(goal, 1_000), (user, 1_000)], 100).await, "hold")? {
+        Hold::Held(id) => Ok(id),
+        other => Err(format!("the factory declares Holds but hold returned {other:?}")),
+    }
+}
+
+/// Runs one admission on an unrelated key, which sweeps the store's old
+/// hold rows. Output: `Ok`, or a failure when it is refused.
+async fn admit_other(l: &dyn UsageLedger, key: &str) -> Result<(), String> {
+    ensure!(
+        matches!(ok(l.hold(&[(key, 1_000)], 1).await, "hold")?, Hold::Held(_)),
+        "an admission on {key} was refused"
+    );
+    Ok(())
+}
+
+/// Returns `key`'s total. Output: the total, or a failure.
+async fn total(l: &dyn UsageLedger, key: &str) -> Result<u64, String> {
+    ok(l.period_total(key).await, "period_total")
+}
+
+fn live_hold(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let a = ledger(opened).await?;
+        let b = ledger(opened).await?;
+        let id = hold_both(a.as_ref(), "goal:3", "user:3").await?;
+        ok(a.record_held("goal:3", spend(40), id).await, "record_held")?;
+        ensure!(total(b.as_ref(), "goal:3").await? == 40, "the record did not count");
+        ensure!(ok(b.held("goal:3").await, "held")? == 0, "the record did not end the key's hold");
+        ensure!(ok(b.held("user:3").await, "held")? == 100, "the other key lost its hold");
+        ok(b.record_held("goal:3", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(a.as_ref(), "goal:3").await? == 40,
+            "a record repeated after a cancelled settle counted twice"
+        );
+        ok(b.record_held("user:3", spend(40), id).await, "record_held")?;
+        ensure!(total(a.as_ref(), "user:3").await? == 40, "user:3 does not total 40");
+        ok(a.record_held("goal:3", spend(40), id + 1_000).await, "record_held")?;
+        ensure!(
+            total(b.as_ref(), "goal:3").await? == 80,
+            "a hold the ledger never knew dropped a cost"
+        );
+        Ok(())
+    })
+}
+
+fn released_hold(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        let id = hold_both(l.as_ref(), "goal:6", "user:6").await?;
+        ok(l.record_held("goal:6", spend(40), id).await, "record_held")?;
+        ok(l.release(id).await, "release")?;
+        ensure!(ok(l.held("user:6").await, "held")? == 0, "a released hold still holds");
+        admit_other(l.as_ref(), "other:6").await?;
+        ok(l.record_held("goal:6", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "goal:6").await? == 40,
+            "a settle restored from before the release counted twice"
+        );
+        ok(l.record_held("user:6", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "user:6").await? == 40,
+            "a key the released hold still names dropped its cost"
+        );
+        ok(l.record_held("user:6", spend(40), id).await, "record_held")?;
+        ensure!(total(l.as_ref(), "user:6").await? == 40, "user:6 counted twice");
+        Ok(())
+    })
+}
+
+fn expired_hold(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        let id = hold_both(l.as_ref(), "goal:5", "user:5").await?;
+        ok(l.record_held("goal:5", spend(40), id).await, "record_held")?;
+        opened.advance(HOLD_MS + 1);
+        ensure!(ok(l.held("user:5").await, "held")? == 0, "an expired hold still holds");
+        admit_other(l.as_ref(), "other:5").await?;
+        ok(l.record_held("goal:5", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "goal:5").await? == 40,
+            "a settle retried after its hold expired counted twice"
+        );
+        ok(l.record_held("user:5", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "user:5").await? == 40,
+            "a key the expired hold still names did not record once"
+        );
+        Ok(())
+    })
+}
+
+fn retained_hold(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        let id = hold_both(l.as_ref(), "goal:8", "user:8").await?;
+        ok(l.record_held("goal:8", spend(40), id).await, "record_held")?;
+        ok(l.release(id).await, "release")?;
+        opened.advance(10 * 24 * 3_600_000);
+        ok(l.release(id).await, "release")?;
+        opened.advance(HOLD_RETENTION_MS - 10 * 24 * 3_600_000 - 1);
+        admit_other(l.as_ref(), "other:8").await?;
+        ok(l.record_held("goal:8", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "goal:8").await? == 40,
+            "a released hold was swept before 30 days"
+        );
+        opened.advance(2);
+        admit_other(l.as_ref(), "other:8").await?;
+        ok(l.record_held("goal:8", spend(40), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "goal:8").await? == 80,
+            "a released hold outlived 30 days from its first release"
+        );
+        Ok(())
+    })
 }
 
 fn spend(micros: u64) -> Usage {
