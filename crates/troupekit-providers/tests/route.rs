@@ -3259,3 +3259,62 @@ async fn a_charge_cancelled_while_an_admission_waits_on_the_store_is_counted() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
     assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
 }
+
+/// A store that holds every call and whose `release` always fails, as a
+/// store does when another process keeps it locked. Counts releases.
+#[derive(Default)]
+struct StuckRelease {
+    holds: AtomicUsize,
+    releases: AtomicUsize,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for StuckRelease {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(0)
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let id = self.holds.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn release(&self, _: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        Err(troupekit_core::error::CoreError::Store("locked".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_release_of_a_route_store_hold_is_traced() {
+    let ledger = Arc::new(StuckRelease::default());
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
+    let model = RoutedModel::builder(pair_policy("[fallback]\non_error = false\n"))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    let failed = tracer.in_scope(model.complete_billed(&req())).await;
+    drop(tracer);
+    assert_eq!(failed.unwrap_err().usage, Usage::default());
+    assert_eq!(ledger.holds.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let law = traced_records(&sink)
+        .into_iter()
+        .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_hold_released")
+        .expect("the failed release of the call's store hold is traced");
+    assert_eq!(law["fields"]["held"], false);
+}
