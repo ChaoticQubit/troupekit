@@ -577,6 +577,127 @@ async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
     assert!(s.saved(id).await.owes());
 }
 
+/// Starts a one-tool graph whose tool spends 700 micro-dollars under
+/// `user-1` on a ledger that refuses every record, and enqueues it.
+/// Output: the stack and the run id.
+async fn owing_done_graph() -> (common::Stack, RunId) {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| async move {
+            Ok(troupekit_tools::ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let s = common::stack_with_ledger(planner_model(), tools, ledger);
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let run = troupekit_graph::GraphRun::new(wf, Default::default(), owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    (s, id)
+}
+
+/// Ticks `id` with a runner from `runner` until its job leaves Pending,
+/// advancing the clock past every owed backoff, at most 400 times.
+/// Output: the job's error once it failed; panics otherwise.
+async fn tick_until_failed(
+    s: &common::Stack,
+    id: RunId,
+    runner: impl Fn() -> Arc<troupekit_host::Runner>,
+) -> String {
+    for _ in 0..400 {
+        if !matches!(s.queue.job(id), Some(JobState::Pending { .. })) {
+            break;
+        }
+        runner().tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => error,
+        other => panic!("an owing job fails after about a day of tries: {other:?}"),
+    }
+}
+
+/// A done graph whose ledger refuses its 700 for good fails its job after
+/// about a day of owed tries, naming the run, the key and the amount, and
+/// keeps the debt in the run: a job is never retried without end.
+#[tokio::test]
+async fn an_owing_done_graph_fails_its_job_naming_the_debt_after_a_day() {
+    let (s, id) = owing_done_graph().await;
+    let runner = Arc::new(s.runner());
+    let error = tick_until_failed(&s, id, || runner.clone()).await;
+    assert!(error.contains(&id.to_string()), "{error}");
+    assert!(error.contains("user-1 700 micro-USD"), "{error}");
+    assert!(error.contains("total 700 micro-USD"), "{error}");
+    let run = s.saved(id).await;
+    assert_eq!(run.status(), &GraphStatus::Done);
+    assert!(run.owes(), "the debt stays in the run");
+    assert!(run.owed_tries() >= 295, "{}", run.owed_tries());
+}
+
+/// The owed try count is in the checkpoint, so a fresh worker per tick
+/// still fails the job at the bound.
+#[tokio::test]
+async fn an_owing_done_graph_fails_at_the_bound_with_a_fresh_runner_per_tick() {
+    let (s, id) = owing_done_graph().await;
+    let error = tick_until_failed(&s, id, || Arc::new(s.runner())).await;
+    assert!(error.contains(&id.to_string()), "{error}");
+    assert!(error.contains("user-1 700 micro-USD"), "{error}");
+    assert!(s.saved(id).await.owes());
+}
+
+/// A run whose checkpoint owes a cost the ledger keeps refusing and whose
+/// saves keep failing fails its job after about a day of owed tries past
+/// `PAID_STORE_FAILURES_MAX`, each worker starting fresh, naming the debt.
+#[tokio::test]
+async fn an_owing_graph_whose_saves_keep_failing_fails_naming_the_debt_after_a_day() {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..10 {
+        if s.saved(id).await.owes() {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let owing = s.saved(id).await;
+    assert!(owing.owes(), "the refused cost is owed");
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    let error = tick_until_failed(&s, id, || {
+        Arc::new(troupekit_host::Runner::new(
+            s.queue.clone(),
+            store.clone(),
+            s.io.clone(),
+        ))
+    })
+    .await;
+    assert!(
+        error.contains("paid tries in a row could not be saved"),
+        "{error}"
+    );
+    assert!(error.contains(&id.to_string()), "{error}");
+    assert!(error.contains("user-1 "), "{error}");
+    assert!(error.contains(" micro-USD"), "{error}");
+    assert!(s.saved(id).await.owes(), "the debt stays in the run");
+}
+
 /// A plain run that owes nothing and whose saves keep failing fails its
 /// job after `PAID_STORE_FAILURES_MAX` paid tries, each on a fresh worker:
 /// a single-node step counts as paid work and the count is durable.

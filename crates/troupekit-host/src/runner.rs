@@ -29,6 +29,23 @@ fn owed_retry_ms(tries: u32) -> i64 {
     wait
 }
 
+/// Failed tries in a row to record what a done, failed or waiting run
+/// owes, or paid tries past `PAID_STORE_FAILURES_MAX` that owe, before the
+/// job fails naming the debt: 295 tries on `owed_retry_ms`, 511 seconds for
+/// the first nine and 300 seconds each after, is about one day, so a
+/// ledger outage of hours is still recorded. The debt stays in the run.
+const OWED_TRIES_MAX: u32 = 295;
+
+/// The error a job fails with when `run` still owes after `tries` tries:
+/// `base`, when given, then `GraphRun::debt_text`. Output: the error text.
+fn owed_error(run: &GraphRun, tries: u32, base: Option<&str>) -> String {
+    let owed = run.debt_text(tries);
+    match base {
+        Some(base) => format!("{base}; {owed}"),
+        None => owed,
+    }
+}
+
 /// Paid tries in a row whose save failed before the job fails: each retry
 /// runs the unsaved branches again and pays again, while the run total
 /// never records it. Counted by the queue, so it holds across workers,
@@ -234,7 +251,10 @@ impl Runner {
             Ok(outcome) => outcome,
             Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
             Err(GraphError::Store(e)) => {
-                return Err(self.paid_store_failed(lease, e, run.ran_work(), owed && run.owes()).await)
+                let owing = (owed && run.owes()).then_some(&run);
+                return Err(self
+                    .paid_store_failed(lease, e, run.ran_work(), owing)
+                    .await);
             }
             Err(e) => return Err(self.step_failed(lease, e).await),
         };
@@ -243,12 +263,27 @@ impl Runner {
             match self.save_run(&run).await {
                 Ok(()) => {}
                 Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
-                Err(e) => return Err(self.paid_store_failed(lease, e, run.ran_work(), owed && run.owes()).await),
+                Err(e) => {
+                    let owing = (owed && run.owes()).then_some(&run);
+                    return Err(self
+                        .paid_store_failed(lease, e, run.ran_work(), owing)
+                        .await);
+                }
             }
         }
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
+            GraphOutcome::Failed(_) | GraphOutcome::Waiting(_) | GraphOutcome::Done(_)
+                if run.owes() && run.owed_tries() >= OWED_TRIES_MAX =>
+            {
+                let base = match &outcome {
+                    GraphOutcome::Failed(error) => Some(error.as_str()),
+                    _ => None,
+                };
+                let error = owed_error(&run, run.owed_tries(), base);
+                self.queue.fail(lease, &error).await
+            }
             GraphOutcome::Failed(_) | GraphOutcome::Waiting(_) | GraphOutcome::Done(_)
                 if run.owes() =>
             {
@@ -280,10 +315,17 @@ impl Runner {
     /// retried keeping its attempt count, so `lease.attempts` counts paid
     /// tries in a row across workers and restarts; at
     /// `PAID_STORE_FAILURES_MAX` the job fails, unless the run's checkpoint
-    /// owed a cost the ledger refused again in this try (`owed`): that job
-    /// keeps retrying on the owed backoff, since a failed job never records
-    /// it. Returns the error.
-    async fn paid_store_failed(&self, lease: &Lease, e: CoreError, worked: bool, owed: bool) -> HostError {
+    /// owed a cost the ledger refused again in this try (`owing` is that
+    /// run): that job keeps retrying on the owed backoff, since a failed job
+    /// never records it, until `OWED_TRIES_MAX` more tries, then fails
+    /// naming the debt. Returns the error.
+    async fn paid_store_failed(
+        &self,
+        lease: &Lease,
+        e: CoreError,
+        worked: bool,
+        owing: Option<&GraphRun>,
+    ) -> HostError {
         if !worked || !matches!(e, CoreError::Store(_)) {
             return self.store_failed(lease, e).await;
         }
@@ -292,9 +334,16 @@ impl Runner {
             let _ = self.queue.retry(lease, self.now() + STORE_RETRY_MS).await;
             return e.into();
         }
-        if owed {
-            let wait = owed_retry_ms(tries - PAID_STORE_FAILURES_MAX + 1);
-            let _ = self.queue.retry(lease, self.now() + wait).await;
+        if let Some(run) = owing {
+            let owed_tries = tries - PAID_STORE_FAILURES_MAX + 1;
+            if owed_tries < OWED_TRIES_MAX {
+                let wait = owed_retry_ms(owed_tries);
+                let _ = self.queue.retry(lease, self.now() + wait).await;
+                return e.into();
+            }
+            let base = format!("{e} ({tries} paid tries in a row could not be saved)");
+            let error = owed_error(run, owed_tries, Some(&base));
+            let _ = self.queue.fail(lease, &error).await;
             return e.into();
         }
         let error = format!("{e} ({tries} paid tries in a row could not be saved)");

@@ -322,6 +322,157 @@ async fn directory_routes_tenants_and_refuses_what_would_leak() {
     assert!(hash.assign(RunId::new(), "acme").await.is_err());
 }
 
+/// Checkpoints whose first `latest` after `armed` is set reads, then
+/// parks until `release` is notified, telling `entered` once parked, and
+/// returns the read from before the park, so a test can land a write
+/// inside `assign`'s data check. Every call forwards.
+struct ParkedLatest {
+    inner: Arc<InMemCheckpoints>,
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl CheckpointStore for ParkedLatest {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.inner.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        let read = self.inner.latest(run_id).await;
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        read
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.inner.history(run_id).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.inner.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        self.inner.link_fork(link).await
+    }
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        self.inner.forks(parent).await
+    }
+}
+
+/// A run's first save that lands while `assign` is inside its data check
+/// claims the default shard first, so `assign` refuses and the run's data
+/// stays on one shard that every later read routes to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_save_inside_assign_s_check_keeps_the_run_on_one_shard() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let main = Arc::new(InMemCheckpoints::with_history());
+    let acme = Arc::new(InMemCheckpoints::with_history());
+    let parked = Arc::new(ParkedLatest {
+        inner: main.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let parts = vec![
+        Shard::from_parts(
+            "main",
+            parked.clone(),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        ),
+        Shard::from_parts(
+            "acme-db",
+            acme.clone(),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        ),
+    ];
+    let router = Router::Directory(Directory::new("main").tenant("acme", "acme-db"));
+    let store = Sharded::open(parts.clone(), router.clone()).await.unwrap();
+    let other_host = Sharded::open(parts, router).await.unwrap();
+    let run = RunId::new();
+    parked
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let assigning = tokio::spawn(async move { store.assign(run, "acme").await });
+    parked.entered.notified().await;
+    other_host.save(cp(run, 0)).await.unwrap();
+    parked.release.notify_one();
+    let err = assigning.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("before the first save"), "{err}");
+    assert!(main.latest(run).await.unwrap().is_some());
+    assert!(
+        acme.latest(run).await.unwrap().is_none(),
+        "no data on the tenant shard"
+    );
+    assert_eq!(other_host.latest(run).await.unwrap().unwrap().step, 0);
+    other_host.save(cp(run, 1)).await.unwrap();
+    assert_eq!(
+        main.latest(run).await.unwrap().unwrap().step,
+        1,
+        "later writes stay on one shard"
+    );
+}
+
+/// A fork child with no owner yet takes its parent's tenant at
+/// `link_fork`, never a fresh default claim, so its first save lands on
+/// the tenant's shard and the tenant reads it.
+#[tokio::test]
+async fn a_tenant_run_s_fork_routes_to_the_tenant_shard() {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let main = Arc::new(InMemCheckpoints::with_history());
+    let acme = Arc::new(InMemCheckpoints::with_history());
+    let parts = vec![
+        Shard::from_parts(
+            "main",
+            main.clone(),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        ),
+        Shard::from_parts(
+            "acme-db",
+            acme.clone(),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        ),
+    ];
+    let router = Router::Directory(Directory::new("main").tenant("acme", "acme-db"));
+    let store = Sharded::open(parts, router).await.unwrap();
+    let parent = RunId::new();
+    store.assign(parent, "acme").await.unwrap();
+    store.save(cp(parent, 0)).await.unwrap();
+    let child = RunId::new();
+    assert!(store
+        .link_fork(ForkLink::new(child, parent, 0))
+        .await
+        .unwrap());
+    store.save(cp(child, 0)).await.unwrap();
+    assert!(acme.latest(child).await.unwrap().is_some());
+    assert!(main.latest(child).await.unwrap().is_none());
+    let tenant = store.tenant("acme").unwrap();
+    assert!(
+        tenant.latest(child).await.unwrap().is_some(),
+        "the child is the tenant's"
+    );
+    assert_eq!(
+        store.forks(parent).await.unwrap(),
+        vec![ForkLink::new(child, parent, 0)]
+    );
+}
+
 /// A tenant whose directory entry is the default shard cannot adopt a
 /// run saved there with no tenant, so it never reads that run's history.
 #[tokio::test]

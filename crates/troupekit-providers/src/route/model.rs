@@ -55,12 +55,42 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
-    unrecorded: Mutex<HashMap<String, Usage>>,
+    unrecorded: Mutex<HashMap<String, Parked>>,
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
     ledger_io: Arc<tokio::sync::Mutex<()>>,
     drain_waiting: AtomicBool,
     clock: Arc<dyn Clock>,
+}
+
+/// Spend parked under one ledger key and not yet written. `parked` and
+/// `written` count the cost micros parked and written under the key since
+/// this entry was made, so `parked - written` is `usage`'s cost; each of
+/// `holds` is a charge's ledger hold id with the `parked` count its own
+/// spend reached, released once `written` reaches it.
+#[derive(Debug, Default)]
+struct Parked {
+    usage: Usage,
+    parked: u64,
+    written: u64,
+    holds: Vec<(u64, u64)>,
+}
+
+impl Parked {
+    /// Asserts the counts agree with the parked usage and that a waiting
+    /// hold always has parked spend of its own. Output: none.
+    fn check(&self) {
+        assert!(self.written <= self.parked, "only parked spend is written");
+        assert_eq!(
+            self.parked - self.written,
+            self.usage.cost_usd_micros,
+            "parked minus written is what is parked"
+        );
+        assert!(self
+            .holds
+            .iter()
+            .all(|(mark, _)| *mark > self.written && *mark <= self.parked));
+    }
 }
 
 /// Worst-case spend of one in-flight remote call, held against the daily
@@ -431,27 +461,40 @@ impl RoutedModel {
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        owed.get(key).copied().unwrap_or_default()
+        owed.get(key).map(|p| p.usage).unwrap_or_default()
     }
 
     /// Parks one remote reply's `usage` under today's key before any await,
     /// so a cancelled call never drops it, then writes the parked totals and
     /// releases `held` under the admission lock, so an admission sees the
     /// charge or the reservation. Reads count parked spend until written.
-    /// A ledger hold is released in the write's own task once today's
-    /// parked spend is written, so a cancelled caller never writes twice;
-    /// spend still parked keeps the hold until it expires.
+    /// A ledger hold waits beside the parked spend and is released by the
+    /// write that lands this charge's own spend, whichever task makes it,
+    /// so other parked spend never keeps it and a cancelled caller never
+    /// writes twice; a hold whose spend stays parked expires.
     async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
         let key = self.day_key();
-        *self
-            .shared
-            .unrecorded
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(key.clone())
-            .or_default() += usage;
+        let hold = held.ledger_hold.take();
+        let cost = usage.cost_usd_micros;
+        {
+            let mut owed = self
+                .shared
+                .unrecorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let parked = owed.entry(key.clone()).or_default();
+            parked.usage += usage;
+            parked.parked = parked
+                .parked
+                .checked_add(cost)
+                .expect("a day's parked spend fits in u64 micros");
+            if let Some(id) = hold.filter(|_| cost > 0) {
+                parked.holds.push((parked.parked, id));
+            }
+            parked.check();
+        }
         let _admit = self.shared.admit.lock().await;
-        let Some(id) = held.ledger_hold.take() else {
+        let Some(id) = hold else {
             self.flush().await;
             drop(held);
             return;
@@ -466,13 +509,7 @@ impl RoutedModel {
                 None => parked.await,
             }
             drop(io);
-            let left = shared
-                .unrecorded
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&key)
-                .map_or(0, |u| u.cost_usd_micros);
-            if left == 0 {
+            if cost == 0 {
                 let _ = shared.ledger.release(id).await;
             }
         });
@@ -528,15 +565,17 @@ impl RoutedModel {
 /// Writes every parked total in `shared` to its ledger. An amount leaves
 /// the parked map only after its write succeeds; a failed write stays
 /// parked, is retried on the next read or charge, and traces
-/// `law.check route_spend_recorded held=false`. Output: none.
+/// `law.check route_spend_recorded held=false`. Then releases the ledger
+/// hold of every charge whose own spend the writes landed. Output: none.
 async fn write_parked(shared: &Shared) {
     let parked: Vec<(String, Usage)> = shared
         .unrecorded
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .map(|(k, u)| (k.clone(), *u))
+        .map(|(k, p)| (k.clone(), p.usage))
         .collect();
+    let mut landed = Vec::new();
     for (key, usage) in parked {
         if shared.ledger.record(&key, usage).await.is_err() {
             trace!(
@@ -549,22 +588,39 @@ async fn write_parked(shared: &Shared) {
             continue;
         }
         let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-        let left = owed.get(&key).copied().unwrap_or_default();
+        let entry = owed
+            .get_mut(&key)
+            .expect("only the flush removes parked spend");
+        let left = entry.usage;
         assert!(
             left.cost_usd_micros >= usage.cost_usd_micros,
             "only the flush removes parked spend"
         );
-        let rest = Usage {
+        entry.usage = Usage {
             input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
             output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
             cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
             ..Default::default()
         };
+        entry.written += usage.cost_usd_micros;
+        let written = entry.written;
+        landed.extend(
+            entry
+                .holds
+                .iter()
+                .filter(|(mark, _)| *mark <= written)
+                .map(|(_, id)| *id),
+        );
+        entry.holds.retain(|(mark, _)| *mark > written);
+        entry.check();
+        let rest = entry.usage;
         if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
+            assert!(entry.holds.is_empty(), "a waiting hold has parked spend");
             owed.remove(&key);
-        } else {
-            owed.insert(key, rest);
         }
+    }
+    for id in landed {
+        let _ = shared.ledger.release(id).await;
     }
 }
 
