@@ -357,8 +357,8 @@ fn a_handed_entry_saved_without_its_time_still_loads() {
 }
 
 /// A 0.4 checkpoint lists each owed entry as key, usage and hold id with
-/// no spend time. It loads and saves back unchanged; a checkpoint with
-/// more spend times than owed entries is refused.
+/// no spend time. It loads and saves back unchanged; an entry with its
+/// spend time as a fourth item does too, and a fifth item is refused.
 #[test]
 fn an_owed_entry_saved_without_its_spend_time_still_loads() {
     let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
@@ -372,6 +372,9 @@ fn an_owed_entry_saved_without_its_spend_time_still_loads() {
     };
     let run = AgentRun::from_checkpoint(&cp(&state)).unwrap();
     assert_eq!(run.checkpoint().state, state);
-    state["unrecorded_at"] = json!([1, 2]);
+    state["unrecorded"] = json!([["user:1", usage, 7, 1_700_000_000_000_i64]]);
+    let run = AgentRun::from_checkpoint(&cp(&state)).unwrap();
+    assert_eq!(run.checkpoint().state, state);
+    state["unrecorded"] = json!([["user:1", usage, 7, 1, 2]]);
     assert!(AgentRun::from_checkpoint(&cp(&state)).is_err());
 }

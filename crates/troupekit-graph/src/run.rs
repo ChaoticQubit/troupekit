@@ -1077,8 +1077,8 @@ impl GraphRun {
             match &b.at {
                 At::Agent { run, .. } if !settled => out.extend(
                     run.owed()
-                        .iter()
-                        .map(|(key, usage, _)| (key.clone(), usage.cost_usd_micros)),
+                        .into_iter()
+                        .map(|(key, usage, _)| (key, usage.cost_usd_micros)),
                 ),
                 At::Flow { run } => out.extend(run.debts()),
                 _ => {}
@@ -1142,7 +1142,7 @@ impl GraphRun {
             .filter_map(|(slot, f)| match f {
                 Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed.clone())),
                 Finished::Agent { run, .. } if run.owes() => {
-                    Some((slot, run.owed().iter().cloned().map(Owed::from).collect()))
+                    Some((slot, run.owed().into_iter().map(Owed::from).collect()))
                 }
                 _ => None,
             })
@@ -2031,8 +2031,7 @@ impl GraphRun {
                 }
                 Finished::Agent { run: kept, .. } => {
                     if !taken {
-                        self.owed
-                            .extend(kept.owed().iter().cloned().map(Owed::from));
+                        self.owed.extend(kept.owed().into_iter().map(Owed::from));
                     }
                     match i.map(|i| &mut self.branches[i].at) {
                         Some(At::Agent { run: current, .. })

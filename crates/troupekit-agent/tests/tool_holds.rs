@@ -339,7 +339,7 @@ async fn a_failed_tool_record_keeps_refused_spend_owed_under_its_hold() {
     let (mut run, ledger, s, _) = restored_with_a_bad_record(true).await;
     let total = ledger.period_total("user:u").await.unwrap();
     assert!(matches!(run.step(&s.io).await, StepOutcome::Failed(_)));
-    let owed = run.owed().to_vec();
+    let owed = run.owed();
     assert_eq!(owed.len(), 1, "{owed:?}");
     let (key, usage, hold) = &owed[0];
     assert_eq!(key, "user:u");
