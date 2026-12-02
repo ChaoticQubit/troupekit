@@ -2527,3 +2527,262 @@ async fn a_failed_remote_call_bills_the_search_allowance() {
         assert_eq!(ledger.costs(), [30 + 20_000], "stream {stream}");
     }
 }
+
+/// A spend store that keeps holds and records a held call's spend at most
+/// once per hold, as `SqliteStore::record_held` does, and whose first write
+/// lands and then reports an error, as a write whose answer was lost does.
+#[derive(Default)]
+struct LostAnswer {
+    store: HoldingLedger,
+    writes: AtomicUsize,
+    recorded: Mutex<std::collections::BTreeSet<u64>>,
+}
+
+impl LostAnswer {
+    /// Reports the first write as failed after it landed. Output: the
+    /// result the write returns.
+    fn answer(&self) -> Result<(), troupekit_core::error::CoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(troupekit_core::error::CoreError::Store(
+                "connection reset".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for LostAnswer {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.store.record(key, usage).await?;
+        self.answer()
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.store.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.store.release(id).await
+    }
+
+    async fn record_held(
+        &self,
+        key: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.recorded.lock().unwrap().insert(hold) {
+            self.store.release(hold).await?;
+            self.store.record(key, usage).await?;
+        }
+        self.answer()
+    }
+}
+
+#[tokio::test]
+async fn held_spend_whose_write_answer_was_lost_is_recorded_once() {
+    let ledger = Arc::new(LostAnswer::default());
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(300), Step::Reply(300)]);
+    let model = cloud_only(cloud, ledger.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        ledger.writes.load(Ordering::SeqCst),
+        1,
+        "the first write landed and failed"
+    );
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *ledger.store.total.lock().unwrap(),
+        600,
+        "a parked write retried after it landed counted twice"
+    );
+    assert!(
+        ledger.store.holds.lock().unwrap().is_empty(),
+        "every charged call's hold ended"
+    );
+}
+
+/// A spend store whose holds each hold one key, as `SqliteStore`'s do:
+/// `record_held` on a live hold adds the spend only under the key the hold
+/// holds, once, and does nothing for any other key. `same_id` makes every
+/// hold return id 1, the first `failures` writes are refused before they
+/// land, and `at_hold` keeps the recorded total seen by each hold.
+#[derive(Default)]
+struct KeyedHolds {
+    totals: Mutex<std::collections::BTreeMap<String, u64>>,
+    holds: Mutex<std::collections::BTreeMap<u64, (String, u64)>>,
+    next: AtomicUsize,
+    same_id: bool,
+    failures: AtomicUsize,
+    at_hold: Mutex<Vec<u64>>,
+}
+
+impl KeyedHolds {
+    /// Sums the spend recorded under every key. Output: the sum.
+    fn total(&self) -> u64 {
+        self.totals.lock().unwrap().values().sum()
+    }
+
+    /// Refuses the write while `failures` is above 0, counting it down.
+    /// Output: the error, or `Ok` to let the write land.
+    fn refuse(&self) -> Result<(), troupekit_core::error::CoreError> {
+        if take_refusal(&self.failures) {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for KeyedHolds {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.totals.lock().unwrap().get(key).copied().unwrap_or(0))
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.refuse()?;
+        *self.totals.lock().unwrap().entry(key.into()).or_default() += usage.cost_usd_micros;
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        assert_eq!(caps.len(), 1, "a route holds under its day key");
+        let id = if self.same_id {
+            1
+        } else {
+            self.next.fetch_add(1, Ordering::SeqCst) as u64 + 1
+        };
+        self.at_hold.lock().unwrap().push(self.total());
+        let key = caps[0].0.to_string();
+        self.holds.lock().unwrap().insert(id, (key, amount));
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        let holds = self.holds.lock().unwrap();
+        Ok(holds
+            .values()
+            .filter(|(k, _)| k == key)
+            .map(|(_, a)| a)
+            .sum())
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.holds.lock().unwrap().remove(&id);
+        Ok(())
+    }
+
+    async fn record_held(
+        &self,
+        key: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.refuse()?;
+        let mut holds = self.holds.lock().unwrap();
+        match holds.get(&hold) {
+            Some((held, _)) if held == key => {
+                holds.remove(&hold);
+            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        *self.totals.lock().unwrap().entry(key.into()).or_default() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+/// A cloud model whose call ends on the next UTC day: it moves `clock` a
+/// day on before it answers.
+struct PastMidnight(Arc<FixedClock>);
+
+#[async_trait]
+impl Model for PastMidnight {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.0.advance(86_400_000);
+        Ok(answer("cloud", 300))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn held_spend_of_a_call_that_ends_on_the_next_day_is_recorded() {
+    let ledger = Arc::new(KeyedHolds::default());
+    let clock = Arc::new(FixedClock::new(1_800_000_000_000));
+    let policy = RoutePolicy::parse(
+        "r.toml",
+        "name = \"r\"\n[[target]]\nid = \"cloud\"\n[budget]\ncloud_usd_per_day = 1.0\n",
+    )
+    .unwrap();
+    let model = RoutedModel::builder(policy)
+        .remote("cloud", Arc::new(PastMidnight(clock.clone())), price(1, 2))
+        .clock(clock)
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        ledger.total(),
+        300,
+        "spend written under a key its hold never held was dropped"
+    );
+    assert!(ledger.holds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_ledger_that_reuses_a_parked_hold_id_records_both_calls() {
+    let ledger = Arc::new(KeyedHolds {
+        same_id: true,
+        failures: AtomicUsize::new(3),
+        ..KeyedHolds::default()
+    });
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(300), Step::Reply(200)]);
+    let model = cloud_only(cloud, ledger.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(ledger.total(), 0, "the first write failed and stays parked");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *ledger.at_hold.lock().unwrap(),
+        [0, 0],
+        "the second hold reused id 1 while the first call's spend was parked"
+    );
+    assert_eq!(ledger.total(), 500, "a reused hold id lost a call's spend");
+}
