@@ -1618,6 +1618,42 @@ async fn tool_node_spend_is_recorded_once_per_ledger_key() {
 }
 
 #[tokio::test]
+async fn two_graph_runs_of_one_user_never_both_spend_the_room_in_tool_nodes() {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            let gate = gate.clone();
+            async move {
+                let _ = tokio::time::timeout(Duration::from_millis(300), gate.wait()).await;
+                let spent = troupekit_core::event::Usage {
+                    cost_usd_micros: ctx.max_usd_micros.unwrap_or(0),
+                    ..Default::default()
+                };
+                Ok(ToolOutput::text("spent").with_usage(spent))
+            }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut a = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io).await.unwrap();
+    let mut b = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io).await.unwrap();
+    let _ = tokio::join!(drive(&mut a, &f.io), drive(&mut b, &f.io));
+    let total = f.io.agent.ledger().period_total("user:u").await.unwrap();
+    assert!(total > 0, "the tool nodes spent nothing");
+    assert!(total <= 1_000_000, "two graph runs of one user spent {total} under a cap of 1000000");
+    let room = troupekit_agent::budget::period_room(&limits, f.io.agent.ledger()).await.unwrap();
+    assert_eq!(room, Some(1_000_000 - total), "a tool node hold outlived its step");
+}
+
+#[tokio::test]
 async fn a_failed_fan_out_still_charges_every_tool_branch() {
     let spend = |cost_usd_micros| troupekit_core::event::Usage {
         input_tokens: 0,

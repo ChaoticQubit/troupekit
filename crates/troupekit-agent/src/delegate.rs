@@ -549,6 +549,10 @@ impl Tool for AgentTool {
         drop(active);
         Ok(out)
     }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
 }
 
 /// The `delegate_work` and `ask_question` tools of a leader over a named
@@ -678,5 +682,9 @@ impl Tool for Delegate {
             member_args["context"] = json!(c);
         }
         tool.call(member_args, ctx).await
+    }
+
+    fn needs_held_room(&self) -> bool {
+        false
     }
 }

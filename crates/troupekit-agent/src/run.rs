@@ -1596,6 +1596,11 @@ impl AgentRun {
             .run
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros));
         let each = [run, period].into_iter().flatten().min().map(|room| room / count);
+        let holds = match self.hold_tools(io, calls, each).await {
+            Ok(holds) => holds,
+            Err(outcome) => return outcome,
+        };
+        assert_eq!(holds.len(), calls.len());
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
         let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());
@@ -1641,6 +1646,9 @@ impl AgentRun {
         .await;
         let (outputs, finished): (Vec<ToolOutput>, Vec<i64>) = outputs.into_iter().unzip();
         if let Err(outcome) = self.record_tools(io, calls, &outputs, started_ms, &finished).await {
+            for reservation in holds.into_iter().flatten() {
+                release(io, reservation).await;
+            }
             return outcome;
         }
         assert_eq!(outputs.len(), calls.len());
@@ -1650,11 +1658,12 @@ impl AgentRun {
         let before = self.usage.cost_usd_micros;
         self.usage += spent;
         assert!(self.usage.cost_usd_micros >= before, "tool spend only adds");
-        for out in &outputs {
+        for (out, held) in outputs.iter().zip(&holds) {
+            let hold = held.as_ref().and_then(budget::Reservation::stored);
             let unrecorded = keys.iter().filter(|k| !out.recorded_keys.contains(k));
             let spent = unrecorded.filter(|_| out.usage != Usage::default());
             self.unrecorded
-                .extend(spent.map(|k| (k.clone(), out.usage, None)));
+                .extend(spent.map(|k| (k.clone(), out.usage, hold)));
             self.unrecorded.extend(
                 out.owed
                     .iter()
@@ -1669,6 +1678,9 @@ impl AgentRun {
                 ok = false,
                 error = content(e.to_string()),
             );
+        }
+        for reservation in holds.into_iter().flatten() {
+            self.end_hold(io, reservation).await;
         }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {
@@ -1689,6 +1701,62 @@ impl AgentRun {
             .push(Message::new(Role::Tool, parts).expect("tool results form a valid tool message"));
         self.state = RunState::CallModel;
         StepOutcome::Continue
+    }
+
+    /// Holds `each` under the period caps, once per call in `calls` whose
+    /// allowed tool `needs_held_room`, so another run of the same user
+    /// cannot spend that room while the tools run. Each call gets its own
+    /// hold, since `record_held` ends a hold on a key at its first record.
+    /// Output: the holds by call index, or `Retry` when the ledger fails and
+    /// `Paused` when another run took the room, with every hold released.
+    async fn hold_tools(
+        &mut self,
+        io: &dyn AgentIo,
+        calls: &[PendingCall],
+        each: Option<u64>,
+    ) -> Result<Vec<Option<budget::Reservation>>, StepOutcome> {
+        let periods = Limits {
+            scope: self.limits.scope.clone(),
+            user: self.limits.user.clone(),
+            ..Limits::default()
+        };
+        let amount = match each {
+            Some(each) if each > 0 && (periods.scope.is_some() || periods.user.is_some()) => {
+                each.min(i64::MAX as u64)
+            }
+            _ => return Ok(calls.iter().map(|_| None).collect()),
+        };
+        let mut holds = Vec::with_capacity(calls.len());
+        for c in calls {
+            let held = self.spec.tools.contains(&c.name)
+                && io.tools().get(&c.name).is_some_and(|t| t.needs_held_room());
+            if !held {
+                holds.push(None);
+                continue;
+            }
+            let failed = match budget::admit(&periods, &Price::FREE, 0, amount, io.ledger()).await {
+                Ok(Ok(reservation)) => {
+                    holds.push(Some(reservation));
+                    continue;
+                }
+                Ok(Err(layer)) => {
+                    let reason = PauseReason::Budget { limit: layer.into() };
+                    assert!(matches!(self.state, RunState::CallTools { .. }), "tools are held in a tool step");
+                    self.state = RunState::Paused {
+                        reason: reason.clone(),
+                        resume: Box::new(self.state.clone()),
+                    };
+                    StepOutcome::Paused(reason)
+                }
+                Err(e) => unrecorded_retry(&e),
+            };
+            for reservation in holds.into_iter().flatten() {
+                release(io, reservation).await;
+            }
+            return Err(failed);
+        }
+        assert_eq!(holds.len(), calls.len(), "one entry per call");
+        Ok(holds)
     }
 
     /// Writes the step's tool calls to the interaction record, redacted,

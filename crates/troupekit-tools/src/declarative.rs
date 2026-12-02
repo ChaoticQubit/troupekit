@@ -339,6 +339,10 @@ impl Tool for HttpTool {
     fn uses_network(&self) -> bool {
         true
     }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

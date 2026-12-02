@@ -199,6 +199,15 @@ pub trait Tool: Send + Sync {
     fn uses_network(&self) -> bool {
         false
     }
+
+    /// Reports whether a call may spend money it does not admit itself, as
+    /// a tool returning `with_usage` does, so the calling run holds the
+    /// call's cap against its period caps while it runs. Default true.
+    /// Free tools and tools that admit their own spend, such as a member
+    /// agent run, return false and take no hold.
+    fn needs_held_room(&self) -> bool {
+        true
+    }
 }
 
 struct Networked(Arc<dyn Tool>);
@@ -215,6 +224,10 @@ impl Tool for Networked {
 
     fn uses_network(&self) -> bool {
         true
+    }
+
+    fn needs_held_room(&self) -> bool {
+        self.0.needs_held_room()
     }
 }
 
@@ -244,6 +257,10 @@ impl Tool for Hosted {
 
     fn uses_network(&self) -> bool {
         true
+    }
+
+    fn needs_held_room(&self) -> bool {
+        self.inner.needs_held_room()
     }
 }
 

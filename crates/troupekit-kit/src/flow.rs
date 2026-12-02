@@ -1219,6 +1219,10 @@ impl Tool for ItemsTool {
             serde_json::to_string(&texts).expect("a list of text serializes"),
         ))
     }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
 }
 
 /// Makes subgraph flow `table` start at a hidden step that copies parent
@@ -1321,5 +1325,9 @@ impl Tool for InputTool {
                 self.feed
             ))),
         }
+    }
+
+    fn needs_held_room(&self) -> bool {
+        false
     }
 }

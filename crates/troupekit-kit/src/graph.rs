@@ -1353,6 +1353,10 @@ impl Tool for StepTool {
         }
         Ok(ToolOutput::text(Value::String(out.content).to_string()))
     }
+
+    fn needs_held_room(&self) -> bool {
+        self.inner.needs_held_room()
+    }
 }
 
 /// Returns when to step `run` again because `outcome` ended it while it

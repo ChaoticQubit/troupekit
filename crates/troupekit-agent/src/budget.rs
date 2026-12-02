@@ -538,6 +538,13 @@ impl PeriodHold {
         self.0.amount
     }
 
+    /// The id of the store's hold, `None` for one kept in this process.
+    /// Spend recorded with `UsageLedger::record_held` under this id ends
+    /// the hold on each key it records.
+    pub fn stored(&self) -> Option<u64> {
+        self.0.stored()
+    }
+
     /// Ends the hold after the spend it covered is recorded.
     /// Input: the ledger it was taken on. Output: the store's error.
     pub async fn release(self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
@@ -567,6 +574,30 @@ pub async fn hold_period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Resu
     };
     assert!(held.amount <= room, "a hold never passes the room it read");
     Ok(Some(PeriodHold(held)))
+}
+
+/// Holds `amount` under the scope and user caps of `limits` on `ledger`,
+/// as `admit` holds a call, for a spender outside a run such as a graph
+/// tool node. Input: limits, amount (clamped to `i64::MAX`), ledger.
+/// Output: `None` with no period cap or an amount of 0, else the hold or
+/// the crossed layer.
+pub async fn hold_room(
+    limits: &Limits,
+    amount: u64,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<Result<PeriodHold, &'static str>>, CoreError> {
+    if (limits.scope.is_none() && limits.user.is_none()) || amount == 0 {
+        return Ok(None);
+    }
+    let periods = Limits {
+        scope: limits.scope.clone(),
+        user: limits.user.clone(),
+        ..Limits::default()
+    };
+    let amount = amount.min(i64::MAX as u64);
+    let held = admit(&periods, &Price::FREE, 0, amount, ledger).await?;
+    assert!(held.as_ref().is_ok_and(|r| r.amount == amount) || held.is_err(), "a hold is the amount asked");
+    Ok(Some(held.map(PeriodHold)))
 }
 
 /// Adds one call's `usage` to the ledger under the scope and user keys of

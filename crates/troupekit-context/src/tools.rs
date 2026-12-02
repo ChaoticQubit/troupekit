@@ -575,6 +575,9 @@ impl Tool for KitTool {
         assert!(estimate_tokens(&output) <= k.settings.result_budget_tokens, "tool output over its budget");
         Ok(ToolOutput::text(output).with_usage(spent))
     }
+    fn needs_held_room(&self) -> bool {
+        self.spec.name == SEARCH_KNOWLEDGE
+    }
 }
 
 /// Opens the `memory.*` span for one memory tool call: subject and
