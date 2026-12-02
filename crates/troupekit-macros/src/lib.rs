@@ -49,7 +49,8 @@ pub fn json_schema(item: TokenStream) -> TokenStream {
 /// Turns `fn calc() {}` into a fn returning a configured `Agent`: the doc
 /// comment becomes the instructions and the fn name, `_` read as `-`,
 /// the agent name. Keys such as `model`, `tools = [add]` and `evals`
-/// map to the builder methods of the same name.
+/// map to the builder methods of the same name; `cache = "off"`, `"local"`,
+/// `"provider"` or `"both"` calls `cache_mode` with that `CacheMode`.
 #[proc_macro_attribute]
 pub fn agent(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut source = tokens::Source::new();

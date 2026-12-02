@@ -376,3 +376,33 @@ async fn macro_team_takes_a_raw_string() {
         out.output()
     );
 }
+
+/// Answer without any cache.
+#[agent(model = "fake/m", cache = "off")]
+fn uncached() {}
+
+/// Answer from the local cache.
+#[agent(model = "fake/m", cache = "local")]
+fn local_cached() {}
+
+/// Answer through the vendor cache.
+#[agent(model = "fake/m", cache = "provider")]
+fn provider_cached() {}
+
+/// Answer through both caches.
+#[agent(model = "fake/m", cache = "both")]
+fn both_cached() {}
+
+#[tokio::test]
+async fn macro_cache_key_sets_each_cache_mode() {
+    use troupekit_providers::CacheMode;
+    for (agent, mode) in [
+        (uncached(), CacheMode::Off),
+        (local_cached(), CacheMode::Local),
+        (provider_cached(), CacheMode::Provider),
+        (both_cached(), CacheMode::Both),
+    ] {
+        let built = agent.model_client(echo_model()).build().await.unwrap();
+        assert_eq!(built.persona().cache.mode, mode);
+    }
+}

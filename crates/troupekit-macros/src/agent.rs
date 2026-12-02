@@ -6,7 +6,7 @@ use crate::tokens::{Delim, Error, Piece, SpanId, Tok};
 use crate::tool::crate_path;
 
 const WHAT: &str = "#[agent]";
-const KEYS: [&str; 35] = [
+const KEYS: [&str; 36] = [
     "model",
     "tools",
     "evals",
@@ -42,6 +42,7 @@ const KEYS: [&str; 35] = [
     "private",
     "tier",
     "record",
+    "cache",
 ];
 const TRACE_MESSAGE: &str = "trace = takes all or a list like [Tools, Laws]";
 const DEFAULT_CRATE: &str = "::troupekit";
@@ -60,6 +61,7 @@ pub struct Call {
 /// How a call passes its value: `Plain` as written, `Invoke` as the call
 /// `path()`, `InvokeList` as the one-element array `[path()]`.
 /// `Members(mode)` as `[path()]` followed by the `TeamMode` variant.
+/// `Cache(mode)` as the `CacheMode` variant, with no value tokens.
 /// `agents`, `delegates`, `handoffs`, `manages` and `members` name fns
 /// that return an Agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,7 @@ pub enum Shape {
     Invoke,
     InvokeList,
     Members(&'static str),
+    Cache(&'static str),
 }
 
 const TEAM_MODES: [(&str, &str); 5] = [
@@ -78,6 +81,14 @@ const TEAM_MODES: [(&str, &str); 5] = [
     ("tasks", "Tasks"),
 ];
 const TEAM_MESSAGE: &str = "team = takes one of route, coordinate, collaborate, broadcast, tasks";
+
+const CACHE_MODES: [(&str, &str); 4] = [
+    ("off", "Off"),
+    ("local", "Local"),
+    ("provider", "Provider"),
+    ("both", "Both"),
+];
+const CACHE_MESSAGE: &str = "cache = takes one of \"off\", \"local\", \"provider\", \"both\"";
 
 /// A validated `#[agent]` fn, ready for code generation.
 /// `name` is the persona name, `instructions` the doc comment unless an
@@ -297,6 +308,11 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                 }
             }
             "team" => team = Some((team_mode(arg)?, arg.key_span)),
+            "cache" => calls.push(Call {
+                method: "cache_mode",
+                value: Vec::new(),
+                shape: Shape::Cache(cache_mode(arg)?),
+            }),
             "agents" | "delegates" | "handoffs" | "manages" => {
                 let (method, shape) = match arg.key.as_str() {
                     "agents" => ("agent_tool", Shape::Invoke),
@@ -370,6 +386,14 @@ pub fn expand_agent(a: &AgentFn) -> Vec<Piece> {
     ))];
     for call in &a.calls {
         body.push(Piece::Code(format!(".{}", call.method)));
+        if let Shape::Cache(mode) = call.shape {
+            assert!(call.value.is_empty(), "a cache call carries only its mode");
+            body.push(Piece::Group(
+                Delim::Paren,
+                vec![Piece::Code(format!("{p}::CacheMode::{mode}"))],
+            ));
+            continue;
+        }
         let mut value: Vec<Piece> = call.value.clone();
         if call.shape != Shape::Plain {
             value.push(Piece::Code("()".into()));
@@ -470,6 +494,19 @@ fn team_mode(arg: &Arg) -> Result<&'static str, Error> {
         .chars()
         .next()
         .is_some_and(|c| c.is_ascii_uppercase()));
+    Ok(variant)
+}
+
+/// Reads the `cache` value, a string literal naming one cache mode, and
+/// returns its `CacheMode` variant name. Returns the cache error, which
+/// names all four modes, for any other value.
+fn cache_mode(arg: &Arg) -> Result<&'static str, Error> {
+    let fail = || Error::new(arg.value_span(), CACHE_MESSAGE);
+    let text = arg.string("cache").map_err(|_| fail())?;
+    let Some((_, variant)) = CACHE_MODES.iter().find(|(name, _)| *name == text) else {
+        return Err(fail());
+    };
+    assert!(variant.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
     Ok(variant)
 }
 
@@ -698,6 +735,29 @@ mod tests {
         let message = "manages = takes a list like [researcher, team::checker]";
         rejects("manages = []", &format!("{DOC}fn boss() {{}}"), message);
         rejects("manages = boss", &format!("{DOC}fn boss() {{}}"), message);
+    }
+
+    #[test]
+    fn cache_takes_one_of_four_modes_through_the_crate_path() {
+        let item = format!("{DOC}fn desk() {{}}");
+        for (name, variant) in CACHE_MODES {
+            let a = parse(&format!("cache = \"{name}\", crate = \"::kit\""), &item).unwrap();
+            assert_eq!(methods(&a), ["cache_mode"]);
+            assert_eq!(a.calls[0].shape, Shape::Cache(variant));
+            let pieces = expand_agent(&a);
+            let Some(Piece::Group(Delim::Brace, body)) = pieces.last() else {
+                panic!("the body is the last piece");
+            };
+            let Piece::Group(Delim::Paren, args) = &body[2] else {
+                panic!("cache_mode takes its mode");
+            };
+            let want = format!("::kit::__private::CacheMode::{variant}");
+            assert!(matches!(args.as_slice(), [Piece::Code(c)] if *c == want), "{args:?}");
+        }
+        let message = "cache = takes one of \"off\", \"local\", \"provider\", \"both\"";
+        rejects("cache = \"sometimes\"", &item, message);
+        rejects("cache = off", &item, message);
+        rejects("cache = \"Off\"", &item, message);
     }
 
     #[test]
