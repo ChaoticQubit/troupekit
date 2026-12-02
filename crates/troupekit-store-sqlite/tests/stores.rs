@@ -837,12 +837,89 @@ async fn a_record_against_a_live_hold_counts_once() {
     );
     store.record_held("user:3", usage, id).await.unwrap();
     assert_eq!(store.period_total("user:3").await.unwrap(), 40);
-    store.release(id).await.unwrap();
-    store.record_held("goal:3", usage, id).await.unwrap();
+    store
+        .record_held("goal:3", usage, id + 1_000)
+        .await
+        .unwrap();
     assert_eq!(
         store.period_total("goal:3").await.unwrap(),
         80,
         "a hold that is gone records as record does, never dropping a cost"
+    );
+}
+
+#[tokio::test]
+async fn a_record_retried_after_its_hold_was_released_counts_once() {
+    let t = temp();
+    let store = t.open().await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:6", 1_000), ("user:6", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:6", usage, id).await.unwrap();
+    store.release(id).await.unwrap();
+    assert_eq!(
+        store.held("user:6").await.unwrap(),
+        0,
+        "a released hold holds nothing"
+    );
+    store.record_held("goal:6", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:6").await.unwrap(),
+        40,
+        "a settle restored from an older checkpoint after the release counts once"
+    );
+    store.record_held("user:6", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("user:6").await.unwrap(),
+        40,
+        "a key the released hold still names records, never dropping a cost"
+    );
+    store.record_held("user:6", usage, id).await.unwrap();
+    assert_eq!(store.period_total("user:6").await.unwrap(), 40);
+}
+
+#[tokio::test]
+async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
+    let t = temp();
+    let ahead = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(500_000));
+    let behind = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(100_000));
+    let first = t.with(|b| b.clock(ahead.clone()).hold_ms(60_000)).await;
+    let second = t.with(|b| b.clock(behind.clone()).hold_ms(60_000)).await;
+    let caps = [("user:7", 100)];
+    let Hold::Held(id) = first.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    first.release(id).await.unwrap();
+    assert!(
+        matches!(second.hold(&caps, 100).await.unwrap(), Hold::Held(_)),
+        "a released hold must not count for a process whose clock reads earlier"
+    );
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 1,
+        output_tokens: 1,
+        cost_usd_micros: 30,
+    };
+    first.record_held("user:7", usage, id).await.unwrap();
+    assert_eq!(first.period_total("user:7").await.unwrap(), 30);
+    ahead.advance(30 * 24 * 3_600_000);
+    assert!(matches!(
+        first.hold(&[("other:7", 100)], 1).await.unwrap(),
+        Hold::Held(_)
+    ));
+    first.record_held("user:7", usage, id).await.unwrap();
+    assert_eq!(
+        first.period_total("user:7").await.unwrap(),
+        60,
+        "a released hold is purged after the retention, then records as record does"
     );
 }
 
