@@ -753,7 +753,8 @@ mod fields {
                 other
             };
             text_reply(
-                &json!({"next": next, "answer": format!("call {n}")}).to_string(),
+                &json!({"next": next, "reason": "bounce", "answer": format!("call {n}")})
+                    .to_string(),
                 10,
             )
         }));
