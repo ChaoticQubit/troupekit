@@ -2349,3 +2349,92 @@ async fn a_failed_remote_call_bills_the_search_allowance() {
         assert_eq!(ledger.costs(), [30 + 20_000], "stream {stream}");
     }
 }
+
+/// A spend store that keeps holds and records a held call's spend at most
+/// once per hold, as `SqliteStore::record_held` does, and whose first write
+/// lands and then reports an error, as a write whose answer was lost does.
+#[derive(Default)]
+struct LostAnswer {
+    store: HoldHandle,
+    writes: AtomicUsize,
+    recorded: Mutex<std::collections::BTreeSet<u64>>,
+}
+
+impl LostAnswer {
+    /// Reports the first write as failed after it landed. Output: the
+    /// result the write returns.
+    fn answer(&self) -> Result<(), troupekit_core::error::CoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(troupekit_core::error::CoreError::Store(
+                "connection reset".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for LostAnswer {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.store.record(key, usage).await?;
+        self.answer()
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.store.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.store.release(id).await
+    }
+
+    async fn record_held(
+        &self,
+        key: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.recorded.lock().unwrap().insert(hold) {
+            self.store.release(hold).await?;
+            self.store.record(key, usage).await?;
+        }
+        self.answer()
+    }
+}
+
+#[tokio::test]
+async fn held_spend_whose_write_answer_was_lost_is_recorded_once() {
+    let ledger = Arc::new(LostAnswer::default());
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(300), Step::Reply(300)]);
+    let model = cloud_only(cloud, ledger.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        ledger.writes.load(Ordering::SeqCst),
+        1,
+        "the first write landed and failed"
+    );
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
+    let store = ledger.store.0.lock().unwrap();
+    assert_eq!(
+        store.total, 600,
+        "a parked write retried after it landed counted twice"
+    );
+    assert!(store.holds.is_empty(), "every charged call's hold ended");
+}
