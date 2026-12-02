@@ -750,7 +750,10 @@ pub(crate) fn describe(persona: &Persona) -> String {
     text
 }
 
-fn retry_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+/// The wait before retry `attempt` (from 0): the server's `retry_after_ms`
+/// when given, else a doubling backoff from `BASE_RETRY_MS`, at most
+/// `MAX_RETRY_MS`. Output: the wait.
+pub(crate) fn retry_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
     let backoff = BASE_RETRY_MS.saturating_mul(1u64 << attempt.min(16));
     Duration::from_millis(retry_after_ms.unwrap_or(backoff).min(MAX_RETRY_MS))
 }

@@ -3,7 +3,10 @@ use crate::error::KitError;
 use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use troupekit_context::embed::{Embedder, Meter};
+use troupekit_agent::budget::{period_keys, Limits, UsageLedger};
+use troupekit_context::embed::{EmbedFailure, Embedded, Embedder, Meter};
+use troupekit_context::ContextError;
+use troupekit_core::error::CoreError;
 use troupekit_context::tools::{
     KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
@@ -95,14 +98,125 @@ impl AgentMemory {
     }
 }
 
+/// What a build's ingest could not write to the ledger: each period key
+/// with the usage it misses, and the last ledger error.
+#[derive(Debug, Default)]
+pub(crate) struct Owed {
+    pub(crate) owed: Vec<(String, Usage)>,
+    pub(crate) error: Option<CoreError>,
+}
+
+/// Writes a build's ingest spend to the ledger batch by batch, under the
+/// period keys of `limits`, each key tried `retries` more times on the kit
+/// backoff. A key it could not write is kept as owed, and from then on
+/// every embed is refused, so no more unrecorded spend is paid.
+pub(crate) struct Recorder<'a> {
+    limits: &'a Limits,
+    ledger: &'a dyn UsageLedger,
+    retries: u32,
+    state: Mutex<Owed>,
+}
+
+impl<'a> Recorder<'a> {
+    /// A recorder for one build. Input: the limits, ledger and retry count.
+    pub(crate) fn new(limits: &'a Limits, ledger: &'a dyn UsageLedger, retries: u32) -> Self {
+        Recorder { limits, ledger, retries, state: Mutex::new(Owed::default()) }
+    }
+
+    fn owes(&self) -> bool {
+        !self.state.lock().unwrap_or_else(|p| p.into_inner()).owed.is_empty()
+    }
+
+    /// Writes `usage` under each period key; a key that fails every try is
+    /// kept as owed with the error. A zero usage writes nothing.
+    async fn record(&self, usage: Usage) {
+        if usage == Usage::default() {
+            return;
+        }
+        for key in period_keys(self.limits) {
+            let mut attempt = 0;
+            let failed = loop {
+                match self.ledger.record(&key, usage).await {
+                    Ok(()) => break None,
+                    Err(_) if attempt < self.retries => {
+                        tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
+                        attempt += 1;
+                    }
+                    Err(e) => break Some(e),
+                }
+            };
+            if let Some(e) = failed {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.owed.push((key, usage));
+                state.error = Some(e);
+            }
+        }
+    }
+
+    /// Output: what could not be written, empty when every batch was.
+    pub(crate) fn into_owed(self) -> Owed {
+        self.state.into_inner().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// The ingest embedder as the build sees it: each call's usage, paid or
+/// failed, goes through the `Recorder` before the next call is sent, and
+/// a call after an unrecorded one is refused before it is paid.
+struct Recording<'a> {
+    inner: &'a dyn Embedder,
+    recorder: &'a Recorder<'a>,
+}
+
+#[async_trait::async_trait]
+impl Embedder for Recording<'_> {
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.inner.id()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.embed_metered(texts).await.map(|out| out.vectors).map_err(|failure| failure.error)
+    }
+
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
+        if self.recorder.owes() {
+            return Err(ContextError::Embed("the ingest spend so far could not be recorded".into()).into());
+        }
+        let out = self.inner.embed_metered(texts).await;
+        let usage = match &out {
+            Ok(done) => done.usage,
+            Err(failure) => failure.usage,
+        };
+        self.recorder.record(usage).await;
+        out
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        self.inner.price_usd_micros_per_mtok()
+    }
+
+    fn price_verified(&self) -> bool {
+        self.inner.price_verified()
+    }
+
+    fn max_batch(&self) -> Option<usize> {
+        self.inner.max_batch()
+    }
+}
+
 /// Opens the agent's memory and knowledge and adds their tools. The
-/// knowledge ingest's embed spend is added to `spent`, and an embed that
-/// could take it past `cap` USD micros is refused. Output: the agent and
-/// the preamble kit, or the error.
+/// knowledge ingest's embed spend is added to `spent` and written to the
+/// ledger by `recorder` call by call; an embed that could take it past
+/// `cap` USD micros is refused. Output: the agent and the preamble kit,
+/// or the error.
 pub(crate) async fn attach(
     mut agent: Agent,
     spent: &Mutex<Usage>,
     cap: Option<u64>,
+    recorder: &Recorder<'_>,
 ) -> Result<(Agent, Option<KnowledgeKit>), KitError> {
     let memory = agent.memory.take();
     let knowledge = agent.knowledge.take();
@@ -124,7 +238,7 @@ pub(crate) async fn attach(
                 None => agent.knowledge_embedder(k).await?,
             };
             Some((
-                open_knowledge(&name, k, embedder, &store_path, spent, cap).await?,
+                open_knowledge(&name, k, embedder, &store_path, spent, cap, recorder).await?,
                 store_path,
             ))
         }
@@ -199,6 +313,7 @@ async fn open_knowledge(
     path: &Path,
     spent: &Mutex<Usage>,
     cap: Option<u64>,
+    recorder: &Recorder<'_>,
 ) -> Result<Opened, KitError> {
     let store = SqliteStore::open(path).await?;
     let mut settings = VectorSettings::new(embedder.dims());
@@ -211,7 +326,8 @@ async fn open_knowledge(
         .with_chunk(k.chunk)
         .with_load(k.load.clone())
         .with_allow_remove_all(k.allow_remove_all);
-    let meter = Meter::new(embedder.as_ref(), spent).with_cap(cap);
+    let recording = Recording { inner: embedder.as_ref(), recorder };
+    let meter = Meter::new(&recording, spent).with_cap(cap);
     let report = ingest_dir(&vectors, &meter, &k.dir, &settings).await?;
     if !report.failed.is_empty() && !k.allow_failed {
         return Err(KitError::config(name, failed_message(&report.failed)));

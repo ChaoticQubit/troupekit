@@ -561,6 +561,7 @@ impl Agent {
         let (this, preamble) = {
             this.prepare(None, &route_ledger)?;
             let limits = this.limits.clone();
+            let retries = this.retries;
             let hold = if this.knowledge.is_some() {
                 troupekit_agent::budget::hold_period_room(&limits, ledger.as_ref()).await?
             } else {
@@ -568,10 +569,11 @@ impl Agent {
             };
             let cap = hold.as_ref().map(troupekit_agent::budget::PeriodHold::amount);
             let spent = std::sync::Mutex::new(troupekit_core::event::Usage::default());
-            let attached = crate::memory::attach(this, &spent, cap).await;
-            let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
-            if spent != troupekit_core::event::Usage::default() {
-                troupekit_agent::budget::record(&limits, ledger.as_ref(), spent).await?;
+            let recorder = crate::memory::Recorder::new(&limits, ledger.as_ref(), retries);
+            let attached = crate::memory::attach(this, &spent, cap, &recorder).await;
+            let owed = recorder.into_owed();
+            if let Some(error) = owed.error {
+                return Err(error.into());
             }
             if let Some(hold) = hold {
                 let _ = hold.release(ledger.as_ref()).await;
