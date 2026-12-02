@@ -14,6 +14,18 @@ pub struct TypedTool<A, F> {
     spec: ToolSpec,
     f: F,
     args: PhantomData<fn() -> A>,
+    held_room: bool,
+}
+
+impl<A, F> TypedTool<A, F> {
+    /// Marks this tool as one that runs a member agent, or anything else
+    /// that admits its own spend against the caller's period room, so its
+    /// call holds no room share of its own and the member is not paused
+    /// on room the call itself took. Output: the tool.
+    pub fn without_held_room(mut self) -> TypedTool<A, F> {
+        self.held_room = false;
+        self
+    }
 }
 
 /// Builds a tool called `name` from the argument type `A` and closure `f`.
@@ -39,6 +51,7 @@ where
         },
         f,
         args: PhantomData,
+        held_room: true,
     }
 }
 
@@ -57,6 +70,10 @@ where
         let parsed: A =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         (self.f)(parsed, ctx.clone()).await
+    }
+
+    fn needs_held_room(&self) -> bool {
+        self.held_room
     }
 }
 

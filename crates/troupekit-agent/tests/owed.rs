@@ -78,30 +78,6 @@ async fn tool_turn(run: &mut AgentRun, io: &dyn troupekit_agent::io::AgentIo) {
     }
 }
 
-/// A host tool that calls a member agent, wrapping `inner`. It takes no
-/// hold in its caller's tool step, as `AgentTool` takes none, since the
-/// member admits its own spend against the same period caps.
-struct Unheld(Arc<dyn Tool>);
-
-#[async_trait]
-impl Tool for Unheld {
-    fn spec(&self) -> &ToolSpec {
-        self.0.spec()
-    }
-
-    async fn call(
-        &self,
-        args: serde_json::Value,
-        ctx: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        self.0.call(args, ctx).await
-    }
-
-    fn needs_held_room(&self) -> bool {
-        false
-    }
-}
-
 /// The member records its first call, the ledger refuses its second, and
 /// the member stops owing that one. The caller must record only the owed
 /// call under the shared key, never the member's whole usage again.
@@ -901,10 +877,8 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
     s.io.ledger = ledger.clone();
     let (signal, down) = (a_done.clone(), ledger.clone());
     s.io.tools
-        .register(Arc::new(Unheld(Arc::new(typed_tool(
-            "a",
-            "member a",
-            move |_: Q, ctx: ToolContext| {
+        .register(Arc::new(
+            typed_tool("a", "member a", move |_: Q, ctx: ToolContext| {
                 let (a, signal, down) = (a.clone(), signal.clone(), down.clone());
                 async move {
                     down.down.store(true, Ordering::SeqCst);
@@ -914,21 +888,21 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
                     signal.notify_one();
                     out
                 }
-            },
-        )))))
+            })
+            .without_held_room(),
+        ))
         .unwrap();
     s.io.tools
-        .register(Arc::new(Unheld(Arc::new(typed_tool(
-            "b",
-            "member b",
-            move |_: Q, ctx: ToolContext| {
+        .register(Arc::new(
+            typed_tool("b", "member b", move |_: Q, ctx: ToolContext| {
                 let (b, wait) = (b.clone(), a_done.clone());
                 async move {
                     wait.notified().await;
                     troupekit_tools::Tool::call(b.as_ref(), json!({"task": "Go"}), &ctx).await
                 }
-            },
-        )))))
+            })
+            .without_held_room(),
+        ))
         .unwrap();
     let limits = Limits {
         user: Some(PeriodLimit {
@@ -1005,26 +979,29 @@ impl Rerun {
         let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (l, keep) = (ledger.clone(), keep_refused.clone());
         s.io.tools
-            .register(Arc::new(Unheld(Arc::new(typed_tool(
-                "helper",
-                "asks the member",
-                move |_: Q, ctx: ToolContext| {
-                    let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
-                    async move {
-                        l.refused.lock().unwrap().push("goal:1".into());
-                        let out = troupekit_tools::Tool::call(
-                            member.as_ref(),
-                            json!({"task": "Go"}),
-                            &ctx,
-                        )
-                        .await;
-                        if !keep.load(Ordering::SeqCst) {
-                            l.refused.lock().unwrap().clear();
+            .register(Arc::new(
+                typed_tool(
+                    "helper",
+                    "asks the member",
+                    move |_: Q, ctx: ToolContext| {
+                        let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                        async move {
+                            l.refused.lock().unwrap().push("goal:1".into());
+                            let out = troupekit_tools::Tool::call(
+                                member.as_ref(),
+                                json!({"task": "Go"}),
+                                &ctx,
+                            )
+                            .await;
+                            if !keep.load(Ordering::SeqCst) {
+                                l.refused.lock().unwrap().clear();
+                            }
+                            out
                         }
-                        out
-                    }
-                },
-            )))))
+                    },
+                )
+                .without_held_room(),
+            ))
             .unwrap();
         let run = AgentRun::new(
             &persona("tools = ['helper']"),
@@ -1213,22 +1190,28 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
     let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (l, keep) = (ledger.clone(), keep_refused.clone());
     s.io.tools
-        .register(Arc::new(Unheld(Arc::new(typed_tool(
-            "helper",
-            "asks the member",
-            move |_: Q, ctx: ToolContext| {
-                let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
-                async move {
-                    let out =
-                        troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx)
-                            .await;
-                    if !keep.load(Ordering::SeqCst) {
-                        l.refused.lock().unwrap().clear();
+        .register(Arc::new(
+            typed_tool(
+                "helper",
+                "asks the member",
+                move |_: Q, ctx: ToolContext| {
+                    let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                    async move {
+                        let out = troupekit_tools::Tool::call(
+                            member.as_ref(),
+                            json!({"task": "Go"}),
+                            &ctx,
+                        )
+                        .await;
+                        if !keep.load(Ordering::SeqCst) {
+                            l.refused.lock().unwrap().clear();
+                        }
+                        out
                     }
-                    out
-                }
-            },
-        )))))
+                },
+            )
+            .without_held_room(),
+        ))
         .unwrap();
     let start = AgentRun::new(
         &persona("tools = ['helper']"),

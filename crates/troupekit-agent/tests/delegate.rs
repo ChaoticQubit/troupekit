@@ -871,3 +871,71 @@ fn owed_tuples(out: &ToolOutput) -> Vec<(String, Usage, Option<u64>)> {
         .map(|e| (e.key.clone(), e.usage, e.hold))
         .collect()
 }
+
+/// rev-01 R-D2b: a host `typed_tool` that runs a member, marked
+/// `without_held_room`, holds no room share for its call, so the member
+/// admits its own call under the leader's user cap, runs once and is
+/// counted once under the user key.
+#[tokio::test]
+async fn a_typed_tool_running_a_member_without_held_room_completes_and_counts_once() {
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let shared = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let mut leader_side = setup(
+        vec![tool_call("c1", "asks", json!({"q": "Go"})), text("done")],
+        PRICE,
+    );
+    leader_side.io.ledger = shared.clone();
+    let member_side = setup(vec![text("member answer")], PRICE);
+    let mut member_io =
+        SimpleIo::new(ToolRegistry::new()).with_model("fake/m", member_side.model.clone(), PRICE);
+    member_io.ledger = shared.clone();
+    let member_tool = Arc::new(
+        AgentTool::new(
+            "helper",
+            "Asks the helper.",
+            member("helper", "fake/m", "max_tokens = 64"),
+            Arc::new(member_io),
+            DelegateSettings::default(),
+        )
+        .unwrap(),
+    );
+    let asks = troupekit_tools::typed_tool(
+        "asks",
+        "Asks the helper.",
+        move |_: crate::run::Q, ctx: ToolContext| {
+            let member_tool = member_tool.clone();
+            async move { member_tool.call(json!({"task": "Go"}), &ctx).await }
+        },
+    )
+    .without_held_room();
+    assert!(!asks.needs_held_room());
+    leader_side.io.tools.register(Arc::new(asks)).unwrap();
+    let mut run = troupekit_agent::AgentRun::new(
+        &crate::run::persona("tools = ['asks']"),
+        vec![Message::text(Role::User, "Plan it")],
+        limits,
+        &leader_side.io,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            crate::run::step_to_end(&mut run, &leader_side.io).await,
+            troupekit_agent::run::StepOutcome::Done(_)
+        ),
+        "a member under an unheld typed tool paused: {:?}",
+        run.state()
+    );
+    assert_eq!(member_side.model.seen().len(), 1, "the member ran once");
+    assert_eq!(
+        shared.usage("user:u").cost_usd_micros,
+        run.usage().cost_usd_micros,
+        "the member's spend is counted once under the user key"
+    );
+}
