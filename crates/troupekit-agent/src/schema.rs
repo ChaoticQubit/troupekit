@@ -4,6 +4,24 @@ use serde_json::{Map, Value, json};
 /// Each key is a top-level field and each value a type: `string`, `int`,
 /// `number`, `bool`, `list`, `list<T>`, `{a, b: T}`, `enum(x, y)`, with a
 /// trailing `?` for nullable. Every object forbids extra keys and requires all.
+///
+/// # Errors
+///
+/// Returns the reason when the table is empty, a field name is not
+/// `[a-z_][a-z0-9_]*`, a type is not a string, or a type does not parse.
+///
+/// # Examples
+///
+/// ```
+/// use serde_json::json;
+/// use troupekit_agent::{compile_output, validate};
+///
+/// let fields: toml::Table = toml::from_str("steps = 'list<string>'\ndone = 'bool'")?;
+/// let schema = compile_output(&fields)?;
+/// assert!(validate(&schema, &json!({"steps": ["warm up"], "done": true})).is_empty());
+/// assert!(!validate(&schema, &json!({"steps": ["warm up"]})).is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn compile_output(fields: &toml::Table) -> Result<Value, String> {
     if fields.is_empty() {
         return Err("output has no fields".into());
@@ -34,7 +52,10 @@ pub fn validate(schema: &Value, value: &Value) -> Vec<String> {
 
 /// Parses a model's answer as JSON. Surrounding whitespace and one code
 /// fence (with or without a `json` tag) are removed first.
-/// Returns the value, or why the text is not JSON.
+///
+/// # Errors
+///
+/// Returns why the text is not JSON.
 pub fn parse_json(text: &str) -> Result<Value, String> {
     let t = text.trim();
     let inner = t

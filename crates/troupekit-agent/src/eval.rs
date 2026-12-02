@@ -17,9 +17,33 @@ pub type EvalFn = Arc<dyn Fn(&Value, &[Value]) -> Result<(), String> + Send + Sy
 /// the judge's share of the budget estimate.
 pub const JUDGE_MAX_TOKENS: u32 = 512;
 
-/// Deterministic evals by name. Starts with the built-in `min_items`;
-/// hosts register domain evals such as `no_overlap`. The name `judge` is
-/// reserved for the LLM judge, which runs through the run's model.
+/// Deterministic evals by name.
+///
+/// Starts with the built-in `min_items`; hosts register domain evals such
+/// as `no_overlap`. The name `judge` is reserved for the LLM judge, which
+/// runs through the run's model.
+///
+/// # Examples
+///
+/// ```
+/// use serde_json::Value;
+/// use std::sync::Arc;
+/// use troupekit_agent::EvalRegistry;
+///
+/// fn not_empty(output: &Value, _args: &[Value]) -> Result<(), String> {
+///     if output.as_object().is_some_and(|o| !o.is_empty()) {
+///         Ok(())
+///     } else {
+///         Err("output is empty".into())
+///     }
+/// }
+///
+/// let mut evals = EvalRegistry::new();
+/// evals.register("not_empty", Arc::new(not_empty))?;
+/// assert!(evals.get("min_items").is_some());
+/// assert!(evals.register("judge", Arc::new(not_empty)).is_err());
+/// # Ok::<(), troupekit_agent::AgentError>(())
+/// ```
 #[derive(Clone)]
 pub struct EvalRegistry {
     evals: HashMap<String, EvalFn>,
@@ -34,7 +58,6 @@ impl Default for EvalRegistry {
 impl EvalRegistry {
     /// Builds a registry holding the built-in `min_items(path, n)`: at
     /// least `n` values at `path`, where an array counts its items.
-    /// Returns the registry.
     pub fn new() -> Self {
         let mut evals: HashMap<String, EvalFn> = HashMap::new();
         evals.insert("min_items".into(), Arc::new(min_items));
@@ -42,8 +65,11 @@ impl EvalRegistry {
     }
 
     /// Adds eval `name` running `f`.
-    /// Returns `Setup` when the name is not `[a-z_][a-z0-9_]*`,
-    /// is `judge` or is already registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Setup`] when the name is not
+    /// `[a-z_][a-z0-9_]*`, is `judge` or is already registered.
     pub fn register(&mut self, name: &str, f: EvalFn) -> Result<(), AgentError> {
         if !is_ident(name) || name == "judge" || self.evals.contains_key(name) {
             return Err(AgentError::Setup(format!(
@@ -54,15 +80,13 @@ impl EvalRegistry {
         Ok(())
     }
 
-    /// Looks up eval `name`.
-    /// Returns the eval function, or `None` when it is not
-    /// registered.
+    /// Looks up eval `name`, or `None` when it is not registered.
     pub fn get(&self, name: &str) -> Option<&EvalFn> {
         self.evals.get(name)
     }
 }
 
-/// Every value at dotted `path` in `value`. A segment applied to an array
+/// Returns every value at dotted `path` in `value`. A segment applied to an array
 /// applies to each item, so `actions.minutes` lists each action's minutes.
 /// Missing keys yield nothing.
 pub fn lookup<'a>(value: &'a Value, path: &str) -> Vec<&'a Value> {
@@ -123,8 +147,11 @@ pub fn judge_request(criteria: &str, answer: &Value) -> CompletionRequest {
 }
 
 /// Reads a judge reply `text` and compares its score with `min_score`.
-/// Returns `Err` with the score and reason when it is below the minimum,
-/// or when the reply has no score from 0 to 10.
+///
+/// # Errors
+///
+/// Returns the score and reason when the score is below the minimum, and
+/// a reason when the reply is not JSON or has no score from 0 to 10.
 pub fn judge_verdict(text: &str, min_score: f64) -> Result<(), String> {
     let v = parse_json(text)?;
     let score = v["score"]
@@ -140,7 +167,10 @@ pub fn judge_verdict(text: &str, min_score: f64) -> Result<(), String> {
 
 /// The user message that starts a repair round: lists every failed check
 /// and asks for one corrected answer.
-/// Returns the message.
+///
+/// # Panics
+///
+/// Panics when `errors` is empty.
 pub fn repair_message(errors: &[String]) -> Message {
     assert!(!errors.is_empty(), "a repair needs at least one failure");
     let list: Vec<String> = errors.iter().map(|e| format!("- {e}")).collect();

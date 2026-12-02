@@ -7,13 +7,31 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
+    /// The function name.
     pub name: String,
+    /// The arguments, in the order written.
     pub args: Vec<Value>,
 }
 
 /// Parses `src` as `name(arg, ...)`: a name of `[a-z_][a-z0-9_]*`, then
 /// arguments that are single- or double-quoted strings, numbers or bare
-/// words of `[A-Za-z0-9_./-]`. Returns the call, or why it does not parse.
+/// words of `[A-Za-z0-9_./-]`.
+///
+/// # Errors
+///
+/// Returns why `src` does not parse: no `(`, a bad name, no closing `)`,
+/// an unclosed string, a trailing comma or an unexpected character.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_agent::parse_call;
+///
+/// let call = parse_call("min_items(actions, 3)")?;
+/// assert_eq!(call.name, "min_items");
+/// assert_eq!(call.args, [serde_json::json!("actions"), serde_json::json!(3)]);
+/// # Ok::<(), String>(())
+/// ```
 pub fn parse_call(src: &str) -> Result<Call, String> {
     let s = src.trim();
     let open = s
@@ -48,8 +66,8 @@ pub fn parse_call(src: &str) -> Result<Call, String> {
 }
 
 /// Reports whether `s` is an identifier of `[a-z_][a-z0-9_]*`.
-/// Call names, eval names and output field names all follow it.
-/// Returns false for an empty string.
+/// Call names, eval names and output field names all follow it. An empty
+/// string is not one.
 pub fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     chars
