@@ -363,6 +363,13 @@ pub trait JobQueue: Send + Sync {
     /// a stale or ended lease, or `NotFound` once a private lease ended.
     /// The default returns `Store` naming the queue type, which hosts and
     /// kit graphs refuse at start.
+    /// Reports whether `renew` works on this queue. A host fails a job it
+    /// cannot keep leased instead of stepping it. Override it to return
+    /// true together with `renew`. Read only.
+    fn renews(&self) -> bool {
+        false
+    }
+
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         let _ = (lease, lease_ms);
         Err(CoreError::Store(format!(
