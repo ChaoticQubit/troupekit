@@ -401,8 +401,9 @@ async fn in_turn<T>(
 /// The body of `admit`, run while holding the ledger's turn when a period
 /// layer is set. Flat layers first; then the store's hold when the ledger
 /// keeps holds and the estimate is above zero, else the in-process check
-/// and reservation. A store refusal is `scope` or `user` when the recorded
-/// spend crosses that cap on its own, else `scope_held` or `user_held`.
+/// and reservation. A store refusal is the named cap when its recorded
+/// spend crosses it on its own, else the layer `period_crossed` reads over
+/// every cap, else the named cap's held layer; it never admits.
 /// Output: the reservation, or the first crossed layer.
 async fn admit_in_turn(
     limits: &Limits,
@@ -440,8 +441,11 @@ async fn admit_in_turn(
                     .get(at)
                     .expect("the store names one of the caps it was given");
                 let spent = ledger.period_total(&l.key).await;
-                let alone = spent.is_ok_and(|s| s.saturating_add(estimate) > l.max_usd_micros);
-                return Ok(Err(if alone { name } else { held_name }));
+                if spent.is_ok_and(|s| s.saturating_add(estimate) > l.max_usd_micros) {
+                    return Ok(Err(name));
+                }
+                let layer = period_crossed(limits, estimate, ledger, id).await;
+                return Ok(Err(layer.ok().flatten().unwrap_or(held_name)));
             }
             Hold::Unsupported => {}
         }
@@ -941,6 +945,52 @@ mod tests {
             Some("user")
         );
         assert_eq!(store.held("team:8").await.unwrap(), 0, "a refusal holds nothing");
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_on_a_held_cap_names_another_cap_spent_alone() {
+        let store = StoreHandle::default();
+        let other = store.clone();
+        assert!(matches!(
+            other.hold(&[("team:3", 1_000)], 990).await.unwrap(),
+            Hold::Held(_)
+        ));
+        store
+            .record(
+                "user:3",
+                Usage {
+                    cost_usd_micros: 90,
+                    ..Usage::default()
+                },
+            )
+            .await
+            .unwrap();
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "team:3".into(),
+                max_usd_micros: 1_000,
+            }),
+            user: Some(PeriodLimit {
+                key: "user:3".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        assert_eq!(
+            admit(&limits, &PRICE, 0, 20, &store).await.unwrap().err(),
+            Some("user"),
+            "the store named the held scope cap, but user is spent on its own"
+        );
+        assert_eq!(
+            check(&limits, &PRICE, 0, 20, &store).await.unwrap(),
+            Some("user")
+        );
+        assert_eq!(
+            store.held("team:3").await.unwrap(),
+            990,
+            "a refusal holds nothing"
+        );
+        assert_eq!(store.held("user:3").await.unwrap(), 0);
     }
 
     const PRICE: Price = Price {
