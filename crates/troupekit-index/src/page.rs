@@ -217,9 +217,9 @@ fn decode_node(index: &Hnsw, id: u64, top: u8, bytes: &[u8]) -> Result<NodePage,
     Ok(NodePage { level, layers })
 }
 
-/// Drains the change sets of an HNSW index into pages.
-/// Input: the index. Output: the header first when it changed, then
-/// `Put` per changed node and `Delete` per dropped node, by id order.
+/// Drains the change sets of an HNSW index into pages: the header first
+/// when it changed, then `Put` per changed node and `Delete` per dropped
+/// node, by id order.
 pub(crate) fn take_changes(index: &mut Hnsw) -> Vec<PageChange> {
     let mut out = Vec::new();
     if index.header_dirty {
@@ -246,9 +246,8 @@ pub(crate) fn take_changes(index: &mut Hnsw) -> Vec<PageChange> {
     out
 }
 
-/// Restores an HNSW index from live vectors and persisted pages.
-/// Input: an empty index, the store's live vectors and its pages.
-/// Output: `Ok`, or `CorruptPage` with the index left empty.
+/// Restores an empty HNSW index from live vectors and persisted pages,
+/// leaving it empty on any error.
 pub(crate) fn restore(
     index: &mut Hnsw,
     vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>,

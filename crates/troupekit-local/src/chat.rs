@@ -13,9 +13,22 @@ use troupekit_providers::{FailedCall, Model};
 
 const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 
-/// Settings of a `LocalChat`: tool mode, the temperature used when a
-/// request has none, the sampling seed, whether end of text is banned
-/// and an optional minimum confidence. Defaults are plan rows S18 to S22.
+/// Settings of a [`LocalChat`]: tool mode, the temperature used when a
+/// request has none, the sampling seed, whether end of text is banned and
+/// an optional minimum confidence.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_local::{LocalChatSettings, ToolMode};
+///
+/// let settings = LocalChatSettings::default()
+///     .with_tool_mode(ToolMode::Required)
+///     .with_default_temperature(5.0)
+///     .with_min_confidence(Some(0.6));
+/// assert_eq!(settings.default_temperature(), 2.0);
+/// assert_eq!(settings.min_confidence(), Some(0.6));
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalChatSettings {
@@ -39,17 +52,17 @@ impl Default for LocalChatSettings {
 }
 
 impl LocalChatSettings {
-    /// Sets whether the model may answer in text when tools are offered.
-    /// `Required` asks for exactly one tool call.
-    /// Default `Auto`.
+    /// Sets whether the model may answer in text when tools are offered,
+    /// [`ToolMode::Auto`] by default; [`ToolMode::Required`] asks for
+    /// exactly one tool call.
     pub fn with_tool_mode(mut self, tool_mode: ToolMode) -> Self {
         self.tool_mode = tool_mode;
         self
     }
 
-    /// Sets the temperature used when a request has none (0 to 2).
-    /// Values outside the range are clamped.
-    /// Default 0.7.
+    /// Sets the temperature used when a request has none, 0.7 by default.
+    ///
+    /// Values are clamped to 0 through 2; a non-finite value sets 0.7.
     pub fn with_default_temperature(mut self, temperature: f64) -> Self {
         self.default_temperature = if temperature.is_finite() {
             temperature.clamp(0.0, 2.0)
@@ -59,26 +72,30 @@ impl LocalChatSettings {
         self
     }
 
-    /// Sets the sampling seed, so runs repeat for the same input.
-    /// Input: any u32.
-    /// Default `0x5452_4B54`.
+    /// Sets the sampling seed, `0x5452_4B54` by default, so runs repeat
+    /// for the same input.
     pub fn with_seed(mut self, seed: u32) -> Self {
         self.seed = seed;
         self
     }
 
-    /// Bans end of text, so generation runs to `max_tokens`.
-    /// Only for fixed-length runs such as benchmarks and kill tests.
-    /// Default false.
+    /// Bans end of text, so generation runs to the request's `max_tokens`;
+    /// false by default.
+    ///
+    /// Meant only for fixed-length runs such as benchmarks.
     pub fn with_ban_eos(mut self, ban_eos: bool) -> Self {
         self.ban_eos = ban_eos;
         self
     }
 
-    /// Sets the minimum confidence (geometric mean token probability,
-    /// 0 to 1) below which a call fails with a `Server` error a router
-    /// may fall back on. While set, a streamed reply is held and sent only
-    /// after it passes. Default `None` (off: one softmax per token).
+    /// Sets the minimum confidence, the geometric mean token probability
+    /// from 0 to 1, below which a call fails; `None` (off) by default.
+    ///
+    /// The failure is a `ProviderErrorKind::Server` error a router may
+    /// fall back on. While set, a streamed reply is held and sent only
+    /// after it passes, and each token costs one softmax over the
+    /// vocabulary. Values are clamped to 0 through 1; a non-finite value
+    /// turns the check off.
     pub fn with_min_confidence(mut self, min_confidence: Option<f64>) -> Self {
         self.min_confidence = min_confidence
             .filter(|c| c.is_finite())
@@ -86,45 +103,59 @@ impl LocalChatSettings {
         self
     }
 
-    /// Returns the tool mode.
-    /// Input: none.
-    /// Default `Auto`.
+    /// Returns the tool mode, [`ToolMode::Auto`] by default.
     pub fn tool_mode(&self) -> ToolMode {
         self.tool_mode
     }
 
-    /// Returns the temperature used when a request has none.
-    /// Input: none.
-    /// Default 0.7.
+    /// Returns the temperature used when a request has none, 0.7 by
+    /// default.
     pub fn default_temperature(&self) -> f64 {
         self.default_temperature
     }
 
-    /// Returns the sampling seed.
-    /// Input: none.
-    /// Default `0x5452_4B54`.
+    /// Returns the sampling seed, `0x5452_4B54` by default.
     pub fn seed(&self) -> u32 {
         self.seed
     }
 
-    /// Returns whether end of text is banned.
-    /// Input: none.
-    /// Default false.
+    /// Returns whether end of text is banned, false by default.
     pub fn ban_eos(&self) -> bool {
         self.ban_eos
     }
 
-    /// Returns the minimum confidence, or `None` when off.
-    /// Input: none.
-    /// Default `None`.
+    /// Returns the minimum confidence, or `None` when the check is off.
     pub fn min_confidence(&self) -> Option<f64> {
         self.min_confidence
     }
 }
 
-/// A local model behind the `Model` interface, so the same agent runs
-/// on device. Renders requests through the model's chat template,
-/// generates on a blocking thread and cancels when the future is dropped.
+/// A [`LocalModel`] behind the `troupekit_providers::Model` interface, so
+/// the same agent runs on device.
+///
+/// It renders requests through the model's chat template, generates on a
+/// blocking thread and cancels the run when the future is dropped. Usage
+/// reports `cost_usd_micros: 0`, and a failed call is billed nothing.
+///
+/// # Examples
+///
+/// ```no_run
+/// # #[cfg(feature = "llama")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::path::Path;
+/// use std::sync::Arc;
+/// use troupekit_local::llama::{LlamaModel, LlamaSettings};
+/// use troupekit_local::{LocalChat, LocalChatSettings, ToolMode};
+///
+/// let model = LlamaModel::load(Path::new("models/model.gguf"), LlamaSettings::default())?;
+/// let chat = LocalChat::new(Arc::new(model), "local-qwen")
+///     .with_settings(LocalChatSettings::default().with_tool_mode(ToolMode::Auto));
+/// assert_eq!(chat.settings().tool_mode(), ToolMode::Auto);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "llama"))]
+/// # fn main() {}
+/// ```
 pub struct LocalChat {
     model: Arc<dyn LocalModel>,
     id: String,
@@ -149,9 +180,8 @@ impl Drop for CancelOnDrop {
 }
 
 impl LocalChat {
-    /// Wraps a loaded local model with default settings.
-    /// Input: the model and the id `Model::id` returns.
-    /// Output: the chat model.
+    /// Wraps a loaded local model with default settings; `id` is what
+    /// `Model::id` returns.
     pub fn new(model: Arc<dyn LocalModel>, id: impl Into<String>) -> Self {
         Self {
             model,
@@ -161,16 +191,12 @@ impl LocalChat {
     }
 
     /// Replaces the settings.
-    /// Input: the settings.
-    /// Output: the chat model.
     pub fn with_settings(mut self, settings: LocalChatSettings) -> Self {
         self.settings = settings;
         self
     }
 
     /// Returns the settings.
-    /// Input: none.
-    /// Output: the settings.
     pub fn settings(&self) -> &LocalChatSettings {
         &self.settings
     }
@@ -415,7 +441,7 @@ impl LocalChat {
     }
 }
 
-/// Names the next local tool call. Input: the request history. Output:
+/// Names the next local tool call from the request history:
 /// `local-N` with N one above the highest `local-N` call id kept in the
 /// history (1 when there is none), so a history that dropped earlier
 /// calls still gets an id no kept call uses.
@@ -436,7 +462,7 @@ fn next_call_id(messages: &[Message]) -> String {
 /// a user turn: `<tool_response>\n...\n</tool_response>`, which the
 /// template reads as a tool turn and not as a new question. A failed
 /// call's content starts with `error: `; a closing tag inside the content
-/// is escaped so a tool cannot end the block early. Output: the block.
+/// is escaped so a tool cannot end the block early.
 fn tool_response(content: &str, is_error: bool) -> String {
     let body = content.replace(TOOL_RESPONSE_CLOSE, "<\\/tool_response>");
     assert!(!body.contains(TOOL_RESPONSE_CLOSE));
@@ -447,8 +473,8 @@ fn tool_response(content: &str, is_error: bool) -> String {
 /// Refuses a local reply that holds no answer: one that ends inside its
 /// `<think>` block, or one the output cap cut before any answer text or
 /// inside a tool call. A seeded local run would repeat the same cut, so
-/// the error is a `Decode`, which no retry repeats. Input: the
-/// generation, the cap and whether the turn offered tools.
+/// the error is a `Decode`, which no retry repeats; `tools` says whether
+/// the turn offered tools.
 fn check_answered(
     generation: &Generation,
     max_tokens: usize,
@@ -570,9 +596,8 @@ impl Model for LocalChat {
         self.run(req, on_delta).await
     }
 
-    /// Runs `complete`; a failure is billed nothing, since the model runs
-    /// on the device and no provider charges for it. Output: the reply or
-    /// the failed call with zero usage.
+    /// Runs `complete`; a failure carries zero usage and is billed nothing,
+    /// since the model runs on the device and no provider charges for it.
     async fn complete_billed(
         &self,
         req: &CompletionRequest,
@@ -580,8 +605,8 @@ impl Model for LocalChat {
         self.complete(req).await.map_err(FailedCall::from)
     }
 
-    /// Runs `stream`; a failure is billed nothing, as for
-    /// `complete_billed`. Output: the reply or the failed call.
+    /// Runs `stream`; a failure carries zero usage and is billed nothing,
+    /// as for `complete_billed`.
     async fn stream_billed(
         &self,
         req: &CompletionRequest,

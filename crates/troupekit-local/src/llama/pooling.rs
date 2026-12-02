@@ -9,9 +9,8 @@ pub(crate) enum Pooling {
 }
 
 /// Maps a context's `llama_pooling_type` (`llama.h:178-184` at the pin)
-/// to how `embed` reads it. Input: the value. Output: the reading, or
-/// the message refusing rank pooling (a score, not a vector) and any
-/// unknown value.
+/// to how `embed` reads it, refusing rank pooling (a score, not a vector)
+/// and any unknown value.
 pub(crate) fn embedding_pooling(kind: i32) -> Result<Pooling, String> {
     match kind {
         0 => Ok(Pooling::TokenMean),

@@ -41,9 +41,12 @@ impl Ord for Cand {
 
 /// Approximate index after Malkov and Yashunin: a layered graph with
 /// greedy descent and a beam search of width `ef` on layer 0.
+///
 /// Removal unlinks the node at once and repairs its neighbours, so no
 /// removed vector stays in memory or in a page; past
-/// `max_deleted_fraction` removals the graph rebuilds in id order.
+/// [`HnswParams::max_deleted_fraction`](crate::HnswParams::max_deleted_fraction)
+/// removals the graph rebuilds in id order. Build one with
+/// [`new_index`](crate::new_index) and [`IndexKind::Hnsw`](crate::IndexKind::Hnsw).
 #[derive(Debug)]
 pub struct Hnsw {
     pub(crate) dims: usize,
@@ -65,9 +68,7 @@ pub struct Hnsw {
 }
 
 impl Hnsw {
-    /// Builds an empty HNSW index with validated params.
-    /// Input: `dims` checked by `new_index`, params checked by
-    /// `validate_params`. Output: the empty index.
+    /// Builds an empty HNSW index from `dims` and params already checked.
     pub(crate) fn new(dims: usize, quant: Quantization, params: HnswParams) -> Self {
         assert!(dims > 0 && dims <= crate::MAX_DIMS, "dims out of range");
         assert!(
@@ -123,9 +124,8 @@ impl Hnsw {
         }
     }
 
-    /// Beam search of width `ef` on one layer from the entry slots.
-    /// Every reachable node may be traversed; only `returnable` ones
-    /// enter the result. Output: best first, at most `ef` long.
+    /// Beam search of width `ef` on one layer from the entry slots,
+    /// returning at most `ef` `returnable` nodes, best first.
     fn search_layer(
         &self,
         query: &[f32],
@@ -510,9 +510,8 @@ impl Hnsw {
     }
 }
 
-/// Checks HNSW params before an index is built from them.
-/// Input: the params. Output: `Ok`, or `Invalid` naming the first value
-/// outside its range: `m` 2..=128, both `ef` 1..=4000, fraction (0, 1].
+/// Refuses with `Invalid` the first HNSW param outside its range:
+/// `m` 2..=128, both `ef` 1..=4000, fraction (0, 1].
 pub(crate) fn validate_params(p: &HnswParams) -> Result<(), IndexError> {
     if !(2..=128).contains(&p.m()) {
         return Err(IndexError::Invalid(format!(

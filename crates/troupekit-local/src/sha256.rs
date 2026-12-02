@@ -1,6 +1,25 @@
 //! SHA-256 as in FIPS 180-4, written by hand so the crate needs no
-//! hashing dependency. Streaming `update` and `finish`, plus one-shot
-//! `digest` and lowercase `to_hex`.
+//! hashing dependency.
+//!
+//! [`Sha256`] hashes a stream with [`update`](Sha256::update) and
+//! [`finish`](Sha256::finish); [`digest`] hashes one message and
+//! [`to_hex`] formats the result in lowercase hex.
+//!
+//! # Examples
+//!
+//! ```
+//! use troupekit_local::sha256::{Sha256, digest, to_hex};
+//!
+//! let mut hasher = Sha256::new();
+//! hasher.update(b"ab");
+//! hasher.update(b"c");
+//! let streamed = hasher.finish();
+//! assert_eq!(streamed, digest(b"abc"));
+//! assert_eq!(
+//!     to_hex(&streamed),
+//!     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+//! );
+//! ```
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -19,9 +38,11 @@ const H0: [u32; 8] = [
 
 const BLOCK: usize = 64;
 
-/// A streaming SHA-256 hasher. Feed bytes with `update` in any chunk
-/// sizes, then call `finish` once for the 32-byte digest.
-/// Chunking never changes the result.
+/// A streaming SHA-256 hasher.
+///
+/// Feed bytes with [`update`](Sha256::update) in any chunk sizes, then
+/// call [`finish`](Sha256::finish) once for the 32-byte digest; chunking
+/// never changes the result.
 #[derive(Debug, Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -37,9 +58,7 @@ impl Default for Sha256 {
 }
 
 impl Sha256 {
-    /// Builds a hasher with the FIPS 180-4 initial state.
-    /// Input: none.
-    /// Output: an empty hasher.
+    /// Creates an empty hasher with the FIPS 180-4 initial state.
     pub fn new() -> Self {
         Self {
             state: H0,
@@ -49,9 +68,11 @@ impl Sha256 {
         }
     }
 
-    /// Adds bytes to the message.
-    /// Input: any slice, empty included.
-    /// Output: none; the state advances by whole 64-byte blocks.
+    /// Adds bytes to the message; any slice works, empty included.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the total message length reaches 2^64 bytes.
     pub fn update(&mut self, mut data: &[u8]) {
         self.total = self
             .total
@@ -78,9 +99,8 @@ impl Sha256 {
         assert!(self.buf_len < BLOCK, "a full block is always compressed");
     }
 
-    /// Pads the message and returns its digest.
-    /// Input: the hasher, consumed.
-    /// Output: the 32-byte SHA-256 digest.
+    /// Pads the message and returns its 32-byte SHA-256 digest, consuming
+    /// the hasher.
     pub fn finish(mut self) -> [u8; 32] {
         let bits = self.total.wrapping_mul(8);
         let mut pad = [0u8; BLOCK * 2];
@@ -104,18 +124,15 @@ impl Sha256 {
     }
 }
 
-/// Hashes a whole message in one call.
-/// Input: the message bytes.
-/// Output: the 32-byte SHA-256 digest.
+/// Hashes a whole message in one call into its 32-byte SHA-256 digest.
 pub fn digest(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     h.finish()
 }
 
-/// Formats a digest as 64 lowercase hex characters.
-/// Input: a 32-byte digest.
-/// Output: the hex text, as catalog rows store it.
+/// Formats a digest as 64 lowercase hex characters, as catalog rows store
+/// it.
 pub fn to_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
