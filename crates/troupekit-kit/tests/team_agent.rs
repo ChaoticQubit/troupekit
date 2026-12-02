@@ -1028,3 +1028,71 @@ async fn a_resumed_crew_takes_the_agent_s_current_limits() {
         "the lowered cap pauses the run: {err:?}"
     );
 }
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct DownLedger {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl troupekit_core::store::UsageLedger for DownLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// R4-6: a team run that ends while its leader's cost is refused is not
+/// reported as merely failed. With no retries the run fails on its first
+/// refused try and the call returns `Retries` naming the debt, as a graph
+/// run does; a resume once the ledger is back records the 20 micros once.
+#[tokio::test]
+async fn a_team_run_that_ends_owing_names_its_debt_and_a_resume_records_it_once() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    let store = Arc::new(InMemCheckpoints::default());
+    let tech = Arc::new(AtomicUsize::new(0));
+    let crew = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(user_cap(1_000_000))
+        .ledger(ledger.clone())
+        .retries(0)
+        .checkpoints(Storage::custom(store))
+        .manages([team_agent("tech", counted_echo(tech.clone())).price(PAID)])
+        .build()
+        .await
+        .unwrap();
+    let err = crew.run_with("The cable is loose").await.unwrap_err();
+    let KitError::Retries {
+        run_id, last_error, ..
+    } = err
+    else {
+        panic!("a team run that ends owing names its debt: {err:?}");
+    };
+    assert!(last_error.starts_with("usage ledger: "), "{last_error}");
+    assert!(last_error.contains("user:u"), "{last_error}");
+    assert_eq!(tech.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), 0);
+    ledger.down.store(false, Ordering::SeqCst);
+    let _ = crew.resume(run_id).await;
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        20,
+        "the resume records the leader's refused call"
+    );
+    let _ = crew.resume(run_id).await;
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        20,
+        "a second resume counts it again"
+    );
+}

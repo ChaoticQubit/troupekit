@@ -1367,7 +1367,7 @@ impl Tool for StepTool {
 /// once more than `max_retries` tries in a row were refused, naming the
 /// run and each key and amount it owes; the checkpoint keeps the debt for
 /// a later resume.
-fn owed_retry_at(
+pub(crate) fn owed_retry_at(
     run: &GraphRun,
     outcome: &GraphOutcome,
     max_retries: u32,

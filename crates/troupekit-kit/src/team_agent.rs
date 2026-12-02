@@ -1,7 +1,7 @@
 use crate::agent::Agent;
 use crate::built::{describe, member_settings, BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
-use crate::graph::{keep_run, KitIo};
+use crate::graph::{keep_run, owed_retry_at, KitIo};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -592,6 +592,13 @@ impl TeamFlow {
             let outcome = run.step_durable(&self.io, store).await?;
             if run.steps() != before {
                 keep_run(store, run).await?;
+            }
+            let clock = self.io.base.agent.clock();
+            if let Some(at_ms) = owed_retry_at(run, &outcome, workflow.max_retries, clock)? {
+                let wait = at_ms.saturating_sub(clock.now_ms());
+                let wait = u64::try_from(wait.clamp(0, RETRY_WAIT_MAX_MS)).expect("clamped");
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                continue;
             }
             match outcome {
                 GraphOutcome::Continue => {}
