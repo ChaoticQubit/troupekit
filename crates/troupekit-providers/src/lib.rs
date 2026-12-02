@@ -18,8 +18,8 @@
 //!   (`reqwest_transport::ReqwestTransport`) and `Catalog::connect`, which
 //!   uses it. Without it, pass your own transport to
 //!   [`Catalog::connect_with`].
-//! - `embeddings`: adds `HttpEmbedder` and the catalog's embedding
-//!   constructors, `Catalog::embedder_with` and `Catalog::embedder`.
+//! - `embeddings`: adds `HttpEmbedder` and `Catalog::embedder_with`;
+//!   with `reqwest` also on, it adds `Catalog::embedder`.
 //!
 //! # Examples
 //!

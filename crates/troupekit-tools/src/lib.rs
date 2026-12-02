@@ -14,8 +14,8 @@
 //! # Features
 //!
 //! - `reqwest` (default): adds `GuardedHttp`, the SSRF-guarded
-//!   [`Transport`] built on reqwest. Without it, bring your own
-//!   [`Transport`].
+//!   [`Transport`] built on reqwest, and `SearchToolkit::from_toml`, which
+//!   uses it. Without it, bring your own [`Transport`].
 //!
 //! # Examples
 //!

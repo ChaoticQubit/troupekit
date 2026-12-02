@@ -279,6 +279,11 @@ pub enum JobState {
 pub trait JobQueue: Send + Sync {
     /// Schedules the job of `run_id` to fall due at `due_ms`.
     ///
+    /// A pending job keeps the earlier of its due time and `due_ms`; a
+    /// leased job keeps the time to fall due again once its lease ends; a
+    /// done or failed job, or a run with no job, becomes pending at
+    /// `due_ms`.
+    ///
     /// # Errors
     ///
     /// Returns an error when the backend fails.
@@ -290,7 +295,8 @@ pub trait JobQueue: Send + Sync {
     ///
     /// Returns an error when the backend fails.
     async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError>;
-    /// Marks the job of `lease` done.
+    /// Ends `lease`: the job is done, unless an enqueue arrived during the
+    /// lease, which makes it pending again at that time.
     ///
     /// # Errors
     ///
@@ -306,7 +312,8 @@ pub trait JobQueue: Send + Sync {
     /// [`CoreError::NotFound`] when the run has no job; any other error is a
     /// backend failure.
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError>;
-    /// Ends `lease` and schedules its job to fall due again at `due_ms`.
+    /// Ends `lease` and schedules its job to fall due again at the earlier
+    /// of `due_ms` and any time enqueued during the lease.
     ///
     /// # Errors
     ///

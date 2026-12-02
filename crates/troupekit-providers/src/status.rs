@@ -117,10 +117,8 @@ fn redacted_detail(body: &[u8], secret: Option<&str>) -> String {
 }
 
 /// Builds the error for a non-success HTTP reply from its `status`,
-/// `headers` and `body`.
-///
-/// The kind comes from [`kind_for_status`], the message from
-/// [`error_detail`] and the retry delay from [`retry_after_ms`].
+/// `headers` and `body`: kind from the status, message from the body,
+/// retry delay from the headers.
 pub fn status_error(status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
     redacted_status_error(status, headers, body, None)
 }
