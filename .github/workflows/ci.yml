@@ -315,7 +315,7 @@ jobs:
     name: macos
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-latest
+    runs-on: xcode-27
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
     steps:
@@ -575,7 +575,7 @@ jobs:
   swift:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: build the XCFramework and the Swift bindings
@@ -587,7 +587,7 @@ jobs:
 
   ffi-overhead:
     if: contains(github.event.pull_request.labels.*.name, 'bench')
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78

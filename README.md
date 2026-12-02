@@ -123,6 +123,10 @@ Features of the `troupekit` crate:
 
 Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `troupekit-cli` and the binding crates `troupekit-ffi-core`, `troupekit-ffi` and `troupekit-py`; 1.85 or newer for the other crates on crates.io.
 
+## Supported Swift and Android toolchains
+
+The Swift package needs Xcode 27 or newer (Swift tools version 6.4) and runs on iOS 16 and macOS 13 or newer.
+
 ## Status and roadmap
 
 Troupekit is at 0.4, before 1.0: the API can change between minor versions.
