@@ -33,8 +33,8 @@ kotlin {
 dependencies {
     api(project(":troupekit"))
     api("com.google.ai.edge.litertlm:litertlm-android:0.20.0")
-    testImplementation(kotlin("test"))
-    androidTestImplementation(kotlin("test"))
+    testImplementation(kotlin("test-junit"))
+    androidTestImplementation(kotlin("test-junit"))
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("junit:junit:4.13.2")
 }
