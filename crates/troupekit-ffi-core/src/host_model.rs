@@ -218,7 +218,8 @@ impl HostModelAdapter {
 
     /// Sends `request` to the host model, passing streamed text to
     /// `on_delta` when `forward`. Output: the reply, or the failure with
-    /// the usage of a reply that arrived but is over the reply cap.
+    /// the usage of a reply that arrived but is over the reply cap, or
+    /// with `unreported` usage when the host stalled, failed or panicked.
     async fn generate(
         &self,
         request: &HostRequest,
@@ -239,12 +240,14 @@ impl HostModelAdapter {
                 () = rest.active() => {}
                 joined = &mut job => break joined,
                 () = tokio::time::sleep(crate::host::HOST_IDLE) => {
-                    return Err(stalled(format!(
-                        "host model `{}` sent nothing for {} s",
-                        self.id,
-                        crate::host::HOST_IDLE.as_secs()
-                    ))
-                    .into());
+                    return Err(FailedCall {
+                        error: stalled(format!(
+                            "host model `{}` sent nothing for {} s",
+                            self.id,
+                            crate::host::HOST_IDLE.as_secs()
+                        )),
+                        usage: self.unreported(request),
+                    });
                 }
             }
         };
