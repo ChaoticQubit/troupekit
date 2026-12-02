@@ -4250,6 +4250,11 @@ async fn check_nodes(
     Ok(())
 }
 
+/// Loads and checks every child flow `flow` runs through its flow nodes, at
+/// any depth below `path`: no cycle, at most `MAX_SUBFLOW_DEPTH` levels, a
+/// kind this engine runs, the return key, runnable nodes and no human node,
+/// since a run cannot yet answer one inside a child. Output: the first
+/// problem as a Setup error naming the flow node.
 fn check_children<'a>(
     flow: &'a Flow,
     io: &'a dyn GraphIo,
@@ -4290,6 +4295,17 @@ fn check_children<'a>(
             }
             if let Some(m) = untracked_misuse(&child) {
                 return Err(setup(format!("flow `{name}`: {m}")));
+            }
+            if let Some(h) = child
+                .workflow()
+                .nodes
+                .iter()
+                .find(|c| matches!(child.kind(&c.id), Some(FlowKind::Human { .. })))
+            {
+                return Err(setup(format!(
+                    "flow `{name}`: node `{}` is a human node; human nodes in child flows are not supported yet",
+                    h.id
+                )));
             }
             if !child.workflow().state.contains_key(returns) {
                 return Err(setup(format!(
