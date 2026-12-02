@@ -5,7 +5,7 @@ edition.workspace = true
 version = "0.0.0"
 license.workspace = true
 repository.workspace = true
-rust-version = "1.89"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -20,3 +20,6 @@ troupekit-agent = { path = "../troupekit-agent", default-features = false }
 troupekit-store-sqlite = { path = "../troupekit-store-sqlite" }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true
