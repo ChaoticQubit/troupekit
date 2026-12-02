@@ -264,20 +264,16 @@ pub(crate) fn check_header(header: Header, latest: u32) -> Result<(), CoreError>
 }
 
 /// Applies the missing `steps` in one `BEGIN IMMEDIATE` transaction and
-/// sets `user_version` to `steps.len()`. A file already at that version is
-/// only read, so open never waits on another writer for it; below it the
-/// version is read again inside the transaction. Any error rolls back every
-/// step of this call. Output: the version the file is at afterwards.
+/// sets `user_version` to `steps.len()`; a file already at that version
+/// is only read, so opening it never waits on another writer. Any error
+/// rolls back every step of this call. Input: the connection and the
+/// ordered steps. Output: the version the file is at afterwards.
 pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<u32, CoreError> {
     let latest = u32::try_from(steps.len()).expect("step list fits in u32");
     assert!(latest > 0, "migration step list is empty");
-    let seen = read_header(conn)?;
-    check_header(seen, latest)?;
-    if seen.user_version == latest {
-        assert_eq!(
-            seen.application_id, APPLICATION_ID,
-            "a versioned file has the id"
-        );
+    let current = read_header(conn)?;
+    check_header(current, latest)?;
+    if current.user_version == latest {
         return Ok(latest);
     }
     let tx = conn
