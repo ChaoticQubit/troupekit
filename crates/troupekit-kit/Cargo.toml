@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "agents", "ai-agents", "builder", "tools"]
 categories = ["asynchronous", "development-tools"]
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [dependencies]

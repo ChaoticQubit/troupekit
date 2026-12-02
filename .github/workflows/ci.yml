@@ -437,15 +437,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: binding crates build on their rust-version
+      - name: every crate builds on the workspace rust-version
         shell: bash
         run: |
           set -euo pipefail
-          for crate in troupekit-ffi troupekit-ffi-core troupekit-py; do
-            grep -qx 'rust-version = "1.89"' "crates/$crate/Cargo.toml"
+          grep -qx 'rust-version = "1.89"' Cargo.toml
+          for manifest in crates/*/Cargo.toml xtask/Cargo.toml; do
+            grep -qx 'rust-version.workspace = true' "$manifest"
           done
           rustup toolchain install 1.89 --profile minimal
-          cargo +1.89 check --locked --all-targets -p troupekit-ffi -p troupekit-ffi-core -p troupekit-py
+          cargo +1.89 check --locked --all-targets --workspace
 
   bindings-drift:
     needs: changes

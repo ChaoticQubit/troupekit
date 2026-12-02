@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords = ["cli", "ingest", "sqlite", "search", "llm"]
 categories = ["command-line-utilities"]
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [[bin]]
