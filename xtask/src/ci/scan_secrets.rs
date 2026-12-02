@@ -865,4 +865,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_cipher_job_runs_the_keyed_store_rows() {
+        let root = super::super::repo_root().join(".github/workflows");
+        let ci = std::fs::read_to_string(root.join("ci.yml")).expect("ci.yml");
+        let jobs = jobs_of(&ci).1;
+        let (_, parts) = jobs
+            .iter()
+            .find(|(job, _)| job == "cipher")
+            .expect("ci.yml has a cipher job");
+        let runs = parts[1..].iter().any(|step| {
+            step.contains("cargo test -p troupekit-ffi-core")
+                && step.contains("--features sqlcipher")
+                && step.contains("store_key")
+        });
+        assert!(
+            runs,
+            "the cipher job runs no ffi-core store_key rows with sqlcipher"
+        );
+    }
 }
