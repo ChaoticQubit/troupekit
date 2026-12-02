@@ -2005,7 +2005,7 @@ const SPEND_KID: &str = "name = 'kid'\nstart = 'k1'\n[state]\no1 = 'string?'\nou
 /// kept as a `Continue` child write, since `k3` is still ahead, and
 /// crashes while `b2` waits. After
 /// `restore_dropping_kept` the ledger ends equal to the run's usage,
-/// X + 2Y; before the Flow arm kept the debt it ended at 2X + Y.
+/// X + 2Y; before the Flow arm kept the debt it ended at 2X + 2Y.
 #[tokio::test]
 async fn dropping_a_kept_child_flow_step_keeps_its_debt_and_never_records_the_restored_debt_again()
 {
