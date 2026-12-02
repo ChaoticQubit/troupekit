@@ -28,6 +28,9 @@ troupekit-index.workspace = true
 
 [dev-dependencies]
 troupekit-store-conformance = { path = "../troupekit-store-conformance" }
+troupekit-kit = { path = "../troupekit-kit" }
+troupekit-agent = { path = "../troupekit-agent" }
+troupekit-providers = { path = "../troupekit-providers", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [[test]]
