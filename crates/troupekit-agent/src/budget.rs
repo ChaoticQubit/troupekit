@@ -895,6 +895,25 @@ mod tests {
     }
 
     #[tokio::test]
+    #[should_panic(expected = "a run's kept holds share the ledger they were admitted on")]
+    async fn settling_holds_admitted_on_two_ledgers_panics() {
+        let first = InMemoryLedger::default();
+        let second = InMemoryLedger::default();
+        let limits = capped("goal:two", 150);
+        let held = [
+            admit(&limits, &PRICE, 0, 100, &first)
+                .await
+                .unwrap()
+                .unwrap(),
+            admit(&limits, &PRICE, 0, 100, &second)
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        drop(settling(&held).await);
+    }
+
+    #[tokio::test]
     async fn no_admission_sees_a_settling_cost_both_recorded_and_held() {
         use futures_util::FutureExt;
         let ledger = ParkingLedger::default();
