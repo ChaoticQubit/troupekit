@@ -3145,9 +3145,15 @@ async fn no_admission_runs_while_a_run_records_its_bill() {
         waited,
         "another run was admitted while this run recorded its bill outside the admission turn"
     );
-    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(
+        out,
+        StepOutcome::Continue,
+        "the reply goes to its check step"
+    );
     assert!(!first.owes());
-    let out = second.step(io).await;
+    let out = step_to_end(&mut first, io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    let out = step_to_end(&mut second, io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
     let cost = first.usage().cost_usd_micros + second.usage().cost_usd_micros;
     assert!(cost > 0);
