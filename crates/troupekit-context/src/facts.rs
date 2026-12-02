@@ -1,3 +1,5 @@
+//! Profile facts per subject, kept as an append-only log.
+
 use crate::error::ContextError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,14 +12,17 @@ const FACT_LOG_PREFIX: &str = "facts/";
 const MAX_ATTEMPTS: usize = 3;
 
 /// One remembered fact about a subject, such as a user's weight or diet.
-/// `source` says where it came from, `at_ms` when it was learned and
-/// `confidence` how sure the writer was, from 0.0 to 1.0.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fact {
+    /// The fact key, such as `diet`; must not be blank.
     pub key: String,
+    /// The fact value.
     pub value: String,
+    /// Where the fact came from.
     pub source: String,
+    /// When the fact was learned, in Unix milliseconds.
     pub at_ms: i64,
+    /// How sure the writer was, from 0.0 to 1.0.
     pub confidence: f32,
 }
 
@@ -33,7 +38,7 @@ enum FactEntry {
 
 impl FactEntry {
     /// Returns the fact key and the time of this edit.
-    /// Both variants carry them; the fold in `FactBook::list`
+    /// Both variants carry them; the fold in [`FactBook::list`]
     /// compares these to pick the winning edit per key.
     fn key_and_time(&self) -> (&str, i64) {
         match self {
@@ -45,16 +50,19 @@ impl FactEntry {
 
 /// Caps a capped write checks against the same log read its conditional
 /// append is based on, so concurrent writers cannot pass them together.
-/// `max_facts` bounds live keys, `max_log_entries` bounds stored edits.
+/// Used by [`FactBook::put_capped`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FactCaps {
+    /// The most live keys a subject may hold.
     pub max_facts: usize,
+    /// The most stored edits a subject's log may hold.
     pub max_log_entries: usize,
 }
 
-/// Profile facts per subject, stored as an append-only `MemoryLog` per subject.
+/// Profile facts per subject, stored as an append-only [`MemoryLog`] per subject.
+///
 /// An edit is an append, so history is kept and two writers never lose one;
-/// `list` folds the log to the newest value per key.
+/// [`FactBook::list`] folds the log to the newest value per key.
 pub struct FactBook {
     log: Arc<dyn MemoryLog>,
 }
@@ -62,14 +70,22 @@ pub struct FactBook {
 impl FactBook {
     /// Creates a fact book over `log`; subject logs are named `facts/<subject>`.
     /// The log can be shared with run history, whose names never collide.
-    /// Returns the new book.
     pub fn new(log: Arc<dyn MemoryLog>) -> Self {
         Self { log }
     }
 
-    /// Records `fact` for `subject`. A fact older than the current value of its
-    /// key is kept in history but does not win. Returns `ContextError::Invalid`
-    /// for an empty subject or key, or a confidence outside 0.0..=1.0.
+    /// Records `fact` for `subject`.
+    ///
+    /// A fact older than the current value of its key is kept in history but
+    /// does not win. A write that loses a race to another writer is retried
+    /// a bounded number of times.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a blank subject or key, or a
+    /// confidence outside 0.0..=1.0, and [`ContextError::Core`] when the log
+    /// fails or the retries all lose a race
+    /// ([`CoreError::Conflict`]).
     pub async fn put(&self, subject: &str, fact: Fact) -> Result<(), ContextError> {
         check_key(&fact.key)?;
         if !(0.0..=1.0).contains(&fact.confidence) {
@@ -80,10 +96,15 @@ impl FactBook {
         self.append(subject, FactEntry::Set { fact }, None).await
     }
 
-    /// Records `fact` like `put`, refusing it with `ContextError::Invalid`
+    /// Records `fact` like [`FactBook::put`], within `caps`.
+    ///
+    /// Both caps are checked again on every retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`FactBook::put`], and [`ContextError::Invalid`]
     /// when the log holds `caps.max_log_entries` edits or the subject has
-    /// `caps.max_facts` live keys and `fact.key` is not one of them. Both
-    /// caps are checked again on every retry. Output: `Ok` when written.
+    /// `caps.max_facts` live keys and `fact.key` is not one of them.
     pub async fn put_capped(
         &self,
         subject: &str,
@@ -100,9 +121,14 @@ impl FactBook {
             .await
     }
 
-    /// Hides `key` for `subject` as of `at_ms`, until a newer `put`.
-    /// Returns `ContextError::Invalid` for an empty subject or key,
-    /// and passes store errors through.
+    /// Hides `key` for `subject` as of `at_ms`, until a newer
+    /// [`FactBook::put`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a blank subject or key, and
+    /// [`ContextError::Core`] when the log fails or the retries all lose a
+    /// race.
     pub async fn remove(&self, subject: &str, key: &str, at_ms: i64) -> Result<(), ContextError> {
         check_key(key)?;
         self.append(
@@ -116,9 +142,13 @@ impl FactBook {
         .await
     }
 
-    /// Hides `key` like `remove`, refusing it with `ContextError::Invalid`
-    /// when the log holds `max_log_entries` edits, checked again on every
-    /// retry. Input: subject, key, time and the cap. Output: `Ok` when written.
+    /// Hides `key` like [`FactBook::remove`], within `max_log_entries`,
+    /// checked again on every retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`FactBook::remove`], and
+    /// [`ContextError::Invalid`] when the log holds `max_log_entries` edits.
     pub async fn remove_capped(
         &self,
         subject: &str,
@@ -144,7 +174,12 @@ impl FactBook {
 
     /// Lists the current facts of `subject`, sorted by key.
     /// Per key the edit with the highest `at_ms` wins, ties go to the later
-    /// edit, and a winning remove hides the key. Errors on a corrupt entry.
+    /// edit, and a winning remove hides the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a blank subject, and
+    /// [`ContextError::Core`] when the log fails or holds a corrupt entry.
     pub async fn list(&self, subject: &str) -> Result<Vec<Fact>, ContextError> {
         let name = log_name(subject)?;
         Ok(fold(&name, &self.log.read(&name).await?)?
@@ -157,8 +192,12 @@ impl FactBook {
     }
 
     /// Counts the stored edits in the log of `subject`, sets and removes,
-    /// live or shadowed. Input: a non-blank subject. Output: the count, or
-    /// `ContextError::Invalid` for a blank subject.
+    /// live or shadowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a blank subject, and
+    /// [`ContextError::Core`] when the log fails.
     pub async fn entries(&self, subject: &str) -> Result<usize, ContextError> {
         let name = log_name(subject)?;
         Ok(self.log.read(&name).await?.len())
@@ -197,8 +236,8 @@ impl FactBook {
 }
 
 /// Folds a fact log to the winning edit per key: highest `at_ms`, ties to
-/// the later edit. Input: the log name for errors and its messages.
-/// Output: the edits by key, or a store error on a corrupt entry.
+/// the later edit, or gives a store error on a corrupt entry. `name` is the
+/// log name used in that error.
 fn fold(name: &str, messages: &[Message]) -> Result<BTreeMap<String, FactEntry>, ContextError> {
     let mut current: BTreeMap<String, FactEntry> = BTreeMap::new();
     for message in messages {
@@ -216,8 +255,7 @@ fn fold(name: &str, messages: &[Message]) -> Result<BTreeMap<String, FactEntry>,
 }
 
 /// Refuses `entry` when the read log is at `caps.max_log_entries`, or when
-/// it sets a new key while `caps.max_facts` keys are live. Input: the log
-/// name, its read entries, the edit and caps. Output: `Ok` or `Invalid`.
+/// it sets a new key while `caps.max_facts` keys are live.
 fn check_caps(
     name: &str,
     entries: &[Message],
@@ -247,9 +285,8 @@ fn check_caps(
     Ok(())
 }
 
-/// Builds the log name for `subject`.
-/// Returns `ContextError::Invalid` when the subject is blank,
-/// otherwise `facts/<subject>`.
+/// Builds the log name `facts/<subject>`, or [`ContextError::Invalid`]
+/// when the subject is blank.
 fn log_name(subject: &str) -> Result<String, ContextError> {
     if subject.trim().is_empty() {
         return Err(ContextError::Invalid("subject must not be empty".into()));
@@ -257,9 +294,8 @@ fn log_name(subject: &str) -> Result<String, ContextError> {
     Ok(format!("{FACT_LOG_PREFIX}{subject}"))
 }
 
-/// Checks that a fact `key` is not blank.
-/// Returns `ContextError::Invalid` for a blank key,
-/// otherwise `Ok(())`.
+/// Checks that a fact `key` is not blank, or returns
+/// [`ContextError::Invalid`].
 fn check_key(key: &str) -> Result<(), ContextError> {
     if key.trim().is_empty() {
         return Err(ContextError::Invalid("fact key must not be empty".into()));

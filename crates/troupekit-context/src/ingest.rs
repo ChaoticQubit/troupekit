@@ -1,3 +1,5 @@
+//! Chunks, embeds and stores documents in a vector store.
+
 use crate::chunk::{ChunkConfig, chunk};
 use crate::embed::{Embedder, embed_checked};
 use crate::error::ContextError;
@@ -6,10 +8,15 @@ use std::collections::BTreeMap;
 use troupekit_core::store::{VectorRecord, VectorStore};
 use troupekit_trace::{Trace, content, trace_span};
 
+/// Reserved meta key holding a chunk's scope.
 pub const META_SCOPE: &str = "scope";
+/// Reserved meta key holding a chunk's source.
 pub const META_SOURCE: &str = "source";
+/// Reserved meta key holding a chunk's index in its document.
 pub const META_CHUNK: &str = "chunk";
+/// Reserved meta key holding the document time in Unix milliseconds.
 pub const META_AT: &str = "at_ms";
+/// Reserved meta key holding the [`Origin`] as `internal` or `external`.
 pub const META_ORIGIN: &str = "origin";
 
 const RESERVED: [&str; 5] = [META_SCOPE, META_SOURCE, META_CHUNK, META_AT, META_ORIGIN];
@@ -19,14 +26,17 @@ const RESERVED: [&str; 5] = [META_SCOPE, META_SOURCE, META_CHUNK, META_AT, META_
 /// when it is put into a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
+    /// Written by the user or the app.
     Internal,
+    /// From outside, such as a fetched web page.
     External,
 }
 
 impl Origin {
     /// Returns the meta value for this origin: `internal` or `external`.
-    /// Stored under `META_ORIGIN` on every ingested chunk.
-    /// The value is what `Origin::of` reads back.
+    ///
+    /// Stored under [`META_ORIGIN`] on every ingested chunk; [`Origin::of`]
+    /// reads it back.
     pub fn as_str(self) -> &'static str {
         match self {
             Origin::Internal => "internal",
@@ -45,24 +55,30 @@ impl Origin {
     }
 }
 
-/// A text to ingest into one scope, such as `goal:42`, from `source`.
-/// `at_ms` is when the source was written or fetched, in Unix milliseconds.
-/// `meta` holds extra pairs, such as a tenant id, copied onto every chunk;
-/// it may not use a reserved `META_*` key.
+/// A text to ingest into one scope from one source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
+    /// The scope, such as `goal:42`; must not be blank.
     pub scope: String,
+    /// Where the text came from, such as a file name or URL; must not be
+    /// blank.
     pub source: String,
+    /// The text to chunk; blank text writes nothing.
     pub text: String,
+    /// When the source was written or fetched, in Unix milliseconds.
     pub at_ms: i64,
+    /// Whether the text is trusted.
     pub origin: Origin,
+    /// Extra pairs, such as a tenant id, copied onto every chunk; it may not
+    /// use a reserved `META_*` key.
     pub meta: BTreeMap<String, String>,
 }
 
-/// Builds the stable id of chunk `index` of `doc` from its scope, source and
-/// extra meta, so the same source under two tenants never shares an id.
-/// Re-ingesting an unchanged document reuses the ids, so an upsert replaces
-/// rather than duplicates. Returns 16 hex chars.
+/// Returns the stable id of chunk `index` of `doc` as 16 hex chars.
+///
+/// The id hashes the scope, source, index and extra meta, so the same
+/// source under two tenants never shares an id. Re-ingesting an unchanged
+/// document reuses the ids, so an upsert replaces rather than duplicates.
 pub fn chunk_id(doc: &Document, index: usize) -> String {
     let index = index.to_string();
     let mut parts: Vec<&str> = vec![&doc.scope, &doc.source, &index];
@@ -73,10 +89,17 @@ pub fn chunk_id(doc: &Document, index: usize) -> String {
     format!("{:016x}", stable_hash(&parts))
 }
 
-/// Chunks `doc`, embeds the chunks in one call and upserts them into `vectors`.
-/// Each record carries the reserved meta keys plus `doc.meta`.
-/// Returns the chunk count, or `ContextError::Invalid` for a blank scope or
-/// source or a reserved key in `doc.meta`; blank text writes nothing.
+/// Chunks `doc`, embeds the chunks in one call and upserts them into
+/// `vectors`, and returns the chunk count.
+///
+/// Each record carries the reserved meta keys plus `doc.meta`; blank text
+/// writes nothing.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] for a blank scope or source, a reserved
+/// key in `doc.meta` or bad `cfg` limits (see [`chunk`]), the errors of
+/// [`embed_checked`], and [`ContextError::Core`] when the upsert fails.
 pub async fn ingest(
     vectors: &dyn VectorStore,
     embedder: &dyn Embedder,
@@ -117,10 +140,14 @@ async fn ingest_records(
     Ok(count)
 }
 
-/// Chunks and embeds `doc` into the records `ingest` would write, with the
-/// same ids and meta keys, without writing them. Returns the records, none
-/// for blank text, or `ContextError::Invalid` for a blank scope or source
-/// or a reserved key in `doc.meta`.
+/// Chunks and embeds `doc` into the records [`ingest`] would write, with the
+/// same ids and meta keys, without writing them. Blank text gives none.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] for a blank scope or source, a reserved
+/// key in `doc.meta` or bad `cfg` limits, and the errors of
+/// [`embed_checked`].
 pub async fn document_records(
     embedder: &dyn Embedder,
     doc: &Document,

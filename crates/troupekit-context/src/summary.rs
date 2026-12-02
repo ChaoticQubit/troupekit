@@ -8,33 +8,42 @@ use troupekit_core::store::BlobStore;
 
 const SUMMARY_PREFIX: &str = "summary/";
 
-/// Session summaries over a `BlobStore`, one blob per session at
-/// `summary/<session>`. `set` replaces the text, `get` reads it back.
+/// Session summaries over a [`BlobStore`], one blob per session at
+/// `summary/<session>`.
+///
+/// [`SessionSummary::set`] replaces the text and [`SessionSummary::get`]
+/// reads it back.
 /// The blob store can be shared with other blobs; the prefix keeps them apart.
 pub struct SessionSummary {
     blobs: Arc<dyn BlobStore>,
 }
 
 impl SessionSummary {
-    /// Creates summaries over `blobs`.
-    /// Input: the blob store. Output: the summaries handle.
-    /// Nothing is read or written until `set` or `get`.
+    /// Creates summaries over `blobs`. Nothing is read or written until
+    /// [`SessionSummary::set`] or [`SessionSummary::get`].
     pub fn new(blobs: Arc<dyn BlobStore>) -> Self {
         Self { blobs }
     }
 
     /// Replaces the summary of `session` with `text`.
-    /// Input: a non-blank session and the text. Output: `Ok`, or
-    /// `ContextError::Invalid` for a blank session; store errors pass through.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a blank session and
+    /// [`ContextError::Core`] when the blob store fails.
     pub async fn set(&self, session: &str, text: &str) -> Result<(), ContextError> {
         let path = path_of(session)?;
         self.blobs.put(&path, text.as_bytes().to_vec()).await?;
         Ok(())
     }
 
-    /// Reads the summary of `session`.
-    /// Input: a non-blank session. Output: the text, `None` when no summary
-    /// was set, or `CoreError::Store` for a blob that is not UTF-8.
+    /// Reads the summary of `session`, or `None` when no summary was set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Invalid`] for a blank session, and
+    /// [`ContextError::Core`] when the blob store fails or holds a blob that
+    /// is not UTF-8 ([`CoreError::Store`]).
     pub async fn get(&self, session: &str) -> Result<Option<String>, ContextError> {
         let path = path_of(session)?;
         match self.blobs.get(&path).await {
@@ -49,9 +58,8 @@ impl SessionSummary {
     }
 }
 
-/// Builds the blob path of `session`.
-/// Input: the session. Output: `summary/<session>`, or
-/// `ContextError::Invalid` when the session is blank.
+/// Builds the blob path `summary/<session>`, or [`ContextError::Invalid`]
+/// when the session is blank.
 fn path_of(session: &str) -> Result<String, ContextError> {
     if session.trim().is_empty() {
         return Err(ContextError::Invalid("session must not be empty".into()));

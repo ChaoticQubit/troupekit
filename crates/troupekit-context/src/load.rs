@@ -17,10 +17,12 @@ const EXTENSIONS_DEFAULT: [&str; 5] = ["txt", "md", "markdown", "html", "htm"];
 const HTML_EXTENSIONS: [&str; 2] = ["html", "htm"];
 const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
 
-/// Bounds and filters of a folder walk. Every field has a safe default:
-/// the five text extensions, 10 000 files, 8 MiB per file, depth 16,
-/// 100 000 directory entries, symlinks not followed, hidden entries
-/// skipped. Built with `Default` and the `with_*` setters.
+/// Bounds and filters of a folder walk, built with [`Default`] and the
+/// `with_*` setters.
+///
+/// Every field has a safe default: the five text extensions, 10 000 files,
+/// 8 MiB per file, depth 16, 100 000 directory entries, symlinks not
+/// followed, hidden entries skipped.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadSettings {
@@ -100,7 +102,7 @@ impl LoadSettings {
 
     /// Sets whether symlinks are followed.
     /// Off by default, because a link can point outside the folder the
-    /// user chose. A link not followed is counted in `Walked.symlinks`.
+    /// user chose. A link not followed is counted in [`Walked::symlinks`].
     pub fn with_follow_symlinks(mut self, follow: bool) -> Self {
         self.follow_symlinks = follow;
         self
@@ -164,32 +166,41 @@ impl LoadSettings {
     }
 }
 
-/// One loaded file. `source` is the path relative to the walked folder
-/// with `/` separators, so no absolute path reaches a prompt. `text` is
-/// plain text, and `content_hash` is its stable hash in 16 hex chars.
+/// One loaded file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedFile {
+    /// The path relative to the walked folder with `/` separators, so no
+    /// absolute path reaches a prompt.
     pub source: String,
+    /// The file as plain text.
     pub text: String,
+    /// The stable hash of `text` in 16 hex chars.
     pub content_hash: String,
 }
 
-/// The result of one walk: the loaded files sorted by `source`, the
-/// count of entries skipped as unsupported (extension, or not a regular
-/// file such as a FIFO) and the count of symlinks not followed.
-/// Hidden entries are neither entered nor counted.
+/// The result of one [`walk`]. Hidden entries are neither entered nor
+/// counted.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Walked {
+    /// The loaded files, sorted by `source`.
     pub files: Vec<LoadedFile>,
+    /// Entries skipped as unsupported: by extension, or not a regular file
+    /// such as a FIFO.
     pub unsupported: usize,
+    /// Symlinks not followed.
     pub symlinks: usize,
 }
 
-/// Walks `dir` and loads every file the settings allow.
-/// Input: a folder and the walk bounds. Output: the files sorted by
-/// source and the skip counts, or `ContextError::Invalid` naming the
-/// cap and relative path, or the source on invalid UTF-8 or a read error.
+/// Walks `dir` and loads every file the settings allow, sorted by source,
+/// with the skip counts.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] when `dir` cannot be read or is not a
+/// folder; naming the cap and relative path when the walk passes a file,
+/// entry, depth or file-size cap; and naming the source when a file cannot
+/// be read, changed between check and open, or is not valid UTF-8.
 pub fn walk(dir: &Path, settings: &LoadSettings) -> Result<Walked, ContextError> {
     let root_meta =
         fs::metadata(dir).map_err(|e| ContextError::Invalid(format!("cannot read folder: {e}")))?;
@@ -276,17 +287,15 @@ pub fn walk(dir: &Path, settings: &LoadSettings) -> Result<Walked, ContextError>
 }
 
 /// Returns the lowercase extension of `path` when the settings list it
-/// and the loader can read it. Input: a file path and the settings.
-/// Output: the extension, or `None` to skip the file.
+/// and the loader can read it, or `None` to skip the file.
 fn extension(path: &Path, settings: &LoadSettings) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let readable = EXTENSIONS_DEFAULT.contains(&ext.as_str());
     (readable && settings.extensions.contains(&ext)).then_some(ext)
 }
 
-/// Reads one file under the byte cap and turns it into plain text.
-/// Input: the walk root, the file, its extension and the settings.
-/// Output: the loaded file, or `Invalid` naming the source.
+/// Reads one file under the byte cap and turns it into plain text, or
+/// gives [`ContextError::Invalid`] naming the source.
 fn load_file(
     root: &Path,
     path: &Path,
@@ -409,8 +418,8 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// Opens `path` for reading without waiting on a FIFO, then checks that
 /// the opened handle is a regular file before anything reads from it. On
 /// Windows without `follow`, a symlink is opened itself and so refused.
-/// Input: the path and `follow`. Output: the file and its handle metadata,
-/// or the reason: "not a regular file" for a link, FIFO, device or socket.
+/// Gives the file and its handle metadata, or the reason: "not a regular
+/// file" for a link, FIFO, device or socket.
 fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, fs::Metadata), String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -435,7 +444,7 @@ fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, fs::Metadata), S
 
 /// Tells whether two metadata records name the same file: same device
 /// and inode on Unix, so a path swapped for a symlink after the check is
-/// refused. Input: the checked and the opened metadata. Output: the answer.
+/// refused.
 #[cfg(unix)]
 fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -445,15 +454,14 @@ fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
 /// Tells whether two metadata records name the same file. Without inode
 /// numbers it compares length and modification time, the best stable std
 /// offers; on Windows `open_regular` already refuses a swapped-in link.
-/// Input: the checked and the opened metadata. Output: the answer.
 #[cfg(not(unix))]
 fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
     checked.len() == opened.len() && checked.modified().ok() == opened.modified().ok()
 }
 
 /// Drops markdown front matter: a first line `---` up to the next line
-/// that is `---`. Input: the file text. Output: the text after the
-/// closing line, or the whole text when no closed block opens it.
+/// that is `---`. Gives the text after the closing line, or the whole text
+/// when no closed block opens it.
 fn strip_front_matter(text: &str) -> &str {
     let Some(rest) = text
         .strip_prefix("---\n")
@@ -471,9 +479,8 @@ fn strip_front_matter(text: &str) -> &str {
     text
 }
 
-/// Path of `path` relative to `root`, joined with `/`.
-/// Input: the walk root and a path inside it. Output: the relative
-/// source, or `Invalid` for a name that is not UTF-8.
+/// Returns `path` relative to `root`, joined with `/`, or
+/// [`ContextError::Invalid`] for a name that is not UTF-8.
 fn source_of(root: &Path, path: &Path) -> Result<String, ContextError> {
     let relative = path
         .strip_prefix(root)
@@ -492,9 +499,8 @@ fn source_of(root: &Path, path: &Path) -> Result<String, ContextError> {
     Ok(parts.join("/"))
 }
 
-/// Error for an entry the walk cannot read, naming its relative path.
-/// Input: the root, the entry and the reason.
-/// Output: `Invalid` with the path and the reason.
+/// Returns [`ContextError::Invalid`] for an entry the walk cannot read,
+/// naming its relative path and the reason.
 fn invalid(root: &Path, path: &Path, why: &str) -> ContextError {
     let shown = path
         .strip_prefix(root)

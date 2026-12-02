@@ -1,3 +1,5 @@
+//! Renders retrieved hits into a bounded context block for a prompt.
+
 use crate::error::ContextError;
 use crate::ingest::{META_SCOPE, META_SOURCE, Origin};
 use crate::memory::Memory;
@@ -14,28 +16,35 @@ pub(crate) const FENCE_CLOSE: &str = "</untrusted-content>";
 const UNKNOWN: &str = "unknown";
 
 /// A context block to prepend to a prompt.
-/// `text` is empty when nothing fit the budget, `sources` lists each distinct
-/// source once in rank order, and `tokens` is the estimate for `text`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextBlock {
+    /// The block text, empty when nothing fit the budget.
     pub text: String,
+    /// Each distinct source once, in rank order.
     pub sources: Vec<String>,
+    /// The token estimate for `text`.
     pub tokens: usize,
 }
 
-/// Builds a context block for a query from a `Memory`.
+/// Builds a context block for a query from a [`Memory`].
+///
 /// Retrieves with `retrieval` across the given scopes, then renders the hits
 /// into at most `budget_tokens` tokens.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextBuilder {
+    /// The most tokens the block may hold.
     pub budget_tokens: usize,
+    /// The retrieval tuning.
     pub retrieval: RetrievalConfig,
 }
 
 impl ContextBuilder {
-    /// Retrieves hits for `query` across `scopes` under `base` and renders them.
-    /// Returns the bounded block, which is empty when nothing matches or fits,
-    /// or the retrieval error for invalid input.
+    /// Retrieves hits for `query` across `scopes` under `base` and renders
+    /// them into a bounded block, which is empty when nothing matches or fits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Memory::search`].
     pub async fn build(
         &self,
         memory: &Memory,
@@ -77,8 +86,7 @@ pub fn render(hits: &[Hit], budget_tokens: usize) -> ContextBlock {
 }
 
 /// Builds the block text for `hits`: header, optional warning, one numbered
-/// entry per hit and a closing `Sources:` list.
-/// Returns "" for no hits.
+/// entry per hit and a closing `Sources:` list; empty for no hits.
 fn compose(hits: &[&Hit]) -> String {
     if hits.is_empty() {
         return String::new();
@@ -123,7 +131,7 @@ fn meta_line(hit: &Hit, key: &str) -> String {
 
 /// Replaces every ASCII case-insensitive `untrusted-content` in `text` with
 /// `untrusted_content`, so stored text can never open or close a fence.
-/// Returns the rewritten text; all other chars are kept as they are.
+/// All other chars are kept as they are.
 pub(crate) fn neutralise(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());

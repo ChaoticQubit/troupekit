@@ -1,5 +1,6 @@
 //! Hybrid retrieval: a vector list and a keyword list per scope, fused
-//! with reciprocal-rank fusion. A new path next to `retrieve`, which
+//! with reciprocal-rank fusion. A new path next to
+//! [`retrieve`](crate::retrieve::retrieve), which
 //! keeps its weighted-sum behaviour unchanged.
 
 use crate::embed::{Embedder, embed_checked};
@@ -16,21 +17,24 @@ const MAX_FILTER_PAIRS_DEFAULT: usize = 16;
 const MAX_QUERY_CHARS_DEFAULT: usize = 2_000;
 const CANDIDATES_MAX: usize = 1_000;
 
-/// Which lists `hybrid_search` fuses. `Hybrid` fuses the vector and the
-/// keyword list, `Vector` and `Keyword` use one list alone, in its own
-/// order. Default `Hybrid`.
+/// Which lists [`hybrid_search`] fuses. Default [`HybridMode::Hybrid`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HybridMode {
+    /// Fuses the vector and the keyword list.
     #[default]
     Hybrid,
+    /// Uses the vector list alone, in its own order.
     Vector,
+    /// Uses the keyword list alone, in its own order.
     Keyword,
 }
 
-/// Tuning for `hybrid_search`. Defaults: mode `Hybrid`, `k_rrf` 60, 50
-/// candidates per list per scope, 8 results, 16 filter pairs and 2 000
-/// query chars. Built with `Default` and the `with_*` setters.
+/// Tuning for [`hybrid_search`], built with [`Default`] and the `with_*`
+/// setters.
+///
+/// Defaults: mode [`HybridMode::Hybrid`], `k_rrf` 60, 50 candidates per list
+/// per scope, 8 results, 16 filter pairs and 2 000 query chars.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridConfig {
@@ -57,8 +61,8 @@ impl Default for HybridConfig {
 
 impl HybridConfig {
     /// Sets which lists are fused.
-    /// `Vector` and `Keyword` skip the other list entirely.
-    /// Default `HybridMode::Hybrid`.
+    /// [`HybridMode::Vector`] and [`HybridMode::Keyword`] skip the other
+    /// list entirely. Default [`HybridMode::Hybrid`].
     pub fn with_mode(mut self, mode: HybridMode) -> Self {
         self.mode = mode;
         self
@@ -106,7 +110,7 @@ impl HybridConfig {
 
     /// Returns which lists are fused.
     /// One list alone keeps its own order.
-    /// Default `HybridMode::Hybrid`.
+    /// Default [`HybridMode::Hybrid`].
     pub fn mode(&self) -> HybridMode {
         self.mode
     }
@@ -147,21 +151,37 @@ impl HybridConfig {
     }
 }
 
-/// One fused hit. `record` is the stored chunk; its `score` is the
-/// cosine when the vector list found it, else the BM25 score. `score` is
-/// the RRF score, and each rank, from 1, is where the list placed it.
+/// One fused hit from [`hybrid_search`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridHit {
+    /// The stored chunk; its `score` is the cosine when the vector list
+    /// found it, else the BM25 score.
     pub record: Scored,
+    /// The RRF score.
     pub score: f32,
+    /// Where the vector list placed it, from 1, if it did.
     pub vector_rank: Option<u32>,
+    /// Where the keyword list placed it, from 1, if it did.
     pub keyword_rank: Option<u32>,
 }
 
 /// Fuses ranked id lists with reciprocal-rank fusion: an id at rank `r`,
-/// from 1, adds `1 / (k_rrf + r)`, counted once per list. Input: the lists
-/// and `k_rrf`. Output: each id once with its score, highest first, ties
-/// by id; the result does not depend on the order of `lists`.
+/// from 1, adds `1 / (k_rrf + r)`, counted once per list.
+///
+/// Returns each id once with its score, highest first, ties by id; the
+/// result does not depend on the order of `lists`.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_context::hybrid::rrf;
+///
+/// let vector = vec!["a".to_string(), "b".to_string()];
+/// let keyword = vec!["b".to_string(), "c".to_string()];
+/// let fused = rrf(&[vector, keyword], 60);
+/// assert_eq!(fused[0].0, "b");
+/// assert_eq!(fused.len(), 3);
+/// ```
 pub fn rrf(lists: &[Vec<String>], k_rrf: u32) -> Vec<(String, f32)> {
     let mut ranks: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for list in lists {
@@ -196,10 +216,16 @@ pub fn rrf(lists: &[Vec<String>], k_rrf: u32) -> Vec<(String, f32)> {
 }
 
 /// Searches each of `scopes` under `base` plus its scope key with the
-/// lists `cfg.mode` names, fuses each scope with `rrf` and returns the
-/// best `cfg.top_k` across scopes, highest first, ties by id. Errors
-/// like `retrieve` on a blank query, no or a blank scope, or a `base`
-/// that sets the scope key, and on a query or filter over its cap.
+/// lists `cfg.mode` names, fuses each scope with [`rrf`] and returns the
+/// best `cfg.top_k` across scopes, highest first, ties by id.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] for a bad `cfg`, a blank query, no or
+/// a blank scope, a `base` that sets the scope key, or a query or filter
+/// over its cap, all before any store call; the errors of
+/// [`embed_checked`] when the vector list is
+/// used; and [`ContextError::Core`] when a store search fails.
 pub async fn hybrid_search(
     vectors: &dyn VectorStore,
     keywords: &dyn KeywordStore,
@@ -317,9 +343,9 @@ async fn search_scopes(
     Ok(hits)
 }
 
-/// Fuses one scope's vector and keyword hits. Input: both lists in
-/// rank order and `k_rrf`. Output: one `HybridHit` per id with its RRF
-/// score and ranks, highest first, ties by id.
+/// Fuses one scope's vector and keyword hits, each in rank order, into one
+/// [`HybridHit`] per id with its RRF score and ranks, highest first, ties
+/// by id.
 fn fuse(
     vector_hits: Vec<Scored>,
     keyword_hits: Vec<Scored>,
@@ -352,9 +378,9 @@ fn fuse(
     Ok(out)
 }
 
-/// Checks a config before a search. Input: the config. Output: `Ok`,
-/// or `ContextError::Invalid` for `top_k` 0, `candidates` below `top_k`
-/// or above 1 000, or a zero query or filter cap.
+/// Checks a config before a search: [`ContextError::Invalid`] for `top_k`
+/// 0, `candidates` below `top_k` or above 1 000, or a zero query or filter
+/// cap.
 fn validate(cfg: &HybridConfig) -> Result<(), ContextError> {
     if cfg.top_k == 0 || cfg.candidates < cfg.top_k {
         return Err(ContextError::Invalid("need 0 < top_k <= candidates".into()));
