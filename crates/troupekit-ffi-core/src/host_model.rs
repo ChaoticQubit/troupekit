@@ -193,10 +193,20 @@ impl HostModelAdapter {
 
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.capabilities()))
-        })
+        let read = tokio::time::timeout(
+            crate::host::HOST_IDLE,
+            tokio::task::spawn_blocking(move || {
+                catch_unwind(AssertUnwindSafe(|| host.capabilities()))
+            }),
+        )
         .await;
+        let Ok(read) = read else {
+            return Err(stalled(format!(
+                "host model `{}` did not answer capabilities within {} s",
+                self.id,
+                crate::host::HOST_IDLE.as_secs()
+            )));
+        };
         match read {
             Ok(Ok(caps)) => Ok(caps),
             _ => Err(failed(format!(
@@ -208,7 +218,8 @@ impl HostModelAdapter {
 
     /// Sends `request` to the host model, passing streamed text to
     /// `on_delta` when `forward`. Output: the reply, or the failure with
-    /// the usage of a reply that arrived but is over the reply cap.
+    /// the usage of a reply that arrived but is over the reply cap, or
+    /// with `unreported` usage when the host stalled, failed or panicked.
     async fn generate(
         &self,
         request: &HostRequest,
@@ -226,7 +237,18 @@ impl HostModelAdapter {
         let joined = loop {
             tokio::select! {
                 Some(text) = deltas.recv() => on_delta(&Delta::TextDelta { text }),
+                () = rest.active() => {}
                 joined = &mut job => break joined,
+                () = tokio::time::sleep(crate::host::HOST_IDLE) => {
+                    return Err(FailedCall {
+                        error: stalled(format!(
+                            "host model `{}` sent nothing for {} s",
+                            self.id,
+                            crate::host::HOST_IDLE.as_secs()
+                        )),
+                        usage: self.unreported(request),
+                    });
+                }
             }
         };
         while let Ok(text) = deltas.try_recv() {
@@ -263,6 +285,10 @@ impl HostModelAdapter {
 
 fn failed(message: String) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Host, format!("{HOST_CALLBACK}{message}"))
+}
+
+fn stalled(message: String) -> ProviderError {
+    ProviderError::new(ProviderErrorKind::Stalled, message)
 }
 
 fn decode(message: &str) -> ProviderError {

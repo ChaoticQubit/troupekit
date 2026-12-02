@@ -344,15 +344,18 @@ impl AgentRun {
     /// Records the cost this run still owes and nothing else: no model or
     /// tool call. For a caller holding a run it will not step again, such
     /// as a failed graph's agent node or a run past its retry cap. A run
-    /// that owed takes the next step, so a caller saves it as such.
+    /// that owed takes the next step once the settle returns, so a caller
+    /// saves it as such; a settle cut before it returns leaves the step
+    /// unchanged, so the next settle keeps the entries' indexes.
     /// Output: the first ledger failure, with the rest still owed.
     pub async fn settle_owed(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
         if !self.owes() {
             return Ok(());
         }
         let at = self.steps;
+        let settled = self.settle(io, Some(at)).await;
         self.steps += 1;
-        self.settle(io, Some(at)).await
+        settled
     }
 
     /// Returns the run's id.
@@ -438,8 +441,13 @@ impl AgentRun {
     /// runs return their outcome again and change nothing. With a trace
     /// spec the step nests in the active scope, keeping content only when
     /// both the scope and the spec keep it, or writes its trace file. After
-    /// a failed save, drop the in-memory run and restore it from the store;
-    /// stepping it on records its debt under ops a restore will not reproduce.
+    /// a failed save, or once a step's future was dropped before it returned,
+    /// drop the in-memory run without saving it and restore it from the
+    /// store; stepping or saving it on can record its debt twice. That
+    /// restore does not cover a ledger write that commits and then returns
+    /// an error: the cost stays owed in the run, and the next step records
+    /// it again, which a host cannot prevent before 0.5. The SQLite and
+    /// Postgres stores record through a store hold and are not affected.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -1087,8 +1095,13 @@ impl AgentRun {
 /// Drives `run` until it is done, failed, paused or asks for a retry,
 /// saving a checkpoint to `store` before the first step (when the store has
 /// none) and after every step. Returns the last outcome. After a failed
-/// save, drop the in-memory run and restore it from the store; stepping it
-/// on records its debt under ops a restore will not reproduce.
+/// save, or once this future was dropped before it returned, drop the
+/// in-memory run without saving it and restore it from the store; stepping
+/// or saving it on can record its debt twice. That restore does not cover a
+/// ledger write that commits and then returns an error: the cost stays owed
+/// in the run, and the next step records it again, which a host cannot
+/// prevent before 0.5. The SQLite and Postgres stores record through a
+/// store hold and are not affected.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,

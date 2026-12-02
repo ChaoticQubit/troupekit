@@ -2898,3 +2898,38 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
         "an entry left by a cut step was recorded under another entry's op"
     );
 }
+
+#[tokio::test]
+async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(
+        &persona(""),
+        ask(),
+        period_caps("goal:6", Some("u6")),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    assert!(run.owes());
+    ledger.down.store(false, Ordering::SeqCst);
+    ledger.once_calls.store(0, Ordering::SeqCst);
+    ledger.hang_at.store(2, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(200), run.settle_owed(&s.io)).await;
+    assert!(cut.is_err(), "settle_owed was cut inside the second record");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.total("goal:6"), cost);
+    assert_eq!(ledger.total("u6"), cost, "the cut record was written");
+    run.settle_owed(&s.io).await.unwrap();
+    assert!(!run.owes());
+    assert_eq!(ledger.total("goal:6"), cost);
+    assert_eq!(
+        ledger.total("u6"),
+        cost,
+        "an entry left by a cut settle_owed was recorded again under the next step's op"
+    );
+}
