@@ -2,14 +2,12 @@ name: e2e
 
 on:
   pull_request:
-    branches: [main, "release/**"]
-  schedule:
-    - cron: "17 3 * * *"
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
   group: e2e-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -18,13 +16,48 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    env:
+      FULL: ${{ github.event_name != 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.FULL != 'true'
+        continue-on-error: true
+        with:
+          fetch-depth: 2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.FULL != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-changes-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-changes-
+      - name: scope
+        id: scope
+        shell: bash
+        run: |
+          code=true
+          if [ "$FULL" != "true" ] && out="$(cargo xtask code-changed HEAD^1)" && [ "$out" = "false" ]; then
+            code=false
+          fi
+          echo "code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   e2e:
     name: real end-to-end suite and examples
+    needs: changes
     if: >-
-      github.event_name != 'pull_request' ||
-      (startsWith(github.head_ref, 'release/') &&
-       !startsWith(github.base_ref, 'release/') &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      !cancelled() && needs.changes.outputs.code != 'false' &&
+      (github.event_name != 'pull_request' ||
+       (startsWith(github.head_ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-latest
     environment: e2e
     timeout-minutes: 120
@@ -65,6 +98,12 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'xtask/src/ci/fetch_llama.rs') }}
+          restore-keys: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-e2e-${{ hashFiles('crates/troupekit-py/pyproject.toml') }}
+          restore-keys: ${{ runner.os }}-pip-e2e-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/troupekit/models
