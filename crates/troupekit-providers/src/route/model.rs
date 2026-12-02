@@ -621,6 +621,11 @@ impl RoutedModel {
     }
 }
 
+/// A copy of the parked spend, taken under the lock so `write_parked`
+/// writes without it: loose spend per day key, then each held call's
+/// hold id, hold key and spend.
+type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
+
 /// Traces a parked write that failed and stays parked:
 /// `law.check route_spend_recorded held=false`. Input: the usage.
 /// Output: none.
@@ -640,7 +645,7 @@ fn trace_unwritten(usage: Usage) {
 /// written with `record_held` under its hold's key, at most once, then its
 /// hold is released; loose spend with `record` per key. Output: none.
 async fn write_parked(shared: &Shared) {
-    let (loose, held): (Vec<(String, Usage)>, Vec<(u64, String, Usage)>) = {
+    let (loose, held): ParkedSnapshot = {
         let owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
         let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
         (loose, owed.held.clone())
