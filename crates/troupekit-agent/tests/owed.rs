@@ -11,7 +11,8 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::UsageLedger;
-use troupekit_tools::{typed_tool, ToolContext, ToolOutput, ToolRegistry};
+use troupekit_core::tool::ToolSpec;
+use troupekit_tools::{typed_tool, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry};
 
 /// A ledger whose record number `fail_at`, counted from 1, fails once
 /// with a store error; every other record reaches the in-memory totals.
@@ -72,6 +73,30 @@ fn helper() -> Persona {
 async fn tool_turn(run: &mut AgentRun, io: &dyn troupekit_agent::io::AgentIo) {
     for _ in 0..2 {
         assert_eq!(run.step(io).await, troupekit_agent::StepOutcome::Continue);
+    }
+}
+
+/// A host tool that calls a member agent, wrapping `inner`. It takes no
+/// hold in its caller's tool step, as `AgentTool` takes none, since the
+/// member admits its own spend against the same period caps.
+struct Unheld(Arc<dyn Tool>);
+
+#[async_trait]
+impl Tool for Unheld {
+    fn spec(&self) -> &ToolSpec {
+        self.0.spec()
+    }
+
+    async fn call(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.0.call(args, ctx).await
+    }
+
+    fn needs_held_room(&self) -> bool {
+        false
     }
 }
 
@@ -807,7 +832,7 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
     s.io.ledger = ledger.clone();
     let (signal, down) = (a_done.clone(), ledger.clone());
     s.io.tools
-        .register(Arc::new(typed_tool(
+        .register(Arc::new(Unheld(Arc::new(typed_tool(
             "a",
             "member a",
             move |_: Q, ctx: ToolContext| {
@@ -821,10 +846,10 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
                     out
                 }
             },
-        )))
+        )))))
         .unwrap();
     s.io.tools
-        .register(Arc::new(typed_tool(
+        .register(Arc::new(Unheld(Arc::new(typed_tool(
             "b",
             "member b",
             move |_: Q, ctx: ToolContext| {
@@ -834,7 +859,7 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
                     troupekit_tools::Tool::call(b.as_ref(), json!({"task": "Go"}), &ctx).await
                 }
             },
-        )))
+        )))))
         .unwrap();
     let limits = Limits {
         user: Some(PeriodLimit {
@@ -911,7 +936,7 @@ impl Rerun {
         let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (l, keep) = (ledger.clone(), keep_refused.clone());
         s.io.tools
-            .register(Arc::new(typed_tool(
+            .register(Arc::new(Unheld(Arc::new(typed_tool(
                 "helper",
                 "asks the member",
                 move |_: Q, ctx: ToolContext| {
@@ -930,7 +955,7 @@ impl Rerun {
                         out
                     }
                 },
-            )))
+            )))))
             .unwrap();
         let run = AgentRun::new(
             &persona("tools = ['helper']"),
@@ -1115,7 +1140,7 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
     let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (l, keep) = (ledger.clone(), keep_refused.clone());
     s.io.tools
-        .register(Arc::new(typed_tool(
+        .register(Arc::new(Unheld(Arc::new(typed_tool(
             "helper",
             "asks the member",
             move |_: Q, ctx: ToolContext| {
@@ -1130,7 +1155,7 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
                     out
                 }
             },
-        )))
+        )))))
         .unwrap();
     let start = AgentRun::new(
         &persona("tools = ['helper']"),
