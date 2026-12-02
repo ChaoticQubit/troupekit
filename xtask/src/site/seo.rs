@@ -75,6 +75,36 @@ fn built_pages(html: &Path) -> Result<Vec<String>, String> {
     Ok(pages)
 }
 
+/// The hidden entries the Pages artifact must not carry. Input: the build
+/// folder. Output: sorted relative paths of every file or folder with a
+/// component starting with "." other than the root .nojekyll file and the
+/// root .well-known folder; nothing inside .well-known may be hidden.
+fn stray_hidden(html: &Path) -> Result<Vec<String>, String> {
+    let mut bad = Vec::new();
+    for entry in walkdir::WalkDir::new(html).min_depth(1) {
+        let entry = entry.map_err(|e| format!("{}: {e}", html.display()))?;
+        let rel = posix(entry.path(), html)?;
+        let parts: Vec<&str> = rel.split('/').collect();
+        let hidden: Vec<usize> = (0..parts.len())
+            .filter(|&i| parts[i].starts_with('.'))
+            .collect();
+        let allowed = match hidden.as_slice() {
+            [] => true,
+            [0] => {
+                (parts[0] == ".nojekyll" && parts.len() == 1 && entry.file_type().is_file())
+                    || (parts[0] == ".well-known"
+                        && (parts.len() > 1 || entry.file_type().is_dir()))
+            }
+            _ => false,
+        };
+        if !allowed {
+            bad.push(rel);
+        }
+    }
+    bad.sort();
+    Ok(bad)
+}
+
 /// The head tags for one page. Input: its URL. Output: HTML text.
 fn tag(url: &str) -> String {
     let u = escape(url, true);
@@ -164,6 +194,11 @@ fn check_mode(root: &Path) -> Result<u8, String> {
     if !robots_txt.is_file() || read(&robots_txt)? != robots() {
         bad.push("FAIL: robots.txt is missing or lacks the Content-Signal or Sitemap line".into());
     }
+    for rel in stray_hidden(&html)? {
+        bad.push(format!(
+            "FAIL: hidden entry {rel} would ship in the Pages artifact"
+        ));
+    }
     for line in &bad {
         println!("{line}");
     }
@@ -231,6 +266,9 @@ mod tests {
         }
         fs::write(src.join("SUMMARY.md"), "").unwrap();
         fs::write(html.join("print.html"), "").unwrap();
+        fs::write(html.join(".nojekyll"), "").unwrap();
+        fs::create_dir_all(html.join(".well-known/agent-skills")).unwrap();
+        fs::write(html.join(".well-known/agent-skills/index.json"), "{}").unwrap();
         let r = root.display().to_string();
         assert_eq!(main(std::slice::from_ref(&r)).unwrap(), 0);
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
@@ -245,6 +283,18 @@ mod tests {
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         fs::write(html.join("robots.txt"), robots()).unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        fs::write(html.join(".env"), "KEY=1").unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::remove_file(html.join(".env")).unwrap();
+        fs::create_dir_all(html.join("a/.git")).unwrap();
+        fs::write(html.join("a/.git/x"), "").unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::remove_dir_all(html.join("a")).unwrap();
+        fs::write(html.join(".well-known/.secret"), "").unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::remove_file(html.join(".well-known/.secret")).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        assert_eq!(stray_hidden(html.as_path()).unwrap(), Vec::<String>::new());
         fs::write(html.join("c/b.html"), "<head></head>").unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         assert_eq!(main(&[r, "--chek".into()]).unwrap_err(), "--chek");
