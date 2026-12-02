@@ -154,6 +154,46 @@ async fn wrong_count_dims_or_nan_is_an_embed_error() {
     }
 }
 
+fn priced_small(replies: Vec<Scripted>) -> HttpEmbedder {
+    let catalog = SMALL.replace("input_usd_micros_per_mtok = 0", "input_usd_micros_per_mtok = 1000000");
+    Catalog::load(&catalog)
+        .unwrap()
+        .embedder_with("v/e", key("test-key"), Arc::new(ScriptedTransport::new(replies)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_paid_reply_that_fails_to_decode_is_still_billed() {
+    use std::sync::Mutex;
+    use troupekit_context::embed::Meter;
+    use troupekit_core::event::Usage;
+    let wrong_dims = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0]}],"usage":{"prompt_tokens":7}}"#;
+    let e = priced_small(vec![Scripted::body(200, wrong_dims), Scripted::body(200, "not json")]);
+    let used = Mutex::new(Usage::default());
+    let meter = Meter::new(&e, &used);
+    let r = meter.embed(&texts(1)).await;
+    assert!(matches!(r, Err(ContextError::Embed(_))), "{r:?}");
+    assert_eq!(
+        (used.lock().unwrap().input_tokens, used.lock().unwrap().cost_usd_micros),
+        (7, 7),
+        "the vendor charged for the reply it sent"
+    );
+    let r = meter.embed(&texts(1)).await;
+    assert!(matches!(r, Err(ContextError::Embed(_))), "{r:?}");
+    assert_eq!(used.lock().unwrap().input_tokens, 7 + 6, "an unreadable reply is billed one token per byte");
+}
+
+#[tokio::test]
+async fn a_failed_batch_keeps_what_the_earlier_batches_cost() {
+    let first = r#"{"data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[0.0,1.0]}],"usage":{"prompt_tokens":5}}"#;
+    let second = r#"{"data":[],"usage":{"prompt_tokens":3}}"#;
+    let e = priced_small(vec![Scripted::body(200, first), Scripted::body(200, second)]);
+    let err = e.embed_metered(&texts(3)).await.unwrap_err();
+    let (error, spent) = err.split();
+    assert!(matches!(error, ContextError::Embed(_)), "{error:?}");
+    assert_eq!((spent.input_tokens, spent.cost_usd_micros), (8, 8));
+}
+
 #[tokio::test]
 async fn key_never_appears_in_errors_or_debug() {
     let secret = "sk-very-secret-123";

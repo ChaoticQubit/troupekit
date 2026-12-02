@@ -29,8 +29,9 @@ pub trait Embedder: Send + Sync {
 
     /// Embeds like `embed` and reports what the call cost. Default: the
     /// vectors of `embed` with zero usage, right for an embedder that runs
-    /// on this device; an embedder that bills per token overrides it.
-    /// Output: the vectors and usage, or the error of `embed`.
+    /// on this device; an embedder that bills per token overrides it and
+    /// returns a failure it was charged for as `ContextError::Billed`.
+    /// Output: the vectors and usage, or the error.
     async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
         Ok(Embedded { vectors: self.embed(texts).await?, usage: Usage::default() })
     }
@@ -112,7 +113,10 @@ impl Embedder for Meter<'_> {
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
-        Ok(self.embed_metered(texts).await?.vectors)
+        match self.embed_metered(texts).await {
+            Ok(out) => Ok(out.vectors),
+            Err(e) => Err(e.split().0),
+        }
     }
 
     fn max_batch(&self) -> Option<usize> {
@@ -132,7 +136,14 @@ impl Embedder for Meter<'_> {
                     return Err(ContextError::Embed(format!("embedding would pass the spend cap of {cap} USD micros")));
                 }
             }
-            let out = self.inner.embed_metered(batch).await?;
+            let out = match self.inner.embed_metered(batch).await {
+                Ok(out) => out,
+                Err(e) => {
+                    let (error, spent) = e.split();
+                    *self.used.lock().unwrap_or_else(|p| p.into_inner()) += spent;
+                    return Err(error.billed(all.usage + spent));
+                }
+            };
             *self.used.lock().unwrap_or_else(|p| p.into_inner()) += out.usage;
             all.usage += out.usage;
             all.vectors.extend(out.vectors);

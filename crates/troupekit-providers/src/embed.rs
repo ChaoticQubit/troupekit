@@ -232,10 +232,14 @@ impl HttpEmbedder {
             .send(self.request(batch))
             .await
             .map_err(|e| self.fail(format!("transport: {:?}", e.kind)))?;
+        let paid = (200..300).contains(&reply.status);
         let body = read_body(reply.body.as_mut(), self.reply_limit(batch.len()))
             .await
-            .map_err(|e| self.fail(e.message))?;
-        if !(200..300).contains(&reply.status) {
+            .map_err(|e| {
+                let error = self.fail(e.message);
+                if paid { error.billed(self.batch_usage(&Value::Null, batch)) } else { error }
+            })?;
+        if !paid {
             let text: String = self
                 .redact(&String::from_utf8_lossy(&body))
                 .chars()
@@ -243,13 +247,13 @@ impl HttpEmbedder {
                 .collect();
             return Err(self.fail(format!("HTTP {}: {text}", reply.status)));
         }
-        let value: Value =
-            serde_json::from_slice(&body).map_err(|_| self.fail("reply is not JSON"))?;
-        let vectors = self.decode(&value, batch.len())?;
-        Ok(Embedded {
-            vectors,
-            usage: self.batch_usage(&value, batch),
-        })
+        let value: Value = serde_json::from_slice(&body).map_err(|_| {
+            self.fail("reply is not JSON")
+                .billed(self.batch_usage(&Value::Null, batch))
+        })?;
+        let usage = self.batch_usage(&value, batch);
+        let vectors = self.decode(&value, batch.len()).map_err(|e| e.billed(usage))?;
+        Ok(Embedded { vectors, usage })
     }
 }
 
@@ -265,18 +269,22 @@ impl Embedder for HttpEmbedder {
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
-        Ok(self.embed_metered(texts).await?.vectors)
+        match self.embed_metered(texts).await {
+            Ok(out) => Ok(out.vectors),
+            Err(e) => Err(e.split().0),
+        }
     }
 
     /// Embeds in requests of at most `max_batch` texts and adds up what
-    /// each reply says it used, priced at the catalog rate.
+    /// each reply says it used, priced at the catalog rate. A failure
+    /// carries what the earlier batches and a paid failing reply cost.
     async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, ContextError> {
         if texts.iter().any(|t| t.trim().is_empty()) {
             return Err(ContextError::Invalid("cannot embed a blank text".into()));
         }
         let mut out = Embedded::default();
         for batch in texts.chunks(self.max_batch) {
-            let one = self.embed_batch(batch).await?;
+            let one = self.embed_batch(batch).await.map_err(|e| e.billed(out.usage))?;
             out.vectors.extend(one.vectors);
             out.usage += one.usage;
         }
