@@ -5,22 +5,35 @@ const MAX_DETAIL_CHARS: usize = 300;
 const REDACTED: &str = "[redacted]";
 
 /// Builds a `BadRequest` error with `message`: the request cannot be sent
-/// as given. Used by request validation and every protocol encoder.
-/// Returns the error.
+/// as given.
+///
+/// Used by request validation and every protocol encoder.
 pub fn bad_request(message: impl Into<String>) -> ProviderError {
     ProviderError::new(ProviderErrorKind::BadRequest, message)
 }
 
 /// Builds a `Decode` error with `message`: a reply did not have the shape
-/// its protocol promises. Used by every decoder and the SSE parser.
-/// Returns the error.
+/// its protocol promises.
+///
+/// Used by every decoder and the SSE parser.
 pub fn decode_error(message: impl Into<String>) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Decode, message)
 }
 
 /// Maps an HTTP `status` to the kind of failure it means.
+///
 /// 401 and 403 are auth, 408 a stall, 429 a rate limit, other 4xx a bad
 /// request, and every other status a server error.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::error::ProviderErrorKind;
+/// use troupekit_providers::status::kind_for_status;
+///
+/// assert_eq!(kind_for_status(429), ProviderErrorKind::RateLimited);
+/// assert_eq!(kind_for_status(503), ProviderErrorKind::Server);
+/// ```
 pub fn kind_for_status(status: u16) -> ProviderErrorKind {
     match status {
         401 | 403 => ProviderErrorKind::Auth,
@@ -32,6 +45,7 @@ pub fn kind_for_status(status: u16) -> ProviderErrorKind {
 }
 
 /// Reads the retry delay a provider sent, in milliseconds.
+///
 /// `retry-after-ms` wins over `retry-after`, which counts seconds and may
 /// be fractional. Names match case-insensitively; dates give `None`.
 pub fn retry_after_ms(headers: &[(String, String)]) -> Option<u64> {
@@ -52,16 +66,17 @@ pub fn retry_after_ms(headers: &[(String, String)]) -> Option<u64> {
 }
 
 /// Pulls a short readable message out of an error reply `body`.
-/// Prefers JSON `error.message`, then `message`, then the raw text, cut
-/// to 300 characters. Returns `"empty body"` when there is nothing.
+///
+/// Prefers JSON `error.message`, then `message`, then the raw text, cut to
+/// 300 characters. Returns `"empty body"` when there is nothing.
 pub fn error_detail(body: &[u8]) -> String {
     redacted_detail(body, None)
 }
 
 /// Replaces every `secret` in `text` with `[redacted]`. When a marker
 /// edge and the text beside it form `secret` again, as `]a` does in
-/// `]aa`, the whole text becomes `[redacted]`. Input: text and a non-empty
-/// secret. Output: text without `secret`, unless the marker contains it.
+/// `]aa`, the whole text becomes `[redacted]`. `secret` is non-empty; the
+/// result holds no `secret`, unless the marker contains it.
 pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     assert!(!secret.is_empty());
     let once = text.replace(secret, REDACTED);
@@ -74,10 +89,9 @@ pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     out
 }
 
-/// `error_detail` with every whole `secret` replaced by `[redacted]`
-/// before the cut, so a secret crossing the 300-character mark never
-/// leaves a prefix behind. Input: body and optional non-empty secret.
-/// Output: the detail.
+/// `error_detail` of `body` with every whole `secret`, when given and
+/// non-empty, replaced by `[redacted]` before the cut, so a secret crossing
+/// the 300-character mark never leaves a prefix behind.
 fn redacted_detail(body: &[u8], secret: Option<&str>) -> String {
     assert!(secret.is_none_or(|s| !s.is_empty()));
     let clean = |text: &str| match secret {
@@ -103,15 +117,17 @@ fn redacted_detail(body: &[u8], secret: Option<&str>) -> String {
 }
 
 /// Builds the error for a non-success HTTP reply from its `status`,
-/// `headers` and `body`: kind from the status, message from the body,
-/// retry delay from the headers.
+/// `headers` and `body`.
+///
+/// The kind comes from [`kind_for_status`], the message from
+/// [`error_detail`] and the retry delay from [`retry_after_ms`].
 pub fn status_error(status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
     redacted_status_error(status, headers, body, None)
 }
 
-/// `status_error` with every whole `secret` in the body replaced by
-/// `[redacted]` before the detail is cut. Input: status, headers, body
-/// and an optional non-empty secret. Output: the error.
+/// `status_error` of `status`, `headers` and `body` with every whole
+/// `secret`, when given and non-empty, replaced by `[redacted]` in the
+/// body before the detail is cut.
 pub(crate) fn redacted_status_error(
     status: u16,
     headers: &[(String, String)],

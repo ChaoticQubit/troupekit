@@ -11,6 +11,7 @@ const DEFAULT_OFFLINE_AFTER_FAILURES: u32 = 1;
 const DEFAULT_RETRY_ONLINE_AFTER_MS: u64 = 30_000;
 
 /// How a routed model learns whether the network is up.
+///
 /// `Auto` asks the app's network handle, else a passive probe that counts
 /// network errors. `Online` and `Offline` pin the state.
 #[non_exhaustive]
@@ -24,6 +25,7 @@ pub enum NetworkMode {
 }
 
 /// A device's thermal state, coolest first, as phones report it.
+///
 /// The `[device] max_thermal` key names the hottest state at which
 /// on-device targets still run.
 #[non_exhaustive]
@@ -37,8 +39,10 @@ pub enum Thermal {
 }
 
 /// One named `[[target]]` of a policy: its id, the task tiers it serves
-/// and its context window. Whether it runs on the device is never read
-/// from TOML: code says so when it binds a model to the id.
+/// and its context window.
+///
+/// Whether it runs on the device is never read from TOML: code says so
+/// when it binds a model to the id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteTarget {
     id: String,
@@ -47,21 +51,23 @@ pub struct RouteTarget {
 }
 
 impl RouteTarget {
-    /// The target id, unique in its policy, of `[a-z0-9_-]`.
-    /// Models are bound to targets by this id.
-    /// Views and errors name it.
+    /// Returns the target id, unique in its policy, of `[a-z0-9_-]`.
+    ///
+    /// Models are bound to targets by this id. Views and errors name it.
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// The task tiers this target serves, in file order.
-    /// Empty when the target serves no tier.
-    /// A request tagged with a tier only reaches targets listing it.
+    /// Returns the task tiers this target serves, in file order.
+    ///
+    /// Empty when the target serves no tier. A request tagged with a tier
+    /// only reaches targets listing it.
     pub fn tiers(&self) -> &[String] {
         &self.tiers
     }
 
-    /// The context window in tokens, when the file sets one.
+    /// Returns the context window in tokens, when the file sets one.
+    ///
     /// A request whose prompt plus reply cannot fit skips this target.
     /// `None` means no limit is checked.
     pub fn context_tokens(&self) -> Option<u64> {
@@ -70,8 +76,10 @@ impl RouteTarget {
 }
 
 /// The `[network]` table: how the network state is read and when a
-/// passive probe flips to offline and back. Defaults: `auto`, offline
-/// after 1 network error, retry online after 30 000 ms.
+/// passive probe flips to offline and back.
+///
+/// Defaults: `auto`, offline after 1 network error, retry online after
+/// 30 000 ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkPolicy {
     mode: NetworkMode,
@@ -90,39 +98,43 @@ impl Default for NetworkPolicy {
 }
 
 impl NetworkPolicy {
-    /// How the network state is read.
+    /// Returns how the network state is read; see [`NetworkMode`].
+    ///
     /// Default `Auto`.
-    /// See `NetworkMode`.
     pub fn mode(&self) -> NetworkMode {
         self.mode
     }
 
-    /// Network errors in a row before the passive probe reports offline.
-    /// Default 1, range 1 to 1 000.
-    /// Only network-kind errors count.
+    /// Returns the network errors in a row before the passive probe
+    /// reports offline.
+    ///
+    /// Default 1, range 1 to 1 000. Only network-kind errors count.
     pub fn offline_after_failures(&self) -> u32 {
         self.offline_after_failures
     }
 
-    /// Milliseconds after which an offline passive probe tries online.
-    /// Default 30 000, range 1 to 86 400 000.
-    /// One success resets the count.
+    /// Returns the milliseconds after which an offline passive probe tries
+    /// online.
+    ///
+    /// Default 30 000, range 1 to 86 400 000. One success resets the count.
     pub fn retry_online_after_ms(&self) -> u64 {
         self.retry_online_after_ms
     }
 }
 
 /// The `[budget]` table: a daily cap on remote spend, kept in millionths
-/// of a dollar. Written in dollars as `cloud_usd_per_day`.
-/// Default: no cap.
+/// of a dollar.
+///
+/// Written in dollars as `cloud_usd_per_day`. Default: no cap.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BudgetPolicy {
     cloud_usd_micros_per_day: Option<u64>,
 }
 
 impl BudgetPolicy {
-    /// The daily cap on remote spend in millionths of a dollar.
+    /// Returns the daily cap on remote spend in millionths of a dollar, or
     /// `None` when the policy sets no cap.
+    ///
     /// Once the day's spend reaches it, remote targets are skipped.
     pub fn cloud_usd_micros_per_day(&self) -> Option<u64> {
         self.cloud_usd_micros_per_day
@@ -130,8 +142,10 @@ impl BudgetPolicy {
 }
 
 /// The `[device]` table: battery and thermal limits for on-device
-/// targets. Default: no limit. An unknown device state skips the rule,
-/// so a limit never blocks a device that cannot report its state.
+/// targets.
+///
+/// Default: no limit. An unknown device state skips the rule, so a limit
+/// never blocks a device that cannot report its state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DevicePolicy {
     min_battery_percent: Option<u8>,
@@ -139,15 +153,17 @@ pub struct DevicePolicy {
 }
 
 impl DevicePolicy {
-    /// The lowest battery percent at which on-device targets still run.
-    /// `None` when unset; range 0 to 100.
-    /// Below it, on-device targets are skipped.
+    /// Returns the lowest battery percent at which on-device targets still
+    /// run, or `None` when unset.
+    ///
+    /// Range 0 to 100. Below it, on-device targets are skipped.
     pub fn min_battery_percent(&self) -> Option<u8> {
         self.min_battery_percent
     }
 
-    /// The hottest thermal state at which on-device targets still run.
-    /// `None` when unset.
+    /// Returns the hottest thermal state at which on-device targets still
+    /// run, or `None` when unset.
+    ///
     /// Hotter than it, on-device targets are skipped.
     pub fn max_thermal(&self) -> Option<Thermal> {
         self.max_thermal
@@ -155,8 +171,10 @@ impl DevicePolicy {
 }
 
 /// The `[fallback]` table: whether a failed target hands the request to
-/// the next one in the plan. Default true. Never switches after the first
-/// streamed delta, and never leaves the device for a private request.
+/// the next one in the plan.
+///
+/// Default true. Never switches after the first streamed delta, and never
+/// leaves the device for a private request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackPolicy {
     on_error: bool,
@@ -169,17 +187,20 @@ impl Default for FallbackPolicy {
 }
 
 impl FallbackPolicy {
-    /// Whether an error moves the request to the next planned target.
-    /// Default true.
-    /// When false, the first target's error is returned.
+    /// Reports whether an error moves the request to the next planned
+    /// target.
+    ///
+    /// Default true. When false, the first target's error is returned.
     pub fn on_error(&self) -> bool {
         self.on_error
     }
 }
 
 /// A checked routing policy loaded from TOML: named targets, their order
-/// and the network, budget, device and fallback rules. Built only by
-/// `parse`, so every value is in range and every target name resolves.
+/// and the network, budget, device and fallback rules.
+///
+/// Built only by [`parse`](RoutePolicy::parse), so every value is in range
+/// and every target name resolves.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePolicy {
@@ -272,23 +293,55 @@ fn in_range(value: i64, low: i64, high: i64) -> bool {
 
 impl RoutePolicy {
     /// The most targets one policy may name.
-    /// Setting S34 of the 0.3 plan.
-    /// `parse` refuses a file with more.
+    ///
+    /// [`parse`](RoutePolicy::parse) refuses a file with more.
     pub const MAX_TARGETS: usize = 16;
 
-    /// The largest policy file accepted, in bytes.
-    /// Setting S34 of the 0.3 plan: 64 KiB.
-    /// `parse` refuses a longer text before reading it.
+    /// The largest policy file accepted, in bytes: 64 KiB.
+    ///
+    /// [`parse`](RoutePolicy::parse) refuses a longer text before reading
+    /// it.
     pub const MAX_BYTES: usize = 64 * 1024;
 
     /// The longest policy name, target id or tier name, in bytes.
-    /// Each is `[a-z0-9_-]` and not empty.
-    /// `parse` refuses a longer one.
+    ///
+    /// Each is `[a-z0-9_-]` and not empty. [`parse`](RoutePolicy::parse)
+    /// refuses a longer one.
     pub const MAX_ID_BYTES: usize = 64;
 
     /// Parses and checks a policy from TOML `text`; `file` names it in
-    /// errors. Returns `RouteError::Parse` for bad TOML or an unknown key
-    /// and `RouteError::Invalid` naming the key for a value out of rule.
+    /// errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteError::Parse`] for bad TOML or an unknown key and
+    /// [`RouteError::Invalid`] naming the key for a value out of rule.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_providers::route::RoutePolicy;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let policy = RoutePolicy::parse("route.toml", r#"
+    /// name = "office"
+    /// default = "cloud"
+    /// order = ["local", "cloud"]
+    /// [[target]]
+    /// id = "local"
+    /// tiers = ["small"]
+    /// context_tokens = 4096
+    /// [[target]]
+    /// id = "cloud"
+    /// [budget]
+    /// cloud_usd_per_day = 1.0
+    /// "#)?;
+    /// assert_eq!(policy.order(), ["local", "cloud"]);
+    /// assert_eq!(policy.tiers(), ["small"]);
+    /// assert_eq!(policy.budget().cloud_usd_micros_per_day(), Some(1_000_000));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn parse(file: &str, text: &str) -> Result<Self, RouteError> {
         let invalid = |key: &str, message: String| RouteError::Invalid {
             file: file.to_owned(),
@@ -473,72 +526,74 @@ impl RoutePolicy {
         })
     }
 
-    /// The policy name, used as the routed model's display name.
-    /// Of `[a-z0-9_-]`, 1 to 64 bytes.
-    /// Views are named from it by the caller.
+    /// Returns the policy name, used as the routed model's display name.
+    ///
+    /// Of `[a-z0-9_-]`, 1 to 64 bytes. Views are named from it by the
+    /// caller.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The target tried first whenever it is eligible.
-    /// `None` when the file sets no `default`.
+    /// Returns the target tried first whenever it is eligible, or `None`
+    /// when the file sets no `default`.
+    ///
     /// Always names a target of this policy.
     pub fn default_target(&self) -> Option<&str> {
         self.default_target.as_deref()
     }
 
-    /// Every target id in try order: the file's `order` first, then any
-    /// target it leaves out, in file order.
+    /// Returns every target id in try order: the file's `order` first,
+    /// then any target it leaves out, in file order.
+    ///
     /// Each id appears exactly once.
     pub fn order(&self) -> &[String] {
         &self.order
     }
 
-    /// Every target in file order.
-    /// At least one, at most `MAX_TARGETS`.
-    /// Ids are unique.
+    /// Returns every target in file order.
+    ///
+    /// At least one, at most [`MAX_TARGETS`](RoutePolicy::MAX_TARGETS). Ids
+    /// are unique.
     pub fn targets(&self) -> &[RouteTarget] {
         &self.targets
     }
 
-    /// Looks up the target with `id`.
-    /// Returns it, or `None` when the policy names no such target.
+    /// Returns the target with `id`, or `None` when the policy names no
+    /// such target.
+    ///
     /// Ids match exactly.
     pub fn target(&self, id: &str) -> Option<&RouteTarget> {
         self.targets.iter().find(|t| t.id == id)
     }
 
-    /// Every tier any target serves, in first-seen file order.
-    /// Empty when no target lists a tier.
-    /// A routed model offers one view per tier.
+    /// Returns every tier any target serves, in first-seen file order.
+    ///
+    /// Empty when no target lists a tier. A routed model offers one view per
+    /// tier.
     pub fn tiers(&self) -> &[String] {
         &self.tiers
     }
 
-    /// The `[network]` rules, or their defaults.
-    /// See `NetworkPolicy`.
-    /// Never absent.
+    /// Returns the `[network]` rules, or their defaults; see
+    /// [`NetworkPolicy`].
     pub fn network(&self) -> &NetworkPolicy {
         &self.network
     }
 
-    /// The `[budget]` rules, or their defaults.
-    /// See `BudgetPolicy`.
-    /// Never absent.
+    /// Returns the `[budget]` rules, or their defaults; see
+    /// [`BudgetPolicy`].
     pub fn budget(&self) -> &BudgetPolicy {
         &self.budget
     }
 
-    /// The `[device]` rules, or their defaults.
-    /// See `DevicePolicy`.
-    /// Never absent.
+    /// Returns the `[device]` rules, or their defaults; see
+    /// [`DevicePolicy`].
     pub fn device(&self) -> &DevicePolicy {
         &self.device
     }
 
-    /// The `[fallback]` rules, or their defaults.
-    /// See `FallbackPolicy`.
-    /// Never absent.
+    /// Returns the `[fallback]` rules, or their defaults; see
+    /// [`FallbackPolicy`].
     pub fn fallback(&self) -> &FallbackPolicy {
         &self.fallback
     }

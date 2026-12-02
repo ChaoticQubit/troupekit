@@ -10,7 +10,11 @@ use troupekit_core::error::ProviderError;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 
 /// Encodes `req` as an OpenAI Chat Completions body for `model`, shaped
-/// by the vendor `quirks`. Returns `BadRequest` for parts this wire
+/// by the vendor `quirks`.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `BadRequest` for parts this wire
 /// cannot carry, such as text in a tool turn or images from the assistant.
 pub fn encode(
     quirks: &Quirks,
@@ -81,7 +85,11 @@ pub fn encode(
 
 /// Turns a whole Chat Completions reply into the deltas its stream would
 /// yield, reading the first choice only.
-/// Returns `Decode` without choices, or the error an error body carries.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `Decode` for a body without
+/// choices, or the error an error body carries.
 pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
         return Err(error_object(err));
@@ -114,18 +122,25 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     Ok(out)
 }
 
-/// Decodes one Chat Completions stream. Tool calls are keyed by their
-/// wire index and start once, even when a server repeats the id in every
-/// fragment. Make one per streamed reply.
+/// Decodes one Chat Completions stream.
+///
+/// Tool calls are keyed by their wire index and start once, even when a
+/// server repeats the id in every fragment. Make one per streamed reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
 }
 
 impl StreamDecoder {
-    /// Decodes one chunk's parsed `data`, reading the first choice only.
-    /// Returns its deltas, or the error an error chunk carries.
+    /// Decodes one chunk's parsed `data`, reading the first choice only,
+    /// and returns its deltas.
+    ///
     /// Usage arrives in a final chunk when the vendor sends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error an error chunk carries, or a [`ProviderError`] of
+    /// kind `Decode` for a malformed chunk.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
@@ -235,8 +250,8 @@ fn arguments(raw: &Value) -> String {
 }
 
 /// The usage a whole reply `body` reports, read even when the body is an
-/// error, so a declared error is billed what it reported.
-/// Output: a usage delta, empty when the body reports none.
+/// error, so a declared error is billed what it reported. The usage delta
+/// is empty when the body reports none.
 pub(crate) fn body_usage(body: &Value) -> Delta {
     usage(&body["usage"])
 }

@@ -4,6 +4,7 @@ use std::time::Duration;
 use troupekit_core::error::ProviderError;
 
 /// The default HTTP transport for model providers, on reqwest with rustls.
+///
 /// A connect timeout and a per-read timeout turn a silent server into
 /// `Timeout`; other failures are `Network`, with URLs stripped. Redirects
 /// are never followed, so a key header never reaches another host; a 3xx
@@ -17,14 +18,22 @@ pub struct ReqwestTransport {
 impl ReqwestTransport {
     /// Builds a transport with a 30 s connect timeout and a 300 s read
     /// timeout, long enough for a slow first token.
-    /// Returns `Network` when the HTTP client cannot start.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `Network` when the HTTP client
+    /// cannot start.
     pub fn new() -> Result<Self, ProviderError> {
         Self::with_timeouts(Duration::from_secs(30), Duration::from_secs(300))
     }
 
     /// Builds a transport with the given `connect` timeout and per-read
     /// `read` timeout, with redirect following off.
-    /// Returns `Network` when the HTTP client cannot start.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `Network` when the HTTP client
+    /// cannot start.
     pub fn with_timeouts(connect: Duration, read: Duration) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .connect_timeout(connect)
@@ -36,8 +45,9 @@ impl ReqwestTransport {
     }
 
     /// Wraps an existing `client`, keeping its own settings.
-    /// Returns the transport.
-    /// Timeouts are whatever the client was built with.
+    ///
+    /// Timeouts and redirect handling are whatever the client was built
+    /// with.
     pub fn from_client(client: reqwest::Client) -> Self {
         Self { client }
     }

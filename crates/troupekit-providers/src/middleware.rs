@@ -9,17 +9,19 @@ use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
 use troupekit_trace::{Trace, trace};
 
-/// Waits between retries. `TokioSleep` is the real clock; tests inject a
-/// recorder so no test sleeps.
-/// `ms` is the wait in milliseconds.
+/// Waits between retries.
+///
+/// [`TokioSleep`] is the real clock; tests inject a recorder so no test
+/// sleeps.
 #[async_trait]
 pub trait Sleep: Send + Sync {
+    /// Waits `ms` milliseconds.
     async fn sleep(&self, ms: u64);
 }
 
-/// Sleeps on the tokio timer, the default for `RetryModel`.
+/// Sleeps on the tokio timer, the default for [`RetryModel`].
+///
 /// Needs a running tokio runtime with the timer enabled.
-/// Holds no state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioSleep;
 
@@ -30,9 +32,11 @@ impl Sleep for TokioSleep {
     }
 }
 
-/// How often and how long `RetryModel` retries: `max_attempts` tries in
-/// all, exponential waits from `base_delay_ms`, never waiting longer than
-/// `max_delay_ms`. Defaults to 3 tries, 500 ms base, 30 s cap.
+/// How often and how long [`RetryModel`] retries.
+///
+/// `max_attempts` tries in all, exponential waits from `base_delay_ms`,
+/// never waiting longer than `max_delay_ms`. Defaults to 3 tries, 500 ms
+/// base, 30 s cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
@@ -51,9 +55,29 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Wait before the next try after `failures` failed tries, the last
-    /// ending in `err`. Returns `None` to give up: not retryable, tries
-    /// used up, or the server asked to wait past `max_delay_ms`.
+    /// Returns the wait in milliseconds before the next try after
+    /// `failures` failed tries, the last ending in `err`.
+    ///
+    /// Returns `None` to give up: not retryable, tries used up, or the
+    /// server asked to wait past `max_delay_ms`. A server-sent delay within
+    /// the cap is used as is.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `failures` is 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_core::error::{ProviderError, ProviderErrorKind};
+    /// use troupekit_providers::RetryPolicy;
+    ///
+    /// let policy = RetryPolicy::default();
+    /// let busy = ProviderError::new(ProviderErrorKind::Server, "overloaded");
+    /// assert_eq!(policy.next_delay_ms(1, &busy), Some(500));
+    /// assert_eq!(policy.next_delay_ms(2, &busy), Some(1_000));
+    /// assert_eq!(policy.next_delay_ms(3, &busy), None);
+    /// ```
     pub fn next_delay_ms(&self, failures: u32, err: &ProviderError) -> Option<u64> {
         assert!(failures >= 1, "asked for a retry delay before any failure");
         if !err.is_retryable() || failures >= self.max_attempts {
@@ -72,10 +96,31 @@ impl RetryPolicy {
 }
 
 /// Retries an inner model on transient failures, honouring server retry
-/// delays. A stream is retried only while no delta has reached the
-/// caller, so a UI never sees a reply twice. `complete` and `stream`
-/// return the reply's own usage; `complete_billed` and `stream_billed`
-/// add every failed try's usage, which the run records in the ledger.
+/// delays.
+///
+/// A stream is retried only while no delta has reached the caller, so a UI
+/// never sees a reply twice. `complete` and `stream` return the reply's own
+/// usage; `complete_billed` and `stream_billed` add every failed try's
+/// usage, which the run records in the ledger.
+///
+/// # Examples
+///
+/// ```no_run
+/// use troupekit_core::secret::Secret;
+/// use troupekit_providers::{BUILTIN_CATALOG, Catalog, FallbackModel, RetryModel, RetryPolicy};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let catalog = Catalog::load(BUILTIN_CATALOG)?;
+/// let anthropic = Secret::new(std::env::var("ANTHROPIC_API_KEY")?)?;
+/// let openai = Secret::new(std::env::var("OPENAI_API_KEY")?)?;
+/// let first = catalog.connect("anthropic/claude-sonnet-5-5", Some(anthropic))?;
+/// let second = catalog.connect("openai/gpt-6.1-terra", Some(openai))?;
+/// let retried = RetryModel::new(first, RetryPolicy::default())?;
+/// let model = FallbackModel::new(Box::new(retried), vec![second]);
+/// # let _ = model;
+/// # Ok(())
+/// # }
+/// ```
 pub struct RetryModel {
     inner: Box<dyn Model>,
     policy: RetryPolicy,
@@ -84,8 +129,11 @@ pub struct RetryModel {
 
 impl RetryModel {
     /// Wraps `inner` with `policy`, waiting on the tokio clock.
-    /// Returns `BadRequest` when `max_attempts` is not 1 to 10 or the
-    /// base delay is above the max delay.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `BadRequest` when `max_attempts`
+    /// is not 1 to 10 or the base delay is above the max delay.
     pub fn new(inner: Box<dyn Model>, policy: RetryPolicy) -> Result<Self, ProviderError> {
         if !(1..=10).contains(&policy.max_attempts) {
             return Err(bad_request("retry max_attempts must be 1 to 10"));
@@ -101,7 +149,8 @@ impl RetryModel {
     }
 
     /// Replaces the clock with `sleep`, so tests record waits instead of
-    /// waiting. Returns the model.
+    /// waiting.
+    ///
     /// The policy is unchanged.
     pub fn with_sleep(mut self, sleep: Arc<dyn Sleep>) -> Self {
         self.sleep = sleep;
@@ -123,8 +172,8 @@ impl RetryModel {
 impl RetryModel {
     /// Runs every try of `req` and returns the reply with `spent`, the
     /// usage of the failed tries before it, kept apart so `complete` returns
-    /// the reply's own usage and `complete_billed` bills every try. Output:
-    /// the reply and the spend, or the last failure billed with all of it.
+    /// the reply's own usage and `complete_billed` bills every try. On
+    /// failure returns the last failure billed with all of it.
     async fn complete_tries(
         &self,
         req: &CompletionRequest,
@@ -149,8 +198,9 @@ impl RetryModel {
     }
 
     /// Streams every try of `req` as `complete_tries` runs them, moving on
-    /// only while no delta has reached `on_delta`. Output: the reply and the
-    /// spend of the failed tries, or the last failure billed with all of it.
+    /// only while no delta has reached `on_delta`, and returns the reply and
+    /// the spend of the failed tries, or the last failure billed with all of
+    /// it.
     async fn stream_tries(
         &self,
         req: &CompletionRequest,
@@ -244,14 +294,14 @@ impl Model for RetryModel {
 }
 
 /// Adds `spent`, the usage of the failed tries before `reply`, to the
-/// reply, so a caller bills every try a wrapper made. Output: the reply.
+/// reply, so a caller bills every try a wrapper made.
 fn with_spent(mut reply: CompletionResponse, spent: Usage) -> CompletionResponse {
     reply.usage += spent;
     reply
 }
 
 /// The failure a wrapper returns after its last try: `error`, billed
-/// with `spent`, the usage every failed try reported. Output: the call.
+/// with `spent`, the usage every failed try reported.
 fn spent_on(error: ProviderError, spent: Usage) -> FailedCall {
     FailedCall {
         error,
@@ -260,9 +310,12 @@ fn spent_on(error: ProviderError, spent: Usage) -> FailedCall {
 }
 
 /// Tries an ordered list of models and returns the first success, or
-/// the last error when all fail. A stream moves on only while no delta
-/// has reached the caller. `complete` and `stream` return the reply's own
-/// usage; the `*_billed` methods add every failed model's usage.
+/// the last error when all fail.
+///
+/// A stream moves on only while no delta has reached the caller.
+/// `complete` and `stream` return the reply's own usage; the `*_billed`
+/// methods add every failed model's usage. See [`RetryModel`] for an
+/// example that chains both.
 pub struct FallbackModel {
     id: String,
     models: Vec<Box<dyn Model>>,
@@ -270,8 +323,9 @@ pub struct FallbackModel {
 
 impl FallbackModel {
     /// Builds a fallback chain from `first` then each of `rest`, so the
-    /// chain is never empty. Its id is the model ids joined by commas.
-    /// Returns the chain.
+    /// chain is never empty.
+    ///
+    /// Its id is the model ids joined by commas.
     pub fn new(first: Box<dyn Model>, rest: Vec<Box<dyn Model>>) -> Self {
         let mut models = vec![first];
         models.extend(rest);
@@ -283,8 +337,8 @@ impl FallbackModel {
 impl FallbackModel {
     /// Runs every try of `req` and returns the reply with `spent`, the
     /// usage of the failed tries before it, kept apart so `complete` returns
-    /// the reply's own usage and `complete_billed` bills every try. Output:
-    /// the reply and the spend, or the last failure billed with all of it.
+    /// the reply's own usage and `complete_billed` bills every try. On
+    /// failure returns the last failure billed with all of it.
     async fn complete_tries(
         &self,
         req: &CompletionRequest,
@@ -308,8 +362,9 @@ impl FallbackModel {
     }
 
     /// Streams every try of `req` as `complete_tries` runs them, moving on
-    /// only while no delta has reached `on_delta`. Output: the reply and the
-    /// spend of the failed tries, or the last failure billed with all of it.
+    /// only while no delta has reached `on_delta`, and returns the reply and
+    /// the spend of the failed tries, or the last failure billed with all of
+    /// it.
     async fn stream_tries(
         &self,
         req: &CompletionRequest,
@@ -407,9 +462,11 @@ impl Model for FallbackModel {
 }
 
 /// Fills in `usage.cost_usd_micros` from catalog prices on every reply.
-/// `Catalog::connect` wraps each model in one; `price` exposes the rates
-/// and whether they were verified. It prices its own replies, so a retry
-/// or fallback over it bills the sum of its priced tries.
+///
+/// [`Catalog::connect`](crate::Catalog::connect) wraps each model in one;
+/// [`price`](MeteredModel::price) exposes the rates and whether they were
+/// verified. It prices its own replies, so a retry or fallback over it
+/// bills the sum of its priced tries.
 pub struct MeteredModel {
     inner: Box<dyn Model>,
     price: Price,
@@ -417,7 +474,7 @@ pub struct MeteredModel {
 
 impl MeteredModel {
     /// Wraps `inner`, pricing its replies with `price`.
-    /// Returns the metered model.
+    ///
     /// The inner model's id is kept.
     pub fn new(inner: Box<dyn Model>, price: Price) -> Self {
         Self { inner, price }
@@ -425,7 +482,8 @@ impl MeteredModel {
 
     /// Returns the price this meter applies, including `verified`, so a
     /// budget can refuse to treat an unverified zero as free.
-    /// Never changes after `new`.
+    ///
+    /// Never changes after [`new`](MeteredModel::new).
     pub fn price(&self) -> Price {
         self.price
     }
@@ -435,10 +493,9 @@ impl MeteredModel {
         reply
     }
 
-    /// Prices a failed call at this price with
+    /// Prices `failed`, a failed call to `req`, at this price with
     /// `Price::failure_cost_usd_micros`: its tokens plus the fee of every
     /// web search `req` allows, or 0 when it reported no usage.
-    /// Input: the request and the failed call. Output: the priced call.
     fn priced_failure(&self, req: &CompletionRequest, mut failed: FailedCall) -> FailedCall {
         failed.usage.cost_usd_micros = self.price.failure_cost_usd_micros(req, &failed.usage);
         failed
