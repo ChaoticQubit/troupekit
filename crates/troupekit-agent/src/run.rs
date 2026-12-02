@@ -1314,13 +1314,17 @@ impl AgentRun {
     /// both the scope and the spec keep it, or writes its trace file. After
     /// a failed save, drop the in-memory run and restore it from the store;
     /// stepping it on records its debt under ops a restore will not reproduce.
-    /// A ledger write that commits and then errors, or whose step future is
-    /// dropped while it settles, stays owed under its call op or hold, so a
-    /// ledger that overrides `record_once` and `record_held` counts it once
-    /// when the next step settles it. Dropping the future while a model,
-    /// tool, embed or judge call is in flight loses that call's spend, so
-    /// callers must not drop it; troupekit-kit runs each step on a task it
-    /// never aborts.
+    /// A ledger write that commits and then errors stays owed under its
+    /// call op or hold, so a ledger that overrides `record_once` and
+    /// `record_held` counts it once when the next step settles it.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future during a model, tool, embed or judge call loses
+    /// that call's spend from the run cap. Dropping it while it settles can
+    /// record an owed entry again on a ledger that does not override
+    /// `record_once`. Use the kit runners (builders, bindings, host) for
+    /// cancel-safe spend.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -2607,9 +2611,10 @@ impl AgentRun {
 /// none) and after every step. Returns the last outcome. After a failed
 /// save, drop the in-memory run and restore it from the store; stepping it
 /// on records its debt under ops a restore will not reproduce. A ledger
-/// write that commits and then errors, or is cut by dropping this future,
-/// stays owed under its call op or hold, and the next settle records it
-/// once as `AgentRun::step` says; dropping it mid-call loses that spend.
+/// write that commits and then errors stays owed under its call op or
+/// hold, and the next settle records it once as `AgentRun::step` says.
+/// Dropping this future is cancel-unsafe as `AgentRun::step`'s
+/// "Cancel safety" section says.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,
