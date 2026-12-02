@@ -1462,7 +1462,7 @@ async fn changed_child_flow_runs_again_once_its_kept_writes_are_dropped() {
     }
 }
 
-const AGENT_START: &str = "name = 'solo'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+const AGENT_START: &str = "name = 'solo'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
 
 #[tokio::test]
 async fn agent_made_in_the_crashed_step_restores_without_a_second_call() {
