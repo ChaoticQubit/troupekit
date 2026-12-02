@@ -466,6 +466,8 @@ impl AgentTool {
     /// are left to the caller, which can overcount but never drops spend.
     /// Either way the member's in-process room under the keys the caller
     /// records goes with them, so it stays held until the caller records.
+    /// Entries with a hold id handed in earlier calls are handed again, so
+    /// a caller that crashed before saving its step never loses them.
     /// Output: the keys reported as recorded, the owed entries with their
     /// hold ids, and the in-process room handed over.
     async fn hand_over(
@@ -473,21 +475,25 @@ impl AgentTool {
         run: &mut AgentRun,
         shared: Vec<String>,
     ) -> (Vec<String>, Vec<(String, Usage, Option<u64>)>, Vec<Reservation>) {
+        let again = run.handed_again(&shared);
         let owed = run.hand_over_owed(&shared);
         if owed.is_empty() {
-            return (shared, Vec::new(), Vec::new());
+            return (shared, again, Vec::new());
         }
         let keys: Vec<String> = owed.iter().map(|(k, _, _)| k.clone()).collect();
         if let Some(store) = &self.settings.store {
             if store.save(run.checkpoint()).await.is_err() {
                 run.take_back_owed(owed);
                 let room = run.hand_room(&keys);
-                let recorded = shared.into_iter().filter(|k| !keys.contains(k)).collect();
-                return (recorded, Vec::new(), room);
+                let recorded: Vec<String> = shared.into_iter().filter(|k| !keys.contains(k)).collect();
+                let again = again.into_iter().filter(|(k, _, _)| recorded.contains(k)).collect();
+                return (recorded, again, room);
             }
         }
         let room = run.hand_room(&keys);
         run.hand_holds_over(self.io.as_ref(), &owed).await;
+        let mut owed = owed;
+        owed.extend(again);
         (shared, owed, room)
     }
 }

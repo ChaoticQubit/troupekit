@@ -447,3 +447,120 @@ async fn a_graph_settle_retried_after_the_write_counts_a_handed_debt_once() {
         "a settle retried after the ledger wrote counted the handed debt twice"
     );
 }
+
+impl Holding {
+    /// Ends every hold as its expiry would: the rows stay, holding
+    /// nothing, and still remember the keys they recorded.
+    fn expire_all(&self) {
+        for h in self.holds.lock().unwrap().values_mut() {
+            h.2 = true;
+        }
+    }
+}
+
+/// A graph whose tool node asks a stored member on a holding ledger. The
+/// member's own record is refused, so it hands its 20 micros to the node
+/// with its hold id and saves. `keep_down` leaves the ledger refusing
+/// after the member returns, so the node's own record fails too.
+struct GraphRerun {
+    ledger: Arc<Holding>,
+    io: SimpleGraphIo,
+    keep_down: Arc<std::sync::atomic::AtomicBool>,
+    start: troupekit_core::store::Checkpoint,
+}
+
+impl GraphRerun {
+    async fn new() -> GraphRerun {
+        let ledger = Arc::new(Holding::default());
+        let model = Arc::new(FnModel::new("fake/m", |_| text_reply("member answer", 10)));
+        let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        member_io.ledger = ledger.clone();
+        let persona = troupekit_agent::Persona::parse(
+            "test/helper.toml",
+            "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+             instructions = 'Answer it.'\nmodel = 'fake/m'\n",
+        )
+        .unwrap();
+        let store = Arc::new(troupekit_core::inmem::InMemCheckpoints::default());
+        let member = Arc::new(
+            troupekit_agent::AgentTool::new(
+                "inner",
+                "Asks the helper.",
+                persona,
+                Arc::new(member_io),
+                troupekit_agent::DelegateSettings::default().with_store(store),
+            )
+            .unwrap(),
+        );
+        let keep_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (l, keep) = (ledger.clone(), keep_down.clone());
+        let mut tools = ToolRegistry::new();
+        tools
+            .register(FnTool::new("t", move |_, ctx| {
+                let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                async move {
+                    l.down.store(true, Ordering::SeqCst);
+                    let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
+                    l.down.store(keep.load(Ordering::SeqCst), Ordering::SeqCst);
+                    out
+                }
+            }))
+            .unwrap();
+        let io = io(calls_then_answers(), tools, ledger.clone(), "");
+        let limits = Limits {
+            scope: period("goal:1"),
+            ..Limits::default()
+        };
+        let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+        let run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+        let start = run.checkpoint();
+        GraphRerun {
+            ledger,
+            io,
+            keep_down,
+            start,
+        }
+    }
+
+    /// Drives the graph from its saved start and drops it unsaved, as a
+    /// crash before its step's save does. Output: none.
+    async fn crash_after_run(&self) {
+        let mut run = GraphRun::from_checkpoint(&self.start).unwrap();
+        let _ = drive(&mut run, &self.io).await;
+    }
+}
+
+/// The tool node records the member's handed debt and the graph crashes
+/// before saving. Its rerun restores the same done member, which hands
+/// the debt again with its hold id, and it counts once, before and after
+/// the hold ends.
+#[tokio::test]
+async fn a_graph_rerun_after_its_node_recorded_counts_a_handed_debt_once() {
+    let r = GraphRerun::new().await;
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20);
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "the rerun counted the debt twice");
+    r.ledger.expire_all();
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "a rerun after the hold ended counted it twice");
+}
+
+/// The tool node's record of the member's handed debt is refused and the
+/// graph crashes before saving. The rerun restores the done member, which
+/// must hand the debt again or it is lost; it counts once though the hold
+/// already ended.
+#[tokio::test]
+async fn a_graph_rerun_after_its_node_was_refused_counts_a_handed_debt_once() {
+    let r = GraphRerun::new().await;
+    r.keep_down.store(true, Ordering::SeqCst);
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 0);
+    r.keep_down.store(false, Ordering::SeqCst);
+    r.ledger.down.store(false, Ordering::SeqCst);
+    r.ledger.expire_all();
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "the handed debt was lost with the graph's step");
+    r.crash_after_run().await;
+    assert_eq!(r.ledger.usage_of("goal:1"), 20, "a second rerun counted the debt twice");
+}

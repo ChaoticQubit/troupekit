@@ -156,10 +156,10 @@ impl ToolOutput {
     }
 
     /// Hands the caller what the tool still owes under caller keys it
-    /// reports as recorded: per key, the part the ledger has not taken,
-    /// with the id of the store hold it was admitted under, if any. The
-    /// caller records it with `record_held` when an id is given, so it is
-    /// counted once and never dropped, and never releases that hold.
+    /// reports as recorded: per key, the part the ledger has not taken, and
+    /// the id of the live store hold on the caller's ledger it was admitted
+    /// under, if any. The caller records it with `record_held` when an id
+    /// is given, so it counts once, and never releases that hold.
     pub fn with_owed(mut self, owed: Vec<(String, Usage, Option<u64>)>) -> Self {
         self.owed = owed;
         self

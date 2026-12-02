@@ -221,6 +221,14 @@ impl Holding {
         self.inner.usage(key).cost_usd_micros
     }
 
+    /// Ends every hold as its expiry would: the rows stay, holding
+    /// nothing, and still remember the keys they recorded.
+    fn expire_all(&self) {
+        for h in self.holds.lock().unwrap().values_mut() {
+            h.ended = true;
+        }
+    }
+
     fn refuses(&self, key: &str) -> bool {
         let refused = self.refused.lock().unwrap().iter().any(|k| k == key);
         refused || self.down.load(Ordering::SeqCst)
@@ -434,8 +442,16 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
     assert!(r.ledger.released().is_empty(), "hold 1 ended while goal:1 owes under it");
     assert_eq!(r.unrecorded(), json!([["goal:1", out.usage, 1]]));
     assert_eq!(r.saved("handed"), json!([1]), "the shared hold is not marked handed");
+    let first = out.usage;
     let out = r.call(&["goal:1", "user:1"]).await;
-    assert_eq!(out.owed, [("goal:1".to_string(), out.usage, Some(1))]);
+    assert_eq!(
+        out.owed,
+        [
+            ("goal:1".to_string(), out.usage, Some(1)),
+            ("user:1".to_string(), first, Some(1)),
+        ],
+        "the second call hands goal:1 and again the user:1 it handed before"
+    );
     assert!(r.ledger.released().is_empty(), "the member released a hold it handed over");
     assert!(r.unrecorded().is_null());
     assert!(r.saved("handed").is_null(), "a passed-on id stayed listed");
@@ -730,4 +746,119 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
         run.usage().cost_usd_micros,
         "A's handed debt was not counted exactly once"
     );
+}
+
+/// A model price of zero, so a caller's own calls add nothing to the
+/// ledger and a total shows only what its member handed over.
+const FREE: troupekit_providers::Price = troupekit_providers::Price {
+    input_usd_micros_per_mtok: 0,
+    output_usd_micros_per_mtok: 0,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+};
+
+/// A free caller whose one call asks a stored member on a holding
+/// ledger. The member's own record is refused, so it hands its 20 micros
+/// to the caller with its hold id and saves. `keep_refused` leaves the
+/// ledger refusing after the member returns, so the caller's settle fails.
+struct Rerun {
+    ledger: Arc<Holding>,
+    io: SimpleIo,
+    keep_refused: Arc<std::sync::atomic::AtomicBool>,
+    start: troupekit_core::store::Checkpoint,
+}
+
+impl Rerun {
+    async fn new() -> Rerun {
+        let ledger = Arc::new(Holding::default());
+        let model = FakeModel::new(vec![text("member answer")]);
+        let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        member_io.ledger = ledger.clone();
+        let member = Arc::new(
+            AgentTool::new(
+                "inner",
+                "Asks the helper.",
+                helper(),
+                Arc::new(member_io),
+                DelegateSettings::default().with_store(Arc::new(Saves::default())),
+            )
+            .unwrap(),
+        );
+        let replies = (0..4).map(|_| calls(&[("c1", "helper")])).collect();
+        let mut s = setup(replies, FREE);
+        s.io.ledger = ledger.clone();
+        let keep_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (l, keep) = (ledger.clone(), keep_refused.clone());
+        s.io.tools
+            .register(Arc::new(typed_tool("helper", "asks the member", move |_: Q, ctx: ToolContext| {
+                let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
+                async move {
+                    l.refused.lock().unwrap().push("goal:1".into());
+                    let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
+                    if !keep.load(Ordering::SeqCst) {
+                        l.refused.lock().unwrap().clear();
+                    }
+                    out
+                }
+            })))
+            .unwrap();
+        let run = AgentRun::new(
+            &persona("tools = ['helper']"),
+            vec![Message::text(Role::User, "Plan it")],
+            goal(),
+            &s.io,
+        )
+        .await
+        .unwrap();
+        let start = run.checkpoint();
+        Rerun {
+            ledger,
+            io: s.io,
+            keep_refused,
+            start,
+        }
+    }
+
+    /// Runs the caller's step from its saved start and drops it unsaved,
+    /// as a crash before the step's save does. Output: none.
+    async fn crash_after_step(&self) {
+        let mut run = AgentRun::from_checkpoint(&self.start).unwrap();
+        assert_eq!(run.step(&self.io).await, troupekit_agent::StepOutcome::Continue);
+    }
+}
+
+/// The caller records the member's handed debt and crashes before saving
+/// its step. Its rerun restores the same done member, which hands the debt
+/// again with its hold id; `record_held` adds nothing, before and after
+/// the hold ends, so the debt counts once.
+#[tokio::test]
+async fn a_rerun_after_the_caller_recorded_counts_a_handed_debt_once() {
+    let r = Rerun::new().await;
+    r.crash_after_step().await;
+    assert_eq!(r.ledger.cost("goal:1"), 20);
+    r.crash_after_step().await;
+    assert_eq!(r.ledger.cost("goal:1"), 20, "the rerun counted the debt twice");
+    r.ledger.expire_all();
+    r.crash_after_step().await;
+    assert_eq!(r.ledger.cost("goal:1"), 20, "a rerun after the hold ended counted it twice");
+}
+
+/// The caller crashes before its settle could record the member's handed
+/// debt. The rerun restores the done member, which must hand the debt
+/// again, or the saved member, cleared of it, reports the key recorded
+/// and the cost is lost; it counts once though the hold already ended.
+#[tokio::test]
+async fn a_rerun_after_the_caller_crashed_before_its_settle_counts_a_handed_debt_once() {
+    let r = Rerun::new().await;
+    r.keep_refused.store(true, Ordering::SeqCst);
+    r.crash_after_step().await;
+    assert_eq!(r.ledger.cost("goal:1"), 0);
+    r.ledger.refused.lock().unwrap().clear();
+    r.keep_refused.store(false, Ordering::SeqCst);
+    r.ledger.expire_all();
+    r.crash_after_step().await;
+    assert_eq!(r.ledger.cost("goal:1"), 20, "the handed debt was lost with the caller's step");
+    r.crash_after_step().await;
+    assert_eq!(r.ledger.cost("goal:1"), 20, "a second rerun counted the debt twice");
 }

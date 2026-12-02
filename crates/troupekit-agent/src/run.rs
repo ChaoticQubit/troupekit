@@ -135,6 +135,8 @@ pub struct AgentRun {
     unrecorded: Vec<(String, Usage, Option<u64>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handed: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handed_out: Vec<(String, Usage, u64)>,
     #[serde(skip)]
     passed: Vec<u64>,
     #[serde(skip)]
@@ -253,6 +255,7 @@ impl AgentRun {
             parent: None,
             unrecorded: Vec::new(),
             handed: Vec::new(),
+            handed_out: Vec::new(),
             passed: Vec::new(),
             kept: KeptHolds::default(),
         })
@@ -282,6 +285,7 @@ impl AgentRun {
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
         child.handed.clear();
+        child.handed_out.clear();
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
         assert!(!child.owes(), "the parent alone records what it owes");
         assert_eq!(
@@ -453,6 +457,7 @@ impl AgentRun {
     pub fn take_owed(&mut self) -> Vec<(String, Usage, Option<u64>)> {
         let taken = std::mem::take(&mut self.unrecorded);
         self.handed.clear();
+        self.handed_out.clear();
         assert!(!self.owes());
         taken
     }
@@ -464,7 +469,9 @@ impl AgentRun {
     /// A hold a taken entry names that an entry left here also names is
     /// marked handed, so this run never releases it while the caller may
     /// still record under it; a handed id no entry left here names is
-    /// passed on, so the saved run no longer lists it.
+    /// passed on, so the saved run no longer lists it. A taken entry with
+    /// a hold id is kept in `handed_out`, saved with the run, so a rerun
+    /// of the same call after a caller crash can hand it again.
     /// Output: the entries taken, with hold ids.
     pub(crate) fn hand_over_owed(&mut self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
         let before = self.unrecorded.len();
@@ -476,6 +483,11 @@ impl AgentRun {
             let shared = h.filter(|id| self.unrecorded.iter().any(|(_, _, o)| *o == Some(*id)));
             if let Some(id) = shared.filter(|id| !self.handed.contains(id)) {
                 self.handed.push(id);
+            }
+        }
+        for (k, u, h) in &taken {
+            if let Some(id) = h {
+                self.handed_out.push((k.clone(), *u, *id));
             }
         }
         let was = self.handed.clone();
@@ -494,8 +506,27 @@ impl AgentRun {
     /// it marked handed stays marked: never released here, it ends per
     /// key on record or expires. Output: none.
     pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>) {
+        for (k, u, h) in &owed {
+            let Some(id) = h else { continue };
+            let at = self.handed_out.iter().rposition(|(hk, hu, hid)| hk == k && hu == u && hid == id);
+            let at = at.expect("hand_over_owed kept every entry with an id");
+            self.handed_out.remove(at);
+        }
         self.unrecorded.splice(0..0, owed);
         self.handed.append(&mut self.passed);
+    }
+
+    /// Returns the entries with a hold id this run handed over under `keys`
+    /// in earlier calls, as saved with it. A caller that crashed before
+    /// saving its step reruns the call and gets them again; its
+    /// `record_held` adds nothing for a key it already recorded.
+    /// Output: the entries, with hold ids, in the order handed.
+    pub(crate) fn handed_again(&self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
+        self.handed_out
+            .iter()
+            .filter(|(k, _, _)| keys.contains(k))
+            .map(|(k, u, id)| (k.clone(), *u, Some(*id)))
+            .collect()
     }
 
     /// Keeps in `handed` only the hold ids an entry still owed here names,
