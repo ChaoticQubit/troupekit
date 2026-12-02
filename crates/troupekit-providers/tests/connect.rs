@@ -107,6 +107,7 @@ name = "Plain"
 protocol = "openai"
 base_url = "https://h.test/v1"
 auth = "bearer"
+price_source = "https://h.test/prices"
 
 [[vendor.model]]
 id = "m-1"
