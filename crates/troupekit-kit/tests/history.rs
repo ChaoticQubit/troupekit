@@ -31,13 +31,15 @@ struct Clean {
 /// Counts the calls of each branch tool and records the run id the
 /// engine passes to them. `slow` hangs on its first call until `release`
 /// is notified, so the step is cut after `fast`'s write while `slow`
-/// still runs.
+/// still runs. With `crash` set, that first call then panics, so the
+/// step's task dies without `slow`'s write, as in a killed process.
 #[derive(Default)]
 struct Calls {
     fast: AtomicUsize,
     slow: AtomicUsize,
     run: Mutex<Option<RunId>>,
     release: tokio::sync::Notify,
+    crash: std::sync::atomic::AtomicBool,
 }
 
 /// Builds the fan-out graph `clean -> (fast, slow) -> both -> glue` on
@@ -58,6 +60,10 @@ fn fan(storage: Storage, calls: Arc<Calls>) -> Graph {
         async move {
             if calls.slow.fetch_add(1, Ordering::SeqCst) == 0 {
                 calls.release.notified().await;
+                assert!(
+                    !calls.crash.load(Ordering::SeqCst),
+                    "the process running the first step dies here"
+                );
             }
             Ok(ToolOutput::text(args.clean.len().to_string()))
         }
@@ -77,7 +83,10 @@ fn fan(storage: Storage, calls: Arc<Calls>) -> Graph {
 async fn resume_applies_pending_branch_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cut.db");
-    let calls = Arc::new(Calls::default());
+    let calls = Arc::new(Calls {
+        crash: true.into(),
+        ..Calls::default()
+    });
     let first = fan(Storage::sqlite(&path), calls.clone())
         .build()
         .await
@@ -103,7 +112,11 @@ async fn resume_applies_pending_branch_writes() {
         .build()
         .await
         .unwrap();
-    assert_eq!(second.resume(id).await.unwrap(), serde_json::json!("HI|2"));
+    calls.release.notify_one();
+    let resumed = tokio::time::timeout(WAIT, second.resume(id))
+        .await
+        .expect("the resume waited on a claim nothing frees");
+    assert_eq!(resumed.unwrap(), serde_json::json!("HI|2"));
     assert_eq!(
         calls.fast.load(Ordering::SeqCst),
         1,
