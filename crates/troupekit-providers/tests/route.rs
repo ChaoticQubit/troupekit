@@ -1137,7 +1137,7 @@ impl troupekit_core::store::UsageLedger for HoldingLedger {
     async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
         let refused = self
             .refusals
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if refused {
             return Err(troupekit_core::error::CoreError::Store(

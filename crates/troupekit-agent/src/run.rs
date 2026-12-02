@@ -1802,6 +1802,7 @@ impl AgentRun {
     /// sequence number, so a resumed step writes the same keys and changes
     /// nothing. A refused row waits in `unrecorded_rows`; only a redaction
     /// config that does not compile fails the step.
+    #[allow(clippy::too_many_arguments)]
     async fn record_call(
         &mut self,
         io: &dyn AgentIo,

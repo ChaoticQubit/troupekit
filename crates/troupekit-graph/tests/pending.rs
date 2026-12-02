@@ -2743,7 +2743,7 @@ impl troupekit_core::store::UsageLedger for RoomTaker {
     ) -> Result<(), CoreError> {
         let refused = self
             .refuse
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if refused {
             return Err(CoreError::Store("database is locked".into()));
