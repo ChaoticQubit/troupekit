@@ -739,7 +739,7 @@ async fn a_member_under_the_leaders_user_room_runs_unheld_and_is_counted_once() 
     .await;
     assert!(
         matches!(
-            crate::run::run_to_end(&mut run, &leader_side.io).await,
+            crate::run::step_to_end(&mut run, &leader_side.io).await,
             troupekit_agent::run::StepOutcome::Done(_)
         ),
         "a member below the room paused: {:?}",
