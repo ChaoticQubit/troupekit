@@ -76,9 +76,9 @@ fn reported(body: &[u8]) -> Reported {
 }
 
 /// A body that hands every chunk on unchanged and keeps a copy in `seen`.
-struct Tee {
-    inner: Box<dyn Body>,
-    seen: Arc<Mutex<Vec<u8>>>,
+pub(crate) struct Tee {
+    pub(crate) inner: Box<dyn Body>,
+    pub(crate) seen: Arc<Mutex<Vec<u8>>>,
 }
 
 #[async_trait]

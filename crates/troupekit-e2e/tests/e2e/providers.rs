@@ -1,10 +1,61 @@
 use crate::harness::{ready, Mode, Spend};
 use crate::row;
-use std::sync::{Mutex, OnceLock};
+use crate::spend_truth::Tee;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::{Arc, Mutex, OnceLock};
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
+use troupekit::providers::reqwest_transport::ReqwestTransport;
+use troupekit::providers::transport::{HttpError, HttpRequest, HttpResponse, Transport};
 
 const OLLAMA_MODEL: &str = "E2E_OLLAMA_MODEL";
+const OLLAMA_SEED: u64 = 0x4532_4531;
+
+/// The real reqwest transport with two changes for the Ollama row: every
+/// request asks for greedy sampling (temperature 0) and a fixed seed, so
+/// the small model makes the same choice on every run, and every reply
+/// body is kept so a failure shows what the model said.
+struct Greedy {
+    inner: ReqwestTransport,
+    replies: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
+}
+
+impl Greedy {
+    /// Returns every reply body so far, in order, as text.
+    fn replies(&self) -> Vec<String> {
+        self.replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|r| {
+                String::from_utf8_lossy(&r.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Transport for Greedy {
+    async fn send(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let body = req.body.take().expect("a model request has a body");
+        let mut json: Value = serde_json::from_slice(&body).expect("request is JSON");
+        json["temperature"] = serde_json::json!(0.0);
+        json["seed"] = serde_json::json!(OLLAMA_SEED);
+        req.body = Some(serde_json::to_vec(&json).expect("encode request"));
+        let mut reply = self.inner.send(req).await?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        self.replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(seen.clone());
+        reply.body = Box::new(Tee {
+            inner: reply.body,
+            seen,
+        });
+        Ok(reply)
+    }
+}
 
 static LOCKER_CODE: OnceLock<String> = OnceLock::new();
 static LOCKER_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -47,6 +98,10 @@ async fn ollama_streams_a_tool_answer_at_no_cost() {
         return row.skip();
     }
     let spend = Spend::open().await;
+    let transport = Arc::new(Greedy {
+        inner: ReqwestTransport::new().expect("reqwest transport"),
+        replies: Mutex::new(Vec::new()),
+    });
     let agent = Agent::new("locker-keeper")
         .instructions(
             "You look up locker codes with the locker_code tool and reply with the code only. /no_think",
@@ -55,6 +110,7 @@ async fn ollama_streams_a_tool_answer_at_no_cost() {
     let built = spend
         .cap(agent)
         .model(format!("ollama/{}", model.trim()))
+        .transport(transport.clone())
         .build()
         .await
         .expect("build an agent on the Ollama server");
@@ -79,7 +135,8 @@ async fn ollama_streams_a_tool_answer_at_no_cost() {
         .clone();
     assert!(
         tools.iter().any(|t| t == "locker_code") && !calls.is_empty(),
-        "the model never called locker_code: events {tools:?}, calls {calls:?}"
+        "the model never called locker_code: events {tools:?}, calls {calls:?}, replies {:?}",
+        transport.replies()
     );
     assert!(!streamed.is_empty(), "no text delta arrived");
     assert!(
