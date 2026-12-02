@@ -999,9 +999,10 @@ async fn a_resumed_crew_takes_the_agent_s_current_limits() {
     let tech = Arc::new(AtomicUsize::new(0));
     let crew = |limits: Limits| {
         team_agent("manager", delegate_then_answer())
+            .price(PAID)
             .checkpoints(Storage::custom(store.clone()))
             .limits(limits)
-            .manages([team_agent("tech", counted_echo(tech.clone()))])
+            .manages([team_agent("tech", counted_echo(tech.clone())).price(PAID)])
     };
     let first = crew(Limits::default()).build().await.unwrap();
     first
