@@ -18,8 +18,8 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
 use troupekit_core::store::{
-    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource,
-    ResponseCache, ToolRow, VectorRecord, VectorStore,
+    check_record_op, CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId,
+    ReplySource, ResponseCache, ToolRow, VectorRecord, VectorStore,
 };
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
@@ -741,8 +741,9 @@ impl AgentRun {
     }
 
     /// Restores a run from `cp`. Returns `Checkpoint` when the state does
-    /// not parse, has unknown fields, has another `RUN_FORMAT`, or does not
-    /// match the checkpoint's run id and step.
+    /// not parse, has unknown fields, has another `RUN_FORMAT`, does not
+    /// match the checkpoint's run id and step, or saves an owed op outside
+    /// `check_record_op`'s bounds, naming the run.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<AgentRun, AgentError> {
         let run: AgentRun = serde_json::from_value(cp.state.clone())
             .map_err(|e| AgentError::Checkpoint(e.to_string()))?;
@@ -759,6 +760,11 @@ impl AgentRun {
         }
         if let Some(saved) = &run.trace {
             saved.check_loaded().map_err(AgentError::Checkpoint)?;
+        }
+        for op in run.unrecorded.iter().filter_map(|o| o.op.as_deref()) {
+            check_record_op(op).map_err(|e| {
+                AgentError::Checkpoint(format!("run {}: a saved owed op: {e}", run.run_id))
+            })?;
         }
         Ok(run)
     }
