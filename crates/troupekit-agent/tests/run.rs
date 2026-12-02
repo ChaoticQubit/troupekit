@@ -2236,7 +2236,11 @@ async fn a_failed_record_keeps_the_hold_and_the_cost_until_recorded() {
         "the hold stays while the cost is unrecorded"
     );
     let saved = run.checkpoint();
-    assert_eq!(saved.state["unrecorded"], json!([["u9", run.usage(), 1]]));
+    assert_eq!(
+        saved.state["unrecorded"],
+        json!([["u9", run.usage(), 1, 1_000]]),
+        "the owed cost is saved with its hold id and the fixed clock's spend time"
+    );
     assert!(AgentRun::from_checkpoint(&saved).is_ok());
     let out = step_to_end(&mut run, &s.io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");

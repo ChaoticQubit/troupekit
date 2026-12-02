@@ -60,6 +60,27 @@ fn ask_member(id: &str, name: &str) -> crate::run::Reply {
     crate::delegate::tool_call(id, name, json!({"task": "Go"}))
 }
 
+/// Checks that every saved owed entry carries its spend time, the timed
+/// form a run saves since 82fa7103 when the time is known, and drops it.
+/// Input: a saved `unrecorded` list. Output: the entries as (key, usage,
+/// hold), for an exact comparison.
+fn spent_at_known(saved: serde_json::Value) -> serde_json::Value {
+    let entries = saved.as_array().expect("unrecorded is a list");
+    let short: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            let e = e.as_array().expect("an owed entry is a list");
+            assert_eq!(e.len(), 4, "the entry is saved with its spend time: {e:?}");
+            assert!(
+                e[3].as_i64().is_some_and(|ms| ms > 0),
+                "the spend time is Unix ms: {e:?}"
+            );
+            serde_json::Value::Array(e[..3].to_vec())
+        })
+        .collect();
+    serde_json::Value::Array(short)
+}
+
 fn goal() -> Limits {
     Limits {
         scope: Some(PeriodLimit {
@@ -374,7 +395,7 @@ impl Restored {
         assert!(out.owed.is_empty() && out.recorded_keys.is_empty());
         r.member = member_of(&out);
         assert_eq!(
-            r.unrecorded(),
+            spent_at_known(r.unrecorded()),
             json!([["goal:1", out.usage, 1], ["user:1", out.usage, 1]]),
             "the member saves its owed cost with the hold id"
         );
@@ -553,7 +574,10 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
         r.ledger.released().is_empty(),
         "hold 1 ended while goal:1 owes under it"
     );
-    assert_eq!(r.unrecorded(), json!([["goal:1", out.usage, 1]]));
+    assert_eq!(
+        spent_at_known(r.unrecorded()),
+        json!([["goal:1", out.usage, 1]])
+    );
     assert_eq!(
         r.saved("handed"),
         json!([1]),
