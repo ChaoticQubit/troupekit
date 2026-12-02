@@ -74,6 +74,7 @@ pub struct RunResult {
     pub usage: Usage,
     pub model_calls: u32,
     pub run_id: String,
+    pub member_runs: Vec<String>,
 }
 
 impl From<neutral::RunResult> for RunResult {
@@ -84,6 +85,123 @@ impl From<neutral::RunResult> for RunResult {
             usage: value.usage.into(),
             model_calls: value.model_calls,
             run_id: value.run_id,
+            member_runs: value.member_runs,
+        }
+    }
+}
+
+/// How a team leader works with its members, mirrored from `FfiTeamMode`.
+/// `Route` picks one member, `Coordinate` delegates, `Collaborate` and
+/// `Broadcast` brief all, `Tasks` works in passes. Input only.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamMode {
+    Route,
+    Coordinate,
+    Collaborate,
+    Broadcast,
+    Tasks,
+}
+
+impl From<TeamMode> for neutral::FfiTeamMode {
+    fn from(value: TeamMode) -> Self {
+        match value {
+            TeamMode::Route => neutral::FfiTeamMode::Route,
+            TeamMode::Coordinate => neutral::FfiTeamMode::Coordinate,
+            TeamMode::Collaborate => neutral::FfiTeamMode::Collaborate,
+            TeamMode::Broadcast => neutral::FfiTeamMode::Broadcast,
+            TeamMode::Tasks => neutral::FfiTeamMode::Tasks,
+        }
+    }
+}
+
+/// How a join combines its branches' writes, mirrored from `FfiReducer`.
+/// Input only.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reducer {
+    Append,
+    Extend,
+    Merge,
+    Sum,
+    Min,
+    Max,
+    Last,
+}
+
+impl From<Reducer> for neutral::FfiReducer {
+    fn from(value: Reducer) -> Self {
+        match value {
+            Reducer::Append => neutral::FfiReducer::Append,
+            Reducer::Extend => neutral::FfiReducer::Extend,
+            Reducer::Merge => neutral::FfiReducer::Merge,
+            Reducer::Sum => neutral::FfiReducer::Sum,
+            Reducer::Min => neutral::FfiReducer::Min,
+            Reducer::Max => neutral::FfiReducer::Max,
+            Reducer::Last => neutral::FfiReducer::Last,
+        }
+    }
+}
+
+/// One route of a question node, mirrored from `FfiQuestionRoute`:
+/// answering `label` continues at node `target`. Input only.
+#[pyclass(frozen, get_all, from_py_object, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct QuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+#[pymethods]
+impl QuestionRoute {
+    #[new]
+    fn new(label: String, target: String) -> Self {
+        QuestionRoute { label, target }
+    }
+}
+
+impl From<QuestionRoute> for neutral::FfiQuestionRoute {
+    fn from(value: QuestionRoute) -> Self {
+        neutral::FfiQuestionRoute::new(value.label, value.target)
+    }
+}
+
+/// One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
+/// The state is JSON text. Output only.
+#[pyclass(frozen, get_all, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub run_id: String,
+    pub step: u64,
+    pub state_json: String,
+}
+
+impl From<neutral::FfiCheckpoint> for Checkpoint {
+    fn from(value: neutral::FfiCheckpoint) -> Self {
+        Checkpoint {
+            run_id: value.run_id,
+            step: value.step,
+            state_json: value.state_json,
+        }
+    }
+}
+
+/// A fork link, mirrored from `FfiForkLink`: run `child` was forked from
+/// step `parent_step` of run `parent`. Output only.
+#[pyclass(frozen, get_all, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct ForkLink {
+    pub child: String,
+    pub parent: String,
+    pub parent_step: u64,
+}
+
+impl From<neutral::FfiForkLink> for ForkLink {
+    fn from(value: neutral::FfiForkLink) -> Self {
+        ForkLink {
+            child: value.child,
+            parent: value.parent,
+            parent_step: value.parent_step,
         }
     }
 }

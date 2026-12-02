@@ -64,7 +64,7 @@ impl AgentBuilder {
         })
     }
 
-    fn update(
+    pub(crate) fn update(
         self: &Arc<Self>,
         change: impl FnOnce(Agent) -> Result<Agent, FfiError>,
     ) -> Arc<Self> {
@@ -475,7 +475,7 @@ fn with_transport(agent: Agent, host: Arc<dyn HostTransport>) -> Result<Agent, F
 /// restarts.
 #[derive(Debug)]
 pub struct AgentHandle {
-    agent: BuiltAgent,
+    pub(crate) agent: BuiltAgent,
 }
 
 impl AgentHandle {

@@ -1,6 +1,6 @@
 use crate::block::{flag, wait, wait_or_cancel, Cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
-use crate::records::{Progress, RunResult};
+use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -170,9 +170,35 @@ impl AgentBuilder {
         AgentBuilder(self.0.memory(config.into()))
     }
 
+    fn agent_tool(&self, member: PyRef<'_, AgentBuilder>) -> Self {
+        AgentBuilder(self.0.agent_tool(member.0.clone()))
+    }
+
+    fn delegates(&self, coworkers: Vec<PyRef<'_, AgentBuilder>>) -> Self {
+        AgentBuilder(self.0.delegates(inner(&coworkers)))
+    }
+
+    fn members(&self, members: Vec<PyRef<'_, AgentBuilder>>, mode: TeamMode) -> Self {
+        AgentBuilder(self.0.members(inner(&members), mode.into()))
+    }
+
+    fn manages(&self, members: Vec<PyRef<'_, AgentBuilder>>) -> Self {
+        AgentBuilder(self.0.manages(inner(&members)))
+    }
+
+    fn handoffs(&self, agents: Vec<PyRef<'_, AgentBuilder>>) -> Self {
+        AgentBuilder(self.0.handoffs(inner(&agents)))
+    }
+
     fn build(&self, py: Python<'_>) -> PyResult<AgentHandle> {
         wait(py, self.0.build()).map(AgentHandle)
     }
+}
+
+/// The neutral builders behind `builders`, in order, so a member list
+/// forwards unchanged. Output: the neutral builders.
+fn inner(builders: &[PyRef<'_, AgentBuilder>]) -> Vec<Arc<neutral::AgentBuilder>> {
+    builders.iter().map(|b| b.0.clone()).collect()
 }
 
 /// A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
@@ -214,6 +240,24 @@ impl AgentHandle {
         _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Progress> {
         wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(_cancel)).map(Into::into)
+    }
+
+    fn history(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<Checkpoint>> {
+        wait(py, self.0.history(run_id)).map(|h| h.into_iter().map(Into::into).collect())
+    }
+
+    fn fork(&self, py: Python<'_>, run_id: String, step: u64) -> PyResult<String> {
+        wait(py, self.0.fork(run_id, step))
+    }
+
+    fn continue_from(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        message_index: u64,
+        input: String,
+    ) -> PyResult<RunResult> {
+        wait(py, self.0.continue_from(run_id, message_index, input)).map(Into::into)
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

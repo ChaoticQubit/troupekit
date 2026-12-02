@@ -370,7 +370,7 @@ func scratch() throws -> URL {
     return url
 }
 
-/// The 25 contract cases of `troupekit-ffi-core/contract/cases.txt`, through
+/// Every contract case of `troupekit-ffi-core/contract/cases.txt`, through
 /// the UniFFI Swift bindings. The runtime is set once with a 16-event
 /// buffer, small enough for the full-buffer case and enough for the others.
 final class ContractTests: XCTestCase {
@@ -694,6 +694,214 @@ final class ContractTests: XCTestCase {
         XCTAssertTrue(texts[1].contains("application/json"), texts[1])
     }
 
+    func test_team_route_picks_one_member() async throws {
+        let billing = ScriptedModel(["Billing here."])
+        let tech = ScriptedModel(["Replace the screen."])
+        let router = ScriptedModel([#"{"next":"tech","reason":"broken device"}"#])
+        let team = named("desk", router).members(
+            members: [named("billing", billing), named("tech", tech)], mode: .route)
+        let answer = try await team.build().run(input: "My laptop broke")
+        XCTAssertEqual(answer, "Replace the screen.")
+        XCTAssertEqual(billing.requests.count, 0)
+        XCTAssertTrue(tech.requests.joined(separator: "\n").contains("My laptop broke"))
+    }
+
+    func test_crew_manager_delegates_to_member() async throws {
+        let tech = ScriptedModel(["The cable is loose."])
+        let manager = ScriptedModel([
+            toolReply("delegate_work", ["coworker": "tech", "task": "check the cable"]),
+            answerReply("Fixed: the cable was loose."),
+        ])
+        let crew = named("manager", manager).manages(members: [named("tech", tech)])
+        let answer = try await crew.build().run(input: "Fix my network")
+        XCTAssertEqual(answer, "Fixed: the cable was loose.")
+        XCTAssertTrue(tech.requests.joined(separator: "\n").contains("check the cable"))
+    }
+
+    func test_handoff_answers_from_target() async throws {
+        let billing = ScriptedModel([#"{"next":"end","reason":"done","answer":"Refunded."}"#])
+        let tech = ScriptedModel([#"{"next":"end","reason":"done","answer":"Replace the screen."}"#])
+        let desk = ScriptedModel([#"{"next":"tech","reason":"hardware","answer":""}"#])
+        let agent = named("desk", desk).handoffs(agents: [named("billing", billing), named("tech", tech)])
+        let answer = try await agent.build().run(input: "My laptop broke")
+        XCTAssertEqual(answer, "Replace the screen.")
+        XCTAssertEqual(billing.requests.count, 0)
+    }
+
+    func test_agent_tool_member_answers() async throws {
+        let researcher = ScriptedModel(["Rust 1.0 shipped in 2015."])
+        let lead = ScriptedModel([
+            toolReply("researcher", ["task": "find when Rust 1.0 shipped"]),
+            answerReply("It shipped in 2015."),
+        ])
+        let agent = named("lead", lead).agentTool(member: named("researcher", researcher))
+        let result = try await agent.build().runOutcome(input: "When did Rust 1.0 ship?")
+        XCTAssertEqual(result.text, "It shipped in 2015.")
+        XCTAssertEqual(result.memberRuns.count, 1)
+        XCTAssertEqual(result.memberRuns.first?.count, 36)
+        XCTAssertTrue(researcher.requests.joined(separator: "\n").contains("find when Rust 1.0 shipped"))
+    }
+
+    func test_member_cannot_be_its_leader() async throws {
+        let lead = named("lead", ScriptedModel(["hi"]))
+        let (code, message) = await expectFailure {
+            _ = try await lead.members(members: [lead], mode: .route).build()
+        }
+        XCTAssertEqual(code, codes["InvalidArgument"])
+        XCTAssertTrue(message.contains("own member"), message)
+    }
+
+    func test_parallel_join_runs_both_branches() async throws {
+        let output = try await parallelGraph().build().run(input: "go")
+        XCTAssertTrue(output.contains("DRAFT:n5"), output)
+    }
+
+    func test_agent_fork_resumes_from_step() async throws {
+        let database = try scratch().appendingPathComponent("runs.db").path
+        let agent = try await named("helper", ScriptedModel(["hello"])).sqlite(path: database).build()
+        let result = try await agent.runOutcome(input: "hi")
+        let history = try await agent.history(runId: result.runId)
+        XCTAssertGreaterThanOrEqual(history.count, 2)
+        XCTAssertTrue(history.allSatisfy { $0.runId == result.runId })
+        XCTAssertEqual(history.map(\.step), history.map(\.step).sorted())
+        let child = try await agent.fork(runId: result.runId, step: history[0].step)
+        XCTAssertNotEqual(child, result.runId)
+        let answer = try await agent.resume(runId: child)
+        XCTAssertEqual(answer, "hello")
+        let (code, _) = await expectFailure {
+            _ = try await agent.fork(runId: result.runId, step: 10_000)
+        }
+        XCTAssertEqual(code, codes["Config"])
+    }
+
+    func test_graph_fork_is_listed_in_forks() async throws {
+        let database = try scratch().appendingPathComponent("graph.db").path
+        let graph = try await parallelGraph().sqlite(path: database).build()
+        let result = try await graph.runResult(input: "go")
+        let history = try await graph.history(runId: result.runId)
+        XCTAssertGreaterThanOrEqual(history.count, 2)
+        let step = history[0].step
+        let child = try await graph.fork(runId: result.runId, step: step)
+        let links = try await graph.forks(runId: result.runId)
+        XCTAssertEqual(links, [ForkLink(child: child, parent: result.runId, parentStep: step)])
+        let replayed = try await graph.resume(runId: child)
+        XCTAssertTrue(replayed.contains("DRAFT:n5"), replayed)
+    }
+
+    func test_delegates_coworker_answers() async throws {
+        let researcher = ScriptedModel(["Found it."])
+        let checker = ScriptedModel(["Facts hold."])
+        let lead = ScriptedModel([
+            toolReply("delegate_work", ["coworker": "checker", "task": "check facts"]),
+            answerReply("Checked."),
+        ])
+        let agent = named("lead", lead).delegates(
+            coworkers: [named("researcher", researcher), named("checker", checker)])
+        let result = try await agent.build().runOutcome(input: "Go")
+        XCTAssertEqual(result.text, "Checked.")
+        XCTAssertEqual(result.memberRuns.count, 1)
+        XCTAssertTrue(checker.requests.joined(separator: "\n").contains("check facts"))
+        XCTAssertEqual(researcher.requests.count, 0)
+    }
+
+    func test_join_any_takes_first_branch() async throws {
+        let graph = branches("count").step(id: "pick", tool: PickTool())
+            .joinAny(id: "first", from: ["upper", "count"]).edge(from: "first", to: "pick")
+        let output = try await graph.build().run(input: "go")
+        XCTAssertTrue(output.contains("DRAFT|"), output)
+    }
+
+    func test_reducer_appends_branch_outputs() async throws {
+        let graph = branches("lower").step(id: "glue", tool: GlueTool())
+            .join(id: "both", from: ["upper", "lower"]).reducer(join: "both", reducer: .append)
+            .edge(from: "both", to: "glue")
+        let output = try await graph.build().run(input: "go")
+        XCTAssertTrue(output.contains("DRAFT+draft"), output)
+    }
+
+    func test_continue_from_runs_from_message() async throws {
+        let database = try scratch().appendingPathComponent("runs.db").path
+        let model = ScriptedModel(["hello", "second", "third"])
+        let agent = try await named("helper", model).sqlite(path: database).build()
+        let first = try await agent.runOutcome(input: "hi")
+        let again = try await agent.continueFrom(runId: first.runId, messageIndex: 1, input: "")
+        XCTAssertNotEqual(again.runId, first.runId)
+        XCTAssertEqual(again.text, "second")
+        let asked = try await agent.continueFrom(
+            runId: first.runId, messageIndex: 1, input: "and again")
+        XCTAssertEqual(asked.text, "third")
+        XCTAssertTrue(model.requests.last?.contains("and again") ?? false)
+        let (_, message) = await expectFailure {
+            _ = try await agent.continueFrom(runId: first.runId, messageIndex: 2, input: "x")
+        }
+        XCTAssertTrue(message.contains("user or tool message"), message)
+    }
+
+    func test_replay_from_reruns_node() async throws {
+        let graph = try await parallelGraph().build()
+        let result = try await graph.runResult(input: "go")
+        let child = try await graph.replayFrom(runId: result.runId, node: "report")
+        XCTAssertNotEqual(child, result.runId)
+        let replayed = try await graph.resume(runId: child)
+        XCTAssertTrue(replayed.contains("DRAFT:n5"), replayed)
+        let (code, _) = await expectFailure {
+            _ = try await graph.replayFrom(runId: result.runId, node: "writer")
+        }
+        XCTAssertEqual(code, codes["Config"])
+    }
+
+    func test_update_state_refuses_finished_run() async throws {
+        let graph = try await parallelGraph().build()
+        let result = try await graph.runResult(input: "go")
+        let (finished, _) = await expectFailure {
+            try await graph.updateState(runId: result.runId, node: "upper", valueJson: #""EDITED""#)
+        }
+        XCTAssertEqual(finished, codes["Graph"])
+        let (bad, message) = await expectFailure {
+            try await graph.updateState(
+                runId: result.runId, node: "upper", valueJson: "{not json sk-update-state-0001")
+        }
+        XCTAssertEqual(bad, codes["InvalidArgument"])
+        XCTAssertFalse(message.contains("sk-update-state-0001"), message)
+    }
+
+    func test_approval_pauses_then_answer_continues() async throws {
+        let graph = try await approvalGraph().build()
+        let runId = try await pausedRun(graph)
+        let output = try await graph.answer(runId: runId, node: "ok", valueJson: "true")
+        XCTAssertTrue(output.contains("DRAFT"), output)
+        let declined = try await pausedRun(graph)
+        _ = await expectFailure {
+            _ = try await graph.answer(runId: declined, node: "ok", valueJson: "false")
+        }
+    }
+
+    func test_question_routes_on_answer() async throws {
+        let routes = [
+            QuestionRoute(label: "loud", target: "upper"),
+            QuestionRoute(label: "quiet", target: "lower"),
+        ]
+        let graph = try await GraphBuilder(name: "ask")
+            .agent(id: "writer", agent: named("writer", ScriptedModel(["Draft"])))
+            .question(id: "pick", prompt: "Loud or quiet?", routes: routes)
+            .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
+            .step(id: "lower", tool: CombineTool("lower", ["writer"]) { $0[0].lowercased() })
+            .edge(from: "writer", to: "pick")
+            .build()
+        let runId = try await pausedRun(graph)
+        let output = try await graph.answer(runId: runId, node: "pick", valueJson: #""quiet""#)
+        XCTAssertTrue(output.contains("draft"), output)
+        XCTAssertFalse(output.contains("DRAFT"), output)
+    }
+
+    func test_update_state_edits_paused_run() async throws {
+        let graph = try await approvalGraph().build()
+        let runId = try await pausedRun(graph)
+        try await graph.updateState(runId: runId, node: "writer", valueJson: #""edited""#)
+        let output = try await graph.answer(runId: runId, node: "ok", valueJson: "true")
+        XCTAssertTrue(output.contains("EDITED"), output)
+    }
+
     func testEveryCaseIsImplemented() throws {
         let text = try String(contentsOf: casesFile(), encoding: .utf8)
         let names = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
@@ -705,6 +913,144 @@ final class ContractTests: XCTestCase {
         let missing = names.filter { !methods.contains("test_\($0)") }
         XCTAssertEqual(missing, [])
     }
+}
+
+/// Builds an agent called `name` on a host model.
+/// Input: the agent name and a model. Output: the unbuilt `AgentBuilder`.
+/// Team cases give every member its own name.
+func named(_ name: String, _ model: HostModel) -> AgentBuilder {
+    AgentBuilder(name: name).instructions(text: "Do the work.").hostModel(model: model)
+}
+
+/// A step tool named after its node that combines the nodes it reads.
+/// Input: the node name, the feed node names and a function of their
+/// outputs. Output: the function's text.
+final class CombineTool: HostTool, @unchecked Sendable {
+    private let toolName: String
+    private let feeds: [String]
+    private let combine: ([String]) -> String
+
+    init(_ name: String, _ feeds: [String], _ combine: @escaping ([String]) -> String) {
+        self.toolName = name
+        self.feeds = feeds
+        self.combine = combine
+    }
+
+    func name() -> String {
+        toolName
+    }
+
+    func description() -> String {
+        "Combines the outputs it is fed."
+    }
+
+    func schemaJson() -> String {
+        let properties = Dictionary(uniqueKeysWithValues: feeds.map { ($0, ["type": "string"]) })
+        let body: [String: Any] = ["type": "object", "properties": properties, "required": feeds]
+        let data = try! JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func call(argsJson: String) throws -> String {
+        let decoded = try JSONSerialization.jsonObject(with: Data(argsJson.utf8))
+        let args = decoded as? [String: String] ?? [:]
+        return combine(feeds.map { args[$0] ?? "" })
+    }
+}
+
+/// Builds writer, then `upper` and `count` in parallel, joined into `report`.
+/// Input: none. Output: the unbuilt `GraphBuilder`.
+/// Same graph as the other runners' `parallel_graph`.
+func parallelGraph() -> GraphBuilder {
+    GraphBuilder(name: "fan")
+        .agent(id: "writer", agent: named("writer", ScriptedModel(["draft"])))
+        .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
+        .step(id: "count", tool: CombineTool("count", ["writer"]) { "n\($0[0].count)" })
+        .step(id: "report", tool: CombineTool("report", ["upper", "count"]) { "\($0[0]):\($0[1])" })
+        .parallel(from: "writer", to: ["upper", "count"])
+        .join(id: "both", from: ["upper", "count"])
+        .edge(from: "both", to: "report")
+}
+
+/// Reads `upper` and `count`, either may be null, and joins them with `|`.
+/// Input: none. Output: the joined text.
+/// The step after an any-join, whose dropped branch reads as null.
+final class PickTool: HostTool, @unchecked Sendable {
+    func name() -> String {
+        "pick"
+    }
+
+    func description() -> String {
+        "Joins the branches that arrived."
+    }
+
+    func schemaJson() -> String {
+        #"{"properties":{"count":{"type":["string","null"]},"upper":{"type":["string","null"]}},"required":["upper","count"],"type":"object"}"#
+    }
+
+    func call(argsJson: String) throws -> String {
+        let args = try JSONSerialization.jsonObject(with: Data(argsJson.utf8)) as? [String: Any] ?? [:]
+        return "\(args["upper"] as? String ?? "")|\(args["count"] as? String ?? "")"
+    }
+}
+
+/// Reads the list a reducing join `both` wrote and joins it with `+`.
+/// Input: none. Output: the joined text.
+/// The step after an `Append` join.
+final class GlueTool: HostTool, @unchecked Sendable {
+    func name() -> String {
+        "glue"
+    }
+
+    func description() -> String {
+        "Joins the reduced list."
+    }
+
+    func schemaJson() -> String {
+        #"{"properties":{"both":{"items":{"type":"string"},"type":"array"}},"required":["both"],"type":"object"}"#
+    }
+
+    func call(argsJson: String) throws -> String {
+        let args = try JSONSerialization.jsonObject(with: Data(argsJson.utf8)) as? [String: Any] ?? [:]
+        return (args["both"] as? [String] ?? []).joined(separator: "+")
+    }
+}
+
+/// Builds writer fanned out into `upper` and a lower-casing `second`.
+/// Input: the second branch's node name. Output: the unbuilt `GraphBuilder`.
+/// Same graph as the other runners' `branches`.
+func branches(_ second: String) -> GraphBuilder {
+    GraphBuilder(name: "fan")
+        .agent(id: "writer", agent: named("writer", ScriptedModel(["draft"])))
+        .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
+        .step(id: second, tool: CombineTool(second, ["writer"]) { $0[0].lowercased() })
+        .parallel(from: "writer", to: ["upper", second])
+}
+
+/// Builds writer, approval `ok`, then an upper-casing step.
+/// Input: none. Output: the unbuilt `GraphBuilder`.
+/// Same graph as the other runners' `approval_graph`.
+func approvalGraph() -> GraphBuilder {
+    GraphBuilder(name: "gate")
+        .agent(id: "writer", agent: named("writer", ScriptedModel(["draft"])))
+        .approval(id: "ok", prompt: "Ship it?")
+        .step(id: "upper", tool: CombineTool("upper", ["writer"]) { $0[0].uppercased() })
+        .edge(from: "writer", to: "ok")
+        .edge(from: "ok", to: "upper")
+}
+
+/// Runs a graph until it pauses.
+/// Input: a built graph. Output: the paused run id; fails the test unless
+/// the run threw `Paused` with its run id.
+func pausedRun(_ graph: GraphHandle) async throws -> String {
+    do {
+        _ = try await graph.run(input: "go")
+    } catch let TroupekitError.Failure(code, message, runId) {
+        XCTAssertEqual(code, codes["Paused"], message)
+        return try XCTUnwrap(runId)
+    }
+    XCTFail("expected the run to pause")
+    return ""
 }
 
 /// The repository root, found from this file's path.

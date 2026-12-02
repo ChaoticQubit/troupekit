@@ -3,7 +3,7 @@ use crate::host::{
     HostModel, HostTool, HostTransport, ModelBridge, ToolBridge, TraceBridge, TraceListener,
     TransportBridge,
 };
-use crate::records::{Progress, RunResult};
+use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -151,6 +151,26 @@ impl AgentBuilder {
         Self::wrap(self.0.auto_laws(on))
     }
 
+    pub fn agent_tool(&self, member: Arc<AgentBuilder>) -> Arc<Self> {
+        Self::wrap(self.0.agent_tool(member.0.clone()))
+    }
+
+    pub fn delegates(&self, coworkers: Vec<Arc<AgentBuilder>>) -> Arc<Self> {
+        Self::wrap(self.0.delegates(inner(&coworkers)))
+    }
+
+    pub fn members(&self, members: Vec<Arc<AgentBuilder>>, mode: TeamMode) -> Arc<Self> {
+        Self::wrap(self.0.members(inner(&members), mode.into()))
+    }
+
+    pub fn manages(&self, members: Vec<Arc<AgentBuilder>>) -> Arc<Self> {
+        Self::wrap(self.0.manages(inner(&members)))
+    }
+
+    pub fn handoffs(&self, agents: Vec<Arc<AgentBuilder>>) -> Arc<Self> {
+        Self::wrap(self.0.handoffs(inner(&agents)))
+    }
+
     pub async fn build(&self) -> Result<Arc<AgentHandle>, TroupekitError> {
         Ok(Arc::new(AgentHandle(self.0.build().await?)))
     }
@@ -177,6 +197,12 @@ impl AgentBuilder {
 }
 
 /// A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
+/// The neutral builders behind `builders`, in order, so a member list
+/// forwards unchanged. Output: the neutral builders.
+fn inner(builders: &[Arc<AgentBuilder>]) -> Vec<Arc<neutral::AgentBuilder>> {
+    builders.iter().map(|b| b.0.clone()).collect()
+}
+
 /// Wraps the neutral `AgentHandle`; every method forwards unchanged.
 /// Safe to share between threads and to run concurrently.
 #[derive(Debug, uniffi::Object)]
@@ -206,6 +232,33 @@ impl AgentHandle {
         budget_ms: u64,
     ) -> Result<Progress, TroupekitError> {
         Ok(self.0.resume_for(run_id, budget_ms).await?.into())
+    }
+
+    pub async fn history(&self, run_id: String) -> Result<Vec<Checkpoint>, TroupekitError> {
+        Ok(self
+            .0
+            .history(run_id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn fork(&self, run_id: String, step: u64) -> Result<String, TroupekitError> {
+        Ok(self.0.fork(run_id, step).await?)
+    }
+
+    pub async fn continue_from(
+        &self,
+        run_id: String,
+        message_index: u64,
+        input: String,
+    ) -> Result<RunResult, TroupekitError> {
+        Ok(self
+            .0
+            .continue_from(run_id, message_index, input)
+            .await?
+            .into())
     }
 
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {

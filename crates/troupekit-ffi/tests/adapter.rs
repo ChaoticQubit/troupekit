@@ -8,6 +8,11 @@ const RENAMES: &[(&str, &str)] = &[
     ("FfiEventKind", "EventKind"),
     ("FfiUsage", "Usage"),
     ("FfiPause", "Pause"),
+    ("FfiTeamMode", "TeamMode"),
+    ("FfiReducer", "Reducer"),
+    ("FfiCheckpoint", "Checkpoint"),
+    ("FfiForkLink", "ForkLink"),
+    ("FfiQuestionRoute", "QuestionRoute"),
 ];
 const FREEZE_NAMES_MIN: usize = 50;
 
