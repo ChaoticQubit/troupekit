@@ -441,6 +441,60 @@ impl troupekit_providers::transport::Transport for FailsMidStream {
     }
 }
 
+/// The usage a request that failed at `send` with `kind` is billed, on
+/// the unary path and on the stream path. Input: the error kind and the
+/// request. Output: the unary and the streamed usage.
+async fn billed_send_failure(kind: HttpErrorKind, req: &CompletionRequest) -> (Usage, Usage) {
+    let fail = || vec![Scripted::Fail(HttpError::new(kind, "send failed"))];
+    let (unary, _) = scripted_model(Protocol::Anthropic, fail());
+    let (stream, _) = scripted_model(Protocol::Anthropic, fail());
+    let unary = unary.complete_billed(req).await.unwrap_err().usage;
+    let streamed = stream
+        .stream_billed(req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err()
+        .usage;
+    (unary, streamed)
+}
+
+/// A request that left and then got no response head, a read timeout or
+/// a reset after the send, may have been billed by the provider, so it
+/// bills the request bound on both paths, as a body cut off does.
+#[tokio::test]
+async fn a_request_sent_that_gets_no_head_bills_the_request_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: 10,
+        cost_usd_micros: 0,
+    };
+    for kind in [HttpErrorKind::Timeout, HttpErrorKind::Network] {
+        assert_eq!(
+            billed_send_failure(kind, &req).await,
+            (bound, bound),
+            "{kind:?} after the send was billed nothing"
+        );
+    }
+}
+
+/// A request refused before any byte left, or answered with a head that
+/// is no model reply, bills nothing on either path.
+#[tokio::test]
+async fn a_request_that_never_left_bills_nothing() {
+    let req = CompletionRequest::user("hi", 10);
+    for kind in [
+        HttpErrorKind::Invalid,
+        HttpErrorKind::Blocked,
+        HttpErrorKind::Rejected,
+    ] {
+        assert_eq!(
+            billed_send_failure(kind, &req).await,
+            (Usage::default(), Usage::default()),
+            "{kind:?} was billed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
     let started = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";
