@@ -25,7 +25,9 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
 use troupekit_core::store::CheckpointStore;
-use troupekit_graph::{Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
+use troupekit_graph::{
+    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
+};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use troupekit_trace::{Trace, TraceSpec};
 
@@ -192,7 +194,11 @@ impl Graph {
     /// Fails with the first problem found.
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
-        let secrets: Vec<Secret> = self.agents().iter().filter_map(|agent| agent.trace_secret()).collect();
+        let secrets: Vec<Secret> = self
+            .agents()
+            .iter()
+            .filter_map(|agent| agent.trace_secret())
+            .collect();
         let traced = self.trace.open(&owner, &self.name, &secrets)?;
         match traced {
             Some(t) => {
@@ -299,10 +305,7 @@ impl Graph {
         agent_io.ledger = ledger;
         let agent_io: Arc<dyn AgentIo> = Arc::new(agent_io);
         let loader = PersonaLoader::new(vec![Arc::new(MemorySource::new("graph", files))]);
-        let io = KitIo {
-            base: SimpleGraphIo::new(agent_io, loader),
-            flows,
-        };
+        let io = KitIo::new(SimpleGraphIo::new(agent_io, loader), flows, opened.clone());
         start(
             &workflow,
             flow.as_ref(),
@@ -566,7 +569,8 @@ impl Graph {
         if let Some(topo) = topo {
             for (map, m) in &topo.maps {
                 let name = format!("{}{}", self.tool_prefix(), crate::flow::items_tool(map));
-                reg.registry.register(Arc::new(ItemsTool::new(name, map, &m.feeder)))?;
+                reg.registry
+                    .register(Arc::new(ItemsTool::new(name, map, &m.feeder)))?;
             }
         }
         for id in order {
@@ -673,7 +677,7 @@ impl Graph {
                         .find(|f| dropped(f) && !takes_type(schema(f), "null"))
                     {
                         return Err(fail(format!(
-                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it"
+                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it, and an untracked node is null after resume"
                         )));
                     }
                     let name = format!("{}{}", self.tool_prefix(), step_name(id));
@@ -686,12 +690,17 @@ impl Graph {
                     reg.registry.register(Arc::new(step))?;
                 }
                 Node::Sub(sub) => {
-                    let topo = sub.topo.as_ref().expect("build embeds every subgraph first");
+                    let topo = sub
+                        .topo
+                        .as_ref()
+                        .expect("build embeds every subgraph first");
                     if sub.feed != INPUT {
                         let name = format!("{}{}", sub.graph.tool_prefix(), INPUT);
-                        reg.registry.register(Arc::new(InputTool::new(name, &sub.feed)))?;
+                        reg.registry
+                            .register(Arc::new(InputTool::new(name, &sub.feed)))?;
                     }
-                    sub.graph.register(reg, &topo.steps, &topo.reads, Some(topo))?;
+                    sub.graph
+                        .register(reg, &topo.steps, &topo.reads, Some(topo))?;
                 }
             }
         }
@@ -745,7 +754,10 @@ impl Graph {
     pub(crate) fn link_chain(&mut self) {
         if self.parts.is_empty() && self.edges.is_empty() {
             let ids: Vec<String> = self.nodes.iter().map(|(id, _)| id.clone()).collect();
-            self.edges = ids.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();
+            self.edges = ids
+                .windows(2)
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect();
         }
     }
 
@@ -791,12 +803,42 @@ impl Graph {
     }
 }
 
-/// The graph io of a built graph: the simple io its nodes run on, and the
+/// The graph io of a built graph: the simple io its nodes run on, the
 /// flows of its subgraphs by name, which the engine loads for subflow
-/// nodes. Every other call goes to the simple io unchanged.
+/// nodes, and the durable store delegated members checkpoint to, so a
+/// member resumes after a restart instead of paying again. Every other
+/// call goes to the simple io unchanged.
 pub(crate) struct KitIo {
     pub(crate) base: SimpleGraphIo,
     flows: BTreeMap<String, Flow>,
+    store: Option<Arc<dyn CheckpointStore>>,
+}
+
+impl KitIo {
+    /// Builds the io over `base`, the subflows `flows` and the durable
+    /// `store`, `None` when the graph or team keeps no durable runs.
+    /// Output: the io.
+    pub(crate) fn new(
+        base: SimpleGraphIo,
+        flows: BTreeMap<String, Flow>,
+        store: Option<Arc<dyn CheckpointStore>>,
+    ) -> KitIo {
+        KitIo { base, flows, store }
+    }
+}
+
+/// Saves `run`'s checkpoint to `store`, then drops the branch writes
+/// below the lowest step the saved run still reads, and the writes of the
+/// child runs it settles. Input: a run between steps. Output: the error.
+pub(crate) async fn keep_run(store: &dyn CheckpointStore, run: &GraphRun) -> Result<(), KitError> {
+    store.save(run.checkpoint()).await?;
+    let _dropped = store
+        .drop_branch_writes(run.run_id(), run.kept_writes_from())
+        .await?;
+    for (child, below) in run.child_writes() {
+        let _dropped = store.drop_branch_writes(child, below).await?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -818,7 +860,7 @@ impl GraphIo for KitIo {
     }
 
     fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
-        self.base.checkpoints()
+        self.store.clone().or_else(|| self.base.checkpoints())
     }
 
     fn allow_model(&self, node: &str, persona: &Persona, selector: &str) -> Result<(), String> {
@@ -1020,11 +1062,20 @@ impl BuiltGraph {
     /// continues the run. Returns the output like `resume`; an answer that
     /// does not fit returns the graph error. Needs a run `resume` can load.
     pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
-        self.traced(Some(run_id), self.answer_untraced(run_id, node, value), |_| run_id)
-            .await
+        self.traced(
+            Some(run_id),
+            self.answer_untraced(run_id, node, value),
+            |_| run_id,
+        )
+        .await
     }
 
-    async fn answer_untraced(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
+    async fn answer_untraced(
+        &self,
+        run_id: RunId,
+        node: &str,
+        value: Value,
+    ) -> Result<Value, KitError> {
         let mut run = self.load(run_id).await?;
         run.resume(node, value)?;
         self.keep(&run).await?;
@@ -1075,13 +1126,7 @@ impl BuiltGraph {
     /// a kept branch result, and the writes of its child runs the saved
     /// state settles. Returns the store error.
     pub(crate) async fn keep(&self, run: &GraphRun) -> Result<(), KitError> {
-        let store = &self.inner.store;
-        store.save(run.checkpoint()).await?;
-        let _dropped = store.drop_branch_writes(run.run_id(), run.kept_writes_from()).await?;
-        for (child, below) in run.child_writes() {
-            let _dropped = store.drop_branch_writes(child, below).await?;
-        }
-        Ok(())
+        keep_run(self.inner.store.as_ref(), run).await
     }
 
     /// Returns the validated workflow this graph runs: for a chain, built
@@ -1107,7 +1152,13 @@ impl BuiltGraph {
         let inner = &self.inner;
         let run_id = run.run_id();
         let in_run = |e: KitError| KitError::in_run(run_id, e);
-        if inner.store.latest(run_id).await.map_err(|e| in_run(e.into()))?.is_none() {
+        if inner
+            .store
+            .latest(run_id)
+            .await
+            .map_err(|e| in_run(e.into()))?
+            .is_none()
+        {
             self.keep(run).await.map_err(in_run)?;
         }
         let cap =

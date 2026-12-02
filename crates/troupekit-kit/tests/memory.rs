@@ -141,7 +141,9 @@ async fn memory_without_knowledge_creates_no_vector_index() {
     let dir = tempfile::tempdir().unwrap();
     let memory = AgentMemory::new("u1", "s1").sqlite(db(&dir));
     rememberer(echo_user_text(), memory).build().await.unwrap();
-    let store = troupekit_store_sqlite::SqliteStore::open(db(&dir)).await.unwrap();
+    let store = troupekit_store_sqlite::SqliteStore::open(db(&dir))
+        .await
+        .unwrap();
     let settings = troupekit_store_sqlite::VectorSettings::new(16);
     assert!(store.vectors("troupekit_memory", settings).await.is_ok());
 }
@@ -214,8 +216,7 @@ async fn knowledge_refuses_an_index_built_by_another_embedder() {
     let err = reader("local/all-minilm")
         .build()
         .await
-        .err()
-        .expect("an index built by another embedder of the same size was searched");
+        .expect_err("an index built by another embedder of the same size was searched");
     let text = err.to_string();
     assert!(text.contains("onnx/e5-small"), "{text}");
     assert!(text.contains("re-ingest"), "{text}");

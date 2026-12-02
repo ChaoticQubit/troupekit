@@ -167,6 +167,42 @@ impl JobQueue for InMemQueue {
             due_ms: earlier(next, due_ms),
         })
     }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let now = self.clock.now_ms();
+        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
+            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+        })?;
+        let mut jobs = self.lock();
+        let prior = jobs.map.get(&run_id).map(|j| j.state.clone());
+        let next_due_ms = match &prior {
+            Some(JobState::Leased { until_ms: held, .. }) if *held > now => return Ok(None),
+            Some(JobState::Leased { next_due_ms, .. }) => *next_due_ms,
+            _ => None,
+        };
+        jobs.next_token += 1;
+        let token = jobs.next_token;
+        let job = jobs.map.entry(run_id).or_insert(Job {
+            state: JobState::Done,
+            attempts: 0,
+        });
+        job.state = JobState::Leased {
+            token,
+            until_ms,
+            next_due_ms,
+        };
+        let lease = Lease {
+            run_id,
+            token,
+            attempts: job.attempts,
+        };
+        Ok(Some((lease, prior)))
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +213,35 @@ mod tests {
     fn queue() -> (Arc<FixedClock>, InMemQueue) {
         let clock = Arc::new(FixedClock::new(1_000));
         (clock.clone(), InMemQueue::new(clock))
+    }
+
+    #[tokio::test]
+    async fn claim_holds_a_run_unless_a_live_lease_does() {
+        let (clock, q) = queue();
+        let run = RunId::new();
+        q.enqueue(run, 2_000).await.unwrap();
+        let (held, prior) = q.claim(run, 500).await.unwrap().unwrap();
+        assert_eq!(prior, Some(JobState::Pending { due_ms: 2_000 }));
+        assert!(q.claim(run, 500).await.unwrap().is_none());
+        q.reschedule(&held, 1_000).await.unwrap();
+        let worker = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert!(
+            q.claim(run, 500).await.unwrap().is_none(),
+            "a live worker lease wins"
+        );
+        clock.advance(500);
+        let (taken, prior) = q.claim(run, 500).await.unwrap().unwrap();
+        assert!(matches!(prior, Some(JobState::Leased { .. })));
+        assert!(matches!(
+            q.complete(&worker).await,
+            Err(CoreError::Conflict { .. })
+        ));
+        q.complete(&taken).await.unwrap();
+        assert_eq!(q.job(run), Some(JobState::Done));
+        let fresh = RunId::new();
+        let (lease, prior) = q.claim(fresh, 500).await.unwrap().unwrap();
+        assert_eq!(prior, None);
+        q.complete(&lease).await.unwrap();
     }
 
     #[tokio::test]

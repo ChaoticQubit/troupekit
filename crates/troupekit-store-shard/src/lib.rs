@@ -1,0 +1,886 @@
+//! Sharding for Troupekit stores. `Sharded` holds several named backends
+//! and implements the checkpoint, memory log, blob and job queue traits by
+//! routing each call to one of them: by a stable hash of the run id, log
+//! name or blob path (`Router::Hash`), or by the tenant a run or name
+//! belongs to (`Router::Directory`). The usage ledger is not sharded: give
+//! the ledger slot one backend. Only the shard name ever reaches errors and
+//! traces.
+
+#[cfg(feature = "sqlite")]
+mod sqlite;
+mod tenant;
+#[cfg(feature = "sqlite")]
+pub use sqlite::{SqliteShards, DEFAULT_MAX_OPEN};
+pub use tenant::TenantView;
+
+use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use troupekit_core::error::CoreError;
+use troupekit_core::ids::RunId;
+use troupekit_core::message::{Message, Role};
+use troupekit_core::store::{
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, JobState, Lease,
+    MemoryLog,
+};
+use troupekit_trace::{point, Trace, Value};
+
+/// Most shards one `Sharded` holds.
+pub const MAX_SHARDS: usize = 1024;
+
+/// Longest shard name or tenant id, in bytes.
+pub const NAME_BYTES_MAX: usize = 64;
+
+/// Most run-to-tenant answers kept in memory before the cache is cleared.
+const CACHE_MAX: usize = 65_536;
+
+/// Log names starting with this belong to the router, never to callers.
+const RESERVED: &str = "troupekit:";
+
+/// The marker log each shard keeps, written once at the first `open`.
+const MARKER_LOG: &str = "troupekit:shard";
+
+/// The prefix of the log holding the tenant of one run.
+const TENANT_LOG: &str = "troupekit:tenant:";
+
+/// The prefix that routes a log name or blob path to a tenant's shard.
+const TENANT_PREFIX: &str = "tenant:";
+
+/// The shard token sent for a lease whose token names another shard than
+/// its run's. No lease of this store carries it: a mismatch needs at least
+/// two shards, and `outer_lease` refuses any shard token above
+/// `u64::MAX / 2` then. The shard answers `NotFound` for an unknown job and
+/// `Conflict` for a known one, as for any wrong token.
+const FOREIGN_TOKEN: u64 = u64::MAX;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a 64 of `bytes`. Fixed forever: a change remaps every key.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// The shard index of `bytes` among `n` shards, reduced in u64 so 32-bit
+/// targets route the same as 64-bit ones.
+fn hash_index(bytes: &[u8], n: usize) -> usize {
+    assert!(n > 0 && n <= MAX_SHARDS);
+    let index = fnv1a64(bytes) % n as u64;
+    usize::try_from(index).expect("index below MAX_SHARDS")
+}
+
+/// Tells whether `name` is a shard name or tenant id: 1 to 64 bytes of
+/// `[a-z0-9_-]`, so it never becomes a path or SQL outside its place.
+fn valid_name(name: &str) -> bool {
+    (1..=NAME_BYTES_MAX).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn check_name(what: &str, name: &str) -> Result<(), CoreError> {
+    if valid_name(name) {
+        return Ok(());
+    }
+    Err(CoreError::Store(format!(
+        "{what} must match [a-z0-9_-]{{1,{NAME_BYTES_MAX}}}"
+    )))
+}
+
+/// One backend of a `Sharded` store: its name and the four stores it
+/// keeps. Cheap to clone.
+#[derive(Clone)]
+pub struct Shard {
+    name: String,
+    checkpoints: Arc<dyn CheckpointStore>,
+    memory: Arc<dyn MemoryLog>,
+    blobs: Arc<dyn BlobStore>,
+    queue: Arc<dyn JobQueue>,
+}
+
+impl Shard {
+    /// A shard named `name` whose four stores are `store`, such as one
+    /// `SqliteStore` or `PgStore`. `Sharded::open` checks the name.
+    /// Output: the shard.
+    pub fn new<S>(name: impl Into<String>, store: Arc<S>) -> Self
+    where
+        S: CheckpointStore + MemoryLog + BlobStore + JobQueue + 'static,
+    {
+        Self {
+            name: name.into(),
+            checkpoints: store.clone(),
+            memory: store.clone(),
+            blobs: store.clone(),
+            queue: store,
+        }
+    }
+
+    /// A shard named `name` built from four separate stores.
+    /// Output: the shard.
+    pub fn from_parts(
+        name: impl Into<String>,
+        checkpoints: Arc<dyn CheckpointStore>,
+        memory: Arc<dyn MemoryLog>,
+        blobs: Arc<dyn BlobStore>,
+        queue: Arc<dyn JobQueue>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            checkpoints,
+            memory,
+            blobs,
+            queue,
+        }
+    }
+
+    /// Returns the shard's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Tenants and the shard each lives on, plus the shard for everything
+/// without a tenant. Never move a tenant to another shard: its runs stay
+/// where they were written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Directory {
+    default: String,
+    tenants: BTreeMap<String, String>,
+    strict: bool,
+}
+
+impl Directory {
+    /// A directory whose untenanted runs, logs and blobs go to the shard
+    /// named `default_shard`. Output: the directory.
+    pub fn new(default_shard: impl Into<String>) -> Self {
+        Self {
+            default: default_shard.into(),
+            tenants: BTreeMap::new(),
+            strict: false,
+        }
+    }
+
+    /// Refuses runs without a tenant and log names or blob paths without
+    /// a `tenant:<id>:` prefix instead of placing them on the default
+    /// shard, which then holds only the run-to-tenant rows. Use it when
+    /// every run belongs to a tenant, so a write that misses its tenant
+    /// fails instead of landing in shared storage. Output: the directory.
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// Places tenant `id` on the shard named `shard`. Output: the
+    /// directory.
+    pub fn tenant(mut self, id: impl Into<String>, shard: impl Into<String>) -> Self {
+        self.tenants.insert(id.into(), shard.into());
+        self
+    }
+}
+
+/// How `Sharded` picks a shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Router {
+    /// `fnv1a64(key) % n` over the run id's text form, the log name or
+    /// the blob path. The shard count and order are fixed at the first
+    /// open; another count or order is refused.
+    Hash,
+    /// Runs go to their tenant's shard after `Sharded::assign`; names
+    /// starting with `tenant:<id>:` go to that tenant's shard; everything
+    /// else goes to the default shard.
+    Directory(Directory),
+}
+
+#[derive(Debug)]
+enum Route {
+    Hash,
+    Directory {
+        default: usize,
+        tenants: BTreeMap<String, usize>,
+        strict: bool,
+    },
+}
+
+/// Opens one shard by name, for `Sharded::open_lazy`. Called on the first
+/// use of a shard and again after the shard was closed to stay under the
+/// open limit. Output: the shard, or the backend's error.
+#[async_trait]
+pub trait ShardOpener: Send + Sync {
+    async fn open(&self, name: &str) -> Result<Shard, CoreError>;
+}
+
+/// The shards open now, with the tick each was last used at.
+#[derive(Default)]
+struct OpenSet {
+    open: HashMap<usize, (Shard, u64)>,
+    tick: u64,
+}
+
+enum Source {
+    Fixed(Vec<Shard>),
+    Lazy {
+        opener: Arc<dyn ShardOpener>,
+        max_open: usize,
+        set: Mutex<OpenSet>,
+    },
+}
+
+struct Inner {
+    names: Vec<String>,
+    source: Source,
+    route: Route,
+    next: AtomicUsize,
+    cache: Mutex<HashMap<RunId, String>>,
+}
+
+/// Several named stores behind one checkpoint store, memory log, blob
+/// store and job queue. Cheap to clone; clones share the routing cache
+/// and the open shards. Build it with `Sharded::open` or
+/// `Sharded::open_lazy`.
+#[derive(Clone)]
+pub struct Sharded {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Sharded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sharded")
+            .field("shards", &self.inner.names)
+            .field("route", &self.inner.route)
+            .finish()
+    }
+}
+
+/// Appends `text` to the empty log `log` of `memory`, or, when the log
+/// already has entries, compares its first entry with `text`.
+/// Output: `Ok(None)` when they match or the append won, `Ok(Some(found))`
+/// with the stored text when they differ.
+async fn write_once(
+    memory: &dyn MemoryLog,
+    log: &str,
+    text: &str,
+) -> Result<Option<String>, CoreError> {
+    match memory
+        .append(log, 0, vec![Message::text(Role::System, text)])
+        .await
+    {
+        Ok(len) => {
+            assert_eq!(len, 1, "an append at length 0 leaves one entry");
+            Ok(None)
+        }
+        Err(CoreError::Conflict { .. }) => {
+            let found = read_once(memory, log).await?.ok_or_else(|| {
+                CoreError::Store(format!("log {log} refused an append yet is empty"))
+            })?;
+            Ok((found != text).then_some(found))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns the first entry of `log` as text, or `None` for an empty log.
+async fn read_once(memory: &dyn MemoryLog, log: &str) -> Result<Option<String>, CoreError> {
+    Ok(memory.read(log).await?.first().map(Message::text_content))
+}
+
+/// Checks the shard names and builds the route of `router` over them.
+/// Output: the route, or `CoreError::Store` naming the first bad shard or
+/// tenant.
+fn build_route(names: &[String], router: Router) -> Result<Route, CoreError> {
+    let n = names.len();
+    if n == 0 || n > MAX_SHARDS {
+        return Err(CoreError::Store(format!(
+            "a sharded store holds 1 to {MAX_SHARDS} shards, got {n}"
+        )));
+    }
+    let mut by_name = HashMap::with_capacity(n);
+    for (index, name) in names.iter().enumerate() {
+        check_name("shard name", name)?;
+        if by_name.insert(name.as_str(), index).is_some() {
+            return Err(CoreError::Store(format!("shard `{name}` is listed twice")));
+        }
+    }
+    Ok(match router {
+        Router::Hash => Route::Hash,
+        Router::Directory(dir) => {
+            let find = |shard: &str| {
+                by_name.get(shard).copied().ok_or_else(|| {
+                    CoreError::Store(format!(
+                        "the directory names shard `{shard}`, which is not listed"
+                    ))
+                })
+            };
+            let default = find(&dir.default)?;
+            let mut tenants = BTreeMap::new();
+            for (id, shard) in &dir.tenants {
+                check_name("tenant id", id)?;
+                tenants.insert(id.clone(), find(shard)?);
+            }
+            Route::Directory {
+                default,
+                tenants,
+                strict: dir.strict,
+            }
+        }
+    })
+}
+
+impl Sharded {
+    /// Opens a sharded store over `shards` with `router`. Writes each
+    /// shard's marker the first time and refuses a shard whose marker
+    /// names another router, count, index or name. Output: the store, or
+    /// `CoreError::Store` naming the first bad shard or tenant.
+    pub async fn open(shards: Vec<Shard>, router: Router) -> Result<Sharded, CoreError> {
+        let names: Vec<String> = shards.iter().map(|s| s.name.clone()).collect();
+        let route = build_route(&names, router)?;
+        let store = Sharded::build(names, Source::Fixed(shards), route);
+        if let Source::Fixed(shards) = &store.inner.source {
+            for (index, shard) in shards.iter().enumerate() {
+                store.check_marker(index, shard).await?;
+            }
+        }
+        Ok(store)
+    }
+
+    /// Opens a sharded store over the shards named `names`, each opened by
+    /// `opener` on first use and closed, least recently used first, to keep
+    /// at most `max_open` open. A shard's marker is checked each time it
+    /// opens; the shard the router reads first (index 0 for `Hash`, the
+    /// default for `Directory`) is opened and checked now. Output: the
+    /// store, or `CoreError::Store`.
+    pub async fn open_lazy(
+        names: Vec<String>,
+        opener: Arc<dyn ShardOpener>,
+        max_open: usize,
+        router: Router,
+    ) -> Result<Sharded, CoreError> {
+        if max_open == 0 {
+            return Err(CoreError::Store("max_open must be at least 1".into()));
+        }
+        let route = build_route(&names, router)?;
+        let first = match &route {
+            Route::Hash => 0,
+            Route::Directory { default, .. } => *default,
+        };
+        let source = Source::Lazy {
+            opener,
+            max_open,
+            set: Mutex::new(OpenSet::default()),
+        };
+        let store = Sharded::build(names, source, route);
+        store.shard(first).await?;
+        Ok(store)
+    }
+
+    fn build(names: Vec<String>, source: Source, route: Route) -> Sharded {
+        Sharded {
+            inner: Arc::new(Inner {
+                names,
+                source,
+                route,
+                next: AtomicUsize::new(0),
+                cache: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    fn n(&self) -> usize {
+        self.inner.names.len()
+    }
+
+    fn name(&self, index: usize) -> &str {
+        &self.inner.names[index]
+    }
+
+    /// Returns how many shards are open now. Read only.
+    pub fn open_count(&self) -> usize {
+        match &self.inner.source {
+            Source::Fixed(shards) => shards.len(),
+            Source::Lazy { set, .. } => set.lock().expect("open set lock").open.len(),
+        }
+    }
+
+    /// Writes or checks the marker of shard `index` in `shard`.
+    async fn check_marker(&self, index: usize, shard: &Shard) -> Result<(), CoreError> {
+        assert_eq!(
+            shard.name,
+            self.name(index),
+            "the opener returned another shard"
+        );
+        let marker = match &self.inner.route {
+            Route::Hash => format!("router=hash count={} index={index}", self.n()),
+            Route::Directory { .. } => format!("router=directory name={}", shard.name),
+        };
+        match write_once(shard.memory.as_ref(), MARKER_LOG, &marker).await? {
+            None => Ok(()),
+            Some(found) => Err(CoreError::Store(format!(
+                "shard `{}` was opened as `{found}`, not `{marker}`: shard count, order and router are fixed once written",
+                shard.name
+            ))),
+        }
+    }
+
+    /// Returns shard `index`, opening it first when it is lazy and closed.
+    /// The least recently used open shard is closed when the limit is
+    /// reached; callers still holding it finish their call.
+    async fn shard(&self, index: usize) -> Result<Shard, CoreError> {
+        assert!(index < self.n());
+        let (opener, max_open, set) = match &self.inner.source {
+            Source::Fixed(shards) => return Ok(shards[index].clone()),
+            Source::Lazy {
+                opener,
+                max_open,
+                set,
+            } => (opener, *max_open, set),
+        };
+        {
+            let mut set = set.lock().expect("open set lock");
+            set.tick += 1;
+            let tick = set.tick;
+            if let Some((shard, used)) = set.open.get_mut(&index) {
+                *used = tick;
+                return Ok(shard.clone());
+            }
+        }
+        let shard = opener.open(self.name(index)).await?;
+        self.check_marker(index, &shard).await?;
+        let mut set = set.lock().expect("open set lock");
+        set.tick += 1;
+        let tick = set.tick;
+        if let Some((existing, used)) = set.open.get_mut(&index) {
+            *used = tick;
+            return Ok(existing.clone());
+        }
+        if set.open.len() >= max_open {
+            let oldest = set
+                .open
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(i, _)| *i)
+                .expect("a full set has an entry");
+            set.open.remove(&oldest);
+        }
+        set.open.insert(index, (shard.clone(), tick));
+        assert!(set.open.len() <= max_open);
+        Ok(shard)
+    }
+
+    /// Records that run `run_id` belongs to `tenant`, once, on the default
+    /// shard, before the run's first write. Assigning the same tenant again
+    /// is a no-op. Output: `Ok`, or `CoreError::Store` under `Router::Hash`,
+    /// for an unknown tenant, for a run already given another tenant, or
+    /// for a run that already has a checkpoint, on any tenant's shard.
+    pub async fn assign(&self, run_id: RunId, tenant: &str) -> Result<(), CoreError> {
+        let Route::Directory {
+            default, tenants, ..
+        } = &self.inner.route
+        else {
+            return Err(CoreError::Store("the hash router has no tenants".into()));
+        };
+        check_name("tenant id", tenant)?;
+        if !tenants.contains_key(tenant) {
+            return Err(CoreError::Store(format!(
+                "tenant `{tenant}` is not in the directory"
+            )));
+        }
+        let home = self.shard(*default).await?;
+        if home.checkpoints.latest(run_id).await?.is_some() {
+            return Err(CoreError::Store(format!(
+                "run {run_id} already has a checkpoint on the default shard; assign a tenant before the first save"
+            )));
+        }
+        let log = format!("{TENANT_LOG}{run_id}");
+        if let Some(found) = write_once(home.memory.as_ref(), &log, tenant).await? {
+            return Err(CoreError::Store(format!(
+                "run {run_id} belongs to tenant `{found}`, not `{tenant}`"
+            )));
+        }
+        self.remember(run_id, tenant);
+        Ok(())
+    }
+
+    fn remember(&self, run_id: RunId, tenant: &str) {
+        let mut cache = self.inner.cache.lock().expect("cache lock");
+        if cache.len() >= CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(run_id, tenant.to_string());
+        assert!(cache.len() <= CACHE_MAX);
+    }
+
+    /// The tenant run `run_id` was assigned to, or `None` when it has
+    /// none or the router is `Hash`. A found tenant is cached; a miss is
+    /// read again next time.
+    pub(crate) async fn tenant_of(&self, run_id: RunId) -> Result<Option<String>, CoreError> {
+        let Route::Directory { default, .. } = &self.inner.route else {
+            return Ok(None);
+        };
+        let cached = self
+            .inner
+            .cache
+            .lock()
+            .expect("cache lock")
+            .get(&run_id)
+            .cloned();
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        let log = format!("{TENANT_LOG}{run_id}");
+        let found = read_once(self.shard(*default).await?.memory.as_ref(), &log).await?;
+        if let Some(tenant) = &found {
+            self.remember(run_id, tenant);
+        }
+        Ok(found)
+    }
+
+    /// The shard index of tenant `tenant`. Output: the index, or
+    /// `CoreError::Store` for a tenant not in the directory or the hash
+    /// router.
+    pub(crate) fn tenant_index(&self, tenant: &str) -> Result<usize, CoreError> {
+        let Route::Directory { tenants, .. } = &self.inner.route else {
+            return Err(CoreError::Store("the hash router has no tenants".into()));
+        };
+        tenants
+            .get(tenant)
+            .copied()
+            .ok_or_else(|| CoreError::Store(format!("tenant `{tenant}` is not in the directory")))
+    }
+
+    /// The shard index of run `run_id`. A run with no tenant goes to the
+    /// default shard, or is refused by a strict directory; the miss is not
+    /// cached, so a later `assign` takes effect.
+    async fn route_run(&self, run_id: RunId) -> Result<usize, CoreError> {
+        let index = match &self.inner.route {
+            Route::Hash => hash_index(run_id.to_string().as_bytes(), self.n()),
+            Route::Directory {
+                default, strict, ..
+            } => match self.tenant_of(run_id).await? {
+                Some(tenant) => self.tenant_index(&tenant).map_err(|_| {
+                    CoreError::Store(format!(
+                        "run {run_id} belongs to tenant `{tenant}`, which is not in the directory"
+                    ))
+                })?,
+                None if *strict => {
+                    return Err(CoreError::Store(format!(
+                        "run {run_id} has no tenant and the directory is strict"
+                    )))
+                }
+                None => *default,
+            },
+        };
+        assert!(index < self.n());
+        Ok(index)
+    }
+
+    /// The shard index of a log name or blob path. A `tenant:<id>:` name
+    /// under `Router::Directory` needs a known tenant; a strict directory
+    /// refuses a name without one.
+    fn route_name(&self, name: &str) -> Result<usize, CoreError> {
+        let index = match &self.inner.route {
+            Route::Hash => hash_index(name.as_bytes(), self.n()),
+            Route::Directory {
+                default, strict, ..
+            } => match name.strip_prefix(TENANT_PREFIX) {
+                None if *strict => {
+                    return Err(CoreError::Store(
+                        "the directory is strict: name a tenant with `tenant:<id>:`".into(),
+                    ))
+                }
+                None => *default,
+                Some(rest) => {
+                    let id = rest.split_once(':').map(|(id, _)| id).ok_or_else(|| {
+                        CoreError::Store("a tenant name is `tenant:<id>:<rest>`".into())
+                    })?;
+                    check_name("tenant id", id)?;
+                    self.tenant_index(id)?
+                }
+            },
+        };
+        assert!(index < self.n());
+        Ok(index)
+    }
+
+    fn route_log(&self, log: &str) -> Result<usize, CoreError> {
+        if log.starts_with(RESERVED) {
+            return Err(CoreError::Store(format!(
+                "log names starting with `{RESERVED}` belong to the shard router"
+            )));
+        }
+        self.route_name(log)
+    }
+
+    /// Turns a shard's lease into one whose token also names the shard:
+    /// `token * n + index`. Output: the lease, or `CoreError::Store` when
+    /// the token would overflow.
+    fn outer_lease(&self, mut lease: Lease, index: usize) -> Result<Lease, CoreError> {
+        let n = self.n() as u64;
+        lease.token = lease
+            .token
+            .checked_mul(n)
+            .and_then(|t| t.checked_add(index as u64))
+            .ok_or_else(|| {
+                CoreError::Store(format!(
+                    "lease token of shard `{}` overflows",
+                    self.name(index)
+                ))
+            })?;
+        Ok(lease)
+    }
+
+    /// Finds the shard of `lease` and the shard's own lease. A token
+    /// naming another shard than the run's comes from no lease of this
+    /// store; it is sent on as `FOREIGN_TOKEN`, so the run's shard still
+    /// tells an unknown job (`NotFound`) from a known one (`Conflict`).
+    /// Output: both, or the routing error.
+    async fn inner_lease(&self, lease: &Lease) -> Result<(usize, Lease), CoreError> {
+        let index = self.route_run(lease.run_id).await?;
+        let n = self.n() as u64;
+        let token = if lease.token % n == index as u64 {
+            lease.token / n
+        } else {
+            assert!(n >= 2, "one shard names every token");
+            assert!(FOREIGN_TOKEN.checked_mul(n).is_none());
+            FOREIGN_TOKEN
+        };
+        let inner = Lease {
+            run_id: lease.run_id,
+            token,
+            attempts: lease.attempts,
+        };
+        Ok((index, inner))
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for Sharded {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        let index = self.route_run(cp.run_id).await?;
+        self.shard(index).await?.checkpoints.save(cp).await
+    }
+
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index).await?.checkpoints.latest(run_id).await
+    }
+
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index).await?.checkpoints.history(run_id).await
+    }
+
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index).await?.checkpoints.at(run_id, step).await
+    }
+
+    async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index)
+            .await?
+            .checkpoints
+            .prune(run_id, keep_last)
+            .await
+    }
+
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index)
+            .await?
+            .checkpoints
+            .save_branch(run_id, step, write)
+            .await
+    }
+
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index)
+            .await?
+            .checkpoints
+            .branch_writes(run_id, step)
+            .await
+    }
+
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index)
+            .await?
+            .checkpoints
+            .drop_branch_writes(run_id, below)
+            .await
+    }
+
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        let index = self.route_run(link.parent()).await?;
+        if matches!(self.inner.route, Route::Directory { .. }) {
+            let child = self.route_run(link.child()).await?;
+            if child != index {
+                return Err(CoreError::Store(format!(
+                    "fork {} lives on shard `{}` but its parent on `{}`: assign the child the parent's tenant before its first save",
+                    link.child(),
+                    self.name(child),
+                    self.name(index)
+                )));
+            }
+        }
+        self.shard(index).await?.checkpoints.link_fork(link).await
+    }
+
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        let index = self.route_run(parent).await?;
+        self.shard(index).await?.checkpoints.forks(parent).await
+    }
+}
+
+#[async_trait]
+impl MemoryLog for Sharded {
+    async fn append(
+        &self,
+        log: &str,
+        expected_len: u64,
+        entries: Vec<Message>,
+    ) -> Result<u64, CoreError> {
+        let index = self.route_log(log)?;
+        self.shard(index)
+            .await?
+            .memory
+            .append(log, expected_len, entries)
+            .await
+    }
+
+    async fn read(&self, log: &str) -> Result<Vec<Message>, CoreError> {
+        let index = self.route_log(log)?;
+        self.shard(index).await?.memory.read(log).await
+    }
+}
+
+#[async_trait]
+impl BlobStore for Sharded {
+    async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
+        let index = self.route_name(path)?;
+        self.shard(index).await?.blobs.put(path, bytes).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
+        let index = self.route_name(path)?;
+        self.shard(index).await?.blobs.get(path).await
+    }
+}
+
+#[async_trait]
+impl JobQueue for Sharded {
+    async fn enqueue(&self, run_id: RunId, due_ms: i64) -> Result<(), CoreError> {
+        let index = self.route_run(run_id).await?;
+        self.shard(index).await?.queue.enqueue(run_id, due_ms).await
+    }
+
+    /// Visits the shards in turn, starting one further along on each call:
+    /// the first is asked for `limit`, the next for what is still missing.
+    /// Each shard is earliest-first; across shards the order is the
+    /// rotation. A failing shard is traced by name and skipped; its error
+    /// is returned only when no shard gave a lease.
+    async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+        let n = self.n();
+        let start = self.inner.next.fetch_add(1, Ordering::Relaxed) % n;
+        let mut leases = Vec::new();
+        let mut first_error = None;
+        for step in 0..n {
+            let missing = limit - leases.len();
+            if missing == 0 {
+                break;
+            }
+            let index = (start + step) % n;
+            let claimed = match self.shard(index).await {
+                Ok(shard) => shard.queue.claim_due(missing, lease_ms).await,
+                Err(e) => Err(e),
+            };
+            match claimed {
+                Ok(got) => {
+                    assert!(got.len() <= missing, "a shard claimed more than asked");
+                    for lease in got {
+                        leases.push(self.outer_lease(lease, index)?);
+                    }
+                }
+                Err(e) => {
+                    point(
+                        Trace::Store,
+                        "shard_claim_failed",
+                        vec![("shard", Value::from(self.name(index).to_string()))],
+                    );
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        assert!(leases.len() <= limit);
+        match first_error {
+            Some(e) if leases.is_empty() => Err(e),
+            _ => Ok(leases),
+        }
+    }
+
+    async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index).await?.queue.complete(&inner).await
+    }
+
+    async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index).await?.queue.fail(&inner, error).await
+    }
+
+    async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        let (index, inner) = self.inner_lease(lease).await?;
+        self.shard(index)
+            .await?
+            .queue
+            .reschedule(&inner, due_ms)
+            .await
+    }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        let index = self.route_run(run_id).await?;
+        match self.shard(index).await?.queue.claim(run_id, lease_ms).await? {
+            Some((lease, prior)) => Ok(Some((self.outer_lease(lease, index)?, prior))),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv_matches_the_reference_vectors_and_the_shard_table() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        let zero: RunId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+        assert_eq!(zero.to_string(), "00000000-0000-0000-0000-000000000000");
+        assert_eq!(hash_index(zero.to_string().as_bytes(), 16), 1);
+        assert_eq!(hash_index(b"", 16), 5);
+        assert_eq!(hash_index(b"a", 16), 12);
+        assert_eq!(hash_index(b"foobar", 16), 8);
+        assert_eq!(hash_index(b"a", 1), 0);
+    }
+
+    #[test]
+    fn names_allow_only_the_safe_charset() {
+        assert!(valid_name("acme-eu_1"));
+        for bad in ["", "Acme", "a/b", "a:b", "a.b", &"a".repeat(65)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+}

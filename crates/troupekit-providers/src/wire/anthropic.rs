@@ -283,6 +283,13 @@ fn started(index: u32, block: &Value) -> Delta {
     }
 }
 
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported.
+/// Output: a usage delta, empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usage"])
+}
+
 /// Maps an Anthropic `usage` object to a usage delta. Anthropic reports
 /// the uncached prompt, cache reads and cache writes apart; the delta's
 /// input is their sum and the two cache counts say how much of it each

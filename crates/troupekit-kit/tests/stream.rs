@@ -586,7 +586,10 @@ async fn a_dropped_run_future_bills_its_call_and_stops() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(billed, 10, "the call in flight is billed after its caller left");
+    assert_eq!(
+        billed, 10,
+        "the call in flight is billed after its caller left"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(gated.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

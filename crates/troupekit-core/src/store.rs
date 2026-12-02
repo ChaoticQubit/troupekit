@@ -317,15 +317,72 @@ pub trait JobQueue: Send + Sync {
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError>;
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError>;
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
+    /// Leases the job of `run_id` now for `lease_ms`, due or not, so a
+    /// change made between steps holds the run as a worker does. Returns
+    /// the lease and the state it replaced (`None` for a run never
+    /// enqueued), or `None` while an unexpired lease holds the job.
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
+}
+
+/// A spend limit for one period, such as a goal's or a user's month.
+/// `key` names the ledger total (for example `goal:42`); the ledger decides
+/// what the period is. Amounts are millionths of a US dollar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodLimit {
+    pub key: String,
+    pub max_usd_micros: u64,
+}
+
+/// What `UsageLedger::hold` did with an amount.
+/// `Held` names the hold to release; `Crossed` gives the index of the
+/// first cap the amount would cross; `Unsupported` means the ledger keeps
+/// no holds, so the caller has to hold the amount itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Held(u64),
+    Crossed(usize),
+    Unsupported,
 }
 
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
-/// of a US dollar spent so far; `record` adds one call's usage.
+/// of a US dollar spent so far; `record` adds one call's usage. A record
+/// that would take any total of a key above `i64::MAX` returns
+/// `CoreError::Store` and changes nothing: spend is never clamped. A
+/// ledger shared by several processes overrides `hold`, `held` and
+/// `release`, so a call's worst case is held where every process sees it.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError>;
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
+
+    /// Checks `amount`, above zero, against each `(key, max)` cap: the
+    /// period total plus the live holds on the key plus `amount` must not
+    /// pass `max`. When every cap fits, holds `amount` once under each
+    /// distinct key, in the same step. Default: `Hold::Unsupported`.
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        let _ = (caps, amount);
+        Ok(Hold::Unsupported)
+    }
+
+    /// The sum of the live holds on `key`, in millionths of a US dollar.
+    /// Default 0, for a ledger that keeps no holds.
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        let _ = key;
+        Ok(0)
+    }
+
+    /// Ends the hold `id` that `hold` returned. An unknown or expired id
+    /// is a no-op. Default: a no-op.
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        let _ = id;
+        Ok(())
+    }
 }
 
 /// Names one ledger object by its address, so a caller run and a member

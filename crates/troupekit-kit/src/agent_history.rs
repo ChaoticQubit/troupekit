@@ -73,6 +73,24 @@ impl BuiltAgent {
         Ok(history)
     }
 
+    /// Restores the run saved in `cp` when this agent started it.
+    /// Input: a checkpoint. Output: the run, or a config error naming the
+    /// agent that started it, so one agent never forks or continues
+    /// another agent's run with its own tools, model and budget.
+    fn own_run(&self, cp: &Checkpoint) -> Result<AgentRun, KitError> {
+        let run = AgentRun::from_checkpoint(cp)?;
+        let name = &self.persona().name;
+        if run.persona() != name {
+            let m = format!(
+                "run {} was started by agent `{}`; continue it with that agent",
+                cp.run_id,
+                run.persona()
+            );
+            return Err(KitError::config(name, m));
+        }
+        Ok(run)
+    }
+
     /// Starts a new run from step `step` of run `run_id`, saves its first
     /// checkpoint and links it to the parent. Returns the new run id; pass
     /// it to `resume` to continue. Fails when that step is not kept.
@@ -83,7 +101,7 @@ impl BuiltAgent {
             let m = format!("no checkpoint at step {step} of run {run_id}");
             return Err(KitError::config(&self.persona().name, m));
         };
-        let child = AgentRun::from_checkpoint(&cp)?.fork();
+        let child = self.own_run(&cp)?.fork();
         assert_eq!(child.parent(), Some((run_id, step)));
         assert_ne!(child.run_id(), run_id);
         store.save(child.checkpoint()).await?;
@@ -116,9 +134,11 @@ impl BuiltAgent {
                 format!("no checkpoint for run {run_id}"),
             ));
         };
+        self.own_run(&cp)?;
         let mut child = AgentRun::fork_at_message(&cp, message_index, messages.pop())?;
         assert_eq!(child.parent(), Some((run_id, cp.step)));
-        child.tighten(self.limits());
+        let current = self.limits().clone().with_budget(&self.persona().budget);
+        child.tighten(&current);
         store.save(child.checkpoint()).await?;
         store
             .link_fork(ForkLink::new(child.run_id(), run_id, cp.step))
@@ -126,7 +146,9 @@ impl BuiltAgent {
         let agent = self.clone();
         detached(child.run_id(), move |stop| async move {
             let mut run = child;
-            agent.finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop).await
+            agent
+                .finish(agent.io().as_ref(), &mut run, store.as_ref(), &stop)
+                .await
         })
         .await
     }

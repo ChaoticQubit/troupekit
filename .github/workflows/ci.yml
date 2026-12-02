@@ -19,8 +19,44 @@ env:
   RUSTDOCFLAGS: "-D warnings"
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-xtask-${{ hashFiles('Cargo.lock') }}
+      - name: scope
+        id: scope
+        shell: bash
+        env:
+          FULL: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/') }}
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          code=true
+          if [ "$FULL" != "true" ] && out="$(cargo xtask code-changed "$BASE")" && [ "$out" = "false" ]; then
+            code=false
+          fi
+          echo "code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   build:
     name: build ${{ matrix.target }}
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -42,9 +78,16 @@ jobs:
             runner: windows-latest
             cross: false
             phone: false
+    env:
+      CODE: ${{ startsWith(github.base_ref, 'release/') && 'false' || needs.changes.outputs.code }}
     steps:
+      - name: nothing to build
+        if: env.CODE == 'false'
+        run: echo "only docs changed since the base; every step below is skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.CODE != 'false'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.CODE != 'false'
         with:
           path: |
             ~/.cargo/registry
@@ -52,10 +95,10 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - name: add target
-        if: matrix.cross
+        if: env.CODE != 'false' && (matrix.cross)
         run: rustup target add ${{ matrix.target }}
       - name: android toolchain
-        if: matrix.target == 'aarch64-linux-android'
+        if: env.CODE != 'false' && (matrix.target == 'aarch64-linux-android')
         shell: bash
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -65,25 +108,26 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build workspace
-        if: '!matrix.cross'
+        if: env.CODE != 'false' && (!matrix.cross)
         shell: bash
         run: cargo xtask no-warnings cargo build --workspace --locked
       - name: build workspace for target
-        if: matrix.cross
+        if: env.CODE != 'false' && (matrix.cross)
         shell: bash
         run: cargo xtask no-warnings cargo build --workspace --exclude troupekit-py --locked --target ${{ matrix.target }}
       - name: build without the TLS stack
-        if: matrix.phone
+        if: env.CODE != 'false' && (matrix.phone)
         shell: bash
         run: cargo xtask no-warnings cargo build -p troupekit --no-default-features --features sqlite --locked --target ${{ matrix.target }}
       - name: store test on Windows
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: env.CODE != 'false' && (matrix.target == 'x86_64-pc-windows-msvc')
         shell: bash
         run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
-    if: ${{ !startsWith(github.head_ref, 'release/') }}
+    needs: changes
+    if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -102,6 +146,8 @@ jobs:
           key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
       - name: boundary
         run: cargo xtask check-boundary
+      - name: release-build assertions
+        run: cargo xtask check-asserts
       - name: test changed crates
         shell: bash
         env:
@@ -125,6 +171,8 @@ jobs:
 
   llama:
     name: llama embed
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -187,16 +235,109 @@ jobs:
         shell: bash
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features llama,knowledge --examples
 
+  postgres:
+    name: postgres store
+    runs-on: ubuntu-latest
+    env:
+      TROUPEKIT_PG_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: gate
+        id: gate
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'push' && github.event.before || format('origin/{0}', github.base_ref) }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_REF" == release/* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          pkgs="$(cargo xtask changed-crates "$BASE")"
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
+            echo "changed-crates failed with exit $code"
+            exit "$code"
+          fi
+          case " $pkgs " in
+            *" troupekit-store-postgres "*|*" troupekit-store-conformance "*|*" troupekit-core "*|*" troupekit-kit "*|*" troupekit "*) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.gate.outputs.run == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-postgres-${{ hashFiles('Cargo.lock') }}
+      - name: start postgres with tls
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          POSTGRES_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          test "${#POSTGRES_PASSWORD}" -eq 48
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          export POSTGRES_PASSWORD
+          dir="$RUNNER_TEMP/pg"
+          mkdir -p "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=troupekit-ci-ca" -keyout "$dir/ca.key" -out "$dir/ca.crt"
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$dir/server.key" -out "$dir/server.csr"
+          printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > "$dir/server.ext"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 -extfile "$dir/server.ext" -out "$dir/server.crt"
+          sudo chown 999:999 "$dir/server.key" "$dir/server.crt"
+          sudo chmod 600 "$dir/server.key"
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD -v "$dir:/certs:ro" \
+            pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for _ in $(seq 1 60); do
+            if docker exec pg pg_isready -U postgres -h 127.0.0.1; then break; fi
+            sleep 1
+          done
+          docker exec pg pg_isready -U postgres -h 127.0.0.1
+          {
+            echo "TROUPEKIT_PG_ROOT_PEM=$dir/ca.crt"
+            echo "TROUPEKIT_PG_URL=postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postgres"
+            echo "TROUPEKIT_PG_TLS_URL=postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postgres?sslmode=require"
+          } >> "$GITHUB_ENV"
+      - name: store tests against postgres
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: cargo xtask no-warnings cargo test -p troupekit-store-postgres --locked
+      - name: facade and kit wiring against postgres
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          cargo xtask no-warnings cargo test -p troupekit-kit --features postgres --locked --lib storage
+          cargo xtask no-warnings cargo test -p troupekit --features postgres --locked --test main builder::
+      - name: postgres log
+        if: ${{ failure() && steps.gate.outputs.run == 'true' }}
+        run: docker logs pg
+
   cipher:
     name: cipher ${{ matrix.feature }}
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         feature: [sqlcipher, sqlcipher-system]
+    env:
+      CODE: ${{ startsWith(github.base_ref, 'release/') && 'false' || needs.changes.outputs.code }}
     steps:
+      - name: nothing to build
+        if: env.CODE == 'false'
+        run: echo "only docs changed since the base; every step below is skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.CODE != 'false'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.CODE != 'false'
         with:
           path: |
             ~/.cargo/registry
@@ -204,14 +345,17 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.feature }}-${{ hashFiles('Cargo.lock') }}
       - name: system OpenSSL
-        if: matrix.feature == 'sqlcipher-system'
+        if: env.CODE != 'false' && (matrix.feature == 'sqlcipher-system')
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: test
+        if: env.CODE != 'false'
         shell: bash
         run: cargo xtask no-warnings cargo test -p troupekit-store-sqlite --features ${{ matrix.feature }} --locked
 
   cipher-build:
     name: cipher-build ${{ matrix.target }}
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -219,9 +363,16 @@ jobs:
         include:
           - target: aarch64-linux-android
             runner: ubuntu-latest
+    env:
+      CODE: ${{ startsWith(github.base_ref, 'release/') && 'false' || needs.changes.outputs.code }}
     steps:
+      - name: nothing to build
+        if: env.CODE == 'false'
+        run: echo "only docs changed since the base; every step below is skipped"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.CODE != 'false'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.CODE != 'false'
         with:
           path: |
             ~/.cargo/registry
@@ -229,9 +380,10 @@ jobs:
             target
           key: ${{ runner.os }}-cipher-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - name: add target
+        if: env.CODE != 'false'
         run: rustup target add ${{ matrix.target }}
       - name: android toolchain
-        if: matrix.target == 'aarch64-linux-android'
+        if: env.CODE != 'false' && (matrix.target == 'aarch64-linux-android')
         shell: bash
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -241,11 +393,14 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build
+        if: env.CODE != 'false'
         shell: bash
         run: cargo xtask no-warnings cargo build -p troupekit-store-sqlite --features sqlcipher --locked --target ${{ matrix.target }}
 
   macos:
     name: macos
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
@@ -314,6 +469,8 @@ jobs:
         run: cargo xtask no-warnings cargo test --workspace --locked
 
   clippy:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -331,6 +488,8 @@ jobs:
         run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
   deny:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -357,6 +516,8 @@ jobs:
           done
 
   bindings-msrv:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -371,6 +532,8 @@ jobs:
           cargo +1.89 check --locked --all-targets -p troupekit-ffi -p troupekit-ffi-core -p troupekit-py
 
   bindings-drift:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -417,6 +580,8 @@ jobs:
           if-no-files-found: error
 
   kotlin-jvm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -458,6 +623,8 @@ jobs:
           if-no-files-found: warn
 
   android-contract:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -492,6 +659,8 @@ jobs:
           if-no-files-found: warn
 
   swift:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -600,6 +769,8 @@ jobs:
 
   wheels:
     name: wheel ${{ matrix.name }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && !startsWith(github.base_ref, 'release/') }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     strategy:
@@ -656,6 +827,8 @@ jobs:
           if-no-files-found: error
 
   proofs:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -689,7 +862,7 @@ jobs:
 
   full:
     name: full ${{ matrix.runner }}
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && !startsWith(github.base_ref, 'release/') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -712,7 +885,7 @@ jobs:
 
   publish-dry-run:
     name: publish dry run
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -737,7 +910,7 @@ jobs:
 
   semver:
     name: semver
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

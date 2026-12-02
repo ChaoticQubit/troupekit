@@ -1,8 +1,9 @@
 use crate::error::HostError;
-use crate::queue::{JobQueue, Lease};
+use crate::queue::{JobQueue, JobState, Lease};
 use futures_util::future::join_all;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::Limits;
@@ -14,6 +15,25 @@ use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
+
+/// The longest wait before a failed run that still owes a cost is
+/// picked up again to record it, in milliseconds.
+const MAX_OWED_RETRY_MS: i64 = 300_000;
+
+/// The wait before the next try to record what a failed run owes, after
+/// `tries` failed tries in a row: `STORE_RETRY_MS` doubled per try, at
+/// most `MAX_OWED_RETRY_MS`. Output: the wait in milliseconds.
+fn owed_retry_ms(tries: u32) -> i64 {
+    let wait = STORE_RETRY_MS.saturating_mul(1i64 << tries.min(20));
+    let wait = wait.min(MAX_OWED_RETRY_MS);
+    assert!((STORE_RETRY_MS..=MAX_OWED_RETRY_MS).contains(&wait));
+    wait
+}
+
+/// Store failures in a row after a step's paid work before the job fails:
+/// each retry runs the unsaved branches again and pays again, while the
+/// run total never records it.
+const PAID_STORE_FAILURES_MAX: u32 = 5;
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
@@ -81,6 +101,7 @@ pub struct Runner {
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
     trace_content: bool,
+    paid_store_failures: Mutex<HashMap<RunId, u32>>,
 }
 
 impl Runner {
@@ -99,6 +120,7 @@ impl Runner {
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
             trace_content: false,
+            paid_store_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -165,7 +187,8 @@ impl Runner {
     /// step durably (timed as active work, or stopped once over its time
     /// limit), save when it moved, then queue the outcome. A conflict
     /// returns `Lost`; backend store errors reschedule after one second,
-    /// unsaved; an error no retry fixes fails the job.
+    /// unsaved, at most five times in a row once the step's paid work ran;
+    /// an error no retry fixes fails the job.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
@@ -211,7 +234,7 @@ impl Runner {
         let outcome = match stepped {
             Ok(outcome) => outcome,
             Err(GraphError::Store(CoreError::Conflict { .. })) => return Ok(Processed::Lost),
-            Err(GraphError::Store(e)) => return Err(self.store_failed(lease, e).await),
+            Err(GraphError::Store(e)) => return Err(self.paid_store_failed(lease, e).await),
             Err(e) => return Err(self.step_failed(lease, e).await),
         };
         let moved = run.steps() != before;
@@ -219,13 +242,18 @@ impl Runner {
             match self.save_run(&run).await {
                 Ok(()) => {}
                 Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
-                Err(e) => return Err(self.store_failed(lease, e).await),
+                Err(e) => return Err(self.paid_store_failed(lease, e).await),
             }
         }
+        self.paid_failures().remove(&lease.run_id);
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
             GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => self.queue.complete(lease).await,
+            GraphOutcome::Failed(_) if run.owes() => {
+                let wait = owed_retry_ms(run.owed_tries());
+                self.queue.reschedule(lease, self.now() + wait).await
+            }
             GraphOutcome::Failed(error) => self.queue.fail(lease, error).await,
         };
         match queued {
@@ -242,6 +270,37 @@ impl Runner {
 
     async fn store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
         self.step_failed(lease, e.into()).await
+    }
+
+    /// Queues a store failure `e` that came after the step's paid work: a
+    /// backend error is retried as `step_failed` does until it has failed
+    /// `PAID_STORE_FAILURES_MAX` times in a row for this run on this
+    /// runner, then the job fails, so a store that keeps failing cannot
+    /// make the step pay again without end. Returns the error.
+    async fn paid_store_failed(&self, lease: &Lease, e: CoreError) -> HostError {
+        if !matches!(e, CoreError::Store(_)) {
+            return self.store_failed(lease, e).await;
+        }
+        let failures = {
+            let mut counts = self.paid_failures();
+            let count = counts.entry(lease.run_id).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        assert!(failures >= 1, "this failure is counted");
+        if failures < PAID_STORE_FAILURES_MAX {
+            return self.store_failed(lease, e).await;
+        }
+        self.paid_failures().remove(&lease.run_id);
+        let error = format!("{e} ({failures} store failures in a row after paid work)");
+        let _ = self.queue.fail(lease, &error).await;
+        e.into()
+    }
+
+    fn paid_failures(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, u32>> {
+        self.paid_store_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Queues the outcome of a failed step or store call `e` on `lease`: a
@@ -313,18 +372,22 @@ impl Runner {
 
     /// Answers human node `node` of `run_id` with `answer`, saves the run
     /// under the next-step rule and enqueues it now. Returns `Resume` when
-    /// the answer does not fit, or `Conflict` when the run moved meanwhile.
+    /// the answer does not fit, `Conflict` when the run moved meanwhile, or
+    /// `Busy` while a worker steps it.
     pub async fn resume(&self, run_id: RunId, node: &str, answer: Value) -> Result<(), HostError> {
-        let mut run = self.load(run_id).await?;
-        run.resume(node, answer)?;
-        self.save_and_enqueue(&run).await
+        self.held(run_id, async {
+            let mut run = self.load(run_id).await?;
+            run.resume(node, answer)?;
+            Ok((Some(run), ()))
+        })
+        .await
     }
 
     /// Writes `value` to state key `key` of `run_id` as node `as_node`
     /// would, between steps, saves the run under the next-step rule and
     /// enqueues it now. The run is loaded with its kept branch writes, so
     /// a finished branch is never run again. Returns `Resume` on a refused
-    /// edit, or the store or queue error.
+    /// edit, `Busy` while a worker steps the run, or the store or queue error.
     pub async fn update_state(
         &self,
         run_id: RunId,
@@ -332,9 +395,12 @@ impl Runner {
         value: Value,
         as_node: Option<&str>,
     ) -> Result<(), HostError> {
-        let mut run = self.load(run_id).await?;
-        run.update_state(key, value, as_node)?;
-        self.save_and_enqueue(&run).await
+        self.held(run_id, async {
+            let mut run = self.load(run_id).await?;
+            run.update_state(key, value, as_node)?;
+            Ok((Some(run), ()))
+        })
+        .await
     }
 
     /// Restores `run_id` without the kept branch results its next step
@@ -345,25 +411,30 @@ impl Runner {
     /// one whose flow changed since its kept write, and the child runs whose
     /// own kept results were dropped. Returns the node of each dropped
     /// result, as `node/child node` for a child's; nothing changes when the
-    /// step stays put.
+    /// step stays put. Returns `Busy` while a worker steps the run.
     pub async fn drop_kept(&self, run_id: RunId) -> Result<Vec<String>, HostError> {
-        let Some(cp) = self.checkpoints.latest(run_id).await? else {
-            return Err(HostError::NoCheckpoint(run_id));
-        };
-        let (run, dropped) = GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
-        if run.steps() != cp.step {
-            self.save_and_enqueue(&run).await?;
-        }
-        Ok(dropped)
+        self.held(run_id, async {
+            let Some(cp) = self.checkpoints.latest(run_id).await? else {
+                return Err(HostError::NoCheckpoint(run_id));
+            };
+            let (run, dropped) = GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
+            let moved = run.steps() != cp.step;
+            Ok((moved.then_some(run), dropped))
+        })
+        .await
     }
 
     /// Replaces the limits of `run_id` with `limits`, resumes its budget
     /// pauses, saves it under the next-step rule and enqueues it now.
-    /// Returns the graph, store or queue error.
+    /// Returns the graph, store or queue error, or `Busy` while a worker
+    /// steps the run.
     pub async fn raise_budget(&self, run_id: RunId, limits: Limits) -> Result<(), HostError> {
-        let mut run = self.load(run_id).await?;
-        run.raise_budget(limits)?;
-        self.save_and_enqueue(&run).await
+        self.held(run_id, async {
+            let mut run = self.load(run_id).await?;
+            run.raise_budget(limits)?;
+            Ok((Some(run), ()))
+        })
+        .await
     }
 
     /// Forks run `run_id` at its kept step `step` into a new run: saves
@@ -419,9 +490,53 @@ impl Runner {
         Ok(())
     }
 
-    async fn save_and_enqueue(&self, run: &GraphRun) -> Result<(), HostError> {
-        self.save_run(run).await?;
-        self.queue.enqueue(run.run_id(), self.now()).await?;
-        Ok(())
+    /// Holds the job of `run_id` under a lease while `change` loads and
+    /// edits the run, so no worker steps it meanwhile and no worker's
+    /// branch writes or step usage are lost under the change's save.
+    /// Saves the run `change` returns and queues it now; with no run, or
+    /// on an error, puts the job back as it stood. Returns `change`'s
+    /// value, `NoCheckpoint`, or `Busy` while a worker holds the job.
+    async fn held<T>(
+        &self,
+        run_id: RunId,
+        change: impl std::future::Future<Output = Result<(Option<GraphRun>, T), HostError>>,
+    ) -> Result<T, HostError> {
+        if self.checkpoints.latest(run_id).await?.is_none() {
+            return Err(HostError::NoCheckpoint(run_id));
+        }
+        let Some((lease, prior)) = self.queue.claim(run_id, self.lease_ms).await? else {
+            return Err(HostError::Busy(run_id));
+        };
+        assert_eq!(lease.run_id, run_id, "a claim leases the run asked for");
+        let outcome = match change.await {
+            Ok((Some(run), value)) => {
+                assert_eq!(run.run_id(), run_id, "a change saves the run it holds");
+                match self.save_run(&run).await {
+                    Ok(()) => {
+                        self.queue.reschedule(&lease, self.now()).await?;
+                        return Ok(value);
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Ok((None, value)) => Ok(value),
+            Err(e) => Err(e),
+        };
+        let released = self.release(&lease, prior).await;
+        let value = outcome?;
+        released?;
+        Ok(value)
+    }
+
+    /// Ends `lease`, taken by `held`, with the job back as `prior` left
+    /// it: ended, failed, or due when it was; a lease that had expired
+    /// is due now. Output: the queue error.
+    async fn release(&self, lease: &Lease, prior: Option<JobState>) -> Result<(), CoreError> {
+        match prior {
+            None | Some(JobState::Done) => self.queue.complete(lease).await,
+            Some(JobState::Failed { error }) => self.queue.fail(lease, &error).await,
+            Some(JobState::Pending { due_ms }) => self.queue.reschedule(lease, due_ms).await,
+            Some(JobState::Leased { .. }) => self.queue.reschedule(lease, self.now()).await,
+        }
     }
 }

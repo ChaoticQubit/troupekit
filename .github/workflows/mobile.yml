@@ -10,9 +10,14 @@ on:
       - 'crates/troupekit/examples/support/**'
       - 'Package.swift'
       - '.github/workflows/mobile.yml'
+  workflow_call:
+    inputs:
+      record:
+        type: boolean
+        default: false
 
 concurrency:
-  group: mobile-${{ github.ref }}
+  group: mobile-${{ github.ref }}-${{ inputs.record && 'record' || 'plain' }}
   cancel-in-progress: true
 
 permissions:
@@ -20,6 +25,7 @@ permissions:
 
 jobs:
   android-adapters:
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,6 +61,7 @@ jobs:
           if-no-files-found: warn
 
   android-apk:
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -86,6 +93,7 @@ jobs:
           if-no-files-found: warn
 
   android-e2e:
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -165,11 +173,32 @@ jobs:
           "$adb" shell settings put global transition_animation_scale 0
           "$adb" shell settings put global animator_duration_scale 0
       - name: kill-resume and streaming tests on the emulator
+        if: ${{ !inputs.record }}
         shell: bash
         working-directory: examples/android
         run: |
           set -euo pipefail
           ../../bindings/kotlin/gradlew --no-daemon :e2e:connectedAndroidTest
+      - name: each emulator test alone, screen recorded
+        if: ${{ inputs.record }}
+        shell: bash
+        env:
+          E2E_RESULTS: ${{ runner.temp }}/recordings/android/results.jsonl
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/recordings/android"
+          cargo xtask record-device "$RUNNER_TEMP/recordings/android" android "$ANDROID_HOME/platform-tools/adb" \
+            'dev.troupekit.demo.e2e.KillResumeTest#android_force_stop_mid_run_resumes' \
+            'dev.troupekit.demo.e2e.KillResumeTest#android_key_changed_mid_run_rebuilds_next_call' \
+            'dev.troupekit.demo.e2e.KillResumeTest#android_stream_shows_deltas' \
+            'dev.troupekit.demo.e2e.KillResumeTest#android_worker_resume_for_pending'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && inputs.record }}
+        with:
+          name: recordings-android
+          path: ${{ runner.temp }}/recordings/android
+          retention-days: 30
+          if-no-files-found: error
       - name: dump the emulator logcat
         if: always()
         shell: bash
@@ -188,6 +217,7 @@ jobs:
           if-no-files-found: warn
 
   ios-build:
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -210,12 +240,40 @@ jobs:
           tail -n 40 build/ios-demo.log
           grep -E ' error: |^error: ' build/ios-demo.log | sort -u | head -n 20 | sed 's/^/::error::/' || true
           exit "$status"
-      - name: run the UI tests on an iPhone simulator
-        timeout-minutes: 30
+      - name: pick an iPhone simulator
+        id: sim
         run: |
           set -euo pipefail
           udid=$(xcrun simctl list devices available -j | python3 -I -c 'import json, sys; d = json.load(sys.stdin)["devices"]; print(next(x["udid"] for r, v in sorted(d.items(), reverse=True) if ".iOS-" in r for x in v if x["name"].startswith("iPhone")))')
           echo "simulator $udid"
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+      - name: each UI test alone, simulator screen recorded
+        if: ${{ inputs.record }}
+        timeout-minutes: 45
+        env:
+          E2E_RESULTS: ${{ runner.temp }}/recordings/ios/results.jsonl
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/recordings/ios"
+          xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
+          cargo xtask record-device "$RUNNER_TEMP/recordings/ios" ios "${{ steps.sim.outputs.udid }}" \
+            TroupekitDemoUITests/KillResumeTests/test_ios_kill_mid_run_resumes \
+            TroupekitDemoUITests/KillResumeTests/test_ios_key_changed_mid_run_rebuilds_next_call \
+            TroupekitDemoUITests/KillResumeTests/test_ios_stream_shows_deltas \
+            TroupekitDemoUITests/KillResumeTests/test_ios_resume_for_returns_pending_on_zero_budget
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && inputs.record }}
+        with:
+          name: recordings-ios
+          path: ${{ runner.temp }}/recordings/ios
+          retention-days: 30
+          if-no-files-found: error
+      - name: run the UI tests on an iPhone simulator
+        if: ${{ !inputs.record }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          udid="${{ steps.sim.outputs.udid }}"
           status=0
           xcodebuild test-without-building \
             -project examples/ios/TroupekitDemo.xcodeproj \

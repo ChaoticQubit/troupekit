@@ -267,13 +267,18 @@ impl BuiltAgent {
 
     /// Starts a streamed run on `input` with `settings`. Events also reach
     /// the agent's own `.events(..)` sink. Fails with `Config` when the
-    /// capacity is out of range, else as `stream`.
+    /// capacity is out of range or the agent leads a team, whose runs are
+    /// graph runs and would otherwise run the leader alone, else as `stream`.
     pub async fn stream_with(
         &self,
         input: impl Into<Input>,
         settings: StreamSettings,
     ) -> Result<RunStream, KitError> {
         let inner = &self.inner;
+        if self.is_team() {
+            let m = "stream is not built yet for a team agent; use run";
+            return Err(KitError::config(&inner.persona.name, m));
+        }
         settings.check(&inner.persona.name)?;
         let messages = self.messages(input.into()).await?;
         let queue = Arc::new(Queue::new(settings.capacity));

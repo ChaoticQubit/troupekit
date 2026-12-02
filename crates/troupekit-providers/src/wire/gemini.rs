@@ -185,22 +185,33 @@ impl StreamDecoder {
             });
         }
         if let Some(u) = data.get("usageMetadata") {
-            let output = [
-                u64_at(u, "/candidatesTokenCount"),
-                u64_at(u, "/thoughtsTokenCount"),
-            ]
-            .into_iter()
-            .flatten()
-            .reduce(u64::saturating_add);
-            out.push(Delta::Usage {
-                input_tokens: u64_at(u, "/promptTokenCount"),
-                output_tokens: output,
-                cache_read_tokens: u64_at(u, "/cachedContentTokenCount"),
-                cache_write_tokens: None,
-                cache_write_1h_tokens: None,
-            });
+            out.push(usage(u));
         }
         Ok(out)
+    }
+}
+
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported.
+/// Output: a usage delta, empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usageMetadata"])
+}
+
+fn usage(u: &Value) -> Delta {
+    let output = [
+        u64_at(u, "/candidatesTokenCount"),
+        u64_at(u, "/thoughtsTokenCount"),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(u64::saturating_add);
+    Delta::Usage {
+        input_tokens: u64_at(u, "/promptTokenCount"),
+        output_tokens: output,
+        cache_read_tokens: u64_at(u, "/cachedContentTokenCount"),
+        cache_write_tokens: None,
+        cache_write_1h_tokens: None,
     }
 }
 

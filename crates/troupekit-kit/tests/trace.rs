@@ -294,9 +294,16 @@ async fn graph_answer_is_traced() {
     let before = names(&records(&sink.lines()), "start");
     let steps_before = before.iter().filter(|n| *n == "graph.step").count();
     assert_eq!(before.iter().filter(|n| *n == "graph.run").count(), 1);
-    built.answer(id, "ok", serde_json::json!(true)).await.unwrap();
+    built
+        .answer(id, "ok", serde_json::json!(true))
+        .await
+        .unwrap();
     let after = names(&records(&sink.lines()), "start");
-    assert_eq!(after.iter().filter(|n| *n == "graph.run").count(), 2, "answer opens its own root span");
+    assert_eq!(
+        after.iter().filter(|n| *n == "graph.run").count(),
+        2,
+        "answer opens its own root span"
+    );
     assert!(
         after.iter().filter(|n| *n == "graph.step").count() > steps_before,
         "the steps after the answer are traced"

@@ -44,6 +44,18 @@ async fn desk(
     Arc<troupekit::graph::SimpleGraphIo>,
     Arc<ScriptedTransport>,
 ) {
+    priced_desk(replies, Price::FREE).await
+}
+
+async fn priced_desk(
+    replies: &[&str],
+    price: Price,
+) -> (
+    tempfile::TempDir,
+    Troupe,
+    Arc<troupekit::graph::SimpleGraphIo>,
+    Arc<ScriptedTransport>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let troupe = Troupe::builder()
         .sqlite(dir.path().join("teams.db"))
@@ -70,8 +82,61 @@ async fn desk(
         )
         .unwrap(),
     );
-    let io = flows::io(&troupe, model, Price::FREE);
+    let io = flows::io(&troupe, model, price);
     (dir, troupe, io, transport)
+}
+
+#[tokio::test]
+async fn crew_finishes_under_its_run_cap_at_the_catalog_price() {
+    let catalog =
+        troupekit_providers::catalog::Catalog::load(troupekit_providers::catalog::BUILTIN_CATALOG)
+            .unwrap();
+    let price = catalog.price(flows::PERSONA_MODEL).unwrap();
+    let (_dir, troupe, io, transport) = priced_desk(&[FACTS, CHECKED, REPORT], price).await;
+    let id = flows::start(
+        &troupe,
+        io.clone(),
+        "report.toml",
+        flows::REPORT,
+        "the bicycle",
+    )
+    .await
+    .unwrap();
+    let run = flows::work(&troupe, io, id).await.unwrap();
+    assert_eq!(flows::answer(&run).unwrap(), REPORT);
+    assert_eq!(transport.sent().len(), 3);
+    let spent = run.usage().cost_usd_micros;
+    assert!(spent > 0 && spent <= 30_000, "spent {spent}");
+}
+
+#[tokio::test]
+async fn crew_stops_at_its_run_cap_before_a_call_it_cannot_afford() {
+    let price = Price {
+        input_usd_micros_per_mtok: 0,
+        output_usd_micros_per_mtok: 1_000_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let (_dir, troupe, io, transport) = priced_desk(&[FACTS, CHECKED, REPORT], price).await;
+    let id = flows::start(
+        &troupe,
+        io.clone(),
+        "report.toml",
+        flows::REPORT,
+        "the bicycle",
+    )
+    .await
+    .unwrap();
+    let run = flows::work(&troupe, io, id).await.unwrap();
+    assert!(
+        matches!(run.status(), GraphStatus::WaitingBudget { .. }),
+        "{:?}",
+        run.status()
+    );
+    assert_eq!(transport.sent().len(), 0, "no call past the run cap");
 }
 
 fn body(transport: &ScriptedTransport, index: usize) -> String {

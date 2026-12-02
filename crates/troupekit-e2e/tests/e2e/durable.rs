@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
+use troupekit::ToolContext;
 
 const DB: &str = "E2E_DURABLE_DB";
 const MARKER: &str = "E2E_DURABLE_MARKER";
@@ -11,6 +12,7 @@ const OUT: &str = "E2E_DURABLE_OUT";
 const GATE: &str = "E2E_DURABLE_GATE";
 const STAMP: &str = "E2E_DURABLE_STAMP";
 const LOCAL: &str = "E2E_DURABLE_LOCAL";
+const KEYS: &str = "E2E_DURABLE_KEYS";
 
 /// Puts the draft agent on the device model at `path`.
 /// Input: the agent and the GGUF. Output: the agent.
@@ -45,11 +47,32 @@ fn stamp(input: String) -> String {
     input
 }
 
+/// Appends `step key` to the keys file, so the test can compare the
+/// idempotency key a step saw before the kill with the one after it.
+/// Input: the step name and its tool context. Output: none.
+fn log_key(step: &str, ctx: &ToolContext) {
+    use std::io::Write;
+    let Ok(path) = std::env::var(KEYS) else {
+        return;
+    };
+    let key = ctx
+        .idempotency_key
+        .clone()
+        .expect("graph steps carry a key");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open the keys file");
+    writeln!(file, "{step} {key}").expect("write the key");
+}
+
 /// Passes the draft on. With the gate set it first writes the draft to
 /// the marker file and then never returns, so the test kills the worker
 /// inside it and knows which draft the model wrote before the kill.
 #[tool]
-async fn hold(draft: String) -> String {
+async fn hold(draft: String, ctx: ToolContext) -> String {
+    log_key("hold", &ctx);
     if let Ok(marker) = std::env::var(MARKER) {
         if std::env::var(GATE).is_ok() {
             std::fs::write(marker, draft.as_bytes()).expect("write the marker");
@@ -61,7 +84,8 @@ async fn hold(draft: String) -> String {
 
 /// Wraps the kept draft in brackets.
 #[tool]
-fn seal(keep: String) -> String {
+fn seal(keep: String, ctx: ToolContext) -> String {
+    log_key("seal", &ctx);
     format!("[{}]", keep.trim())
 }
 
@@ -148,6 +172,7 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
     let marker = dir.path().join("marker");
     let out = dir.path().join("out");
     let stamps = dir.path().join("stamps");
+    let keys = dir.path().join("keys");
     let mut first = child("durable::durable_worker", "durable-first", spend);
     let mut second = child("durable::durable_worker", "durable-second", spend);
     if let Some(path) = &local {
@@ -160,6 +185,7 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
         .env(OUT, &out)
         .env(GATE, "1")
         .env(STAMP, &stamps)
+        .env(KEYS, &keys)
         .spawn()
         .expect("spawn the first worker");
     let inside = appeared(&marker).await;
@@ -172,6 +198,7 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
         .env(DB, &db)
         .env(OUT, &out)
         .env(STAMP, &stamps)
+        .env(KEYS, &keys)
         .env("E2E_DURABLE_RUN", run_id.trim())
         .status()
         .expect("run the second worker");
@@ -187,6 +214,25 @@ async fn kill_then_resume(spend: &Spend, local: Option<PathBuf>) {
         format!("[{}]", draft.trim()),
         "resume kept the saved draft instead of asking the model again"
     );
+    let logged = std::fs::read_to_string(&keys).expect("keys");
+    let of = |step: &str| -> Vec<&str> {
+        logged
+            .lines()
+            .filter_map(|l| l.strip_prefix(step).map(str::trim))
+            .collect()
+    };
+    let (held, sealed) = (of("hold "), of("seal "));
+    assert_eq!(
+        held.len(),
+        2,
+        "hold ran before the kill and again on resume: {logged}"
+    );
+    assert_eq!(
+        held[0], held[1],
+        "the replayed step got a new idempotency key after the kill: {logged}"
+    );
+    assert_eq!(sealed.len(), 1, "seal ran once: {logged}");
+    assert_ne!(sealed[0], held[0], "the next step reused the key: {logged}");
     let ran = std::fs::read_to_string(&stamps).expect("stamps");
     assert_eq!(
         ran.lines().count(),
@@ -213,6 +259,181 @@ async fn durable_worker() {
         panic!("the gate should have held the run");
     }
     let run_id: RunId = std::env::var("E2E_DURABLE_RUN")
+        .expect("run id")
+        .parse()
+        .expect("a run id");
+    let answer = built.resume(run_id).await.expect("resume finishes the run");
+    std::fs::write(&out, answer.as_str().expect("a text answer")).expect("write the answer");
+}
+
+const PANIC_DB: &str = "E2E_PANIC_DB";
+const PANIC_LOG: &str = "E2E_PANIC_LOG";
+const PANIC_OUT: &str = "E2E_PANIC_OUT";
+const PANIC_RUN: &str = "E2E_PANIC_RUN";
+const PANIC_BOOM: &str = "E2E_PANIC_BOOM";
+const PANIC_ABORT: &str = "E2E_PANIC_ABORT";
+
+/// Appends `line` to the log file named by `E2E_PANIC_LOG`, so the test
+/// can count which steps ran across both processes. Input: the line.
+fn log_step(line: &str) {
+    use std::io::Write;
+    let path = std::env::var(PANIC_LOG).expect("log path");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open the step log");
+    writeln!(file, "{line}").expect("log a step");
+}
+
+/// The step before the assertion: logs `before` and passes the input on.
+#[tool]
+fn open_step(input: String) -> String {
+    log_step("before");
+    format!("{}!", input.trim())
+}
+
+/// The step with the assertion. With `E2E_PANIC_BOOM` set its invariant
+/// fails, as a broken internal state would; otherwise it logs `checked`
+/// and passes the input on.
+#[tool]
+fn check_step(before: String) -> String {
+    let broken = std::env::var(PANIC_BOOM).is_ok();
+    log_step(if broken { "panicked" } else { "checked" });
+    assert!(!broken, "invariant broken inside step `check`");
+    before
+}
+
+/// The step after the assertion: wraps the input in brackets.
+#[tool]
+fn close_step(check: String) -> String {
+    log_step("after");
+    format!("[{check}]")
+}
+
+/// A tool-only graph saved to one SQLite file: `before`, then `check`
+/// (the assertion), then `after`. Input: the file. Output: the graph.
+fn asserting(db: &Path) -> Graph {
+    Graph::new("asserting")
+        .step("before", open_step)
+        .step("check", check_step)
+        .step("after", close_step)
+        .edge("before", "check")
+        .edge("check", "after")
+        .checkpoints(Storage::sqlite(db))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_that_panics_and_unwinds_resumes_from_its_checkpoint() {
+    let _row = row!(
+        "graph.panic_resume",
+        "durable::a_step_that_panics_and_unwinds_resumes_from_its_checkpoint",
+        Mode::Offline
+    );
+    panic_then_resume(&Spend::open().await, false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_that_panics_and_aborts_resumes_from_its_checkpoint() {
+    let _row = row!(
+        "graph.panic_resume",
+        "durable::a_step_that_panics_and_aborts_resumes_from_its_checkpoint",
+        Mode::Offline
+    );
+    panic_then_resume(&Spend::open().await, true);
+}
+
+/// Runs the asserting graph in a worker whose `check` step panics, then
+/// resumes it in a second worker and checks that the run finished from
+/// the checkpoint written before the panic. With `abort` the first
+/// worker's panic ends its process, as under `panic = "abort"`; without
+/// it the panic unwinds and the process lives on. Input: the spend and
+/// the panic mode. Output: none; panics on a broken resume.
+fn panic_then_resume(spend: &Spend, abort: bool) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = dir.path().join("panic.db");
+    let log = dir.path().join("steps");
+    let out = dir.path().join("out");
+    let mut first = child("durable::panic_worker", "panic-first", spend);
+    first
+        .env(PANIC_DB, &db)
+        .env(PANIC_LOG, &log)
+        .env(PANIC_OUT, &out)
+        .env(PANIC_BOOM, "1");
+    if abort {
+        first.env(PANIC_ABORT, "1");
+    }
+    let status = first.status().expect("run the first worker");
+    let run_id = std::fs::read_to_string(&out).unwrap_or_else(|e| {
+        panic!("the first worker saved no run id ({e}); it exited with {status}")
+    });
+    let ran = std::fs::read_to_string(&log).expect("the step log");
+    assert_eq!(
+        ran.lines().collect::<Vec<_>>(),
+        ["before", "panicked"],
+        "the first worker ran `before` and then panicked in `check`"
+    );
+    if abort {
+        assert!(
+            !status.success(),
+            "an aborting panic ends the process: {status}"
+        );
+    } else {
+        assert!(
+            status.success(),
+            "the worker outlived the unwinding panic: {status}"
+        );
+    }
+    std::fs::remove_file(&out).expect("clear the out file");
+    let status = child("durable::panic_worker", "panic-second", spend)
+        .env(PANIC_DB, &db)
+        .env(PANIC_LOG, &log)
+        .env(PANIC_OUT, &out)
+        .env(PANIC_RUN, run_id.trim())
+        .status()
+        .expect("run the second worker");
+    assert!(status.success(), "the second worker failed: {status}");
+    let answer = std::fs::read_to_string(&out).expect("the second worker wrote the answer");
+    assert_eq!(
+        answer, "[the sea!]",
+        "the resumed run finished from the saved checkpoint"
+    );
+    let ran = std::fs::read_to_string(&log).expect("the step log");
+    assert_eq!(
+        ran.lines().collect::<Vec<_>>(),
+        ["before", "panicked", "checked", "after"],
+        "resume reran only the step that panicked: `before` ran once across both processes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "worker process of the panic_resume rows"]
+async fn panic_worker() {
+    let first = is_role("panic-first");
+    if !first && !is_role("panic-second") {
+        return;
+    }
+    let db = PathBuf::from(std::env::var(PANIC_DB).expect("db path"));
+    let out = PathBuf::from(std::env::var(PANIC_OUT).expect("out path"));
+    let built = asserting(&db).build().await.expect("build");
+    if first {
+        if std::env::var(PANIC_ABORT).is_ok() {
+            std::panic::set_hook(Box::new(|_| std::process::abort()));
+        }
+        let run_id = built.start("the sea").await.expect("start");
+        std::fs::write(&out, run_id.to_string()).expect("save the run id");
+        let outcome = tokio::spawn(async move { built.resume(run_id).await }).await;
+        match outcome {
+            Err(join) => assert!(
+                join.is_panic(),
+                "the run task ended without a panic: {join}"
+            ),
+            Ok(Err(_)) => {}
+            Ok(Ok(answer)) => panic!("the run finished past a failed assertion: {answer:?}"),
+        }
+        return;
+    }
+    let run_id: RunId = std::env::var(PANIC_RUN)
         .expect("run id")
         .parse()
         .expect("a run id");

@@ -8,6 +8,11 @@ const WHAT: &str = "#[derive(JsonSchema)]";
 const DEFAULT_PATH: &str = "::troupekit::tools";
 const MAX_FIELDS: usize = 256;
 
+/// One validation rule of a field: the schema type it applies to, the
+/// keyword it sets and the value tokens, such as
+/// `("string", "minLength", 1)` from `length(min = 1)`.
+pub type Rule = (&'static str, &'static str, Vec<Tok>);
+
 /// One named field of a struct deriving `JsonSchema`: the serde name,
 /// doc text, the original type tokens, `default` from `#[serde(default)]`
 /// and the validation rules as `(type, key, value tokens)`.
@@ -17,7 +22,7 @@ pub struct Field {
     pub doc: String,
     pub ty: Vec<Tok>,
     pub default: bool,
-    pub rules: Vec<(&'static str, &'static str, Vec<Tok>)>,
+    pub rules: Vec<Rule>,
 }
 
 /// A struct deriving `JsonSchema`, checked: its ident span, doc text,
@@ -258,7 +263,7 @@ fn field(entry: &[Tok]) -> Result<Field, Error> {
 /// Reads one `length(min = .., max = ..)` or `range(min = .., max = ..)`
 /// entry into its rules: length sets string and array bounds, range
 /// number bounds. Refuses any other key or bound.
-fn rule(entry: &[Tok]) -> Result<Vec<(&'static str, &'static str, Vec<Tok>)>, Error> {
+fn rule(entry: &[Tok]) -> Result<Vec<Rule>, Error> {
     let [Tok::Ident(kind, _), Tok::Group(Delim::Paren, inner, _)] = entry else {
         return Err(unread(entry, "schema"));
     };

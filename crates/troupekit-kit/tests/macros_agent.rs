@@ -178,7 +178,10 @@ async fn macro_trace_keys_reach_builder() {
         .await
         .unwrap();
     assert_eq!(text, "Hello! You said: hi");
-    assert_eq!(header(&sink)["categories"], serde_json::json!(["agents", "models"]));
+    assert_eq!(
+        header(&sink)["categories"],
+        serde_json::json!(["agents", "models"])
+    );
     assert_eq!(header(&sink)["content"], false);
 
     let all = Arc::new(MemorySink::default());

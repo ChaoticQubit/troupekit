@@ -131,6 +131,17 @@ pub fn decode_body(protocol: Protocol, body: &Value) -> Result<Vec<Delta>, Provi
     }
 }
 
+/// The usage a whole reply `body` of `protocol` reports, read even when
+/// the body declares an error. Output: a usage delta, empty when the
+/// body reports none.
+pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
+    match protocol {
+        Protocol::Anthropic => anthropic::body_usage(body),
+        Protocol::OpenAi | Protocol::OpenAiCompatible => openai::body_usage(body),
+        Protocol::Gemini => gemini::body_usage(body),
+    }
+}
+
 /// The streaming decoder for one reply, chosen by protocol.
 /// Make a new one per reply; it keeps per-reply state such as which tool
 /// calls have started.

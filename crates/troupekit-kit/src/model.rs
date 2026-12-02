@@ -7,7 +7,6 @@ use troupekit_providers::{
     Catalog, CatalogError, MeteredModel, Model, Price, Transport, BUILTIN_CATALOG,
 };
 
-
 pub(crate) fn builtin_catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| match Catalog::load(BUILTIN_CATALOG) {

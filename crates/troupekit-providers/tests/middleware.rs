@@ -423,6 +423,37 @@ async fn retries_bill_every_failed_try() {
 }
 
 #[tokio::test]
+async fn plain_calls_return_the_replys_own_usage() {
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+}
+
+#[tokio::test]
+async fn split_keeps_every_nested_failed_try_apart_from_the_reply() {
+    let (plain, _) = retrying(billed(vec![Ok(reply())]), policy());
+    let (got, kept) = plain.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), Usage::default()));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let (outer, _) = retrying(Box::new(inner), policy());
+    let (got, kept) = outer.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), spent(5).usage));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let model = FallbackModel::new(billed(vec![Err(spent(2))]), vec![Box::new(inner)]);
+    let (got, kept) = model.stream_split(&req(), &mut |_: &Delta| {}).await.unwrap();
+    let mut want = spent(2).usage;
+    want += spent(5).usage;
+    assert_eq!((got, kept), (reply(), want));
+}
+
+#[tokio::test]
 async fn fallback_bills_every_failed_model() {
     let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
     let mut want = reply().usage;
@@ -475,4 +506,38 @@ fn a_meter_price_is_known_only_when_every_try_meters_at_one_price() {
     assert_eq!(split.meter_price(), None);
     let mixed = FallbackModel::new(Box::new(metered(other)), vec![fake("b", vec![]).0]);
     assert_eq!(mixed.meter_price(), None);
+}
+
+/// A request that allows `max_uses` hosted web searches.
+/// Output: the request.
+fn search_req(max_uses: u32) -> CompletionRequest {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses };
+    let mut req = req();
+    req.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    req
+}
+
+#[tokio::test]
+async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vendor() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
+    let model = MeteredModel::new(billed(script), price);
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 30 + 20_000, "tokens plus 2 searches");
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
 }

@@ -38,6 +38,13 @@ impl troupekit_host::JobQueue for NoQueue {
     ) -> Result<(), CoreError> {
         Ok(())
     }
+    async fn claim(
+        &self,
+        _run_id: RunId,
+        _lease_ms: i64,
+    ) -> Result<Option<(troupekit_host::Lease, Option<troupekit_host::JobState>)>, CoreError> {
+        Ok(None)
+    }
 }
 
 #[tokio::test]

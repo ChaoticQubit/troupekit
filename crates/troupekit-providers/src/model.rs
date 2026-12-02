@@ -83,11 +83,42 @@ pub trait Model: Send + Sync {
     ) -> Result<CompletionResponse, FailedCall> {
         self.stream(req, on_delta).await.map_err(FailedCall::from)
     }
+
+    /// Runs `complete_billed` but keeps apart `spent`, the usage of the
+    /// failed tries made before the reply, so a caller can return the
+    /// reply's own usage and still bill the sum. Output: the reply and
+    /// `spent`, or the failed call billed with every try. Default:
+    /// `complete_billed` with zero `spent`; a model that retries overrides
+    /// it, and a wrapper over a model that may retry forwards it.
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.complete_billed(req)
+            .await
+            .map(|reply| (reply, Usage::default()))
+    }
+
+    /// Runs `stream_billed` and keeps `spent` apart as `complete_split`
+    /// does. Default: `stream_billed` with zero `spent`.
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.stream_billed(req, on_delta)
+            .await
+            .map(|reply| (reply, Usage::default()))
+    }
 }
 
-/// A failed model call and the usage its provider reported before it
-/// failed, zero when none arrived. `cost_usd_micros` is set by whatever
-/// prices the call, as for a reply. Returned by the `*_billed` calls.
+/// A failed model call and the usage to bill for it: what its provider
+/// reported, zero when the provider never accepted the request. An
+/// `HttpModel` reply accepted and then cut off, unread or reporting no
+/// usage bills the request bound, `max_input_tokens` in and
+/// `max_tokens` out. A provider-declared error, such as an in-band
+/// overloaded event, keeps the usage the reply reported. `cost_usd_micros` is set by whatever prices the
+/// call, as for a reply. Returned by the `*_billed` calls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailedCall {
     pub error: ProviderError,
@@ -343,15 +374,36 @@ impl HttpModel {
         let request = self.prepare(req, false)?;
         let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
         stats.status = Some(reply.status);
-        let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await?;
+        let accepted = (200..300).contains(&reply.status);
+        let cut = |error: ProviderError| FailedCall {
+            error,
+            usage: cut_off(req, Usage::default()),
+        };
+        let body = match read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await {
+            Ok(body) => body,
+            Err(error) if accepted => return Err(cut(error)),
+            Err(error) => return Err(error.into()),
+        };
         stats.reply_bytes = body.len();
-        if !(200..300).contains(&reply.status) {
+        if !accepted {
             return Err(self.status_error(reply.status, &reply.headers, &body).into());
         }
         let value: Value = serde_json::from_slice(&body)
-            .map_err(|e| decode_error(format!("reply is not JSON: {e}")))?;
-        let deltas = wire::decode_body(self.endpoint.protocol, &value)?;
-        let usage = reported(&deltas);
+            .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
+        let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
+            if declared(&error) {
+                let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
+                FailedCall { error, usage }
+            } else {
+                cut(error)
+            }
+        })?;
+        let stopped = deltas.iter().any(|d| matches!(d, Delta::Stop { .. }));
+        let usage = if stopped {
+            whole(req, reported(&deltas))
+        } else {
+            cut_off(req, reported(&deltas))
+        };
         let mut fold = Fold::new();
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
         folded
@@ -378,22 +430,90 @@ impl HttpModel {
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
         let mut fold = Fold::new();
-        let read: Result<(), ProviderError> = async {
+        let read: Result<(), StreamError> = async {
             let mut received = 0usize;
-            while let Some(chunk) = reply.body.chunk().await? {
+            while let Some(chunk) = reply.body.chunk().await.map_err(StreamError::local)? {
                 received += chunk.len();
                 stats.reply_bytes = received;
                 if received > MAX_REPLY_BYTES {
-                    return Err(decode_error("reply stream is too large"));
+                    return Err(StreamError::local(decode_error("reply stream is too large")));
                 }
-                apply(parser.push(&chunk)?, &mut decoder, &mut fold, on_delta)?;
+                let events = parser.push(&chunk).map_err(StreamError::local)?;
+                apply(events, &mut decoder, &mut fold, on_delta)?;
             }
-            apply(parser.finish()?, &mut decoder, &mut fold, on_delta)
+            let events = parser.finish().map_err(StreamError::local)?;
+            apply(events, &mut decoder, &mut fold, on_delta)
         }
         .await;
-        let usage = fold.usage();
-        read.and_then(|()| fold.finish())
+        let usage = match &read {
+            Ok(()) if fold.stopped() => whole(req, fold.usage()),
+            Err(StreamError { declared: true, .. }) => fold.usage(),
+            _ => cut_off(req, fold.usage()),
+        };
+        read.map_err(|e| e.error)
+            .and_then(|()| fold.finish())
             .map_err(|error| FailedCall { error, usage })
+    }
+}
+
+/// An error that ended an accepted stream. `declared` is true only for an
+/// error the provider declared in the reply, decoded by `Decoder::sse`;
+/// a transport, chunk, SSE parser or fold error is local and bills the
+/// cut-off bound.
+struct StreamError {
+    error: ProviderError,
+    declared: bool,
+}
+
+impl StreamError {
+    /// Wraps an error that did not come from the provider's reply.
+    /// Input: the error. Output: a local stream error.
+    fn local(error: impl Into<ProviderError>) -> StreamError {
+        StreamError {
+            error: error.into(),
+            declared: false,
+        }
+    }
+}
+
+/// Reports whether `error`, decoded from the provider's reply by
+/// `wire::decode_body` or `Decoder::sse`, is one the provider declared,
+/// such as an overloaded or rate-limit error event. Call it only on
+/// errors of that origin: the same kinds from a transport or a parser
+/// are local. A declared error keeps the usage the reply reported.
+/// Output: true for a declared error.
+fn declared(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited
+            | ProviderErrorKind::Auth
+            | ProviderErrorKind::BadRequest
+            | ProviderErrorKind::Server
+    )
+}
+
+/// The usage to bill for an accepted reply that was cut off before it
+/// ended: `reported` with its input raised to `max_input_tokens` and its
+/// output to `max_tokens`, since the provider counts what it generated,
+/// not what arrived. The reported cache reads and writes are kept, so a
+/// cold write is still billed at its write rate. Output: the usage.
+fn cut_off(req: &CompletionRequest, reported: Usage) -> Usage {
+    Usage {
+        input_tokens: reported.input_tokens.max(req.max_input_tokens()),
+        output_tokens: reported.output_tokens.max(u64::from(req.max_tokens)),
+        cost_usd_micros: 0,
+        ..reported
+    }
+}
+
+/// The usage to bill for a reply that arrived whole but failed to fold:
+/// what it `reported`, or `cut_off` when it reported none.
+/// Output: the usage.
+fn whole(req: &CompletionRequest, reported: Usage) -> Usage {
+    if reported == Usage::default() {
+        cut_off(req, reported)
+    } else {
+        reported
     }
 }
 
@@ -413,10 +533,14 @@ fn apply(
     decoder: &mut Decoder,
     fold: &mut Fold,
     on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-) -> Result<(), ProviderError> {
+) -> Result<(), StreamError> {
     for event in &events {
-        for delta in decoder.sse(event)? {
-            fold.push(&delta)?;
+        let deltas = decoder.sse(event).map_err(|error| StreamError {
+            declared: declared(&error),
+            error,
+        })?;
+        for delta in deltas {
+            fold.push(&delta).map_err(StreamError::local)?;
             on_delta(&delta);
         }
     }

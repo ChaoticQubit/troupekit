@@ -66,6 +66,7 @@ fn derived_schemas_match_schemars_1_2_3() {
         Every::json_schema(),
         json!({
             "type": "object",
+            "description": "Every field type the 0.4 tests derived with schemars.",
             "properties": {
                 "count": int64,
                 "small": {"type": "integer", "format": "uint8", "minimum": 0, "maximum": 255},

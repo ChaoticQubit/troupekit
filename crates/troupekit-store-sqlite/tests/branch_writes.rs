@@ -1,6 +1,8 @@
 use serde_json::json;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -9,6 +11,7 @@ use troupekit_store_sqlite::SqliteStore;
 
 const CHILD_DB: &str = "TROUPEKIT_BRANCH_WRITE_CHILD_DB";
 const CHILD_RUN: &str = "TROUPEKIT_BRANCH_WRITE_CHILD_RUN";
+#[cfg(unix)]
 const DEADLINE: Duration = Duration::from_secs(60);
 
 struct Temp {
@@ -174,8 +177,10 @@ async fn fork_links_survive_reopen() {
     assert_eq!(rows(&t.path, "SELECT COUNT(*) FROM run_fork"), 3);
 }
 
+#[cfg(unix)]
 struct Worker(Child);
 
+#[cfg(unix)]
 impl Drop for Worker {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {

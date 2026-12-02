@@ -1084,6 +1084,38 @@ async fn a_failed_call_that_reported_usage_is_billed() {
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
 }
 
+#[tokio::test]
+async fn a_failed_call_is_billed_every_search_it_allowed() {
+    let searching = Price {
+        search_usd_micros: 10_000,
+        ..PRICE
+    };
+    let s = setup(vec![], searching);
+    let io = s.io.with_model(
+        "fake/m",
+        Arc::new(FailsBilled(AtomicUsize::new(0))),
+        searching,
+    );
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:cut".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['web_search']"), ask(), limits, &io)
+        .await
+        .unwrap();
+    assert!(matches!(run.step(&io).await, StepOutcome::Retry { .. }));
+    let want = searching.cost_usd_micros(&usage(10, 5)) + 2 * searching.search_usd_micros;
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        want,
+        "a failed call that reached the provider dropped the search fees it may have run"
+    );
+    assert_eq!(s.ledger.usage("goal:cut").cost_usd_micros, want);
+}
+
 /// Fails its first try after reporting `tokens`, then answers with the
 /// same `tokens`, as a provider cut mid-reply and then retried does.
 struct FailsOnceThenAnswers {
@@ -1293,6 +1325,21 @@ async fn unknown_tool_or_eval_fails_at_new() {
             "{extra}: {err}"
         );
     }
+    let unchecked = Persona {
+        output: Some(serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "string", "pattern": "^a"}}
+        })),
+        ..persona("")
+    };
+    let err = AgentRun::new(&unchecked, ask(), Limits::default(), &s.io)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, AgentError::Setup(ref m) if m.contains("output schema") && m.contains("pattern")),
+        "{err}"
+    );
     let unloaded = Persona {
         instructions: String::new(),
         ..persona("")
@@ -1992,4 +2039,214 @@ async fn a_call_limit_covers_every_resend_of_one_call() {
         step_to_end(&mut run, &io).await,
         StepOutcome::Done(json!("hi"))
     );
+}
+
+/// A ledger that keeps holds and fails the `fail_at`-th `record` call
+/// (1-based) once, so a test can fail recording after one key was
+/// already charged.
+#[derive(Default)]
+struct FlakyLedger {
+    totals: Mutex<std::collections::HashMap<String, u64>>,
+    holds: Mutex<std::collections::HashMap<u64, u64>>,
+    records: AtomicUsize,
+    fail_at: usize,
+}
+
+impl FlakyLedger {
+    fn total(&self, key: &str) -> u64 {
+        self.totals.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    fn holds(&self) -> usize {
+        self.holds.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl UsageLedger for FlakyLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.total(key))
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        let call = self.records.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.fail_at {
+            return Err(troupekit_core::error::CoreError::Store(
+                "ledger busy".into(),
+            ));
+        }
+        *self.totals.lock().unwrap().entry(key.into()).or_default() += usage.cost_usd_micros;
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        _caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let mut holds = self.holds.lock().unwrap();
+        let id = holds.len() as u64 + 1;
+        holds.insert(id, amount);
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.holds.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_record_keeps_the_hold_and_the_cost_until_recorded() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(FlakyLedger {
+        fail_at: 2,
+        ..FlakyLedger::default()
+    });
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:9".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        user: Some(PeriodLimit {
+            key: "u9".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(
+        ledger.total("goal:9"),
+        cost,
+        "the first key took the charge"
+    );
+    assert_eq!(ledger.total("u9"), 0, "the second key's record failed");
+    assert_eq!(
+        ledger.holds(),
+        1,
+        "the hold stays while the cost is unrecorded"
+    );
+    let saved = run.checkpoint();
+    assert_eq!(saved.state["unrecorded"], json!([["u9", run.usage()]]));
+    assert!(AgentRun::from_checkpoint(&saved).is_ok());
+    let out = step_to_end(&mut run, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(s.model.seen().len(), 1, "the paid call is not repeated");
+    assert_eq!(ledger.total("goal:9"), cost, "no key is charged twice");
+    assert_eq!(ledger.total("u9"), cost);
+    assert_eq!(ledger.holds(), 0, "the hold ends once the cost is recorded");
+}
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+pub(crate) struct DownLedger {
+    pub(crate) inner: troupekit_agent::InMemoryLedger,
+    pub(crate) down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl UsageLedger for DownLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// Every step that only retries the ledger record advances the run's
+/// step, so a host saving after each step never saves one step twice.
+#[tokio::test]
+async fn a_step_that_only_retries_the_record_saves_as_the_next_step() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:7".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let mut last = run.checkpoint().step;
+    for _ in 0..3 {
+        let out = run.step(&s.io).await;
+        assert!(!matches!(out, StepOutcome::Done(_)), "{out:?}");
+        let step = run.checkpoint().step;
+        assert_eq!(step, last + 1, "each step saves as the next step: {out:?}");
+        last = step;
+    }
+    assert!(run.owes());
+    ledger.down.store(false, Ordering::SeqCst);
+    for turn in 0.. {
+        assert!(turn < 10, "the run ends within ten steps");
+        let out = run.step(&s.io).await;
+        let step = run.checkpoint().step;
+        assert_eq!(step, last + 1, "each step saves as the next step: {out:?}");
+        last = step;
+        if out != StepOutcome::Continue {
+            assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+            break;
+        }
+    }
+    assert!(!run.owes());
+    assert!(ledger.period_total("goal:7").await.unwrap() > 0);
+}
+
+/// A fork of a run that owes spend never owes it too: the parent records
+/// the cost once, and the fork's settle records nothing.
+#[tokio::test]
+async fn a_fork_never_owes_its_parents_unrecorded_spend() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:8".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let _ = run.step(&s.io).await;
+    assert!(run.owes(), "the model call's cost is owed");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    let mut child = run.fork();
+    assert!(!child.owes(), "the fork does not owe the parent's spend");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap().fork();
+    assert!(!restored.owes(), "a fork of the saved run does not owe it either");
+    ledger.down.store(false, Ordering::SeqCst);
+    run.settle_owed(&s.io).await.unwrap();
+    child.settle_owed(&s.io).await.unwrap();
+    restored.settle_owed(&s.io).await.unwrap();
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("goal:8").await.unwrap(), cost, "charged once");
 }

@@ -281,6 +281,14 @@ struct MadeChild {
 fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
     RunId::derived(parent, &format!("{node}:child:{nth}"))
 }
+
+/// Returns the run id of the agent run that run `parent` makes at agent
+/// node `node` in step `step` with agent count `nth`. A restore makes the
+/// same id again, so a kept write of that agent still matches it, and a
+/// step that `restore_dropping_kept` moves on makes a new one.
+fn agent_id(parent: RunId, node: &str, step: u64, nth: u64) -> RunId {
+    RunId::derived(parent, &format!("{node}:agent:{step}:{nth}"))
+}
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
 
@@ -446,6 +454,8 @@ pub struct GraphRun {
     recovered: Vec<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     children: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    agents: u64,
     #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
@@ -462,6 +472,16 @@ pub struct GraphRun {
     gone: Vec<RunId>,
     #[serde(skip)]
     made: Vec<RunId>,
+    #[serde(default, skip_serializing_if = "no_tries")]
+    owed_tries: u32,
+    #[serde(default, skip_serializing_if = "no_tries")]
+    gotos: u32,
+}
+
+/// Whether a count is zero, such as owed settle tries or goto moves, so
+/// a checkpoint without them keeps the 0.4.0 shape. Input: the count.
+fn no_tries(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Per-node tool registries of agent nodes with delegates, by node id.
@@ -537,6 +557,8 @@ impl GraphRun {
             status: GraphStatus::Queued,
             usage: Usage::default(),
             retries: 0,
+            owed_tries: 0,
+            gotos: 0,
             seq: 0,
             steps: 0,
             time_limit_ms: None,
@@ -557,6 +579,7 @@ impl GraphRun {
             parent: None,
             recovered: Vec::new(),
             children: 0,
+            agents: 0,
         })
     }
 
@@ -841,6 +864,22 @@ impl GraphRun {
         })
     }
 
+    /// Returns how many tries in a row to record an owed cost have failed
+    /// since the run finished; 0 once nothing is owed. A host backs off
+    /// on it. Saved in the checkpoint.
+    pub fn owed_tries(&self) -> u32 {
+        self.owed_tries
+    }
+
+    /// Returns true while an agent node holds a call cost the ledger has
+    /// not taken: the next `step` records it first, even on a failed run,
+    /// so a host keeps the job queued until it does.
+    pub fn owes(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|b| matches!(&b.at, At::Agent { run, .. } if run.owes()))
+    }
+
     /// Returns the step number: how many durable changes the run has had.
     /// It is the step of the next checkpoint.
     /// Starts at 0.
@@ -871,6 +910,7 @@ impl GraphRun {
         self.unread_kept = false;
         self.gone.clear();
         self.made.clear();
+        self.owed_tries = 0;
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
@@ -1212,9 +1252,11 @@ impl GraphRun {
     /// Tightens the graph limits with `limits`, each layer the stricter of
     /// the two (`Limits::stricter`), and every agent branch's and subflow
     /// child's limits with its share of them, so a host that lowered limits
-    /// binds older runs. Input: the limits. Output: none.
+    /// binds older runs; delegate members get the new limits from the next
+    /// step. Input: the limits. Output: none.
     pub fn tighten(&mut self, limits: &Limits) {
         self.limits = self.limits.clone().stricter(limits);
+        self.registries.0.clear();
         let spent = self.usage().cost_usd_micros;
         let base = self.limits.clone();
         for b in &mut self.branches {
@@ -1234,12 +1276,14 @@ impl GraphRun {
 
     /// Replaces the graph limits with `limits` and resumes every branch
     /// paused on its budget with the new remaining run budget, then queues
-    /// the run. Returns `Resume` when the run is finished.
+    /// the run; delegate members get the new limits from the next step.
+    /// Returns `Resume` when the run is finished.
     pub fn raise_budget(&mut self, limits: Limits) -> Result<(), GraphError> {
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
             return Err(GraphError::Resume("the run is finished".into()));
         }
         self.limits = limits;
+        self.registries.0.clear();
         if self.even() {
             self.top_up(true).map_err(GraphError::Resume)?;
             self.queue();
@@ -1540,6 +1584,7 @@ impl GraphRun {
         let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
+                run.keep_dropped_usage(&m.done);
                 m.done.into_keys().map(|slot| slot.node).collect()
             }
             None => Vec::new(),
@@ -1553,6 +1598,34 @@ impl GraphRun {
         run.status = GraphStatus::Queued;
         assert!(run.kept_writes_from() > next, "no dropped write is read again");
         Ok((run, dropped))
+    }
+
+    /// Adds to the run total what each kept result in `done` spent, before
+    /// `restore_dropping_kept` drops it, so the run cap still counts a
+    /// branch that pays again. A tool result, or a run no live branch
+    /// holds, counts whole; a branch's own agent or child run counts only
+    /// the part past the usage the live branch already carries.
+    fn keep_dropped_usage(&mut self, done: &BTreeMap<Slot, Finished>) {
+        let before = self.usage();
+        let live = slots(&self.branches);
+        for (slot, finished) in done {
+            let at = live.iter().position(|s| s == slot).map(|i| &self.branches[i].at);
+            let spent = match (finished, at) {
+                (Finished::Tool { usage, .. }, _) => *usage,
+                (Finished::Agent { run: kept, .. }, Some(At::Agent { run: current, .. }))
+                    if kept.run_id() == current.run_id() =>
+                {
+                    usage_past(kept.usage(), current.usage())
+                }
+                (Finished::Agent { run, .. }, _) => run.usage(),
+                (Finished::Flow { run: kept, .. }, Some(At::Flow { run: current })) if kept.run_id == current.run_id => {
+                    usage_past(kept.usage(), current.usage())
+                }
+                (Finished::Flow { run, .. }, _) => run.usage(),
+            };
+            self.usage += spent;
+        }
+        check_kept_usage(&before, &self.usage());
     }
 
     /// Takes the kept results the next step of each child run this run
@@ -1573,6 +1646,7 @@ impl GraphRun {
             if let Some(m) = child.marks.take() {
                 let next = child.steps + 1;
                 assert_eq!(m.step, next, "a child's marks are for its next step");
+                child.keep_dropped_usage(&m.done);
                 dropped.extend(m.done.into_keys().map(|slot| slot.node));
                 let makes_children = child
                     .workflow
@@ -1630,6 +1704,10 @@ impl GraphRun {
         io: &dyn GraphIo,
         store: Option<&dyn CheckpointStore>,
     ) -> Result<GraphOutcome, GraphError> {
+        let finished = !matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
+        if finished && self.settle_owed(io).await {
+            self.steps += 1;
+        }
         match &self.status {
             GraphStatus::Done => return Ok(GraphOutcome::Done(self.state.clone())),
             GraphStatus::Failed { error } => return Ok(GraphOutcome::Failed(error.clone())),
@@ -1742,6 +1820,29 @@ impl GraphRun {
         }
     }
 
+    /// Records what the agent nodes of a finished run still owe, so a
+    /// resumed run that failed or waits charges every call it made.
+    /// Output: true when a node owed a cost, so the caller saves the run
+    /// even when only some keys took it; a ledger that still fails keeps
+    /// the rest owed for the next resume.
+    async fn settle_owed(&mut self, io: &dyn GraphIo) -> bool {
+        let mut tried = false;
+        for branch in &mut self.branches {
+            if let At::Agent { run, .. } = &mut branch.at {
+                if run.owes() {
+                    let _still_owed = run.settle_owed(io.agent()).await;
+                    tried = true;
+                }
+            }
+        }
+        self.owed_tries = if self.owes() {
+            self.owed_tries.saturating_add(1)
+        } else {
+            0
+        };
+        tried
+    }
+
     fn queue(&mut self) {
         self.carry_recovered();
         self.steps += 1;
@@ -1830,11 +1931,18 @@ impl GraphRun {
         Ok(self.apply(io, results).await)
     }
 
+    /// Matches each kept write of the step to its live branch and checks it
+    /// fits that branch. A kept agent or child run takes the branch's
+    /// current limits where they are stricter, so a load-time `tighten`
+    /// never refuses it and it never runs on looser limits than the
+    /// branch. A write with no live branch is traced as
+    /// `graph.kept_dropped` and refused, as its row would conflict with the
+    /// branch that reruns. Output: the kept results by branch index.
     fn check_marks(&self, done: BTreeMap<Slot, Finished>) -> Result<BTreeMap<usize, Finished>, GraphError> {
         let mut out = BTreeMap::new();
         let workers = self.workers();
         let live = slots(&self.branches);
-        for (slot, finished) in done {
+        for (slot, mut finished) in done {
             let node = slot.node.clone();
             let bad = |m: String| GraphError::Checkpoint(format!("kept write for `{node}` at step {}: {m}", self.steps));
             if self.workflow.node(&node).is_none() {
@@ -1849,13 +1957,13 @@ impl GraphRun {
                     nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
                     mapped = slot.item.is_some(),
                 );
-                continue;
+                return Err(bad("it matches no branch of this step; restore_dropping_kept drops it".into()));
             };
             let b = &self.branches[i];
             if !workers[i] {
                 return Err(bad(format!("the branch at `{node}` has no work this step")));
             }
-            match (&finished, &b.at) {
+            match (&mut finished, &b.at) {
                 (Finished::Tool { .. }, At::Enter) => {}
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
@@ -1864,10 +1972,19 @@ impl GraphRun {
                     let same = k.run_id == c.run_id
                         && k.step >= c.step
                         && k.state["spec"] == c.state["spec"]
-                        && matches!((caps(&k), caps(&c)), (Some(kl), Some(cl)) if limits_within(&kl, &cl));
+                        && caps(&k).is_some()
+                        && caps(&c).is_some();
                     if !same {
-                        return Err(bad("it is not this branch's agent run (run id, step or persona differ, or its limits exceed the branch's)".into()));
+                        return Err(bad(
+                            "it is not this branch's agent run (run id, step or persona differ)"
+                                .into(),
+                        ));
                     }
+                    kept.tighten(current.limits());
+                    assert!(
+                        limits_within(kept.limits(), current.limits()),
+                        "a tightened kept run is within the branch"
+                    );
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
                     if kept.run_id == current.run_id && (kept.workflow != current.workflow || kept.flow != current.flow) {
@@ -1877,11 +1994,18 @@ impl GraphRun {
                         && kept.run_id == current.run_id
                         && kept.steps >= current.steps
                         && kept.workflow == current.workflow
-                        && kept.flow == current.flow
-                        && limits_within(&kept.limits, &current.limits);
+                        && kept.flow == current.flow;
                     if !same {
-                        return Err(bad("it is not this branch's child run (run id, step or flow differ, or its limits exceed the branch's)".into()));
+                        return Err(bad(
+                            "it is not this branch's child run (run id, step or flow differ)"
+                                .into(),
+                        ));
                     }
+                    kept.tighten(&current.limits);
+                    assert!(
+                        limits_within(&kept.limits, &current.limits),
+                        "a tightened kept child is within the branch"
+                    );
                 }
                 _ => return Err(bad(format!("its kind does not fit the work at `{node}`"))),
             }
@@ -1974,6 +2098,9 @@ impl GraphRun {
                         return GraphOutcome::Failed(e);
                     }
                     if let Some(t) = target {
+                        if let Err(e) = self.count_goto(&t) {
+                            return self.fail_after(reduced, format!("node `{}`: {e}", node.id));
+                        }
                         graph_edge(&node.id, &t, None);
                         self.branches[i] = Branch::enter(&t);
                     }
@@ -2076,6 +2203,21 @@ impl GraphRun {
 
     fn flow_kind(&self, id: &str) -> Option<&FlowKind> {
         self.flow.as_ref()?.kind(id)
+    }
+
+    /// Counts a goto move to node `target`; a move to an end node is not
+    /// one. Fails once the moves pass the flow's `max_gotos`, such as a
+    /// handoff's `max_handoffs`. Output: nothing, or the cap reached.
+    fn count_goto(&mut self, target: &str) -> Result<(), String> {
+        let ends = matches!(self.workflow.node(target).map(|n| &n.kind), Some(NodeKind::End));
+        if ends {
+            return Ok(());
+        }
+        self.gotos = self.gotos.saturating_add(1);
+        match self.flow.as_ref().and_then(|f| f.max_gotos()) {
+            Some(max) if self.gotos > max => Err(format!("max_gotos {max} reached")),
+            _ => Ok(()),
+        }
     }
 
     fn goto(&self, id: &str) -> Option<&[String]> {
@@ -2381,7 +2523,7 @@ impl GraphRun {
             let fail = |m: String| format!("node `{id}`: {m}");
             let p = io.persona(persona).await.map_err(|e| fail(e.to_string()))?;
             let delegates = node_delegates(self.flow.as_deref(), &id).to_vec();
-            let (reg, _) = node_registry(io, &delegates, &p.tools).await.map_err(fail)?;
+            let (reg, _) = node_registry(io, &delegates, &p.tools, &self.limits).await.map_err(fail)?;
             self.registries.0.insert(id, Arc::new(reg));
         }
         Ok(())
@@ -2410,6 +2552,8 @@ impl GraphRun {
         let ledger = LedgerId::of(io.agent().ledger());
         let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
         let ledger_keys = &ledger_keys;
+        let periods = (self.limits.scope.clone(), self.limits.user.clone());
+        let periods = &periods;
         let merged = (!self.scratch.is_empty()).then(|| {
             let mut m = self.state.clone();
             m.extend(self.scratch.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -2468,9 +2612,11 @@ impl GraphRun {
                             let key = b.call.unwrap_or(CallKey { step, index: i });
                             let ctx = ToolContext::for_call(run_id, key.step, key.index)
                                 .with_max_usd_micros(tool_cap)
-                                .with_ledger(ledger, ledger_keys.clone());
+                                .with_ledger(ledger, ledger_keys.clone())
+                                .with_periods(periods.0.clone(), periods.1.clone());
                             let span = graph_step_span(&node.id, "tool", step);
-                            let call = call_tool(io, em, wf, node, tool, state, b.item.as_deref(), ctx);
+                            let target = ToolNode { node, tool, item: b.item.as_deref() };
+                            let call = call_tool(io, em, wf, target, state, ctx);
                             let (result, spent) = span.instrument(call).await;
                             let finished = result.as_ref().ok().filter(|_| keep).map(|output| Finished::Tool {
                                 output: output.clone(),
@@ -2775,7 +2921,7 @@ impl GraphRun {
                         let tools = if delegates.is_empty() {
                             None
                         } else {
-                            let (reg, names) = node_registry(io, &delegates, &p.tools).await.map_err(fail)?;
+                            let (reg, names) = node_registry(io, &delegates, &p.tools, &self.limits).await.map_err(fail)?;
                             p.tools.extend(names);
                             let reg = Arc::new(reg);
                             self.registries.0.insert(node.id.clone(), reg.clone());
@@ -2806,7 +2952,17 @@ impl GraphRun {
                                 AgentRun::new(&p, input, limits, &tio).await
                             }
                         }
-                        .map_err(|e| fail(e.to_string()))?;
+                        .map_err(|e| fail(e.to_string()))?
+                        .with_run_id(agent_id(
+                            self.run_id,
+                            &node.id,
+                            self.steps,
+                            self.agents,
+                        ));
+                        self.agents = self
+                            .agents
+                            .checked_add(1)
+                            .ok_or_else(|| fail("the run made too many agent runs".into()))?;
                         if let Some(spec) = io.persona_trace(persona).await {
                             run.set_trace(spec);
                         }
@@ -2930,15 +3086,23 @@ fn node_delegates<'f>(flow: Option<&'f Flow>, id: &str) -> &'f [String] {
     }
 }
 
+/// Builds the tool registry of an agent node with `delegates`: its
+/// persona tools plus the delegation tools. Members run under the graph's
+/// call, scope and user `limits`; their run cap is the caller's share,
+/// set per call. Output: the registry and the delegation tool names.
 async fn node_registry(
     io: &dyn GraphIo,
     delegates: &[String],
     persona_tools: &[String],
+    limits: &Limits,
 ) -> Result<(ToolRegistry, Vec<String>), String> {
     let shared = io
         .agent_arc()
         .ok_or("delegates need a GraphIo that shares its AgentIo (agent_arc)")?;
-    let mut settings = DelegateSettings::default();
+    let mut settings = DelegateSettings::default().with_limits(Limits {
+        run: None,
+        ..limits.clone()
+    });
     if let Some(store) = io.checkpoints() {
         settings = settings.with_store(store);
     }
@@ -3265,6 +3429,22 @@ fn check_seq_range(first: u64, last: u64) {
     assert!(last - first < SEQ_STRIDE, "one attempt of a step stays inside its seq range");
 }
 
+/// Returns what `kept` spent past `counted`, field by field, never below
+/// zero: the part of a kept run's usage its live branch does not carry yet.
+fn usage_past(kept: Usage, counted: Usage) -> Usage {
+    Usage {
+        input_tokens: kept.input_tokens.saturating_sub(counted.input_tokens),
+        output_tokens: kept.output_tokens.saturating_sub(counted.output_tokens),
+        cost_usd_micros: kept.cost_usd_micros.saturating_sub(counted.cost_usd_micros),
+        cache_read_tokens: kept.cache_read_tokens.saturating_sub(counted.cache_read_tokens),
+        cache_write_tokens: kept.cache_write_tokens.saturating_sub(counted.cache_write_tokens),
+        local_cache_hits: kept.local_cache_hits.saturating_sub(counted.local_cache_hits),
+        cache_write_1h_tokens: kept
+            .cache_write_1h_tokens
+            .saturating_sub(counted.cache_write_1h_tokens),
+    }
+}
+
 fn check_kept_usage(before: &Usage, after: &Usage) {
     assert!(
         after.cost_usd_micros >= before.cost_usd_micros && after.input_tokens >= before.input_tokens,
@@ -3331,7 +3511,16 @@ fn agent_input(prompt: Option<&str>, data: Map<String, Value>) -> Message {
     Message::text(Role::User, parts.join("\n\n"))
 }
 
-/// Calls tool node `node`'s `tool` on its reads with `ctx`, capped at the
+/// The tool node a branch calls: the node, the tool it names and the map
+/// item the branch runs for, if any. Built per call by `step`.
+#[derive(Clone, Copy)]
+struct ToolNode<'a> {
+    node: &'a Node,
+    tool: &'a str,
+    item: Option<&'a Item>,
+}
+
+/// Calls `target`'s tool on its node's reads with `ctx`, capped at the
 /// branch's part of the run budget, and records the spend it reports under
 /// each of `ctx.ledger_keys` it did not record. Returns the output or the
 /// failure, and the spend, which the run charges.
@@ -3339,12 +3528,11 @@ async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
     workflow: &Workflow,
-    node: &Node,
-    tool: &str,
+    target: ToolNode<'_>,
     state: &Map<String, Value>,
-    item: Option<&Item>,
     ctx: ToolContext,
 ) -> (Result<Value, ToolFailure>, Usage) {
+    let ToolNode { node, tool, item } = target;
     let args = match reads(workflow, state, &node.reads, item) {
         Ok(args) => args,
         Err(message) => {

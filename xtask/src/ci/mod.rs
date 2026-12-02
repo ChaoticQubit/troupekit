@@ -9,6 +9,8 @@ pub mod build_aar;
 pub mod build_wheel;
 pub mod build_xcframework;
 pub mod changed_crates;
+pub mod check_asserts;
+pub mod code_changed;
 pub mod check_boundary;
 pub mod check_commits;
 pub mod check_dev_deps;
@@ -17,6 +19,9 @@ pub mod e2e_ledger;
 pub mod fetch_llama;
 pub mod fetch_test_model;
 pub mod kiri;
+pub mod record;
+pub mod record_device;
+pub mod recordings_index;
 pub mod no_warnings;
 pub mod release_push;
 pub mod release_update;
@@ -25,6 +30,8 @@ pub mod size_report;
 
 pub const USAGE: &str = "repository and CI commands:
   changed-crates [base]             -p flags for crates changed since base
+  check-asserts                     no debug_assert in library code
+  code-changed <base>               true unless only docs changed since base
   check-boundary                    no reference to the host app
   check-commits <base> <head>       Conventional Commits, no tool credit
   check-dev-deps [dir]              no versioned path dev-deps
@@ -37,6 +44,10 @@ pub const USAGE: &str = "repository and CI commands:
   run-examples [--check]            runs every example in the table
   e2e-ledger                        e2e spend ledger total (feature ledger)
   kiri <command> [args...]          runs a command in the test container
+  record <out> <name> -- <cmd...>   one test in a terminal recording
+  record-each <out> cargo|pytest -- <args...>   each test in its own recording
+  record-device <out> ios <udid>|android <adb> <test...>   each device test on screen video
+  recordings-index <claims> <videos> <out.json> <results...>   video to test to claim index
   build-aar [--check] [--emulator]  Android AAR
   build-xcframework [--check]       Swift XCFramework
   build-wheel [out dir]             Python abi3 wheel
@@ -47,6 +58,8 @@ pub const USAGE: &str = "repository and CI commands:
 pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
     let result = match cmd {
         "changed-crates" => changed_crates::main(args),
+        "check-asserts" => check_asserts::main(args),
+        "code-changed" => code_changed::main(args),
         "check-boundary" => check_boundary::main(args),
         "check-commits" => check_commits::main(args),
         "check-dev-deps" => check_dev_deps::main(args),
@@ -59,6 +72,11 @@ pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
         "run-examples" => run_examples::main(args),
         "e2e-ledger" => e2e_ledger::main(args),
         "kiri" => kiri::main(args),
+        "record" => record::main(args),
+        "record-each" => record::each(args),
+        "record-device" => record_device::main(args),
+        "exit-code" => record::exit_code(args),
+        "recordings-index" => recordings_index::main(args),
         "build-aar" => build_aar::main(args),
         "build-xcframework" => build_xcframework::main(args),
         "build-wheel" => build_wheel::main(args),

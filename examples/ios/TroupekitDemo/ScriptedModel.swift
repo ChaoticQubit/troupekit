@@ -4,11 +4,11 @@ import Troupekit
 
 /// Debug-only stand-in for a real model, used by the UI tests through `TROUPEKIT_SCRIPTED=1`.
 /// Turn one asks for `search_knowledge`; once a tool result is in the request it holds for
-/// `holdSeconds`, then streams a fixed answer in timed deltas. It keeps no per-run state, so a
-/// resumed run gets the same reply. Input: the host request. Output: a tool call or the streamed answer.
+/// `holdSeconds`, then streams a fixed answer in deltas `deltaGapSeconds` apart. It keeps no per-run
+/// state, so a resumed run gets the same reply. Input: the host request. Output: a tool call or the streamed answer.
 final class ScriptedModel: HostModel, @unchecked Sendable {
     let holdSeconds: TimeInterval
-    static let deltaGapSeconds: TimeInterval = 0.8
+    let deltaGapSeconds: TimeInterval
     static let answerDeltas = [
         "Open Settings, ",
         "tap Account, ",
@@ -18,9 +18,12 @@ final class ScriptedModel: HostModel, @unchecked Sendable {
     ]
     static let toolCall = #"[{"name":"search_knowledge","arguments":{"query":"reset password","limit":3}}]"#
 
-    /// Creates the model. Input: the hold before the answer, in seconds, bounded by `LaunchSettings`. Output: the model.
-    init(holdSeconds: TimeInterval) {
+    /// Creates the model. Input: the hold before the answer and the pause between deltas, in seconds,
+    /// both bounded by `LaunchSettings`. Output: the model.
+    init(holdSeconds: TimeInterval, deltaGapSeconds: TimeInterval) {
+        assert(holdSeconds >= 0 && deltaGapSeconds >= 0)
         self.holdSeconds = holdSeconds
+        self.deltaGapSeconds = deltaGapSeconds
     }
 
     func id() -> String {
@@ -39,7 +42,7 @@ final class ScriptedModel: HostModel, @unchecked Sendable {
         Thread.sleep(forTimeInterval: holdSeconds)
         for delta in Self.answerDeltas {
             sink.delta(text: delta)
-            Thread.sleep(forTimeInterval: Self.deltaGapSeconds)
+            Thread.sleep(forTimeInterval: deltaGapSeconds)
         }
         let answer = Self.answerDeltas.joined()
         assert(answer.hasPrefix("Open Settings") && answer.contains("account-password-reset.md"))

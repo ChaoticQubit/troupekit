@@ -7,17 +7,21 @@ import FoundationModels
 #endif
 
 /// Launch options read once from the process: scripted mode, state reset, the test budget,
-/// and the scripted model's hold before it answers (`-scriptedHoldSeconds`, 0 to 120, default 4).
+/// the scripted model's hold before it answers (`-scriptedHoldSeconds`, 0 to 120, default 4),
+/// and its pause between answer deltas (`-scriptedDeltaGapSeconds`, 0 to 10, default 0.8).
 /// `resumeForBudgetMs` set means a send uses `start` plus one `resumeFor` window instead of `stream`.
 /// Input: the process info. Output: the parsed options.
 struct LaunchSettings {
     static let defaultHoldSeconds: TimeInterval = 4
     static let maxHoldSeconds: TimeInterval = 120
+    static let defaultDeltaGapSeconds: TimeInterval = 0.8
+    static let maxDeltaGapSeconds: TimeInterval = 10
 
     let scripted: Bool
     let resetState: Bool
     let resumeForBudgetMs: UInt64?
     let scriptedHoldSeconds: TimeInterval
+    let scriptedDeltaGapSeconds: TimeInterval
 
     init(process: ProcessInfo = .processInfo) {
         let arguments = process.arguments
@@ -37,6 +41,12 @@ struct LaunchSettings {
             scriptedHoldSeconds = hold
         } else {
             scriptedHoldSeconds = Self.defaultHoldSeconds
+        }
+        if let flag = arguments.firstIndex(of: "-scriptedDeltaGapSeconds"), flag + 1 < arguments.count,
+           let gap = TimeInterval(arguments[flag + 1]), (0...Self.maxDeltaGapSeconds).contains(gap) {
+            scriptedDeltaGapSeconds = gap
+        } else {
+            scriptedDeltaGapSeconds = Self.defaultDeltaGapSeconds
         }
     }
 }
@@ -71,7 +81,7 @@ enum SupportAgent {
         var index: String
         if settings.scripted {
             #if DEBUG
-            builder = builder.hostModel(model: ScriptedModel(holdSeconds: settings.scriptedHoldSeconds))
+            builder = builder.hostModel(model: ScriptedModel(holdSeconds: settings.scriptedHoldSeconds, deltaGapSeconds: settings.scriptedDeltaGapSeconds))
             embedder = HashEmbedder()
             #endif
             index = "docs_scripted"

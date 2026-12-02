@@ -1,6 +1,7 @@
 name = "support"
 start = "frontdesk"
 max_steps = 144
+max_gotos = 8
 
 [state]
 input = "string"

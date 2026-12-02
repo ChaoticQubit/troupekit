@@ -188,9 +188,32 @@ pub struct AgentRun {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     replies: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unrecorded: Vec<Unrecorded>,
+    unrecorded_rows: Vec<Unrecorded>,
     #[serde(skip)]
     record_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unrecorded: Vec<(String, Usage)>,
+    #[serde(skip)]
+    kept: KeptHolds,
+}
+
+/// The reservations of calls whose cost the ledger has not taken yet,
+/// held in this process until `settle` records the cost. A clone starts
+/// empty, so only the original run releases them, and two runs compare
+/// equal whatever they hold.
+#[derive(Debug, Default)]
+struct KeptHolds(Vec<budget::Reservation>);
+
+impl Clone for KeptHolds {
+    fn clone(&self) -> Self {
+        KeptHolds::default()
+    }
+}
+
+impl PartialEq for KeptHolds {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// A record row the store refused, kept in the checkpoint so the next
@@ -216,6 +239,29 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// Ends hold `reservation` after its call's cost is recorded, tracing a
+/// failed store release; the store then expires the hold. Output: none.
+async fn release(io: &dyn AgentIo, reservation: budget::Reservation) {
+    if let Err(e) = reservation.release(io.ledger()).await {
+        trace!(
+            Trace::Budget,
+            "budget.release",
+            ok = false,
+            error = content(e.to_string()),
+        );
+    }
+}
+
+/// The retry of a step that could not record a call's cost: the run waits
+/// with its state unchanged, so no paid call is made again.
+/// Output: the retry outcome.
+fn unrecorded_retry(error: &CoreError) -> StepOutcome {
+    StepOutcome::Retry {
+        error: format!("usage ledger: {error}"),
+        retry_after_ms: None,
+    }
+}
+
 impl AgentRun {
     /// Starts a run of `persona` on `input` under `limits` tightened by the
     /// persona budget. Checks before any model call that every tool, eval and
@@ -235,6 +281,10 @@ impl AgentRun {
         }
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
+        }
+        if let Some(schema) = &persona.output {
+            troupekit_tools::compile_schema(schema)
+                .map_err(|e| setup(format!("output schema: {e}")))?;
         }
         let mut models = vec![persona.model.clone()];
         for e in &persona.evals {
@@ -315,15 +365,17 @@ impl AgentRun {
             host_failed: false,
             parent: None,
             replies: 0,
-            unrecorded: Vec::new(),
+            unrecorded_rows: Vec::new(),
             record_error: None,
+            unrecorded: Vec::new(),
+            kept: KeptHolds::default(),
         })
     }
 
     /// Replaces the id of a run that has not stepped yet, such as a member
     /// run whose id is derived from the call that started it.
     /// Returns the run.
-    pub(crate) fn with_run_id(mut self, run_id: RunId) -> AgentRun {
+    pub fn with_run_id(mut self, run_id: RunId) -> AgentRun {
         assert_eq!(self.steps, 0, "only a fresh run takes a new id");
         assert_eq!(self.seq, 0, "only a run without events takes a new id");
         self.run_id = run_id;
@@ -332,15 +384,21 @@ impl AgentRun {
 
     /// Copies this run under a new run id: steps and the event sequence
     /// restart at 0; messages, state, counters and usage are kept; the
-    /// parent is this run at its current step. Tool calls of the copy get
-    /// new idempotency keys, which contain the run id. Returns the copy.
+    /// parent is this run at its current step. Spend the parent still owes
+    /// the ledger stays with the parent, so it is recorded once. Tool calls
+    /// of the copy get new idempotency keys, which contain the run id.
+    /// Returns the copy.
     pub fn fork(&self) -> AgentRun {
         let mut child = self.clone();
         child.run_id = RunId::new();
         child.steps = 0;
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
+        child.unrecorded.clear();
+        child.unrecorded_rows.clear();
+        child.replies = 0;
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
+        assert!(!child.owes(), "the parent alone records what it owes");
         assert_eq!(
             child.messages, self.messages,
             "a fork keeps the conversation"
@@ -403,14 +461,6 @@ impl AgentRun {
     /// A member tool reports these when it shares its caller's ledger.
     pub(crate) fn period_keys(&self) -> Vec<String> {
         budget::period_keys(&self.limits)
-    }
-
-    /// Tightens the run cap to at most `max`, such as a restored member
-    /// run under a caller with less budget left. Never loosens the cap.
-    /// Returns nothing; the next model call checks the new cap.
-    pub(crate) fn cap_run(&mut self, max: u64) {
-        self.limits.run = Some(self.limits.run.map_or(max, |r| r.min(max)));
-        assert!(self.limits.run <= Some(max), "the cap only tightens");
     }
 
     /// Returns the run and step this run was forked from, if any.
@@ -481,6 +531,37 @@ impl AgentRun {
     /// never from its text, and saved in every checkpoint.
     pub fn host_failed(&self) -> bool {
         self.host_failed
+    }
+
+    /// Returns true while a call's cost is not yet in the ledger: the
+    /// next `step` records it before anything else, even on a run that is
+    /// done, failed or paused. A restored checkpoint keeps it.
+    pub fn owes(&self) -> bool {
+        !self.unrecorded.is_empty()
+    }
+
+    /// Records the cost this run still owes and nothing else: no model or
+    /// tool call. For a caller holding a run it will not step again, such
+    /// as a failed graph's agent node or a run past its retry cap. A run
+    /// that owed takes the next step, so a caller saves it as such.
+    /// Output: the first ledger failure, with the rest still owed.
+    pub async fn settle_owed(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+        if !self.owes() {
+            return Ok(());
+        }
+        self.steps += 1;
+        self.settle(io).await
+    }
+
+    /// Returns the period keys this run still owes a recorded cost under,
+    /// without repeats. A member run reports only its other keys as
+    /// recorded, so its caller records these itself.
+    pub(crate) fn owed_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.unrecorded.iter().map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.is_empty(), !self.owes());
+        keys
     }
 
     /// Returns the run's id.
@@ -593,11 +674,21 @@ impl AgentRun {
     }
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
-        if !self.unrecorded.is_empty() {
-            for row in std::mem::take(&mut self.unrecorded) {
+        if self.owes() || !self.unrecorded_rows.is_empty() {
+            if let Err(e) = self.settle(io).await {
+                self.steps += 1;
+                self.retries = self.retries.saturating_add(1);
+                return unrecorded_retry(&e);
+            }
+            for row in std::mem::take(&mut self.unrecorded_rows) {
                 self.write_row(io, row).await;
             }
             if let Some(outcome) = self.record_retry() {
+                return outcome;
+            }
+            if let Some(outcome) = self.finished_outcome() {
+                self.steps += 1;
+                self.emit_finish(io, &outcome);
                 return outcome;
             }
         }
@@ -653,6 +744,17 @@ impl AgentRun {
             span.fail("step failed");
             span.record("error", content(error.as_str()));
         }
+        let finishing = matches!(
+            outcome,
+            StepOutcome::Done(_) | StepOutcome::Failed(_) | StepOutcome::Paused(_)
+        );
+        let outcome = if finishing && !self.unrecorded.is_empty() {
+            unrecorded_retry(&CoreError::Store(
+                "the call's cost is not recorded yet".into(),
+            ))
+        } else {
+            outcome
+        };
         self.emit(
             io,
             EventBody::StepFinished {
@@ -660,7 +762,39 @@ impl AgentRun {
                 usage: used,
             },
         );
+        if !matches!(outcome, StepOutcome::Retry { .. }) {
+            if let Some(retry) = self.record_retry() {
+                return retry;
+            }
+        }
         match &outcome {
+            StepOutcome::Retry { .. } => self.retries = self.retries.saturating_add(1),
+            StepOutcome::Continue => {}
+            _ => self.emit_finish(io, &outcome),
+        }
+        outcome
+    }
+
+    /// The outcome a finished, failed or paused run repeats, else `None`.
+    /// Read only.
+    fn finished_outcome(&self) -> Option<StepOutcome> {
+        match &self.state {
+            RunState::Done { output } => Some(StepOutcome::Done(output.clone())),
+            RunState::Failed { error } => Some(StepOutcome::Failed(error.clone())),
+            RunState::Paused { reason, .. } => Some(StepOutcome::Paused(reason.clone())),
+            _ => None,
+        }
+    }
+
+    /// Emits the event that ends a step with `outcome`: run paused,
+    /// finished or failed. A run that owes the ledger emits it on the step
+    /// that records the cost. Output: none.
+    fn emit_finish(&mut self, io: &dyn AgentIo, outcome: &StepOutcome) {
+        assert!(
+            self.unrecorded.is_empty(),
+            "a run ends once its cost is recorded"
+        );
+        match outcome {
             StepOutcome::Paused(reason) => self.emit(
                 io,
                 EventBody::RunPaused {
@@ -674,22 +808,17 @@ impl AgentRun {
                     error: error.clone(),
                 },
             ),
-            StepOutcome::Retry { .. } => self.retries = self.retries.saturating_add(1),
-            StepOutcome::Continue => {}
-        }
-        if !matches!(outcome, StepOutcome::Retry { .. }) {
-            if let Some(retry) = self.record_retry() {
-                return retry;
+            StepOutcome::Retry { .. } | StepOutcome::Continue => {
+                unreachable!("only a finishing outcome ends a run")
             }
         }
-        outcome
     }
 
     /// Turns record rows the store refused into a `Retry`, so the host
     /// steps again and the rows are written before any more work.
     /// Output: the retry, or `None` when every row was written.
     fn record_retry(&mut self) -> Option<StepOutcome> {
-        if self.unrecorded.is_empty() {
+        if self.unrecorded_rows.is_empty() {
             self.record_error = None;
             return None;
         }
@@ -707,7 +836,7 @@ impl AgentRun {
     async fn write_row(&mut self, io: &dyn AgentIo, row: Unrecorded) {
         let Some(store) = io.interactions() else {
             self.record_error = Some("the host gives no interaction store".into());
-            self.unrecorded.push(row);
+            self.unrecorded_rows.push(row);
             return;
         };
         let mut last = row.clone();
@@ -732,7 +861,7 @@ impl AgentRun {
                 }
             }
         }
-        self.unrecorded.push(last);
+        self.unrecorded_rows.push(last);
     }
 
     fn emit(&mut self, io: &dyn AgentIo, body: EventBody) {
@@ -850,7 +979,7 @@ impl AgentRun {
         resume: RunState,
     ) -> Result<CompletionResponse, StepOutcome> {
         let estimate = budget::estimate_calls(req, &handle.price, handle.model.extra_calls(req));
-        let _reservation = match budget::admit(
+        let reservation = match budget::admit(
             &self.limits,
             &handle.price,
             self.usage.cost_usd_micros,
@@ -877,12 +1006,48 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
+        let result = self.call_admitted(io, handle, req, stream, used).await;
+        if self.unrecorded.is_empty() {
+            release(io, reservation).await;
+        } else {
+            self.kept.0.push(reservation);
+        }
+        result
+    }
+
+    /// Records the cost the ledger has not taken yet, key by key, dropping
+    /// each entry once its key took it, so a key already charged is never
+    /// charged again. When nothing is left, releases the holds kept for
+    /// that cost. Output: the first ledger failure, with the rest kept.
+    async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+        while let Some((key, usage)) = self.unrecorded.first().cloned() {
+            io.ledger().record(&key, usage).await?;
+            self.unrecorded.remove(0);
+        }
+        assert!(self.unrecorded.is_empty());
+        for reservation in std::mem::take(&mut self.kept.0) {
+            release(io, reservation).await;
+        }
+        Ok(())
+    }
+
+    /// Makes one admitted model call and bills it, on success and on a
+    /// failed call that reported usage, before the caller releases the
+    /// call's reservation. Output: the reply, or the step outcome.
+    async fn call_admitted(
+        &mut self,
+        io: &dyn AgentIo,
+        handle: &ModelHandle,
+        req: &CompletionRequest,
+        stream: bool,
+        used: &mut Usage,
+    ) -> Result<CompletionResponse, StepOutcome> {
         let started_ms = io.clock().now_ms();
         let mut local = self.local_key(handle, req)?;
         if let Some(k) = &mut local {
             let (hit, embedded) = self.cached_reply(io, k).await;
             if embedded != Usage::default() {
-                self.bill(io, embedded, used).await?;
+                self.bill(io, embedded, used).await;
             }
             if let Some(hit) = hit {
                 return self.serve_hit(io, handle, req, hit, stream, used, started_ms).await;
@@ -936,8 +1101,8 @@ impl AgentRun {
             Err(FailedCall { error: e, usage }) => {
                 drop(span);
                 if usage != Usage::default() {
-                    let billed = priced(handle, usage);
-                    self.bill(io, billed, used).await?;
+                    let billed = priced_failure(handle, req, usage);
+                    self.bill(io, billed, used).await;
                     let error = e.to_string();
                     self.record_call(io, handle, req, Err(&error), billed, started_ms, ReplySource::Model)
                         .await?;
@@ -961,7 +1126,7 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, reply.usage, used).await?;
+        self.bill(io, reply.usage, used).await;
         self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::Model)
             .await?;
         if let Some(k) = local {
@@ -1096,7 +1261,7 @@ impl AgentRun {
         if stream && !text.is_empty() {
             self.emit(io, EventBody::TextDelta { text });
         }
-        self.bill(io, reply.usage, used).await?;
+        self.bill(io, reply.usage, used).await;
         self.record_call(io, handle, req, Ok(&reply), reply.usage, started_ms, ReplySource::LocalCache)
             .await?;
         Ok(reply)
@@ -1173,7 +1338,7 @@ impl AgentRun {
     /// the record is on: the reply, or the error of a failed call that
     /// reached the vendor. Every billed call of the run gets the next
     /// sequence number, so a resumed step writes the same keys and changes
-    /// nothing. A refused row waits in `unrecorded`; only a redaction
+    /// nothing. A refused row waits in `unrecorded_rows`; only a redaction
     /// config that does not compile fails the step.
     async fn record_call(
         &mut self,
@@ -1213,19 +1378,25 @@ impl AgentRun {
 
     /// Adds `usage`, a reply's or a failed call's, already priced by
     /// `priced_reply` or `priced`, to the run, to `used` and to the
-    /// ledger. Output: the failed outcome when the ledger fails.
-    async fn bill(
-        &mut self,
-        io: &dyn AgentIo,
-        usage: Usage,
-        used: &mut Usage,
-    ) -> Result<(), StepOutcome> {
+    /// ledger. A key the ledger fails to take stays in `unrecorded`, saved
+    /// with the run, and its hold is kept; the next step records it before
+    /// anything else, so the paid call is never made again. Output: none.
+    async fn bill(&mut self, io: &dyn AgentIo, usage: Usage, used: &mut Usage) {
         self.usage += usage;
         *used += usage;
-        if let Err(e) = budget::record(&self.limits, io.ledger(), usage).await {
-            return Err(self.fail(format!("usage ledger: {e}")));
+        self.unrecorded.extend(
+            budget::period_keys(&self.limits)
+                .into_iter()
+                .map(|k| (k, usage)),
+        );
+        if let Err(e) = self.settle(io).await {
+            trace!(
+                Trace::Budget,
+                "budget.record",
+                ok = false,
+                error = content(e.to_string()),
+            );
         }
-        Ok(())
     }
 
     /// Runs the step's tool `calls` at once, each allowed an even part of
@@ -1241,6 +1412,8 @@ impl AgentRun {
             .map(|max| max.saturating_sub(self.usage.cost_usd_micros) / count);
         let ledger = LedgerId::of(io.ledger());
         let keys = budget::period_keys(&self.limits);
+        let (scope, user) = (self.limits.scope.clone(), self.limits.user.clone());
+        let (scope, user) = (&scope, &user);
         for c in calls {
             self.emit(
                 io,
@@ -1256,7 +1429,8 @@ impl AgentRun {
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
-                .with_ledger(ledger, keys.clone());
+                .with_ledger(ledger, keys.clone())
+                .with_periods(scope.clone(), user.clone());
             async move {
                 let mut span = trace_span!(
                     Trace::Tools,
@@ -1318,7 +1492,7 @@ impl AgentRun {
     }
 
     /// Writes the step's tool calls to the interaction record, redacted,
-    /// when the record is on; a refused row waits in `unrecorded`.
+    /// when the record is on; a refused row waits in `unrecorded_rows`.
     /// Output: the failed outcome when the redaction config is bad.
     async fn record_tools(
         &mut self,
@@ -1498,6 +1672,22 @@ fn repriced(handle: &ModelHandle) -> bool {
         .meter_price()
         .is_some_and(|p| p != handle.price);
     !handle.model.prices_replies() || metered_elsewhere
+}
+
+/// A failed call's usage to bill: as `priced`, and when the run sets the
+/// cost, plus the fee of every hosted web search `req` allows, since a
+/// call that reached the provider may have run them and no reply says how
+/// many. Input: the handle, the request and the reported usage.
+/// Output: the usage to bill.
+fn priced_failure(handle: &ModelHandle, req: &CompletionRequest, usage: Usage) -> Usage {
+    let mut billed = priced(handle, usage);
+    if repriced(handle) {
+        let fees = req
+            .max_web_searches()
+            .saturating_mul(handle.price.search_usd_micros);
+        billed.cost_usd_micros = billed.cost_usd_micros.saturating_add(fees);
+    }
+    billed
 }
 
 /// A reply's usage to bill: as `priced`, and when the run sets the cost,

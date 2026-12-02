@@ -254,6 +254,13 @@ pub(crate) fn prompt_cache_key(scope: &str, model: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported.
+/// Output: a usage delta, empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usage"])
+}
+
 /// Maps a Chat Completions `usage` object to a usage delta. The prompt
 /// count already includes cached tokens; `prompt_tokens_details` says how
 /// many were read from or written to the cache. Input: the `usage` JSON.

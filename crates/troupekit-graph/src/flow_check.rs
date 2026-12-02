@@ -27,6 +27,7 @@ const MAX_ITEMS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
 const DEFAULT_CONCURRENCY: u32 = 8;
 const CONCURRENCY_RANGE: std::ops::RangeInclusive<i64> = 1..=256;
 const MAX_LIST: usize = 256;
+const MAX_GOTOS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,7 @@ pub(crate) struct FlowFile {
     start: String,
     max_steps: Option<i64>,
     max_retries: Option<i64>,
+    max_gotos: Option<i64>,
     #[serde(default)]
     state: toml::Table,
     untracked: Option<Vec<String>>,
@@ -44,6 +46,9 @@ pub(crate) struct FlowFile {
     nodes: Vec<NodeFile>,
     #[serde(default)]
     edges: Vec<Edge>,
+    trace: Option<toml::Value>,
+    trace_content: Option<bool>,
+    trace_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +114,7 @@ impl FlowFile {
     /// Any flow key, node kind or node field makes it false.
     pub(crate) fn is_workflow_file(&self) -> bool {
         self.untracked.is_none()
+            && self.max_gotos.is_none()
             && self.reducers.is_none()
             && self.budget.is_none()
             && !self.nodes.iter().any(NodeFile::uses_flow_fields)
@@ -169,6 +175,10 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         let id = n.id.clone();
         specs.push(spec(n, state).map_err(|(f, m)| err((format!("nodes.{id}.{f}"), m)))?);
     }
+    let max_gotos = match raw.max_gotos {
+        None => None,
+        Some(n) => Some(ranged(Some(n), MAX_GOTOS_RANGE, 0, "max_gotos").map_err(err)?),
+    };
     let reducers = reducers(raw.reducers.unwrap_or_default(), state).map_err(err)?;
     let untracked = untracked(raw.untracked.unwrap_or_default(), state).map_err(err)?;
     let budget_split = budget(raw.budget).map_err(err)?;
@@ -194,7 +204,8 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         untracked,
         budget_split,
         nested,
-    ))
+    )
+    .with_max_gotos(max_gotos))
 }
 
 /// Checks the parts of a stored flow again, as a checkpoint or a parent
@@ -255,7 +266,7 @@ pub(crate) fn recheck(
     Ok(())
 }
 
-/// Validates the header (name, caps and state types) through
+/// Validates the header (name, caps, trace keys and state types) through
 /// `Workflow::parse` of a one-node workflow, so messages match workflow
 /// files exactly. Returns that workflow, whose start is a placeholder.
 fn header(file: &str, raw: &FlowFile) -> Result<Workflow, WorkflowError> {
@@ -267,6 +278,15 @@ fn header(file: &str, raw: &FlowFile) -> Result<Workflow, WorkflowError> {
     }
     if let Some(n) = raw.max_retries {
         table.insert("max_retries".into(), n.into());
+    }
+    if let Some(t) = &raw.trace {
+        table.insert("trace".into(), t.clone());
+    }
+    if let Some(c) = raw.trace_content {
+        table.insert("trace_content".into(), c.into());
+    }
+    if let Some(p) = &raw.trace_file {
+        table.insert("trace_file".into(), p.clone().into());
     }
     table.insert("state".into(), raw.state.clone().into());
     let mut end = toml::Table::new();
@@ -321,6 +341,10 @@ fn ranged(
     }
 }
 
+/// An agent node's reply fields (name to type) and its `sets` (reply
+/// field to state key), as `reply_fields` checked them.
+type ReplyMaps = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 /// Checks an agent node's reply `fields` (name to type) and `sets`
 /// (reply field to state key) against its goto targets, its `writes` key
 /// and `state`. Returns both maps, or the field and what is wrong.
@@ -330,7 +354,7 @@ fn reply_fields(
     goto: &[String],
     writes: Option<&str>,
     state: &BTreeMap<String, Value>,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), Problem> {
+) -> Result<ReplyMaps, Problem> {
     let e = |f: &str, m: String| (f.to_string(), m);
     let given = fields.is_some();
     let (fields, sets) = (fields.unwrap_or_default(), sets.unwrap_or_default());

@@ -4,13 +4,15 @@ use std::sync::Arc;
 use troupekit_core::event::Usage;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::ids::RunId;
-use troupekit_core::store::LedgerId;
+use troupekit_core::store::{LedgerId, PeriodLimit};
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
 /// Per-call context handed to every tool, cheap to clone across awaits.
 /// `run_id` names the calling run; `idempotency_key` is the same for a
 /// replayed call and new for every other; `max_usd_micros` caps the call's
-/// spend; `ledger` and `ledger_keys` name the caller's ledger and keys.
+/// spend; `ledger` and `ledger_keys` name the caller's ledger and keys;
+/// `scope` and `user` are the caller's period caps, which a member run
+/// started by the tool keeps too.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ToolContext {
@@ -19,6 +21,8 @@ pub struct ToolContext {
     pub max_usd_micros: Option<u64>,
     pub ledger: Option<LedgerId>,
     pub ledger_keys: Vec<String>,
+    pub scope: Option<PeriodLimit>,
+    pub user: Option<PeriodLimit>,
 }
 
 impl ToolContext {
@@ -32,6 +36,8 @@ impl ToolContext {
             max_usd_micros: None,
             ledger: None,
             ledger_keys: Vec::new(),
+            scope: None,
+            user: None,
         }
     }
 
@@ -49,6 +55,18 @@ impl ToolContext {
     pub fn with_ledger(mut self, ledger: LedgerId, keys: Vec<String>) -> ToolContext {
         self.ledger = Some(ledger);
         self.ledger_keys = keys;
+        self
+    }
+
+    /// Sets the caller's period caps, its `scope` and `user` limits, so a
+    /// member run the tool starts stays within them. Returns the context.
+    pub fn with_periods(
+        mut self,
+        scope: Option<PeriodLimit>,
+        user: Option<PeriodLimit>,
+    ) -> ToolContext {
+        self.scope = scope;
+        self.user = user;
         self
     }
 }
@@ -237,10 +255,17 @@ mod tests {
 
     #[test]
     fn hosted_stand_in_reports_the_network() {
+        /// Arguments of the stand-in search tool.
+        #[derive(serde::Deserialize, crate::JsonSchema)]
+        #[schema(crate = "crate")]
+        struct Query {
+            /// The search words.
+            q: String,
+        }
         let inner = crate::typed::typed_tool(
             "web_search",
             "Search.",
-            |_a: serde_json::Value, _c: ToolContext| async { Ok(ToolOutput::text("x")) },
+            |a: Query, _c: ToolContext| async move { Ok(ToolOutput::text(a.q)) },
         );
         let inner: Arc<dyn Tool> = Arc::new(inner);
         assert!(!inner.uses_network(), "a plain tool stays local by default");

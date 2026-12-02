@@ -13,9 +13,15 @@ impl BuiltGraph {
         let (store, owner) = self.kept_in();
         let history = store.history(run_id).await?;
         if history.is_empty() {
-            return Err(KitError::config(owner, format!("no checkpoint for run {run_id}")));
+            return Err(KitError::config(
+                owner,
+                format!("no checkpoint for run {run_id}"),
+            ));
         }
-        assert!(history.windows(2).all(|w| w[0].step < w[1].step), "history is in step order");
+        assert!(
+            history.windows(2).all(|w| w[0].step < w[1].step),
+            "history is in step order"
+        );
         Ok(history)
     }
 
@@ -26,7 +32,10 @@ impl BuiltGraph {
         let history = self.history(run_id).await?;
         let Some(cp) = history.iter().find(|cp| cp.step == step) else {
             let (_, owner) = self.kept_in();
-            return Err(KitError::config(owner, format!("run {run_id} has no kept step {step}")));
+            return Err(KitError::config(
+                owner,
+                format!("run {run_id} has no kept step {step}"),
+            ));
         };
         self.fork_at(cp).await
     }
@@ -43,7 +52,12 @@ impl BuiltGraph {
     /// to `value` (text for a step or agent) and keeps it as one step;
     /// `resume` continues from it. A finished run is forked first.
     /// Returns the graph error for a refused edit.
-    pub async fn update_state(&self, run_id: RunId, node: &str, value: Value) -> Result<(), KitError> {
+    pub async fn update_state(
+        &self,
+        run_id: RunId,
+        node: &str,
+        value: Value,
+    ) -> Result<(), KitError> {
         let mut run = self.load(run_id).await?;
         let before = run.steps();
         run.update_state(node, value, Some(node))?;
@@ -78,10 +92,16 @@ impl BuiltGraph {
                 format!("run {} was started by a different workflow", cp.run_id),
             ));
         }
-        assert_eq!(child.parent(), Some((cp.run_id, cp.step)), "a fork links to its source");
+        assert_eq!(
+            child.parent(),
+            Some((cp.run_id, cp.step)),
+            "a fork links to its source"
+        );
         assert_eq!(child.steps(), 0, "a fork starts at step 0");
         self.keep(&child).await?;
-        let _kept = store.link_fork(ForkLink::new(child.run_id(), cp.run_id, cp.step)).await?;
+        let _kept = store
+            .link_fork(ForkLink::new(child.run_id(), cp.run_id, cp.step))
+            .await?;
         Ok(child.run_id())
     }
 }

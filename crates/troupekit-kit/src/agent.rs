@@ -75,6 +75,7 @@ pub struct Agent {
     price: Option<Price>,
     events: Option<Arc<dyn EventSink>>,
     pub(crate) ledger: Option<Arc<dyn UsageLedger>>,
+    pub(crate) leader_ledger: Option<Arc<dyn UsageLedger>>,
     pub(crate) retries: u32,
     pub(crate) retries_set: bool,
     law_paths: Vec<PathBuf>,
@@ -132,6 +133,7 @@ impl Agent {
             price: None,
             events: None,
             ledger: None,
+            leader_ledger: None,
             retries: DEFAULT_RETRIES,
             retries_set: false,
             law_paths: Vec::new(),
@@ -453,8 +455,9 @@ impl Agent {
     }
 
     /// Records usage in `ledger` for period limits and a route's daily
-    /// cloud spend. Default: limits count in memory per built agent; route
-    /// spend goes to the `Storage::sqlite` file, else in memory per built agent.
+    /// cloud spend. Default: limits count in memory per built agent, shared
+    /// with the agent's tool members that set no ledger; route spend goes
+    /// to the `Storage::sqlite` file, else in memory per built agent.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -547,6 +550,7 @@ impl Agent {
         let ledger = this
             .ledger
             .clone()
+            .or_else(|| this.leader_ledger.clone())
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
         let route_ledger = this
             .ledger
