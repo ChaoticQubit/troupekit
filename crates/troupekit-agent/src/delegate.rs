@@ -486,8 +486,11 @@ impl AgentTool {
         run: &mut AgentRun,
         shared: Vec<String>,
     ) -> (Vec<String>, Vec<OwedEntry>, Vec<Reservation>) {
-        let kept_at =
-            Some(self.io.clock().now_ms()).filter(|_| self.io.ledger().records_held_once());
+        let kept_at = self
+            .io
+            .ledger()
+            .records_held_once()
+            .then_some(self.io.clock().now_ms());
         let again = match kept_at {
             Some(now_ms) => run.handed_again(&shared, now_ms),
             None => Vec::new(),
