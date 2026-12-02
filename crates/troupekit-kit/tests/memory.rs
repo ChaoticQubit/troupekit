@@ -311,6 +311,7 @@ struct Parked {
     inner: PerByte,
     entered: tokio::sync::Notify,
     go: tokio::sync::Notify,
+    parked: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -324,8 +325,10 @@ impl Embedder for Parked {
     }
 
     async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
-        self.entered.notify_one();
-        self.go.notified().await;
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.go.notified().await;
+        }
         self.inner.embed_metered(texts).await
     }
 
@@ -406,6 +409,48 @@ async fn one_ingest() -> u64 {
     spent
 }
 
+/// A `PerByte` embedder whose vendor reports three tokens per byte, more
+/// than the one-per-byte worst case the `Meter` checks before the call.
+struct ThreePerByte(PerByte);
+
+#[async_trait::async_trait]
+impl Embedder for ThreePerByte {
+    fn dims(&self) -> usize {
+        self.0.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.0.embed(texts).await
+    }
+
+    async fn embed_metered(&self, texts: &[String]) -> Result<troupekit_context::embed::Embedded, troupekit_context::embed::EmbedFailure> {
+        let mut out = self.0.embed_metered(texts).await?;
+        out.usage.input_tokens *= 3;
+        out.usage.cost_usd_micros *= 3;
+        Ok(out)
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        1_000_000
+    }
+
+    fn price_verified(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn an_ingest_billed_past_the_held_room_is_recorded_in_full() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = sqlite_ledger(dir.path()).await;
+    let embedder = Arc::new(ThreePerByte(PerByte { inner: HashingEmbedder::new(32), verified: true }));
+    ingester(dir.path(), embedder, ledger.clone(), user_cap(2 * spent)).build().await.unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), 3 * spent, "the whole vendor bill is recorded");
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "the hold ended with the build");
+}
+
 #[tokio::test]
 async fn a_failed_ingest_record_keeps_the_room_held() {
     use troupekit_agent::UsageLedger;
@@ -434,6 +479,7 @@ async fn two_builds_never_both_spend_one_users_room() {
         inner: PerByte { inner: HashingEmbedder::new(32), verified: true },
         entered: tokio::sync::Notify::new(),
         go: tokio::sync::Notify::new(),
+        parked: std::sync::atomic::AtomicBool::new(false),
     });
     let first = ingester(first_dir.path(), parked.clone(), ledger.clone(), user_cap(room)).build();
     let second = async {

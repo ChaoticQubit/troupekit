@@ -541,13 +541,15 @@ impl PeriodHold {
 
 /// Holds all the room left under the scope and user caps of `limits` on
 /// `ledger`, in the store when it keeps holds, else in this process, so
-/// a concurrent spender sees none of it until it is released. Output:
-/// `None` with no period cap, else the hold, of 0 when the room is gone
-/// or another admission took it between the read and the hold.
+/// a concurrent spender sees none of it until it is released; a room
+/// above `i64::MAX`, more than a SQL store holds, is held as `i64::MAX`.
+/// Output: `None` with no period cap, else the hold, of 0 when the room
+/// is gone or another admission took it between the read and the hold.
 pub async fn hold_period_room(limits: &Limits, ledger: &dyn UsageLedger) -> Result<Option<PeriodHold>, CoreError> {
     let Some(room) = period_room(limits, ledger).await? else {
         return Ok(None);
     };
+    let room = room.min(i64::MAX as u64);
     let periods = Limits {
         scope: limits.scope.clone(),
         user: limits.user.clone(),
