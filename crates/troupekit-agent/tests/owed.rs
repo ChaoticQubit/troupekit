@@ -1,4 +1,4 @@
-use crate::run::{calls, persona, setup, step_to_end, text, FakeModel, PRICE, Q};
+use crate::run::{calls, persona, setup, step_to_end, text, DownLedger, FakeModel, PRICE, Q};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -154,11 +154,13 @@ async fn tool_spend_the_ledger_refuses_is_kept_owed() {
     );
 }
 
-/// A stored member that owes hands its debt over and is saved without it,
-/// so a later restore of the member never records it a second time.
+/// A stored member whose ledger refuses every record still owes when it
+/// returns, hands its debt over and is saved without it, so a later
+/// restore of the member never records it a second time.
 #[tokio::test]
 async fn a_stored_member_is_saved_without_the_debt_it_hands_over() {
-    let ledger = FailsOnce::new(1);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
     let model = FakeModel::new(vec![text("member answer")]);
     let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
     member_io.ledger = ledger.clone();
@@ -196,7 +198,7 @@ async fn a_stored_member_is_saved_without_the_debt_it_hands_over() {
         !AgentRun::from_checkpoint(&cp).unwrap().owes(),
         "the saved member still owes what it handed over"
     );
-    assert_eq!(ledger.cost("goal:1"), 0);
+    assert_eq!(ledger.inner.usage("goal:1").cost_usd_micros, 0);
 }
 
 /// A ledger with store holds that refuses every record while `down` is set,
@@ -766,7 +768,7 @@ async fn a_debt_handed_on_through_two_members_keeps_its_hold_and_counts_once() {
 /// Returns a delegate tool named `name` around a member on `ledger` whose
 /// one reply costs 20 micros and whose worst case is above 20,000, so it
 /// fits a 30,000 user cap alone but not next to another member's hold.
-fn big_member(name: &str, ledger: Arc<FailsOnce>, model: Arc<FakeModel>) -> Arc<AgentTool> {
+fn big_member(name: &str, ledger: Arc<DownLedger>, model: Arc<FakeModel>) -> Arc<AgentTool> {
     let text = "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
                 instructions = 'Answer it.'\nmodel = 'fake/m'\nmax_tokens = 10000\n";
     let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
@@ -785,13 +787,14 @@ fn big_member(name: &str, ledger: Arc<FailsOnce>, model: Arc<FakeModel>) -> Arc<
 }
 
 /// Two members run in one caller turn on a ledger without store holds,
-/// under the caller's 30,000 user cap. A's record is refused, so A hands
-/// its debt over; B starts only after A returned and before the caller
-/// records. A's in-process room must stay held until the caller records,
-/// so B, whose worst case fits only alone, pauses with no model call.
+/// under the caller's 30,000 user cap. The ledger refuses every record
+/// while A runs, so A hands its debt over; B starts only after A returned
+/// and before the caller records. A's in-process room must stay held until
+/// the caller records, so B, whose worst case fits only alone, pauses with
+/// no model call.
 #[tokio::test]
 async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs() {
-    let ledger = FailsOnce::new(2);
+    let ledger = Arc::new(DownLedger::default());
     let a_model = FakeModel::new(vec![text("member answer")]);
     let b_model = FakeModel::new(vec![text("member answer")]);
     let a = big_member("inner_a", ledger.clone(), a_model.clone());
@@ -802,16 +805,18 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
         PRICE,
     );
     s.io.ledger = ledger.clone();
-    let signal = a_done.clone();
+    let (signal, down) = (a_done.clone(), ledger.clone());
     s.io.tools
         .register(Arc::new(typed_tool(
             "a",
             "member a",
             move |_: Q, ctx: ToolContext| {
-                let (a, signal) = (a.clone(), signal.clone());
+                let (a, signal, down) = (a.clone(), signal.clone(), down.clone());
                 async move {
+                    down.down.store(true, Ordering::SeqCst);
                     let out =
                         troupekit_tools::Tool::call(a.as_ref(), json!({"task": "Go"}), &ctx).await;
+                    down.down.store(false, Ordering::SeqCst);
                     signal.notify_one();
                     out
                 }
@@ -855,7 +860,7 @@ async fn a_parallel_member_is_not_admitted_into_room_a_handed_debt_still_needs()
     assert!(!run.owes(), "the caller recorded A's handed debt");
     step_to_end(&mut run, &s.io).await;
     assert_eq!(
-        ledger.cost("user:1"),
+        ledger.inner.usage("user:1").cost_usd_micros,
         run.usage().cost_usd_micros,
         "A's handed debt was not counted exactly once"
     );
