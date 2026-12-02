@@ -9,13 +9,13 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{CheckpointStore, UsageLedger};
+use troupekit_core::store::{CheckpointStore, UsageLedger, MIN_LEASE_MS};
 use troupekit_graph::testing::FnTool;
 use troupekit_graph::{GraphRun, Workflow};
 use troupekit_host::{InMemQueue, JobQueue, JobState, Lease, Runner, TickOptions, TickReport};
 use troupekit_tools::{ToolOutput, ToolRegistry};
 
-const LEASE_MS: i64 = 600;
+const LEASE_MS: i64 = MIN_LEASE_MS as i64;
 
 const COST: u64 = 700;
 
