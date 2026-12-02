@@ -253,9 +253,10 @@ async fn a_failed_call_keeps_the_usage_it_reported() {
             input_tokens: req.max_input_tokens(),
             output_tokens: 10,
             cost_usd_micros: 0,
+            cache_write_tokens: req.max_input_tokens(),
             ..Default::default()
         },
-        "a stream cut before its stop is billed the most it can cost"
+        "a stream cut before its stop is billed the most it can cost, a cold write included"
     );
     let failed = model
         .stream_billed(&req, &mut |_: &Delta| {})
@@ -474,6 +475,7 @@ async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
         input_tokens: req.max_input_tokens(),
         output_tokens: 10,
         cost_usd_micros: 0,
+        cache_write_tokens: req.max_input_tokens(),
         ..Default::default()
     };
     for kind in [

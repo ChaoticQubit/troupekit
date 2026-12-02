@@ -370,7 +370,8 @@ impl Catalog {
             _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
         };
         let http = HttpModel::new(selector, model, vendor.endpoint(), key, transport)
-            .map_err(|e| CatalogError::BadSelector(e.message))?;
+            .map_err(|e| CatalogError::BadSelector(e.message))?
+            .with_price(price);
         Ok(Box::new(MeteredModel::new(Box::new(http), price)))
     }
 

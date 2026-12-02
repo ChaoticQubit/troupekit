@@ -219,6 +219,7 @@ pub struct HttpModel {
     endpoint: Endpoint,
     key: Option<Secret>,
     transport: Arc<dyn Transport>,
+    price: Option<Price>,
 }
 
 impl HttpModel {
@@ -242,7 +243,16 @@ impl HttpModel {
             endpoint,
             key,
             transport,
+            price: None,
         })
+    }
+
+    /// Gives this model the `price` its replies are metered at, so a cut-off
+    /// reply on a cache-marked request is billed the cold write that price
+    /// charges. Set by `Catalog::connect_with`. Output: the model.
+    pub(crate) fn with_price(mut self, price: Price) -> Self {
+        self.price = Some(price);
+        self
     }
 
     /// Builds the error for a non-success reply with this model's API key
@@ -377,7 +387,7 @@ impl HttpModel {
         let accepted = (200..300).contains(&reply.status);
         let cut = |error: ProviderError| FailedCall {
             error,
-            usage: cut_off(req, Usage::default()),
+            usage: self.cut_off(req, Usage::default()),
         };
         let body = match read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await {
             Ok(body) => body,
@@ -397,21 +407,21 @@ impl HttpModel {
             } else {
                 FailedCall {
                     error,
-                    usage: cut_off(req, usage),
+                    usage: self.cut_off(req, usage),
                 }
             }
         })?;
         let stopped = deltas.iter().any(|d| matches!(d, Delta::Stop { .. }));
         let usage = if stopped {
-            whole(req, reported(&deltas))
+            self.whole(req, reported(&deltas))
         } else {
-            cut_off(req, reported(&deltas))
+            self.cut_off(req, reported(&deltas))
         };
         let mut fold = Fold::new();
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
         folded
             .and_then(|()| fold.finish())
-            .map(|reply| billed(req, reply))
+            .map(|reply| self.billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
 
@@ -450,13 +460,13 @@ impl HttpModel {
         }
         .await;
         let usage = match &read {
-            Ok(()) if fold.stopped() => whole(req, fold.usage()),
+            Ok(()) if fold.stopped() => self.whole(req, fold.usage()),
             Err(StreamError { declared: true, .. }) => fold.usage(),
-            _ => cut_off(req, fold.usage()),
+            _ => self.cut_off(req, fold.usage()),
         };
         read.map_err(|e| e.error)
             .and_then(|()| fold.finish())
-            .map(|reply| billed(req, reply))
+            .map(|reply| self.billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
 }
@@ -497,42 +507,74 @@ fn declared(error: &ProviderError) -> bool {
     )
 }
 
-/// The usage to bill for an accepted reply that was cut off before it
-/// ended: `reported` with its input raised to `max_input_tokens` and its
-/// output to `max_tokens`, since the provider counts what it generated,
-/// not what arrived. The reported cache reads and writes are kept, so a
-/// cold write is still billed at its write rate. Output: the usage.
-fn cut_off(req: &CompletionRequest, reported: Usage) -> Usage {
-    Usage {
-        input_tokens: reported.input_tokens.max(req.max_input_tokens()),
-        output_tokens: reported.output_tokens.max(u64::from(req.max_tokens)),
-        cost_usd_micros: 0,
-        ..reported
+impl HttpModel {
+    /// The usage to bill for an accepted reply that was cut off before it
+    /// ended: `reported` with its input raised to `max_input_tokens` and its
+    /// output to `max_tokens`, since the provider counts what it generated,
+    /// not what arrived. Reported cache tokens are kept. With none reported,
+    /// a cache-marked `req` to a vendor that charges writes (the Anthropic
+    /// protocol, or a price with a write rate) bills the whole input as a
+    /// cold write, as `worst_case_cost_usd_micros` prices it. Output: usage.
+    fn cut_off(&self, req: &CompletionRequest, reported: Usage) -> Usage {
+        let bound = Usage {
+            input_tokens: reported.input_tokens.max(req.max_input_tokens()),
+            output_tokens: reported.output_tokens.max(u64::from(req.max_tokens)),
+            cost_usd_micros: 0,
+            ..reported
+        };
+        let no_cache_report = reported.cache_read_tokens == 0 && reported.cache_write_tokens == 0;
+        let writes_charged = self.endpoint.protocol == Protocol::Anthropic
+            || self.price.is_some_and(|p| p.cache_write_usd_micros_per_mtok.is_some());
+        if !(no_cache_report && writes_charged && req.cache.unwrap_or_default().uses_provider()) {
+            return bound;
+        }
+        let five_minute = Usage {
+            cache_write_tokens: bound.input_tokens,
+            cache_write_1h_tokens: 0,
+            ..bound
+        };
+        let one_hour = Usage {
+            cache_write_1h_tokens: bound.input_tokens,
+            ..five_minute
+        };
+        let Some(price) = self.price else {
+            return five_minute;
+        };
+        let cold = [bound, five_minute, one_hour]
+            .into_iter()
+            .max_by_key(|u| price.cost_usd_micros(u))
+            .expect("three candidates");
+        assert_eq!(
+            price.cost_usd_micros(&cold),
+            price.worst_case_cost_usd_micros(&bound),
+            "a cold cut-off is billed the pre-flight bound"
+        );
+        cold
     }
-}
 
-/// The usage to bill for a reply that arrived whole, folded or not:
-/// what it `reported`, or `cut_off` when it reported none.
-/// Output: the usage.
-fn whole(req: &CompletionRequest, reported: Usage) -> Usage {
-    if reported == Usage::default() {
-        cut_off(req, reported)
-    } else {
-        reported
+    /// The usage to bill for a reply that arrived whole, folded or not:
+    /// what it `reported`, or `cut_off` when it reported none.
+    /// Output: the usage.
+    fn whole(&self, req: &CompletionRequest, reported: Usage) -> Usage {
+        if reported == Usage::default() {
+            self.cut_off(req, reported)
+        } else {
+            reported
+        }
     }
-}
 
-/// A reply that arrived whole and folded, with its usage set to what
-/// `whole` bills, so a reply that reported no usage is billed the bound
-/// and never zero. Input: the request and the folded reply.
-/// Output: the reply.
-fn billed(req: &CompletionRequest, mut reply: CompletionResponse) -> CompletionResponse {
-    reply.usage = whole(req, reply.usage);
-    assert!(
-        reply.usage != Usage::default(),
-        "a whole reply is never billed zero"
-    );
-    reply
+    /// A reply that arrived whole and folded, with its usage set to what
+    /// `whole` bills, so a reply that reported no usage is billed the bound
+    /// and never zero. Input: the request and the folded reply.
+    /// Output: the reply.
+    fn billed(&self, req: &CompletionRequest, mut reply: CompletionResponse) -> CompletionResponse {
+        reply.usage = self.whole(req, reply.usage);
+        assert!(
+            reply.usage != Usage::default(),
+            "a whole reply is never billed zero"
+        );
+        reply
+    }
 }
 
 /// The usage the deltas of one reply report, totalled as a fold totals
