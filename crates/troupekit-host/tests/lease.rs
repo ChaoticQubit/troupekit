@@ -217,7 +217,9 @@ async fn a_failed_renew_mid_step_loses_the_step_unsaved_and_records_once() {
 }
 
 /// A queue that cannot renew leases is refused before the step: the job
-/// is not stepped and the error names the queue type.
+/// is not stepped and the error names the queue type. The job is left
+/// leased, not failed, so a renew error from a working store is retried;
+/// each time its lease expires the next claim is refused the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queue_that_cannot_renew_is_refused_before_the_step() {
     let gate = Arc::new(Gate::default());
@@ -239,4 +241,29 @@ async fn a_queue_that_cannot_renew_is_refused_before_the_step() {
     assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
     assert_eq!(s.saved(id).await.steps(), 0);
     assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Leased { .. })),
+        "the refused job is left leased, not failed: {:?}",
+        s.queue.job(id)
+    );
+    assert!(
+        runner
+            .tick(TickOptions::default())
+            .await
+            .unwrap()
+            .errors
+            .is_empty(),
+        "a live refused lease was claimed again"
+    );
+    s.clock.advance(300_000);
+    let again = runner.tick(TickOptions::default()).await.unwrap();
+    assert!(
+        again
+            .errors
+            .iter()
+            .any(|e| e.contains("does not renew leases")),
+        "the expired lease was not refused again: {again:?}"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
+    assert!(matches!(s.queue.job(id), Some(JobState::Leased { .. })));
 }
