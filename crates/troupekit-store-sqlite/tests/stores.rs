@@ -577,14 +577,43 @@ async fn hostile_names_are_stored_as_plain_data() {
         assert_eq!(s.period_total(name).await.unwrap(), 3);
     }
     let conn = rusqlite::Connection::open(&t.path).unwrap();
-    let tables: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
-            [],
-            |r| r.get(0),
-        )
+    let mut query = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
         .unwrap();
-    assert_eq!(tables, 19);
+    let tables: Vec<String> = query
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut expected = vec![
+        "blob_entry",
+        "branch_write",
+        "checkpoint",
+        "chunk",
+        "chunk_fts",
+        "chunk_fts_config",
+        "chunk_fts_data",
+        "chunk_fts_docsize",
+        "chunk_fts_idx",
+        "chunk_meta",
+        "index_page",
+        "ingest_source",
+        "interaction",
+        "job",
+        "lease_token",
+        "memory_entry",
+        "response_cache",
+        "run_fork",
+        "sqlite_sequence",
+        "tool_interaction",
+        "usage_hold",
+        "usage_hold_key",
+        "usage_op",
+        "usage_total",
+        "vector_index",
+    ];
+    expected.sort_unstable();
+    assert_eq!(tables, expected, "no hostile name created a table");
 }
 
 fn nested(depth: usize) -> serde_json::Value {
