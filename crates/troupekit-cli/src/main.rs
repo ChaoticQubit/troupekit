@@ -1,5 +1,17 @@
-//! The `troupekit` binary: `ingest` a folder, or view a `trace` file.
+//! The `troupekit` binary: `ingest` a folder into a SQLite vector index,
+//! or view a `trace` file as a tree and timeline or an HTML page.
+//!
+//! Install it with `cargo install troupekit-cli`; programs use the
+//! `troupekit` crate instead. The binary has no features.
+//!
 //! Exit codes: 0 success, 1 a failed run or failed files, 2 bad usage.
+//!
+//! # Examples
+//!
+//! ```text
+//! troupekit ingest docs --embedder hashing:256
+//! troupekit trace run.jsonl --html
+//! ```
 
 mod args;
 mod trace;
