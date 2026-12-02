@@ -1347,11 +1347,12 @@ impl Tool for StepTool {
                 map.insert(inner.clone(), v);
             }
         }
-        let out = self.inner.call(args, ctx).await?;
+        let mut out = self.inner.call(args, ctx).await?;
         if out.is_error {
             return Ok(out);
         }
-        Ok(ToolOutput::text(Value::String(out.content).to_string()))
+        out.content = Value::String(std::mem::take(&mut out.content)).to_string();
+        Ok(out)
     }
 }
 

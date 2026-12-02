@@ -76,6 +76,10 @@ async fn memory_backend_passes_the_suite() {
     let report = run(&Memory, Cases::all()).await;
     report.assert_clean(&[
         "blob_above_the_cap_is_too_large",
+        "ledger_record_against_a_live_hold_counts_once",
+        "ledger_record_retried_after_its_hold_was_released_counts_once",
+        "ledger_record_retried_after_its_hold_expired_counts_once",
+        "ledger_keeps_a_released_hold_30_days_from_its_first_release",
         "keyword_search_ranks_by_bm25",
         "processes_record_spend_without_loss",
         "processes_lease_each_job_once",

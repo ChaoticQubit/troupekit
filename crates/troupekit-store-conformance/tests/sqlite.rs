@@ -134,6 +134,7 @@ impl StoreFactory for Sqlite {
             Cap::BlobCap,
             Cap::Queue,
             Cap::Ledger,
+            Cap::Holds,
             Cap::Vectors,
             Cap::Keyword,
             Cap::Processes,

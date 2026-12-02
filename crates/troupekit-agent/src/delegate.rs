@@ -1,4 +1,4 @@
-use crate::budget::{Limits, PeriodLimit};
+use crate::budget::{HandedRoom, Limits, PeriodLimit, Reservation};
 use crate::error::AgentError;
 use crate::io::AgentIo;
 use crate::persona::Persona;
@@ -13,7 +13,7 @@ use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
-use troupekit_tools::{fence_capped, valid_tool_name, Tool, ToolContext, ToolError, ToolOutput};
+use troupekit_tools::{fence_capped, valid_tool_name, HeldRoom, Tool, ToolContext, ToolError, ToolOutput};
 
 /// Name of the tool a leader uses to hand a task to a coworker.
 /// Its arguments are `{coworker, task, context?}`; the coworker runs the
@@ -443,15 +443,20 @@ impl AgentTool {
         } else {
             Vec::new()
         };
-        let (recorded, owed) = self.hand_over(&mut run, shared).await;
+        let (recorded, owed, room) = self.hand_over(&mut run, shared).await;
         assert!(
             recorded.iter().all(|k| ctx.ledger_keys.contains(k))
-                && owed.iter().all(|(k, _)| recorded.contains(k)),
+                && owed.iter().all(|(k, _, _)| recorded.contains(k)),
             "only caller keys are reported as recorded or owed"
         );
-        self.reply(member, outcome, run.usage())
+        let out = self
+            .reply(member, outcome, run.usage())
             .with_recorded_keys(recorded)
-            .with_owed(owed)
+            .with_owed(owed);
+        if room.is_empty() {
+            return out;
+        }
+        out.with_room(HeldRoom(Arc::new(HandedRoom::new(room))))
     }
 
     /// Hands the caller what member `run` owes under the `shared` caller
@@ -459,27 +464,37 @@ impl AgentTool {
     /// records it again. A stored member is saved without the debt first;
     /// when that save fails, the debt stays with the member and its keys
     /// are left to the caller, which can overcount but never drops spend.
-    /// Output: the keys reported as recorded and the owed entries.
+    /// Either way the member's in-process room under the keys the caller
+    /// records goes with them, so it stays held until the caller records.
+    /// Entries with a hold id handed in earlier calls are handed again, so
+    /// a caller that crashed before saving its step never loses them.
+    /// Output: the keys reported as recorded, the owed entries with their
+    /// hold ids, and the in-process room handed over.
     async fn hand_over(
         &self,
         run: &mut AgentRun,
         shared: Vec<String>,
-    ) -> (Vec<String>, Vec<(String, Usage)>) {
+    ) -> (Vec<String>, Vec<(String, Usage, Option<u64>)>, Vec<Reservation>) {
+        let again = run.handed_again(&shared);
         let owed = run.hand_over_owed(&shared);
         if owed.is_empty() {
-            return (shared, Vec::new());
+            return (shared, again, Vec::new());
         }
+        let keys: Vec<String> = owed.iter().map(|(k, _, _)| k.clone()).collect();
         if let Some(store) = &self.settings.store {
             if store.save(run.checkpoint()).await.is_err() {
-                let keys: Vec<String> = owed.iter().map(|(k, _, _)| k.clone()).collect();
                 run.take_back_owed(owed);
-                let recorded = shared.into_iter().filter(|k| !keys.contains(k)).collect();
-                return (recorded, Vec::new());
+                let room = run.hand_room(&keys);
+                let recorded: Vec<String> = shared.into_iter().filter(|k| !keys.contains(k)).collect();
+                let again = again.into_iter().filter(|(k, _, _)| recorded.contains(k)).collect();
+                return (recorded, again, room);
             }
         }
-        run.release_if_settled(self.io.as_ref(), &owed).await;
-        let owed = owed.into_iter().map(|(k, u, _)| (k, u)).collect();
-        (shared, owed)
+        let room = run.hand_room(&keys);
+        run.hand_holds_over(self.io.as_ref(), &owed).await;
+        let mut owed = owed;
+        owed.extend(again);
+        (shared, owed, room)
     }
 }
 

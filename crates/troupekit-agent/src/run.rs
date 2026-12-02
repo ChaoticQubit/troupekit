@@ -133,6 +133,12 @@ pub struct AgentRun {
     parent: Option<(RunId, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unrecorded: Vec<(String, Usage, Option<u64>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handed: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handed_out: Vec<(String, Usage, u64)>,
+    #[serde(skip)]
+    passed: Vec<u64>,
     #[serde(skip)]
     kept: KeptHolds,
 }
@@ -248,6 +254,9 @@ impl AgentRun {
             host_failed: false,
             parent: None,
             unrecorded: Vec::new(),
+            handed: Vec::new(),
+            handed_out: Vec::new(),
+            passed: Vec::new(),
             kept: KeptHolds::default(),
         })
     }
@@ -275,6 +284,8 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
+        child.handed.clear();
+        child.handed_out.clear();
         assert_ne!(child.run_id, self.run_id, "a fork has its own run id");
         assert!(!child.owes(), "the parent alone records what it owes");
         assert_eq!(
@@ -445,6 +456,8 @@ impl AgentRun {
     /// owes nothing. Output: the entries in the order owed.
     pub fn take_owed(&mut self) -> Vec<(String, Usage, Option<u64>)> {
         let taken = std::mem::take(&mut self.unrecorded);
+        self.handed.clear();
+        self.handed_out.clear();
         assert!(!self.owes());
         taken
     }
@@ -453,13 +466,33 @@ impl AgentRun {
     /// a caller that takes the debt over, such as the caller of a member
     /// run on its ledger. Entries under other keys stay owed here. Taking
     /// any moves the run to its next step, so the caller saves it as such.
-    /// Output: the entries taken with their hold ids, in the order owed.
+    /// A hold a taken entry names that an entry left here also names is
+    /// marked handed, so this run never releases it while the caller may
+    /// still record under it; a handed id no entry left here names is
+    /// passed on, so the saved run no longer lists it. A taken entry with
+    /// a hold id is kept in `handed_out`, saved with the run, so a rerun
+    /// of the same call after a caller crash can hand it again.
+    /// Output: the entries taken, with hold ids.
     pub(crate) fn hand_over_owed(&mut self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
         let before = self.unrecorded.len();
         let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
             .into_iter()
             .partition(|(k, _, _)| keys.contains(k));
         self.unrecorded = kept;
+        for (_, _, h) in &taken {
+            let shared = h.filter(|id| self.unrecorded.iter().any(|(_, _, o)| *o == Some(*id)));
+            if let Some(id) = shared.filter(|id| !self.handed.contains(id)) {
+                self.handed.push(id);
+            }
+        }
+        for (k, u, h) in &taken {
+            if let Some(id) = h {
+                self.handed_out.push((k.clone(), *u, *id));
+            }
+        }
+        let was = self.handed.clone();
+        self.prune_handed();
+        self.passed = was.into_iter().filter(|id| !self.handed.contains(id)).collect();
         assert_eq!(taken.len() + self.unrecorded.len(), before);
         if !taken.is_empty() {
             self.steps += 1;
@@ -469,35 +502,95 @@ impl AgentRun {
 
     /// Puts back entries `hand_over_owed` took, hold ids included, when the
     /// caller could not take them over, such as when the member checkpoint
-    /// failed to save. Input: the entries. Output: none.
+    /// failed to save, and lists again the handed ids it passed on. A hold
+    /// it marked handed stays marked: never released here, it ends per
+    /// key on record or expires. Output: none.
     pub(crate) fn take_back_owed(&mut self, owed: Vec<(String, Usage, Option<u64>)>) {
+        for (k, u, h) in &owed {
+            let Some(id) = h else { continue };
+            let at = self.handed_out.iter().rposition(|(hk, hu, hid)| hk == k && hu == u && hid == id);
+            let at = at.expect("hand_over_owed kept every entry with an id");
+            self.handed_out.remove(at);
+        }
         self.unrecorded.splice(0..0, owed);
+        self.handed.append(&mut self.passed);
     }
 
-    /// Releases the holds the debt in `handed` was held under once this run
-    /// no longer needs them: each store hold `handed` names that no entry
-    /// still owed here names, kept or known only by id, as a restored run
-    /// knows it, and every kept hold once nothing is owed. A hold an owed
-    /// entry still names stays, so its `record_held` counts once.
-    pub(crate) async fn release_if_settled(&mut self, io: &dyn AgentIo, handed: &[(String, Usage, Option<u64>)]) {
+    /// Returns the entries with a hold id this run handed over under `keys`
+    /// in earlier calls, as saved with it. A caller that crashed before
+    /// saving its step reruns the call and gets them again; its
+    /// `record_held` adds nothing for a key it already recorded.
+    /// Output: the entries, with hold ids, in the order handed.
+    pub(crate) fn handed_again(&self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
+        self.handed_out
+            .iter()
+            .filter(|(k, _, _)| keys.contains(k))
+            .map(|(k, u, id)| (k.clone(), *u, Some(*id)))
+            .collect()
+    }
+
+    /// Keeps in `handed` only the hold ids an entry still owed here names,
+    /// so the list never outlives the debt that brought each id in.
+    /// Input: none. Output: none.
+    fn prune_handed(&mut self) {
+        let owed = &self.unrecorded;
+        self.handed.retain(|id| owed.iter().any(|(_, _, h)| *h == Some(*id)));
+        assert!(self.handed.len() <= self.unrecorded.len());
+    }
+
+    /// Takes over the debt a tool call handed back in `owed`, per caller
+    /// key in `keys`, with the hold id each entry was admitted under. The
+    /// id lets `settle` record it with `record_held`, so a retried settle
+    /// counts it once; the hold belongs to the run that took it, so this
+    /// run never releases it. Output: none.
+    fn take_over(&mut self, owed: &[(String, Usage, Option<u64>)], keys: &[String]) {
+        for (k, u, h) in owed.iter().filter(|(k, _, _)| keys.contains(k)) {
+            self.unrecorded.push((k.clone(), *u, *h));
+            if let Some(id) = h.filter(|id| !self.handed.contains(id)) {
+                self.handed.push(id);
+            }
+        }
+    }
+
+    /// Moves out the in-process room this run's kept holds take under
+    /// `keys`, for a caller that takes the keys' debt over and must keep it
+    /// held until it records. Store holds travel by id instead.
+    /// Output: the moved holds.
+    pub(crate) fn hand_room(&mut self, keys: &[String]) -> Vec<budget::Reservation> {
+        let room: Vec<budget::Reservation> = self
+            .kept
+            .0
+            .iter_mut()
+            .filter_map(|r| r.split_off(keys))
+            .collect();
+        assert!(room.iter().all(|r| r.stored().is_none()));
+        room
+    }
+
+    /// Takes the room a tool call handed over with its debt into this
+    /// run's kept holds, so `settle` frees it only after recording.
+    /// Input: the output's room. Output: none.
+    fn take_room(&mut self, room: Option<&troupekit_tools::HeldRoom>) {
+        let handed = room.and_then(|r| r.0.downcast_ref::<budget::HandedRoom>());
+        if let Some(handed) = handed {
+            self.kept.0.extend(handed.take());
+        }
+    }
+
+    /// Hands the store holds of the debt in `handed` over with it: this run
+    /// forgets each one without ending it, so the hold keeps the debt's
+    /// room until whoever records a key ends it there with `record_held`,
+    /// or it expires; `hand_over_owed` already marked a hold this run still
+    /// owes under. Once nothing is owed, settles to end the rest.
+    pub(crate) async fn hand_holds_over(&mut self, io: &dyn AgentIo, handed: &[(String, Usage, Option<u64>)]) {
+        self.passed.clear();
         let mut ids: Vec<u64> = handed.iter().filter_map(|(_, _, h)| *h).collect();
         ids.sort_unstable();
         ids.dedup();
-        ids.retain(|id| self.unrecorded.iter().all(|(_, _, h)| *h != Some(*id)));
         for id in ids {
-            let at = self.kept.0.iter().position(|r| r.stored() == Some(id));
-            if let Some(at) = at {
-                release(io, self.kept.0.remove(at)).await;
-                continue;
-            }
-            if let Err(e) = io.ledger().release(id).await {
-                trace!(
-                    Trace::Budget,
-                    "budget.release",
-                    ok = false,
-                    error = content(e.to_string()),
-                );
-            }
+            self.kept.0.retain(|r| r.stored() != Some(id));
+            let owed_here = self.unrecorded.iter().any(|(_, _, h)| *h == Some(id));
+            assert!(!owed_here || self.handed.contains(&id), "a shared hold is marked handed");
         }
         if !self.owes() {
             let settled = self.settle(io).await;
@@ -898,23 +991,31 @@ impl AgentRun {
     /// Records the cost the ledger has not taken yet, key by key, dropping
     /// each entry once its key took it, so a key already charged is never
     /// charged again. When nothing is left, releases the holds kept for
-    /// that cost, and the store holds named by the owed entries, which a
-    /// restored or cancelled run only knows by the id saved with each
-    /// entry. Output: the first ledger failure, with the rest kept.
+    /// that cost, and the store holds this run took that the owed entries
+    /// name, which a restored or cancelled run only knows by id; a hold a
+    /// tool call handed over stays with the run that took it.
+    /// Output: the first ledger failure, with the rest kept.
     async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
         let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
+        ids.sort_unstable();
         ids.dedup();
+        ids.retain(|id| !self.handed.contains(id));
+        let foreign = self.handed.clone();
+        self.prune_handed();
         while let Some((key, usage, hold)) = self.unrecorded.first().cloned() {
             match hold {
                 Some(id) => io.ledger().record_held(&key, usage, id).await?,
                 None => io.ledger().record(&key, usage).await?,
             }
             self.unrecorded.remove(0);
+            self.prune_handed();
         }
-        assert!(self.unrecorded.is_empty());
+        assert!(self.unrecorded.is_empty() && self.handed.is_empty());
         for reservation in std::mem::take(&mut self.kept.0) {
             ids.retain(|id| Some(*id) != reservation.stored());
-            release(io, reservation).await;
+            if reservation.stored().is_none_or(|id| !foreign.contains(&id)) {
+                release(io, reservation).await;
+            }
         }
         for id in ids {
             if let Err(e) = io.ledger().release(id).await {
@@ -1106,12 +1207,8 @@ impl AgentRun {
             let spent = unrecorded.filter(|_| out.usage != Usage::default());
             self.unrecorded
                 .extend(spent.map(|k| (k.clone(), out.usage, None)));
-            self.unrecorded.extend(
-                out.owed
-                    .iter()
-                    .filter(|(k, _)| keys.contains(k))
-                    .map(|(k, u)| (k.clone(), *u, None)),
-            );
+            self.take_room(out.room.as_ref());
+            self.take_over(&out.owed, &keys);
         }
         if let Err(e) = self.settle(io).await {
             trace!(

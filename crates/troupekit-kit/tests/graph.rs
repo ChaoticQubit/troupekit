@@ -704,3 +704,81 @@ async fn graph_resume_applies_the_stricter_current_limits() {
         "{resumed:?}"
     );
 }
+
+/// Answers with its input and reports 700 micros of spend, as a paid API
+/// tool does.
+#[tool]
+fn paid_lookup(input: String) -> troupekit::ToolOutput {
+    troupekit::ToolOutput::text(input).with_usage(Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+    })
+}
+
+/// Answers as a member that already recorded its 300 micros under
+/// `user-1` except the part the ledger refused, which it hands over.
+#[tool]
+fn handing_member(input: String) -> troupekit::ToolOutput {
+    let spent = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 300,
+    };
+    troupekit::ToolOutput::text(input)
+        .with_usage(spent)
+        .with_recorded_keys(vec!["user-1".into()])
+        .with_owed(vec![("user-1".into(), spent, None)])
+}
+
+fn user_cap() -> troupekit_agent::Limits {
+    troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A step tool's reported spend reaches the run and the ledger: the step
+/// wrapper keeps the inner output's usage, not only its content.
+#[tokio::test]
+async fn a_step_tools_spend_is_charged_and_recorded() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let report = Graph::new("g")
+        .step("pay", paid_lookup)
+        .limits(user_cap())
+        .ledger(ledger.clone())
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(report.usage().cost_usd_micros, 700, "the run did not charge the step's spend");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "the step's spend never reached the ledger"
+    );
+}
+
+/// A step tool that recorded its spend itself and hands back the part
+/// the ledger refused: the graph records only the handed part, once.
+#[tokio::test]
+async fn a_step_tools_handed_debt_is_recorded_once() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let report = Graph::new("g")
+        .step("ask", handing_member)
+        .limits(user_cap())
+        .ledger(ledger.clone())
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(report.usage().cost_usd_micros, 300);
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        300,
+        "the handed debt was lost or counted twice"
+    );
+}

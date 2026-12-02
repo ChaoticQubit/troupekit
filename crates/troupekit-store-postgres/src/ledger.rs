@@ -11,10 +11,32 @@ use troupekit_core::store::{Hold, UsageLedger};
 /// the sweep never waits and never joins a lock cycle with `settle_hold`.
 const EXPIRED_SWEEP_MAX: i64 = 1_000;
 
-/// How long an expired hold row stays before a `try_hold` sweep deletes
-/// it: 30 days. `held_in` already skips expired holds, so caps never see
-/// it; the row only tells `record_held` that a key was recorded once.
+/// How long an expired or released hold row stays before a `try_hold`
+/// sweep deletes it: 30 days. `end_hold` stores the negated end time in
+/// `expires_at_ms`, so `held_in` never counts an ended hold whatever any
+/// process's clock reads; the row only tells `record_held` which keys
+/// were already recorded.
 const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
+
+/// Ends hold `id` inside `tx` at `now_ms` and keeps its row: the expiry
+/// becomes the negated earlier of the expiry and `now_ms`, and a hold
+/// already ended keeps its time. Input: the transaction, schema, id and
+/// time. Output: `Ok` or the store error.
+async fn end_hold(tx: &Transaction<'_>, s: &str, id: i64, now_ms: i64) -> Result<(), CoreError> {
+    assert!(now_ms > 0, "an end time is after the epoch");
+    let ended = tx
+        .execute_typed(
+            &format!(
+                "UPDATE {s}.usage_hold SET expires_at_ms = -LEAST(expires_at_ms, $2) \
+                 WHERE id = $1 AND expires_at_ms > 0"
+            ),
+            &[(&id, INT8), (&now_ms, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+    assert!(ended <= 1, "a hold id names one hold");
+    Ok(())
+}
 
 /// Returns `keys` sorted by byte and without repeats: the one order every
 /// transaction locks ledger rows in, so two writers never wait on each
@@ -155,7 +177,7 @@ impl PgStore {
         tx.execute_typed(
             &format!(
                 "DELETE FROM {s}.usage_hold WHERE id IN (SELECT id FROM {s}.usage_hold \
-                 WHERE expires_at_ms <= $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)"
+                 WHERE expires_at_ms BETWEEN -$1 AND $1 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)"
             ),
             &[(&cutoff, INT8), (&EXPIRED_SWEEP_MAX, INT8)],
         )
@@ -211,24 +233,27 @@ impl PgStore {
         Ok(held)
     }
 
-    /// Ends the hold `id` that `try_hold` returned. An unknown or expired
-    /// id is a no-op. Output: `Ok` or a store error.
+    /// Ends the hold `id` that `try_hold` returned and keeps its row for
+    /// the retention, so a settle restored from before the release still
+    /// finds the keys it recorded. An unknown, expired or ended id is a
+    /// no-op. Output: `Ok` or a store error.
     pub async fn release_hold(&self, id: u64) -> Result<(), CoreError> {
         let Ok(id) = i64::try_from(id) else {
             return Ok(());
         };
-        self.one(
-            &format!("DELETE FROM {}.usage_hold WHERE id = $1", self.schema()),
-            &[(&id, INT8)],
-            false,
-        )
-        .await?;
-        Ok(())
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        let now = self.now_in(&tx).await?;
+        end_hold(&tx, self.schema(), id, now).await?;
+        tx.commit().await.map_err(pg)
     }
 
     /// Adds `usage` under each of the distinct `keys` and ends the hold
     /// `id` in one transaction, so no reader sees the cost both recorded
-    /// and held. An unknown or expired id still records. An error records
+    /// and held. The hold's row is kept, ended, as `release_hold` keeps
+    /// it. An unknown or expired id still records. An error records
     /// nothing and keeps the hold until it expires.
     pub async fn settle_hold(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
         let s = self.schema();
@@ -242,12 +267,8 @@ impl PgStore {
             add_usage(&tx, s, key, usage).await?;
         }
         if let Ok(id) = i64::try_from(id) {
-            tx.execute_typed(
-                &format!("DELETE FROM {s}.usage_hold WHERE id = $1"),
-                &[(&id, INT8)],
-            )
-            .await
-            .map_err(pg)?;
+            let now = self.now_in(&tx).await?;
+            end_hold(&tx, s, id, now).await?;
         }
         tx.commit().await.map_err(pg)
     }
@@ -283,9 +304,9 @@ impl UsageLedger for PgStore {
     }
 
     /// Ends hold `hold` on `key` and adds `usage` to `key` in one
-    /// transaction. A hold that is still live but no longer holds `key`
-    /// was recorded before, so nothing is added; an unknown or swept hold
-    /// records as `record` does. Output: `Ok` or a store error.
+    /// transaction. A hold whose row is kept, live, expired or released,
+    /// but no longer holds `key` was recorded before, so nothing is added;
+    /// an unknown or swept hold records as `record` does.
     async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
         let Ok(id) = i64::try_from(hold) else {
             return self.record(key, usage).await;
