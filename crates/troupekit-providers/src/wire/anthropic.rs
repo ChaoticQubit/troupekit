@@ -166,14 +166,13 @@ impl StreamDecoder {
         let mut delta = usage(u);
         if has_split {
             self.split_seen = true;
-        } else if self.split_seen {
-            if let Delta::Usage {
+        } else if self.split_seen
+            && let Delta::Usage {
                 cache_write_1h_tokens,
                 ..
             } = &mut delta
-            {
-                *cache_write_1h_tokens = None;
-            }
+        {
+            *cache_write_1h_tokens = None;
         }
         delta
     }
