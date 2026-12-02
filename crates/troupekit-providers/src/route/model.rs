@@ -49,8 +49,7 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
-    unrecorded: Mutex<HashMap<String, Usage>>,
-    parked_holds: Mutex<HashMap<String, Vec<u64>>>,
+    unrecorded: Mutex<Parked>,
     reserved: Mutex<u64>,
     admit: tokio::sync::Mutex<()>,
     ledger_io: Arc<tokio::sync::Mutex<()>>,
@@ -58,10 +57,37 @@ struct Shared {
     clock: Arc<dyn Clock>,
 }
 
+/// Spend parked and not yet written. `loose` sums per day key the spend
+/// of calls the ledger keeps no hold for, written with `record`; `held`
+/// keeps each held call's spend with its hold id and the day key the hold
+/// was taken under, written with `record_held`, so a write retried after
+/// it landed records nothing.
+#[derive(Debug, Default)]
+struct Parked {
+    loose: HashMap<String, Usage>,
+    held: Vec<(u64, String, Usage)>,
+}
+
+impl Parked {
+    /// Sums the spend parked under `key`, loose and held. Output: the sum.
+    fn usage(&self, key: &str) -> Usage {
+        let held = self.held.iter().filter(|(_, k, _)| k == key);
+        held.fold(
+            self.loose.get(key).copied().unwrap_or_default(),
+            |sum, (_, _, u)| sum + *u,
+        )
+    }
+
+    /// Whether nothing is parked. Output: true when both parts are empty.
+    fn is_empty(&self) -> bool {
+        self.loose.is_empty() && self.held.is_empty()
+    }
+}
+
 /// Worst-case spend of one in-flight remote call, held against the daily
 /// cap from dispatch until its reply is charged, so concurrent requests
 /// see it. When the ledger keeps holds, `stored` names the hold in the
-/// store, which other processes on the store see: `charge` hands it to
+/// store and the day key it holds, which other processes on the store see: `charge` hands it to
 /// the parked spend, which releases it once written, and `release` ends
 /// it for a call that spent nothing. A stored hold dropped any other way,
 /// as by a cancelled call, is released by a spawned task, and the store
@@ -70,7 +96,7 @@ struct Shared {
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
-    stored: Option<u64>,
+    stored: Option<(u64, String)>,
 }
 
 impl Reservation<'_> {
@@ -78,7 +104,7 @@ impl Reservation<'_> {
     /// the in-process amount on drop. A failed release leaves the store's
     /// hold to expire. Output: none.
     async fn release(mut self) {
-        if let Some(id) = self.stored.take() {
+        if let Some((id, _)) = self.stored.take() {
             release_hold(self.shared, id).await;
         }
     }
@@ -103,7 +129,7 @@ impl Drop for Reservation<'_> {
     /// spawned on the current runtime, best effort. Without a runtime, or
     /// when that release fails, the store expires the hold. Output: none.
     fn drop(&mut self) {
-        if let Some(id) = self.stored.take() {
+        if let Some((id, _)) = self.stored.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let ledger = Arc::clone(&self.shared.ledger);
                 runtime.spawn(async move {
@@ -246,8 +272,7 @@ impl RoutedModelBuilder {
             ledger: self
                 .ledger
                 .unwrap_or_else(|| Arc::new(DayLedger::default())),
-            unrecorded: Mutex::new(HashMap::new()),
-            parked_holds: Mutex::new(HashMap::new()),
+            unrecorded: Mutex::new(Parked::default()),
             reserved: Mutex::new(0),
             admit: tokio::sync::Mutex::new(()),
             ledger_io: Arc::new(tokio::sync::Mutex::new(())),
@@ -481,30 +506,27 @@ impl RoutedModel {
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        owed.get(key).copied().unwrap_or_default()
+        owed.usage(key)
     }
 
-    /// Parks one remote reply's `usage` under today's key before any await,
-    /// so a cancelled call never drops it, then writes the parked totals and
+    /// Parks one remote reply's `usage` before any await, so a cancelled
+    /// call never drops it: with `held`'s store hold under the hold's day
+    /// key, else under today's key. Then writes the parked spend and
     /// releases `held` under the admission lock, so an admission sees the
     /// charge or the reservation. Reads count parked spend until written.
     async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
-        let key = self.day_key();
         {
             let mut owed = self
                 .shared
                 .unrecorded
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            *owed.entry(key.clone()).or_default() += usage;
-            if let Some(id) = held.stored.take() {
-                self.shared
-                    .parked_holds
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .entry(key)
-                    .or_default()
-                    .push(id);
+            match held.stored.take() {
+                Some((id, key)) => {
+                    assert!(owed.held.iter().all(|(at, _, _)| *at != id));
+                    owed.held.push((id, key, usage));
+                }
+                None => *owed.loose.entry(self.day_key()).or_default() += usage,
             }
         }
         let _admit = self.shared.admit.lock().await;
@@ -553,40 +575,56 @@ impl RoutedModel {
     }
 }
 
-/// A copy of the parked spend, per day key, and the store holds parked
-/// with it, taken under the locks so `write_parked` writes without them.
-type ParkedSnapshot = (Vec<(String, Usage)>, HashMap<String, Vec<u64>>);
+/// Traces a parked write that failed and stays parked:
+/// `law.check route_spend_recorded held=false`. Input: the usage.
+/// Output: none.
+fn trace_unwritten(usage: Usage) {
+    trace!(
+        Trace::Laws,
+        "law.check",
+        law = "route_spend_recorded",
+        held = false,
+        owed_usd_micros = usage.cost_usd_micros,
+    );
+}
 
-/// Writes every parked total in `shared` to its ledger. An amount leaves
+/// Writes every parked amount in `shared` to its ledger. An amount leaves
 /// the parked map only after its write succeeds; a failed write stays
-/// parked, is retried on the next read or charge, and traces
-/// `law.check route_spend_recorded held=false`. The store holds parked
-/// with a written amount are released after the write, so another
-/// process counts that spend twice for a moment and never zero times.
+/// parked, is retried on the next read or charge, and is traced. A held
+/// call's spend is written with `record_held` under its hold, at most
+/// once, then the hold is released; loose spend is written with `record`.
 /// Output: none.
 async fn write_parked(shared: &Shared) {
-    let (parked, holds): ParkedSnapshot = {
+    let (loose, held): (Vec<(String, Usage)>, Vec<(u64, String, Usage)>) = {
         let owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
-        let holds = shared
-            .parked_holds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        (owed.iter().map(|(k, u)| (k.clone(), *u)).collect(), holds)
+        let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
+        (loose, owed.held.clone())
     };
-    for (key, usage) in parked {
-        if shared.ledger.record(&key, usage).await.is_err() {
-            trace!(
-                Trace::Laws,
-                "law.check",
-                law = "route_spend_recorded",
-                held = false,
-                owed_usd_micros = usage.cost_usd_micros,
-            );
+    for (id, key, usage) in held {
+        if shared.ledger.record_held(&key, usage, id).await.is_err() {
+            trace_unwritten(usage);
             continue;
         }
         {
             let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let before = owed.held.len();
+            owed.held.retain(|(at, _, _)| *at != id);
+            assert_eq!(
+                owed.held.len() + 1,
+                before,
+                "only the flush removes parked spend"
+            );
+        }
+        release_hold(shared, id).await;
+    }
+    for (key, usage) in loose {
+        if shared.ledger.record(&key, usage).await.is_err() {
+            trace_unwritten(usage);
+            continue;
+        }
+        {
+            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let owed = &mut owed.loose;
             let left = owed.get(&key).copied().unwrap_or_default();
             assert!(
                 left.cost_usd_micros >= usage.cost_usd_micros,
@@ -602,25 +640,6 @@ async fn write_parked(shared: &Shared) {
             } else {
                 owed.insert(key.clone(), rest);
             }
-        }
-        let written = holds.get(&key).cloned().unwrap_or_default();
-        if written.is_empty() {
-            continue;
-        }
-        {
-            let mut parked = shared
-                .parked_holds
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(ids) = parked.get_mut(&key) {
-                ids.retain(|id| !written.contains(id));
-                if ids.is_empty() {
-                    parked.remove(&key);
-                }
-            }
-        }
-        for id in written {
-            release_hold(shared, id).await;
         }
     }
 }
@@ -694,7 +713,7 @@ impl RoutedModel {
                         return Ok(Reservation {
                             shared,
                             amount: 0,
-                            stored: Some(id),
+                            stored: Some((id, key)),
                         });
                     }
                     Ok(Hold::Crossed(_)) => return Err(held_cap()),
