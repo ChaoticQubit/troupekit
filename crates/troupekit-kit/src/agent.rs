@@ -561,12 +561,17 @@ impl Agent {
         let (this, preamble) = {
             this.prepare(None, &route_ledger)?;
             let limits = this.limits.clone();
-            let cap = period_headroom(&limits, ledger.as_ref()).await?;
+            let hold = troupekit_agent::budget::hold_period_room(&limits, ledger.as_ref()).await?;
+            let cap = hold.as_ref().map(troupekit_agent::budget::PeriodHold::amount);
             let spent = std::sync::Mutex::new(troupekit_core::event::Usage::default());
             let attached = crate::memory::attach(this, &spent, cap).await;
             let spent = spent.into_inner().unwrap_or_else(|p| p.into_inner());
+            assert!(cap.is_none_or(|c| spent.cost_usd_micros <= c), "the ingest stays within the held room");
             if spent != troupekit_core::event::Usage::default() {
                 troupekit_agent::budget::record(&limits, ledger.as_ref(), spent).await?;
+            }
+            if let Some(hold) = hold {
+                hold.release(ledger.as_ref()).await?;
             }
             attached?
         };
@@ -980,24 +985,6 @@ impl Agent {
         }
         Ok(())
     }
-}
-
-/// The room left under the tightest period cap of `limits` in `ledger`,
-/// the most a build-time knowledge ingest may spend. Output: USD micros,
-/// `None` without a period cap, or the ledger error.
-#[cfg(feature = "knowledge")]
-async fn period_headroom(
-    limits: &Limits,
-    ledger: &dyn UsageLedger,
-) -> Result<Option<u64>, KitError> {
-    let mut room: Option<u64> = None;
-    for cap in [&limits.scope, &limits.user].into_iter().flatten() {
-        let left = cap
-            .max_usd_micros
-            .saturating_sub(ledger.period_total(&cap.key).await?);
-        room = Some(room.map_or(left, |r| r.min(left)));
-    }
-    Ok(room)
 }
 
 impl fmt::Debug for Agent {
