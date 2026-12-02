@@ -26,7 +26,9 @@ struct TroupekitDemoApp: App {
                 task.setTaskCompleted(success: false)
                 return
             }
-            controller.runBackgroundWindow(task)
+            MainActor.assumeIsolated {
+                controller.runBackgroundWindow(task)
+            }
         }
     }
 
