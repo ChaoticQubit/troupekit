@@ -319,13 +319,45 @@ fn lost_conflict(e: KitError) -> Result<CoreError, KitError> {
     }
 }
 
+tokio::task_local! {
+    /// The lease of the run whose `leased` task is running, for member
+    /// stores built before the run, which cannot be handed its keeper.
+    static HELD: LeaseKeeper;
+}
+
 /// A checkpoint store whose saves, prunes and branch-write drops first
-/// renew the run's lease, so a holder that lost the run never saves a step
+/// renew a run's lease: `keeper`, or without one the lease of the run
+/// whose task calls it, so a holder that lost the run never saves a step
 /// or deletes data the next holder reads. Branch writes and reads pass
 /// through: a finished branch stays kept for the next holder.
 pub(crate) struct LeasedStore {
     inner: Arc<dyn CheckpointStore>,
-    keeper: LeaseKeeper,
+    keeper: Option<LeaseKeeper>,
+}
+
+impl LeasedStore {
+    /// Renews the lease this store checks, if any. Output: `Ok` while it
+    /// is held or there is none, or `Conflict` once it was lost.
+    async fn check(&self) -> Result<(), CoreError> {
+        let keeper = match &self.keeper {
+            Some(keeper) => Some(keeper.clone()),
+            None => HELD.try_with(LeaseKeeper::clone).ok(),
+        };
+        match keeper {
+            Some(keeper) => keeper.check().await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Returns `store` behind the lease of whichever run's task saves to it,
+/// for a member's store, which is built once and saved to by every run
+/// that calls the member. Output: the member's store.
+pub(crate) fn held_store(store: Arc<dyn CheckpointStore>) -> Arc<dyn CheckpointStore> {
+    Arc::new(LeasedStore {
+        inner: store,
+        keeper: None,
+    })
 }
 
 /// Returns `store` behind `keeper`'s lease when there is one. Output: the
@@ -337,7 +369,7 @@ pub(crate) fn kept_store(
     match keeper {
         Some(keeper) => Arc::new(LeasedStore {
             inner: store,
-            keeper,
+            keeper: Some(keeper),
         }),
         None => store,
     }
@@ -346,7 +378,7 @@ pub(crate) fn kept_store(
 #[async_trait]
 impl CheckpointStore for LeasedStore {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
-        self.keeper.check().await?;
+        self.check().await?;
         self.inner.save(cp).await
     }
 
@@ -363,7 +395,7 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
-        self.keeper.check().await?;
+        self.check().await?;
         self.inner.prune(run_id, keep_last).await
     }
 
@@ -381,7 +413,7 @@ impl CheckpointStore for LeasedStore {
     }
 
     async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
-        self.keeper.check().await?;
+        self.check().await?;
         self.inner.drop_branch_writes(run_id, below).await
     }
 
@@ -457,7 +489,7 @@ pub(crate) async fn leased<T: Send + 'static>(
     let Some(held) = held else {
         return work.await;
     };
-    let ran = spawn_scoped(work).await;
+    let ran = spawn_scoped(HELD.scope(held.keeper(), work)).await;
     let released = held.release().await;
     let result = match ran {
         Ok(result) => result,

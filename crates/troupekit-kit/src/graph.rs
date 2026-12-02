@@ -1126,9 +1126,8 @@ impl BuiltGraph {
             lessor
                 .with_lease(run.run_id(), move |keeper| async move {
                     let mut run = run;
-                    graph
-                        .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
-                        .await
+                    let io = graph.inner.io.kept(keeper.clone());
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
                 })
                 .await
         })
@@ -1155,9 +1154,8 @@ impl BuiltGraph {
             lessor
                 .with_lease(run_id, move |keeper| async move {
                     let mut run = graph.load(run_id).await?;
-                    graph
-                        .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
-                        .await
+                    let io = graph.inner.io.kept(keeper.clone());
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
                 })
                 .await
         })
@@ -1195,9 +1193,8 @@ impl BuiltGraph {
                     let mut run = graph.load(run_id).await?;
                     run.resume(&node, value)?;
                     graph.keep_held(&run, keeper.as_ref()).await?;
-                    graph
-                        .finish(&graph.inner.io, &mut run, &stop, busy, keeper)
-                        .await
+                    let io = graph.inner.io.kept(keeper.clone());
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
                 })
                 .await
         })
