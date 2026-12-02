@@ -998,17 +998,32 @@ impl BuiltGraph {
     pub(crate) fn busy(&self, run_id: RunId) -> Result<Busy, KitError> {
         let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
         if !busy.insert(run_id) {
-            return Err(KitError::config(
-                &self.inner.owner,
-                format!(
-                    "run {run_id} is in flight in this process; wait for it or cancel it first"
-                ),
-            ));
+            return Err(self.in_flight(run_id));
         }
         Ok(Busy {
             inner: self.inner.clone(),
             run_id,
         })
+    }
+
+    /// Takes run `run_id` for one edit: the process-wide claim the step
+    /// loops hold, so no build of any graph in this process steps it
+    /// meanwhile, then this graph's busy set. Output: the guards, which
+    /// drop busy first, or `Config` while any caller steps or edits it.
+    pub(crate) fn hold_for_edit(&self, run_id: RunId) -> Result<(Busy, Claim), KitError> {
+        let Some(claim) = Claim::try_take(run_id) else {
+            return Err(self.in_flight(run_id));
+        };
+        let busy = self.busy(run_id)?;
+        Ok((busy, claim))
+    }
+
+    /// The error for run `run_id` taken by another call in this process.
+    fn in_flight(&self, run_id: RunId) -> KitError {
+        KitError::config(
+            &self.inner.owner,
+            format!("run {run_id} is in flight in this process; wait for it or cancel it first"),
+        )
     }
 
     /// Returns the trace file this graph writes, one root span per run.

@@ -73,15 +73,15 @@ impl BuiltGraph {
     /// Sets the output of node `node` of paused or unfinished run `run_id`
     /// to `value` (text for a step or agent) and keeps it as one step;
     /// `resume` continues from it. A finished run is forked first.
-    /// Returns the graph error for a refused edit, or `Config` while this
-    /// graph steps or edits the run in this process.
+    /// Returns the graph error for a refused edit, or `Config` while any
+    /// graph built in this process steps or edits the run.
     pub async fn update_state(
         &self,
         run_id: RunId,
         node: &str,
         value: Value,
     ) -> Result<(), KitError> {
-        let _busy = self.busy(run_id)?;
+        let _held = self.hold_for_edit(run_id)?;
         let mut run = self.load(run_id).await?;
         let before = run.steps();
         run.update_state(node, value, Some(node))?;
