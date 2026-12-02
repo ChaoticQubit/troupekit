@@ -150,28 +150,56 @@ CREATE TABLE IF NOT EXISTS usage_op (
 CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
 ";
 
-/// Makes `usage_op` with `USAGE_OP` in one `BEGIN IMMEDIATE` transaction
-/// on a file at version `latest`, left at that version. A file at any
-/// other version, such as one a newer troupekit migrated meanwhile, is
-/// refused untouched. Input: the connection and the latest version.
-/// Output: `Ok` or `CoreError::Store`.
+/// Makes `usage_op` with `USAGE_OP` on a file at version `latest`, left
+/// at that version. When the table and its index are already there it
+/// only reads, so open never waits on another writer for it; otherwise it
+/// makes them in one `BEGIN IMMEDIATE` transaction. A file at any other
+/// version is refused untouched. Output: `Ok` or `CoreError::Store`.
 pub(crate) fn make_usage_op(conn: &mut Connection, latest: u32) -> Result<(), CoreError> {
+    if usage_op_made(conn)? {
+        return at_version(read_header(conn)?, latest);
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db)?;
-    let version = read_header(&tx)?.user_version;
-    if version != latest {
-        return Err(CoreError::Store(format!(
-            "store is version {version}, this troupekit reads up to {latest}"
-        )));
-    }
+    at_version(read_header(&tx)?, latest)?;
     tx.execute_batch(USAGE_OP).map_err(db)?;
+    assert!(usage_op_made(&tx)?, "usage_op and its index were made");
     assert_eq!(
         read_header(&tx)?.user_version,
         latest,
         "usage_op keeps the version"
     );
     tx.commit().map_err(db)
+}
+
+/// Tells whether the file has both the `usage_op` table and its
+/// `usage_op_at` index, in one read. Input: the connection.
+/// Output: true when both are there, or the database error.
+fn usage_op_made(conn: &Connection) -> Result<bool, CoreError> {
+    let found: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE \
+             (type = 'table' AND name = 'usage_op') OR (type = 'index' AND name = 'usage_op_at')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    assert!((0..=2).contains(&found), "one table and one index");
+    Ok(found == 2)
+}
+
+/// Refuses a `header` whose version is not `latest`, such as a file a
+/// newer troupekit migrated meanwhile. Input: the header and the latest
+/// version. Output: `Ok` or `CoreError::Store`.
+fn at_version(header: Header, latest: u32) -> Result<(), CoreError> {
+    let version = header.user_version;
+    if version != latest {
+        return Err(CoreError::Store(format!(
+            "store is version {version}, this troupekit reads up to {latest}"
+        )));
+    }
+    Ok(())
 }
 
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
