@@ -1,14 +1,14 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::knowledge::Embedder;
-use troupekit::{agent, Agent, AgentMemory, Graph, KitError, Knowledge, Storage};
-use troupekit_context::embed::HashingEmbedder;
+use troupekit::{Agent, AgentMemory, Graph, KitError, Knowledge, Storage, agent};
 use troupekit_context::ContextError;
+use troupekit_context::embed::HashingEmbedder;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 
 const MEMORY_TOOLS: [&str; 5] = [

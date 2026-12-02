@@ -5,7 +5,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{check_record_op, LedgerId, PeriodLimit};
+use troupekit_core::store::{LedgerId, PeriodLimit, check_record_op};
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
 /// Per-call context handed to every tool, cheap to clone across awaits.

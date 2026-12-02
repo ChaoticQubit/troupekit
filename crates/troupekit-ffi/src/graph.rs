@@ -1,5 +1,5 @@
 use crate::agent::AgentBuilder;
-use crate::cancel::{neutral as neutral_token, CancelToken};
+use crate::cancel::{CancelToken, neutral as neutral_token};
 use crate::error::TroupekitError;
 use crate::host::{HostTool, ToolBridge, TraceBridge, TraceListener};
 use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};

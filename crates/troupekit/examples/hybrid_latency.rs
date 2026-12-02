@@ -9,10 +9,10 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use troupekit::context::embed::Embedder;
-use troupekit::context::hybrid::{hybrid_search, HybridConfig};
-use troupekit::context::ingest::{META_ORIGIN, META_SCOPE, META_SOURCE};
 use troupekit::context::ContextError;
+use troupekit::context::embed::Embedder;
+use troupekit::context::hybrid::{HybridConfig, hybrid_search};
+use troupekit::context::ingest::{META_ORIGIN, META_SCOPE, META_SOURCE};
 use troupekit::core::store::{Filter, VectorRecord, VectorStore};
 use troupekit::{HnswParams, IndexKind, Quantization, SqliteStore, VectorSettings};
 

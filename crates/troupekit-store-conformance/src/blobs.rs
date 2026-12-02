@@ -1,6 +1,6 @@
 //! Blob cases: round trip, replace, unknown path and the size cap.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, BLOB_CAP};
+use crate::{BLOB_CAP, Cap, Case, CaseFuture, Opened, ensure, ok, slot};
 use std::sync::Arc;
 use troupekit_core::error::CoreError;
 use troupekit_core::store::BlobStore;

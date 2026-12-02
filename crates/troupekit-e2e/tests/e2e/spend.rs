@@ -1,14 +1,14 @@
-use crate::harness::{child, is_role, nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role, nonce};
 use crate::row;
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use troupekit::AsTool;
 use troupekit::agent::{Limits, PeriodLimit};
 use troupekit::core::event::{PauseReason, Usage};
 use troupekit::prelude::*;
 use troupekit::providers::reqwest_transport::ReqwestTransport;
 use troupekit::providers::transport::{Body, HttpError, HttpRequest, HttpResponse, Transport};
-use troupekit::AsTool;
 
 /// Answer in one short sentence.
 #[agent(model = "anthropic/claude-haiku-5-5")]

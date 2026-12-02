@@ -1,11 +1,11 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::store::Checkpoint;
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{Conditions, GraphOutcome, GraphRun, SimpleGraphIo, Stop, Workflow};
 use troupekit_providers::Price;
 use troupekit_tools::{ToolError, ToolOutput, ToolRegistry};
@@ -198,7 +198,9 @@ const GOLDEN: [Golden; 6] = [
 fn persona(name: &str, extra: &str) -> (String, String) {
     (
         format!("{name}.toml"),
-        format!("name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"),
+        format!(
+            "name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"
+        ),
     )
 }
 

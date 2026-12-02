@@ -1,6 +1,6 @@
 use crate::catalog::LocalSpec;
 use crate::error::LocalError;
-use crate::sha256::{to_hex, Sha256};
+use crate::sha256::{Sha256, to_hex};
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Write};
@@ -322,7 +322,7 @@ fn create_part_file(dir: &Path, id: &str) -> Result<(PathBuf, File), LocalError>
                 return Err(LocalError::Cache(format!(
                     "cannot create {}: {e}",
                     part.display()
-                )))
+                )));
             }
         }
     }

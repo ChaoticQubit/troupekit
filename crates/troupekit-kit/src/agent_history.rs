@@ -1,4 +1,4 @@
-use crate::built::{detached, BuiltAgent, Claim, Input, RunOutcome};
+use crate::built::{BuiltAgent, Claim, Input, RunOutcome, detached};
 use crate::error::KitError;
 use std::sync::Arc;
 use tokio::sync::Semaphore;

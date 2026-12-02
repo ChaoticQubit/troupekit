@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
-use troupekit_trace::{trace, Trace};
+use troupekit_trace::{Trace, trace};
 
 /// Waits between retries. `TokioSleep` is the real clock; tests inject a
 /// recorder so no test sleeps.

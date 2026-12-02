@@ -3,8 +3,8 @@ use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
 use crate::status::{bad_request, decode_error, redact_secret, redacted_status_error};
-use crate::transport::{read_body, HttpError, HttpErrorKind, HttpRequest, Transport};
-use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
+use crate::transport::{HttpError, HttpErrorKind, HttpRequest, Transport, read_body};
+use crate::wire::{self, AuthStyle, Decoder, Protocol, Quirks, anthropic};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
-use troupekit_trace::{trace_span, url_for_trace, Span, Trace};
+use troupekit_trace::{Span, Trace, trace_span, url_for_trace};
 
 /// Largest reply body or stream, in bytes, a model reads before failing
 /// with `Decode`. Bounds memory against a runaway or hostile server.
@@ -220,7 +220,7 @@ impl Endpoint {
                 return Err(ProviderError::new(
                     ProviderErrorKind::Auth,
                     "this endpoint needs an API key",
-                ))
+                ));
             }
             (AuthStyle::Bearer, Some(k)) => {
                 Some(("authorization", format!("Bearer {}", k.expose())))

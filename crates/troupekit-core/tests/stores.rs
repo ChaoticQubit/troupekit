@@ -292,14 +292,15 @@ async fn inmem_checkpoints_emit_store_spans() {
             })
             .await
             .unwrap();
-            assert!(s
-                .save(Checkpoint {
+            assert!(
+                s.save(Checkpoint {
                     run_id: run,
                     step: 5,
                     state: json!({})
                 })
                 .await
-                .is_err());
+                .is_err()
+            );
             s.latest(run).await.unwrap();
         })
         .await;
@@ -315,9 +316,11 @@ async fn inmem_checkpoints_emit_store_spans() {
         names,
         ["checkpoint.save", "checkpoint.save", "checkpoint.latest"]
     );
-    assert!(starts
-        .iter()
-        .all(|r| r["cat"] == "store" && r["fields"]["run"] == run.to_string().as_str()));
+    assert!(
+        starts
+            .iter()
+            .all(|r| r["cat"] == "store" && r["fields"]["run"] == run.to_string().as_str())
+    );
     assert_eq!(starts[0]["fields"]["step"], 1);
     let oks: Vec<bool> = records
         .iter()
@@ -389,18 +392,21 @@ async fn branch_writes_outlive_save_until_dropped() {
     let s = InMemCheckpoints::with_history();
     let run = RunId::new();
     save_steps(&s, run, 1).await;
-    assert!(s
-        .save_branch(run, 1, BranchWrite::new(1, "b", json!("b1")))
-        .await
-        .unwrap());
-    assert!(s
-        .save_branch(run, 1, BranchWrite::new(0, "a", json!("a1")))
-        .await
-        .unwrap());
-    assert!(s
-        .save_branch(run, 2, BranchWrite::new(0, "a", json!("a2")))
-        .await
-        .unwrap());
+    assert!(
+        s.save_branch(run, 1, BranchWrite::new(1, "b", json!("b1")))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.save_branch(run, 1, BranchWrite::new(0, "a", json!("a1")))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.save_branch(run, 2, BranchWrite::new(0, "a", json!("a2")))
+            .await
+            .unwrap()
+    );
     let writes = s.branch_writes(run, 1).await.unwrap();
     let order: Vec<(u32, &str)> = writes.iter().map(|w| (w.branch(), w.node())).collect();
     assert_eq!(order, vec![(0, "a"), (1, "b")]);

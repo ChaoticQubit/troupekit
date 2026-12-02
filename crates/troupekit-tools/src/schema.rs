@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 pub use serde_json::Value;
-use serde_json::{json, Map};
+use serde_json::{Map, json};
 
 /// The JSON Schema of a type as a tool's arguments or one of their fields,
 /// in the draft 2020-12 form models read. Derive it with

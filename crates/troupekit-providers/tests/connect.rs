@@ -87,12 +87,16 @@ fn connect_errors_name_the_problem() {
         catalog.connect_with("anthropic/claude-opus-5-5", None, transport()),
         Err(CatalogError::MissingKey(_))
     ));
-    assert!(catalog
-        .connect_with("lmstudio/local-model", None, transport())
-        .is_ok());
-    assert!(catalog
-        .connect_with("openrouter/anthropic/claude-opus-5.5", key(), transport())
-        .is_ok());
+    assert!(
+        catalog
+            .connect_with("lmstudio/local-model", None, transport())
+            .is_ok()
+    );
+    assert!(
+        catalog
+            .connect_with("openrouter/anthropic/claude-opus-5.5", key(), transport())
+            .is_ok()
+    );
 }
 
 #[cfg(feature = "reqwest")]

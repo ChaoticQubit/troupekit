@@ -1,9 +1,9 @@
 use crate::pending::bounded;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use troupekit_agent::{Limits, PersonaLoader, SimpleIo};
 use troupekit_graph::testing::GatedTool;
-use troupekit_graph::{Flow, GraphOutcome, GraphRun, SimpleGraphIo, Workflow, GRAPH_FORMAT_FLOW};
+use troupekit_graph::{Flow, GRAPH_FORMAT_FLOW, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
 use troupekit_tools::{ToolOutput, ToolRegistry};
 
 const ORDERS: [[usize; 3]; 6] = [
@@ -996,7 +996,7 @@ async fn deferred_node_runs_once() {
 #[tokio::test]
 async fn deferred_agent_with_a_model_override_runs_last_on_its_model() {
     use troupekit_agent::MemorySource;
-    use troupekit_graph::testing::{text_reply, FnModel};
+    use troupekit_graph::testing::{FnModel, text_reply};
     use troupekit_providers::Price;
     let price = Price {
         input_usd_micros_per_mtok: 1_000_000,
@@ -1047,12 +1047,12 @@ async fn deferred_agent_with_a_model_override_runs_last_on_its_model() {
 }
 
 mod split {
-    use serde_json::{json, Map};
+    use serde_json::{Map, json};
     use std::sync::{Arc, Mutex};
     use troupekit_agent::budget::estimate;
     use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo};
     use troupekit_core::event::PauseReason;
-    use troupekit_graph::testing::{text_reply, FnModel, GatedTool};
+    use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
     use troupekit_graph::{BudgetSplit, Flow, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
     use troupekit_providers::Price;
     use troupekit_tools::{ToolOutput, ToolRegistry};

@@ -1,6 +1,6 @@
 use crate::tools_mod::{add, echo_type, has_run, small};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use troupekit::{JsonSchema, Tool};
 use troupekit_tools::ToolContext;

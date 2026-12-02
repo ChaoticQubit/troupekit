@@ -1,4 +1,4 @@
-use crate::harness::{ready, Mode, Spend};
+use crate::harness::{Mode, Spend, ready};
 use crate::row;
 use crate::spend_truth::Tee;
 use async_trait::async_trait;

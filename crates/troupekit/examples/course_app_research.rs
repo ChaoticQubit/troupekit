@@ -1,10 +1,10 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use troupekit::ToolContext;
 use troupekit::agent::Limits;
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
-use troupekit::ToolContext;
 
 const MODEL: &str = "anthropic/claude-haiku-5-5";
 const MODE: &str = "COURSE_RESEARCH_MODE";

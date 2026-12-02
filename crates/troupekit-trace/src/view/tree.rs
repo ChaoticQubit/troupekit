@@ -337,7 +337,10 @@ impl SpanTree {
         if self.nodes[index].end_us.is_some() {
             return Err(());
         }
-        let err = rec.str("err").ok().map(|text| self.cut(text, TEXT_BYTES_MAX));
+        let err = rec
+            .str("err")
+            .ok()
+            .map(|text| self.cut(text, TEXT_BYTES_MAX));
         let fields = self.fields(rec);
         let node = &mut self.nodes[index];
         node.end_us = Some(end_us);
@@ -416,7 +419,6 @@ impl Record<'_> {
             _ => Err(()),
         }
     }
-
 }
 
 fn field_value(value: &Json) -> FieldValue {

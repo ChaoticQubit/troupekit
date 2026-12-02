@@ -10,10 +10,10 @@ use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 pub use troupekit_core::http::{
-    media_type, read_limited, Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
-    Method, Transport,
+    Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse, Method, Transport,
+    media_type, read_limited,
 };
-use troupekit_trace::{content, trace_span, url_for_trace, Trace};
+use troupekit_trace::{Trace, content, trace_span, url_for_trace};
 #[cfg(feature = "reqwest")]
 use url::{Host, Url};
 
@@ -539,12 +539,17 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     fn redirect(to: &str) -> String {
-        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
     }
 
     #[cfg(feature = "reqwest")]
     fn ok(mime: &str, body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[cfg(feature = "reqwest")]

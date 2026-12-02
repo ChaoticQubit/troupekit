@@ -1,10 +1,10 @@
 use crate::error::LocalError;
 use crate::model::{ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, LocalModel};
 use crate::reply::{after_think, answer_of, opens_think, parse_reply, unclosed_think};
-use crate::tools::{request_grammar, turn_prompt, ToolMode};
+use crate::tools::{ToolMode, request_grammar, turn_prompt};
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
@@ -215,7 +215,7 @@ impl LocalChat {
                         return Err(ProviderError::new(
                             ProviderErrorKind::BadRequest,
                             "local models do not take images",
-                        ))
+                        ));
                     }
                     ContentPart::Hosted { .. } | ContentPart::Reasoning { .. } => {}
                 }

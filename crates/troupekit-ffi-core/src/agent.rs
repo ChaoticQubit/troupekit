@@ -2,7 +2,7 @@ use crate::error::{ErrorCode, FfiError};
 #[cfg(feature = "knowledge")]
 use crate::host::HostEmbedder;
 use crate::host::{
-    trace_categories, trace_sink, HostModel, HostTool, HostTransport, TraceListener,
+    HostModel, HostTool, HostTransport, TraceListener, trace_categories, trace_sink,
 };
 use crate::host_transport::{origin, wrap_transport};
 #[cfg(feature = "knowledge")]
@@ -16,10 +16,10 @@ use std::time::Duration;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_kit::{Agent, BuiltAgent, StreamSettings};
-use troupekit_providers::model::MAX_REPLY_BYTES;
-use troupekit_providers::wire::AuthStyle;
 use troupekit_providers::Catalog;
 use troupekit_providers::Price;
+use troupekit_providers::model::MAX_REPLY_BYTES;
+use troupekit_providers::wire::AuthStyle;
 
 /// Builds an agent in steps from the host language. Every setter
 /// returns the same builder, so calls chain; nothing is checked until

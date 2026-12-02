@@ -2,7 +2,7 @@ use crate::error::WorkflowError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use troupekit_agent::dsl::{is_ident, parse_call, Call};
+use troupekit_agent::dsl::{Call, is_ident, parse_call};
 use troupekit_agent::persona::{toml_error, trace_keys, valid_name};
 use troupekit_agent::{compile_output, validate};
 use troupekit_tools::valid_tool_name;
@@ -241,7 +241,7 @@ impl Workflow {
             }
             match (&from.kind, &e.when) {
                 (NodeKind::Router { .. }, None) => {
-                    return Err((field("when"), "a router edge needs `when`".into()))
+                    return Err((field("when"), "a router edge needs `when`".into()));
                 }
                 (NodeKind::Router { .. }, Some(w)) => {
                     if w.trim().is_empty() {
@@ -256,7 +256,7 @@ impl Workflow {
                     }
                 }
                 (_, Some(_)) => {
-                    return Err((field("when"), "only router edges have `when`".into()))
+                    return Err((field("when"), "only router edges have `when`".into()));
                 }
                 (_, None) => {}
             }
@@ -265,7 +265,7 @@ impl Workflow {
             let out = self.next(&n.id).len();
             match n.kind {
                 NodeKind::End if out > 0 => {
-                    return Err(nf(&n.id, "an end node has no out-edges".into()))
+                    return Err(nf(&n.id, "an end node has no out-edges".into()));
                 }
                 NodeKind::End => {}
                 _ if out == 0 => return Err(nf(&n.id, "has no out-edges".into())),
@@ -476,7 +476,7 @@ fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, S
             return Err(e(
                 "kind",
                 format!("unknown kind `{other}`; use agent, tool, human, router, join or end"),
-            ))
+            ));
         }
     };
     if let Some((f, _)) = set.iter().find(|(f, s)| *s && !allowed.contains(f)) {
@@ -532,7 +532,7 @@ fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, S
                     return Err(e(
                         "ask",
                         format!("`{other}` must be `approval` or `question`"),
-                    ))
+                    ));
                 }
             };
             let w = n

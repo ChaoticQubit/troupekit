@@ -22,17 +22,17 @@ pub mod schema;
 
 pub use io::{AgentIo, EventSink, ModelHandle, SimpleIo, VecSink};
 pub use run::{
-    drive, shared_cache_warning, AgentRun, PendingCall, RunState, StepOutcome, RUN_FORMAT,
+    AgentRun, PendingCall, RUN_FORMAT, RunState, StepOutcome, drive, shared_cache_warning,
 };
 pub use troupekit_context::embed::Embedder;
 
 pub use budget::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
 pub use delegate::{AgentTool, DelegateSettings, DelegationTools};
-pub use dsl::{parse_call, Call};
+pub use dsl::{Call, parse_call};
 pub use error::{AgentError, PersonaError};
 pub use eval::{EvalFn, EvalRegistry};
-pub use loader::{builtin, DirSource, MemorySource, PersonaLoader, PersonaSource};
+pub use loader::{DirSource, MemorySource, PersonaLoader, PersonaSource, builtin};
 pub use persona::{
-    Budget, CacheMatch, CacheSettings, Persona, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS,
+    Budget, CacheMatch, CacheSettings, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, Persona,
 };
 pub use schema::{compile_output, validate};

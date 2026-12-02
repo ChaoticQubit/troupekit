@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 /// In-memory `CheckpointStore` for tests and examples.
 /// `default()` keeps only the latest checkpoint per run and no branch writes

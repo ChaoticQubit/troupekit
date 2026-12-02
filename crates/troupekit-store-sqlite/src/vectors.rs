@@ -1,15 +1,15 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use troupekit_core::error::CoreError;
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorRecord, VectorStore};
 use troupekit_index::{
-    new_index, HnswParams, IndexError, IndexKind, PageChange, PageKey, Quantization, VectorIndex,
-    MAX_DIMS, MAX_K,
+    HnswParams, IndexError, IndexKind, MAX_DIMS, MAX_K, PageChange, PageKey, Quantization,
+    VectorIndex, new_index,
 };
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 const NAME_BYTES_MAX: usize = 64;
 const ID_BYTES_MAX: usize = 256;
@@ -458,9 +458,10 @@ fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
     {
         map.remove(&state.name);
     }
-    assert!(map
-        .get(&state.name)
-        .is_none_or(|cached| !Arc::ptr_eq(cached, state)));
+    assert!(
+        map.get(&state.name)
+            .is_none_or(|cached| !Arc::ptr_eq(cached, state))
+    );
 }
 
 impl SqliteVectors {

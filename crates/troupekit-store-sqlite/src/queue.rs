@@ -1,7 +1,7 @@
 use crate::stores::{corrupt, immediate};
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -41,7 +41,7 @@ fn to_state(row: Row) -> Result<JobState, CoreError> {
         (state, ..) => {
             return Err(corrupt(format!(
                 "job row in state {state:?} has a bad shape"
-            )))
+            )));
         }
     };
     Ok(state)
@@ -265,7 +265,7 @@ fn claim_one(tx: &Transaction<'_>, run: &str, now: i64, until_ms: i64) -> Result
             None
         }
         JobState::Done | JobState::Failed { .. } => {
-            return Err(corrupt(format!("ended job {run} has a claim time")))
+            return Err(corrupt(format!("ended job {run} has a claim time")));
         }
     };
     let attempts = attempts
@@ -413,7 +413,7 @@ impl JobQueue for SqliteStore {
             let current = read_held(&tx, &run)?;
             let next_due_ms = match &current {
                 Some((JobState::Leased { until_ms: held, .. }, ..)) if *held > now => {
-                    return Ok(None)
+                    return Ok(None);
                 }
                 Some((JobState::Leased { next_due_ms, .. }, ..)) => *next_due_ms,
                 _ => None,

@@ -1,7 +1,7 @@
-use crate::run::{counted, FakeModel, Reply};
-use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::run::{FakeModel, Reply, counted};
+use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_agent::io::SimpleIo;
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{AgentError, AgentTool, DelegateSettings, DelegationTools, Limits, Persona};

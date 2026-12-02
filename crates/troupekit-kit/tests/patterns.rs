@@ -1,11 +1,11 @@
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::{Agent, Crew, Graph, Handoff, KitError, Task, Team};
 use troupekit_agent::Limits;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, Price, StopReason};
 
 const PAID: Price = Price {

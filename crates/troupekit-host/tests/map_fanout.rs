@@ -1,4 +1,4 @@
-use crate::map_fanout_example::{measure, percentile, Shape};
+use crate::map_fanout_example::{Shape, measure, percentile};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn map_fanout_example_runs_small() {

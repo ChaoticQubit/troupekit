@@ -1,6 +1,6 @@
 use crate::host::EventListener;
 use crate::records::{FfiEvent, FfiEventKind, FfiPause, FfiUsage};
-use crate::stream::{mirror, RunStream};
+use crate::stream::{RunStream, mirror};
 use crate::{ErrorCode, FfiError};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};

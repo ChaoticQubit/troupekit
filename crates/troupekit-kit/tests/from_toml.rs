@@ -1,10 +1,10 @@
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use troupekit::{tool, Agent, Graph, KitError};
+use troupekit::{Agent, Graph, KitError, tool};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 use troupekit_tools::Tool;
 
@@ -220,10 +220,12 @@ async fn toml_file_reads_instructions_file_beside_it() {
         .await
         .unwrap();
     assert_eq!(built.persona().instructions, "Quote the order line.");
-    assert!(built
-        .persona()
-        .system_prompt()
-        .contains("Quote the order line."));
+    assert!(
+        built
+            .persona()
+            .system_prompt()
+            .contains("Quote the order line.")
+    );
 }
 
 #[tokio::test]

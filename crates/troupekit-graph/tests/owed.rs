@@ -1,13 +1,13 @@
 use async_trait::async_trait;
-use serde_json::{json, Map};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use serde_json::{Map, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_agent::{InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::{PauseReason, Usage};
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::UsageLedger;
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
 use troupekit_providers::{CompletionResponse, Price, StopReason};
 use troupekit_tools::{OwedEntry, ToolOutput, ToolRegistry};

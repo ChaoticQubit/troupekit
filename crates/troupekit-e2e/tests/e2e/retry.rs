@@ -1,4 +1,4 @@
-use crate::harness::{ready, Mode, Spend};
+use crate::harness::{Mode, Spend, ready};
 use crate::row;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

@@ -1,4 +1,4 @@
-use crate::run::{calls, persona, setup, step_to_end, text, PRICE, Q};
+use crate::run::{PRICE, Q, calls, persona, setup, step_to_end, text};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use troupekit_agent::run::{AgentRun, RunState, StepOutcome};
@@ -6,7 +6,7 @@ use troupekit_agent::{AgentError, Limits};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::Checkpoint;
-use troupekit_tools::{typed_tool, ToolContext, ToolOutput};
+use troupekit_tools::{ToolContext, ToolOutput, typed_tool};
 
 fn ask() -> Vec<Message> {
     vec![Message::text(Role::User, "Plan my week")]

@@ -1,5 +1,5 @@
 use troupekit_core::error::ProviderErrorKind;
-use troupekit_providers::sse::{SseEvent, SseParser, MAX_LINE_BYTES};
+use troupekit_providers::sse::{MAX_LINE_BYTES, SseEvent, SseParser};
 
 fn ev(event: Option<&str>, data: &str) -> SseEvent {
     SseEvent {

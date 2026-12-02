@@ -3,7 +3,7 @@ use crate::host::EventListener;
 use crate::records::{FfiEvent, FfiEventKind, FfiPause, FfiUsage, RunResult};
 use crate::runtime;
 use async_trait::async_trait;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_kit::{GraphReport, RunOutcome};

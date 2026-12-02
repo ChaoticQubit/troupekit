@@ -1,4 +1,4 @@
-use crate::{pg, PgStore, TEXT};
+use crate::{PgStore, TEXT, pg};
 use tokio_postgres::{IsolationLevel, Transaction};
 use troupekit_core::error::CoreError;
 

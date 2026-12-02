@@ -1,7 +1,7 @@
 use crate::error::KitError;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use troupekit_trace::{trace, Trace};
+use troupekit_trace::{Trace, trace};
 
 const MAX_LAW_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INLINE_LAW_BYTES: usize = 64 * 1024;

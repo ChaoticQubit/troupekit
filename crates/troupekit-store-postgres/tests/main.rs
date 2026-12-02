@@ -8,8 +8,8 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_postgres::NoTls;
 use troupekit_core::clock::FixedClock;
@@ -232,10 +232,12 @@ async fn a_second_branch_write_is_a_retry_only_with_the_same_write() {
         store.save_branch(run, 1, write("b", 1)).await,
         Err(CoreError::Conflict { .. })
     ));
-    assert!(store
-        .save_branch(run, 1, BranchWrite::new(1, "b", json!(2)))
-        .await
-        .unwrap());
+    assert!(
+        store
+            .save_branch(run, 1, BranchWrite::new(1, "b", json!(2)))
+            .await
+            .unwrap()
+    );
     let kept = store.branch_writes(run, 1).await.unwrap();
     assert_eq!(
         kept.iter().map(BranchWrite::branch).collect::<Vec<_>>(),
@@ -263,15 +265,19 @@ async fn fork_links_are_kept_once_and_listed_in_id_order() {
     let parent = RunId::new();
     let children = [RunId::new(), RunId::new(), RunId::new()];
     for child in children.iter().rev() {
-        assert!(store
-            .link_fork(ForkLink::new(*child, parent, 3))
-            .await
-            .unwrap());
+        assert!(
+            store
+                .link_fork(ForkLink::new(*child, parent, 3))
+                .await
+                .unwrap()
+        );
     }
-    assert!(store
-        .link_fork(ForkLink::new(children[0], parent, 3))
-        .await
-        .unwrap());
+    assert!(
+        store
+            .link_fork(ForkLink::new(children[0], parent, 3))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         conflict(
             store
@@ -281,10 +287,12 @@ async fn fork_links_are_kept_once_and_listed_in_id_order() {
         ),
         (3, 4)
     );
-    assert!(store
-        .link_fork(ForkLink::new(parent, parent, 0))
-        .await
-        .is_err());
+    assert!(
+        store
+            .link_fork(ForkLink::new(parent, parent, 0))
+            .await
+            .is_err()
+    );
     let listed: Vec<RunId> = store
         .forks(parent)
         .await
@@ -529,11 +537,13 @@ async fn tls_checks_the_server_certificate() {
         .await
         .unwrap();
     store.put("k", vec![1]).await.unwrap();
-    assert!(builder(&tls_url, &schema)
-        .tls(Tls::Require)
-        .open()
-        .await
-        .is_err());
+    assert!(
+        builder(&tls_url, &schema)
+            .tls(Tls::Require)
+            .open()
+            .await
+            .is_err()
+    );
 }
 
 const HOSTS: usize = 4;
@@ -747,11 +757,13 @@ async fn holds_never_pass_the_cap_across_hosts() {
         stores[5].try_hold(&[("scope", 100)], 36).await.unwrap(),
         Err(0)
     );
-    assert!(stores[5]
-        .try_hold(&[("scope", 100)], 35)
-        .await
-        .unwrap()
-        .is_ok());
+    assert!(
+        stores[5]
+            .try_hold(&[("scope", 100)], 35)
+            .await
+            .unwrap()
+            .is_ok()
+    );
     assert!(stores[5].try_hold(&[("scope", 100)], 0).await.is_err());
 }
 
@@ -840,10 +852,12 @@ async fn a_failed_settle_records_nothing_and_keeps_the_hold() {
         .await
         .unwrap();
     let id = store.try_hold(&[("a", 100)], 10).await.unwrap().unwrap();
-    assert!(store
-        .settle_hold(id, &["a", "full"], cost(5))
-        .await
-        .is_err());
+    assert!(
+        store
+            .settle_hold(id, &["a", "full"], cost(5))
+            .await
+            .is_err()
+    );
     assert_eq!(store.period_total("a").await.unwrap(), 0);
     assert_eq!(store.held_total("a").await.unwrap(), 10);
 }
@@ -887,11 +901,12 @@ async fn vector_cases(store: &PgStore, name: &str, mode: VectorMode) {
         ids(v.search(&[1.0, 0.0, 0.0], 2, &tag("y")).await.unwrap()),
         ["b", "d"]
     );
-    assert!(v
-        .search(&[1.0, 0.0, 0.0], 0, &Filter::default())
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        v.search(&[1.0, 0.0, 0.0], 0, &Filter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     v.upsert(vec![record("b", [0.0, 0.0, 1.0], "beta again", "y")])
         .await
         .unwrap();
@@ -954,10 +969,11 @@ async fn pgvector_vectors_search_through_the_extension() {
         .await;
     let installed = err.is_ok();
     if !installed {
-        assert!(err
-            .unwrap_err()
-            .to_string()
-            .contains("CREATE EXTENSION vector"));
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("CREATE EXTENSION vector")
+        );
         raw(&url, "CREATE EXTENSION IF NOT EXISTS vector").await;
     }
     vector_cases(&store, "docs", VectorMode::Pgvector).await;
@@ -1038,31 +1054,34 @@ async fn keyword_search_ranks_by_the_fts5_bm25_formula() {
         filtered.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
         ["d3"]
     );
-    assert!(v
-        .search_text("!!", 10, &Filter::default())
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        v.search_text("!!", 10, &Filter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     v.upsert(vec![record("d1", [1.0, 0.0, 0.0], "grape", "x")])
         .await
         .unwrap();
-    assert!(v
-        .search_text("apple", 10, &Filter::default())
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        v.search_text("apple", 10, &Filter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let bad = VectorRecord {
         id: "z".into(),
         vector: vec![1.0, 0.0, 0.0],
         text: "a\0b".into(),
         meta: BTreeMap::new(),
     };
-    assert!(v
-        .upsert(vec![bad])
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("NUL"));
+    assert!(
+        v.upsert(vec![bad])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("NUL")
+    );
 }
 
 /// A paid model that takes 500 ms to answer, so every host's admission

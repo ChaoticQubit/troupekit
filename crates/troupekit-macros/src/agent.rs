@@ -1,6 +1,6 @@
-use crate::args::{parse_args, split_top_level, Arg};
+use crate::args::{Arg, parse_args, split_top_level};
 use crate::doc::doc_text;
-use crate::item::{parse_fn, Attr};
+use crate::item::{Attr, parse_fn};
 use crate::lit::quote_str;
 use crate::tokens::{Delim, Error, Piece, SpanId, Tok};
 use crate::tool::crate_path;
@@ -142,7 +142,9 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
     if let Some(span) = extra {
         return Err(Error::new(
             span,
-            format!("{WHAT} fn must take no arguments, return nothing and have an empty body {{}}; configure it with attribute keys or use Agent::new"),
+            format!(
+                "{WHAT} fn must take no arguments, return nothing and have an empty body {{}}; configure it with attribute keys or use Agent::new"
+            ),
         ));
     }
     let ident = f.ident.strip_prefix("r#").unwrap_or(&f.ident);
@@ -351,7 +353,9 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
     if instructions.is_none() {
         return Err(Error::new(
             f.ident_span,
-            format!("{WHAT} needs a /// doc comment or instructions = \"...\"; it becomes the instructions"),
+            format!(
+                "{WHAT} needs a /// doc comment or instructions = \"...\"; it becomes the instructions"
+            ),
         ));
     }
     Ok(AgentFn {
@@ -479,9 +483,11 @@ fn agent_paths(arg: &Arg, method: &'static str, shape: Shape) -> Result<Vec<Call
             shape,
         });
     }
-    assert!(calls
-        .iter()
-        .all(|c| !c.value.is_empty() && c.shape != Shape::Plain));
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c.value.is_empty() && c.shape != Shape::Plain)
+    );
     Ok(calls)
 }
 
@@ -494,10 +500,12 @@ fn team_mode(arg: &Arg) -> Result<&'static str, Error> {
     let Some((_, variant)) = TEAM_MODES.iter().find(|(name, _)| *name == text) else {
         return Err(fail());
     };
-    assert!(variant
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase()));
+    assert!(
+        variant
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    );
     Ok(variant)
 }
 
@@ -510,10 +518,12 @@ fn cache_mode(arg: &Arg) -> Result<&'static str, Error> {
     let Some((_, variant)) = CACHE_MODES.iter().find(|(name, _)| *name == text) else {
         return Err(fail());
     };
-    assert!(variant
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase()));
+    assert!(
+        variant
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    );
     Ok(variant)
 }
 
@@ -950,7 +960,10 @@ mod tests {
     fn rejects_missing_doc() {
         let item = lex("fn calc() {}");
         let err = parse_agent(&[], &item).unwrap_err();
-        assert_eq!(err.message, "#[agent] needs a /// doc comment or instructions = \"...\"; it becomes the instructions");
+        assert_eq!(
+            err.message,
+            "#[agent] needs a /// doc comment or instructions = \"...\"; it becomes the instructions"
+        );
         assert_eq!(err.span, item[1].span());
     }
 
@@ -973,7 +986,11 @@ mod tests {
 
     #[test]
     fn rejects_unknown_key() {
-        rejects("x = 1", &format!("{DOC}fn calc() {{}}"), "unknown #[agent] key `x`; known keys: model, tools, evals, limits, checkpoints, max_turns, max_tokens, retries, role, goal, display_name, instructions, laws, auto_laws, memory, knowledge, model_client, transport, events, agents, delegates, handoffs, manages, members, team, name, crate, trace, trace_content, local, download, route, private, tier, record, cache");
+        rejects(
+            "x = 1",
+            &format!("{DOC}fn calc() {{}}"),
+            "unknown #[agent] key `x`; known keys: model, tools, evals, limits, checkpoints, max_turns, max_tokens, retries, role, goal, display_name, instructions, laws, auto_laws, memory, knowledge, model_client, transport, events, agents, delegates, handoffs, manages, members, team, name, crate, trace, trace_content, local, download, route, private, tier, record, cache",
+        );
     }
 
     #[test]

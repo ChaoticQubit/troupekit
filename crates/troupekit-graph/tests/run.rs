@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::{EventBody, PauseReason};
 use troupekit_core::message::{Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
 };
@@ -37,7 +37,9 @@ fn last_user(req: &CompletionRequest) -> String {
 fn persona(name: &str, extra: &str) -> (String, String) {
     (
         format!("{name}.toml"),
-        format!("name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"),
+        format!(
+            "name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"
+        ),
     )
 }
 
@@ -424,7 +426,9 @@ async fn new_checks_personas_tools_conditions_and_input() {
     let missing_tool = wf(&LINEAR.replace("tool = \"save_plan\"", "tool = \"nope\""));
     let m = setup(GraphRun::new(missing_tool, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("tool `nope`"), "{m}");
-    let routed = wf("name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n");
+    let routed = wf(
+        "name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n",
+    );
     let m = setup(GraphRun::new(routed, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("condition `custom`"), "{m}");
     let m = setup(
@@ -1324,12 +1328,13 @@ async fn a_failed_checkpoint_from_before_the_class_is_classified_from_its_error(
     let (f, run, log) =
         failed_in_save(ToolError::Failed("database: max clients reached".into())).await;
     let mut cp = run.checkpoint();
-    assert!(cp
-        .state
-        .as_object_mut()
-        .unwrap()
-        .remove("failure")
-        .is_some());
+    assert!(
+        cp.state
+            .as_object_mut()
+            .unwrap()
+            .remove("failure")
+            .is_some()
+    );
     let mut old = GraphRun::from_checkpoint(&cp).unwrap();
     assert!(old.retryable(), "a store failure saved without its class");
     old.retry(None).unwrap();
@@ -1414,9 +1419,11 @@ async fn graph_step_and_edge_emit_spans() {
         .map(|r| r["fields"]["node"].as_str().unwrap())
         .collect();
     assert_eq!(nodes, ["a", "b", "c"]);
-    assert!(steps
-        .iter()
-        .all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool"));
+    assert!(
+        steps
+            .iter()
+            .all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool")
+    );
     let edges: Vec<(&str, &str)> = named(&records, "graph.edge")
         .iter()
         .map(|r| {
@@ -1492,9 +1499,10 @@ async fn max_steps_law_event_is_emitted() {
     drop(tracer);
     let records = trace_records(&sink);
     let laws = named(&records, "law.check");
-    assert!(laws
-        .iter()
-        .all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps"));
+    assert!(
+        laws.iter()
+            .all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps")
+    );
     assert_eq!(
         laws.iter().filter(|r| r["fields"]["held"] == false).count(),
         1
@@ -1502,9 +1510,11 @@ async fn max_steps_law_event_is_emitted() {
     assert_eq!(laws.last().unwrap()["fields"]["held"], false);
     assert_eq!(laws.last().unwrap()["fields"]["max_steps"], 5);
     let edges = named(&records, "graph.edge");
-    assert!(edges
-        .iter()
-        .any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true"));
+    assert!(
+        edges
+            .iter()
+            .any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true")
+    );
 }
 
 #[tokio::test]

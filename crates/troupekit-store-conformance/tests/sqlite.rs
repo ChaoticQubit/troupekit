@@ -6,7 +6,7 @@ use std::sync::Arc;
 use troupekit_core::clock::{Clock, FixedClock};
 use troupekit_core::error::CoreError;
 use troupekit_store_conformance::{
-    run, serve_peer, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, DIMS, START_MS,
+    BLOB_CAP, Cap, Cases, DIMS, Opened, START_MS, StoreFactory, Stores, run, serve_peer,
 };
 use troupekit_store_sqlite::{SqliteStore, VectorSettings};
 

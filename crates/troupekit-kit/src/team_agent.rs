@@ -1,9 +1,9 @@
 use crate::agent::Agent;
 use crate::built::{
-    describe, member_settings, settle_if_lost, BuiltAgent, Cancel, Input, RunOutcome,
+    BuiltAgent, Cancel, Input, RunOutcome, describe, member_settings, settle_if_lost,
 };
 use crate::error::KitError;
-use crate::graph::{cap_failed, keep_run, owed_retry_at, KitIo};
+use crate::graph::{KitIo, cap_failed, keep_run, owed_retry_at};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -651,13 +651,13 @@ impl TeamFlow {
                     return Err(KitError::Paused {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 GraphOutcome::Failed(reason) => {
                     return Err(KitError::Failed {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 GraphOutcome::Done(state) => {
                     if self.tasks && state.get("done") != Some(&Value::Bool(true)) {
@@ -707,7 +707,7 @@ mod tests {
     use troupekit_core::event::Usage;
     use troupekit_core::inmem::InMemCheckpoints;
     use troupekit_core::store::UsageLedger;
-    use troupekit_graph::testing::{text_reply, FnModel};
+    use troupekit_graph::testing::{FnModel, text_reply};
 
     #[derive(Default)]
     struct DownLedger(troupekit_agent::InMemoryLedger);

@@ -1,9 +1,9 @@
 use crate::support::{lock, scratch_dir};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use troupekit_trace::{
-    default_trace_path, trace_span, CallbackSink, JsonlOptions, JsonlSink, MemorySink, Trace,
-    TraceSet, TraceSink, Tracer,
+    CallbackSink, JsonlOptions, JsonlSink, MemorySink, Trace, TraceSet, TraceSink, Tracer,
+    default_trace_path, trace_span,
 };
 
 const HEADER: &str = "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000ab\"}";
@@ -138,9 +138,11 @@ fn root_span_end_flushes_the_file() {
     );
     drop(t);
     drop(sink);
-    assert!(std::fs::read_to_string(&path)
-        .unwrap()
-        .contains("\"t\":\"footer\""));
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"t\":\"footer\"")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -174,9 +176,11 @@ fn tracer_built_inside_a_sink_write_is_refused() {
     drop(t);
     let results = results.lock().unwrap();
     assert!(!results.is_empty());
-    assert!(results
-        .iter()
-        .all(|r| *r == Err(troupekit_trace::TraceError::InsideSink)));
+    assert!(
+        results
+            .iter()
+            .all(|r| *r == Err(troupekit_trace::TraceError::InsideSink))
+    );
 }
 
 struct TracingFlush {
@@ -222,7 +226,10 @@ fn append_separates_a_last_line_without_newline() {
     assert_eq!(text, format!("{HEADER}\n{{\"n\":1}}\n{{\"n\":2}}\n"));
     std::fs::write(&path, format!("{HEADER}\n")).unwrap();
     drop(JsonlSink::with_options(&path, append()).unwrap());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{HEADER}\n"));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{HEADER}\n")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

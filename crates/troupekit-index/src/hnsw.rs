@@ -1,11 +1,14 @@
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
-use crate::brute::{cosine_with_norm, norm, Ranked, TopK};
+use crate::brute::{Ranked, TopK, cosine_with_norm, norm};
 use crate::quant::Slots;
-use troupekit_trace::{trace_span, Trace};
 use crate::rng::Rng;
-use crate::{check_k, check_vector, HnswParams, IndexError, Neighbor, PageChange, PageKey, Quantization, VectorIndex};
+use crate::{
+    HnswParams, IndexError, Neighbor, PageChange, PageKey, Quantization, VectorIndex, check_k,
+    check_vector,
+};
+use troupekit_trace::{Trace, trace_span};
 
 /// A graph node on a search frontier: its rank and its slot.
 /// Ordered by rank only, so ties go to the lower id and never depend
@@ -67,7 +70,10 @@ impl Hnsw {
     /// `validate_params`. Output: the empty index.
     pub(crate) fn new(dims: usize, quant: Quantization, params: HnswParams) -> Self {
         assert!(dims > 0 && dims <= crate::MAX_DIMS, "dims out of range");
-        assert!(validate_params(&params).is_ok(), "hnsw params not validated");
+        assert!(
+            validate_params(&params).is_ok(),
+            "hnsw params not validated"
+        );
         let rng = Rng::new(params.seed());
         Self {
             dims,
@@ -108,13 +114,27 @@ impl Hnsw {
 
     fn rank_of(&self, query: &[f32], qn: f64, slot: u32, buf: &mut Vec<f32>) -> Cand {
         let score = self.sim_to(query, qn, slot, buf);
-        Cand { rank: Ranked(Neighbor { id: self.ids[slot as usize], score }), slot }
+        Cand {
+            rank: Ranked(Neighbor {
+                id: self.ids[slot as usize],
+                score,
+            }),
+            slot,
+        }
     }
 
     /// Beam search of width `ef` on one layer from the entry slots.
     /// Every reachable node may be traversed; only `returnable` ones
     /// enter the result. Output: best first, at most `ef` long.
-    fn search_layer(&self, query: &[f32], qn: f64, entries: &[u32], ef: usize, layer: usize, returnable: &dyn Fn(u32) -> bool) -> Vec<Cand> {
+    fn search_layer(
+        &self,
+        query: &[f32],
+        qn: f64,
+        entries: &[u32],
+        ef: usize,
+        layer: usize,
+        returnable: &dyn Fn(u32) -> bool,
+    ) -> Vec<Cand> {
         assert!(ef > 0, "beam width zero");
         let mut buf = Vec::with_capacity(self.dims);
         let mut visited: HashSet<u32> = HashSet::with_capacity(ef * 4);
@@ -136,7 +156,10 @@ impl Hnsw {
         let mut pops = 0usize;
         while let Some(c) = frontier.pop() {
             pops += 1;
-            assert!(pops <= self.node_count(), "beam search popped more than the node count");
+            assert!(
+                pops <= self.node_count(),
+                "beam search popped more than the node count"
+            );
             if best.len() >= ef {
                 if let Some(Reverse(worst)) = best.peek() {
                     if c < *worst {
@@ -176,7 +199,13 @@ impl Hnsw {
     /// link, then pruned ones fill the free slots, so equal vectors stay linked.
     fn select(&self, candidates: &[Cand], cap: usize) -> Vec<u32> {
         let mut sorted: Vec<Cand> = candidates.to_vec();
-        sorted.sort_by(|x, y| y.rank.0.score.total_cmp(&x.rank.0.score).then_with(|| y.rank.0.id.cmp(&x.rank.0.id)));
+        sorted.sort_by(|x, y| {
+            y.rank
+                .0
+                .score
+                .total_cmp(&x.rank.0.score)
+                .then_with(|| y.rank.0.id.cmp(&x.rank.0.id))
+        });
         let mut kept: Vec<u32> = Vec::with_capacity(cap);
         let mut pruned: Vec<u32> = Vec::new();
         let mut a = Vec::with_capacity(self.dims);
@@ -185,7 +214,10 @@ impl Hnsw {
             if kept.len() >= cap {
                 break;
             }
-            let cv = self.data.decode(c.slot as usize, self.dims, &mut a).to_vec();
+            let cv = self
+                .data
+                .decode(c.slot as usize, self.dims, &mut a)
+                .to_vec();
             let cn = norm(&cv);
             let diverse = kept.iter().all(|&k| {
                 let kv = self.data.decode(k as usize, self.dims, &mut b);
@@ -217,7 +249,10 @@ impl Hnsw {
         for &o in &old {
             if !self.links[slot as usize][layer].contains(&o) {
                 let back = &mut self.inbound[o as usize][layer];
-                let at = back.iter().position(|&x| x == slot).expect("inbound mirrors links");
+                let at = back
+                    .iter()
+                    .position(|&x| x == slot)
+                    .expect("inbound mirrors links");
                 back.swap_remove(at);
             }
         }
@@ -238,15 +273,25 @@ impl Hnsw {
         if self.links[from as usize][layer].len() < cap {
             self.links[from as usize][layer].push(to);
             self.inbound[to as usize][layer].push(from);
-            assert!(self.links[from as usize][layer].len() <= cap, "links exceed m or 2m");
+            assert!(
+                self.links[from as usize][layer].len() <= cap,
+                "links exceed m or 2m"
+            );
             self.dirty.insert(self.ids[from as usize]);
             return;
         }
         let mut buf = Vec::with_capacity(self.dims);
-        let base = self.data.decode(from as usize, self.dims, &mut buf).to_vec();
+        let base = self
+            .data
+            .decode(from as usize, self.dims, &mut buf)
+            .to_vec();
         let bn = norm(&base);
         let mut scratch = Vec::with_capacity(self.dims);
-        let mut cands: Vec<Cand> = self.links[from as usize][layer].iter().chain(std::iter::once(&to)).map(|&s| self.rank_of(&base, bn, s, &mut scratch)).collect();
+        let mut cands: Vec<Cand> = self.links[from as usize][layer]
+            .iter()
+            .chain(std::iter::once(&to))
+            .map(|&s| self.rank_of(&base, bn, s, &mut scratch))
+            .collect();
         cands.sort_by(|a, b| b.cmp(a));
         let kept = self.select(&cands, cap);
         self.set_links(from, layer, kept);
@@ -272,7 +317,14 @@ impl Hnsw {
         }
         let mut entries = vec![ep];
         for layer in (0..=level.min(self.top) as usize).rev() {
-            let found = self.search_layer(vector, qn, &entries, self.params.ef_construction(), layer, &not_self);
+            let found = self.search_layer(
+                vector,
+                qn,
+                &entries,
+                self.params.ef_construction(),
+                layer,
+                &not_self,
+            );
             let chosen = self.select(&found, self.params.m());
             self.set_links(slot, layer, chosen.clone());
             for n in chosen {
@@ -310,7 +362,14 @@ impl Hnsw {
 
     fn rebuild(&mut self) {
         let mut buf = Vec::with_capacity(self.dims);
-        let mut nodes: Vec<(u64, Vec<f32>)> = (0..self.node_count()).map(|s| (self.ids[s], self.data.decode(s, self.dims, &mut buf).to_vec())).collect();
+        let mut nodes: Vec<(u64, Vec<f32>)> = (0..self.node_count())
+            .map(|s| {
+                (
+                    self.ids[s],
+                    self.data.decode(s, self.dims, &mut buf).to_vec(),
+                )
+            })
+            .collect();
         nodes.sort_by_key(|(id, _)| *id);
         let mut fresh = Hnsw::new(self.dims, self.quant, self.params.clone());
         for (id, v) in &nodes {
@@ -343,13 +402,22 @@ impl Hnsw {
                 }
                 let base = self.data.decode(p as usize, self.dims, &mut buf).to_vec();
                 let bn = norm(&base);
-                let mut cands: Vec<Cand> = pool.iter().map(|&c| self.rank_of(&base, bn, c, &mut scratch)).collect();
+                let mut cands: Vec<Cand> = pool
+                    .iter()
+                    .map(|&c| self.rank_of(&base, bn, c, &mut scratch))
+                    .collect();
                 cands.sort_by(|a, b| b.cmp(a));
                 let kept = self.select(&cands, self.cap(layer));
                 self.set_links(p, layer, kept);
             }
-            assert!(self.inbound[slot as usize][layer].is_empty(), "a link to the removed node survived");
-            assert!(self.links[slot as usize][layer].is_empty(), "the removed node kept a link");
+            assert!(
+                self.inbound[slot as usize][layer].is_empty(),
+                "a link to the removed node survived"
+            );
+            assert!(
+                self.links[slot as usize][layer].is_empty(),
+                "the removed node kept a link"
+            );
         }
     }
 
@@ -359,7 +427,11 @@ impl Hnsw {
     /// remaining node, lowest id first.
     fn drop_slot(&mut self, slot: u32) {
         let last = (self.node_count() - 1) as u32;
-        assert!(self.inbound[slot as usize].iter().all(Vec::is_empty) && self.links[slot as usize].iter().all(Vec::is_empty), "drop_slot needs an unlinked node");
+        assert!(
+            self.inbound[slot as usize].iter().all(Vec::is_empty)
+                && self.links[slot as usize].iter().all(Vec::is_empty),
+            "drop_slot needs an unlinked node"
+        );
         let was_entry = self.entry == Some(slot);
         let entry_was_last = self.entry == Some(last);
         let id = self.ids[slot as usize];
@@ -401,7 +473,9 @@ impl Hnsw {
         } else if was_entry {
             let mut best = 0usize;
             for s in 1..self.node_count() {
-                if (self.levels[s], std::cmp::Reverse(self.ids[s])) > (self.levels[best], std::cmp::Reverse(self.ids[best])) {
+                if (self.levels[s], std::cmp::Reverse(self.ids[s]))
+                    > (self.levels[best], std::cmp::Reverse(self.ids[best]))
+                {
                     best = s;
                 }
             }
@@ -414,11 +488,26 @@ impl Hnsw {
 
     fn assert_shape(&self) {
         let n = self.node_count();
-        assert!(self.levels.len() == n && self.links.len() == n && self.inbound.len() == n, "node arrays out of step");
+        assert!(
+            self.levels.len() == n && self.links.len() == n && self.inbound.len() == n,
+            "node arrays out of step"
+        );
         assert_eq!(self.slot_of.len(), n, "slot map out of step with nodes");
-        assert_eq!(self.data.count(self.dims), n, "vector data out of step with nodes");
-        assert_eq!(self.entry.is_none(), n == 0, "entry point out of step with nodes");
-        assert!(self.entry.is_none_or(|e| self.levels[e as usize] == self.top), "entry point is not on the top level");
+        assert_eq!(
+            self.data.count(self.dims),
+            n,
+            "vector data out of step with nodes"
+        );
+        assert_eq!(
+            self.entry.is_none(),
+            n == 0,
+            "entry point out of step with nodes"
+        );
+        assert!(
+            self.entry
+                .is_none_or(|e| self.levels[e as usize] == self.top),
+            "entry point is not on the top level"
+        );
     }
 }
 
@@ -427,17 +516,28 @@ impl Hnsw {
 /// outside its range: `m` 2..=128, both `ef` 1..=4000, fraction (0, 1].
 pub(crate) fn validate_params(p: &HnswParams) -> Result<(), IndexError> {
     if !(2..=128).contains(&p.m()) {
-        return Err(IndexError::Invalid(format!("hnsw m must be in 2..=128, got {}", p.m())));
+        return Err(IndexError::Invalid(format!(
+            "hnsw m must be in 2..=128, got {}",
+            p.m()
+        )));
     }
     if !(1..=crate::MAX_K * 4).contains(&p.ef_construction()) {
-        return Err(IndexError::Invalid(format!("hnsw ef_construction must be in 1..=4000, got {}", p.ef_construction())));
+        return Err(IndexError::Invalid(format!(
+            "hnsw ef_construction must be in 1..=4000, got {}",
+            p.ef_construction()
+        )));
     }
     if !(1..=crate::MAX_K * 4).contains(&p.ef_search()) {
-        return Err(IndexError::Invalid(format!("hnsw ef_search must be in 1..=4000, got {}", p.ef_search())));
+        return Err(IndexError::Invalid(format!(
+            "hnsw ef_search must be in 1..=4000, got {}",
+            p.ef_search()
+        )));
     }
     let f = p.max_deleted_fraction();
     if !(f.is_finite() && f > 0.0 && f <= 1.0) {
-        return Err(IndexError::Invalid(format!("hnsw max_deleted_fraction must be in (0, 1], got {f}")));
+        return Err(IndexError::Invalid(format!(
+            "hnsw max_deleted_fraction must be in (0, 1], got {f}"
+        )));
     }
     Ok(())
 }
@@ -453,7 +553,13 @@ impl VectorIndex for Hnsw {
 
     fn heap_bytes(&self) -> usize {
         let vectors = self.node_count() * self.data.bytes_per_vector(self.dims);
-        let links: usize = self.links.iter().chain(self.inbound.iter()).flatten().map(|l| l.len() * std::mem::size_of::<u32>()).sum();
+        let links: usize = self
+            .links
+            .iter()
+            .chain(self.inbound.iter())
+            .flatten()
+            .map(|l| l.len() * std::mem::size_of::<u32>())
+            .sum();
         vectors + links
     }
 
@@ -493,12 +599,21 @@ impl VectorIndex for Hnsw {
         } else if self.removed_since_build as f64 > limit {
             self.rebuild();
         }
-        assert!(self.removed_since_build as f64 <= f64::from(self.params.max_deleted_fraction()) * self.node_count() as f64, "removal count past the rebuild limit");
+        assert!(
+            self.removed_since_build as f64
+                <= f64::from(self.params.max_deleted_fraction()) * self.node_count() as f64,
+            "removal count past the rebuild limit"
+        );
         self.assert_shape();
         true
     }
 
-    fn search(&self, query: &[f32], k: usize, allow: Option<&dyn Fn(u64) -> bool>) -> Result<Vec<Neighbor>, IndexError> {
+    fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        allow: Option<&dyn Fn(u64) -> bool>,
+    ) -> Result<Vec<Neighbor>, IndexError> {
         check_vector(self.dims, query)?;
         check_k(k)?;
         let Some(mut ep) = self.entry else {
@@ -527,8 +642,14 @@ impl VectorIndex for Hnsw {
         }
         let hits = top.into_sorted();
         assert!(hits.len() <= k, "hnsw returned more than k");
-        assert!(hits.windows(2).all(|w| Ranked(w[0]) > Ranked(w[1])), "hnsw result is not sorted by score then id");
-        assert!(hits.iter().all(|n| self.slot_of.contains_key(&n.id)), "hnsw returned a removed id");
+        assert!(
+            hits.windows(2).all(|w| Ranked(w[0]) > Ranked(w[1])),
+            "hnsw result is not sorted by score then id"
+        );
+        assert!(
+            hits.iter().all(|n| self.slot_of.contains_key(&n.id)),
+            "hnsw returned a removed id"
+        );
         span.record("hits", hits.len());
         Ok(hits)
     }
@@ -537,7 +658,11 @@ impl VectorIndex for Hnsw {
         crate::page::take_changes(self)
     }
 
-    fn restore(&mut self, vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>, pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>) -> Result<(), IndexError> {
+    fn restore(
+        &mut self,
+        vectors: &mut dyn Iterator<Item = (u64, Vec<f32>)>,
+        pages: &mut dyn Iterator<Item = (PageKey, Vec<u8>)>,
+    ) -> Result<(), IndexError> {
         crate::page::restore(self, vectors, pages)
     }
 }
@@ -548,11 +673,18 @@ mod tests {
 
     fn assert_inbound_mirrors_links(h: &Hnsw) {
         let n = h.node_count();
-        let mut want: Vec<Vec<Vec<u32>>> = h.levels.iter().map(|&l| vec![Vec::new(); l as usize + 1]).collect();
+        let mut want: Vec<Vec<Vec<u32>>> = h
+            .levels
+            .iter()
+            .map(|&l| vec![Vec::new(); l as usize + 1])
+            .collect();
         for p in 0..n {
             for (layer, l) in h.links[p].iter().enumerate() {
                 for &t in l {
-                    assert!(h.levels[t as usize] as usize >= layer, "link to a node below the layer");
+                    assert!(
+                        h.levels[t as usize] as usize >= layer,
+                        "link to a node below the layer"
+                    );
                     want[t as usize][layer].push(p as u32);
                 }
             }
@@ -569,10 +701,14 @@ mod tests {
 
     #[test]
     fn inbound_mirrors_links_through_inserts_replaces_and_removals() {
-        let params = HnswParams::default().with_m(4).with_ef_construction(32).with_max_deleted_fraction(0.3);
+        let params = HnswParams::default()
+            .with_m(4)
+            .with_ef_construction(32)
+            .with_max_deleted_fraction(0.3);
         let mut h = Hnsw::new(8, Quantization::F32, params);
         let mut rng = Rng::new(7);
-        let vector = |rng: &mut Rng| -> Vec<f32> { (0..8).map(|_| rng.unit_open() as f32 - 0.5).collect() };
+        let vector =
+            |rng: &mut Rng| -> Vec<f32> { (0..8).map(|_| rng.unit_open() as f32 - 0.5).collect() };
         for id in 0..400u64 {
             h.insert(id, &vector(&mut rng)).unwrap();
         }

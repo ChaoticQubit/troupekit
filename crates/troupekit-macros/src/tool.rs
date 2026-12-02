@@ -1,6 +1,6 @@
-use crate::args::{parse_args, Arg};
+use crate::args::{Arg, parse_args};
 use crate::doc::doc_text;
-use crate::item::{parse_fn, Attr};
+use crate::item::{Attr, parse_fn};
 use crate::lit::quote_str;
 use crate::tokens::{Delim, Error, Piece, SpanId, Tok};
 
@@ -600,7 +600,11 @@ mod tests {
 
     #[test]
     fn rejects_missing_doc() {
-        rejects("fn add() {}", "#[tool] needs a /// doc comment or description = \"...\"; it becomes the tool description", &|t| t.is_ident("add"));
+        rejects(
+            "fn add() {}",
+            "#[tool] needs a /// doc comment or description = \"...\"; it becomes the tool description",
+            &|t| t.is_ident("add"),
+        );
     }
 
     #[test]
@@ -797,7 +801,9 @@ mod tests {
 
     #[test]
     fn expansion_shape_for_add() {
-        let item = lex("/// Adds two numbers.\npub async fn add(a: i64, o: Option<u8>, ctx: ToolContext) -> i64 { a }");
+        let item = lex(
+            "/// Adds two numbers.\npub async fn add(a: i64, o: Option<u8>, ctx: ToolContext) -> i64 { a }",
+        );
         let t = parse_tool(&[], &item).unwrap();
         let out = render(&expand_tool(&t), &item);
         for part in [

@@ -244,7 +244,7 @@ impl Agent {
                 return Err(KitError::config(
                     self.name(),
                     "name the on-device model once: .model(\"local/<id>\") or .local(..)",
-                ))
+                ));
             }
             (Some(id), None) => LocalChoice::Catalog(id),
             (None, Some(choice)) => choice,

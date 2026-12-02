@@ -6,7 +6,7 @@ use troupekit_core::clock::FixedClock;
 use troupekit_core::error::CoreError;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory, InMemVectors};
 use troupekit_host::InMemQueue;
-use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, DIMS, START_MS};
+use troupekit_store_conformance::{Cap, Cases, DIMS, Opened, START_MS, StoreFactory, Stores, run};
 
 /// The in-memory backends of core, host and agent as one backend.
 struct Memory;

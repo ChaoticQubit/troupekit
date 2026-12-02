@@ -1,7 +1,7 @@
 use troupekit::context::embed::HashingEmbedder;
-use troupekit::context::hybrid::{hybrid_search, HybridConfig, HybridMode};
+use troupekit::context::hybrid::{HybridConfig, HybridMode, hybrid_search};
 use troupekit::core::store::Filter;
-use troupekit::knowledge::{ingest_dir, IngestSettings};
+use troupekit::knowledge::{IngestSettings, ingest_dir};
 use troupekit::{HnswParams, IndexKind, SqliteStore, VectorSettings};
 
 const DIMS: usize = 64;

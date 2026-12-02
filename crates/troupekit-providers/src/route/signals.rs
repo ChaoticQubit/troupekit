@@ -279,7 +279,7 @@ impl DeviceState {
     pub fn set_battery_percent(&self, percent: Option<u8>) {
         let stored = percent.map_or(UNKNOWN, |p| p.min(100));
         assert!(stored <= 100 || stored == UNKNOWN);
-        self.0 .0.store(stored, Ordering::SeqCst);
+        self.0.0.store(stored, Ordering::SeqCst);
     }
 
     /// Sets the thermal state, or unknown with `None`.
@@ -287,7 +287,7 @@ impl DeviceState {
     /// Never blocks.
     pub fn set_thermal(&self, thermal: Option<Thermal>) {
         self.0
-             .1
+            .1
             .store(thermal.map_or(UNKNOWN, thermal_code), Ordering::SeqCst);
     }
 
@@ -295,7 +295,7 @@ impl DeviceState {
     /// Always 0 to 100 when known.
     /// Read at each routed call.
     pub fn battery_percent(&self) -> Option<u8> {
-        let raw = self.0 .0.load(Ordering::SeqCst);
+        let raw = self.0.0.load(Ordering::SeqCst);
         assert!(raw <= 100 || raw == UNKNOWN, "battery holds {raw}");
         (raw != UNKNOWN).then_some(raw)
     }
@@ -304,7 +304,7 @@ impl DeviceState {
     /// Read at each routed call.
     /// Never blocks.
     pub fn thermal(&self) -> Option<Thermal> {
-        match self.0 .1.load(Ordering::SeqCst) {
+        match self.0.1.load(Ordering::SeqCst) {
             UNKNOWN => None,
             0 => Some(Thermal::Nominal),
             1 => Some(Thermal::Fair),

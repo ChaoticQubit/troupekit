@@ -3,7 +3,7 @@ use std::io::{BufReader, Write};
 use std::path::Path;
 
 use troupekit_trace::view::{
-    read_jsonl, render_html_only, render_terminal, SpanTree, TermOptions, ViewLimits,
+    SpanTree, TermOptions, ViewLimits, read_jsonl, render_html_only, render_terminal,
 };
 
 use crate::args::TraceArgs;

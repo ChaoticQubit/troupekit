@@ -1,4 +1,4 @@
-use crate::{valid_name, Directory, Router, Shard, ShardOpener, Sharded};
+use crate::{Directory, Router, Shard, ShardOpener, Sharded, valid_name};
 use async_trait::async_trait;
 use std::collections::BTreeSet;
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, ForkLink};
@@ -50,10 +50,12 @@ pub async fn measure(writes: usize, durability: Durability) -> Measured {
     for step in 1..=writes as u64 {
         let write = BranchWrite::new(0, "work", json!({ "out": state }));
         let start = Instant::now();
-        assert!(store
-            .save_branch(run, step, write)
-            .await
-            .expect("save_branch"));
+        assert!(
+            store
+                .save_branch(run, step, write)
+                .await
+                .expect("save_branch")
+        );
         measured.branch_writes.push(start.elapsed());
         let start = Instant::now();
         store
@@ -126,10 +128,12 @@ pub async fn measure_forks(steps: u64, forks: usize, durability: Durability) -> 
             })
             .await
             .expect("save child");
-        assert!(store
-            .link_fork(ForkLink::new(child, parent, at))
-            .await
-            .expect("link"));
+        assert!(
+            store
+                .link_fork(ForkLink::new(child, parent, at))
+                .await
+                .expect("link")
+        );
         times.push(start.elapsed());
         assert_eq!(history.len() as u64, steps + 1, "every parent step is kept");
     }

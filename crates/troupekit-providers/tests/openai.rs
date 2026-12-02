@@ -6,7 +6,7 @@ use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 use troupekit_providers::wire::{
-    decode_body, encode, Decoder, MaxTokensField, Protocol, Quirks, SchemaMode,
+    Decoder, MaxTokensField, Protocol, Quirks, SchemaMode, decode_body, encode,
 };
 
 fn openai_quirks() -> Quirks {

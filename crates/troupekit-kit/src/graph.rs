@@ -1,9 +1,9 @@
 use crate::agent::Agent;
 use crate::built::{
-    detached, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Discard, Held,
+    Cancel, Claim, Discard, Held, detached, kept_store, lease, leased, settle_if_lost, try_lease,
 };
 use crate::error::KitError;
-use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
+use crate::flow::{InputTool, ItemsTool, Part, Sub, Topology, lists_of};
 use crate::laws::Laws;
 use crate::storage::Storage;
 use crate::tool::AsTool;
@@ -26,7 +26,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::{check_lease_ms, CheckpointStore, JobQueue, LeaseKeeper};
+use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper, check_lease_ms};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };
@@ -1398,10 +1398,10 @@ impl BuiltGraph {
                     return Err(KitError::Paused {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 GraphOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()));
                 }
                 GraphOutcome::Done(state) => {
                     if inner.tasks && state.get("done") != Some(&Value::Bool(true)) {
@@ -1591,11 +1591,7 @@ pub(crate) fn step_name(id: &str) -> String {
 }
 
 fn feeder(order: &[String], i: usize) -> &str {
-    if i == 0 {
-        INPUT
-    } else {
-        &order[i - 1]
-    }
+    if i == 0 { INPUT } else { &order[i - 1] }
 }
 
 fn input_state(text: &str) -> Map<String, Value> {

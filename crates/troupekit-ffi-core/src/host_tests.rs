@@ -1,4 +1,4 @@
-use crate::host::{wrap_tool, HostTool, MAX_TOOL_OUTPUT_BYTES};
+use crate::host::{HostTool, MAX_TOOL_OUTPUT_BYTES, wrap_tool};
 use crate::records::HostError;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -149,9 +149,9 @@ async fn host_tool_that_never_answers_is_an_error_output() {
 
 #[cfg(feature = "knowledge")]
 mod embedder {
-    use crate::host::{wrap_embedder, HostEmbedder, MAX_EMBED_BATCH};
-    use crate::records::HostError;
     use crate::ErrorCode;
+    use crate::host::{HostEmbedder, MAX_EMBED_BATCH, wrap_embedder};
+    use crate::records::HostError;
     use std::sync::{Arc, Mutex};
     use troupekit_context::embed::embed_checked;
 

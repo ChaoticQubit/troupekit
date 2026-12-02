@@ -1,6 +1,6 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
@@ -9,7 +9,7 @@ use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, Hold, MemoryLog, UsageLedger,
 };
-use troupekit_trace::{trace, trace_span, Trace};
+use troupekit_trace::{Trace, trace, trace_span};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.

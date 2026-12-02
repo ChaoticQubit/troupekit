@@ -1,5 +1,5 @@
 use crate::common::echo_model;
-use troupekit::{tool, Agent, Graph, Reducer, Trigger};
+use troupekit::{Agent, Graph, Reducer, Trigger, tool};
 use troupekit_graph::Workflow;
 
 /// The workflow a two-node chain built at 2343a4f, frozen as TOML.

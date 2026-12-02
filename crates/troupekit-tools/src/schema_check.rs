@@ -269,7 +269,7 @@ impl<'a> Compiler<'a> {
                 return Err(format!(
                     "{}: a schema must be an object or a boolean",
                     here(at)
-                ))
+                ));
             }
         };
         let mut node = Node::default();

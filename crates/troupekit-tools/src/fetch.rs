@@ -1,8 +1,8 @@
-use crate::http::{receive, HttpRequest, Transport};
+use crate::JsonSchema;
+use crate::http::{HttpRequest, Transport, receive};
 use crate::text::{fence_capped, response_text};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
-use crate::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -33,7 +33,12 @@ pub fn web_fetch(http: Arc<dyn Transport>, max_chars: usize) -> Arc<dyn Tool> {
                 if !(200..300).contains(&res.status) {
                     return Err(ToolError::Http(format!("{}: HTTP {}", res.url, res.status)));
                 }
-                Ok(ToolOutput::text(fence_capped(&res.url, &response_text(&res), max_chars, res.truncated)))
+                Ok(ToolOutput::text(fence_capped(
+                    &res.url,
+                    &response_text(&res),
+                    max_chars,
+                    res.truncated,
+                )))
             }
         },
     )))

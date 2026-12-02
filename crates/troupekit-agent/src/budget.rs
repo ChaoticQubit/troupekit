@@ -2,7 +2,7 @@ use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -12,7 +12,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
 pub use troupekit_core::store::PeriodLimit;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
-use troupekit_trace::{content, trace_span, Trace};
+use troupekit_trace::{Trace, content, trace_span};
 
 /// The layered limits a run checks before every model call: one call,
 /// the whole run, the scope's period and the user's period. `None` is no
@@ -522,7 +522,7 @@ async fn admit_in_turn(
                     slots: Vec::new(),
                     amount: estimate,
                     stored: Some(stored),
-                }))
+                }));
             }
             Hold::Crossed(at) => {
                 let &(name, held_name, l) = named
@@ -887,14 +887,18 @@ mod tests {
             ..Usage::default()
         };
         assert!(ledger.record_once("user:7", paid, "").await.is_err());
-        assert!(ledger
-            .record_once("user:7", paid, &"a".repeat(513))
-            .await
-            .is_err());
-        assert!(ledger
-            .record_once("user:7", paid, &"é".repeat(513))
-            .await
-            .is_err());
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"a".repeat(513))
+                .await
+                .is_err()
+        );
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"é".repeat(513))
+                .await
+                .is_err()
+        );
         assert_eq!(
             ledger.period_total("user:7").await.unwrap(),
             0,
@@ -1239,11 +1243,13 @@ mod tests {
             Some("user_held")
         );
         assert_eq!(check(&limits, &PRICE, 0, 50, &second).await.unwrap(), None);
-        assert!(RESERVED
-            .lock()
-            .unwrap()
-            .keys()
-            .all(|(_, key)| key != "user:7"));
+        assert!(
+            RESERVED
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(_, key)| key != "user:7")
+        );
         held.release(&first).await.unwrap();
         let again = admit(&limits, &PRICE, 0, 100, &second).await.unwrap();
         assert!(again.is_ok(), "the released hold freed the room");

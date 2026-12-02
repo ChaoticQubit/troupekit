@@ -1,4 +1,4 @@
-use crate::cancel::{neutral as neutral_token, CancelToken};
+use crate::cancel::{CancelToken, neutral as neutral_token};
 use crate::error::TroupekitError;
 use crate::host::{
     HostModel, HostTool, HostTransport, ModelBridge, ToolBridge, TraceBridge, TraceListener,

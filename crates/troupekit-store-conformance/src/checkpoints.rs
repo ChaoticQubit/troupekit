@@ -1,7 +1,7 @@
 //! Checkpoint cases: the next-step rule, concurrent writers, history,
 //! prune, branch writes and fork links.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, Outcome};
+use crate::{Cap, Case, CaseFuture, Opened, Outcome, ensure, ok, slot};
 use serde_json::json;
 use std::sync::Arc;
 use troupekit_core::error::CoreError;

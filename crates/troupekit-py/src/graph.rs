@@ -1,5 +1,5 @@
 use crate::agent::AgentBuilder;
-use crate::block::{flag, wait, wait_or_cancel, Cancel};
+use crate::block::{Cancel, flag, wait, wait_or_cancel};
 use crate::host::{PyTool, PyTraceListener};
 use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
 use crate::records::{SqliteOptions, StoreKey};

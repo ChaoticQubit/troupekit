@@ -1,7 +1,7 @@
 use crate::stores::{check_depth, corrupt, to_sql_int};
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;

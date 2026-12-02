@@ -95,7 +95,7 @@ impl Fold {
                 None => {
                     return Err(decode_error(format!(
                         "arguments for unknown tool call {index}"
-                    )))
+                    )));
                 }
             },
             Delta::Usage {

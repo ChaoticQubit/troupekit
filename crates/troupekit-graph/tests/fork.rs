@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use troupekit_agent::{Limits, PersonaLoader, SimpleIo};
 use troupekit_core::event::PauseReason;
@@ -274,10 +274,12 @@ async fn lineage_walks_parents_to_the_root() {
         chain,
         vec![(a.run_id(), 0), (root.run_id(), after_t1(&cps).step)]
     );
-    assert!(GraphRun::lineage(&store, root.run_id())
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        GraphRun::lineage(&store, root.run_id())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn run_ids(v: &Value, out: &mut Vec<String>) {
@@ -298,7 +300,7 @@ fn run_ids(v: &Value, out: &mut Vec<String>) {
 #[tokio::test]
 async fn fork_rekeys_a_live_agent_run() {
     use troupekit_agent::MemorySource;
-    use troupekit_graph::testing::{text_reply, FnModel};
+    use troupekit_graph::testing::{FnModel, text_reply};
     use troupekit_providers::Price;
     let price = Price {
         input_usd_micros_per_mtok: 1_000_000,

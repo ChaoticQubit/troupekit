@@ -2,18 +2,18 @@
 //! the session, the scopes and the base filter when it builds the kit, so
 //! the model can narrow a search but never choose whose memory it touches.
 
-use crate::block::{neutralise, render, FENCE_CLOSE, FENCE_OPEN};
+use crate::block::{FENCE_CLOSE, FENCE_OPEN, neutralise, render};
 use crate::embed::{Embedder, Meter};
 use crate::error::ContextError;
 use crate::facts::{Fact, FactBook, FactCaps};
-use crate::hybrid::{hybrid_search, HybridConfig};
+use crate::hybrid::{HybridConfig, hybrid_search};
 use crate::ingest::META_SCOPE;
 use crate::retrieve::Hit;
 use crate::summary::SessionSummary;
 use crate::text::estimate_tokens;
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
@@ -21,7 +21,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::store::{BlobStore, Filter, KeywordStore, MemoryLog, VectorStore};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, Toolkit};
-use troupekit_trace::{content, trace_span, Span, Trace};
+use troupekit_trace::{Span, Trace, content, trace_span};
 
 /// Name of the toolkit `KnowledgeKit::toolkit` returns.
 /// Register it with `ToolRegistry::register_toolkit`.
@@ -629,7 +629,7 @@ impl Tool for KitTool {
         let output = match output {
             Ok(text) => text,
             Err(e) if spent != Usage::default() => {
-                return Ok(ToolOutput::error(e.to_string()).with_usage(spent))
+                return Ok(ToolOutput::error(e.to_string()).with_usage(spent));
             }
             Err(e) => return Err(e),
         };

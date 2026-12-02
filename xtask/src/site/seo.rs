@@ -100,7 +100,9 @@ fn sitemap(urls: &[String]) -> String {
         .iter()
         .map(|u| format!("  <url><loc>{}</loc></url>\n", escape(u, false)))
         .collect();
-    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{rows}</urlset>\n")
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{rows}</urlset>\n"
+    )
 }
 
 /// Write mode. Input: repo root. Output: pages, sitemap.xml and robots.txt
@@ -193,7 +195,10 @@ mod tests {
             tag(&url),
             "<link rel=\"canonical\" href=\"https://troupekit.org/concepts/tools.html\">\n<meta property=\"og:url\" content=\"https://troupekit.org/concepts/tools.html\">\n"
         );
-        assert_eq!(tag("https://x/a&\"b.html"), "<link rel=\"canonical\" href=\"https://x/a&amp;&quot;b.html\">\n<meta property=\"og:url\" content=\"https://x/a&amp;&quot;b.html\">\n");
+        assert_eq!(
+            tag("https://x/a&\"b.html"),
+            "<link rel=\"canonical\" href=\"https://x/a&amp;&quot;b.html\">\n<meta property=\"og:url\" content=\"https://x/a&amp;&quot;b.html\">\n"
+        );
         let urls = vec![
             url_of("index.html").unwrap(),
             "https://x/a&b<c>.html".to_string(),
@@ -227,9 +232,11 @@ mod tests {
         let r = root.display().to_string();
         assert_eq!(main(std::slice::from_ref(&r)).unwrap(), 0);
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
-        assert!(main(std::slice::from_ref(&r))
-            .unwrap_err()
-            .ends_with("already has a canonical link"));
+        assert!(
+            main(std::slice::from_ref(&r))
+                .unwrap_err()
+                .ends_with("already has a canonical link")
+        );
         fs::write(html.join("c/b.html"), "<head></head>").unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         assert_eq!(main(&[r, "--chek".into()]).unwrap_err(), "--chek");

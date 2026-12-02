@@ -1,7 +1,7 @@
-use super::{error_object, push_turn, str_at, text_delta, u64_at, Quirks, SchemaMode};
+use super::{Quirks, SchemaMode, error_object, push_turn, str_at, text_delta, u64_at};
 use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::{bad_request, decode_error};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use troupekit_core::error::ProviderError;
 use troupekit_core::message::{ContentPart, MediaSource, Role};

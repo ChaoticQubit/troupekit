@@ -5,7 +5,7 @@ use serde_json::json;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
-use troupekit_providers::wire::{decode_body, encode, Decoder, Protocol, Quirks, SchemaMode};
+use troupekit_providers::wire::{Decoder, Protocol, Quirks, SchemaMode, decode_body, encode};
 
 fn anthropic_quirks() -> Quirks {
     Quirks {
@@ -37,10 +37,12 @@ fn stream_flag_temperature_and_schema_follow_mode_and_quirks() {
         output_schema: SchemaMode::Unsupported,
         ..Quirks::default()
     };
-    assert!(encode(Protocol::Anthropic, &plain, "m", &req, false)
-        .unwrap()
-        .get("output_config")
-        .is_none());
+    assert!(
+        encode(Protocol::Anthropic, &plain, "m", &req, false)
+            .unwrap()
+            .get("output_config")
+            .is_none()
+    );
 }
 
 #[test]

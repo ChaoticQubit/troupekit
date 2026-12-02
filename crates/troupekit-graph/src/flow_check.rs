@@ -2,7 +2,7 @@ use crate::error::WorkflowError;
 use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, Reducer};
 use crate::workflow::{Ask, Edge, Node, NodeKind, Workflow};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use troupekit_agent::dsl::{is_ident, parse_call};
@@ -447,7 +447,18 @@ fn spec(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Spec, Problem> {
         ("sets", n.sets.is_some()),
     ];
     let allowed: &[&str] = match n.kind.as_str() {
-        "agent" => &["persona", "prompt", "reads", "writes", "goto", "delegates", "model", "defer", "fields", "sets"],
+        "agent" => &[
+            "persona",
+            "prompt",
+            "reads",
+            "writes",
+            "goto",
+            "delegates",
+            "model",
+            "defer",
+            "fields",
+            "sets",
+        ],
         "tool" => &["tool", "reads", "writes", "defer"],
         "human" => &["ask", "prompt", "reads", "writes"],
         "router" => &["condition"],
@@ -462,7 +473,7 @@ fn spec(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Spec, Problem> {
                 format!(
                     "unknown kind `{other}`; use agent, tool, human, router, switch, map, flow, join or end"
                 ),
-            ))
+            ));
         }
     };
     if let Some((f, _)) = set.iter().find(|(f, s)| *s && !allowed.contains(f)) {
@@ -550,7 +561,7 @@ fn spec(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Spec, Problem> {
                     return Err(e(
                         "ask",
                         format!("`{other}` must be `approval` or `question`"),
-                    ))
+                    ));
                 }
             };
             let w = n
@@ -688,7 +699,7 @@ fn reducers(
             other => {
                 return Err(e(format!(
                     "unknown reducer `{other}`; use append, extend, merge, sum, min, max or last"
-                )))
+                )));
             }
         };
         if !needs.is_empty() && !has_type(schema, needs) {
@@ -874,7 +885,7 @@ impl<'a> Graph<'a> {
             let body = self.bodies.contains_key(s.id.as_str());
             match s.kind {
                 FlowKind::End if out > 0 => {
-                    return Err(nf(&s.id, "an end node has no out-edges".into()))
+                    return Err(nf(&s.id, "an end node has no out-edges".into()));
                 }
                 FlowKind::End => {}
                 _ if body => {}
@@ -937,7 +948,7 @@ impl<'a> Graph<'a> {
             let labelled = matches!(from.kind, FlowKind::Router { .. } | FlowKind::Switch { .. });
             match (labelled, &e.when) {
                 (true, None) => {
-                    return Err((field("when"), "a router or switch edge needs `when`".into()))
+                    return Err((field("when"), "a router or switch edge needs `when`".into()));
                 }
                 (true, Some(w)) => {
                     if w.trim().is_empty() {
@@ -955,7 +966,7 @@ impl<'a> Graph<'a> {
                     return Err((
                         field("when"),
                         "only router and switch edges have `when`".into(),
-                    ))
+                    ));
                 }
                 (false, None) => {}
             }
@@ -1060,7 +1071,9 @@ impl<'a> Graph<'a> {
                         return Err(nf(
                             &s.id,
                             "writes",
-                            format!("a map writes a list of results; `{w}` is not a list and has no reducer"),
+                            format!(
+                                "a map writes a list of results; `{w}` is not a list and has no reducer"
+                            ),
                         ));
                     }
                 }
@@ -1216,7 +1229,9 @@ impl<'a> Graph<'a> {
                 if outs.len() != 1 {
                     return Err(nf(
                         f,
-                        format!("fan-out branch reaches `{next}`, which must lead on by exactly one edge"),
+                        format!(
+                            "fan-out branch reaches `{next}`, which must lead on by exactly one edge"
+                        ),
                     ));
                 }
                 prev = next;

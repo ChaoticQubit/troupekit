@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, strings, when_bool, FlowTable, END};
+use super::{END, FlowTable, agent, check_persona, from_toml, strings, when_bool};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -105,14 +105,14 @@ fn check_task(
                 return err(
                     &f,
                     format!("`{name}` is not an earlier task; context reads only earlier tasks"),
-                )
+                );
             }
             Some(p) if tasks[p].when.is_some() => {
                 let m = format!("`{name}` can be skipped by `when`, so it cannot be read");
                 return err(&f, m);
             }
             Some(_) if t.context[..c].contains(name) => {
-                return err(&f, format!("`{name}` repeats"))
+                return err(&f, format!("`{name}` repeats"));
             }
             Some(_) => {}
         }

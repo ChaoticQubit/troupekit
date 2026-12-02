@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, node_id, strings, FlowTable, END};
+use super::{END, FlowTable, agent, check_persona, from_toml, node_id, strings};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use std::collections::BTreeMap;

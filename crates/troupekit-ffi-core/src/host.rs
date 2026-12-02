@@ -6,7 +6,7 @@ use crate::runtime::check_input;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use troupekit_core::http::{HttpError, HttpErrorKind};
@@ -442,7 +442,7 @@ pub(crate) fn host_tool(host: Arc<dyn HostTool>) -> Result<HostToolAdapter, FfiE
             return Err(FfiError::new(
                 ErrorCode::InvalidArgument,
                 format!("host tool `{name}` schema must be a JSON object"),
-            ))
+            ));
         }
     };
     if let Err(why) = troupekit_tools::compile_schema(&schema) {
@@ -568,10 +568,10 @@ impl troupekit_context::embed::Embedder for HostEmbedderAdapter {
                     return Err(ContextError::Embed(format!(
                         "host embedder: {}",
                         error.message
-                    )))
+                    )));
                 }
                 Ok(Err(_)) | Err(_) => {
-                    return Err(ContextError::Embed("host embedder panicked".into()))
+                    return Err(ContextError::Embed("host embedder panicked".into()));
                 }
             };
             if got.len() != batch.len() {

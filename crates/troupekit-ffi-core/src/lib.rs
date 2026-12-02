@@ -21,7 +21,7 @@ mod stream_tests;
 mod team;
 
 pub use agent::{AgentBuilder, AgentHandle};
-pub use cancel::{until_cancelled, CancelToken};
+pub use cancel::{CancelToken, until_cancelled};
 pub use error::{ErrorCode, FfiError};
 pub use graph::{GraphBuilder, GraphHandle};
 #[cfg(feature = "knowledge")]
@@ -36,7 +36,7 @@ pub use records::{
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
-pub use runtime::{init, RuntimeSettings};
+pub use runtime::{RuntimeSettings, init};
 pub use store::{SqliteOptions, StoreDurability, StoreKey};
 pub use stream::RunStream;
 

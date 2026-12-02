@@ -1,14 +1,14 @@
 use crate::host_transport::Offline;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(feature = "sqlite")]
 use troupekit_ffi_core::Progress;
 use troupekit_ffi_core::{
-    init, AgentBuilder, ErrorCode, GraphBuilder, HostError, HostModel, HostModelCaps, HostReply,
-    HostRequest, HostTool, RuntimeSettings, TokenSink,
+    AgentBuilder, ErrorCode, GraphBuilder, HostError, HostModel, HostModelCaps, HostReply,
+    HostRequest, HostTool, RuntimeSettings, TokenSink, init,
 };
 #[cfg(feature = "sqlite")]
-use troupekit_ffi_core::{until_cancelled, CancelToken};
+use troupekit_ffi_core::{CancelToken, until_cancelled};
 
 /// Builds the test agent with a host transport that never reaches the
 /// network, so a successful `build` needs no `reqwest` feature.

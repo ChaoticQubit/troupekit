@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, Mode, Spend};
+use crate::harness::{Mode, Spend, child, is_role};
 use crate::row;
 use std::path::PathBuf;
 use std::time::Duration;

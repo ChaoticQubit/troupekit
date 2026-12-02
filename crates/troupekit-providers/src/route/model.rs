@@ -1,7 +1,7 @@
-use super::decide::{decide, BoundTarget, RoutePlan};
+use super::RouteError;
+use super::decide::{BoundTarget, RoutePlan, decide};
 use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
-use super::RouteError;
 use crate::catalog::Price;
 use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
@@ -13,7 +13,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::store::{Hold, UsageLedger};
-use troupekit_trace::{trace, trace_span, Span, Trace};
+use troupekit_trace::{Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
 

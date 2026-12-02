@@ -1,5 +1,5 @@
 use crate::stores::{corrupt, parse_run_id};
-use crate::{pg, PgStore, BOOL, INT8, TEXT};
+use crate::{BOOL, INT8, PgStore, TEXT, pg};
 use async_trait::async_trait;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 use troupekit_core::error::CoreError;
@@ -39,7 +39,7 @@ fn to_state(row: &Row, at: usize) -> Result<(JobState, u32, bool), CoreError> {
         (state, ..) => {
             return Err(corrupt(format!(
                 "job row in state {state:?} has a bad shape"
-            )))
+            )));
         }
     };
     Ok((job, attempts, private))
@@ -310,7 +310,7 @@ impl JobQueue for PgStore {
                     None
                 }
                 JobState::Done | JobState::Failed { .. } => {
-                    return Err(corrupt(format!("ended job {run} has a claim time")))
+                    return Err(corrupt(format!("ended job {run} has a claim time")));
                 }
             };
             let attempts = attempts
@@ -394,7 +394,7 @@ impl JobQueue for PgStore {
             .ok_or_else(|| corrupt(format!("job {run} vanished under its insert")))?;
         let next_due_ms = match &state {
             JobState::Leased { until_ms: held, .. } if inserted == 0 && *held > now => {
-                return Ok(None)
+                return Ok(None);
             }
             JobState::Leased { next_due_ms, .. } => *next_due_ms,
             _ => None,

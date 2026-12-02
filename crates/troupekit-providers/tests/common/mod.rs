@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};

@@ -2,14 +2,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use troupekit_context::embed::{EmbedFailure, Embedded, Embedder};
+use serde_json::{Value, json};
 use troupekit_context::ContextError;
+use troupekit_context::embed::{EmbedFailure, Embedded, Embedder};
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
 
 use crate::model::{Endpoint, MAX_REPLY_BYTES};
-use crate::transport::{read_body, HttpRequest, Transport};
+use crate::transport::{HttpRequest, Transport, read_body};
 use crate::wire::{AuthStyle, Protocol};
 
 const ERROR_SNIPPET_CHARS: usize = 200;
@@ -241,11 +241,7 @@ impl HttpEmbedder {
             .await
             .map_err(|e| {
                 let error = self.fail(e.message);
-                if paid {
-                    charged(error)
-                } else {
-                    error.into()
-                }
+                if paid { charged(error) } else { error.into() }
             })?;
         if !paid {
             let text: String = self

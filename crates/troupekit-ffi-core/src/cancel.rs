@@ -1,7 +1,7 @@
 use crate::error::{ErrorCode, FfiError};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use tokio::sync::Notify;
 
@@ -48,19 +48,21 @@ where
     };
     let mut call = std::pin::pin!(call);
     let mut woken = std::pin::pin!(token.wake.notified());
-    std::future::poll_fn(|cx| loop {
-        if token.is_cancelled() {
-            return Poll::Ready(Err(FfiError::new(
-                ErrorCode::Cancelled,
-                "cancelled by the caller",
-            )));
-        }
-        if let Poll::Ready(result) = call.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
-        match woken.as_mut().poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(()) => woken.set(token.wake.notified()),
+    std::future::poll_fn(|cx| {
+        loop {
+            if token.is_cancelled() {
+                return Poll::Ready(Err(FfiError::new(
+                    ErrorCode::Cancelled,
+                    "cancelled by the caller",
+                )));
+            }
+            if let Poll::Ready(result) = call.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            match woken.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => woken.set(token.wake.notified()),
+            }
         }
     })
     .await

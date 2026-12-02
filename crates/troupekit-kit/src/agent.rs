@@ -1,7 +1,7 @@
 use crate::built::{BuiltAgent, Discard, Input, RunOutcome};
 use crate::error::KitError;
 use crate::laws::Laws;
-use crate::model::{builtin_catalog, resolve, ModelChoice};
+use crate::model::{ModelChoice, builtin_catalog, resolve};
 use crate::storage::Storage;
 use crate::tool::AsTool;
 use std::fmt;

@@ -1,10 +1,10 @@
-use crate::common::{echo_model, AddArgs};
+use crate::common::{AddArgs, echo_model};
 use serde_json::json;
 use std::sync::Arc;
-use troupekit::{tool, Agent, Graph, KitError, Storage};
+use troupekit::{Agent, Graph, KitError, Storage, tool};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 
 /// Uppercases the draft.

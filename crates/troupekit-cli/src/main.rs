@@ -11,9 +11,9 @@ use args::{Command, EmbedderChoice, IngestArgs, Kind, Quant};
 use troupekit::context::chunk::ChunkConfig;
 use troupekit::context::embed::{Embedder, HashingEmbedder};
 use troupekit::core::secret::Secret;
-use troupekit::knowledge::{ingest_dir, IngestReport, IngestSettings};
+use troupekit::knowledge::{IngestReport, IngestSettings, ingest_dir};
 use troupekit::{HnswParams, IndexKind, Quantization, SqliteStore, VectorSettings};
-use troupekit_providers::{Catalog, CatalogError, BUILTIN_CATALOG};
+use troupekit_providers::{BUILTIN_CATALOG, Catalog, CatalogError};
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args_os()

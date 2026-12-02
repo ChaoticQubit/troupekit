@@ -25,21 +25,21 @@ pub use fetch::web_fetch;
 #[cfg(feature = "reqwest")]
 pub use http::GuardedHttp;
 pub use http::{
-    is_public_ip, receive, HttpError, HttpErrorKind, HttpLimits, HttpRequest, HttpResponse, Method,
-    Received, Transport,
+    HttpError, HttpErrorKind, HttpLimits, HttpRequest, HttpResponse, Method, Received, Transport,
+    is_public_ip, receive,
 };
-pub use registry::{compile_schema, schema_errors, valid_tool_name, ToolRegistry, Toolkit};
+pub use registry::{ToolRegistry, Toolkit, compile_schema, schema_errors, valid_tool_name};
 pub use schema::JsonSchema;
 pub use schema_check::Schema;
 pub use search::{BraveSearch, SearchHit, SearchProvider, SearchToolkit, SearxngSearch};
 pub use secrets::{EnvSecrets, SecretSource};
 pub use text::{
-    cap_chars, fence_capped, fence_untrusted, html_to_text, response_text, MAX_TEXT_CHARS,
+    MAX_TEXT_CHARS, cap_chars, fence_capped, fence_untrusted, html_to_text, response_text,
 };
 #[doc(hidden)]
 pub use tool::HeldRoom;
-pub use tool::{hosted, OwedEntry, Tool, ToolContext, ToolError, ToolOutput};
+pub use tool::{OwedEntry, Tool, ToolContext, ToolError, ToolOutput, hosted};
 pub use troupekit_core::tool::HostedTool;
 pub use troupekit_core::tool::ToolSpec;
 pub use troupekit_macros::JsonSchema;
-pub use typed::{typed_tool, TypedTool};
+pub use typed::{TypedTool, typed_tool};

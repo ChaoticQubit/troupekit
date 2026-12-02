@@ -97,7 +97,7 @@ fn sqlite_builder(
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
-    use super::{sqlite_builder, SqliteOptions, StoreDurability};
+    use super::{SqliteOptions, StoreDurability, sqlite_builder};
 
     #[test]
     fn durability_reaches_the_store_builder() {

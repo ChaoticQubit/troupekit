@@ -58,10 +58,11 @@ async fn branch_write_round_trips() {
         save_steps(&s, run, 1).await;
         assert!(s.save_branch(run, 1, writes[1].clone()).await.unwrap());
         assert!(s.save_branch(run, 1, writes[0].clone()).await.unwrap());
-        assert!(s
-            .save_branch(RunId::new(), 1, writes[0].clone())
-            .await
-            .unwrap());
+        assert!(
+            s.save_branch(RunId::new(), 1, writes[0].clone())
+                .await
+                .unwrap()
+        );
         assert_eq!(s.branch_writes(run, 1).await.unwrap(), writes);
     }
     let s = SqliteStore::open(&t.path).await.unwrap();
@@ -76,18 +77,21 @@ async fn save_keeps_branch_writes_until_dropped() {
     let s = SqliteStore::open(&t.path).await.unwrap();
     let run = RunId::new();
     save_steps(&s, run, 1).await;
-    assert!(s
-        .save_branch(run, 1, BranchWrite::new(0, "a", json!(1)))
-        .await
-        .unwrap());
-    assert!(s
-        .save_branch(run, 1, BranchWrite::new(1, "b", json!(2)))
-        .await
-        .unwrap());
-    assert!(s
-        .save_branch(run, 2, BranchWrite::new(0, "a", json!(3)))
-        .await
-        .unwrap());
+    assert!(
+        s.save_branch(run, 1, BranchWrite::new(0, "a", json!(1)))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.save_branch(run, 1, BranchWrite::new(1, "b", json!(2)))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.save_branch(run, 2, BranchWrite::new(0, "a", json!(3)))
+            .await
+            .unwrap()
+    );
     s.save(cp(run, 1)).await.unwrap();
     s.save(cp(run, 2)).await.unwrap();
     assert_eq!(s.branch_writes(run, 1).await.unwrap().len(), 2);
@@ -177,10 +181,11 @@ async fn oversized_branch_write_is_refused() {
             !format!("{err}").contains("xxxx"),
             "the error never holds the write"
         );
-        assert!(s
-            .save_branch(run, 1, BranchWrite::new(0, "a", json!("small")))
-            .await
-            .unwrap());
+        assert!(
+            s.save_branch(run, 1, BranchWrite::new(0, "a", json!("small")))
+                .await
+                .unwrap()
+        );
     }
     {
         let s = SqliteStore::builder(&t.path)

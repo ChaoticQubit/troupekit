@@ -1,7 +1,7 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo};
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo};
 use troupekit_providers::Price;
 use troupekit_tools::{ToolOutput, ToolRegistry};
@@ -583,16 +583,18 @@ async fn override_on_a_non_private_persona_is_kept() {
 #[tokio::test]
 async fn an_override_equal_to_the_persona_model_never_asks_the_hook() {
     let (io, _, _) = privacy_io(vec!["writer"]);
-    assert!(start_on(&io, &writer_flow("model = 'fake/m'\n"))
-        .await
-        .is_ok());
+    assert!(
+        start_on(&io, &writer_flow("model = 'fake/m'\n"))
+            .await
+            .is_ok()
+    );
 }
 
 mod fields {
     use super::{io, run};
-    use serde_json::{json, Map, Value};
+    use serde_json::{Map, Value, json};
     use std::sync::{Arc, Mutex};
-    use troupekit_graph::testing::{text_reply, FnModel};
+    use troupekit_graph::testing::{FnModel, text_reply};
     use troupekit_graph::{Flow, GraphOutcome};
 
     fn handoff(node_extra: &str, state_extra: &str) -> String {

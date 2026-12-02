@@ -3,7 +3,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::UsageLedger;
 use troupekit_tools::OwedEntry;
-use troupekit_trace::{content, trace, Trace};
+use troupekit_trace::{Trace, content, trace};
 
 /// An owed entry of a lost run that `settle_lost` could not record, and
 /// why: the ledger's error.

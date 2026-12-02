@@ -179,11 +179,13 @@ async fn a_delete_is_seen_by_a_second_handle_and_after_a_reopen() {
     );
     let hits = second.search(&[1.0; DIMS], 8, &filter(&[])).await.unwrap();
     assert_eq!(ids(&hits), vec!["b"]);
-    assert!(second
-        .search_text("alpha", 8, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        second
+            .search_text("alpha", 8, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     drop((vectors, second, store, other));
     let store = SqliteStore::open(&t.path).await.unwrap();
     let hits = docs(&store)
@@ -920,11 +922,13 @@ async fn deleted_chunk_leaves_no_bytes_in_the_file() {
                 .replace_source("docs", "a.md", kept, "h2")
                 .await
                 .unwrap();
-            assert!(vectors
-                .search_text(MARKER, 1, &filter(&[]))
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                vectors
+                    .search_text(MARKER, 1, &filter(&[]))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
         let conn = rusqlite::Connection::open(&t.path).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -1031,7 +1035,13 @@ async fn failed_source_is_retried_and_cleared_by_replace() {
             .as_deref(),
         Some("h2")
     );
-    assert_eq!(count(&t.path, "SELECT COUNT(*) FROM ingest_source WHERE source = 'a.md' AND status = 'done' AND error IS NULL"), 1);
+    assert_eq!(
+        count(
+            &t.path,
+            "SELECT COUNT(*) FROM ingest_source WHERE source = 'a.md' AND status = 'done' AND error IS NULL"
+        ),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1149,11 +1159,12 @@ async fn other_connection_sees_new_records() {
     let second = SqliteStore::open(&t.path).await.unwrap();
     let mine = docs(&first).await;
     let theirs = docs(&second).await;
-    assert!(mine
-        .search(&[1.0; DIMS], 5, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        mine.search(&[1.0; DIMS], 5, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     theirs
         .upsert(vec![rec("new", vec![1.0; DIMS], "t", &[])])
         .await
@@ -1383,11 +1394,13 @@ async fn keyword_search_ranks_by_bm25() {
             hit.score
         );
     }
-    assert!(ids(&vectors
-        .search_text("resume", 10, &filter(&[]))
-        .await
-        .unwrap())
-    .contains(&"résumé"));
+    assert!(
+        ids(&vectors
+            .search_text("resume", 10, &filter(&[]))
+            .await
+            .unwrap())
+        .contains(&"résumé")
+    );
     let decomposed = vectors
         .search_text("Re\u{301}sume\u{301}", 10, &filter(&[]))
         .await
@@ -1400,16 +1413,20 @@ async fn keyword_search_ranks_by_bm25() {
             .unwrap()),
         ["twice"]
     );
-    assert!(vectors
-        .search_text("refund", 0, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(vectors
-        .search_text("absent", 10, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        vectors
+            .search_text("refund", 0, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        vectors
+            .search_text("absent", 10, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1501,11 +1518,13 @@ async fn keyword_filter_respects_scope() {
         .await
         .unwrap();
     assert_eq!(ids(&both), ["b2"]);
-    assert!(vectors
-        .search_text("refund", 10, &filter(&[("scope", "x' OR '1'='1")]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        vectors
+            .search_text("refund", 10, &filter(&[("scope", "x' OR '1'='1")]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1538,10 +1557,12 @@ async fn query_term_and_length_caps() {
         vectors.search_text(&"x".repeat(21), 10, &filter(&[])).await,
         "max_query_chars",
     );
-    assert!(vectors
-        .search_text(&"é".repeat(20), 10, &filter(&[]))
-        .await
-        .is_ok());
+    assert!(
+        vectors
+            .search_text(&"é".repeat(20), 10, &filter(&[]))
+            .await
+            .is_ok()
+    );
     store_error(
         vectors.search_text("one", 1_001, &filter(&[])).await,
         "k must be",
@@ -1624,11 +1645,13 @@ async fn invalid_query_is_refused_before_an_empty_filter_result() {
         vectors.search(&[0.5; DIMS], 1_001, &missing).await,
         "k must be",
     );
-    assert!(vectors
-        .search(&[0.5; DIMS], 1, &missing)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        vectors
+            .search(&[0.5; DIMS], 1, &missing)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -1,10 +1,10 @@
 use super::{
-    error_object, index_at, position, str_at, text_delta, u64_at, MaxTokensField, Quirks,
-    SchemaMode,
+    MaxTokensField, Quirks, SchemaMode, error_object, index_at, position, str_at, text_delta,
+    u64_at,
 };
 use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::{bad_request, decode_error};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use troupekit_core::error::ProviderError;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
@@ -38,7 +38,7 @@ pub fn encode(
                         _ => {
                             return Err(bad_request(
                                 "a tool turn may only hold tool results on this wire",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -197,7 +197,7 @@ fn user_content(m: &Message) -> Result<Value, ProviderError> {
             _ => {
                 return Err(bad_request(
                     "a user turn may only hold text and images on this wire",
-                ))
+                ));
             }
         });
     }
@@ -221,7 +221,7 @@ fn assistant(m: &Message) -> Result<Value, ProviderError> {
             _ => {
                 return Err(bad_request(
                     "an assistant turn may only hold text and tool calls on this wire",
-                ))
+                ));
             }
         }
     }

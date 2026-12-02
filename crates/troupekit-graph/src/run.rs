@@ -1,5 +1,5 @@
 use crate::error::GraphError;
-use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, GRAPH_FORMAT_FLOW};
+use crate::flow::{BudgetSplit, Flow, FlowKind, GRAPH_FORMAT_FLOW, JoinMode};
 use crate::io::{Emitter, GraphIo, NodeIo, ToolsIo};
 use crate::settle::record_owed;
 use crate::workflow::{Ask, Node, NodeKind, Workflow};
@@ -7,21 +7,21 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use troupekit_agent::budget::PeriodHold;
-use troupekit_agent::persona::{open_trace, SavedTrace};
+use troupekit_agent::persona::{SavedTrace, open_trace};
 use troupekit_agent::{
-    compile_output, AgentRun, AgentTool, Budget, DelegateSettings, DelegationTools, Limits,
-    Persona, RunState, StepOutcome,
+    AgentRun, AgentTool, Budget, DelegateSettings, DelegationTools, Limits, Persona, RunState,
+    StepOutcome, compile_output,
 };
 use troupekit_core::error::CoreError;
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::{check_record_op, BranchWrite, Checkpoint, CheckpointStore, LedgerId};
-use troupekit_tools::{fence_untrusted, HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry};
-use troupekit_trace::{content, trace, trace_span, Span, Trace, TraceSpec};
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId, check_record_op};
+use troupekit_tools::{HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry, fence_untrusted};
+use troupekit_trace::{Span, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized graph run of a 0.1 workflow.
 /// A run of a flow that uses a 0.5 feature writes `GRAPH_FORMAT_FLOW` (2).
@@ -2218,7 +2218,7 @@ impl GraphRun {
             GraphStatus::Done => return Ok(GraphOutcome::Done(self.state.clone())),
             GraphStatus::Failed { error } => return Ok(GraphOutcome::Failed(error.clone())),
             GraphStatus::WaitingHuman { reason } | GraphStatus::WaitingBudget { reason } => {
-                return Ok(GraphOutcome::Waiting(reason.clone()))
+                return Ok(GraphOutcome::Waiting(reason.clone()));
             }
             GraphStatus::Running => unreachable!("a step never starts inside another"),
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
@@ -2822,7 +2822,7 @@ impl GraphRun {
                         Some(targets) => match goto_choice(&output, targets) {
                             Ok(t) => Some(t),
                             Err(e) => {
-                                return self.fail_after(reduced, format!("node `{}`: {e}", node.id))
+                                return self.fail_after(reduced, format!("node `{}`: {e}", node.id));
                             }
                         },
                     };
@@ -2979,7 +2979,7 @@ impl GraphRun {
                 return Err(format!(
                     "`{on}` is not a string, enum or bool: {}",
                     crate::flow::shape(other)
-                ))
+                ));
             }
             Some(other) => return Err(format!("`{on}` is not a string, enum or bool: {other}")),
         };
@@ -3173,13 +3173,13 @@ impl GraphRun {
         let list = match self.state.get(&over) {
             Some(Value::Array(list)) => list.clone(),
             Some(Value::Null) | None => {
-                return Err(fail(format!("reads `{over}`, which is not set")))
+                return Err(fail(format!("reads `{over}`, which is not set")));
             }
             Some(other) => {
                 return Err(fail(format!(
                     "`{over}` is {}, not a list",
                     crate::flow::shape(other)
-                )))
+                )));
             }
         };
         if list.len() > max_items as usize {
@@ -5018,7 +5018,7 @@ mod tests {
     mod asserts {
         use super::*;
         use crate::io::SimpleGraphIo;
-        use crate::testing::{text_reply, FnModel, FnTool};
+        use crate::testing::{FnModel, FnTool, text_reply};
         use crate::workflow::Edge;
         use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
         use troupekit_core::inmem::InMemCheckpoints;

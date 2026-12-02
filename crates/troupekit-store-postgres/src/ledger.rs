@@ -1,5 +1,5 @@
 use crate::stores::{from_sql_int, to_sql_int};
-use crate::{pg, PgStore, INT8, TEXT};
+use crate::{INT8, PgStore, TEXT, pg};
 use async_trait::async_trait;
 use tokio_postgres::{IsolationLevel, Transaction};
 use troupekit_core::error::CoreError;

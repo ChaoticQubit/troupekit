@@ -183,7 +183,7 @@ fn cross_toolchain(p: &Probe, args: &mut Vec<String>) -> Result<(), String> {
         other => {
             return Err(format!(
                 "cross-building llama.cpp for {other} needs CMAKE_TOOLCHAIN_FILE"
-            ))
+            ));
         }
     };
     let (Some(cc), Some(cxx)) = (&p.target_cc, &p.target_cxx) else {
@@ -246,19 +246,11 @@ fn link_for(p: &Probe, metal: bool) -> Link {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "ON"
-    } else {
-        "OFF"
-    }
+    if b { "ON" } else { "OFF" }
 }
 
 fn apple_arch(arch: &str) -> &str {
-    if arch == "aarch64" {
-        "arm64"
-    } else {
-        arch
-    }
+    if arch == "aarch64" { "arm64" } else { arch }
 }
 
 fn android_abi(arch: &str) -> Result<&'static str, String> {

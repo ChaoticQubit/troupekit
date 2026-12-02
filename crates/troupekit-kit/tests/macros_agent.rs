@@ -1,5 +1,5 @@
 use crate::common::{calc_model, echo_model};
-use troupekit::{agent, Agent, Storage};
+use troupekit::{Agent, Storage, agent};
 use troupekit_agent::Limits;
 
 /// Use the add tool.

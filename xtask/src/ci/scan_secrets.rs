@@ -144,7 +144,9 @@ pub fn secrets_from(
 pub fn rules_from_env() -> Result<Rules, String> {
     let list = std::env::var(SECRET_ENV).unwrap_or_default();
     let unset = |name: &str| {
-        eprintln!("scan-secrets: {SECRET_ENV} names {name}, which is unset or empty here; no value to check for it");
+        eprintln!(
+            "scan-secrets: {SECRET_ENV} names {name}, which is unset or empty here; no value to check for it"
+        );
     };
     Rules::new(secrets_from(&list, |name| std::env::var(name).ok(), unset))
 }
@@ -776,7 +778,9 @@ mod tests {
         );
         assert_eq!(
             upload_gaps(&workflow),
-            ["a: results: path $RUNNER_TEMP/e2e-results-swift.jsonl is not in its scan's path list"]
+            [
+                "a: results: path $RUNNER_TEMP/e2e-results-swift.jsonl is not in its scan's path list"
+            ]
         );
     }
 

@@ -824,9 +824,10 @@ async fn host_transport_refuses_other_origin() {
     let err = handle.run("hi".into()).await.unwrap_err();
     assert!(err.message.contains("origin"), "{err}");
     let seen = transport.seen.lock().unwrap().clone();
-    assert!(seen
-        .iter()
-        .all(|r| r.url.starts_with("https://api.stub.test/v1/")));
+    assert!(
+        seen.iter()
+            .all(|r| r.url.starts_with("https://api.stub.test/v1/"))
+    );
 }
 
 #[tokio::test]
@@ -859,12 +860,16 @@ async fn full_buffer_drops_deltas_not_lifecycle() {
     let events = pull(&stream).await;
     assert!(stream.dropped_deltas() > 0);
     assert!(deltas(&events).len() < 10_000);
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, FfiEventKind::RunStarted { .. })));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, FfiEventKind::RunFinished { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, FfiEventKind::RunStarted { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, FfiEventKind::RunFinished { .. }))
+    );
 }
 
 struct CallsBack {
@@ -1445,10 +1450,12 @@ async fn approval_pauses_then_answer_continues() {
         .unwrap();
     assert!(output.contains("DRAFT"), "{output}");
     let declined = paused_run(&handle).await;
-    assert!(handle
-        .answer(declined, "ok".into(), "false".into())
-        .await
-        .is_err());
+    assert!(
+        handle
+            .answer(declined, "ok".into(), "false".into())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

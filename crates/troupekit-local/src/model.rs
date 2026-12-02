@@ -1,6 +1,6 @@
 use crate::error::LocalError;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 const MAX_TOKENS_DEFAULT: usize = 512;
 const TEMPERATURE_DEFAULT: f32 = 0.7;

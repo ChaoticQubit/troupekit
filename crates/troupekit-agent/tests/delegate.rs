@@ -1,8 +1,8 @@
-use crate::run::{calls, setup, text, FakeModel, Reply, PRICE};
-use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use crate::run::{FakeModel, PRICE, Reply, calls, setup, text};
+use serde_json::{Value, json};
 use std::sync::Arc;
-use troupekit_agent::delegate::{member_run_id, ASK_QUESTION, DELEGATE_WORK};
+use std::sync::atomic::Ordering;
+use troupekit_agent::delegate::{ASK_QUESTION, DELEGATE_WORK, member_run_id};
 use troupekit_agent::io::{AgentIo, SimpleIo, VecSink};
 use troupekit_agent::{
     AgentError, AgentTool, DelegateSettings, DelegationTools, Limits, PeriodLimit, Persona,
@@ -177,9 +177,11 @@ async fn member_events_reach_parent_sink_with_member_run_id() {
     assert!(stored.events().iter().all(|e| e.run_id == derived));
     assert!(!events.is_empty());
     assert!(matches!(events[0].body, EventBody::RunStarted { .. }));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.body, EventBody::RunFinished { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::RunFinished { .. }))
+    );
 }
 
 #[tokio::test]
@@ -385,10 +387,12 @@ async fn unknown_coworker_is_a_tool_error_not_a_panic() {
         .call(json!({"coworker": "tech", "question": "Is it on?"}), &ctx)
         .await
         .unwrap();
-    assert!(body(&asked)["answer"]
-        .as_str()
-        .unwrap()
-        .contains("it is on"));
+    assert!(
+        body(&asked)["answer"]
+            .as_str()
+            .unwrap()
+            .contains("it is on")
+    );
     let seen = model.seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(
@@ -422,10 +426,12 @@ async fn member_run_resumes_from_its_checkpoint_after_a_crash() {
     let (_, ctx) = ctx();
     let first = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
     assert!(first.is_error);
-    assert!(body(&first)["error"]
-        .as_str()
-        .unwrap()
-        .contains("transient"));
+    assert!(
+        body(&first)["error"]
+            .as_str()
+            .unwrap()
+            .contains("transient")
+    );
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let saved = store.latest(member_run_id(&ctx)).await.unwrap().unwrap();
     assert!(saved.step >= 3, "the member checkpointed every step");

@@ -44,9 +44,11 @@ async fn two_holders_settling_one_op_record_it_once() {
     let ledger = InMemoryLedger::default();
     let run = RunId::new();
     let entry = with_op("run-a@1#0");
-    assert!(settle_lost(run, &ledger, vec![entry.clone()])
-        .await
-        .is_empty());
+    assert!(
+        settle_lost(run, &ledger, vec![entry.clone()])
+            .await
+            .is_empty()
+    );
     assert!(settle_lost(run, &ledger, vec![entry]).await.is_empty());
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }
@@ -119,9 +121,11 @@ async fn two_holders_settling_one_hold_record_it_once() {
     };
     let run = RunId::new();
     let entry = OwedEntry::new("user-1", spend(), Some(7), None);
-    assert!(settle_lost(run, &ledger, vec![entry.clone()])
-        .await
-        .is_empty());
+    assert!(
+        settle_lost(run, &ledger, vec![entry.clone()])
+            .await
+            .is_empty()
+    );
     assert!(settle_lost(run, &ledger, vec![entry]).await.is_empty());
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }

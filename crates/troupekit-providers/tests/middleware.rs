@@ -187,10 +187,12 @@ async fn stream_retries_only_before_the_first_delta() {
     );
     let (model, _) = retrying(inner, policy());
     let mut seen = 0;
-    assert!(model
-        .stream(&req(), &mut |_: &Delta| seen += 1)
-        .await
-        .is_ok());
+    assert!(
+        model
+            .stream(&req(), &mut |_: &Delta| seen += 1)
+            .await
+            .is_ok()
+    );
     assert_eq!((calls.load(Ordering::SeqCst), seen), (2, 1));
 
     let (inner, calls) = fake(

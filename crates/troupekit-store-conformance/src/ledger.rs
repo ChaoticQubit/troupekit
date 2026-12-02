@@ -2,7 +2,7 @@
 //! ops, and store holds that a record ends at most once per key, live,
 //! expired or released.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, HOLD_MS};
+use crate::{Cap, Case, CaseFuture, HOLD_MS, Opened, ensure, ok, slot};
 use std::sync::Arc;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
@@ -215,7 +215,7 @@ fn records_held_once(opened: &dyn Opened) -> CaseFuture<'_> {
             other => {
                 return Err(format!(
                     "records_held_once is true but hold returned {other:?}"
-                ))
+                ));
             }
         };
         for _ in 0..2 {

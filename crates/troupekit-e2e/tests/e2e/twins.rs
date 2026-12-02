@@ -1,15 +1,15 @@
-use crate::harness::{greedy, model_turns, ready, Mode, LOCAL_MAX_TOKENS};
+use crate::harness::{LOCAL_MAX_TOKENS, Mode, greedy, model_turns, ready};
 use crate::row;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use troupekit::agent::VecSink;
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
-use troupekit::trace::view::{read_jsonl, render_html, render_terminal, TermOptions, ViewLimits};
 use troupekit::trace::MemorySink;
+use troupekit::trace::view::{TermOptions, ViewLimits, read_jsonl, render_html, render_terminal};
 use troupekit::{Progress, SqliteStore};
 
 const CHAT: &str = "TROUPEKIT_TEST_GGUF";

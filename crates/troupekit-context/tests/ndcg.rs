@@ -1,12 +1,12 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use troupekit_context::chunk::{chunk, ChunkConfig};
-use troupekit_context::embed::Embedder;
-use troupekit_context::hybrid::{hybrid_search, HybridConfig, HybridMode};
-use troupekit_context::ingest::{document_records, Document, Origin};
-use troupekit_context::load::{walk, LoadSettings};
 use troupekit_context::ContextError;
+use troupekit_context::chunk::{ChunkConfig, chunk};
+use troupekit_context::embed::Embedder;
+use troupekit_context::hybrid::{HybridConfig, HybridMode, hybrid_search};
+use troupekit_context::ingest::{Document, Origin, document_records};
+use troupekit_context::load::{LoadSettings, walk};
 use troupekit_core::store::Filter;
 use troupekit_store_sqlite::{SqliteStore, VectorSettings};
 
@@ -111,11 +111,7 @@ fn ndcg(ranked: &[&str], relevance: &BTreeMap<String, u64>, cutoff: usize) -> f6
         .enumerate()
         .map(|(i, g)| gain(*g) / (i as f64 + 2.0).log2())
         .sum();
-    if idcg == 0.0 {
-        0.0
-    } else {
-        dcg / idcg
-    }
+    if idcg == 0.0 { 0.0 } else { dcg / idcg }
 }
 
 #[test]
@@ -187,11 +183,13 @@ fn fixture_matches_corpus_and_chunk_config() {
         .collect();
     assert_eq!(recorded_queries, labelled);
     let dims = fixture["dims"].as_u64().unwrap() as usize;
-    assert!(fixture["chunks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| c["vector"].as_array().unwrap().len() == dims));
+    assert!(
+        fixture["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["vector"].as_array().unwrap().len() == dims)
+    );
 }
 
 #[tokio::test]

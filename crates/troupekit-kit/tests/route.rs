@@ -301,7 +301,7 @@ struct Query {
 
 #[tokio::test]
 async fn private_agent_refuses_network_tools() {
-    use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput};
+    use troupekit_tools::{HostedTool, ToolContext, ToolOutput, hosted, typed_tool};
     let search = typed_tool(
         "web_search",
         "Search.",

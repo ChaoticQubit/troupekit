@@ -1,4 +1,4 @@
-use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, nonce};
 use crate::row;
 use async_trait::async_trait;
 use serde_json::Value;

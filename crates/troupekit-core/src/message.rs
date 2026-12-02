@@ -84,22 +84,22 @@ impl Message {
                 ContentPart::ToolCall { .. } if role != Role::Assistant => {
                     return Err(CoreError::InvalidMessage(
                         "tool call outside assistant message".into(),
-                    ))
+                    ));
                 }
                 ContentPart::ToolResult { .. } if role != Role::Tool => {
                     return Err(CoreError::InvalidMessage(
                         "tool result outside tool message".into(),
-                    ))
+                    ));
                 }
                 ContentPart::Hosted { .. } if role != Role::Assistant => {
                     return Err(CoreError::InvalidMessage(
                         "hosted tool block outside assistant message".into(),
-                    ))
+                    ));
                 }
                 ContentPart::Reasoning { .. } if role != Role::Assistant => {
                     return Err(CoreError::InvalidMessage(
                         "reasoning outside assistant message".into(),
-                    ))
+                    ));
                 }
                 _ => {}
             }

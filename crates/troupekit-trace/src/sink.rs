@@ -2,7 +2,7 @@ use crate::record;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -358,7 +358,10 @@ impl TraceSink for MemorySink {
         }
         let mut kept = locked(&self.lines);
         while kept.lines.len() == self.capacity || kept.bytes + line.len() > self.max_bytes {
-            let old = kept.lines.pop_front().expect("a line over the limit was refused");
+            let old = kept
+                .lines
+                .pop_front()
+                .expect("a line over the limit was refused");
             kept.bytes -= old.len();
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }

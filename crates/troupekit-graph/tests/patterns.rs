@@ -114,9 +114,11 @@ fn broadcast_compiles_to_fan_out_and_merge() {
     for id in ["law", "tax"] {
         assert_eq!(node(&table, id)["writes"].as_str(), Some("answers"));
     }
-    assert!(nodes(&table)
-        .iter()
-        .all(|n| n["id"].as_str() != Some("synthesize")));
+    assert!(
+        nodes(&table)
+            .iter()
+            .all(|n| n["id"].as_str() != Some("synthesize"))
+    );
 }
 
 #[test]
@@ -181,9 +183,11 @@ fn approve_inserts_a_human_approval_before_member_answer() {
     assert!(edges.contains(&("approve_billing", "check_billing", None)));
     assert!(edges.contains(&("check_billing", "billing", Some("true"))));
     assert!(edges.contains(&("check_billing", "end", Some("false"))));
-    assert!(!edges
-        .iter()
-        .any(|e| e.1 == "billing" && e.0 != "check_billing"));
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.1 == "billing" && e.0 != "check_billing")
+    );
     refused(
         &ROUTE.replace("approve = ['billing']", "approve = ['nobody']"),
         "team.approve[0]",
@@ -304,9 +308,11 @@ fn defaults_are_the_safe_values() {
     assert_eq!(state["input"].as_str(), Some("string"));
     assert_eq!(state["output"].as_str(), Some("string"));
     let route = compile(FILE, &ROUTE.replace("approve = ['billing']\n", "")).unwrap();
-    assert!(nodes(&route)
-        .iter()
-        .all(|n| n["kind"].as_str() != Some("human")));
+    assert!(
+        nodes(&route)
+            .iter()
+            .all(|n| n["kind"].as_str() != Some("human"))
+    );
     assert!(
         table.get("max_steps").is_none(),
         "the workflow step cap applies"
