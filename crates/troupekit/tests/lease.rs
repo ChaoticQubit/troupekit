@@ -17,7 +17,7 @@ use troupekit::graph::testing::FnTool;
 use troupekit::graph::SimpleGraphIo;
 use troupekit::host::{HostError, InMemQueue, Runner, TickOptions};
 use troupekit::tools::{ToolOutput, ToolRegistry};
-use troupekit::{BuiltGraph, Graph, KitError, Progress, Storage};
+use troupekit::{BuiltGraph, Graph, GraphReport, KitError, Progress, Storage};
 use troupekit_store_shard::{Router, Shard, ShardOpener, Sharded};
 
 const LEASE_MS: i64 = 600;
@@ -78,13 +78,48 @@ fn held<T>(result: &Result<T, KitError>) -> bool {
     matches!(result, Err(KitError::Config { message, .. }) if message.contains("held by another worker"))
 }
 
+/// An in-memory ledger that refuses its next `refusals` records.
+#[derive(Default)]
+struct Shaky {
+    inner: InMemoryLedger,
+    refusals: AtomicUsize,
+}
+
+impl Shaky {
+    fn refuse(&self) -> Result<(), CoreError> {
+        let left = self.refusals.load(Ordering::SeqCst);
+        if left == 0 {
+            return Ok(());
+        }
+        self.refusals.store(left - 1, Ordering::SeqCst);
+        Err(CoreError::Store("database is locked".into()))
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Shaky {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record(key, usage).await
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record_once(key, usage, op).await
+    }
+}
+
 /// One store, one queue on a fixed clock and one ledger shared by kit
 /// graphs and host workers, as one database serves both.
 struct Shared {
     clock: Arc<FixedClock>,
     store: Arc<InMemCheckpoints>,
     queue: Arc<InMemQueue>,
-    ledger: Arc<InMemoryLedger>,
+    ledger: Arc<Shaky>,
 }
 
 impl Shared {
@@ -94,7 +129,7 @@ impl Shared {
             queue: Arc::new(InMemQueue::new(clock.clone())),
             clock,
             store: Arc::new(InMemCheckpoints::with_history()),
-            ledger: Arc::new(InMemoryLedger::default()),
+            ledger: Arc::new(Shaky::default()),
         }
     }
 
@@ -307,6 +342,80 @@ async fn a_failed_renew_mid_kit_step_saves_nothing_and_records_once() {
     assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 0);
     assert_eq!(shared.ledger.period_total("user-1").await.unwrap(), COST);
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Runs a kit step that loses its lease after the ledger refused the
+/// step's spend `refusals` times. Output: the run's result and id.
+async fn lost_while_refused(
+    shared: &Shared,
+    refusals: usize,
+) -> (Result<GraphReport, KitError>, RunId) {
+    let gate = Arc::new(Gate::default());
+    let flaky = Arc::new(Flaky {
+        inner: shared.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let built = shared.graph(gate.clone(), flaky.clone()).await;
+    let stepping = tokio::spawn(async move { built.run_with("in").await });
+    let id = entered(&gate).await;
+    shared.ledger.refusals.store(refusals, Ordering::SeqCst);
+    flaky.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(lease_wait()).await;
+    gate.open.notify_one();
+    (stepping.await.unwrap(), id)
+}
+
+/// A kit step that loses its lease after the ledger refused its spend
+/// settles that spend once the ledger takes it again, before the error
+/// returns, and the error says the spend is in the ledger, not the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_kit_step_records_what_it_owed_once_the_ledger_recovers() {
+    let shared = Shared::new();
+    let (ran, id) = lost_while_refused(&shared, 1).await;
+    let Err(KitError::LeaseLost {
+        run_id, unsettled, ..
+    }) = &ran
+    else {
+        panic!("{ran:?}");
+    };
+    assert_eq!((*run_id, unsettled.len()), (id, 0));
+    let text = ran.unwrap_err().to_string();
+    assert!(
+        text.contains("in the ledger") && text.contains("conflict"),
+        "{text}"
+    );
+    assert_eq!(shared.ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(shared.store.latest(id).await.unwrap().unwrap().step, 0);
+}
+
+/// A kit step that loses its lease while the ledger still refuses its
+/// spend names that spend, key, cost and op, in the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_kit_step_names_what_the_ledger_still_refuses() {
+    let shared = Shared::new();
+    let (ran, id) = lost_while_refused(&shared, usize::MAX).await;
+    let Err(KitError::LeaseLost {
+        run_id, unsettled, ..
+    }) = &ran
+    else {
+        panic!("{ran:?}");
+    };
+    assert_eq!((*run_id, unsettled.len()), (id, 1));
+    assert_eq!(unsettled[0].entry.usage.cost_usd_micros, COST);
+    assert!(
+        unsettled[0].entry.op.is_some(),
+        "a step's debt carries an op"
+    );
+    let text = ran.unwrap_err().to_string();
+    for part in [
+        "user-1",
+        "700 micro-USD",
+        "did not record",
+        "database is locked",
+    ] {
+        assert!(text.contains(part), "{part} missing from: {text}");
+    }
+    assert_eq!(shared.ledger.period_total("user-1").await.unwrap(), 0);
 }
 
 /// A kit graph on a queue that cannot renew leases is refused before its

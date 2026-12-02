@@ -35,6 +35,14 @@ struct Gate {
 /// under key `user-1`, starts a run and enqueues it. Output: the stack,
 /// the ledger and the run id.
 async fn gated(gate: Arc<Gate>) -> (common::Stack, Arc<troupekit_agent::InMemoryLedger>, RunId) {
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (s, id) = gated_on(gate, ledger.clone()).await;
+    (s, ledger, id)
+}
+
+/// Builds the stack `gated` builds over `ledger`. Output: the stack and
+/// the run id.
+async fn gated_on(gate: Arc<Gate>, ledger: Arc<dyn UsageLedger>) -> (common::Stack, RunId) {
     let mut tools = ToolRegistry::new();
     let spend = troupekit_core::event::Usage {
         cost_usd_micros: COST,
@@ -51,8 +59,7 @@ async fn gated(gate: Arc<Gate>) -> (common::Stack, Arc<troupekit_agent::InMemory
             }
         }))
         .unwrap();
-    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
-    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let s = common::stack_with_ledger(planner_model(), tools, ledger);
     let wf = Workflow::parse("test/wf.toml", ONE_TOOL).unwrap();
     let limits = troupekit_agent::Limits {
         user: Some(troupekit_agent::PeriodLimit {
@@ -66,7 +73,7 @@ async fn gated(gate: Arc<Gate>) -> (common::Stack, Arc<troupekit_agent::InMemory
         .await
         .unwrap();
     s.runner().enqueue(&run).await.unwrap();
-    (s, ledger, run.run_id())
+    (s, run.run_id())
 }
 
 /// Runs one tick of `runner` on its own task. Output: the task.
@@ -251,4 +258,101 @@ async fn a_queue_that_cannot_renew_fails_its_job_before_the_step() {
     );
     assert!(again.errors.is_empty(), "{again:?}");
     assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
+}
+
+/// An in-memory ledger that refuses its next `refusals` records.
+#[derive(Default)]
+struct Shaky {
+    inner: troupekit_agent::InMemoryLedger,
+    refusals: AtomicUsize,
+}
+
+impl Shaky {
+    fn refuse(&self) -> Result<(), CoreError> {
+        let left = self.refusals.load(Ordering::SeqCst);
+        if left == 0 {
+            return Ok(());
+        }
+        self.refusals.store(left - 1, Ordering::SeqCst);
+        Err(CoreError::Store("database is locked".into()))
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Shaky {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record(key, usage).await
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+        op: &str,
+    ) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record_once(key, usage, op).await
+    }
+}
+
+/// Steps a job that loses its lease after the ledger refused the step's
+/// spend `refusals` times. Output: the tick report and the ledger.
+async fn lost_while_refused(refusals: usize) -> (TickReport, Arc<Shaky>) {
+    let gate = Arc::new(Gate::default());
+    let ledger = Arc::new(Shaky::default());
+    let (s, _id) = gated_on(gate.clone(), ledger.clone()).await;
+    let flaky = Arc::new(Flaky {
+        inner: s.queue.clone(),
+        refuse: AtomicBool::new(false),
+    });
+    let runner =
+        Runner::new(flaky.clone(), s.checkpoints.clone(), s.io.clone()).with_lease_ms(LEASE_MS);
+    let stepping = tick(runner);
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    ledger.refusals.store(refusals, Ordering::SeqCst);
+    flaky.refuse.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(u64::try_from(LEASE_MS).unwrap())).await;
+    gate.open.notify_one();
+    (stepping.await.unwrap(), ledger)
+}
+
+/// A step that loses its lease after the ledger refused its spend settles
+/// that spend once the ledger takes it again, and the job is counted lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_step_records_what_it_owed_once_the_ledger_recovers() {
+    let (report, ledger) = lost_while_refused(1).await;
+    assert_eq!((report.processed, report.lost), (1, 1), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+}
+
+/// A step that loses its lease while the ledger still refuses its spend
+/// reports that spend, key, cost and op, in the tick's errors once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_step_names_what_the_ledger_still_refuses() {
+    let (report, ledger) = lost_while_refused(usize::MAX).await;
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    for part in [
+        "user-1",
+        "700 micro-USD",
+        "did not record",
+        "database is locked",
+    ] {
+        assert!(
+            report.errors[0].contains(part),
+            "{part} missing: {report:?}"
+        );
+    }
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
 }
