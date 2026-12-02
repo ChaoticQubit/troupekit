@@ -1718,8 +1718,10 @@ impl AgentRun {
     /// the spend they report to the run and to each ledger key the tool did
     /// not record already, plus what a tool hands over as owed. A key the
     /// ledger refuses stays owed, as in `bill`, and the next step records
-    /// it first. Returns `Continue`, or `Retry` when the ledger cannot be
-    /// read.
+    /// it first. The spend is counted and its holds ended before the calls
+    /// are written to the interaction record, so a record that fails never
+    /// drops paid spend. Returns `Continue`, `Retry` when the ledger cannot
+    /// be read, or `Failed` when the record's redaction does not compile.
     async fn call_tools(&mut self, io: &dyn AgentIo, calls: &[PendingCall]) -> StepOutcome {
         assert!(!calls.is_empty(), "a tool step has at least one call");
         let count = u64::try_from(calls.len()).expect("a step has far fewer than 2^64 calls");
@@ -1782,12 +1784,6 @@ impl AgentRun {
         }))
         .await;
         let (outputs, finished): (Vec<ToolOutput>, Vec<i64>) = outputs.into_iter().unzip();
-        if let Err(outcome) = self.record_tools(io, calls, &outputs, started_ms, &finished).await {
-            for reservation in holds.into_iter().flatten() {
-                release(io, reservation).await;
-            }
-            return outcome;
-        }
         assert_eq!(outputs.len(), calls.len());
         let spent = outputs
             .iter()
@@ -1814,6 +1810,9 @@ impl AgentRun {
         }
         for reservation in holds.into_iter().flatten() {
             self.end_hold(io, reservation).await;
+        }
+        if let Err(outcome) = self.record_tools(io, calls, &outputs, started_ms, &finished).await {
+            return outcome;
         }
         let mut parts = Vec::with_capacity(calls.len());
         for (c, out) in calls.iter().zip(outputs) {

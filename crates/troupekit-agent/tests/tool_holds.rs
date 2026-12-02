@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_agent::run::{AgentRun, StepOutcome};
@@ -35,6 +35,7 @@ struct HoldsLedger {
     inner: InMemoryLedger,
     holds: Mutex<BTreeMap<u64, (Vec<String>, u64)>>,
     next: AtomicU64,
+    refuse: AtomicBool,
 }
 
 impl HoldsLedger {
@@ -51,6 +52,9 @@ impl UsageLedger for HoldsLedger {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("the ledger refuses records".into()));
+        }
         self.inner.record(key, usage).await
     }
 
@@ -80,6 +84,9 @@ impl UsageLedger for HoldsLedger {
     }
 
     async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("the ledger refuses records".into()));
+        }
         let holds_key = {
             let mut holds = self.holds.lock().unwrap();
             match holds.get_mut(&hold) {
@@ -188,4 +195,76 @@ async fn two_paid_tools_in_one_step_are_each_held_and_recorded_once() {
     );
     assert_eq!(ledger.held_now("user:u"), 0, "a hold outlived the step");
     assert_eq!(ledger.next.load(Ordering::SeqCst), 4, "two model calls and one hold per paid tool");
+}
+
+/// A run with the record on that asked for one paid tool, restored from
+/// its checkpoint with a record pattern that no longer compiles, on a
+/// ledger with store holds. Output: the run at its tool step, the ledger
+/// and how many times the tool ran.
+async fn restored_with_a_bad_record(refuse: bool) -> (AgentRun, Arc<HoldsLedger>, crate::run::Setup, Arc<AtomicU64>) {
+    let mut s = setup(vec![calls(&[("c1", "pay")]), text("done")], PRICE);
+    let ledger = Arc::new(HoldsLedger::default());
+    s.io.ledger = ledger.clone();
+    s.io.interactions = Some(Arc::new(troupekit_core::inmem::InMemInteractions::default()));
+    let ran = Arc::new(AtomicU64::new(0));
+    let count = ran.clone();
+    let pay = typed_tool("pay", "spends 30", move |_: Q, _ctx: ToolContext| {
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("paid").with_usage(Usage { cost_usd_micros: 30, ..Default::default() }))
+        }
+    });
+    s.io.tools.register(Arc::new(pay)).unwrap();
+    let p = persona("tools = ['pay']\n[record]\nenabled = true\n[record.redact]\nkinds = ['email']");
+    let mut run = AgentRun::new(&p, ask(), user_cap(), &s.io).await.unwrap();
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Continue));
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the first step only asks for the tool");
+    let mut cp = run.checkpoint();
+    cp.state["spec"]["record"]["pattern"] = serde_json::json!([{"name": "order", "regex": "ORD-("}]);
+    let run = AgentRun::from_checkpoint(&cp).unwrap();
+    ledger.refuse.store(refuse, Ordering::SeqCst);
+    (run, ledger, s, ran)
+}
+
+/// The record's redaction fails after the paid tool ran. Its 30 micros
+/// must still reach the run and the ledger once, and its hold must end;
+/// before, the step returned `Failed` first and released the hold, so
+/// the run and the ledger both missed the spend.
+#[tokio::test]
+async fn a_failed_tool_record_keeps_the_paid_tool_spend() {
+    let (mut run, ledger, s, ran) = restored_with_a_bad_record(false).await;
+    let (before, total) = (run.usage().cost_usd_micros, ledger.period_total("user:u").await.unwrap());
+    assert_eq!(before, total, "the model call was recorded");
+    let StepOutcome::Failed(error) = run.step(&s.io).await else {
+        panic!("a record that cannot redact fails the run");
+    };
+    assert!(error.contains("record.redact"), "{error}");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(run.usage().cost_usd_micros, before + 30, "the run dropped the paid tool spend");
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        total + 30,
+        "the ledger did not count the paid tool spend exactly once"
+    );
+    assert!(!run.owes());
+    assert_eq!(ledger.held_now("user:u"), 0, "the tool's hold outlived its record");
+}
+
+/// As above, but the ledger refuses the record. The spend must stay owed
+/// under the tool's store hold, and the hold must keep counting it; before,
+/// the step released the hold and owed nothing, so no cap counted it.
+#[tokio::test]
+async fn a_failed_tool_record_keeps_refused_spend_owed_under_its_hold() {
+    let (mut run, ledger, s, _) = restored_with_a_bad_record(true).await;
+    let total = ledger.period_total("user:u").await.unwrap();
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Failed(_)));
+    let owed = run.owed().to_vec();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    let (key, usage, hold) = &owed[0];
+    assert_eq!(key, "user:u");
+    assert_eq!(usage.cost_usd_micros, 30);
+    assert!(hold.is_some(), "the owed spend lost its store hold id");
+    assert!(ledger.held_now("user:u") >= 30, "no hold counts the owed spend");
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), total);
 }
