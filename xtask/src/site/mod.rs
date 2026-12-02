@@ -1,5 +1,6 @@
 //! Website commands: build the docs site from website/content and check it.
 
+pub mod ard;
 pub mod compat;
 pub mod contrast;
 pub mod convert;

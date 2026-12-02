@@ -1,10 +1,11 @@
 //! `cargo xtask seo <root> [--check]`: adds search-engine files to the built
 //! docs site. Write mode gives every page from website/build/src a canonical
 //! link and an og:url in its head, and writes sitemap.xml, robots.txt and
-//! the agent skills under .well-known/agent-skills/.
+//! the agent skills under .well-known/agent-skills/ and the ARD manifest.
 //! Check mode exits 1 unless every built HTML page is in sitemap.xml with a
 //! canonical link to its own URL, robots.txt matches the generated one and
-//! every agent skill matches its source filled with the workspace version.
+//! every agent skill matches its source filled with the workspace version
+//! and the ARD manifest is valid and served unchanged.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,7 +14,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::compat::{posix, read, rglob, write};
-use super::skill;
+use super::{ard, skill};
 
 const BASE: &str = "https://troupekit.org/";
 const NOT_PAGES: [&str; 3] = ["print.html", "404.html", "toc.html"];
@@ -164,6 +165,7 @@ fn write_mode(root: &Path) -> Result<u8, String> {
     write(&html.join("sitemap.xml"), &sitemap(&urls))?;
     write(&html.join("robots.txt"), &robots())?;
     skill::write_all(root, &html)?;
+    ard::write_all(root, &html)?;
     println!("sitemap.xml lists {} pages", urls.len());
     Ok(0)
 }
@@ -199,6 +201,7 @@ fn check_mode(root: &Path) -> Result<u8, String> {
         bad.push("FAIL: robots.txt is missing or lacks the Content-Signal or Sitemap line".into());
     }
     bad.extend(skill::check_all(root, &html)?);
+    bad.extend(ard::check_all(root, &html)?);
     for rel in stray_hidden(&html)? {
         bad.push(format!(
             "FAIL: hidden entry {rel} would ship in the Pages artifact"
@@ -253,6 +256,10 @@ mod tests {
         ));
     }
 
+    const CATALOG: &str = r#"{"specVersion": "1.0", "host": {"displayName": "t", "identifier": "https://troupekit.org"}, "entries": [
+        {"identifier": "urn:air:troupekit.org:troupekit:skill", "displayName": "s", "type": "text/markdown", "url": "https://troupekit.org/.well-known/agent-skills/troupekit/SKILL.md", "representativeQueries": ["a", "b"]},
+        {"identifier": "urn:air:troupekit.org:guide", "displayName": "g", "type": "text/html", "url": "https://troupekit.org/", "representativeQueries": ["a", "b", "c"]}]}"#;
+
     #[test]
     fn write_then_check_passes_and_a_missing_tag_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -276,6 +283,8 @@ mod tests {
             "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.4.3\"\n",
         )
         .unwrap();
+        fs::create_dir_all(root.join("website/well-known")).unwrap();
+        fs::write(root.join(ard::SOURCE), CATALOG).unwrap();
         fs::create_dir_all(root.join("website/agent-skills/troupekit")).unwrap();
         fs::write(
             root.join("website/agent-skills/troupekit/SKILL.md"),
@@ -334,6 +343,53 @@ mod tests {
         fs::remove_file(&index).unwrap();
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
         fs::write(&index, &listed).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
+        for rel in ard::SERVED {
+            assert_eq!(fs::read_to_string(html.join(rel)).unwrap(), CATALOG);
+        }
+        assert!(ard::problems(CATALOG, &html).is_empty());
+        let broken = [
+            (
+                CATALOG.replace(
+                    "\"url\": \"https://troupekit.org/\"",
+                    "\"url\": \"https://troupekit.org/\", \"data\": {}",
+                ),
+                "exactly one of url or data",
+            ),
+            (
+                CATALOG.replace(
+                    "https://troupekit.org/\"",
+                    "https://troupekit.org/missing.html\"",
+                ),
+                "is not in the build",
+            ),
+            (
+                CATALOG.replace("\"text/html\"", "\"application/mcp-server-card+json\""),
+                "advertises a service",
+            ),
+            (
+                CATALOG.replace("urn:air:troupekit.org:guide", "urn:air:example.com:guide"),
+                "identifier must be",
+            ),
+            (
+                CATALOG.replace("[\"a\", \"b\"]", "[\"a\"]"),
+                "representativeQueries",
+            ),
+        ];
+        for (text, why) in &broken {
+            let found = ard::problems(text, &html);
+            assert!(
+                found.len() == 1 && found[0].contains(why),
+                "{why}: {found:?}"
+            );
+        }
+        fs::write(root.join(ard::SOURCE), &broken[0].0).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::write(root.join(ard::SOURCE), CATALOG).unwrap();
+        fs::remove_file(html.join(ard::SERVED[1])).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::write(html.join(ard::SERVED[1]), CATALOG).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
         assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 0);
         fs::write(
             html.join("robots.txt"),
