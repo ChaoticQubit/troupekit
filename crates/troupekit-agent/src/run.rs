@@ -87,7 +87,8 @@ impl RunState {
 
 /// What one `step` did. `Continue`: step again. `Retry`: a transient
 /// provider or ledger failure left the state unchanged; step again later.
-/// `Paused`, `Done` and `Failed` repeat on every further step.
+/// `Paused`, `Done` and `Failed` repeat on every further step. A run that
+/// owes reports `Retry` instead of them until its cost is recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepOutcome {
     Continue,

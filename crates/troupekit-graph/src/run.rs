@@ -127,7 +127,8 @@ struct ToolFailure {
 
 /// What one `step` did. `Continue`: step again now. `RetryAt`: a transient
 /// failure; step again at `at_ms`. `Waiting`, `Done` and `Failed` repeat on
-/// every further step until a resume or budget raise.
+/// every further step until a resume or budget raise. A Done step may still
+/// owe, as may Waiting and Failed; keep stepping until `owes()` is false.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphOutcome {
     Continue,
