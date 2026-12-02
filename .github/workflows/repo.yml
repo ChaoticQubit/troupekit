@@ -49,6 +49,9 @@ jobs:
       - name: release push test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::release_push
+      - name: publish crates test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p xtask --locked ci::publish_crates
       - name: warnings check test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::no_warnings

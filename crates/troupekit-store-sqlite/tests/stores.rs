@@ -758,6 +758,31 @@ async fn two_handles_cannot_both_hold_the_last_room() {
 }
 
 #[tokio::test]
+async fn a_hold_its_caller_gave_up_on_holds_nothing() {
+    let t = temp();
+    let store = t.open().await;
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let caps = [("user:5", 1_000)];
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        store.hold(&caps, 100),
+    )
+    .await;
+    assert!(waited.is_err(), "the hold waited on the write lock");
+    lock.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        store.held("user:5").await.unwrap(),
+        0,
+        "a hold whose caller gave up kept the room"
+    );
+    assert!(matches!(
+        store.hold(&caps, 1_000).await.unwrap(),
+        Hold::Held(_)
+    ));
+}
+
+#[tokio::test]
 async fn a_hold_checks_every_cap_and_holds_each_key_once() {
     let t = temp();
     let store = t.open().await;

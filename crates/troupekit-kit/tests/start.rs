@@ -466,6 +466,58 @@ fn successful_run_needs_no_timer() {
     assert_eq!(answer, "Hello! You said: I am Ada");
 }
 
+/// A model whose first call waits for `release` after signalling
+/// `entered`; later calls answer at once. Counts every call.
+#[derive(Default)]
+struct FirstCallGated {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FirstCallGated {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl troupekit_providers::Model for FirstCallGated {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(
+        &self,
+        _req: &troupekit_providers::CompletionRequest,
+    ) -> Result<troupekit_providers::CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        text_reply("answered", 10)
+    }
+
+    async fn stream(
+        &self,
+        req: &troupekit_providers::CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d troupekit_providers::Delta) + Send),
+    ) -> Result<troupekit_providers::CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+async fn gated_agent(model: &Arc<FirstCallGated>) -> troupekit::BuiltAgent {
+    Agent::new("gated")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .checkpoints(Storage::custom(Arc::new(InMemCheckpoints::default())))
+        .build()
+        .await
+        .unwrap()
+}
+
 /// A ledger that refuses every record while `down` is set, as a SQLite
 /// ledger does when another process holds the lock past its timeout.
 #[derive(Default)]
@@ -521,6 +573,101 @@ async fn owing_agent(store: Arc<InMemCheckpoints>, ledger: Arc<Downable>) -> tro
         .unwrap()
 }
 
+#[tokio::test]
+async fn a_second_resume_for_on_a_run_in_flight_is_pending() {
+    let model = Arc::new(FirstCallGated::default());
+    let built = gated_agent(&model).await;
+    let run_id = built.start("hello").await.unwrap();
+    let first = tokio::spawn({
+        let built = built.clone();
+        async move { built.resume_for(run_id, LONG).await }
+    });
+    model.entered.notified().await;
+    let second = tokio::time::timeout(Duration::from_secs(5), built.resume_for(run_id, LONG))
+        .await
+        .expect("a second resume_for waited for the first");
+    assert_eq!(second.unwrap(), Progress::Pending { run_id });
+    assert_eq!(
+        model.calls(),
+        1,
+        "the second window made the same step's call"
+    );
+    model.release.notify_one();
+    assert_eq!(
+        first.await.unwrap().unwrap(),
+        Progress::Done("answered".into())
+    );
+    let third = built.resume_for(run_id, LONG).await.unwrap();
+    assert_eq!(
+        third,
+        Progress::Done("answered".into()),
+        "the claim stayed held"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_resume_for_keeps_the_run_claimed_until_its_step_ends() {
+    let model = Arc::new(FirstCallGated::default());
+    let built = gated_agent(&model).await;
+    let run_id = built.start("hello").await.unwrap();
+    let first = tokio::spawn({
+        let built = built.clone();
+        async move { built.resume_for(run_id, LONG).await }
+    });
+    model.entered.notified().await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second = built.resume_for(run_id, LONG).await.unwrap();
+    assert_eq!(
+        second,
+        Progress::Pending { run_id },
+        "a dropped caller freed the run mid-step"
+    );
+    assert_eq!(model.calls(), 1);
+    model.release.notify_one();
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match built.resume_for(run_id, LONG).await.unwrap() {
+                Progress::Pending { .. } => tokio::time::sleep(Duration::from_millis(10)).await,
+                done => return done,
+            }
+        }
+    })
+    .await
+    .expect("the claim was never released");
+    assert_eq!(done, Progress::Done("answered".into()));
+    assert_eq!(model.calls(), 1);
+}
+
+#[tokio::test]
+async fn resume_waits_for_a_resume_for_in_flight() {
+    let model = Arc::new(FirstCallGated::default());
+    let built = gated_agent(&model).await;
+    let run_id = built.start("hello").await.unwrap();
+    let window = tokio::spawn({
+        let built = built.clone();
+        async move { built.resume_for(run_id, LONG).await }
+    });
+    model.entered.notified().await;
+    let resumed = tokio::spawn({
+        let built = built.clone();
+        async move { built.resume(run_id).await }
+    });
+    tokio::task::yield_now().await;
+    model.release.notify_one();
+    assert_eq!(
+        window.await.unwrap().unwrap(),
+        Progress::Done("answered".into())
+    );
+    assert_eq!(resumed.await.unwrap().unwrap(), "answered");
+    assert_eq!(
+        model.calls(),
+        1,
+        "resume made the step's call a second time"
+    );
+}
+
 /// Ends a run whose final reply's cost the ledger refused, past the retry
 /// cap, then brings the ledger back. Output: the agent, the run id and the
 /// ledger, with the run saved done and still owing.
@@ -558,6 +705,44 @@ async fn resume_records_the_cost_a_run_still_owes_after_its_retries_ran_out() {
         10,
         "and charged once"
     );
+}
+
+#[tokio::test]
+async fn a_second_graph_resume_for_on_a_run_in_flight_is_pending() {
+    let model = Arc::new(FirstCallGated::default());
+    let graph = troupekit::Graph::new("g")
+        .agent(
+            "draft",
+            Agent::new("drafter")
+                .instructions("Draft.")
+                .model("fake/m")
+                .model_client(model.clone()),
+        )
+        .checkpoints(Storage::custom(Arc::new(InMemCheckpoints::default())))
+        .build()
+        .await
+        .unwrap();
+    let run_id = graph.start("hi").await.unwrap();
+    let first = tokio::spawn({
+        let graph = graph.clone();
+        async move { graph.resume_for(run_id, LONG).await }
+    });
+    model.entered.notified().await;
+    let second = tokio::time::timeout(Duration::from_secs(5), graph.resume_for(run_id, LONG))
+        .await
+        .expect("a second graph resume_for waited for the first");
+    assert_eq!(second.unwrap(), Progress::Pending { run_id });
+    assert_eq!(
+        model.calls(),
+        1,
+        "the second window made the same node's call"
+    );
+    model.release.notify_one();
+    assert_eq!(
+        first.await.unwrap().unwrap(),
+        Progress::Done("answered".into())
+    );
+    assert_eq!(model.calls(), 1);
 }
 
 #[tokio::test]

@@ -550,44 +550,25 @@ impl UsageLedger for SqliteStore {
         let caps: Vec<(String, u64)> = caps.iter().map(|(k, max)| ((*k).to_owned(), *max)).collect();
         let clock = std::sync::Arc::clone(&self.inner.clock);
         let hold_ms = self.inner.hold_ms;
-        self.call(move |conn| {
-            let tx = immediate(conn)?;
-            let now_ms = clock.now_ms();
-            let expires_at_ms = now_ms.saturating_add(hold_ms);
-            assert!(expires_at_ms > now_ms, "a hold outlives its admission");
-            drop_expired(&tx, now_ms)?;
-            for (at, (key, max)) in caps.iter().enumerate() {
-                let spent = read_usage(&tx, key)?.cost_usd_micros;
-                let total = spent
-                    .checked_add(read_held(&tx, key, now_ms)?)
-                    .and_then(|t| t.checked_add(amount));
-                if total.is_none_or(|t| t > *max) {
-                    return Ok(Hold::Crossed(at));
-                }
+        let (sent, answer) = tokio::sync::oneshot::channel();
+        let mut answer = Answer {
+            answer,
+            store: self.clone(),
+        };
+        let job = self.spawn(move |conn| {
+            let out = take_hold(conn, clock.as_ref(), hold_ms, &caps, amount, held_amount);
+            if let Err(Ok(Hold::Held(id))) = sent.send(out) {
+                end_hold(conn, clock.now_ms(), id)?;
             }
-            tx.execute(
-                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
-                params![held_amount, expires_at_ms],
-            )
-            .map_err(db)?;
-            let id = tx.last_insert_rowid();
-            let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            for key in &keys {
-                tx.execute(
-                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
-                    params![id, key],
-                )
-                .map_err(db)?;
+            Ok(())
+        });
+        match (&mut answer.answer).await {
+            Ok(out) => out,
+            Err(_) => {
+                job.await.unwrap_or_else(crate::join_failed)?;
+                Err(CoreError::Store("the hold ended without an answer".into()))
             }
-            for key in &keys {
-                assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
-            }
-            tx.commit().map_err(db)?;
-            Ok(Hold::Held(from_sql_int("hold id", id)?))
-        })
-        .await
+        }
     }
 
     async fn held(&self, key: &str) -> Result<u64, CoreError> {
@@ -597,24 +578,107 @@ impl UsageLedger for SqliteStore {
     }
 
     async fn release(&self, id: u64) -> Result<(), CoreError> {
-        let Ok(id) = i64::try_from(id) else {
-            return Ok(());
-        };
         let clock = std::sync::Arc::clone(&self.inner.clock);
-        self.call(move |conn| {
-            let tx = immediate(conn)?;
-            let now_ms = clock.now_ms();
-            assert!(now_ms > 0, "a release time is after the epoch");
-            let ended = tx
-                .execute(
-                    "UPDATE usage_hold SET expires_at_ms = -min(expires_at_ms, ?2) \
-                     WHERE id = ?1 AND expires_at_ms > 0",
-                    params![id, now_ms],
-                )
-                .map_err(db)?;
-            assert!(ended <= 1, "a hold id names one hold");
-            tx.commit().map_err(db)
-        })
-        .await
+        self.call(move |conn| end_hold(conn, clock.now_ms(), id))
+            .await
     }
+}
+
+/// The receiving end of one `hold`. Dropping it before the answer was
+/// read closes the channel, so the store's job ends a hold it takes
+/// later, and ends here a hold it already sent, so a caller that gives up
+/// never keeps a hold it cannot release.
+struct Answer {
+    answer: tokio::sync::oneshot::Receiver<Result<Hold, CoreError>>,
+    store: SqliteStore,
+}
+
+impl Drop for Answer {
+    /// Closes the channel and releases an unread `Hold::Held` on the
+    /// blocking pool. Without a tokio runtime it is left to expire.
+    /// Output: none.
+    fn drop(&mut self) {
+        self.answer.close();
+        let Ok(Ok(Hold::Held(id))) = self.answer.try_recv() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let clock = std::sync::Arc::clone(&self.store.inner.clock);
+        drop(
+            self.store
+                .spawn(move |conn| end_hold(conn, clock.now_ms(), id)),
+        );
+    }
+}
+
+/// Checks `amount` against every `(key, max)` cap and, when all fit,
+/// writes one hold expiring `hold_ms` from now under each distinct key,
+/// in one transaction. Input: the connection, the clock, the hold length,
+/// the caps and the amount. Output: `Held(id)`, `Crossed(at)` or the error.
+fn take_hold(
+    conn: &mut Connection,
+    clock: &dyn troupekit_core::clock::Clock,
+    hold_ms: i64,
+    caps: &[(String, u64)],
+    amount: u64,
+    held_amount: i64,
+) -> Result<Hold, CoreError> {
+    let tx = immediate(conn)?;
+    let now_ms = clock.now_ms();
+    let expires_at_ms = now_ms.saturating_add(hold_ms);
+    assert!(expires_at_ms > now_ms, "a hold outlives its admission");
+    drop_expired(&tx, now_ms)?;
+    for (at, (key, max)) in caps.iter().enumerate() {
+        let spent = read_usage(&tx, key)?.cost_usd_micros;
+        let total = spent
+            .checked_add(read_held(&tx, key, now_ms)?)
+            .and_then(|t| t.checked_add(amount));
+        if total.is_none_or(|t| t > *max) {
+            return Ok(Hold::Crossed(at));
+        }
+    }
+    tx.execute(
+        "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
+        params![held_amount, expires_at_ms],
+    )
+    .map_err(db)?;
+    let id = tx.last_insert_rowid();
+    let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in &keys {
+        tx.execute(
+            "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+            params![id, key],
+        )
+        .map_err(db)?;
+    }
+    for key in &keys {
+        assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
+    }
+    tx.commit().map_err(db)?;
+    Ok(Hold::Held(from_sql_int("hold id", id)?))
+}
+
+/// Ends hold `id` at `now_ms`: stores the negated time in `expires_at_ms`,
+/// so it no longer counts whatever any process's clock reads. An unknown,
+/// expired or already released id is a no-op. Input: the connection, the
+/// time and the id. Output: `Ok` or the error.
+fn end_hold(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError> {
+    let Ok(id) = i64::try_from(id) else {
+        return Ok(());
+    };
+    let tx = immediate(conn)?;
+    assert!(now_ms > 0, "a release time is after the epoch");
+    let ended = tx
+        .execute(
+            "UPDATE usage_hold SET expires_at_ms = -min(expires_at_ms, ?2) \
+             WHERE id = ?1 AND expires_at_ms > 0",
+            params![id, now_ms],
+        )
+        .map_err(db)?;
+    assert!(ended <= 1, "a hold id names one hold");
+    tx.commit().map_err(db)
 }
