@@ -62,6 +62,12 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
     let seo_check = at(&build, "run: cargo xtask seo . --check");
     let links = at(&build, "uses: lycheeverse/lychee-action@");
     let upload = at(&build, "uses: actions/upload-pages-artifact@");
+    let up = if upload < 0 {
+        ""
+    } else {
+        &build[upload as usize..]
+    };
+    let up = up.find("\n      - ").map_or(up, |end| &up[..end]);
     let steps = block(&build, "steps", 4);
     let order: Vec<i64> = [
         "cargo xtask pdf-front",
@@ -150,6 +156,15 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
             steps.contains("cargo test -p xtask --locked"),
             "the xtask tests run",
         ),
+        (
+            up.contains("\n          include-hidden-files: true"),
+            "the Pages artifact keeps .well-known/",
+        ),
+        (
+            up.contains("\n          path: website/build/html\n")
+                || up.ends_with("\n          path: website/build/html"),
+            "the Pages artifact holds only website/build/html",
+        ),
     ]
 }
 
@@ -209,6 +224,18 @@ mod tests {
                 "cover, then PDF, then the PDF check"
             ]
         );
+        let hidden = DOCS_YML.replacen("          include-hidden-files: true\n", "", 1);
+        assert_eq!(
+            failures(&hidden),
+            vec!["the Pages artifact keeps .well-known/"]
+        );
+        for wide in ["path: .\n", "path: website/build\n"] {
+            let widened = DOCS_YML.replacen("path: website/build/html\n", wide, 1);
+            assert_eq!(
+                failures(&widened),
+                vec!["the Pages artifact holds only website/build/html"]
+            );
+        }
         assert!(failures("").len() > 10);
     }
 
