@@ -919,6 +919,33 @@ impl GraphRun {
                 })
     }
 
+    /// Returns the key and cost in micro-dollars of every entry `owes`
+    /// counts, in its order: this run's own debt, the debt of kept tool
+    /// results the next step will apply, each unsettled branch agent run's
+    /// and each branch child flow's, at any depth. Read only, for a host
+    /// that names the debt of a run it stops retrying.
+    pub fn debts(&self) -> Vec<(String, u64)> {
+        let settled = self.kept_settled();
+        let mut out: Vec<(String, u64)> = self
+            .owed
+            .iter()
+            .chain(self.pending_kept_owed().flat_map(|(_, owed)| owed.iter()))
+            .map(|(key, usage, _)| (key.clone(), usage.cost_usd_micros))
+            .collect();
+        for (b, settled) in self.branches.iter().zip(settled) {
+            match &b.at {
+                At::Agent { run, .. } if !settled => out.extend(
+                    run.owed()
+                        .iter()
+                        .map(|(key, usage, _)| (key.clone(), usage.cost_usd_micros)),
+                ),
+                At::Flow { run } => out.extend(run.debts()),
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Returns, per branch, whether the next step's kept writes hold a
     /// finished agent run for it that owes nothing: that run's step already
     /// recorded what the branch's restored run still lists as owed, so
