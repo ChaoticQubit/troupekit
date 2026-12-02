@@ -722,8 +722,9 @@ impl troupekit_tools::Tool for RunsAMember {
 
 /// A fan graph on a ledger without store holds, under a 30,000 user cap:
 /// tool nodes `a` and `b` each ask a big member in one step, and `b` starts
-/// only after `a`'s member returned. The ledger refuses records `1..=last`,
-/// so with `last` 1 only member A's own record is refused.
+/// only after `a`'s member returned. The ledger refuses records `1..=last`:
+/// A's call record and its next step's retry of it are 1 and 2, so with
+/// `last` 2 A hands its debt over and with 3 the graph's record is refused.
 struct Fan {
     ledger: Arc<FailsOnce>,
     io: SimpleGraphIo,
@@ -794,7 +795,7 @@ impl Fan {
 /// no model call; the graph records A's cost once when it settles.
 #[tokio::test]
 async fn a_parallel_node_is_not_admitted_into_room_a_refused_handed_debt_still_needs() {
-    let fan = Fan::new(2);
+    let fan = Fan::new(3);
     let run = fan.run().await;
     assert_eq!(
         fan.b_model.calls(),
@@ -823,7 +824,7 @@ async fn a_parallel_node_is_not_admitted_into_room_a_refused_handed_debt_still_n
 /// over is freed right after that record and member B is admitted.
 #[tokio::test]
 async fn a_handed_room_is_freed_once_the_graph_records_the_debt() {
-    let fan = Fan::new(1);
+    let fan = Fan::new(2);
     let run = fan.run().await;
     assert_eq!(
         fan.b_model.calls(),
