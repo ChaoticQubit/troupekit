@@ -1096,7 +1096,7 @@ async fn in_flight_remote_call_holds_the_cap() {
 
 /// A ledger that keeps holds, as one shared by several processes does:
 /// a hold fits when the total plus the live holds plus the amount stays
-/// within the cap.
+/// within the cap. Its first `refusals` records fail with a store error.
 #[derive(Default)]
 struct HoldingLedger {
     total: Mutex<u64>,
@@ -1104,6 +1104,7 @@ struct HoldingLedger {
     next: AtomicUsize,
     records: AtomicUsize,
     gate: Option<Arc<Gated>>,
+    refusals: AtomicUsize,
 }
 
 #[async_trait]
@@ -1113,6 +1114,15 @@ impl troupekit_core::store::UsageLedger for HoldingLedger {
     }
 
     async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        let refused = self
+            .refusals
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if refused {
+            return Err(troupekit_core::error::CoreError::Store(
+                "ledger down".into(),
+            ));
+        }
         *self.total.lock().unwrap() += usage.cost_usd_micros;
         let first = self.records.fetch_add(1, Ordering::SeqCst) == 0;
         if let (true, Some(gate)) = (first, &self.gate) {
@@ -1191,6 +1201,160 @@ async fn an_in_flight_call_in_one_process_holds_the_cap_for_another() {
         ledger.holds.lock().unwrap().is_empty(),
         "a charged call releases its hold"
     );
+}
+
+/// A remote model whose call number `waits`, counted from 0, signals and
+/// answers only once released; every other call answers at once. Each
+/// answer costs `cost`.
+struct Ordered {
+    waits: usize,
+    cost: u64,
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Ordered {
+    fn new(waits: usize, cost: u64) -> Arc<Ordered> {
+        Arc::new(Ordered {
+            waits,
+            cost,
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Model for Ordered {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == self.waits {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(answer("cloud", self.cost))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+fn held_by(ledger: &Arc<HoldingLedger>, cloud: Arc<dyn Model>) -> RoutedModel {
+    let (local, _) = scripted("local", vec![]);
+    RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(0, 1_000_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap()
+}
+
+/// A charge's ledger hold is released once its own spend is written, even
+/// when another call parked spend under the same day key while the write
+/// ran.
+#[tokio::test]
+async fn a_charge_releases_its_hold_when_other_spend_is_still_parked() {
+    let gate = Arc::new(Gated::default());
+    let ledger = Arc::new(HoldingLedger {
+        gate: Some(gate.clone()),
+        ..HoldingLedger::default()
+    });
+    let cloud = Ordered::new(0, 5_000);
+    let model = held_by(&ledger, cloud.clone());
+    let request = req();
+    let b = model.complete(&request);
+    let a = async {
+        cloud.entered.notified().await;
+        model.complete(&req()).await
+    };
+    let steer = async {
+        gate.entered.notified().await;
+        cloud.release.notify_one();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        gate.release.notify_one();
+    };
+    let (b, a, ()) = tokio::join!(b, a, steer);
+    assert_eq!(text(&a.unwrap()), "cloud");
+    assert_eq!(text(&b.unwrap()), "cloud");
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        ledger.holds.lock().unwrap().is_empty(),
+        "each charge released its own hold: {:?}",
+        ledger.holds.lock().unwrap()
+    );
+}
+
+/// A charge whose own write is refused keeps its ledger hold; the next
+/// write that lands its spend releases it.
+#[tokio::test]
+async fn a_refused_charge_keeps_its_hold_until_its_spend_is_written() {
+    let ledger = Arc::new(HoldingLedger {
+        refusals: AtomicUsize::new(1),
+        ..HoldingLedger::default()
+    });
+    let cloud = Ordered::new(usize::MAX, 5_000);
+    let model = held_by(&ledger, cloud.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        ledger.holds.lock().unwrap().len(),
+        1,
+        "the refused spend keeps its hold"
+    );
+    assert_eq!(*ledger.total.lock().unwrap(), 0);
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert!(
+        ledger.holds.lock().unwrap().is_empty(),
+        "the later write landed both spends"
+    );
+    assert!(*ledger.total.lock().unwrap() > 0);
+}
+
+/// A flush that holds nothing of its own, here the next call's admission
+/// read, writes a refused charge's spend and releases that charge's hold
+/// before the next call is answered.
+#[tokio::test]
+async fn a_flush_that_lands_a_refused_charge_releases_its_hold() {
+    let ledger = Arc::new(HoldingLedger {
+        refusals: AtomicUsize::new(1),
+        ..HoldingLedger::default()
+    });
+    let cloud = Ordered::new(1, 5_000);
+    let model = held_by(&ledger, cloud.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    let first: Vec<u64> = ledger.holds.lock().unwrap().keys().copied().collect();
+    assert_eq!(first.len(), 1);
+    let request = req();
+    let next = model.complete(&request);
+    let check = async {
+        cloud.entered.notified().await;
+        let live: Vec<u64> = ledger.holds.lock().unwrap().keys().copied().collect();
+        assert!(
+            *ledger.total.lock().unwrap() > 0,
+            "the admission flush wrote the parked spend"
+        );
+        assert!(
+            !live.contains(&first[0]),
+            "the flush released the first hold: {live:?}"
+        );
+        assert_eq!(live.len(), 1, "only the call in flight holds");
+        cloud.release.notify_one();
+    };
+    let (reply, ()) = tokio::join!(next, check);
+    assert_eq!(text(&reply.unwrap()), "cloud");
+    assert!(ledger.holds.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
