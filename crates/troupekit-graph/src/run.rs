@@ -1996,7 +1996,7 @@ impl GraphRun {
         let mut dropped: Vec<String> = match marks {
             Some(m) => {
                 assert_eq!(m.step, next, "restore marks the step after the checkpoint");
-                run.keep_dropped_usage(&m.done);
+                run.keep_dropped_usage(&m.done)?;
                 m.done.into_keys().map(|slot| slot.node).collect()
             }
             None => Vec::new(),
@@ -2015,18 +2015,15 @@ impl GraphRun {
         Ok((run, dropped))
     }
 
-    /// Adds to the run total what each kept result in `done` spent, before
-    /// `restore_dropping_kept` drops it, so the run cap still counts a
-    /// branch that pays again. A tool result, or a run no live branch
-    /// holds, counts whole; a branch's own agent or child run counts only
-    /// the part past the usage the live branch already carries. Keeps owed
-    /// everything a dropped result owes; a kept run is its live branch's
-    /// run after one step, so whatever the live run owed before that step
-    /// was recorded by it or is in the kept run's debt, and the live run's
-    /// debt is cleared rather than recorded again.
-    fn keep_dropped_usage(&mut self, done: &BTreeMap<Slot, Finished>) {
+    /// Adds to the run total what each kept result in `done` spent before
+    /// `restore_dropping_kept` drops it, past what a live branch's own run
+    /// carries, and keeps owed what each result owes. A live agent run whose
+    /// kept twin is dropped re-runs as a fork under the next agent id, so it
+    /// never reuses a step its twin saved. Fails past the agent run bound.
+    fn keep_dropped_usage(&mut self, done: &BTreeMap<Slot, Finished>) -> Result<(), GraphError> {
         let before = self.usage();
         let live = slots(&self.branches);
+        let (run_id, mut agents) = (self.run_id, self.agents);
         for (slot, finished) in done {
             let i = live.iter().position(|s| s == slot);
             let taken = self.owed_taken.contains(slot);
@@ -2047,7 +2044,20 @@ impl GraphRun {
                             if kept.run_id() == current.run_id() =>
                         {
                             let _settled = current.take_owed();
-                            usage_past(kept.usage(), current.usage())
+                            let past = usage_past(kept.usage(), current.usage());
+                            let id = agent_id(run_id, &slot.node, agents);
+                            agents = agents.checked_add(1).ok_or_else(|| {
+                                GraphError::Checkpoint(format!(
+                                    "run {run_id} made too many agent runs"
+                                ))
+                            })?;
+                            **current = current.fork().with_run_id(id);
+                            assert_ne!(
+                                current.run_id(),
+                                kept.run_id(),
+                                "a re-run never reuses its dropped twin's id"
+                            );
+                            past
                         }
                         _ => kept.usage(),
                     }
@@ -2068,8 +2078,11 @@ impl GraphRun {
             };
             self.usage += spent;
         }
+        assert!(agents >= self.agents, "the agent count only grows");
+        self.agents = agents;
         self.owed_taken.clear();
         check_kept_usage(&before, &self.usage());
+        Ok(())
     }
 
     /// Takes the kept results the next step of each child run this run
@@ -2093,7 +2106,7 @@ impl GraphRun {
             if let Some(m) = child.marks.take() {
                 let next = child.steps + 1;
                 assert_eq!(m.step, next, "a child's marks are for its next step");
-                child.keep_dropped_usage(&m.done);
+                child.keep_dropped_usage(&m.done)?;
                 dropped.extend(m.done.into_keys().map(|slot| slot.node));
                 let makes_children = child
                     .workflow

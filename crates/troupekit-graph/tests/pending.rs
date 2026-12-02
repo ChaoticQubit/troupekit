@@ -3060,6 +3060,92 @@ fn paying_io(ledger: Arc<RefusesAt>) -> SimpleGraphIo {
     SimpleGraphIo::new(Arc::new(agent), personas)
 }
 
+/// Runs `AGENT_START` on `paying_io` to graph step 1 (the agent's paid
+/// model call, recorded) and saves it, then runs step 2, whose `pay`
+/// spend the ledger refuses, so the kept agent result owes 30, and drops
+/// the run unsaved. Output: the store, the io, the ledger and the run id.
+async fn kept_agent_owing_then_crashed(
+    refuse: &[usize],
+) -> (Store, SimpleGraphIo, Arc<RefusesAt>, RunId) {
+    let ledger = RefusesAt::new(refuse);
+    let io = paying_io(ledger.clone());
+    let store = Store::default();
+    let workflow = Workflow::parse("test/solo.toml", AGENT_START).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), user_limits(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    store.save(run.checkpoint()).await.unwrap();
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    assert!(store.has(id, 2, 0), "the owing agent's step is kept");
+    drop(run);
+    (store, io, ledger, id)
+}
+
+/// The agent run of the only branch in a graph checkpoint `state`.
+fn branch_agent(state: &Value) -> &Value {
+    &state["branches"][0]["at"]
+}
+
+/// A dropped kept agent result owes the 30 of its `pay` call at its step
+/// 2, index 0, and the graph takes that debt with the agent's op. The
+/// live agent re-runs the step under a new id: its own refused 30, owed
+/// at its step 2, index 0 too, still counts, so both spends count.
+#[tokio::test]
+async fn a_re_run_entry_and_its_dropped_twin_s_entry_on_one_key_both_count() {
+    use troupekit_core::store::UsageLedger;
+    let (store, io, ledger, id) = kept_agent_owing_then_crashed(&[2, 3]).await;
+    let (run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(dropped, vec!["a".to_string()]);
+    let mut run = restart(&store, &run).await;
+    let state = done(drive(&mut run, &io, &store).await);
+    assert_eq!(state["x"], json!("written"));
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        20 + 30 + 30 + 20,
+        "the re-run's spend was taken as its dropped twin's"
+    );
+}
+
+/// The live agent that re-runs a dropped step under a new id keeps every
+/// cap it ran under: its limits, its usage, which the run cap counts, and
+/// the branch's call and run caps and share, as `restore_dropping_kept`
+/// leaves them for any other branch.
+#[tokio::test]
+async fn a_re_run_agent_under_a_new_id_keeps_its_caps_and_usage() {
+    let (store, _io, _ledger, id) = kept_agent_owing_then_crashed(&[2]).await;
+    let before = store.latest(id).await.unwrap().unwrap().state;
+    let (run, _) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    let after = run.checkpoint().state;
+    let (was, now) = (branch_agent(&before), branch_agent(&after));
+    assert_ne!(
+        was["run"]["run_id"], now["run"]["run_id"],
+        "the re-run has a new id"
+    );
+    for cap in ["call_cap", "run_cap", "share"] {
+        assert_eq!(was[cap], now[cap], "{cap} changed");
+    }
+    for field in [
+        "limits",
+        "usage",
+        "messages",
+        "spec",
+        "state",
+        "model_calls",
+    ] {
+        assert_eq!(was["run"][field], now["run"][field], "{field} changed");
+    }
+}
+
 /// An agent node whose model call the ledger refuses, then its retry and
 /// the failed run's try, ends the run Failed owing 20. A settle-only step
 /// records it and its save is lost; the step run again from the saved
