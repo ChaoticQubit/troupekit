@@ -1273,8 +1273,7 @@ impl BuiltGraph {
             .queue
             .as_ref()
             .expect("only a job queue refuses a lease");
-        let now_ms = inner.io.base.agent.clock().now_ms();
-        Err(held_elsewhere(&inner.owner, queue.as_ref(), run_id, now_ms).await)
+        Err(held_elsewhere(&inner.owner, queue.as_ref(), run_id).await)
     }
 
     /// Leases run `run_id` as `hold` does and runs `work`, given the

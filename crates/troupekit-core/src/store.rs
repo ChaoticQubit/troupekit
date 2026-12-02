@@ -378,11 +378,11 @@ pub trait JobQueue: Send + Sync {
         )))
     }
 
-    /// Returns when the live lease on run `run_id`'s job ends, in ms, for
-    /// a caller that `claim` refused; a renew moves it later. `None` when
-    /// no lease is live. The default `None` is for a queue that cannot
-    /// tell. Read only.
-    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+    /// Returns the ms the live lease on run `run_id`'s job has left, on
+    /// this queue's own clock, for a caller that `claim` refused; a renew
+    /// resets it. `None` when no lease is live. The default `None` is for
+    /// a queue that cannot tell. Read only.
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
         let _ = run_id;
         Ok(None)
     }

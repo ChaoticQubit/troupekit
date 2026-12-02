@@ -244,10 +244,10 @@ impl JobQueue for InMemQueue {
         true
     }
 
-    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
         let now = self.clock.now_ms();
         Ok(match self.job(run_id) {
-            Some(JobState::Leased { until_ms, .. }) if until_ms > now => Some(until_ms),
+            Some(JobState::Leased { until_ms, .. }) if until_ms > now => Some(until_ms - now),
             _ => None,
         })
     }

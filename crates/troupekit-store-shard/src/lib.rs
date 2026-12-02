@@ -1000,9 +1000,9 @@ impl JobQueue for Sharded {
         self.shard(index).await?.queue.renew(&inner, lease_ms).await
     }
 
-    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
         let index = self.route_run(run_id).await?;
-        self.shard(index).await?.queue.lease_ends_ms(run_id).await
+        self.shard(index).await?.queue.lease_left_ms(run_id).await
     }
 }
 

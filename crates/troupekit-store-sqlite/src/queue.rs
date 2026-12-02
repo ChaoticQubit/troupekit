@@ -445,12 +445,14 @@ impl JobQueue for SqliteStore {
         true
     }
 
-    async fn lease_ends_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
         let clock = self.inner.clock.clone();
         self.call(move |conn| {
             let now = clock.now_ms();
             Ok(match read_held(conn, &run_id.to_string())? {
-                Some((JobState::Leased { until_ms, .. }, _, _)) if until_ms > now => Some(until_ms),
+                Some((JobState::Leased { until_ms, .. }, _, _)) if until_ms > now => {
+                    Some(until_ms - now)
+                }
                 _ => None,
             })
         })

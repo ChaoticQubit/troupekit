@@ -240,18 +240,13 @@ impl Held {
 }
 
 /// Refuses `owner` run `run_id`, which another worker leases on `queue`,
-/// naming about how long from `now_ms` until that lease ends, or the
-/// default length when the queue cannot tell, since a killed process
+/// naming about how long that lease has left on the queue's clock, or
+/// the default length when the queue cannot tell, since a killed process
 /// holds the run until then. Output: the `Config` error.
-pub(crate) async fn held_elsewhere(
-    owner: &str,
-    queue: &dyn JobQueue,
-    run_id: RunId,
-    now_ms: i64,
-) -> KitError {
-    let message = match queue.lease_ends_ms(run_id).await {
-        Ok(Some(ends_ms)) => {
-            let secs = ends_ms.saturating_sub(now_ms).max(0).saturating_add(999) / 1_000;
+pub(crate) async fn held_elsewhere(owner: &str, queue: &dyn JobQueue, run_id: RunId) -> KitError {
+    let message = match queue.lease_left_ms(run_id).await {
+        Ok(Some(left_ms)) => {
+            let secs = left_ms.max(0).saturating_add(999) / 1_000;
             format!(
                 "run {run_id} is held by another worker; its lease ends in about {secs} s, \
                  and a killed process holds the run until then; wait and retry"
