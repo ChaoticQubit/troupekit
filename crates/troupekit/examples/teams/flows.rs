@@ -5,12 +5,12 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use troupekit::Troupe;
 use troupekit::agent::{DirSource, Limits, PersonaLoader, SimpleIo};
 use troupekit::core::clock::SystemClock;
 use troupekit::core::ids::RunId;
-use troupekit::graph::{patterns, GraphRun, GraphStatus, SimpleGraphIo};
+use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, patterns};
 use troupekit::host::TickOptions;
-use troupekit::Troupe;
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;
 

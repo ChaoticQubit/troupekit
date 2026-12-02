@@ -1,12 +1,12 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use troupekit_context::chunk::{chunk, ChunkConfig};
-use troupekit_context::embed::{embed_checked, Embedder};
-use troupekit_context::load::{walk, LoadSettings};
-use troupekit_local::llama::{LlamaModel, LlamaSettings};
+use troupekit_context::chunk::{ChunkConfig, chunk};
+use troupekit_context::embed::{Embedder, embed_checked};
+use troupekit_context::load::{LoadSettings, walk};
 use troupekit_local::LocalEmbedder;
+use troupekit_local::llama::{LlamaModel, LlamaSettings};
 
 const USAGE: &str = "usage: embed_fixture <embedding.gguf>";
 const CORPUS: &str = "../troupekit/examples/support/docs";

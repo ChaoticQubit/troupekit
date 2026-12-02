@@ -122,7 +122,9 @@ pub(crate) fn calls(list: &[(&str, &str)]) -> Reply {
 }
 
 pub(crate) fn persona(extra: &str) -> Persona {
-    let text = format!("name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n{extra}");
+    let text = format!(
+        "name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n{extra}"
+    );
     Persona::parse("test/coach.toml", &text).unwrap()
 }
 

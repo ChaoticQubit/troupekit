@@ -1,8 +1,8 @@
+use crate::JsonSchema;
 use crate::http::{HttpRequest, Transport, receive};
 use crate::text::{fence_capped, response_text};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
-use crate::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
 

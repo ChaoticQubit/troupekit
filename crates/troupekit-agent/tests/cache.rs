@@ -1,10 +1,10 @@
-use crate::run::{calls, persona, run_to_end, setup, text, usage, Reply, Setup, PRICE};
+use crate::run::{PRICE, Reply, Setup, calls, persona, run_to_end, setup, text, usage};
 use std::sync::Arc;
 use troupekit_agent::persona::duration_ms;
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{AgentError, Limits};
-use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_context::ContextError;
+use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::CoreError;
 use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
@@ -620,17 +620,23 @@ fn cache_settings_parse_and_name_bad_values() {
     let parse = |extra: &str| {
         troupekit_agent::Persona::parse(
             "t.toml",
-            &format!("name = 'coach'\ndisplay_name = 'C'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fake/m'\n{extra}"),
+            &format!(
+                "name = 'coach'\ndisplay_name = 'C'\nrole = 'r'\ngoal = 'g'\ninstructions = 'i'\nmodel = 'fake/m'\n{extra}"
+            ),
         )
     };
-    assert!(parse("[cache]\nttl = \"0s\"")
-        .unwrap_err()
-        .to_string()
-        .contains("cache.ttl"));
-    assert!(parse("[cache]\nmatch = { similar = 1.5 }")
-        .unwrap_err()
-        .to_string()
-        .contains("cache.match"));
+    assert!(
+        parse("[cache]\nttl = \"0s\"")
+            .unwrap_err()
+            .to_string()
+            .contains("cache.ttl")
+    );
+    assert!(
+        parse("[cache]\nmatch = { similar = 1.5 }")
+            .unwrap_err()
+            .to_string()
+            .contains("cache.match")
+    );
     assert!(parse("[cache]\nmode = \"sometimes\"").is_err());
     let p = parse("[cache]\nmode = \"both\"\nttl = \"5m\"\nmatch = { similar = 0.95 }").unwrap();
     assert_eq!(p.cache.ttl_ms, Some(300_000));

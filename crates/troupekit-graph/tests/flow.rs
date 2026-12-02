@@ -582,9 +582,11 @@ fn outline_is_a_valid_workflow_with_placeholder_kinds() {
     assert_eq!(outline.node("w").unwrap().reads, vec!["x".to_string()]);
     assert_eq!(outline.next("s").len(), 2);
     assert_eq!(outline.start, "m");
-    assert!(outline
-        .check_value("out", &serde_json::json!(["a"]))
-        .is_empty());
+    assert!(
+        outline
+            .check_value("out", &serde_json::json!(["a"]))
+            .is_empty()
+    );
     let back: Workflow = serde_json::from_value(serde_json::to_value(outline).unwrap()).unwrap();
     assert_eq!(&back, outline);
     assert_eq!(flow.name(), "f");
@@ -638,11 +640,13 @@ fn flow_parse_rejects_unknown_keys() {
     let c = "id = 'c'\nkind = 'tool'\ntool = 't'";
     let base = fan("[reducers]\nn = 'sum'\n", b, c, JOIN);
     assert!(parse(&format!("colour = 1\n{base}")).is_err());
-    assert!(parse(&base.replace(
-        "tool = 't'\n[[nodes]]\nid = 'c'",
-        "tool = 't'\nspeed = 2\n[[nodes]]\nid = 'c'"
-    ))
-    .is_err());
+    assert!(
+        parse(&base.replace(
+            "tool = 't'\n[[nodes]]\nid = 'c'",
+            "tool = 't'\nspeed = 2\n[[nodes]]\nid = 'c'"
+        ))
+        .is_err()
+    );
     assert!(parse(&fan("[budget]\ncap = 1\n", b, c, JOIN)).is_err());
     let wrong_field = fan(
         "",
@@ -695,7 +699,7 @@ fn goto_into_a_join_is_an_input_from_outside_the_fan_out() {
 
 mod untracked {
     use crate::pending::Store;
-    use serde_json::{json, Map, Value};
+    use serde_json::{Map, Value, json};
     use std::sync::Arc;
     use troupekit_agent::{Limits, PersonaLoader, SimpleIo};
     use troupekit_core::store::CheckpointStore;
@@ -930,8 +934,8 @@ mod untracked {
 }
 
 mod stored {
-    use super::untracked::{io, start, FAN};
-    use serde_json::{json, Value};
+    use super::untracked::{FAN, io, start};
+    use serde_json::{Value, json};
     use troupekit_graph::testing::GatedTool;
     use troupekit_graph::{Flow, GraphError, GraphRun};
 

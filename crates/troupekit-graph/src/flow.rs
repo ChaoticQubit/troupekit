@@ -87,7 +87,7 @@ impl Reducer {
                         return Err(format!(
                             "`merge` needs an object; the key holds {}",
                             shape(&v)
-                        ))
+                        ));
                     }
                 };
                 let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
@@ -625,10 +625,12 @@ to = "done"
             Reducer::Extend.reduce(None, &lists).unwrap(),
             json!([1, 2, 3])
         );
-        assert!(Reducer::Extend
-            .reduce(None, &w)
-            .unwrap_err()
-            .contains("branch 0"));
+        assert!(
+            Reducer::Extend
+                .reduce(None, &w)
+                .unwrap_err()
+                .contains("branch 0")
+        );
         assert!(Reducer::Append.reduce(Some(&json!("s")), &w).is_err());
         assert_eq!(
             Reducer::Append.reduce(Some(&json!(["x"])), &[]).unwrap(),
@@ -682,9 +684,11 @@ to = "done"
                 .unwrap(),
             json!({"a": 1, "b": 2, "c": 9})
         );
-        assert!(Reducer::Merge
-            .reduce(None, &writes(&[(0, json!(1))]))
-            .is_err());
+        assert!(
+            Reducer::Merge
+                .reduce(None, &writes(&[(0, json!(1))]))
+                .is_err()
+        );
     }
 
     #[test]
@@ -703,13 +707,17 @@ to = "done"
                 .unwrap(),
             json!(2.5)
         );
-        assert!(Reducer::Sum
-            .reduce(None, &writes(&[(0, json!(i64::MAX)), (1, json!(1))]))
-            .is_err());
-        assert!(Reducer::Max
-            .reduce(None, &writes(&[(0, json!("x"))]))
-            .unwrap_err()
-            .contains("branch 0"));
+        assert!(
+            Reducer::Sum
+                .reduce(None, &writes(&[(0, json!(i64::MAX)), (1, json!(1))]))
+                .is_err()
+        );
+        assert!(
+            Reducer::Max
+                .reduce(None, &writes(&[(0, json!("x"))]))
+                .unwrap_err()
+                .contains("branch 0")
+        );
         assert_eq!(
             Reducer::Max
                 .reduce(None, &writes(&[(0, json!(2)), (1, json!(2.0))]))
@@ -741,10 +749,12 @@ to = "done"
             json!(9_223_372_036_854_775_806_i64)
         );
         let w = writes(&[(0, json!(u64::MAX)), (1, json!(1))]);
-        assert!(Reducer::Sum
-            .reduce(None, &w)
-            .unwrap_err()
-            .contains("overflows"));
+        assert!(
+            Reducer::Sum
+                .reduce(None, &w)
+                .unwrap_err()
+                .contains("overflows")
+        );
     }
 
     #[test]

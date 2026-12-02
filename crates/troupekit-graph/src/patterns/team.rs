@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, node_id, strings, FlowTable, END};
+use super::{END, FlowTable, agent, check_persona, from_toml, node_id, strings};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -178,7 +178,7 @@ fn check_iterations(file: &str, mode: Mode, n: Option<i64>) -> Result<i64, Workf
     let n = match n {
         None => return Ok(DEFAULT_MAX_ITERATIONS),
         Some(_) if mode != Mode::Tasks => {
-            return Err(WorkflowError::new(file, field, "is only for mode `tasks`"))
+            return Err(WorkflowError::new(file, field, "is only for mode `tasks`"));
         }
         Some(n) => n,
     };

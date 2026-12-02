@@ -9,7 +9,7 @@ use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, Hold, MemoryLog, UsageLedger,
 };
-use troupekit_trace::{trace, trace_span, Trace};
+use troupekit_trace::{Trace, trace, trace_span};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.

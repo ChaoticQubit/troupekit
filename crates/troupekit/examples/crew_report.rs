@@ -13,8 +13,8 @@ mod flows;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use troupekit::core::secret::Secret;
 use troupekit::Troupe;
+use troupekit::core::secret::Secret;
 use troupekit_providers::catalog::Catalog;
 
 const CATALOG: &str = troupekit_providers::catalog::BUILTIN_CATALOG;

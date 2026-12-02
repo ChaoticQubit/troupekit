@@ -1,13 +1,13 @@
+use crate::JsonSchema;
 #[cfg(feature = "reqwest")]
-use crate::http::{is_public_ip, GuardedHttp, HttpLimits};
-use crate::http::{receive, HttpRequest, Transport};
+use crate::http::{GuardedHttp, HttpLimits, is_public_ip};
+use crate::http::{HttpRequest, Transport, receive};
 use crate::registry::Toolkit;
 #[cfg(feature = "reqwest")]
 use crate::secrets::SecretSource;
 use crate::text::{MAX_TEXT_CHARS, fence_capped, html_to_text};
 use crate::tool::{ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
-use crate::JsonSchema;
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

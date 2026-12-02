@@ -10,7 +10,7 @@
 mod sqlite;
 mod tenant;
 #[cfg(feature = "sqlite")]
-pub use sqlite::{SqliteShards, DEFAULT_MAX_OPEN};
+pub use sqlite::{DEFAULT_MAX_OPEN, SqliteShards};
 pub use tenant::TenantView;
 
 use async_trait::async_trait;
@@ -24,7 +24,7 @@ use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, JobState, Lease,
     MemoryLog,
 };
-use troupekit_trace::{point, Trace, Value};
+use troupekit_trace::{Trace, Value, point};
 
 /// Most shards one `Sharded` holds.
 pub const MAX_SHARDS: usize = 1024;
@@ -672,7 +672,7 @@ impl Sharded {
                 None if *strict => {
                     return Err(CoreError::Store(format!(
                         "run {run_id} has no tenant and the directory is strict"
-                    )))
+                    )));
                 }
                 None => *default,
             },
@@ -693,7 +693,7 @@ impl Sharded {
                 None if *strict => {
                     return Err(CoreError::Store(
                         "the directory is strict: name a tenant with `tenant:<id>:`".into(),
-                    ))
+                    ));
                 }
                 None => *default,
                 Some(rest) => {

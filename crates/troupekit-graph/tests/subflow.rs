@@ -1,11 +1,11 @@
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use troupekit_agent::{
     AgentError, AgentIo, Limits, MemorySource, Persona, PersonaLoader, SimpleIo,
 };
-use troupekit_graph::testing::{text_reply, FnModel, GatedTool};
+use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
 };

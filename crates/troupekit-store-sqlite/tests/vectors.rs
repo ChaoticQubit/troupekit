@@ -179,11 +179,13 @@ async fn a_delete_is_seen_by_a_second_handle_and_after_a_reopen() {
     );
     let hits = second.search(&[1.0; DIMS], 8, &filter(&[])).await.unwrap();
     assert_eq!(ids(&hits), vec!["b"]);
-    assert!(second
-        .search_text("alpha", 8, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        second
+            .search_text("alpha", 8, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     drop((vectors, second, store, other));
     let store = SqliteStore::open(&t.path).await.unwrap();
     let hits = docs(&store)
@@ -1392,11 +1394,13 @@ async fn keyword_search_ranks_by_bm25() {
             hit.score
         );
     }
-    assert!(ids(&vectors
-        .search_text("resume", 10, &filter(&[]))
-        .await
-        .unwrap())
-    .contains(&"résumé"));
+    assert!(
+        ids(&vectors
+            .search_text("resume", 10, &filter(&[]))
+            .await
+            .unwrap())
+        .contains(&"résumé")
+    );
     let decomposed = vectors
         .search_text("Re\u{301}sume\u{301}", 10, &filter(&[]))
         .await
@@ -1409,16 +1413,20 @@ async fn keyword_search_ranks_by_bm25() {
             .unwrap()),
         ["twice"]
     );
-    assert!(vectors
-        .search_text("refund", 0, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(vectors
-        .search_text("absent", 10, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        vectors
+            .search_text("refund", 0, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        vectors
+            .search_text("absent", 10, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1637,11 +1645,13 @@ async fn invalid_query_is_refused_before_an_empty_filter_result() {
         vectors.search(&[0.5; DIMS], 1_001, &missing).await,
         "k must be",
     );
-    assert!(vectors
-        .search(&[0.5; DIMS], 1, &missing)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        vectors
+            .search(&[0.5; DIMS], 1, &missing)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

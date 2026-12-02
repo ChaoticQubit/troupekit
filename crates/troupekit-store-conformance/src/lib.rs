@@ -21,7 +21,7 @@ mod processes;
 mod queue;
 mod vectors;
 
-pub use processes::{serve_peer, ROLE_CLAIM, ROLE_RECORD};
+pub use processes::{ROLE_CLAIM, ROLE_RECORD, serve_peer};
 
 /// The time every store opened for a case starts at, in Unix milliseconds.
 /// Cases compute due times and expiries from it and `Opened::advance`.

@@ -2,9 +2,9 @@ use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role};
 use crate::row;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use troupekit::ToolContext;
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
-use troupekit::ToolContext;
 
 const DB: &str = "E2E_DURABLE_DB";
 const MARKER: &str = "E2E_DURABLE_MARKER";

@@ -4,7 +4,7 @@ use std::path::Path;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{Checkpoint, CheckpointStore};
-use troupekit_store_sqlite::{SqliteStore, SCHEMA_VERSION};
+use troupekit_store_sqlite::{SCHEMA_VERSION, SqliteStore};
 
 fn pragma_i64(path: &Path, name: &str) -> i64 {
     let conn = Connection::open(path).unwrap();

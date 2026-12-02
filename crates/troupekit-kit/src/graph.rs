@@ -1,9 +1,9 @@
 use crate::agent::Agent;
 use crate::built::{
-    detached, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim, Discard, Held,
+    Cancel, Claim, Discard, Held, detached, kept_store, lease, leased, settle_if_lost, try_lease,
 };
 use crate::error::KitError;
-use crate::flow::{lists_of, InputTool, ItemsTool, Part, Sub, Topology};
+use crate::flow::{InputTool, ItemsTool, Part, Sub, Topology, lists_of};
 use crate::laws::Laws;
 use crate::storage::Storage;
 use crate::tool::AsTool;
@@ -26,7 +26,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::{check_lease_ms, CheckpointStore, JobQueue, LeaseKeeper};
+use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper, check_lease_ms};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
 };

@@ -5,7 +5,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{Checkpoint, CheckpointStore, UsageLedger};
-use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, START_MS};
+use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 
 /// A checkpoint store that accepts every save, breaking the next-step rule.
 #[derive(Default)]

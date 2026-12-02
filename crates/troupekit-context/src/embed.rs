@@ -447,9 +447,11 @@ mod tests {
     async fn meter_refuses_an_unconfirmed_price_only_under_a_cap() {
         let used = Mutex::new(Usage::default());
         let text = vec!["abcd".to_string()];
-        assert!(embed_checked(&Meter::new(&Unconfirmed, &used), &text)
-            .await
-            .is_ok());
+        assert!(
+            embed_checked(&Meter::new(&Unconfirmed, &used), &text)
+                .await
+                .is_ok()
+        );
         let capped = Meter::new(&Unconfirmed, &used).with_cap(Some(u64::MAX));
         assert!(matches!(
             embed_checked(&capped, &text).await,

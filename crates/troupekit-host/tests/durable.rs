@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{planner_model, saving_tools, stack_on, Stack, LINEAR};
+use common::{LINEAR, Stack, planner_model, saving_tools, stack_on};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,8 +11,8 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, ForkLink};
-use troupekit_graph::testing::FnTool;
 use troupekit_graph::GraphStatus;
+use troupekit_graph::testing::FnTool;
 use troupekit_host::{HostError, JobQueue, JobState, Processed, Runner, TickOptions};
 use troupekit_tools::{ToolOutput, ToolRegistry};
 
@@ -176,12 +176,13 @@ async fn process_writes_each_finished_branch() {
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert!(s
-        .checkpoints
-        .branch_writes(id, held + 1)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        s.checkpoints
+            .branch_writes(id, held + 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         (fast.lock().unwrap().len(), slow.lock().unwrap().len()),
         (1, 1)
@@ -442,12 +443,13 @@ async fn lost_lease_leaves_one_write_per_branch_and_loser_is_lost() {
         "both attempts are the same call of the same step"
     );
     for step in 0..=done.steps() + 1 {
-        assert!(s
-            .checkpoints
-            .branch_writes(id, step)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            s.checkpoints
+                .branch_writes(id, step)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

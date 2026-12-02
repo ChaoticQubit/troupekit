@@ -1,7 +1,7 @@
 //! Vector and keyword cases: dims, cosine order against a brute-force
 //! scan, the metadata filter, `k`, replace by id and BM25 order.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, DIMS};
+use crate::{Cap, Case, CaseFuture, DIMS, Opened, ensure, ok, slot};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use troupekit_core::error::CoreError;

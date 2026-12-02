@@ -14,9 +14,9 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use troupekit::Troupe;
 use troupekit::core::secret::Secret;
 use troupekit::graph::GraphStatus;
-use troupekit::Troupe;
 use troupekit_providers::catalog::Catalog;
 
 const CATALOG: &str = troupekit_providers::catalog::BUILTIN_CATALOG;

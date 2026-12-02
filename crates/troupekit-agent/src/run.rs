@@ -5,7 +5,7 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::persona::{open_trace, CacheMatch, CacheSettings, Persona, SavedTrace};
+use crate::persona::{CacheMatch, CacheSettings, Persona, SavedTrace, open_trace};
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
 use futures_util::future::join_all;
@@ -13,21 +13,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Instant;
-use troupekit_context::embed::{embed_checked, worst_cost_usd_micros, Embedder, Meter};
+use troupekit_context::embed::{Embedder, Meter, embed_checked, worst_cost_usd_micros};
 use troupekit_core::error::{CoreError, ProviderErrorKind};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
 use troupekit_core::store::{
-    check_record_op, CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId,
-    ReplySource, ResponseCache, ToolRow, VectorRecord, VectorStore,
+    CacheEntry, Checkpoint, CheckpointStore, Filter, InteractionRow, LedgerId, ReplySource,
+    ResponseCache, ToolRow, VectorRecord, VectorStore, check_record_op,
 };
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
 use troupekit_tools::{OwedEntry, ToolContext, ToolOutput};
-use troupekit_trace::{content, trace, trace_span, Trace, TraceSpec};
+use troupekit_trace::{Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
 /// [`AgentRun::from_checkpoint`] refuses any other, so a deploy never resumes

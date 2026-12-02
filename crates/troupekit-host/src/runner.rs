@@ -8,10 +8,10 @@ use tokio::sync::watch;
 use troupekit_agent::Limits;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{check_lease_ms, CheckpointStore, ForkLink, LeaseKeeper};
+use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper, check_lease_ms};
 use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
-use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
+use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;

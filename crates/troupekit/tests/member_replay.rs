@@ -1,8 +1,9 @@
 use async_trait::async_trait;
-use serde_json::{json, Map};
+use serde_json::{Map, json};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use troupekit::Troupe;
 use troupekit::agent::{
     InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo,
 };
@@ -13,12 +14,11 @@ use troupekit::core::ids::RunId;
 use troupekit::core::inmem::InMemCheckpoints;
 use troupekit::core::message::{ContentPart, Message, Role};
 use troupekit::core::store::{BranchWrite, Checkpoint, CheckpointStore, UsageLedger};
-use troupekit::graph::testing::{text_reply, FnModel};
+use troupekit::graph::testing::{FnModel, text_reply};
 use troupekit::graph::{Flow, GraphRun, GraphStatus, SimpleGraphIo};
 use troupekit::host::TickOptions;
 use troupekit::providers::{CompletionResponse, Price, StopReason};
 use troupekit::tools::ToolRegistry;
-use troupekit::Troupe;
 
 const LEADER_PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,

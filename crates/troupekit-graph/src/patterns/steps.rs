@@ -1,4 +1,4 @@
-use super::{agent, check_persona, from_toml, node_id, when_bool, FlowTable, END};
+use super::{END, FlowTable, agent, check_persona, from_toml, node_id, when_bool};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -124,7 +124,7 @@ fn check_step<'a>(
                 file,
                 &format!("steps[{i}]"),
                 "takes exactly one of agent, parallel, loop or feedback",
-            ))
+            ));
         }
     };
     if s.prompt.is_some() && !matches!(kind, Kind::Agent(_)) {
@@ -205,7 +205,7 @@ fn check_feedback<'a>(
                 return err(
                     fld,
                     format!("`{target}` is a parallel step; route to the step before it"),
-                )
+                );
             }
             _ => {}
         }

@@ -423,14 +423,18 @@ async fn facts_and_summary_are_per_subject_and_session() {
     assert!(a_facts.contains("diet: vegan"), "{a_facts}");
     let b_facts = call(&b, RECALL_FACTS, json!({})).await.unwrap();
     assert!(!b_facts.contains("vegan"), "{b_facts}");
-    assert!(call(&b, READ_SESSION_SUMMARY, json!({}))
-        .await
-        .unwrap()
-        .contains("No session summary"));
-    assert!(call(&a, READ_SESSION_SUMMARY, json!({}))
-        .await
-        .unwrap()
-        .contains("talked about refunds"));
+    assert!(
+        call(&b, READ_SESSION_SUMMARY, json!({}))
+            .await
+            .unwrap()
+            .contains("No session summary")
+    );
+    assert!(
+        call(&a, READ_SESSION_SUMMARY, json!({}))
+            .await
+            .unwrap()
+            .contains("talked about refunds")
+    );
     let b_search = call(&b, SEARCH_KNOWLEDGE, json!({ "query": "refund" }))
         .await
         .unwrap();
@@ -449,10 +453,12 @@ async fn facts_and_summary_are_per_subject_and_session() {
     call(&a, FORGET_FACT, json!({ "key": "diet" }))
         .await
         .unwrap();
-    assert!(!call(&a, RECALL_FACTS, json!({}))
-        .await
-        .unwrap()
-        .contains("vegan"));
+    assert!(
+        !call(&a, RECALL_FACTS, json!({}))
+            .await
+            .unwrap()
+            .contains("vegan")
+    );
 }
 
 #[tokio::test]
@@ -799,10 +805,12 @@ async fn memory_tools_need_no_search_stores() {
     )
     .await
     .unwrap();
-    assert!(call(&r, RECALL_FACTS, json!({}))
-        .await
-        .unwrap()
-        .contains("vegan"));
+    assert!(
+        call(&r, RECALL_FACTS, json!({}))
+            .await
+            .unwrap()
+            .contains("vegan")
+    );
     let searching = KnowledgeKit::builder("u1", "s1")
         .log(Arc::new(w.store.clone()))
         .blobs(Arc::new(w.store.clone()))

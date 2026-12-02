@@ -13,8 +13,8 @@ use troupekit::core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
 use troupekit::core::store::{
     BranchWrite, Checkpoint, CheckpointStore, JobQueue, JobState, Lease, UsageLedger,
 };
-use troupekit::graph::testing::FnTool;
 use troupekit::graph::SimpleGraphIo;
+use troupekit::graph::testing::FnTool;
 use troupekit::host::{HostError, InMemQueue, Runner, TickOptions};
 use troupekit::tools::{ToolOutput, ToolRegistry};
 use troupekit::{BuiltGraph, Graph, GraphReport, KitError, Progress, Storage};
@@ -444,12 +444,14 @@ async fn a_kit_graph_on_a_queue_that_cannot_renew_is_refused() {
         "{ran:?}"
     );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "a step ran");
-    assert!(shared
-        .queue
-        .claim_due(10, LEASE_MS)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        shared
+            .queue
+            .claim_due(10, LEASE_MS)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// While a host worker holds a run's job, a kit graph on the same store

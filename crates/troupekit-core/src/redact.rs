@@ -148,11 +148,7 @@ fn luhn(found: &str) -> bool {
         .enumerate()
         .map(|(i, &d)| {
             if i % 2 == 1 {
-                if d * 2 > 9 {
-                    d * 2 - 9
-                } else {
-                    d * 2
-                }
+                if d * 2 > 9 { d * 2 - 9 } else { d * 2 }
             } else {
                 d
             }

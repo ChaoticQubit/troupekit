@@ -1,6 +1,6 @@
 //! Memory log cases: compare-and-append on length and racing appenders.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
+use crate::{Cap, Case, CaseFuture, Opened, ensure, ok, slot};
 use std::sync::Arc;
 use troupekit_core::error::CoreError;
 use troupekit_core::message::{Message, Role};

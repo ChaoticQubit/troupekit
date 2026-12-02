@@ -502,9 +502,10 @@ fn forget_state(store: &SqliteStore, state: &Arc<IndexState>) {
     {
         map.remove(&state.name);
     }
-    assert!(map
-        .get(&state.name)
-        .is_none_or(|cached| !Arc::ptr_eq(cached, state)));
+    assert!(
+        map.get(&state.name)
+            .is_none_or(|cached| !Arc::ptr_eq(cached, state))
+    );
 }
 
 impl SqliteVectors {

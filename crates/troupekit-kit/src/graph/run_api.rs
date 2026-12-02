@@ -1,7 +1,7 @@
-use super::{input_state, start, BuiltGraph, Busy, Graph, GraphReport};
+use super::{BuiltGraph, Busy, Graph, GraphReport, input_state, start};
 use crate::built::{
-    detached, kept_store, leased, settle_if_lost, Cancel, Claim, Held, Progress, Queue, RunStream,
-    StreamIo, StreamSettings, MAX_STEPS_PER_WINDOW,
+    Cancel, Claim, Held, MAX_STEPS_PER_WINDOW, Progress, Queue, RunStream, StreamIo,
+    StreamSettings, detached, kept_store, leased, settle_if_lost,
 };
 use crate::error::KitError;
 use async_trait::async_trait;

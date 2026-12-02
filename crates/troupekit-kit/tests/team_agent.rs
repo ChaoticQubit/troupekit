@@ -1,7 +1,7 @@
 use crate::common::{calc_model, echo_model, greeter};
-use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use troupekit::{Agent, AsTool, KitError, Storage, TeamMode, Tool, ToolContext};
 use troupekit_agent::{Limits, PeriodLimit};
@@ -11,7 +11,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 
 fn call_then_answer(tool: &'static str, args: Value) -> Arc<dyn Model> {
@@ -222,9 +222,11 @@ async fn batch_concurrency_cap_holds() {
         .await
         .unwrap();
     assert_eq!(results.len(), 6);
-    assert!(results
-        .iter()
-        .all(|r| r.as_ref().unwrap().text() == "The sum is 42"));
+    assert!(
+        results
+            .iter()
+            .all(|r| r.as_ref().unwrap().text() == "The sum is 42")
+    );
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     assert_eq!(live.load(Ordering::SeqCst), 0);
 }

@@ -1,4 +1,4 @@
-use crate::{pg, PgStore, BYTEA, INT4, INT8, TEXT};
+use crate::{BYTEA, INT4, INT8, PgStore, TEXT, pg};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -8,7 +8,7 @@ use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, MemoryLog,
 };
-use troupekit_trace::{trace_span, Trace};
+use troupekit_trace::{Trace, trace_span};
 
 const STATE_DEPTH_MAX: usize = 127;
 

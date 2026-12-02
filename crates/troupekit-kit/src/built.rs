@@ -1,6 +1,6 @@
 use crate::error::KitError;
 use crate::laws::Laws;
-use crate::trace::{path_of, root_span, Traced};
+use crate::trace::{Traced, path_of, root_span};
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::delegate::{AgentTool, DelegateSettings};
 use troupekit_agent::{
-    shared_cache_warning, AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState,
-    SimpleIo, StepOutcome, UsageLedger,
+    AgentError, AgentIo, AgentRun, EventSink, Limits, Persona, RunState, SimpleIo, StepOutcome,
+    UsageLedger, shared_cache_warning,
 };
 use troupekit_core::event::{Event, Usage};
 use troupekit_core::ids::RunId;
@@ -23,10 +23,10 @@ use troupekit_trace::Trace;
 mod start;
 mod stream;
 
-pub use start::{Progress, MAX_STEPS_PER_WINDOW};
+pub use start::{MAX_STEPS_PER_WINDOW, Progress};
 pub(crate) use stream::{
-    detached, held_store, kept_store, lease, leased, settle_if_lost, try_lease, Cancel, Claim,
-    Held, Queue, StreamIo,
+    Cancel, Claim, Held, Queue, StreamIo, detached, held_store, kept_store, lease, leased,
+    settle_if_lost, try_lease,
 };
 pub use stream::{RunStream, StreamSettings};
 
@@ -998,7 +998,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn team_members_share_the_leader_route_ledger() {
-        use troupekit_graph::testing::{text_reply, FnModel};
+        use troupekit_graph::testing::{FnModel, text_reply};
         let model = || -> Arc<dyn troupekit_providers::Model> {
             Arc::new(FnModel::new("fake/m", |_| text_reply("ok", 1)))
         };

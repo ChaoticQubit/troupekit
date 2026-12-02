@@ -21,7 +21,7 @@
 //! each of which must link to that claim.
 
 use super::record::slug;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 

@@ -2,12 +2,12 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use troupekit::{tool, Graph, Storage};
+use troupekit::{Graph, Storage, tool};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_store_sqlite::SqliteStore;
-use troupekit_tools::{typed_tool, ToolOutput};
+use troupekit_tools::{ToolOutput, typed_tool};
 
 const WAIT: Duration = Duration::from_secs(5);
 

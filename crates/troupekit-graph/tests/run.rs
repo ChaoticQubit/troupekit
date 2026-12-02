@@ -1419,9 +1419,11 @@ async fn graph_step_and_edge_emit_spans() {
         .map(|r| r["fields"]["node"].as_str().unwrap())
         .collect();
     assert_eq!(nodes, ["a", "b", "c"]);
-    assert!(steps
-        .iter()
-        .all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool"));
+    assert!(
+        steps
+            .iter()
+            .all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool")
+    );
     let edges: Vec<(&str, &str)> = named(&records, "graph.edge")
         .iter()
         .map(|r| {
@@ -1497,9 +1499,10 @@ async fn max_steps_law_event_is_emitted() {
     drop(tracer);
     let records = trace_records(&sink);
     let laws = named(&records, "law.check");
-    assert!(laws
-        .iter()
-        .all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps"));
+    assert!(
+        laws.iter()
+            .all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps")
+    );
     assert_eq!(
         laws.iter().filter(|r| r["fields"]["held"] == false).count(),
         1
@@ -1507,9 +1510,11 @@ async fn max_steps_law_event_is_emitted() {
     assert_eq!(laws.last().unwrap()["fields"]["held"], false);
     assert_eq!(laws.last().unwrap()["fields"]["max_steps"], 5);
     let edges = named(&records, "graph.edge");
-    assert!(edges
-        .iter()
-        .any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true"));
+    assert!(
+        edges
+            .iter()
+            .any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true")
+    );
 }
 
 #[tokio::test]

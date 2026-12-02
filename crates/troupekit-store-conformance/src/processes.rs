@@ -1,7 +1,7 @@
 //! Cases across processes: peers each open their own handle in another
 //! process, as separate hosts would, and race on the ledger and the queue.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened, Stores};
+use crate::{Cap, Case, CaseFuture, Opened, Stores, ensure, ok, slot};
 use std::collections::BTreeSet;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;

@@ -9,14 +9,14 @@ use async_trait::async_trait;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use troupekit_core::clock::{Clock, FixedClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::secret::Secret;
 use troupekit_store_conformance::{
-    run, serve_peer, Cap, Cases, Opened, StoreFactory, Stores, BLOB_CAP, DIMS, START_MS,
+    BLOB_CAP, Cap, Cases, DIMS, Opened, START_MS, StoreFactory, Stores, run, serve_peer,
 };
 use troupekit_store_postgres::{PgStore, PgVectorSettings, VectorMode};
 

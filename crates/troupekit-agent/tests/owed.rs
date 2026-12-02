@@ -1,8 +1,8 @@
-use crate::run::{calls, persona, setup, step_to_end, text, DownLedger, FakeModel, PRICE, Q};
+use crate::run::{DownLedger, FakeModel, PRICE, Q, calls, persona, setup, step_to_end, text};
 use async_trait::async_trait;
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_agent::io::SimpleIo;
 use troupekit_agent::{
     AgentRun, AgentTool, DelegateSettings, InMemoryLedger, Limits, PeriodLimit, Persona,
@@ -13,7 +13,7 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::UsageLedger;
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{
-    typed_tool, OwedEntry, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry,
+    OwedEntry, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, typed_tool,
 };
 
 /// A ledger whose record number `fail_at`, counted from 1, fails once

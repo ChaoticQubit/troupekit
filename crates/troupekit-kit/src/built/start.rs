@@ -1,6 +1,6 @@
 use super::{
-    detached, kept_store, leased, note_retry, outcome, retry_left, BuiltAgent, Cancel, Claim, Held,
-    Input,
+    BuiltAgent, Cancel, Claim, Held, Input, detached, kept_store, leased, note_retry, outcome,
+    retry_left,
 };
 use crate::error::KitError;
 use std::sync::Arc;
@@ -132,7 +132,7 @@ impl BuiltAgent {
             Some(RunState::Done { output }) => {
                 return Ok(Progress::Done(
                     outcome(&run, output, &self.inner.member_tools).text,
-                ))
+                ));
             }
             Some(RunState::Failed { error }) => {
                 return Err(KitError::failed(run_id, error, run.host_failed()));
@@ -190,7 +190,7 @@ impl BuiltAgent {
                 StepOutcome::Done(output) => {
                     return Ok(Progress::Done(
                         outcome(&run, output, &self.inner.member_tools).text,
-                    ))
+                    ));
                 }
                 StepOutcome::Retry { error, .. } => {
                     assert!(run.retries() > 0);

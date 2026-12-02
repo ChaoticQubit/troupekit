@@ -1,12 +1,12 @@
 use rustls::client::WebPkiServerVerifier;
 use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::Config;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use troupekit_core::error::CoreError;
 
@@ -155,16 +155,20 @@ mod tests {
         );
         assert!(decide("postgres://u@db.example.com/a?sslmode=disable", None).is_err());
         assert!(decide("postgres://u@db.example.com/a", Some(Tls::Disable)).is_err());
-        assert!(decide(
-            "postgres://u@localhost,db.example.com/a",
-            Some(Tls::Disable)
-        )
-        .is_err());
-        assert!(decide(
-            "host=localhost hostaddr=10.1.2.3 user=u sslmode=disable",
-            None
-        )
-        .is_err());
+        assert!(
+            decide(
+                "postgres://u@localhost,db.example.com/a",
+                Some(Tls::Disable)
+            )
+            .is_err()
+        );
+        assert!(
+            decide(
+                "host=localhost hostaddr=10.1.2.3 user=u sslmode=disable",
+                None
+            )
+            .is_err()
+        );
         assert!(decide("postgres://u@localhost.example.com/a", Some(Tls::Disable)).is_err());
     }
 

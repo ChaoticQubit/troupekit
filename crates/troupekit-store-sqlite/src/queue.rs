@@ -421,7 +421,7 @@ impl JobQueue for SqliteStore {
             let current = read_held(&tx, &run)?;
             let next_due_ms = match &current {
                 Some((JobState::Leased { until_ms: held, .. }, ..)) if *held > now => {
-                    return Ok(None)
+                    return Ok(None);
                 }
                 Some((JobState::Leased { next_due_ms, .. }, ..)) => *next_due_ms,
                 _ => None,

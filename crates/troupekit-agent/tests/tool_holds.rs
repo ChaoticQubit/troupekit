@@ -10,9 +10,9 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::{Hold, UsageLedger};
 use troupekit_core::tool::ToolSpec;
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolError, ToolOutput};
+use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, typed_tool};
 
-use crate::run::{ask, calls, persona, run_to_end, setup, text, PRICE, Q};
+use crate::run::{PRICE, Q, ask, calls, persona, run_to_end, setup, text};
 
 const CAP: u64 = 1_000_000;
 

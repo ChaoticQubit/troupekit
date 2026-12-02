@@ -13,7 +13,7 @@ pub use troupekit_core::http::{
     Body, ChunkBody, HttpError, HttpErrorKind, HttpRequest, HttpResponse, Method, Transport,
     media_type, read_limited,
 };
-use troupekit_trace::{content, trace_span, url_for_trace, Trace};
+use troupekit_trace::{Trace, content, trace_span, url_for_trace};
 #[cfg(feature = "reqwest")]
 use url::{Host, Url};
 

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,7 +9,7 @@ use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo, VecSink};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
-use troupekit_graph::testing::{text_reply, FnModel, GatedTool};
+use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
 use troupekit_graph::{GraphError, GraphOutcome, GraphRun, SimpleGraphIo, Stop, Workflow};
 use troupekit_providers::Price;
 use troupekit_tools::{ToolOutput, ToolRegistry};

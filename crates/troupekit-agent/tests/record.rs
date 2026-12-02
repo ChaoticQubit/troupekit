@@ -1,8 +1,8 @@
-use crate::run::{ask, persona, run_to_end, setup, step_to_end, text, usage, PRICE, Q};
+use crate::run::{PRICE, Q, ask, persona, run_to_end, setup, step_to_end, text, usage};
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{AgentError, Limits, Persona, SimpleIo};
 use troupekit_core::clock::FixedClock;
@@ -14,7 +14,7 @@ use troupekit_core::store::{InteractionRow, InteractionStore, ReplySource, ToolR
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Model, StopReason,
 };
-use troupekit_tools::{typed_tool, ToolContext, ToolOutput, ToolRegistry};
+use troupekit_tools::{ToolContext, ToolOutput, ToolRegistry, typed_tool};
 
 fn call(name: &str, arguments: Value) -> crate::run::Reply {
     Ok(CompletionResponse {
@@ -85,9 +85,11 @@ async fn every_model_and_tool_call_is_recorded_redacted() {
     assert_eq!(calls.len(), 2);
     assert_eq!(tools.len(), 1);
     assert_eq!(calls.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1]);
-    assert!(calls
-        .iter()
-        .all(|c| c.source == ReplySource::Model && c.persona == "coach"));
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.source == ReplySource::Model && c.persona == "coach")
+    );
     assert_eq!(tools[0].name, "echo");
     let stored = serde_json::to_string(&(calls, tools)).unwrap();
     assert!(!stored.contains("ada@example.com"), "{stored}");
@@ -238,16 +240,18 @@ async fn an_oversized_row_drops_its_images_with_a_marker() {
             data: "A".repeat(4_000),
         },
     };
-    let input = vec![Message::new(
-        Role::User,
-        vec![
-            ContentPart::Text {
-                text: "what is this".into(),
-            },
-            image,
-        ],
-    )
-    .unwrap()];
+    let input = vec![
+        Message::new(
+            Role::User,
+            vec![
+                ContentPart::Text {
+                    text: "what is this".into(),
+                },
+                image,
+            ],
+        )
+        .unwrap(),
+    ];
     let mut run = AgentRun::new(&persona(RECORD_ON), input, Limits::default(), &s.io)
         .await
         .unwrap();
@@ -368,7 +372,8 @@ async fn the_record_asks_the_model_to_keep_reasoning() {
         seen.iter().map(|r| r.keep_reasoning).collect::<Vec<_>>(),
         [false, true]
     );
-    assert!(seen
-        .iter()
-        .all(|r| r.cache_scope.as_deref() == Some("coach")));
+    assert!(
+        seen.iter()
+            .all(|r| r.cache_scope.as_deref() == Some("coach"))
+    );
 }

@@ -1,4 +1,4 @@
-use crate::lease::{lease_wait, Flaky, NoRenew, Shaky, LEASE_MS, START_MS};
+use crate::lease::{Flaky, LEASE_MS, NoRenew, START_MS, Shaky, lease_wait};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -398,12 +398,14 @@ async fn an_agent_call_longer_than_its_lease_keeps_the_job_and_its_spend() {
         shared.clock.advance(LEASE_MS - 1);
         tokio::time::sleep(lease_wait()).await;
     }
-    assert!(shared
-        .queue
-        .claim_due(10, LEASE_MS)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        shared
+            .queue
+            .claim_due(10, LEASE_MS)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         shared.queue.claim(id, LEASE_MS).await.unwrap().is_none(),
         "another holder took a run whose call outlasted one lease"
@@ -563,12 +565,14 @@ async fn a_team_run_keeps_its_lease_past_its_length() {
     for _ in 0..3 {
         shared.clock.advance(LEASE_MS - 1);
         tokio::time::sleep(lease_wait()).await;
-        assert!(shared
-            .queue
-            .claim_due(10, LEASE_MS)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            shared
+                .queue
+                .claim_due(10, LEASE_MS)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             shared.queue.claim(id, LEASE_MS).await.unwrap().is_none(),
             "another holder took a team run in flight"

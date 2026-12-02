@@ -6,7 +6,7 @@ use std::sync::Arc;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, MediaSource};
-use troupekit_providers::model::{valid_model_id, Endpoint, HttpModel, Model, MAX_REPLY_BYTES};
+use troupekit_providers::model::{Endpoint, HttpModel, MAX_REPLY_BYTES, Model, valid_model_id};
 use troupekit_providers::request::{CacheMode, CompletionRequest, Delta};
 use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks, anthropic};

@@ -3,7 +3,7 @@
 //! claiming one run between steps, renewing a lease, the time a live
 //! lease has left and leases on runs no worker queued.
 
-use crate::{ensure, ok, slot, Cap, Case, CaseFuture, Opened};
+use crate::{Cap, Case, CaseFuture, Opened, ensure, ok, slot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use troupekit_core::error::CoreError;

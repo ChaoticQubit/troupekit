@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use troupekit_graph::{Ask, Conditions, Flow, NodeKind, Workflow, WorkflowError};
 
 pub(crate) const FULL: &str = r#"

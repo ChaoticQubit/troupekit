@@ -8,8 +8,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::redact::{RedactConfig, Redactor};
-use troupekit_providers::model::valid_model_id;
 use troupekit_providers::CacheMode;
+use troupekit_providers::model::valid_model_id;
 use troupekit_tools::valid_tool_name;
 use troupekit_trace::{JsonlOptions, JsonlSink, TraceSpec, Tracer, default_trace_path};
 

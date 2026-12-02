@@ -256,8 +256,8 @@ async fn slot_setters_replace_the_shortcut_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_slots_survive_a_rebuild_on_the_same_schema() {
     use std::io::Write;
-    use troupekit::core::secret::Secret;
     use troupekit::PgStore;
+    use troupekit::core::secret::Secret;
     let Ok(url) = std::env::var("TROUPEKIT_PG_URL") else {
         assert!(
             std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
@@ -387,11 +387,13 @@ async fn tenant_runs_start_fork_and_finish_on_the_tenant_shard() {
     let io = graph_io(&tenant, tools(None), clock.clone());
     let id = start(&tenant, io.clone(), "goal").await;
     assert!(acme.latest(id).await.unwrap().is_some());
-    assert!(tenant
-        .runner(io.clone())
-        .tick(TickOptions::default())
-        .await
-        .is_err());
+    assert!(
+        tenant
+            .runner(io.clone())
+            .tick(TickOptions::default())
+            .await
+            .is_err()
+    );
     let done = finish(&worker, io.clone(), id).await;
     assert_eq!(
         done.state()["c"],

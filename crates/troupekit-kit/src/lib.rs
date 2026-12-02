@@ -82,7 +82,7 @@ pub use output::{IntoToolOutput, Json};
 pub use patterns::{Crew, Handoff, Task, Team};
 pub use storage::Storage;
 pub use team_agent::TeamMode;
-pub use tool::{tool, AsTool};
+pub use tool::{AsTool, tool};
 pub use troupekit_core::store::MIN_LEASE_MS;
 pub use troupekit_graph::Reducer;
 pub use troupekit_macros::{agent, tool};
@@ -97,8 +97,8 @@ pub use troupekit_tools::{Tool, ToolContext, ToolOutput};
 /// `AsTool`, `IntoToolOutput` and `Input` stay at the crate root.
 pub mod prelude {
     pub use crate::{
-        agent, tool, Agent, BuiltAgent, BuiltGraph, Crew, Graph, Handoff, Json, KitError, Laws,
-        RunOutcome, Storage, Task, Team,
+        Agent, BuiltAgent, BuiltGraph, Crew, Graph, Handoff, Json, KitError, Laws, RunOutcome,
+        Storage, Task, Team, agent, tool,
     };
     #[cfg(feature = "knowledge")]
     pub use crate::{AgentMemory, Knowledge};

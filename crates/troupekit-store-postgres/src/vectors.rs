@@ -1,5 +1,5 @@
 use crate::stores::{corrupt, from_sql_int};
-use crate::{pg, PgStore, BYTEA, INT4_ARRAY, INT8, INT8_ARRAY, TEXT, TEXT_ARRAY};
+use crate::{BYTEA, INT4_ARRAY, INT8, INT8_ARRAY, PgStore, TEXT, TEXT_ARRAY, pg};
 use async_trait::async_trait;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -7,8 +7,8 @@ use tokio_postgres::{IsolationLevel, Transaction};
 use troupekit_core::error::CoreError;
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorRecord, VectorStore};
 use troupekit_index::{MAX_DIMS, MAX_K};
-use unicode_normalization::char::is_combining_mark as unicode_mark;
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark as unicode_mark;
 
 const NAME_BYTES_MAX: usize = 64;
 const ID_BYTES_MAX: usize = 256;
@@ -491,7 +491,7 @@ impl PgStore {
                         return Err(CoreError::Store(format!(
                             "vector index `{name}` was built with embedder `{stored}`, not `{wanted}`: \
                              re-ingest the documents into a new index name"
-                        )))
+                        )));
                     }
                     (None, Some(wanted)) => {
                         tx.execute_typed(
@@ -1054,10 +1054,12 @@ mod tests {
             meta: BTreeMap::new(),
         };
         assert!(check_records(&[rec("ok")], &s).is_ok());
-        assert!(check_records(&[rec("a\0b")], &s)
-            .unwrap_err()
-            .to_string()
-            .contains("NUL"));
+        assert!(
+            check_records(&[rec("a\0b")], &s)
+                .unwrap_err()
+                .to_string()
+                .contains("NUL")
+        );
         let mut nan = rec("x");
         nan.vector[0] = f32::NAN;
         assert!(check_records(&[nan], &s).is_err());

@@ -111,11 +111,7 @@ fn ndcg(ranked: &[&str], relevance: &BTreeMap<String, u64>, cutoff: usize) -> f6
         .enumerate()
         .map(|(i, g)| gain(*g) / (i as f64 + 2.0).log2())
         .sum();
-    if idcg == 0.0 {
-        0.0
-    } else {
-        dcg / idcg
-    }
+    if idcg == 0.0 { 0.0 } else { dcg / idcg }
 }
 
 #[test]
@@ -187,11 +183,13 @@ fn fixture_matches_corpus_and_chunk_config() {
         .collect();
     assert_eq!(recorded_queries, labelled);
     let dims = fixture["dims"].as_u64().unwrap() as usize;
-    assert!(fixture["chunks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| c["vector"].as_array().unwrap().len() == dims));
+    assert!(
+        fixture["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["vector"].as_array().unwrap().len() == dims)
+    );
 }
 
 #[tokio::test]

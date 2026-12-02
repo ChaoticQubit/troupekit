@@ -1,7 +1,7 @@
 use crate::error::KitError;
-use crate::graph::{step_name, Graph, Names, Node, END, INPUT, MAX_NODES};
+use crate::graph::{END, Graph, INPUT, MAX_NODES, Names, Node, step_name};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap as Flows;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::Value as Toml;
@@ -388,7 +388,7 @@ impl Graph {
                     return Err(fail(format!(
                         "is fed by {}; it needs one text feeder, so give its join a last reducer",
                         many.join(", ")
-                    )))
+                    )));
                 }
             };
             let child = &mut sub.graph;
@@ -444,12 +444,14 @@ impl Graph {
             child.link_chain();
             let shape = child.topology().map_err(fail)?;
             let last = match &shape.lasts[..] {
-                [one] if shape.writes.get(one) == Some(one) && !shape.nullable.contains(one) => one.clone(),
+                [one] if shape.writes.get(one) == Some(one) && !shape.nullable.contains(one) => {
+                    one.clone()
+                }
                 _ => {
                     return Err(fail(format!(
                         "ends at {}; it needs one last agent, step or subgraph node, whose output it answers",
                         shape.lasts.join(", ")
-                    )))
+                    )));
                 }
             };
             child.embed_subs(owner, &shape, flows)?;
@@ -609,7 +611,9 @@ impl Graph {
                         || labels.len() != routes.len()
                         || targets.len() != routes.len()
                     {
-                        return Err(format!("switch `{id}` needs at least two routes with distinct labels and targets"));
+                        return Err(format!(
+                            "switch `{id}` needs at least two routes with distinct labels and targets"
+                        ));
                     }
                     if self.edges.iter().any(|e| e.0 == *id) {
                         return Err(format!("switch `{id}` routes by `{on}`; give it no .edge"));
@@ -720,14 +724,14 @@ impl Graph {
         let start = match starts[..] {
             [] => return Err("edges form a cycle".into()),
             [one] if joins.contains_key(one) => {
-                return Err(format!("join `{one}` has no branches"))
+                return Err(format!("join `{one}` has no branches"));
             }
             [one] => one,
             _ => {
                 return Err(format!(
                     "nodes {} start the graph; one node starts it",
                     starts.join(", ")
-                ))
+                ));
             }
         };
         let mut order: Vec<String> = Vec::with_capacity(all.len());
@@ -803,7 +807,7 @@ impl Graph {
                     return Err(format!(
                         "map `{id}` is fed by {}; it needs one feeder, so give its join a reducer",
                         many.join(", ")
-                    ))
+                    ));
                 }
             };
             reads.insert(body.to_string(), vec![id.to_string()]);
@@ -1241,7 +1245,7 @@ fn feed_input(table: &mut toml::Table, prefix: &str, feed: &str) -> Result<(), S
         Some(kind) => {
             return Err(format!(
                 "its key `{feed}` is `{kind}`, not text, and `{feed}` feeds it; rename that node"
-            ))
+            ));
         }
     }
     if state.contains_key(SUB_INPUT) {

@@ -1,4 +1,4 @@
-use crate::args::{parse_args, split_top_level, Arg};
+use crate::args::{Arg, parse_args, split_top_level};
 use crate::doc::doc_text;
 use crate::lit::quote_str;
 use crate::tokens::{Delim, Error, Piece, SpanId, Tok};

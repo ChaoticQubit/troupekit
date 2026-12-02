@@ -3,15 +3,15 @@
 #[path = "../examples/teams/flows.rs"]
 mod flows;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
+use troupekit::Troupe;
 use troupekit::core::secret::Secret;
 use troupekit::graph::GraphStatus;
-use troupekit::Troupe;
+use troupekit_providers::Price;
 use troupekit_providers::model::{Endpoint, HttpModel};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
-use troupekit_providers::Price;
 
 const FACTS: &str = "The first bicycle was built in 1817.";
 const CHECKED: &str = "Confirmed: the first bicycle was built in 1817.";

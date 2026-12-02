@@ -1,4 +1,4 @@
-use super::{file, graph, graph_settings, strings, Pattern};
+use super::{Pattern, file, graph, graph_settings, strings};
 use crate::agent::Agent;
 use crate::error::KitError;
 use crate::graph::{BuiltGraph, Graph, GraphReport};

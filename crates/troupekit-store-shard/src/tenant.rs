@@ -1,4 +1,4 @@
-use crate::{check_name, Sharded, TENANT_PREFIX};
+use crate::{Sharded, TENANT_PREFIX, check_name};
 use async_trait::async_trait;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;

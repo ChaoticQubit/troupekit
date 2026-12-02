@@ -4,20 +4,20 @@ use crate::knowledge::{IngestSettings, Knowledge, ingest_dir};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use troupekit_agent::budget::{period_keys, Limits, PeriodHold, UsageLedger};
+use troupekit_agent::budget::{Limits, PeriodHold, UsageLedger, period_keys};
+use troupekit_context::ContextError;
 use troupekit_context::embed::{EmbedFailure, Embedded, Embedder, Meter};
 use troupekit_context::tools::{
     FORGET_FACT, KnowledgeKit, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
 };
-use troupekit_context::ContextError;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::check_record_op;
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
-use troupekit_trace::{content, trace, Trace};
+use troupekit_trace::{Trace, content, trace};
 
 const DEFAULT_STORE: &str = "troupekit.db";
 const MAX_LISTED_FAILURES: usize = 10;

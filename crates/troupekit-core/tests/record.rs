@@ -134,11 +134,12 @@ async fn take_expired_deletes_expired_keys_with_the_prefix_oldest_first() {
         c.take_expired(200, b"similar:", 8).await.unwrap(),
         vec![b"similar:b".to_vec()]
     );
-    assert!(c
-        .take_expired(200, b"similar:", 8)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        c.take_expired(200, b"similar:", 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         c.cached("coach", 3, b"similar:c", 200)
             .await

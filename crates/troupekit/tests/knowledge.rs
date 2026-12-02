@@ -195,12 +195,13 @@ async fn failed_file_is_recorded_and_walk_continues() {
         report.failed[0].1
     );
     assert_eq!(k.vectors.source_hash("docs", "b.txt").await.unwrap(), None);
-    assert!(k
-        .vectors
-        .source_hash("docs", "a.txt")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        k.vectors
+            .source_hash("docs", "a.txt")
+            .await
+            .unwrap()
+            .is_some()
+    );
     let retry = ingest_dir(
         &k.vectors,
         &embedder,
@@ -225,12 +226,13 @@ async fn failed_file_is_recorded_and_walk_continues() {
     .unwrap();
     assert_eq!((fixed.added, fixed.skipped), (1, 2));
     assert!(fixed.failed.is_empty());
-    assert!(k
-        .vectors
-        .source_hash("docs", "b.txt")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        k.vectors
+            .source_hash("docs", "b.txt")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -327,9 +329,10 @@ async fn changed_origin_or_chunk_settings_reingest_unchanged_files() {
         .search(&[1.0; DIMS], 1_000, &Filter::default())
         .await
         .unwrap();
-    assert!(hits
-        .iter()
-        .all(|h| h.meta.get(META_ORIGIN).map(String::as_str) == Some("external")));
+    assert!(
+        hits.iter()
+            .all(|h| h.meta.get(META_ORIGIN).map(String::as_str) == Some("external"))
+    );
     let small = hits.len();
     let bigger = external.clone().with_chunk(ChunkConfig {
         max_tokens: 40,
@@ -394,9 +397,11 @@ async fn deleted_file_leaves_the_index() {
     assert_eq!(k.vectors.sources("docs").await.unwrap(), ["keep.md"]);
     k.write("a.txt", "one");
     let capped = IngestSettings::default().with_load(LoadSettings::default().with_max_files(1));
-    assert!(ingest_dir(&k.vectors, &embedder, &k.folder(), &capped)
-        .await
-        .is_err());
+    assert!(
+        ingest_dir(&k.vectors, &embedder, &k.folder(), &capped)
+            .await
+            .is_err()
+    );
     assert_eq!(
         k.vectors.sources("docs").await.unwrap(),
         ["keep.md"],

@@ -4,7 +4,7 @@ use crate::io::AgentIo;
 use crate::persona::Persona;
 use crate::run::{AgentRun, RunState, StepOutcome};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use troupekit_core::event::Usage;
@@ -14,7 +14,7 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{
-    fence_capped, valid_tool_name, HeldRoom, OwedEntry, Tool, ToolContext, ToolError, ToolOutput,
+    HeldRoom, OwedEntry, Tool, ToolContext, ToolError, ToolOutput, fence_capped, valid_tool_name,
 };
 
 /// Name of the tool a leader uses to hand a task to a coworker.

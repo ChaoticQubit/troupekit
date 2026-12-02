@@ -10,7 +10,7 @@ use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
 };
 use troupekit_host::InMemQueue;
-use troupekit_store_conformance::{run, Cap, Cases, Opened, StoreFactory, Stores, START_MS};
+use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 use troupekit_store_shard::{Directory, Router, Shard, ShardOpener, Sharded};
 
 /// The one suite case that assumes a single queue: it expects due jobs
@@ -297,10 +297,12 @@ async fn directory_routes_tenants_and_refuses_what_would_leak() {
     let assigned = RunId::new();
     store.assign(assigned, "acme").await.unwrap();
     store.save(cp(assigned, 0)).await.unwrap();
-    assert!(store
-        .link_fork(ForkLink::new(assigned, run, 0))
-        .await
-        .unwrap());
+    assert!(
+        store
+            .link_fork(ForkLink::new(assigned, run, 0))
+            .await
+            .unwrap()
+    );
 
     let note = vec![Message::text(Role::User, "hi")];
     store
@@ -308,10 +310,12 @@ async fn directory_routes_tenants_and_refuses_what_would_leak() {
         .await
         .unwrap();
     assert_eq!(acme_memory.read("tenant:acme:notes").await.unwrap(), note);
-    assert!(store
-        .append("tenant:globex:notes", 0, note.clone())
-        .await
-        .is_err());
+    assert!(
+        store
+            .append("tenant:globex:notes", 0, note.clone())
+            .await
+            .is_err()
+    );
     assert!(store.append("tenant:acme", 0, note.clone()).await.is_err());
     assert!(store.append("troupekit:shard", 1, note).await.is_err());
     store.put("tenant:acme:blob", vec![1]).await.unwrap();
@@ -457,10 +461,12 @@ async fn a_tenant_run_s_fork_routes_to_the_tenant_shard() {
     store.assign(parent, "acme").await.unwrap();
     store.save(cp(parent, 0)).await.unwrap();
     let child = RunId::new();
-    assert!(store
-        .link_fork(ForkLink::new(child, parent, 0))
-        .await
-        .unwrap());
+    assert!(
+        store
+            .link_fork(ForkLink::new(child, parent, 0))
+            .await
+            .unwrap()
+    );
     store.save(cp(child, 0)).await.unwrap();
     assert!(acme.latest(child).await.unwrap().is_some());
     assert!(main.latest(child).await.unwrap().is_none());
@@ -532,10 +538,12 @@ async fn a_default_shard_tenant_cannot_claim_a_run_with_only_branch_writes_or_fo
     let parent = RunId::new();
     let child = RunId::new();
     store.save(cp(child, 0)).await.unwrap();
-    assert!(store
-        .link_fork(ForkLink::new(child, parent, 0))
-        .await
-        .unwrap());
+    assert!(
+        store
+            .link_fork(ForkLink::new(child, parent, 0))
+            .await
+            .unwrap()
+    );
     let err = hooli.save(cp(parent, 0)).await.unwrap_err();
     assert!(err.to_string().contains("before the first save"), "{err}");
     assert!(hooli.forks(parent).await.unwrap().is_empty());
@@ -715,10 +723,12 @@ async fn sqlite_shards_keep_each_tenant_in_its_own_file() {
         .unwrap();
     assert!(main.latest(run).await.unwrap().is_none());
     let bad = Directory::new("main").tenant("x", "../escape");
-    assert!(troupekit_store_shard::SqliteShards::new(dir.path())
-        .directory(bad)
-        .await
-        .is_err());
+    assert!(
+        troupekit_store_shard::SqliteShards::new(dir.path())
+            .directory(bad)
+            .await
+            .is_err()
+    );
 }
 
 /// A checkpoint store that refuses every save: the default shard of the
@@ -812,22 +822,26 @@ async fn a_tenant_view_places_every_run_it_writes_on_the_tenant_shard() {
     view.enqueue(run, START_MS).await.unwrap();
     assert!(view.claim_due(10, 60_000).await.is_err());
     let leases = store.claim_due(10, 60_000).await.unwrap();
-    assert!(store
-        .tenant("globex")
-        .unwrap()
-        .complete(&leases[0])
-        .await
-        .is_err());
+    assert!(
+        store
+            .tenant("globex")
+            .unwrap()
+            .complete(&leases[0])
+            .await
+            .is_err()
+    );
     assert_eq!(leases.len(), 1);
     store.complete(&leases[0]).await.unwrap();
 
     let globex_view = store.tenant("globex").unwrap();
     assert!(globex_view.latest(run).await.unwrap().is_none());
     assert!(globex_view.save(cp(run, 2)).await.is_err());
-    assert!(globex_view
-        .link_fork(ForkLink::new(RunId::new(), run, 0))
-        .await
-        .is_err());
+    assert!(
+        globex_view
+            .link_fork(ForkLink::new(RunId::new(), run, 0))
+            .await
+            .is_err()
+    );
 
     let note = vec![Message::text(Role::User, "hi")];
     view.append("notes", 0, note.clone()).await.unwrap();

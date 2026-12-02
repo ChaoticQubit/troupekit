@@ -2,7 +2,7 @@
 //! the session, the scopes and the base filter when it builds the kit, so
 //! the model can narrow a search but never choose whose memory it touches.
 
-use crate::block::{neutralise, render, FENCE_CLOSE, FENCE_OPEN};
+use crate::block::{FENCE_CLOSE, FENCE_OPEN, neutralise, render};
 use crate::embed::{Embedder, Meter};
 use crate::error::ContextError;
 use crate::facts::{Fact, FactBook, FactCaps};
@@ -662,7 +662,7 @@ impl Tool for KitTool {
         let output = match output {
             Ok(text) => text,
             Err(e) if spent != Usage::default() => {
-                return Ok(ToolOutput::error(e.to_string()).with_usage(spent))
+                return Ok(ToolOutput::error(e.to_string()).with_usage(spent));
             }
             Err(e) => return Err(e),
         };

@@ -19,8 +19,8 @@ use troupekit_core::store::{
     BranchWrite, Checkpoint, CheckpointStore, ForkLink, InteractionStore, JobQueue, JobState,
     LeaseKeeper, ResponseCache, VectorStore,
 };
-use troupekit_graph::settle::settle_lost;
 use troupekit_graph::GraphError;
+use troupekit_graph::settle::settle_lost;
 use troupekit_tools::{OwedEntry, ToolRegistry};
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
