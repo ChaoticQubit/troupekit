@@ -783,6 +783,26 @@ async fn a_hold_its_caller_gave_up_on_holds_nothing() {
 }
 
 #[tokio::test]
+async fn a_hold_its_caller_gave_up_before_the_commit_writes_no_row() {
+    let t = temp();
+    let store = t.open().await;
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        store.hold(&[("user:6", 1_000)], 100),
+    )
+    .await;
+    assert!(waited.is_err(), "the hold waited on the write lock");
+    lock.execute_batch("COMMIT").unwrap();
+    assert_eq!(store.held("user:6").await.unwrap(), 0);
+    let rows: i64 = lock
+        .query_row("SELECT count(*) FROM usage_hold", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "the hold was written and ended, not rolled back");
+}
+
+#[tokio::test]
 async fn a_hold_checks_every_cap_and_holds_each_key_once() {
     let t = temp();
     let store = t.open().await;
