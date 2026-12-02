@@ -2,6 +2,7 @@ use crate::agent::Agent;
 use crate::error::KitError;
 use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::budget::{period_keys, Limits, PeriodHold, UsageLedger};
 use troupekit_context::embed::{EmbedFailure, Embedded, Embedder, Meter};
@@ -12,7 +13,9 @@ use troupekit_context::tools::{
 use troupekit_context::ContextError;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
+use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::store::check_record_op;
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
 use troupekit_trace::{content, trace, Trace};
 
@@ -108,13 +111,16 @@ pub(crate) struct Owed {
 }
 
 /// Writes a build's ingest spend to the ledger batch by batch, under the
-/// period keys of `limits`, each key tried `retries` more times on the kit
-/// backoff. A key it could not write is kept as owed, and from then on
-/// every embed is refused, so no more unrecorded spend is paid.
+/// period keys of `limits`, each batch once under its own op (the build's
+/// `nonce` and the batch number), each key tried `retries` more times on
+/// the kit backoff. A key it could not write is kept as owed, and from
+/// then on every embed is refused, so no more unrecorded spend is paid.
 pub(crate) struct Recorder<'a> {
     limits: &'a Limits,
     ledger: &'a dyn UsageLedger,
     retries: u32,
+    nonce: RunId,
+    batches: AtomicU64,
     state: Mutex<Owed>,
 }
 
@@ -125,6 +131,8 @@ impl<'a> Recorder<'a> {
             limits,
             ledger,
             retries,
+            nonce: RunId::new(),
+            batches: AtomicU64::new(0),
             state: Mutex::new(Owed::default()),
         }
     }
@@ -138,16 +146,24 @@ impl<'a> Recorder<'a> {
             .is_empty()
     }
 
-    /// Writes `usage` under each period key; a key that fails every try is
-    /// kept as owed with the error. A zero usage writes nothing.
+    /// Writes `usage` under each period key with `record_once` under one
+    /// op for this call, reused by its retries, so a write that landed
+    /// before its reply was lost counts once; a key that fails every try
+    /// is kept as owed with the error. A zero usage writes nothing.
     async fn record(&self, usage: Usage) {
         if usage == Usage::default() {
             return;
         }
+        let batch = self.batches.fetch_add(1, Ordering::Relaxed);
+        let op = format!("ingest:{}#{batch}", self.nonce);
+        assert!(
+            check_record_op(&op).is_ok(),
+            "an ingest op fits 512 characters"
+        );
         for key in period_keys(self.limits) {
             let mut attempt = 0;
             let failed = loop {
-                match self.ledger.record(&key, usage).await {
+                match self.ledger.record_once(&key, usage, &op).await {
                     Ok(()) => break None,
                     Err(_) if attempt < self.retries => {
                         tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
