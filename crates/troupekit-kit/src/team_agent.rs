@@ -475,6 +475,15 @@ fn team_io(
         let key = format!("agent-{i}");
         let prepared = agent.prepare(Some(&key), route_ledger)?;
         let file = format!("{}.toml", prepared.persona.name);
+        if troupekit_agent::persona::trace_spec(&file, &prepared.persona_text)
+            .map_err(|e| fail(e.to_string()))?
+            .is_some()
+        {
+            return Err(fail(format!(
+                "team agent `{}` turns on tracing in its persona; drop its trace keys and set tracing on the team",
+                prepared.persona.name
+            )));
+        }
         if files.insert(file, prepared.persona_text).is_some() {
             return Err(fail(format!(
                 "two team agents are named `{}`",
