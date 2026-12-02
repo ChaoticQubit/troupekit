@@ -3,7 +3,7 @@ use crate::error::KitError;
 use crate::knowledge::{ingest_dir, IngestSettings, Knowledge};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use troupekit_agent::budget::{period_keys, Limits, UsageLedger};
+use troupekit_agent::budget::{period_keys, Limits, PeriodHold, UsageLedger};
 use troupekit_context::embed::{EmbedFailure, Embedded, Embedder, Meter};
 use troupekit_context::tools::{
     KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
@@ -14,6 +14,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
+use troupekit_trace::{content, trace, Trace};
 
 const DEFAULT_STORE: &str = "troupekit.db";
 const MAX_LISTED_FAILURES: usize = 10;
@@ -200,6 +201,37 @@ pub(crate) async fn hold_debts(
         }
     }
     ids
+}
+
+/// Ends the build's admission `hold`, retrying a failed store release
+/// `retries` more times on the kit backoff; SQLite and Postgres release
+/// idempotently, so a retry ends the hold once. A release still failing
+/// is traced as `budget.release` ok false and the store expires the hold.
+/// Never records and never fails the build. Output: none.
+pub(crate) async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, retries: u32) {
+    let stored = hold.stored();
+    let mut released = hold.release(ledger).await;
+    let mut attempt = 0;
+    while let (Err(_), Some(id)) = (&released, stored) {
+        if attempt == retries {
+            break;
+        }
+        tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
+        attempt += 1;
+        released = ledger.release(id).await;
+    }
+    assert!(
+        attempt <= retries,
+        "a release is tried at most retries + 1 times"
+    );
+    if let Err(e) = released {
+        trace!(
+            Trace::Budget,
+            "budget.release",
+            ok = false,
+            error = content(e.to_string()),
+        );
+    }
 }
 
 /// The ingest embedder as the build sees it: each call's usage, paid or
