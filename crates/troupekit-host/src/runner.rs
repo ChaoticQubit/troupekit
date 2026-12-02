@@ -465,7 +465,8 @@ impl Runner {
             let Some(cp) = self.checkpoints.latest(run_id).await? else {
                 return Err(HostError::NoCheckpoint(run_id));
             };
-            let (run, dropped) = GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
+            let (run, dropped) =
+                GraphRun::restore_dropping_kept(self.checkpoints.as_ref(), run_id).await?;
             let moved = run.steps() != cp.step;
             Ok((moved.then_some(run), dropped))
         })

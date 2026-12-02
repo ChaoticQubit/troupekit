@@ -3,10 +3,10 @@ use crate::common;
 use common::*;
 use serde_json::Value;
 use std::sync::Arc;
-use troupekit_core::secret::Secret;
-use troupekit_providers::catalog::{Catalog, CatalogError};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::event::Usage;
+use troupekit_core::secret::Secret;
+use troupekit_providers::catalog::{Catalog, CatalogError};
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::request::{CacheMode, CompletionRequest};
 use troupekit_providers::transport::{Scripted, ScriptedTransport, Transport};
@@ -140,7 +140,10 @@ async fn an_unread_reply_to_a_cache_marked_anthropic_request_bills_the_cold_writ
     let cold = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(cold.error.kind, ProviderErrorKind::Decode);
     assert_eq!(cold.usage.cache_write_tokens, req.max_input_tokens());
-    assert_eq!(cold.usage.cost_usd_micros, price.worst_case_cost_usd_micros(&bound(&req)));
+    assert_eq!(
+        cold.usage.cost_usd_micros,
+        price.worst_case_cost_usd_micros(&bound(&req))
+    );
     assert!(
         cold.usage.cost_usd_micros > price.cost_usd_micros(&bound(&req)),
         "a cold write the vendor may have made was billed at the plain input rate"
@@ -148,8 +151,14 @@ async fn an_unread_reply_to_a_cache_marked_anthropic_request_bills_the_cold_writ
 
     req.cache = Some(CacheMode::Off);
     let plain = model.complete_billed(&req).await.unwrap_err();
-    assert_eq!(plain.usage.cache_write_tokens, 0, "a request with no cache mark writes nothing");
-    assert_eq!(plain.usage.cost_usd_micros, price.cost_usd_micros(&bound(&req)));
+    assert_eq!(
+        plain.usage.cache_write_tokens, 0,
+        "a request with no cache mark writes nothing"
+    );
+    assert_eq!(
+        plain.usage.cost_usd_micros,
+        price.cost_usd_micros(&bound(&req))
+    );
 }
 
 #[tokio::test]
@@ -162,7 +171,13 @@ async fn an_unread_reply_with_no_write_rate_on_openai_bills_the_plain_bound() {
     let req = CompletionRequest::user("hi", 64);
     assert!(req.cache.unwrap_or_default().uses_provider());
     let failed = model.complete_billed(&req).await.unwrap_err();
-    assert_eq!(failed.usage.cache_write_tokens, 0, "automatic caching was billed a write");
-    assert_eq!(failed.usage.cost_usd_micros, price.cost_usd_micros(&bound(&req)));
+    assert_eq!(
+        failed.usage.cache_write_tokens, 0,
+        "automatic caching was billed a write"
+    );
+    assert_eq!(
+        failed.usage.cost_usd_micros,
+        price.cost_usd_micros(&bound(&req))
+    );
     assert!(failed.usage.cost_usd_micros < price.worst_case_cost_usd_micros(&bound(&req)));
 }

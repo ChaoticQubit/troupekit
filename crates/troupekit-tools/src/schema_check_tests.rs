@@ -15,7 +15,11 @@ fn refused(value: Value) -> String {
 fn holds(s: Value, good: &[Value], bad: &[Value]) {
     let compiled = schema(s.clone());
     for v in good {
-        assert_eq!(compiled.errors(v), Vec::<String>::new(), "{s} should accept {v}");
+        assert_eq!(
+            compiled.errors(v),
+            Vec::<String>::new(),
+            "{s} should accept {v}"
+        );
     }
     for v in bad {
         assert!(!compiled.is_valid(v), "{s} should reject {v}");
@@ -24,10 +28,18 @@ fn holds(s: Value, good: &[Value], bad: &[Value]) {
 
 #[test]
 fn type_accepts_one_name_or_a_list() {
-    holds(json!({"type": "string"}), &[json!("a")], &[json!(1), json!(null)]);
+    holds(
+        json!({"type": "string"}),
+        &[json!("a")],
+        &[json!(1), json!(null)],
+    );
     holds(json!({"type": "null"}), &[json!(null)], &[json!(false)]);
     holds(json!({"type": "boolean"}), &[json!(true)], &[json!(0)]);
-    holds(json!({"type": "number"}), &[json!(1), json!(1.5)], &[json!("1")]);
+    holds(
+        json!({"type": "number"}),
+        &[json!(1), json!(1.5)],
+        &[json!("1")],
+    );
     holds(
         json!({"type": "integer"}),
         &[json!(1), json!(-3), json!(2.0), json!(u64::MAX)],
@@ -35,7 +47,11 @@ fn type_accepts_one_name_or_a_list() {
     );
     holds(json!({"type": "array"}), &[json!([])], &[json!({})]);
     holds(json!({"type": "object"}), &[json!({})], &[json!([])]);
-    holds(json!({"type": ["string", "null"]}), &[json!("a"), json!(null)], &[json!(1)]);
+    holds(
+        json!({"type": ["string", "null"]}),
+        &[json!("a"), json!(null)],
+        &[json!(1)],
+    );
     let errors = schema(json!({"type": "string"})).errors(&json!(1));
     assert_eq!(errors, ["expected string, got number"]);
 }
@@ -45,9 +61,18 @@ fn enum_and_const_compare_as_json() {
     holds(
         json!({"enum": ["a", 1, null, {"k": [1]}]}),
         &[json!("a"), json!(1.0), json!(null), json!({"k": [1.0]})],
-        &[json!("b"), json!(2), json!({"k": [2]}), json!({"k": [1], "x": 1})],
+        &[
+            json!("b"),
+            json!(2),
+            json!({"k": [2]}),
+            json!({"k": [1], "x": 1}),
+        ],
     );
-    holds(json!({"const": 3}), &[json!(3), json!(3.0)], &[json!(4), json!("3")]);
+    holds(
+        json!({"const": 3}),
+        &[json!(3), json!(3.0)],
+        &[json!(4), json!("3")],
+    );
 }
 
 #[test]
@@ -63,7 +88,12 @@ fn object_keywords_hold() {
     holds(
         s.clone(),
         &[json!({"q": "a"}), json!({"q": "a", "n": 1})],
-        &[json!({}), json!({"n": 1}), json!({"q": 1}), json!({"q": "a", "x": 1})],
+        &[
+            json!({}),
+            json!({"n": 1}),
+            json!({"q": 1}),
+            json!({"q": "a", "x": 1}),
+        ],
     );
     let errors = schema(s).errors(&json!({"q": "a", "x": 1}));
     assert_eq!(errors, ["property `x` is not allowed"]);
@@ -77,8 +107,16 @@ fn object_keywords_hold() {
         &[json!({"a": 1, "b": 2}), json!({})],
         &[json!({"c": 1})],
     );
-    holds(json!({"maxProperties": 1}), &[json!({"a": 1})], &[json!({"a": 1, "b": 2})]);
-    holds(json!({"minProperties": 2}), &[json!({"a": 1, "b": 2})], &[json!({"a": 1})]);
+    holds(
+        json!({"maxProperties": 1}),
+        &[json!({"a": 1})],
+        &[json!({"a": 1, "b": 2})],
+    );
+    holds(
+        json!({"minProperties": 2}),
+        &[json!({"a": 1, "b": 2})],
+        &[json!({"a": 1})],
+    );
 }
 
 #[test]
@@ -96,7 +134,11 @@ fn array_keywords_hold() {
     holds(
         json!({"uniqueItems": true}),
         &[json!([1, 2, "1", [1], {"a": 1}, {"a": 2}])],
-        &[json!([1, 1.0]), json!([{"a": 1, "b": 2}, {"b": 2, "a": 1}]), json!([[1], [1]])],
+        &[
+            json!([1, 1.0]),
+            json!([{"a": 1, "b": 2}, {"b": 2, "a": 1}]),
+            json!([[1], [1]]),
+        ],
     );
     holds(json!({"uniqueItems": false}), &[json!([1, 1])], &[]);
 }
@@ -147,7 +189,11 @@ fn combinators_hold() {
         &[json!(2)],
         &[json!(1), json!(2.5)],
     );
-    holds(json!({"not": {"type": "null"}}), &[json!(0)], &[json!(null)]);
+    holds(
+        json!({"not": {"type": "null"}}),
+        &[json!(0)],
+        &[json!(null)],
+    );
     holds(json!(true), &[json!(null), json!({"a": [1]})], &[]);
     holds(json!(false), &[], &[json!(null), json!(1)]);
 }
@@ -208,11 +254,32 @@ fn errors_carry_the_pointer_of_the_bad_value() {
 #[test]
 fn unsupported_keywords_are_refused() {
     for keyword in [
-        "pattern", "patternProperties", "unevaluatedProperties", "unevaluatedItems",
-        "contains", "minContains", "maxContains", "multipleOf", "dependentRequired",
-        "dependentSchemas", "dependencies", "additionalItems", "nullable", "$id",
-        "$anchor", "$dynamicRef", "$dynamicAnchor", "$vocabulary", "if", "then", "else",
-        "contentEncoding", "contentMediaType", "contentSchema", "x-custom", "typo",
+        "pattern",
+        "patternProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "contains",
+        "minContains",
+        "maxContains",
+        "multipleOf",
+        "dependentRequired",
+        "dependentSchemas",
+        "dependencies",
+        "additionalItems",
+        "nullable",
+        "$id",
+        "$anchor",
+        "$dynamicRef",
+        "$dynamicAnchor",
+        "$vocabulary",
+        "if",
+        "then",
+        "else",
+        "contentEncoding",
+        "contentMediaType",
+        "contentSchema",
+        "x-custom",
+        "typo",
     ] {
         let mut s = json!({"type": "object"});
         s[keyword] = json!({});
@@ -269,7 +336,10 @@ fn only_local_definition_refs_are_allowed() {
         let e = refused(json!({"$defs": {"a": true}, "properties": {"x": {"$ref": target}}}));
         assert!(e.contains("$ref"), "{target}: {e}");
     }
-    assert!(start.elapsed() < Duration::from_secs(2), "no I/O is attempted");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "no I/O is attempted"
+    );
 }
 
 #[test]
@@ -317,7 +387,10 @@ fn a_deeply_nested_value_fails_instead_of_overflowing() {
     for _ in 0..500 {
         deep = json!([deep]);
     }
-    assert!(!unique.is_valid(&json!([deep.clone(), 2])), "too deep to compare fails closed");
+    assert!(
+        !unique.is_valid(&json!([deep.clone(), 2])),
+        "too deep to compare fails closed"
+    );
     let mut boxed = json!(1);
     for _ in 0..500 {
         boxed = json!({"k": boxed});
@@ -338,8 +411,15 @@ fn a_huge_array_is_checked_in_linear_time() {
     );
     items.pop();
     items.push(json!(7.0));
-    assert_eq!(s.errors(&Value::Array(items)), ["array items are not unique"]);
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert_eq!(
+        s.errors(&Value::Array(items)),
+        ["array items are not unique"]
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -360,19 +440,28 @@ fn exponential_branching_stops_at_the_work_limit() {
     let mut defs = Map::new();
     for k in 0..40 {
         let next = format!("#/$defs/d{}", k + 1);
-        defs.insert(format!("d{k}"), json!({"anyOf": [{"$ref": next}, {"$ref": next}]}));
+        defs.insert(
+            format!("d{k}"),
+            json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+        );
     }
     defs.insert("d40".into(), json!(false));
     let s = schema(json!({"$defs": defs, "$ref": "#/$defs/d0"}));
     let start = Instant::now();
     let errors = s.errors(&json!(1));
     assert!(errors.iter().any(|e| e.contains("steps")), "{errors:?}");
-    assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
 fn a_ref_cycle_without_progress_fails_closed() {
-    let s = schema(json!({"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"}));
+    let s = schema(
+        json!({"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"}),
+    );
     assert!(!s.is_valid(&json!(1)));
 }
 
@@ -481,7 +570,12 @@ fn an_empty_enum_allows_nothing_and_repeated_required_names_are_kept_once() {
         &[json!({"a": 1})],
         &[json!({})],
     );
-    assert_eq!(schema(json!({"required": ["a", "a"]})).errors(&json!({})).len(), 1);
+    assert_eq!(
+        schema(json!({"required": ["a", "a"]}))
+            .errors(&json!({}))
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -489,11 +583,17 @@ fn a_long_ref_chain_compiles_without_deep_recursion() {
     let mut defs = Map::new();
     let links = MAX_SCHEMA_NODES - 2;
     for k in 0..links {
-        defs.insert(format!("d{k}"), json!({"$ref": format!("#/$defs/d{}", k + 1)}));
+        defs.insert(
+            format!("d{k}"),
+            json!({"$ref": format!("#/$defs/d{}", k + 1)}),
+        );
     }
     defs.insert(format!("d{links}"), json!({"type": "integer"}));
     let s = schema(json!({"$defs": defs, "$ref": "#/$defs/d0"}));
-    assert!(!s.is_valid(&json!(1)), "the chain is deeper than a check may go");
+    assert!(
+        !s.is_valid(&json!(1)),
+        "the chain is deeper than a check may go"
+    );
     assert!(!s.is_valid(&json!("a")));
 }
 
@@ -509,7 +609,10 @@ fn nested_arrays(levels: usize) -> Value {
 fn a_cut_off_check_under_not_or_one_of_still_fails() {
     let tree = json!({"type": "array", "items": {"$ref": "#/$defs/t"}});
     let not = schema(json!({"$defs": {"t": tree.clone()}, "not": {"$ref": "#/$defs/t"}}));
-    assert!(!not.is_valid(&nested_arrays(2)), "a shallow tree matches the `not`");
+    assert!(
+        !not.is_valid(&nested_arrays(2)),
+        "a shallow tree matches the `not`"
+    );
     let errors = not.errors(&nested_arrays(200));
     assert!(errors.iter().any(|e| e.contains("deeper")), "{errors:?}");
     let one_of = schema(json!({

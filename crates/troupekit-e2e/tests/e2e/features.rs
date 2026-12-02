@@ -277,9 +277,10 @@ async fn custom_storage_and_catalog_run_the_agent() {
     let store = troupekit::SqliteStore::open(dir.path().join("own.db"))
         .await
         .expect("open my own store");
-    let catalog =
-        troupekit::providers::Catalog::load(include_str!("../../../troupekit-providers/catalog/providers.toml"))
-            .expect("my catalog");
+    let catalog = troupekit::providers::Catalog::load(include_str!(
+        "../../../troupekit-providers/catalog/providers.toml"
+    ))
+    .expect("my catalog");
     let price = catalog.price(ANTHROPIC.model).expect("a priced model");
     let (built, run_id) = spend
         .cap(

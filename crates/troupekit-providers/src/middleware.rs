@@ -502,7 +502,9 @@ impl Model for MeteredModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(

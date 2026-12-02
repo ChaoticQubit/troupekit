@@ -34,7 +34,9 @@ impl Add for Usage {
             cache_read_tokens: self.cache_read_tokens.saturating_add(o.cache_read_tokens),
             cache_write_tokens: self.cache_write_tokens.saturating_add(o.cache_write_tokens),
             local_cache_hits: self.local_cache_hits.saturating_add(o.local_cache_hits),
-            cache_write_1h_tokens: self.cache_write_1h_tokens.saturating_add(o.cache_write_1h_tokens),
+            cache_write_1h_tokens: self
+                .cache_write_1h_tokens
+                .saturating_add(o.cache_write_1h_tokens),
         }
     }
 }
@@ -138,32 +140,87 @@ mod tests {
         };
         let sum = a + a;
         assert_eq!(
-            (sum.cache_read_tokens, sum.cache_write_tokens, sum.local_cache_hits),
+            (
+                sum.cache_read_tokens,
+                sum.cache_write_tokens,
+                sum.local_cache_hits
+            ),
             (4, 6, 2)
         );
     }
 
     #[test]
     fn usage_sums_saturate() {
-        let top = Usage { input_tokens: u64::MAX, output_tokens: 1, cost_usd_micros: u64::MAX, ..Default::default() };
-        let one = Usage { input_tokens: 1, output_tokens: 1, cost_usd_micros: 1, ..Default::default() };
-        let sum = Usage { input_tokens: u64::MAX, output_tokens: 2, cost_usd_micros: u64::MAX, ..Default::default() };
+        let top = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 1,
+            cost_usd_micros: u64::MAX,
+            ..Default::default()
+        };
+        let one = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd_micros: 1,
+            ..Default::default()
+        };
+        let sum = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 2,
+            cost_usd_micros: u64::MAX,
+            ..Default::default()
+        };
         assert_eq!(top + one, sum);
     }
 
     #[test]
     fn usage_adds() {
-        let mut u = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 30, ..Default::default() };
-        u += Usage { input_tokens: 1, output_tokens: 2, cost_usd_micros: 3, ..Default::default() };
-        assert_eq!(u, Usage { input_tokens: 11, output_tokens: 7, cost_usd_micros: 33, ..Default::default() });
+        let mut u = Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros: 30,
+            ..Default::default()
+        };
+        u += Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cost_usd_micros: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: 11,
+                output_tokens: 7,
+                cost_usd_micros: 33,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
     fn usage_add_saturates_instead_of_wrapping() {
-        let max = Usage { input_tokens: u64::MAX, output_tokens: u64::MAX - 1, cost_usd_micros: u64::MAX, ..Default::default() };
-        let one = Usage { input_tokens: 1, output_tokens: 5, cost_usd_micros: 1, ..Default::default() };
+        let max = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX - 1,
+            cost_usd_micros: u64::MAX,
+            ..Default::default()
+        };
+        let one = Usage {
+            input_tokens: 1,
+            output_tokens: 5,
+            cost_usd_micros: 1,
+            ..Default::default()
+        };
         let sum = max + one;
-        assert_eq!(sum, Usage { input_tokens: u64::MAX, output_tokens: u64::MAX, cost_usd_micros: u64::MAX, ..Default::default() });
+        assert_eq!(
+            sum,
+            Usage {
+                input_tokens: u64::MAX,
+                output_tokens: u64::MAX,
+                cost_usd_micros: u64::MAX,
+                ..Default::default()
+            }
+        );
         let mut total = one;
         total += max;
         assert_eq!(total, sum);
@@ -173,21 +230,50 @@ mod tests {
     #[test]
     fn event_json_is_tagged() {
         let id = RunId::new();
-        let e = Event { run_id: id, seq: 3, at_ms: 9, body: EventBody::RunPaused { reason: PauseReason::Approval { node: "approve_plan".into() } } };
+        let e = Event {
+            run_id: id,
+            seq: 3,
+            at_ms: 9,
+            body: EventBody::RunPaused {
+                reason: PauseReason::Approval {
+                    node: "approve_plan".into(),
+                },
+            },
+        };
         let v = serde_json::to_value(&e).unwrap();
-        assert_eq!(v["body"], json!({"type":"run_paused","reason":{"kind":"approval","node":"approve_plan"}}));
+        assert_eq!(
+            v["body"],
+            json!({"type":"run_paused","reason":{"kind":"approval","node":"approve_plan"}})
+        );
         let back: Event = serde_json::from_value(v).unwrap();
         assert_eq!(back, e);
     }
 
     #[test]
     fn step_started_persona_is_optional() {
-        let old: EventBody = serde_json::from_value(json!({"type":"step_started","step":"plan/call_model"})).unwrap();
-        assert_eq!(old, EventBody::StepStarted { step: "plan/call_model".into(), persona: None });
-        assert_eq!(serde_json::to_value(&old).unwrap(), json!({"type":"step_started","step":"plan/call_model"}));
-        let new = EventBody::StepStarted { step: "plan/call_model".into(), persona: Some("goal-planner".into()) };
+        let old: EventBody =
+            serde_json::from_value(json!({"type":"step_started","step":"plan/call_model"}))
+                .unwrap();
+        assert_eq!(
+            old,
+            EventBody::StepStarted {
+                step: "plan/call_model".into(),
+                persona: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"type":"step_started","step":"plan/call_model"})
+        );
+        let new = EventBody::StepStarted {
+            step: "plan/call_model".into(),
+            persona: Some("goal-planner".into()),
+        };
         let v = serde_json::to_value(&new).unwrap();
-        assert_eq!(v, json!({"type":"step_started","step":"plan/call_model","persona":"goal-planner"}));
+        assert_eq!(
+            v,
+            json!({"type":"step_started","step":"plan/call_model","persona":"goal-planner"})
+        );
         assert_eq!(serde_json::from_value::<EventBody>(v).unwrap(), new);
     }
 }

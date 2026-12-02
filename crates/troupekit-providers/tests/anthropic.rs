@@ -198,7 +198,10 @@ fn request_marks_tools_system_and_history_only_when_the_vendor_cache_is_on() {
             );
         } else {
             assert!(body.get("cache_control").is_none(), "{mode:?}");
-            assert!(tools.iter().all(|t| t.get("cache_control").is_none()), "{mode:?}");
+            assert!(
+                tools.iter().all(|t| t.get("cache_control").is_none()),
+                "{mode:?}"
+            );
             assert_eq!(body["system"], json!("You plan workouts."), "{mode:?}");
         }
     }
@@ -208,8 +211,18 @@ fn request_marks_tools_system_and_history_only_when_the_vendor_cache_is_on() {
 fn the_same_request_encodes_to_the_same_bytes() {
     let req = rich_request();
     let one = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req, false).unwrap();
-    let two = encode(Protocol::Anthropic, &anthropic_quirks(), "m", &req.clone(), false).unwrap();
-    assert_eq!(serde_json::to_vec(&one).unwrap(), serde_json::to_vec(&two).unwrap());
+    let two = encode(
+        Protocol::Anthropic,
+        &anthropic_quirks(),
+        "m",
+        &req.clone(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&one).unwrap(),
+        serde_json::to_vec(&two).unwrap()
+    );
 }
 
 fn hosted_request() -> CompletionRequest {
@@ -422,7 +435,10 @@ fn a_stream_keeps_the_ttl_split_of_message_start() {
     deltas.extend(decoder.event(&delta).unwrap());
     let reply = fold_all(&deltas);
     assert_eq!(reply.usage.cache_write_tokens, 100);
-    assert_eq!(reply.usage.cache_write_1h_tokens, 0, "a 5-minute write stays 5-minute");
+    assert_eq!(
+        reply.usage.cache_write_1h_tokens, 0,
+        "a 5-minute write stays 5-minute"
+    );
 }
 
 #[test]

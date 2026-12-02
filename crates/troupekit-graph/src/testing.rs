@@ -375,10 +375,17 @@ mod tests {
         let gates = GatedTool::new();
         let a = gates.tool("a", |_| ToolOutput::text("A"));
         let ctx = ToolContext::default();
-        assert!(a.call(json!({}), &ctx).now_or_never().is_none(), "the gate is closed");
+        assert!(
+            a.call(json!({}), &ctx).now_or_never().is_none(),
+            "the gate is closed"
+        );
         assert_eq!(gates.in_flight("a"), 0, "a dropped call is not in flight");
         assert!(gates.finished().is_empty(), "a dropped call never finished");
-        assert_eq!(gates.calls("a").len(), 1, "the cancelled attempt is still a call");
+        assert_eq!(
+            gates.calls("a").len(),
+            1,
+            "the cancelled attempt is still a call"
+        );
         gates.open("a");
         assert_eq!(a.call(json!({}), &ctx).await.unwrap().content, "A");
         assert_eq!(gates.max_in_flight(), 1, "the two calls never overlapped");

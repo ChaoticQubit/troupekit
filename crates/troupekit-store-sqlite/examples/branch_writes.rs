@@ -23,7 +23,10 @@ pub struct Measured {
 /// the `drop_branch_writes` a host runs after it, timed together.
 /// Input: 1 to 1 000 000 steps and the level. Output: the sorted timings.
 pub async fn measure(writes: usize, durability: Durability) -> Measured {
-    assert!((1..=WRITES_MAX).contains(&writes), "writes must be 1 to {WRITES_MAX}");
+    assert!(
+        (1..=WRITES_MAX).contains(&writes),
+        "writes must be 1 to {WRITES_MAX}"
+    );
     let dir = tempfile::tempdir().expect("temp dir");
     let store = SqliteStore::builder(dir.path().join("branch_writes.db"))
         .durability(durability)
@@ -32,7 +35,14 @@ pub async fn measure(writes: usize, durability: Durability) -> Measured {
         .expect("open");
     let state = Value::String("x".repeat(STATE_BYTES - 2));
     let run = RunId::new();
-    store.save(Checkpoint { run_id: run, step: 0, state: state.clone() }).await.expect("save step 0");
+    store
+        .save(Checkpoint {
+            run_id: run,
+            step: 0,
+            state: state.clone(),
+        })
+        .await
+        .expect("save step 0");
     let mut measured = Measured {
         branch_writes: Vec::with_capacity(writes),
         checkpoint_saves: Vec::with_capacity(writes),
@@ -40,11 +50,24 @@ pub async fn measure(writes: usize, durability: Durability) -> Measured {
     for step in 1..=writes as u64 {
         let write = BranchWrite::new(0, "work", json!({ "out": state }));
         let start = Instant::now();
-        assert!(store.save_branch(run, step, write).await.expect("save_branch"));
+        assert!(store
+            .save_branch(run, step, write)
+            .await
+            .expect("save_branch"));
         measured.branch_writes.push(start.elapsed());
         let start = Instant::now();
-        store.save(Checkpoint { run_id: run, step, state: state.clone() }).await.expect("save");
-        assert_eq!(store.drop_branch_writes(run, step + 1).await.expect("drop"), 1);
+        store
+            .save(Checkpoint {
+                run_id: run,
+                step,
+                state: state.clone(),
+            })
+            .await
+            .expect("save");
+        assert_eq!(
+            store.drop_branch_writes(run, step + 1).await.expect("drop"),
+            1
+        );
         measured.checkpoint_saves.push(start.elapsed());
     }
     measured.branch_writes.sort();
@@ -59,8 +82,14 @@ pub async fn measure(writes: usize, durability: Durability) -> Measured {
 /// the middle step and links it. Input: 1 to 1 000 000 steps and forks.
 /// Output: the sorted timings, one per fork.
 pub async fn measure_forks(steps: u64, forks: usize, durability: Durability) -> Vec<Duration> {
-    assert!((1..=WRITES_MAX as u64).contains(&steps), "steps must be 1 to {WRITES_MAX}");
-    assert!((1..=WRITES_MAX).contains(&forks), "forks must be 1 to {WRITES_MAX}");
+    assert!(
+        (1..=WRITES_MAX as u64).contains(&steps),
+        "steps must be 1 to {WRITES_MAX}"
+    );
+    assert!(
+        (1..=WRITES_MAX).contains(&forks),
+        "forks must be 1 to {WRITES_MAX}"
+    );
     let dir = tempfile::tempdir().expect("temp dir");
     let store = SqliteStore::builder(dir.path().join("forks.db"))
         .durability(durability)
@@ -70,17 +99,37 @@ pub async fn measure_forks(steps: u64, forks: usize, durability: Durability) -> 
     let state = Value::String("x".repeat(STATE_BYTES - 2));
     let parent = RunId::new();
     for step in 0..=steps {
-        store.save(Checkpoint { run_id: parent, step, state: state.clone() }).await.expect("save");
+        store
+            .save(Checkpoint {
+                run_id: parent,
+                step,
+                state: state.clone(),
+            })
+            .await
+            .expect("save");
     }
     let at = steps / 2;
     let mut times = Vec::with_capacity(forks);
     for _ in 0..forks {
         let start = Instant::now();
         let history = store.history(parent).await.expect("history");
-        let source = history.iter().find(|cp| cp.step == at).expect("the middle step is kept");
+        let source = history
+            .iter()
+            .find(|cp| cp.step == at)
+            .expect("the middle step is kept");
         let child = RunId::new();
-        store.save(Checkpoint { run_id: child, step: 0, state: source.state.clone() }).await.expect("save child");
-        assert!(store.link_fork(ForkLink::new(child, parent, at)).await.expect("link"));
+        store
+            .save(Checkpoint {
+                run_id: child,
+                step: 0,
+                state: source.state.clone(),
+            })
+            .await
+            .expect("save child");
+        assert!(store
+            .link_fork(ForkLink::new(child, parent, at))
+            .await
+            .expect("link"));
         times.push(start.elapsed());
         assert_eq!(history.len() as u64, steps + 1, "every parent step is kept");
     }
@@ -92,7 +141,10 @@ pub async fn measure_forks(steps: u64, forks: usize, durability: Durability) -> 
 /// Returns the `pct` percentile of the sorted, non-empty `times`.
 /// Input: 0 to 100. Output: the entry at that rank, rounded down.
 pub fn percentile(times: &[Duration], pct: usize) -> Duration {
-    assert!(!times.is_empty() && pct <= 100, "percentile of an empty list or above 100");
+    assert!(
+        !times.is_empty() && pct <= 100,
+        "percentile of an empty list or above 100"
+    );
     times[(times.len() - 1) * pct / 100]
 }
 
@@ -106,7 +158,10 @@ async fn main() {
         .nth(1)
         .map(|arg| arg.parse::<usize>().expect("the step count is a number"))
         .unwrap_or(WRITES_DEFAULT);
-    println!("sqlite {} steps {writes} state {STATE_BYTES} bytes", rusqlite::version());
+    println!(
+        "sqlite {} steps {writes} state {STATE_BYTES} bytes",
+        rusqlite::version()
+    );
     for (label, durability) in [("full", Durability::Full), ("normal", Durability::Normal)] {
         let m = measure(writes, durability).await;
         println!(

@@ -396,8 +396,16 @@ CREATE INDEX usage_op_at ON usage_op (at_ms);
         let conn = Connection::open(&path).unwrap();
         assert_eq!(read_header(&conn).unwrap().user_version, 7);
         let names = tables(&conn);
-        for table in ["usage_op", "interaction", "tool_interaction", "response_cache"] {
-            assert!(names.iter().any(|n| n == table), "{table} missing: {names:?}");
+        for table in [
+            "usage_op",
+            "interaction",
+            "tool_interaction",
+            "response_cache",
+        ] {
+            assert!(
+                names.iter().any(|n| n == table),
+                "{table} missing: {names:?}"
+            );
         }
     }
 

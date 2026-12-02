@@ -385,7 +385,9 @@ impl BuiltAgent {
     /// with no user or scope key, so answers may be shared across users.
     /// Output: one line per warning, empty when there is none.
     pub fn warnings(&self) -> Vec<String> {
-        shared_cache_warning(&self.inner.persona, &self.inner.limits).into_iter().collect()
+        shared_cache_warning(&self.inner.persona, &self.inner.limits)
+            .into_iter()
+            .collect()
     }
 
     /// Returns the laws checked at `build`.
@@ -500,7 +502,11 @@ impl BuiltAgent {
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
         self.settle_exhausted(run, store).await?;
-        let settled = if run.owes() { None } else { Some(run.state().clone()) };
+        let settled = if run.owes() {
+            None
+        } else {
+            Some(run.state().clone())
+        };
         match settled {
             Some(RunState::Done { output }) => return Ok(self.outcome(run, output)),
             Some(RunState::Failed { error }) => {

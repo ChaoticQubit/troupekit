@@ -233,12 +233,19 @@ impl HttpEmbedder {
             .await
             .map_err(|e| self.fail(format!("transport: {:?}", e.kind)))?;
         let paid = (200..300).contains(&reply.status);
-        let charged = |error: ContextError| EmbedFailure { error, usage: self.batch_usage(&Value::Null, batch) };
+        let charged = |error: ContextError| EmbedFailure {
+            error,
+            usage: self.batch_usage(&Value::Null, batch),
+        };
         let body = read_body(reply.body.as_mut(), self.reply_limit(batch.len()))
             .await
             .map_err(|e| {
                 let error = self.fail(e.message);
-                if paid { charged(error) } else { error.into() }
+                if paid {
+                    charged(error)
+                } else {
+                    error.into()
+                }
             })?;
         if !paid {
             let text: String = self
@@ -248,7 +255,8 @@ impl HttpEmbedder {
                 .collect();
             return Err(self.fail(format!("HTTP {}: {text}", reply.status)).into());
         }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| charged(self.fail("reply is not JSON")))?;
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|_| charged(self.fail("reply is not JSON")))?;
         let usage = self.batch_usage(&value, batch);
         let vectors = self
             .decode(&value, batch.len())
@@ -284,10 +292,13 @@ impl Embedder for HttpEmbedder {
         }
         let mut out = Embedded::default();
         for batch in texts.chunks(self.max_batch) {
-            let one = self.embed_batch(batch).await.map_err(|failure| EmbedFailure {
-                error: failure.error,
-                usage: out.usage + failure.usage,
-            })?;
+            let one = self
+                .embed_batch(batch)
+                .await
+                .map_err(|failure| EmbedFailure {
+                    error: failure.error,
+                    usage: out.usage + failure.usage,
+                })?;
             out.vectors.extend(one.vectors);
             out.usage += one.usage;
         }

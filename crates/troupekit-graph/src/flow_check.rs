@@ -16,11 +16,17 @@ fn check_header(wf: &Workflow) {
 }
 
 fn check_walk(walked: usize, limit: usize) {
-    assert!(walked <= limit, "choice-free cycles are rejected, so every walk ends");
+    assert!(
+        walked <= limit,
+        "choice-free cycles are rejected, so every walk ends"
+    );
 }
 
 fn check_join_inputs(inputs: usize, in_degree: usize) {
-    assert_eq!(inputs, in_degree, "join inputs count every edge, goto edges included");
+    assert_eq!(
+        inputs, in_degree,
+        "join inputs count every edge, goto edges included"
+    );
 }
 const DEFAULT_MAX_ITEMS: u32 = 256;
 const MAX_ITEMS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
@@ -197,15 +203,10 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         edges: outline_edges(&specs, raw.edges),
     };
     let kinds = specs.into_iter().map(|s| (s.id, s.kind)).collect();
-    Ok(Flow::from_parts(
-        workflow,
-        kinds,
-        reducers,
-        untracked,
-        budget_split,
-        nested,
+    Ok(
+        Flow::from_parts(workflow, kinds, reducers, untracked, budget_split, nested)
+            .with_max_gotos(max_gotos),
     )
-    .with_max_gotos(max_gotos))
 }
 
 /// Checks the parts of a stored flow again, as a checkpoint or a parent
@@ -223,24 +224,40 @@ pub(crate) fn recheck(
     if workflow.nodes.is_empty() || workflow.nodes.len() > 256 {
         return Err("a flow has 1 to 256 nodes".into());
     }
-    if kinds.len() != workflow.nodes.len() || workflow.nodes.iter().any(|n| !kinds.contains_key(&n.id)) {
+    if kinds.len() != workflow.nodes.len()
+        || workflow.nodes.iter().any(|n| !kinds.contains_key(&n.id))
+    {
         return Err("a flow has exactly one kind per outline node".into());
     }
     for (id, kind) in kinds {
-        if let FlowKind::Map { max_items, concurrency, .. } = kind {
+        if let FlowKind::Map {
+            max_items,
+            concurrency,
+            ..
+        } = kind
+        {
             let items = MAX_ITEMS_RANGE.contains(&i64::from(*max_items));
             if !items || !CONCURRENCY_RANGE.contains(&i64::from(*concurrency)) {
-                return Err(format!("map node `{id}` has max_items or concurrency out of range"));
+                return Err(format!(
+                    "map node `{id}` has max_items or concurrency out of range"
+                ));
             }
         }
     }
-    if let Some(k) = reducers.keys().chain(untracked).find(|k| !workflow.state.contains_key(*k)) {
+    if let Some(k) = reducers
+        .keys()
+        .chain(untracked)
+        .find(|k| !workflow.state.contains_key(*k))
+    {
         return Err(format!("`{k}` is not declared in [state]"));
     }
     let v1 = !nested
         && reducers.is_empty()
         && untracked.is_empty()
-        && workflow.nodes.iter().all(|n| kinds.get(&n.id) == Some(&FlowKind::from_v1(&n.kind)));
+        && workflow
+            .nodes
+            .iter()
+            .all(|n| kinds.get(&n.id) == Some(&FlowKind::from_v1(&n.kind)));
     if v1 && workflow.check_graph().is_ok() {
         return Ok(());
     }
@@ -254,8 +271,14 @@ pub(crate) fn recheck(
             writes: n.writes.clone(),
         })
         .collect();
-    let is_goto = |id: &str| matches!(kinds.get(id), Some(FlowKind::Agent { goto, .. }) if !goto.is_empty());
-    let edges: Vec<Edge> = workflow.edges.iter().filter(|e| !is_goto(&e.from)).cloned().collect();
+    let is_goto =
+        |id: &str| matches!(kinds.get(id), Some(FlowKind::Agent { goto, .. }) if !goto.is_empty());
+    let edges: Vec<Edge> = workflow
+        .edges
+        .iter()
+        .filter(|e| !is_goto(&e.from))
+        .cloned()
+        .collect();
     let graph = Graph::new(&specs, &edges, &workflow.start);
     let seen = graph
         .check(&workflow.state, reducers)
@@ -359,7 +382,10 @@ fn reply_fields(
     let given = fields.is_some();
     let (fields, sets) = (fields.unwrap_or_default(), sets.unwrap_or_default());
     let routed = ["next", "reason"];
-    if let Some(f) = routed.iter().find(|f| !goto.is_empty() && fields.contains_key(**f)) {
+    if let Some(f) = routed
+        .iter()
+        .find(|f| !goto.is_empty() && fields.contains_key(**f))
+    {
         return Err(e("fields", format!("`{f}` is set by goto")));
     }
     if given {
@@ -368,7 +394,10 @@ fn reply_fields(
             .map(|(k, v)| (k.clone(), toml::Value::String(v.clone())))
             .collect();
         if !goto.is_empty() {
-            table.insert("next".into(), toml::Value::String(format!("enum({})", goto.join(", "))));
+            table.insert(
+                "next".into(),
+                toml::Value::String(format!("enum({})", goto.join(", "))),
+            );
             table.insert("reason".into(), toml::Value::String("string".into()));
         }
         troupekit_agent::compile_output(&table).map_err(|m| e("fields", m))?;
@@ -880,8 +909,12 @@ impl<'a> Graph<'a> {
             if self.spec(&e.to).is_none() {
                 return Err((field("to"), format!("unknown node `{}`", e.to)));
             }
-            let to_join = matches!(self.spec(&e.to).map(|s| &s.kind), Some(FlowKind::Join { .. }));
-            let shared_label = matches!(from.kind, FlowKind::Switch { .. }) && e.when.is_some() && !to_join;
+            let to_join = matches!(
+                self.spec(&e.to).map(|s| &s.kind),
+                Some(FlowKind::Join { .. })
+            );
+            let shared_label =
+                matches!(from.kind, FlowKind::Switch { .. }) && e.when.is_some() && !to_join;
             if !seen.insert((e.from.as_str(), e.to.as_str())) && !shared_label {
                 return Err((
                     format!("edges[{i}]"),
@@ -1004,7 +1037,13 @@ impl<'a> Graph<'a> {
                         return Err(nf(&s.id, "body", format!("`{body}` has goto targets")));
                     }
                     if matches!(&b.kind, FlowKind::Agent { sets, .. } if !sets.is_empty()) {
-                        return Err(nf(&s.id, "body", format!("`{body}` sets state keys; a map body writes only its item result")));
+                        return Err(nf(
+                            &s.id,
+                            "body",
+                            format!(
+                                "`{body}` sets state keys; a map body writes only its item result"
+                            ),
+                        ));
                     }
                     if !b.reads.contains(item) {
                         return Err(nf(

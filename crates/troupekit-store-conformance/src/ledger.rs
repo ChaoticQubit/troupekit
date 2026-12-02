@@ -74,7 +74,9 @@ pub(crate) fn cases() -> Vec<Case> {
 async fn hold_both(l: &dyn UsageLedger, goal: &str, user: &str) -> Result<u64, String> {
     match ok(l.hold(&[(goal, 1_000), (user, 1_000)], 100).await, "hold")? {
         Hold::Held(id) => Ok(id),
-        other => Err(format!("the factory declares Holds but hold returned {other:?}")),
+        other => Err(format!(
+            "the factory declares Holds but hold returned {other:?}"
+        )),
     }
 }
 
@@ -99,17 +101,32 @@ fn live_hold(opened: &dyn Opened) -> CaseFuture<'_> {
         let b = ledger(opened).await?;
         let id = hold_both(a.as_ref(), "goal:3", "user:3").await?;
         ok(a.record_held("goal:3", spend(40), id).await, "record_held")?;
-        ensure!(total(b.as_ref(), "goal:3").await? == 40, "the record did not count");
-        ensure!(ok(b.held("goal:3").await, "held")? == 0, "the record did not end the key's hold");
-        ensure!(ok(b.held("user:3").await, "held")? == 100, "the other key lost its hold");
+        ensure!(
+            total(b.as_ref(), "goal:3").await? == 40,
+            "the record did not count"
+        );
+        ensure!(
+            ok(b.held("goal:3").await, "held")? == 0,
+            "the record did not end the key's hold"
+        );
+        ensure!(
+            ok(b.held("user:3").await, "held")? == 100,
+            "the other key lost its hold"
+        );
         ok(b.record_held("goal:3", spend(40), id).await, "record_held")?;
         ensure!(
             total(a.as_ref(), "goal:3").await? == 40,
             "a record repeated after a cancelled settle counted twice"
         );
         ok(b.record_held("user:3", spend(40), id).await, "record_held")?;
-        ensure!(total(a.as_ref(), "user:3").await? == 40, "user:3 does not total 40");
-        ok(a.record_held("goal:3", spend(40), id + 1_000).await, "record_held")?;
+        ensure!(
+            total(a.as_ref(), "user:3").await? == 40,
+            "user:3 does not total 40"
+        );
+        ok(
+            a.record_held("goal:3", spend(40), id + 1_000).await,
+            "record_held",
+        )?;
         ensure!(
             total(b.as_ref(), "goal:3").await? == 80,
             "a hold the ledger never knew dropped a cost"
@@ -124,7 +141,10 @@ fn released_hold(opened: &dyn Opened) -> CaseFuture<'_> {
         let id = hold_both(l.as_ref(), "goal:6", "user:6").await?;
         ok(l.record_held("goal:6", spend(40), id).await, "record_held")?;
         ok(l.release(id).await, "release")?;
-        ensure!(ok(l.held("user:6").await, "held")? == 0, "a released hold still holds");
+        ensure!(
+            ok(l.held("user:6").await, "held")? == 0,
+            "a released hold still holds"
+        );
         admit_other(l.as_ref(), "other:6").await?;
         ok(l.record_held("goal:6", spend(40), id).await, "record_held")?;
         ensure!(
@@ -137,7 +157,10 @@ fn released_hold(opened: &dyn Opened) -> CaseFuture<'_> {
             "a key the released hold still names dropped its cost"
         );
         ok(l.record_held("user:6", spend(40), id).await, "record_held")?;
-        ensure!(total(l.as_ref(), "user:6").await? == 40, "user:6 counted twice");
+        ensure!(
+            total(l.as_ref(), "user:6").await? == 40,
+            "user:6 counted twice"
+        );
         Ok(())
     })
 }
@@ -148,7 +171,10 @@ fn expired_hold(opened: &dyn Opened) -> CaseFuture<'_> {
         let id = hold_both(l.as_ref(), "goal:5", "user:5").await?;
         ok(l.record_held("goal:5", spend(40), id).await, "record_held")?;
         opened.advance(HOLD_MS + 1);
-        ensure!(ok(l.held("user:5").await, "held")? == 0, "an expired hold still holds");
+        ensure!(
+            ok(l.held("user:5").await, "held")? == 0,
+            "an expired hold still holds"
+        );
         admit_other(l.as_ref(), "other:5").await?;
         ok(l.record_held("goal:5", spend(40), id).await, "record_held")?;
         ensure!(

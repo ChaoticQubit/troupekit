@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use troupekit_agent::Limits;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, ForkLink};
 use troupekit_graph::testing::FnTool;
-use troupekit_agent::Limits;
 use troupekit_graph::GraphStatus;
 use troupekit_host::{HostError, JobQueue, JobState, Processed, Runner, TickOptions};
 use troupekit_tools::{ToolOutput, ToolRegistry};
@@ -72,11 +72,17 @@ type Keys = Arc<Mutex<Vec<String>>>;
 /// Registers `seed`, `fast` (answers `A` at once) and `slow` (answers `B`,
 /// first waiting on the notify `gate` returns, if any). `fast` and `slow`
 /// log each call's idempotency key. Returns the registry and both logs.
-fn fork_tools(gate: impl Fn() -> Option<Arc<Notify>> + Send + Sync + 'static) -> (ToolRegistry, Keys, Keys) {
+fn fork_tools(
+    gate: impl Fn() -> Option<Arc<Notify>> + Send + Sync + 'static,
+) -> (ToolRegistry, Keys, Keys) {
     let (fast, slow) = (Keys::default(), Keys::default());
     let gate = Arc::new(gate);
     let mut tools = ToolRegistry::new();
-    tools.register(FnTool::new("seed", |_, _| async { Ok(ToolOutput::text("go")) })).unwrap();
+    tools
+        .register(FnTool::new("seed", |_, _| async {
+            Ok(ToolOutput::text("go"))
+        }))
+        .unwrap();
     let log = fast.clone();
     tools
         .register(FnTool::new("fast", move |_, ctx| {
@@ -105,7 +111,9 @@ fn fork_tools(gate: impl Fn() -> Option<Arc<Notify>> + Send + Sync + 'static) ->
 
 /// Returns a gate that holds the first `slow` call on `notify` and lets
 /// every later call through.
-fn first_call_waits_on(notify: Arc<Notify>) -> impl Fn() -> Option<Arc<Notify>> + Send + Sync + 'static {
+fn first_call_waits_on(
+    notify: Arc<Notify>,
+) -> impl Fn() -> Option<Arc<Notify>> + Send + Sync + 'static {
     let first = AtomicBool::new(true);
     move || first.swap(false, Ordering::SeqCst).then(|| notify.clone())
 }
@@ -158,14 +166,26 @@ async fn process_writes_each_finished_branch() {
     assert_eq!(slow.lock().unwrap().len(), 1);
     let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
     release.notify_one();
-    let report = tokio::time::timeout(WAIT, worker).await.unwrap().unwrap().unwrap();
+    let report = tokio::time::timeout(WAIT, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(s.queue.job(id), Some(JobState::Done));
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert!(s.checkpoints.branch_writes(id, held + 1).await.unwrap().is_empty());
-    assert_eq!((fast.lock().unwrap().len(), slow.lock().unwrap().len()), (1, 1));
+    assert!(s
+        .checkpoints
+        .branch_writes(id, held + 1)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        (fast.lock().unwrap().len(), slow.lock().unwrap().len()),
+        (1, 1)
+    );
 }
 
 #[tokio::test]
@@ -174,13 +194,20 @@ async fn process_after_crash_applies_pending_writes() {
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
     let crashed = s.runner().with_lease_ms(1_000);
-    let hung = tokio::time::timeout(Duration::from_millis(200), crashed.tick(TickOptions::default())).await;
+    let hung = tokio::time::timeout(
+        Duration::from_millis(200),
+        crashed.tick(TickOptions::default()),
+    )
+    .await;
     assert!(hung.is_err(), "the fan-out step hangs in the slow tool");
     drop(crashed);
     let writes = wait_for_write(&s, id, "left").await;
     assert_eq!(writes.len(), 1, "{writes:?}");
     let fresh = s.runner();
-    assert_eq!(fresh.tick(TickOptions::default()).await.unwrap().processed, 0);
+    assert_eq!(
+        fresh.tick(TickOptions::default()).await.unwrap().processed,
+        0
+    );
     s.clock.advance(1_000);
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -188,7 +215,11 @@ async fn process_after_crash_applies_pending_writes() {
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert_eq!(fast.lock().unwrap().len(), 1, "the finished branch never runs again");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        1,
+        "the finished branch never runs again"
+    );
     let slow = slow.lock().unwrap().clone();
     assert_eq!(slow.len(), 2);
     assert_eq!(slow[0], slow[1], "the re-run keeps its idempotency key");
@@ -200,7 +231,11 @@ async fn budget_raise_after_crash_keeps_the_finished_branch() {
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
     let crashed = s.runner().with_lease_ms(1_000);
-    let hung = tokio::time::timeout(Duration::from_millis(200), crashed.tick(TickOptions::default())).await;
+    let hung = tokio::time::timeout(
+        Duration::from_millis(200),
+        crashed.tick(TickOptions::default()),
+    )
+    .await;
     assert!(hung.is_err(), "the fan-out step hangs in the slow tool");
     drop(crashed);
     let writes = wait_for_write(&s, id, "left").await;
@@ -209,18 +244,36 @@ async fn budget_raise_after_crash_keeps_the_finished_branch() {
     let fresh = s.runner();
     s.clock.advance(1_000);
     fresh.raise_budget(id, Limits::default()).await.unwrap();
-    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
-    assert_eq!(node_writes(&s, id, held + 1).await, writes, "the bump keeps the carried write");
+    assert_eq!(
+        s.checkpoints.latest(id).await.unwrap().unwrap().step,
+        held + 1
+    );
+    assert_eq!(
+        node_writes(&s, id, held + 1).await,
+        writes,
+        "the bump keeps the carried write"
+    );
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(s.queue.job(id), Some(JobState::Done));
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert_eq!(fast.lock().unwrap().len(), 1, "the finished branch never runs again");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        1,
+        "the finished branch never runs again"
+    );
     assert_eq!(slow.lock().unwrap().len(), 2);
     for step in 0..=done.steps() + 1 {
-        assert!(s.checkpoints.branch_writes(id, step).await.unwrap().is_empty(), "step {step}");
+        assert!(
+            s.checkpoints
+                .branch_writes(id, step)
+                .await
+                .unwrap()
+                .is_empty(),
+            "step {step}"
+        );
     }
 }
 
@@ -230,32 +283,71 @@ async fn state_edit_after_crash_keeps_the_finished_branch() {
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
     let crashed = s.runner().with_lease_ms(1_000);
-    let hung = tokio::time::timeout(Duration::from_millis(200), crashed.tick(TickOptions::default())).await;
+    let hung = tokio::time::timeout(
+        Duration::from_millis(200),
+        crashed.tick(TickOptions::default()),
+    )
+    .await;
     assert!(hung.is_err(), "the fan-out step hangs in the slow tool");
     drop(crashed);
     let writes = wait_for_write(&s, id, "left").await;
     assert_eq!(writes.len(), 1, "{writes:?}");
     let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
     let fresh = s.runner();
-    let busy = fresh.update_state(id, "goal", json!("edited"), None).await.unwrap_err();
+    let busy = fresh
+        .update_state(id, "goal", json!("edited"), None)
+        .await
+        .unwrap_err();
     assert!(matches!(busy, HostError::Busy(r) if r == id), "{busy}");
-    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a busy run is not touched");
-    assert_eq!(node_writes(&s, id, held + 1).await, writes, "the worker's kept write stays");
+    assert_eq!(
+        s.checkpoints.latest(id).await.unwrap().unwrap().step,
+        held,
+        "a busy run is not touched"
+    );
+    assert_eq!(
+        node_writes(&s, id, held + 1).await,
+        writes,
+        "the worker's kept write stays"
+    );
     s.clock.advance(1_000);
-    let refused = fresh.update_state(id, "a", json!("edited"), None).await.unwrap_err();
+    let refused = fresh
+        .update_state(id, "a", json!("edited"), None)
+        .await
+        .unwrap_err();
     assert!(matches!(refused, HostError::Graph(_)), "{refused}");
-    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a refused edit saves nothing");
-    assert!(matches!(s.queue.job(id), Some(JobState::Pending { .. })), "a refused edit leaves the job due");
-    fresh.update_state(id, "goal", json!("edited"), None).await.unwrap();
-    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
-    assert_eq!(node_writes(&s, id, held + 1).await, writes, "the bump keeps the carried write");
+    assert_eq!(
+        s.checkpoints.latest(id).await.unwrap().unwrap().step,
+        held,
+        "a refused edit saves nothing"
+    );
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "a refused edit leaves the job due"
+    );
+    fresh
+        .update_state(id, "goal", json!("edited"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.checkpoints.latest(id).await.unwrap().unwrap().step,
+        held + 1
+    );
+    assert_eq!(
+        node_writes(&s, id, held + 1).await,
+        writes,
+        "the bump keeps the carried write"
+    );
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
     assert_eq!(done.state()["goal"], json!("edited"));
-    assert_eq!(fast.lock().unwrap().len(), 1, "the finished branch never runs again");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        1,
+        "the finished branch never runs again"
+    );
     assert_eq!(slow.lock().unwrap().len(), 2);
 }
 
@@ -265,7 +357,11 @@ async fn drop_kept_reruns_the_finished_branch_and_finishes() {
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
     let crashed = s.runner().with_lease_ms(1_000);
-    let hung = tokio::time::timeout(Duration::from_millis(200), crashed.tick(TickOptions::default())).await;
+    let hung = tokio::time::timeout(
+        Duration::from_millis(200),
+        crashed.tick(TickOptions::default()),
+    )
+    .await;
     assert!(hung.is_err(), "the fan-out step hangs in the slow tool");
     drop(crashed);
     wait_for_write(&s, id, "left").await;
@@ -275,19 +371,39 @@ async fn drop_kept_reruns_the_finished_branch_and_finishes() {
         matches!(fresh.drop_kept(id).await, Err(HostError::Busy(r)) if r == id),
         "the crashed worker's lease still holds the run"
     );
-    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held, "a busy run is not touched");
+    assert_eq!(
+        s.checkpoints.latest(id).await.unwrap().unwrap().step,
+        held,
+        "a busy run is not touched"
+    );
     s.clock.advance(1_000);
     assert_eq!(fresh.drop_kept(id).await.unwrap(), vec!["left".to_string()]);
-    assert_eq!(s.checkpoints.latest(id).await.unwrap().unwrap().step, held + 1);
-    assert!(node_writes(&s, id, held + 1).await.is_empty(), "the dropped write is gone");
+    assert_eq!(
+        s.checkpoints.latest(id).await.unwrap().unwrap().step,
+        held + 1
+    );
+    assert!(
+        node_writes(&s, id, held + 1).await.is_empty(),
+        "the dropped write is gone"
+    );
     let report = fresh.tick(TickOptions::default()).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert_eq!(fast.lock().unwrap().len(), 2, "the dropped branch ran again");
-    assert!(fresh.drop_kept(id).await.unwrap().is_empty(), "a finished run drops nothing");
-    assert!(matches!(fresh.drop_kept(RunId::new()).await, Err(HostError::NoCheckpoint(_))));
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        2,
+        "the dropped branch ran again"
+    );
+    assert!(
+        fresh.drop_kept(id).await.unwrap().is_empty(),
+        "a finished run drops nothing"
+    );
+    assert!(matches!(
+        fresh.drop_kept(RunId::new()).await,
+        Err(HostError::NoCheckpoint(_))
+    ));
 }
 
 #[tokio::test]
@@ -314,12 +430,24 @@ async fn lost_lease_leaves_one_write_per_branch_and_loser_is_lost() {
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert_eq!(fast.lock().unwrap().len(), 1, "the winner applied the stale worker's write");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        1,
+        "the winner applied the stale worker's write"
+    );
     let slow = slow.lock().unwrap().clone();
     assert_eq!(slow.len(), 2);
-    assert_eq!(slow[0], slow[1], "both attempts are the same call of the same step");
+    assert_eq!(
+        slow[0], slow[1],
+        "both attempts are the same call of the same step"
+    );
     for step in 0..=done.steps() + 1 {
-        assert!(s.checkpoints.branch_writes(id, step).await.unwrap().is_empty());
+        assert!(s
+            .checkpoints
+            .branch_writes(id, step)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -336,21 +464,34 @@ async fn fork_enqueues_a_new_run_from_any_step() {
     let child = runner.fork(id, 1).await.unwrap();
     assert_ne!(child, id);
     assert_eq!(s.checkpoints.latest(child).await.unwrap().unwrap().step, 0);
-    assert_eq!(s.checkpoints.forks(id).await.unwrap(), vec![ForkLink::new(child, id, 1)]);
+    assert_eq!(
+        s.checkpoints.forks(id).await.unwrap(),
+        vec![ForkLink::new(child, id, 1)]
+    );
     assert!(matches!(s.queue.job(child), Some(JobState::Pending { .. })));
     runner.tick(TickOptions::default()).await.unwrap();
     assert_eq!(s.queue.job(child), Some(JobState::Done));
     let forked = s.saved(child).await;
     assert_eq!(forked.status(), &GraphStatus::Done);
     assert_eq!(forked.parent(), Some((id, 1)));
-    assert_eq!(s.checkpoints.history(id).await.unwrap(), before, "the original never changes");
+    assert_eq!(
+        s.checkpoints.history(id).await.unwrap(),
+        before,
+        "the original never changes"
+    );
     let keys = keys.lock().unwrap().clone();
     assert_eq!(keys.len(), 2);
-    assert_ne!(keys[0], keys[1], "the fork's tool call has its own idempotency key");
+    assert_ne!(
+        keys[0], keys[1],
+        "the fork's tool call has its own idempotency key"
+    );
     let missing = runner.fork(id, 99).await.unwrap_err();
     assert_eq!(missing, HostError::NoCheckpoint(id));
     let unknown = RunId::new();
-    assert_eq!(runner.fork(unknown, 0).await.unwrap_err(), HostError::NoCheckpoint(unknown));
+    assert_eq!(
+        runner.fork(unknown, 0).await.unwrap_err(),
+        HostError::NoCheckpoint(unknown)
+    );
 }
 
 /// Wraps an in-memory store and fails the `save_branch` of nodes `left`
@@ -370,7 +511,12 @@ impl CheckpointStore for FailingBranches {
     async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
         self.0.history(run_id).await
     }
-    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
         if matches!(write.node(), "left" | "right") {
             return Err(self.1.clone());
         }
@@ -450,12 +596,25 @@ async fn branch_write_above_a_cap_fails_the_job_instead_of_looping() {
     let (tools, fast, _slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
-    let too_large = CoreError::TooLarge("branch write is 9 bytes, above max_branch_write_bytes 1".into());
-    let failing = Runner::new(s.queue.clone(), Arc::new(FailingBranches(s.checkpoints.clone(), too_large)), s.io.clone());
+    let too_large =
+        CoreError::TooLarge("branch write is 9 bytes, above max_branch_write_bytes 1".into());
+    let failing = Runner::new(
+        s.queue.clone(),
+        Arc::new(FailingBranches(s.checkpoints.clone(), too_large)),
+        s.io.clone(),
+    );
     let report = failing.tick(TickOptions::default()).await.unwrap();
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-    assert!(report.errors[0].contains("max_branch_write_bytes"), "{:?}", report.errors);
-    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })), "{:?}", s.queue.job(id));
+    assert!(
+        report.errors[0].contains("max_branch_write_bytes"),
+        "{:?}",
+        report.errors
+    );
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
     s.clock.advance(10_000);
     let report = failing.tick(TickOptions::default()).await.unwrap();
     assert_eq!(report.processed, 0, "a failed job is never claimed again");
@@ -469,7 +628,10 @@ async fn a_branch_write_that_keeps_failing_fails_the_job_after_five_paid_tries()
     let id = s.start(FORK, "g").await;
     let failing = Runner::new(
         s.queue.clone(),
-        Arc::new(FailingBranches(s.checkpoints.clone(), CoreError::Store("disk full".into()))),
+        Arc::new(FailingBranches(
+            s.checkpoints.clone(),
+            CoreError::Store("disk full".into()),
+        )),
         s.io.clone(),
     );
     for _ in 0..20 {
@@ -481,7 +643,11 @@ async fn a_branch_write_that_keeps_failing_fails_the_job_after_five_paid_tries()
         "{:?}",
         s.queue.job(id)
     );
-    assert_eq!(fast.lock().unwrap().len(), 5, "each paid try ran the branch once, then the job failed");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        5,
+        "each paid try ran the branch once, then the job failed"
+    );
 }
 
 #[tokio::test]
@@ -489,7 +655,10 @@ async fn the_paid_try_count_holds_across_runners() {
     let (tools, fast, _slow) = fork_tools(|| None);
     let s = stack_on(planner_model(), tools, InMemCheckpoints::with_history());
     let id = s.start(FORK, "g").await;
-    let store = Arc::new(FailingBranches(s.checkpoints.clone(), CoreError::Store("disk full".into())));
+    let store = Arc::new(FailingBranches(
+        s.checkpoints.clone(),
+        CoreError::Store("disk full".into()),
+    ));
     for _ in 0..20 {
         let fresh = Runner::new(s.queue.clone(), store.clone(), s.io.clone());
         fresh.tick(TickOptions::default()).await.unwrap();
@@ -500,7 +669,11 @@ async fn the_paid_try_count_holds_across_runners() {
         "a worker restart does not reset the count: {:?}",
         s.queue.job(id)
     );
-    assert_eq!(fast.lock().unwrap().len(), 5, "five paid tries in all, then the job failed");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        5,
+        "five paid tries in all, then the job failed"
+    );
 }
 
 #[tokio::test]
@@ -510,18 +683,35 @@ async fn branch_write_error_reschedules_without_saving() {
     let id = s.start(FORK, "g").await;
     let failing = Runner::new(
         s.queue.clone(),
-        Arc::new(FailingBranches(s.checkpoints.clone(), CoreError::Store("disk full".into()))),
+        Arc::new(FailingBranches(
+            s.checkpoints.clone(),
+            CoreError::Store("disk full".into()),
+        )),
         s.io.clone(),
     );
     let report = failing.tick(TickOptions::default()).await.unwrap();
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-    assert!(report.errors[0].contains("disk full"), "{:?}", report.errors);
-    assert_eq!(s.queue.job(id), Some(JobState::Pending { due_ms: 1_001_000 }));
+    assert!(
+        report.errors[0].contains("disk full"),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(
+        s.queue.job(id),
+        Some(JobState::Pending { due_ms: 1_001_000 })
+    );
     let saved = s.saved(id).await;
-    assert_ne!(saved.state().get("a"), Some(&json!("A")), "no checkpoint holds the failed step");
+    assert_ne!(
+        saved.state().get("a"),
+        Some(&json!("A")),
+        "no checkpoint holds the failed step"
+    );
     assert_ne!(saved.state().get("b"), Some(&json!("B")));
     let ran = (fast.lock().unwrap().len(), slow.lock().unwrap().len());
-    assert_eq!(ran.0, 1, "the fan-out step ran and its first branch write failed");
+    assert_eq!(
+        ran.0, 1,
+        "the fan-out step ran and its first branch write failed"
+    );
     assert!(ran.1 <= 1, "{ran:?}");
     s.clock.advance(1_000);
     let report = s.runner().tick(TickOptions::default()).await.unwrap();
@@ -529,7 +719,11 @@ async fn branch_write_error_reschedules_without_saving() {
     let done = s.saved(id).await;
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_joined(done.state());
-    assert_eq!(fast.lock().unwrap().len(), ran.0 + 1, "a branch whose write failed runs again");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        ran.0 + 1,
+        "a branch whose write failed runs again"
+    );
 }
 
 const NEST: &str = "name = 'nest'\nstart = 'seed'\n[state]\ngoal = 'string'\na = 'string?'\n[[nodes]]\nid = 'seed'\nkind = 'tool'\ntool = 'seed'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'a'\n[[nodes]]\nid = 'done'\nkind = 'end'\n[[edges]]\nfrom = 'seed'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'done'\n";
@@ -546,7 +740,10 @@ impl troupekit_graph::GraphIo for WithKid {
         self.0.agent()
     }
 
-    async fn persona(&self, name: &str) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
         self.0.persona(name).await
     }
 
@@ -556,7 +753,8 @@ impl troupekit_graph::GraphIo for WithKid {
 
     async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, troupekit_graph::GraphError> {
         assert_eq!(name, "kid");
-        troupekit_graph::Flow::parse("test/kid.toml", self.1).map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
+        troupekit_graph::Flow::parse("test/kid.toml", self.1)
+            .map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
     }
 }
 
@@ -576,7 +774,12 @@ impl CheckpointStore for Recording {
     async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
         self.0.history(run_id).await
     }
-    async fn save_branch(&self, run_id: RunId, step: u64, write: BranchWrite) -> Result<bool, CoreError> {
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
         self.1.lock().unwrap().push((run_id, step));
         self.0.save_branch(run_id, step, write).await
     }
@@ -602,13 +805,19 @@ async fn finished_subflow_leaves_no_branch_writes() {
         .unwrap();
     let id = run.run_id();
     runner.enqueue(&run).await.unwrap();
-    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(s.queue.job(id), Some(JobState::Done));
     assert_eq!(s.saved(id).await.state()["a"], json!("A"));
     assert_eq!(fast.lock().unwrap().len(), 2, "both child steps ran once");
     let written = store.1.lock().unwrap().clone();
-    assert!(written.iter().any(|(run, _)| *run != id), "the child kept its own writes: {written:?}");
+    assert!(
+        written.iter().any(|(run, _)| *run != id),
+        "the child kept its own writes: {written:?}"
+    );
     for (run, step) in written {
         let left = s.checkpoints.branch_writes(run, step).await.unwrap();
         assert!(left.is_empty(), "run {run} step {step} keeps {left:?}");
@@ -628,10 +837,19 @@ async fn drop_kept_moves_a_queued_subflow_run_on_without_parent_results() {
         .unwrap();
     let id = run.run_id();
     runner.enqueue(&run).await.unwrap();
-    assert!(runner.drop_kept(id).await.unwrap().is_empty(), "the run kept no parent result");
+    assert!(
+        runner.drop_kept(id).await.unwrap().is_empty(),
+        "the run kept no parent result"
+    );
     let step = s.checkpoints.latest(id).await.unwrap().unwrap().step;
-    assert_eq!(step, 1, "the run moves on, so the children it makes next get new ids");
-    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    assert_eq!(
+        step, 1,
+        "the run moves on, so the children it makes next get new ids"
+    );
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(s.queue.job(id), Some(JobState::Done));
     assert_eq!(s.saved(id).await.state()["a"], json!("A"));
@@ -656,12 +874,19 @@ async fn crash_in_a_new_child(s: &Stack, io: &WithKid) -> (RunId, u64) {
     let id = run.run_id();
     store.save(run.checkpoint()).await.unwrap();
     let out = run.step_durable(io, store).await.unwrap();
-    assert!(matches!(out, troupekit_graph::GraphOutcome::Waiting(_)), "{out:?}");
+    assert!(
+        matches!(out, troupekit_graph::GraphOutcome::Waiting(_)),
+        "{out:?}"
+    );
     store.save(run.checkpoint()).await.unwrap();
     run.resume("h", json!(true)).unwrap();
     store.save(run.checkpoint()).await.unwrap();
     let out = run.step_durable(io, store).await.unwrap();
-    assert_eq!(out, troupekit_graph::GraphOutcome::Continue, "the child is mid-flow");
+    assert_eq!(
+        out,
+        troupekit_graph::GraphOutcome::Continue,
+        "the child is mid-flow"
+    );
     (id, run.steps())
 }
 
@@ -672,22 +897,53 @@ async fn enqueue_after_the_child_flow_is_restored_resumes_the_failed_job() {
     let old = Arc::new(WithKid(s.io.clone(), KID));
     let changed = Arc::new(WithKid(s.io.clone(), KID_CHANGED));
     let (id, _) = crash_in_a_new_child(&s, &old).await;
-    assert_eq!(fast.lock().unwrap().len(), 1, "the child's first tool ran before the crash");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        1,
+        "the child's first tool ran before the crash"
+    );
     let failing = Runner::new(s.queue.clone(), s.checkpoints.clone(), changed);
     failing.enqueue(&s.saved(id).await).await.unwrap();
-    let report = tokio::time::timeout(WAIT, failing.tick(TickOptions::default())).await.unwrap().unwrap();
-    assert!(report.errors.iter().any(|e| e.contains("flow changed")), "{:?}", report.errors);
-    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })), "{:?}", s.queue.job(id));
-    let again = tokio::time::timeout(WAIT, failing.tick(TickOptions::default())).await.unwrap().unwrap();
-    assert_eq!(again.processed, 0, "a failed job is never retried on its own");
-    assert!(slow.lock().unwrap().is_empty(), "the changed flow never runs");
+    let report = tokio::time::timeout(WAIT, failing.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        report.errors.iter().any(|e| e.contains("flow changed")),
+        "{:?}",
+        report.errors
+    );
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
+    let again = tokio::time::timeout(WAIT, failing.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        again.processed, 0,
+        "a failed job is never retried on its own"
+    );
+    assert!(
+        slow.lock().unwrap().is_empty(),
+        "the changed flow never runs"
+    );
     let runner = Runner::new(s.queue.clone(), s.checkpoints.clone(), old.clone());
     runner.enqueue(&s.saved(id).await).await.unwrap();
-    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(s.queue.job(id), Some(JobState::Done));
     assert_eq!(s.saved(id).await.state()["a"], json!("A"));
-    assert_eq!(fast.lock().unwrap().len(), 2, "only the child's unfinished tool runs after the restore");
+    assert_eq!(
+        fast.lock().unwrap().len(),
+        2,
+        "only the child's unfinished tool runs after the restore"
+    );
     assert!(slow.lock().unwrap().is_empty());
 }
 
@@ -700,20 +956,41 @@ async fn another_child_in_the_kept_attempt_fails_the_job_once() {
     let store: &dyn CheckpointStore = s.checkpoints.as_ref();
     let slot = 1_u32 << 31;
     let made = store.branch_writes(id, step).await.unwrap();
-    assert!(made.iter().any(|w| w.node() == "#child" && w.branch() == slot), "the step kept its child: {made:?}");
+    assert!(
+        made.iter()
+            .any(|w| w.node() == "#child" && w.branch() == slot),
+        "the step kept its child: {made:?}"
+    );
     store.drop_branch_writes(id, step + 1).await.unwrap();
     let other = BranchWrite::new(slot, "#child", json!({"node": "g", "nth": 0}));
-    assert!(store.save_branch(id, step, other).await.unwrap(), "the kept attempt routed elsewhere");
+    assert!(
+        store.save_branch(id, step, other).await.unwrap(),
+        "the kept attempt routed elsewhere"
+    );
     let runner = Runner::new(s.queue.clone(), s.checkpoints.clone(), io.clone());
     runner.enqueue(&s.saved(id).await).await.unwrap();
-    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    let report = tokio::time::timeout(WAIT, runner.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
     let child = RunId::derived(id, "f:child:0").to_string();
     assert_eq!(report.lost, 0, "never a quiet lost-lease retry");
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-    assert!(report.errors[0].contains(&child) && report.errors[0].contains("`f`"), "{:?}", report.errors);
-    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })), "{:?}", s.queue.job(id));
+    assert!(
+        report.errors[0].contains(&child) && report.errors[0].contains("`f`"),
+        "{:?}",
+        report.errors
+    );
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
     s.clock.advance(10_000);
-    let again = tokio::time::timeout(WAIT, runner.tick(TickOptions::default())).await.unwrap().unwrap();
+    let again = tokio::time::timeout(WAIT, runner.tick(TickOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(again.processed, 0, "a failed job is never claimed again");
     assert_eq!(fast.lock().unwrap().len(), 1, "no tool runs again");
 }

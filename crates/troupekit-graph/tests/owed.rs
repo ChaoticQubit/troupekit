@@ -18,7 +18,8 @@ const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
-    cache_read_usd_micros_per_mtok: None, cache_write_usd_micros_per_mtok: None,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 const TOOL_FLOW: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
@@ -209,20 +210,34 @@ async fn a_tool_node_keeps_its_room_held_while_its_own_spend_is_owed() {
         ..Limits::default()
     };
     let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
-    let mut run = GraphRun::new(flow, Map::new(), limits.clone(), &io).await.unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits.clone(), &io)
+        .await
+        .unwrap();
     assert_eq!(run.step(&io).await, GraphOutcome::Continue);
     assert!(run.owes(), "the refused spend is owed after the step");
     assert_eq!(ledger.cost("user:u"), 0);
-    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref()).await.unwrap();
+    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref())
+        .await
+        .unwrap();
     assert!(
         room.is_some_and(|r| r < 1_000_000 - 700),
         "the node's room was freed while its spend is owed: {room:?}"
     );
     assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
     assert!(!run.owes());
-    assert_eq!(ledger.cost("user:u"), 700, "the owed spend is recorded once");
-    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref()).await.unwrap();
-    assert_eq!(room, Some(1_000_000 - 700), "a hold outlived the recorded spend");
+    assert_eq!(
+        ledger.cost("user:u"),
+        700,
+        "the owed spend is recorded once"
+    );
+    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        room,
+        Some(1_000_000 - 700),
+        "a hold outlived the recorded spend"
+    );
 }
 
 const THREE_TOOLS: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'u'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 'u'\nwrites = 'z'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'c'\n[[edges]]\nfrom = 'c'\nto = 'e'\n";
@@ -448,7 +463,8 @@ async fn a_graph_settle_retried_after_the_write_counts_a_handed_debt_once() {
             let l = l.clone();
             async move {
                 let caps = [("goal:1", 1_000_000), ("user:1", 1_000_000)];
-                let troupekit_core::store::Hold::Held(id) = l.hold(&caps, 100).await.unwrap() else {
+                let troupekit_core::store::Hold::Held(id) = l.hold(&caps, 100).await.unwrap()
+                else {
                     panic!("the hold fits");
                 };
                 l.down.store(true, Ordering::SeqCst);
@@ -478,9 +494,16 @@ async fn a_graph_settle_retried_after_the_write_counts_a_handed_debt_once() {
     assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
     assert!(!run.owes());
     assert_eq!(ledger.usage_of("goal:1"), 300);
-    assert_eq!(ledger.held("user:1").await.unwrap(), 100, "the graph released the tool's hold");
+    assert_eq!(
+        ledger.held("user:1").await.unwrap(),
+        100,
+        "the graph released the tool's hold"
+    );
     let mut retried = GraphRun::from_checkpoint(&cut).unwrap();
-    assert!(matches!(drive(&mut retried, &io).await, GraphOutcome::Done(_)));
+    assert!(matches!(
+        drive(&mut retried, &io).await,
+        GraphOutcome::Done(_)
+    ));
     assert!(!retried.owes());
     assert_eq!(
         ledger.usage_of("goal:1"),
@@ -541,7 +564,9 @@ impl GraphRerun {
                 let (member, l, keep) = (member.clone(), l.clone(), keep.clone());
                 async move {
                     l.down.store(true, Ordering::SeqCst);
-                    let out = troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx).await;
+                    let out =
+                        troupekit_tools::Tool::call(member.as_ref(), json!({"task": "Go"}), &ctx)
+                            .await;
                     l.down.store(keep.load(Ordering::SeqCst), Ordering::SeqCst);
                     out
                 }
@@ -581,10 +606,18 @@ async fn a_graph_rerun_after_its_node_recorded_counts_a_handed_debt_once() {
     r.crash_after_run().await;
     assert_eq!(r.ledger.usage_of("goal:1"), 20);
     r.crash_after_run().await;
-    assert_eq!(r.ledger.usage_of("goal:1"), 20, "the rerun counted the debt twice");
+    assert_eq!(
+        r.ledger.usage_of("goal:1"),
+        20,
+        "the rerun counted the debt twice"
+    );
     r.ledger.expire_all();
     r.crash_after_run().await;
-    assert_eq!(r.ledger.usage_of("goal:1"), 20, "a rerun after the hold ended counted it twice");
+    assert_eq!(
+        r.ledger.usage_of("goal:1"),
+        20,
+        "a rerun after the hold ended counted it twice"
+    );
 }
 
 /// The tool node's record of the member's handed debt is refused and the
@@ -601,9 +634,17 @@ async fn a_graph_rerun_after_its_node_was_refused_counts_a_handed_debt_once() {
     r.ledger.down.store(false, Ordering::SeqCst);
     r.ledger.expire_all();
     r.crash_after_run().await;
-    assert_eq!(r.ledger.usage_of("goal:1"), 20, "the handed debt was lost with the graph's step");
+    assert_eq!(
+        r.ledger.usage_of("goal:1"),
+        20,
+        "the handed debt was lost with the graph's step"
+    );
     r.crash_after_run().await;
-    assert_eq!(r.ledger.usage_of("goal:1"), 20, "a second rerun counted the debt twice");
+    assert_eq!(
+        r.ledger.usage_of("goal:1"),
+        20,
+        "a second rerun counted the debt twice"
+    );
 }
 
 const FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string'\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
@@ -637,7 +678,10 @@ fn big_member(ledger: Arc<FailsOnce>) -> (Arc<troupekit_agent::AgentTool>, Arc<F
 }
 
 /// Asks `member` on behalf of the calling node. Output: the member's reply.
-async fn ask(member: &troupekit_agent::AgentTool, ctx: &troupekit_tools::ToolContext) -> Result<ToolOutput, troupekit_tools::ToolError> {
+async fn ask(
+    member: &troupekit_agent::AgentTool,
+    ctx: &troupekit_tools::ToolContext,
+) -> Result<ToolOutput, troupekit_tools::ToolError> {
     troupekit_tools::Tool::call(member, json!({"task": "Go"}), ctx).await
 }
 
@@ -660,7 +704,9 @@ impl Fan {
         let signal = a_done.clone();
         let mut tools = ToolRegistry::new();
         tools
-            .register(FnTool::new("s", |_, _| async { Ok(ToolOutput::text("seed")) }))
+            .register(FnTool::new("s", |_, _| async {
+                Ok(ToolOutput::text("seed"))
+            }))
             .unwrap();
         tools
             .register(FnTool::new("a", move |_, ctx| {
@@ -683,7 +729,11 @@ impl Fan {
             }))
             .unwrap();
         let io = io(calls_then_answers(), tools, ledger.clone(), "");
-        Fan { ledger, io, b_model }
+        Fan {
+            ledger,
+            io,
+            b_model,
+        }
     }
 
     async fn run(&self) -> GraphRun {
@@ -695,7 +745,9 @@ impl Fan {
             ..Limits::default()
         };
         let flow = Workflow::parse("test/fan.toml", FAN).unwrap();
-        let mut run = GraphRun::new(flow, Map::new(), limits, &self.io).await.unwrap();
+        let mut run = GraphRun::new(flow, Map::new(), limits, &self.io)
+            .await
+            .unwrap();
         let _ = drive(&mut run, &self.io).await;
         run
     }
@@ -714,8 +766,15 @@ async fn a_parallel_node_is_not_admitted_into_room_a_refused_handed_debt_still_n
         0,
         "member B was admitted into room A's refused handed debt still needs"
     );
-    assert!(!run.owes(), "the graph settled A's debt when its step ended");
-    assert_eq!(fan.ledger.cost("user:1"), 20, "A's handed debt was not counted exactly once");
+    assert!(
+        !run.owes(),
+        "the graph settled A's debt when its step ended"
+    );
+    assert_eq!(
+        fan.ledger.cost("user:1"),
+        20,
+        "A's handed debt was not counted exactly once"
+    );
 }
 
 /// The graph records member A's handed debt at once, so the room A handed
@@ -724,7 +783,11 @@ async fn a_parallel_node_is_not_admitted_into_room_a_refused_handed_debt_still_n
 async fn a_handed_room_is_freed_once_the_graph_records_the_debt() {
     let fan = Fan::new(1);
     let run = fan.run().await;
-    assert_eq!(fan.b_model.calls(), 1, "a recorded debt's room lingered and kept B out");
+    assert_eq!(
+        fan.b_model.calls(),
+        1,
+        "a recorded debt's room lingered and kept B out"
+    );
     assert!(!run.owes());
     assert_eq!(fan.ledger.cost("user:1"), 40);
 }
@@ -756,7 +819,11 @@ async fn a_dropped_graph_frees_the_room_of_the_debt_it_still_owed() {
     assert_eq!(probe_model.calls(), 0, "the owing run's room was not held");
     drop(run);
     let _ = ask(&probe, &probe_ctx(1)).await;
-    assert_eq!(probe_model.calls(), 1, "the dropped run's room was never freed");
+    assert_eq!(
+        probe_model.calls(),
+        1,
+        "the dropped run's room was never freed"
+    );
 }
 
 /// The real SQLite ledger, refusing once the first record, held or not,
@@ -786,7 +853,11 @@ impl UsageLedger for RefusesOnceSqlite {
         self.inner.record(key, usage).await
     }
 
-    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<troupekit_core::store::Hold, CoreError> {
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
         self.inner.hold(caps, amount).await
     }
 
@@ -819,17 +890,24 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
     use troupekit_core::store::CheckpointStore;
     let dir = tempfile::tempdir().unwrap();
     let ledger = Arc::new(RefusesOnceSqlite {
-        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db")).await.unwrap(),
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
         refuse_cost: 777,
         refused: std::sync::atomic::AtomicBool::new(false),
     });
     let mut tools = ToolRegistry::new();
     tools
-        .register(FnTool::new("t", |_, _| async { Ok(ToolOutput::text("fast")) }))
+        .register(FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("fast"))
+        }))
         .unwrap();
     tools
         .register(FnTool::new("spend", |_, _| async {
-            Ok(ToolOutput::text("spent").with_usage(Usage { cost_usd_micros: 777, ..Usage::default() }))
+            Ok(ToolOutput::text("spent").with_usage(Usage {
+                cost_usd_micros: 777,
+                ..Usage::default()
+            }))
         }))
         .unwrap();
     let model = Arc::new(FnModel::new("fake/m", |req| {
@@ -850,7 +928,11 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
                     arguments: json!({}),
                 }],
             },
-            usage: Usage { input_tokens: 10, output_tokens: 5, ..Default::default() },
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            },
             stop: StopReason::ToolUse,
         })
     }));
@@ -863,13 +945,22 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
     let flow = Workflow::parse("test/wf.toml", ANY_LOSER).unwrap();
     let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
     for _ in 0..2 {
-        assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+        assert_eq!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
         store.save(run.checkpoint()).await.unwrap();
     }
     run.step_durable(&io, &store).await.unwrap();
-    assert!(ledger.refused.load(Ordering::SeqCst), "the loser's tool spend was never refused");
+    assert!(
+        ledger.refused.load(Ordering::SeqCst),
+        "the loser's tool spend was never refused"
+    );
     let paid = ledger.period_total("user:1").await.unwrap();
-    assert!(paid >= 777, "the close dropped the loser's refused spend: {paid}");
+    assert!(
+        paid >= 777,
+        "the close dropped the loser's refused spend: {paid}"
+    );
     let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
     run.step_durable(&io, &store).await.unwrap();
     assert_eq!(
@@ -883,6 +974,14 @@ async fn an_any_join_losers_refused_tool_spend_counts_once_after_a_lost_save() {
             break;
         }
     }
-    assert_eq!(ledger.period_total("user:1").await.unwrap(), paid, "only once");
-    assert_eq!(ledger.held("user:1").await.unwrap(), 0, "a hold outlived the recorded spend");
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        paid,
+        "only once"
+    );
+    assert_eq!(
+        ledger.held("user:1").await.unwrap(),
+        0,
+        "a hold outlived the recorded spend"
+    );
 }

@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::budget::{period_keys, Limits, UsageLedger};
 use troupekit_context::embed::{EmbedFailure, Embedded, Embedder, Meter};
-use troupekit_context::ContextError;
-use troupekit_core::error::CoreError;
 use troupekit_context::tools::{
     KnowledgeKit, FORGET_FACT, READ_SESSION_SUMMARY, RECALL_FACTS, REMEMBER_FACT, SEARCH_KNOWLEDGE,
     UPDATE_SESSION_SUMMARY,
 };
+use troupekit_context::ContextError;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
@@ -120,11 +120,21 @@ pub(crate) struct Recorder<'a> {
 impl<'a> Recorder<'a> {
     /// A recorder for one build. Input: the limits, ledger and retry count.
     pub(crate) fn new(limits: &'a Limits, ledger: &'a dyn UsageLedger, retries: u32) -> Self {
-        Recorder { limits, ledger, retries, state: Mutex::new(Owed::default()) }
+        Recorder {
+            limits,
+            ledger,
+            retries,
+            state: Mutex::new(Owed::default()),
+        }
     }
 
     fn owes(&self) -> bool {
-        !self.state.lock().unwrap_or_else(|p| p.into_inner()).owed.is_empty()
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owed
+            .is_empty()
     }
 
     /// Writes `usage` under each period key; a key that fails every try is
@@ -163,12 +173,19 @@ impl<'a> Recorder<'a> {
 /// more times on the kit backoff. Output: each owed key with a cost and
 /// its debt hold id; fewer when the ledger keeps no durable holds or a
 /// debt could not be written.
-pub(crate) async fn hold_debts(ledger: &dyn UsageLedger, owed: &[(String, Usage)], retries: u32) -> Vec<(String, u64)> {
+pub(crate) async fn hold_debts(
+    ledger: &dyn UsageLedger,
+    owed: &[(String, Usage)],
+    retries: u32,
+) -> Vec<(String, u64)> {
     let mut ids = Vec::with_capacity(owed.len());
     for (key, usage) in owed.iter().filter(|(_, u)| u.cost_usd_micros > 0) {
         let mut attempt = 0;
         loop {
-            match ledger.hold_debt(&[key.as_str()], usage.cost_usd_micros).await {
+            match ledger
+                .hold_debt(&[key.as_str()], usage.cost_usd_micros)
+                .await
+            {
                 Ok(Some(id)) => {
                     ids.push((key.clone(), id));
                     break;
@@ -204,12 +221,18 @@ impl Embedder for Recording<'_> {
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
-        self.embed_metered(texts).await.map(|out| out.vectors).map_err(|failure| failure.error)
+        self.embed_metered(texts)
+            .await
+            .map(|out| out.vectors)
+            .map_err(|failure| failure.error)
     }
 
     async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
         if self.recorder.owes() {
-            return Err(ContextError::Embed("the ingest spend so far could not be recorded".into()).into());
+            return Err(ContextError::Embed(
+                "the ingest spend so far could not be recorded".into(),
+            )
+            .into());
         }
         let out = self.inner.embed_metered(texts).await;
         let usage = match &out {
@@ -352,7 +375,10 @@ async fn open_knowledge(
         .with_chunk(k.chunk)
         .with_load(k.load.clone())
         .with_allow_remove_all(k.allow_remove_all);
-    let recording = Recording { inner: embedder.as_ref(), recorder };
+    let recording = Recording {
+        inner: embedder.as_ref(),
+        recorder,
+    };
     let meter = Meter::new(&recording, spent).with_cap(cap);
     let report = ingest_dir(&vectors, &meter, &k.dir, &settings).await?;
     if !report.failed.is_empty() && !k.allow_failed {

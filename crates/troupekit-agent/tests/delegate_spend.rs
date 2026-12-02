@@ -117,7 +117,11 @@ async fn leader_run_cap_bounds_member_spend() {
         450,
         "the leader's usage holds its own 50 and the member's 400"
     );
-    assert_eq!(leader_model.seen().len(), 1, "the leader never calls past its cap");
+    assert_eq!(
+        leader_model.seen().len(),
+        1,
+        "the leader never calls past its cap"
+    );
 }
 
 #[tokio::test]
@@ -129,11 +133,15 @@ async fn member_spend_counts_toward_an_uncapped_leader() {
         answer("finished", 10),
     ]);
     let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(worker(member_model, noop))).unwrap();
+    tools
+        .register(Arc::new(worker(member_model, noop)))
+        .unwrap();
     let io = SimpleIo::new(tools).with_model("fake/m", leader_model, OUTPUT_ONLY);
     let leader = persona("leader", "fake/m", "'worker'");
     let input = vec![Message::text(Role::User, "Go.")];
-    let mut run = AgentRun::new(&leader, input, Limits::default(), &io).await.unwrap();
+    let mut run = AgentRun::new(&leader, input, Limits::default(), &io)
+        .await
+        .unwrap();
     let mut outcome = StepOutcome::Continue;
     for _ in 0..20 {
         outcome = run.step(&io).await;
@@ -142,7 +150,11 @@ async fn member_spend_counts_toward_an_uncapped_leader() {
         }
     }
     assert!(matches!(outcome, StepOutcome::Done(_)), "{outcome:?}");
-    assert_eq!(run.usage().cost_usd_micros, 90, "10 + 10 of the leader and 70 of the member");
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        90,
+        "10 + 10 of the leader and 70 of the member"
+    );
 }
 
 #[tokio::test]
@@ -150,7 +162,10 @@ async fn delegation_tools_refuse_an_empty_or_duplicate_coworker_set() {
     let err = DelegationTools::new(Vec::new(), DelegateSettings::default())
         .err()
         .unwrap();
-    assert!(matches!(&err, AgentError::Setup(m) if m.contains("empty")), "{err}");
+    assert!(
+        matches!(&err, AgentError::Setup(m) if m.contains("empty")),
+        "{err}"
+    );
     let noop = Arc::new(AtomicUsize::new(0));
     let one = || worker(FakeModel::new(vec![]), noop.clone());
     let err = DelegationTools::new(
@@ -159,5 +174,8 @@ async fn delegation_tools_refuse_an_empty_or_duplicate_coworker_set() {
     )
     .err()
     .unwrap();
-    assert!(matches!(&err, AgentError::Setup(m) if m.contains("listed twice")), "{err}");
+    assert!(
+        matches!(&err, AgentError::Setup(m) if m.contains("listed twice")),
+        "{err}"
+    );
 }

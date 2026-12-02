@@ -278,7 +278,11 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                 });
             }
             "route" => calls.push(Call {
-                method: if is_string(&arg.value) { "route_file" } else { "route" },
+                method: if is_string(&arg.value) {
+                    "route_file"
+                } else {
+                    "route"
+                },
                 value: spans(),
                 shape: Shape::Plain,
             }),
@@ -506,7 +510,10 @@ fn cache_mode(arg: &Arg) -> Result<&'static str, Error> {
     let Some((_, variant)) = CACHE_MODES.iter().find(|(name, _)| *name == text) else {
         return Err(fail());
     };
-    assert!(variant.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+    assert!(variant
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase()));
     Ok(variant)
 }
 
@@ -752,7 +759,10 @@ mod tests {
                 panic!("cache_mode takes its mode");
             };
             let want = format!("::kit::__private::CacheMode::{variant}");
-            assert!(matches!(args.as_slice(), [Piece::Code(c)] if *c == want), "{args:?}");
+            assert!(
+                matches!(args.as_slice(), [Piece::Code(c)] if *c == want),
+                "{args:?}"
+            );
         }
         let message = "cache = takes one of \"off\", \"local\", \"provider\", \"both\"";
         rejects("cache = \"sometimes\"", &item, message);
@@ -1018,7 +1028,12 @@ mod tests {
         );
         let empty = parse("trace = []", &item).unwrap();
         assert_eq!(code_of(&empty.calls[0].value), "[]");
-        for bad in ["trace = true", "trace = \"all\"", "trace = [1]", "trace = none"] {
+        for bad in [
+            "trace = true",
+            "trace = \"all\"",
+            "trace = [1]",
+            "trace = none",
+        ] {
             rejects(bad, &item, TRACE_MESSAGE);
         }
     }
@@ -1035,7 +1050,11 @@ mod tests {
         let b = parse("local = my_model(), route = office_policy()", &item).unwrap();
         assert_eq!(methods(&b), ["local", "route"]);
         assert_eq!(b.calls[0].value.len(), 2);
-        rejects("tier = small", &item, "#[agent] key `tier` takes a string literal");
+        rejects(
+            "tier = small",
+            &item,
+            "#[agent] key `tier` takes a string literal",
+        );
         for key in ["private", "trace_content", "download"] {
             rejects(
                 &format!("{key} = maybe"),

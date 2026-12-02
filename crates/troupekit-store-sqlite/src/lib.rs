@@ -521,7 +521,14 @@ mod tests {
         assert_eq!(builder.limits.history_bytes_max, 1024 * 1024 * 1024);
         assert_eq!(builder.limits.branch_write_bytes_max, None);
         assert_eq!(builder.limits.branch_write_bytes(), 64 * 1024 * 1024);
-        assert_eq!(builder.clone().max_state_bytes(100).limits.branch_write_bytes(), 100);
+        assert_eq!(
+            builder
+                .clone()
+                .max_state_bytes(100)
+                .limits
+                .branch_write_bytes(),
+            100
+        );
         assert_eq!(builder.busy_timeout_ms, 5_000);
         assert!(builder.secure_delete);
         let before = SystemClock.now_ms();

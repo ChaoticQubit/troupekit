@@ -165,7 +165,11 @@ pub async fn measure(shape: Shape, width: usize, runs: usize) -> Vec<Duration> {
         times.push(start.elapsed());
         for step in 0..=run.steps() + 1 {
             let left = store.branch_writes(run.run_id(), step).await.expect("read");
-            assert!(left.is_empty(), "step {step} kept {} branch writes", left.len());
+            assert!(
+                left.is_empty(),
+                "step {step} kept {} branch writes",
+                left.len()
+            );
         }
         let filled = match shape {
             Shape::Map => state["results"].as_array().map_or(0, Vec::len),

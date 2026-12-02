@@ -846,7 +846,12 @@ struct RecordingLedger(Mutex<Vec<Usage>>);
 
 impl RecordingLedger {
     fn costs(&self) -> Vec<u64> {
-        self.0.lock().unwrap().iter().map(|u| u.cost_usd_micros).collect()
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|u| u.cost_usd_micros)
+            .collect()
     }
 }
 
@@ -883,7 +888,12 @@ async fn a_failed_remote_call_that_reported_usage_is_charged_once() {
         let ledger = Arc::new(RecordingLedger::default());
         let (local, local_calls) = scripted("local", vec![]);
         let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
-        let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
+        let model = billed_pair(
+            "[fallback]\non_error = false\n",
+            local,
+            cloud,
+            ledger.clone(),
+        );
         let failed = if stream {
             model.stream_billed(&req(), &mut |_: &Delta| {}).await
         } else {
@@ -939,13 +949,18 @@ async fn failed_calls_without_usage_or_on_device_charge_nothing() {
     let ledger = Arc::new(RecordingLedger::default());
     let (local, _) = scripted("local", vec![]);
     let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
-    let model = billed_pair("[fallback]\non_error = false\n", local, cloud, ledger.clone());
+    let model = billed_pair(
+        "[fallback]\non_error = false\n",
+        local,
+        cloud,
+        ledger.clone(),
+    );
     let failed = model.complete_billed(&req()).await.unwrap_err();
     assert_eq!(failed.usage, Usage::default());
     let local: Arc<dyn Model> = Arc::new(FailsBilled("local"));
     let (cloud, cloud_calls) = scripted("cloud", vec![]);
-    let private = billed_pair("", local, cloud, ledger.clone())
-        .view(RouteTags::default().with_private(true));
+    let private =
+        billed_pair("", local, cloud, ledger.clone()).view(RouteTags::default().with_private(true));
     let failed = private.complete_billed(&req()).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 0, "the device is free");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
@@ -1386,7 +1401,11 @@ async fn a_failed_remote_call_frees_its_ledger_hold_for_the_fallback() {
         .unwrap();
     assert_eq!(text(&model.complete(&req()).await.unwrap()), "spare");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(spare_calls.load(Ordering::SeqCst), 1, "the failed call's hold was gone");
+    assert_eq!(
+        spare_calls.load(Ordering::SeqCst),
+        1,
+        "the failed call's hold was gone"
+    );
     assert!(ledger.holds.lock().unwrap().is_empty());
 }
 
@@ -1929,17 +1948,26 @@ async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_pri
     let (model, ledger) = declared_cloud("", retried_at(lower), declared);
     let reply = model.complete(&req()).await.unwrap();
     assert_eq!(text(&reply), "cloud");
-    assert_eq!(reply.usage.cost_usd_micros, 30, "the reply's own try at the declared price");
+    assert_eq!(
+        reply.usage.cost_usd_micros, 30,
+        "the reply's own try at the declared price"
+    );
     assert_eq!(ledger.costs(), [60], "the ledger bills both tries");
 
     let (model, ledger) = declared_cloud("", retried_at(lower), declared);
     let (reply, spent) = model.complete_split(&req()).await.unwrap();
-    assert_eq!((reply.usage.cost_usd_micros, spent.cost_usd_micros), (30, 30));
+    assert_eq!(
+        (reply.usage.cost_usd_micros, spent.cost_usd_micros),
+        (30, 30)
+    );
     assert_eq!(ledger.costs(), [60]);
 
     let (model, ledger) = declared_cloud("", retried_at(lower), declared);
     let billed = model.complete_billed(&req()).await.unwrap();
-    assert_eq!(billed.usage.cost_usd_micros, 60, "two tries of 30 at the declared price");
+    assert_eq!(
+        billed.usage.cost_usd_micros, 60,
+        "two tries of 30 at the declared price"
+    );
     assert_eq!(ledger.costs(), [60]);
 
     let (model, ledger) = declared_cloud("", retried_at(lower), declared);
@@ -1962,9 +1990,16 @@ async fn a_cheaper_long_context_rate_never_bills_below_the_replys_own_cost() {
     };
     let (model, ledger) = declared_cloud("", retried_at(price(1, 1)), declared);
     let (reply, spent) = model.complete_split(&req()).await.unwrap();
-    assert_eq!(reply.usage.cost_usd_micros, 30, "the reply alone stays below the long-context threshold");
+    assert_eq!(
+        reply.usage.cost_usd_micros, 30,
+        "the reply alone stays below the long-context threshold"
+    );
     assert_eq!(spent.cost_usd_micros, 0);
-    assert_eq!(ledger.costs(), [30], "the bill is never below the reply's own cost");
+    assert_eq!(
+        ledger.costs(),
+        [30],
+        "the bill is never below the reply's own cost"
+    );
 }
 
 #[tokio::test]
@@ -1985,11 +2020,22 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
         cost_usd_micros: 0,
         ..Default::default()
     };
-    assert_eq!(declared.cost_usd_micros(&summed), 240, "the sum priced as one long call");
+    assert_eq!(
+        declared.cost_usd_micros(&summed),
+        240,
+        "the sum priced as one long call"
+    );
     let (model, ledger) = declared_cloud("", retried_at(declared), declared);
     let reply = model.complete(&req()).await.unwrap();
-    assert_eq!(reply.usage.cost_usd_micros, 30, "a plain call returns the reply's own short try");
-    assert_eq!(ledger.costs(), [60], "the ledger bills two short tries of 30");
+    assert_eq!(
+        reply.usage.cost_usd_micros, 30,
+        "a plain call returns the reply's own short try"
+    );
+    assert_eq!(
+        ledger.costs(),
+        [60],
+        "the ledger bills two short tries of 30"
+    );
     let (model, ledger) = declared_cloud("", retried_at(declared), declared);
     let billed = model.complete_billed(&req()).await.unwrap();
     assert_eq!(billed.usage.cost_usd_micros, 60, "two short tries of 30");
@@ -2098,8 +2144,15 @@ async fn a_flush_during_a_spend_read_never_counts_parked_spend_twice() {
     ledger.entered.notified().await;
     let wait = std::time::Duration::from_millis(200);
     let flushed = tokio::time::timeout(wait, model.complete(&req())).await;
-    assert!(flushed.is_err(), "the flusher waits while the reader holds the ledger");
-    assert_eq!(*ledger.total.lock().unwrap(), 0, "no write lands during the read");
+    assert!(
+        flushed.is_err(),
+        "the flusher waits while the reader holds the ledger"
+    );
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        0,
+        "no write lands during the read"
+    );
     ledger.release.notify_one();
     assert_eq!(
         text(&reader.await.unwrap().unwrap()),
@@ -2359,7 +2412,9 @@ struct DownLedger;
 #[async_trait]
 impl troupekit_core::store::UsageLedger for DownLedger {
     async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
-        Err(troupekit_core::error::CoreError::Store("store is down".into()))
+        Err(troupekit_core::error::CoreError::Store(
+            "store is down".into(),
+        ))
     }
 
     async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
@@ -2367,7 +2422,10 @@ impl troupekit_core::store::UsageLedger for DownLedger {
     }
 }
 
-fn cloud_only(cloud: Arc<dyn Model>, ledger: Arc<dyn troupekit_core::store::UsageLedger>) -> RoutedModel {
+fn cloud_only(
+    cloud: Arc<dyn Model>,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> RoutedModel {
     let policy = RoutePolicy::parse(
         "r.toml",
         "name = \"r\"\n[[target]]\nid = \"cloud\"\n[budget]\ncloud_usd_per_day = 1.0\n",
@@ -2387,7 +2445,10 @@ async fn a_spent_daily_cap_at_planning_is_not_retried() {
     let model = cloud_only(cloud, ScriptedLedger::new(vec![1_000_000], None));
     let err = model.complete(&req()).await.unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::BadRequest, "{err}");
-    assert!(!err.is_retryable(), "a spent daily cap holds until the next day");
+    assert!(
+        !err.is_retryable(),
+        "a spent daily cap holds until the next day"
+    );
     assert!(err.message.starts_with("no route: "), "{err}");
     assert!(err.message.contains("budget"), "{err}");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
@@ -2397,10 +2458,7 @@ async fn a_spent_daily_cap_at_planning_is_not_retried() {
 async fn a_daily_cap_spent_after_planning_is_not_retried() {
     let (cloud, cloud_calls) = scripted("cloud", vec![]);
     let model = cloud_only(cloud, ScriptedLedger::new(vec![0, 1_000_000], None));
-    let err = model
-        .stream(&req(), &mut |_: &Delta| {})
-        .await
-        .unwrap_err();
+    let err = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::BadRequest, "{err}");
     assert!(!err.is_retryable());
     assert!(err.message.contains("cloud_usd_per_day"), "{err}");

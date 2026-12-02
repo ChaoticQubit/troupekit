@@ -74,7 +74,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 return within_cap(&ledger).await;
             }
             Err(KitError::Paused { run_id, reason }) => {
-                return Err(format!("run {run_id} paused on {reason:?}, expected the team cap").into());
+                return Err(
+                    format!("run {run_id} paused on {reason:?}, expected the team cap").into(),
+                );
             }
             Err(other) => return Err(other.into()),
         }

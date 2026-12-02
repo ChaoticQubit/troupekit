@@ -733,7 +733,11 @@ async fn crash_inside_child(io: &WithFlows, store: &Store, gates: &GatedTool) ->
             break;
         }
     }
-    assert_eq!(gates.calls("s").len(), 2, "the parent and the child seed ran");
+    assert_eq!(
+        gates.calls("s").len(),
+        2,
+        "the parent and the child seed ran"
+    );
     gates.open("a");
     let child_kept = || {
         store
@@ -757,7 +761,11 @@ async fn crash_inside_child(io: &WithFlows, store: &Store, gates: &GatedTool) ->
     })
     .await;
     drop(run);
-    assert_eq!(gates.calls("a").len(), 1, "the child's ka ran before the crash");
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "the child's ka ran before the crash"
+    );
     id
 }
 
@@ -782,8 +790,16 @@ async fn finished_branch_of_a_multi_branch_child_step_is_kept_across_a_crash() {
     let GraphOutcome::Done(state) = out else {
         panic!("{out:?}");
     };
-    assert_eq!(gates.calls("a").len(), 1, "the child's finished branch does not re-run");
-    assert_eq!(gates.calls("b").len(), 2, "the child's cut branch runs again");
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "the child's finished branch does not re-run"
+    );
+    assert_eq!(
+        gates.calls("b").len(),
+        2,
+        "the child's cut branch runs again"
+    );
     assert_eq!(state["x"], json!("a1"));
 }
 
@@ -804,7 +820,11 @@ async fn kept_write_refused_inside_a_child_step_has_an_escape() {
         .map(|(key, _)| *key)
         .unwrap();
     let kept = store.take(child, step, branch);
-    store.put(child, step, BranchWrite::new(branch, "zz", kept.write().clone()));
+    store.put(
+        child,
+        step,
+        BranchWrite::new(branch, "zz", kept.write().clone()),
+    );
     for attempt in 0..2 {
         let mut run = GraphRun::restore(&store, id).await.unwrap();
         let err = run.step_durable(&io, &store).await.unwrap_err();
@@ -828,7 +848,11 @@ async fn kept_write_refused_inside_a_child_step_has_an_escape() {
     let GraphOutcome::Done(state) = out else {
         panic!("{out:?}");
     };
-    assert_eq!(gates.calls("a").len(), 2, "the child's dropped result runs again");
+    assert_eq!(
+        gates.calls("a").len(),
+        2,
+        "the child's dropped result runs again"
+    );
     assert!(state["x"].is_string(), "{state:?}");
 }
 
@@ -875,7 +899,11 @@ async fn kept_write_whose_slot_is_gone_is_traced_and_refused() {
     assert_eq!(dropped, vec!["a".to_string()]);
     let mut run = restart(&store, &run).await;
     run.step_durable(&io, &store).await.unwrap();
-    assert_eq!(gates.calls("a").len(), 2, "a whose kept slot is gone runs again after the escape");
+    assert_eq!(
+        gates.calls("a").len(),
+        2,
+        "a whose kept slot is gone runs again after the escape"
+    );
 }
 
 fn spent(write: &mut Value, input_tokens: u64, cost_usd_micros: u64) {
@@ -910,7 +938,11 @@ async fn dropped_kept_results_keep_their_usage() {
     assert_eq!(run.usage().cost_usd_micros, before.cost_usd_micros + 7_000);
     assert_eq!(run.usage().input_tokens, before.input_tokens + 40);
     let run = restart(&store, &run).await;
-    assert_eq!(run.usage().cost_usd_micros, before.cost_usd_micros + 7_000, "the saved run keeps it");
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        before.cost_usd_micros + 7_000,
+        "the saved run keeps it"
+    );
 }
 
 #[tokio::test]
@@ -925,7 +957,11 @@ async fn a_dropped_agent_result_counts_each_model_call_once() {
     gates.open("b");
     done(drive(&mut run, &io, &store).await);
     let calls = u64::try_from(model.calls()).unwrap();
-    assert_eq!(run.usage().input_tokens, 10 * calls, "the dropped call and its re-run are each counted once");
+    assert_eq!(
+        run.usage().input_tokens,
+        10 * calls,
+        "the dropped call and its re-run are each counted once"
+    );
 }
 
 #[tokio::test]
@@ -1000,7 +1036,10 @@ async fn kept_write_survives_edit_save_and_restart() {
 
 #[tokio::test]
 async fn kept_write_survives_an_edit_on_a_run_loaded_without_restore() {
-    kept_once_loaded(false, |run| run.update_state("seed", json!("edited"), None).unwrap()).await;
+    kept_once_loaded(false, |run| {
+        run.update_state("seed", json!("edited"), None).unwrap()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1173,7 +1212,10 @@ async fn crash_after_an_answer(
     store.save(run.checkpoint()).await.unwrap();
     gates.open("a");
     let out = run.step_durable(io, store).await.unwrap();
-    assert!(matches!(out, GraphOutcome::Continue | GraphOutcome::Done(_)), "{out:?}");
+    assert!(
+        matches!(out, GraphOutcome::Continue | GraphOutcome::Done(_)),
+        "{out:?}"
+    );
     let step = run.steps();
     drop(run);
     let child = store
@@ -1192,7 +1234,11 @@ async fn crash_after_an_answer(
         writes.retain(|(r, _, _), _| *r != child);
     }
     drop(writes);
-    assert_eq!(gates.calls("a").len(), 1, "the child's tool ran before the crash");
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "the child's tool ran before the crash"
+    );
     (id, child)
 }
 
@@ -1246,7 +1292,10 @@ async fn step_bump_before_the_re_run_keeps_the_kept_child_result() {
 #[tokio::test]
 async fn step_bump_before_the_re_run_keeps_the_child_s_own_write() {
     let (state, calls) = child_after_an_answer(false, true).await;
-    assert_eq!(calls, 1, "the re-made child keeps its id and reads its write");
+    assert_eq!(
+        calls, 1,
+        "the re-made child keeps its id and reads its write"
+    );
     assert_eq!(state["x"], json!("a1"));
     assert_eq!(state["note"], json!("edited"));
 }
@@ -1273,24 +1322,48 @@ async fn saved_parent_settles_every_child_write() {
     for _ in 0..30 {
         out = run.step_durable(&io, &store).await.unwrap();
         store.save(run.checkpoint()).await.unwrap();
-        child_writes += store.writes.lock().unwrap().keys().filter(|(r, _, _)| *r != id).count();
+        child_writes += store
+            .writes
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(r, _, _)| *r != id)
+            .count();
         let children = run.child_writes();
-        live_child_steps += children.iter().filter(|(_, below)| *below != i64::MAX.unsigned_abs()).count();
-        store.drop_branch_writes(id, run.kept_writes_from()).await.unwrap();
+        live_child_steps += children
+            .iter()
+            .filter(|(_, below)| *below != i64::MAX.unsigned_abs())
+            .count();
+        store
+            .drop_branch_writes(id, run.kept_writes_from())
+            .await
+            .unwrap();
         for (child, below) in children {
-            assert!(below <= i64::MAX.unsigned_abs(), "every store takes the bound");
+            assert!(
+                below <= i64::MAX.unsigned_abs(),
+                "every store takes the bound"
+            );
             store.drop_branch_writes(child, below).await.unwrap();
         }
         let left: Vec<_> = store.writes.lock().unwrap().keys().copied().collect();
-        assert!(left.is_empty(), "the saved parent settles every write: {left:?}");
+        assert!(
+            left.is_empty(),
+            "the saved parent settles every write: {left:?}"
+        );
         if out != GraphOutcome::Continue {
             break;
         }
     }
     let state = done(out);
     assert_eq!(state["x"], json!("a1"));
-    assert!(child_writes >= 3, "the child kept a write per branch: {child_writes}");
-    assert!(live_child_steps >= 2, "the child lived across parent steps: {live_child_steps}");
+    assert!(
+        child_writes >= 3,
+        "the child kept a write per branch: {child_writes}"
+    );
+    assert!(
+        live_child_steps >= 2,
+        "the child lived across parent steps: {live_child_steps}"
+    );
 }
 
 const KID_CHANGED: &str = "name = 'kid'\nstart = 'k'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'b'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'e'\n";
@@ -1300,7 +1373,11 @@ const KID_CHANGED: &str = "name = 'kid'\nstart = 'k'\n[state]\nout = 'string?'\n
 /// the changed flow while no tool runs; then that the run finishes with
 /// the flow reverted (`revert`) or after its kept writes are dropped.
 /// Returns the final state and the tool calls of the old and new flow.
-async fn changed_child_flow(keep_parent: bool, keep_child: bool, revert: bool) -> (Map<String, Value>, usize, usize) {
+async fn changed_child_flow(
+    keep_parent: bool,
+    keep_child: bool,
+    revert: bool,
+) -> (Map<String, Value>, usize, usize) {
     let (store, gates) = (Store::default(), GatedTool::new());
     let old = WithFlows {
         inner: io(&gates, model()),
@@ -1319,22 +1396,43 @@ async fn changed_child_flow(keep_parent: bool, keep_child: bool, revert: bool) -
             matches!(&err, GraphError::Checkpoint(m) if m.contains(&child.to_string()) && m.contains("`f`") && m.contains("flow changed")),
             "attempt {attempt}: {err}"
         );
-        assert_eq!(gates.calls("a").len(), 1, "attempt {attempt}: the old tool never runs again");
-        assert!(gates.calls("b").is_empty(), "attempt {attempt}: the new flow never runs");
+        assert_eq!(
+            gates.calls("a").len(),
+            1,
+            "attempt {attempt}: the old tool never runs again"
+        );
+        assert!(
+            gates.calls("b").is_empty(),
+            "attempt {attempt}: the new flow never runs"
+        );
     }
     let out = if revert {
         let mut run = GraphRun::restore(&store, id).await.unwrap();
         finish(&mut run, &old, &store).await
     } else {
         let (mut run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
-        let expected: Vec<String> = if keep_parent { vec!["f".into()] } else { Vec::new() };
+        let expected: Vec<String> = if keep_parent {
+            vec!["f".into()]
+        } else {
+            Vec::new()
+        };
         assert_eq!(dropped, expected);
         store.save(run.checkpoint()).await.unwrap();
         for (c, below) in run.child_writes() {
             store.drop_branch_writes(c, below).await.unwrap();
         }
-        let orphans: Vec<_> = store.writes.lock().unwrap().keys().filter(|(r, _, _)| *r == child).copied().collect();
-        assert!(orphans.is_empty(), "the dropped attempt's child leaves no writes: {orphans:?}");
+        let orphans: Vec<_> = store
+            .writes
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(r, _, _)| *r == child)
+            .copied()
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "the dropped attempt's child leaves no writes: {orphans:?}"
+        );
         finish(&mut run, &new, &store).await
     };
     (done(out), gates.calls("a").len(), gates.calls("b").len())
@@ -1355,7 +1453,11 @@ async fn changed_child_flow_runs_again_once_its_kept_writes_are_dropped() {
     for (keep_parent, keep_child) in [(false, true), (true, true), (true, false)] {
         let (state, old, new) = changed_child_flow(keep_parent, keep_child, false).await;
         let case = format!("parent kept {keep_parent}, child kept {keep_child}");
-        assert_eq!((old, new), (1, 1), "{case}: the operator's drop runs the new flow once");
+        assert_eq!(
+            (old, new),
+            (1, 1),
+            "{case}: the operator's drop runs the new flow once"
+        );
         assert_eq!(state["x"], json!("b"), "{case}");
     }
 }
@@ -1418,7 +1520,11 @@ impl troupekit_core::store::UsageLedger for Downable {
         self.inner.period_total(key).await
     }
 
-    async fn record(&self, key: &str, usage: troupekit_core::event::Usage) -> Result<(), CoreError> {
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), CoreError> {
         let n = self.records.fetch_add(1, Ordering::SeqCst) + 1;
         if self.down.load(Ordering::SeqCst) || self.refuse.lock().unwrap().contains(&n) {
             return Err(CoreError::Store("database is locked".into()));
@@ -1478,19 +1584,34 @@ async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
         ..Limits::default()
     };
     let workflow = Workflow::parse("test/owing.toml", OWING_FAN).unwrap();
-    let mut run = GraphRun::new(workflow, Map::new(), limits, &io).await.unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io)
+        .await
+        .unwrap();
     let id = run.run_id();
     store.save(run.checkpoint()).await.unwrap();
     gates.open("s");
-    assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
     store.save(run.checkpoint()).await.unwrap();
     ledger.down.store(true, Ordering::SeqCst);
-    assert_eq!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Continue);
+    assert_eq!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
     store.save(run.checkpoint()).await.unwrap();
     assert_eq!(run.steps(), 2);
     assert!(run.owes(), "the agent's cost is refused");
     gates.open("a");
-    let bn_kept = || store.writes.lock().unwrap().iter().any(|((r, step, _), w)| *r == id && *step == 3 && w.node() == "bn");
+    let bn_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((r, step, _), w)| *r == id && *step == 3 && w.node() == "bn")
+    };
     let kept = async {
         while !bn_kept() {
             tokio::task::yield_now().await;
@@ -1509,10 +1630,16 @@ async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
     run.stop(Stop::Cancelled).unwrap();
     let mut run = restart(&store, &run).await;
     assert!(run.owes());
-    assert!(matches!(run.step_durable(&io, &store).await.unwrap(), GraphOutcome::Failed(_)));
+    assert!(matches!(
+        run.step_durable(&io, &store).await.unwrap(),
+        GraphOutcome::Failed(_)
+    ));
     assert!(run.owes(), "the ledger is still down");
     store.save(run.checkpoint()).await.unwrap();
-    store.drop_branch_writes(id, run.kept_writes_from()).await.unwrap();
+    store
+        .drop_branch_writes(id, run.kept_writes_from())
+        .await
+        .unwrap();
     assert!(bn_kept(), "the settle-only step keeps bn's result");
     ledger.down.store(false, Ordering::SeqCst);
     let mut run = GraphRun::restore(&store, id).await.unwrap();
@@ -1520,7 +1647,11 @@ async fn a_settle_only_step_keeps_the_kept_results_of_a_stopped_run() {
     let mut run = restart(&store, &run).await;
     gates.open("b");
     let state = done(drive(&mut run, &io, &store).await);
-    assert_eq!(gates.calls("a").len(), 1, "bn's kept result is applied, not re-run");
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "bn's kept result is applied, not re-run"
+    );
     assert_eq!(state["y"], json!("a1"));
     assert!(!run.owes());
 }
@@ -2473,9 +2604,20 @@ async fn dropped_kept_results_two_subflows_deep_count_each_call_once() {
             break;
         }
     }
-    assert_eq!(gates.calls("s").len(), 3, "the parent seed and the child's p and q ran");
+    assert_eq!(
+        gates.calls("s").len(),
+        3,
+        "the parent seed and the child's p and q ran"
+    );
     assert_eq!(model.calls(), 1, "the grandchild's agent answered");
-    let gk_kept = || store.writes.lock().unwrap().values().any(|w| w.node() == "gk");
+    let gk_kept = || {
+        store
+            .writes
+            .lock()
+            .unwrap()
+            .values()
+            .any(|w| w.node() == "gk")
+    };
     bounded("the grandchild's kept result", || format!("finished: {:?}", gates.finished()), async {
         tokio::select! {
             biased;
@@ -2569,7 +2711,10 @@ async fn a_re_run_after_dropping_kept_makes_a_new_agent_id() {
     let graph = id.to_string();
     first.retain(|r| *r != graph);
     again.retain(|r| *r != graph);
-    assert!(!first.is_empty() && !again.is_empty(), "{first:?} {again:?}");
+    assert!(
+        !first.is_empty() && !again.is_empty(),
+        "{first:?} {again:?}"
+    );
     assert!(
         first.iter().all(|r| !again.contains(r)),
         "the re-run agent reuses the dropped agent's id: {first:?} {again:?}"
