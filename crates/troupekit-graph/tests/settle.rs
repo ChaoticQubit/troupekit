@@ -151,3 +151,33 @@ async fn two_holders_settling_one_hold_record_it_once() {
     assert!(settle_lost(run, &ledger, vec![entry]).await.is_empty());
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }
+
+/// One budget trace of a settle names the run and each op it settled,
+/// so a reader can match the records to the lost run.
+#[tokio::test]
+async fn a_settle_traces_the_ops_it_settled() {
+    let ledger = InMemoryLedger::default();
+    let run = RunId::new();
+    let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let entries = vec![with_op("run-a@1#0"), with_op("run-a@1#1")];
+    let unsettled = tracer.in_scope(settle_lost(run, &ledger, entries)).await;
+    drop(tracer);
+    assert!(unsettled.is_empty());
+    let settled: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["name"] == "budget.settled")
+        .collect();
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0]["fields"]["run"], run.to_string());
+    let ops = settled[0]["fields"]["ops"].as_str().unwrap();
+    assert!(
+        ops.contains("run-a@1#0") && ops.contains("run-a@1#1"),
+        "{ops}"
+    );
+}
