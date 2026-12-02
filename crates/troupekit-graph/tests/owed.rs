@@ -1269,3 +1269,62 @@ async fn a_graph_tool_step_counts_a_landed_member_write_once() {
         "the member's landed call was recorded again by the graph"
     );
 }
+
+/// A tool hands the graph a hold-less debt under its call op and the
+/// ledger refuses the graph's record of it: the debt stays owed under
+/// that same op, not a fresh one, and is recorded once when the ledger
+/// is back.
+#[tokio::test]
+async fn a_refused_handed_debt_stays_owed_under_its_own_op() {
+    let ledger = Arc::new(Holding::default());
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    let l = ledger.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            let l = l.clone();
+            async move {
+                l.down.store(true, Ordering::SeqCst);
+                let debt = OwedEntry::new("goal:1", owed, None, None)
+                    .with_op("member-call-1")
+                    .unwrap();
+                Ok(ToolOutput::text("ok")
+                    .with_usage(owed)
+                    .with_recorded_keys(vec!["goal:1".into()])
+                    .with_owed(vec![debt]))
+            }
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    for _ in 0..10 {
+        if run.owes() {
+            break;
+        }
+        run.step(&io).await;
+    }
+    assert!(run.owes(), "the refused handed debt stays owed");
+    let ops: Vec<Option<String>> = run
+        .owed_entries()
+        .into_iter()
+        .filter(|e| e.key == "goal:1")
+        .map(|e| e.op)
+        .collect();
+    assert_eq!(
+        ops,
+        vec![Some("member-call-1".to_string())],
+        "the refused handed debt lost its own op"
+    );
+    ledger.down.store(false, Ordering::SeqCst);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.usage_of("goal:1"), 300, "recorded once");
+}
