@@ -174,6 +174,14 @@ async fn release(io: &dyn AgentIo, reservation: budget::Reservation) {
     }
 }
 
+/// The record-once op of the entry at `index` of the owed list a run saved
+/// at step `at`: `{run_id}@{at}#{index}`. A run restored from that
+/// checkpoint derives the same op, so the ledger takes the entry once.
+/// Input: the run id, the step and the index. Output: the op.
+fn owed_op(run_id: RunId, at: u64, index: usize) -> String {
+    format!("{run_id}@{at}#{index}")
+}
+
 /// The retry of a step that could not record a call's cost: the run waits
 /// with its state unchanged, so no paid call is made again.
 /// Output: the retry outcome.
@@ -324,8 +332,9 @@ impl AgentRun {
         if !self.owes() {
             return Ok(());
         }
+        let at = self.steps;
         self.steps += 1;
-        self.settle(io).await
+        self.settle(io, Some(at)).await
     }
 
     /// Returns the run's id.
@@ -433,7 +442,7 @@ impl AgentRun {
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
         if !self.unrecorded.is_empty() {
-            if let Err(e) = self.settle(io).await {
+            if let Err(e) = self.settle(io, Some(self.steps)).await {
                 self.steps += 1;
                 self.retries = self.retries.saturating_add(1);
                 return unrecorded_retry(&e);
@@ -715,18 +724,27 @@ impl AgentRun {
     /// charged again. When nothing is left, releases the holds kept for
     /// that cost, an in-process one inside the ledger's turn, and the store
     /// holds named by the owed entries, which a restored or cancelled run
-    /// only knows by the id saved with each entry. Output: the first ledger
-    /// failure, with the rest kept.
-    async fn settle(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+    /// only knows by the id saved with each entry. With `at`, the step the
+    /// owed list was saved at, a hold-less entry of that list records with
+    /// `record_once` under `owed_op`. Output: the first ledger failure,
+    /// with the rest kept.
+    async fn settle(&mut self, io: &dyn AgentIo, at: Option<u64>) -> Result<(), CoreError> {
         let mut ids: Vec<u64> = self.unrecorded.iter().filter_map(|(_, _, h)| *h).collect();
         ids.dedup();
+        let saved = at.map(|at| (at, self.unrecorded.len()));
         let turn = budget::settling(&self.kept.0).await;
+        let mut index = 0;
         while let Some((key, usage, hold)) = self.unrecorded.first().cloned() {
-            match hold {
-                Some(id) => io.ledger().record_held(&key, usage, id).await?,
-                None => io.ledger().record(&key, usage).await?,
+            match (hold, saved) {
+                (Some(id), _) => io.ledger().record_held(&key, usage, id).await?,
+                (None, Some((at, owed))) if index < owed => {
+                    let op = owed_op(self.run_id, at, index);
+                    io.ledger().record_once(&key, usage, &op).await?;
+                }
+                (None, _) => io.ledger().record(&key, usage).await?,
             }
             self.unrecorded.remove(0);
+            index += 1;
         }
         assert!(self.unrecorded.is_empty());
         for reservation in std::mem::take(&mut self.kept.0) {
@@ -861,7 +879,7 @@ impl AgentRun {
                 .map(|k| (k, usage, held.stored())),
         );
         self.kept.0.push(held);
-        if let Err(e) = self.settle(io).await {
+        if let Err(e) = self.settle(io, None).await {
             trace!(
                 Trace::Budget,
                 "budget.record",
