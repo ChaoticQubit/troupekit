@@ -386,8 +386,8 @@ impl AgentTool {
     /// `ctx.max_usd_micros` and the caller's period limits. Returns the
     /// fenced reply with the member run's whole usage, not yet counted by
     /// the caller, and the caller keys the member already recorded it under
-    /// when both write one ledger. A key the member still owes is left to
-    /// the caller: a ledger failure can overcount it, never drop it. A
+    /// when both write one ledger. What the member still owes under those
+    /// keys is handed over per key, so the caller records only that part. A
     /// resumed member takes the same limits, so a new period key or a
     /// lowered cap binds it.
     async fn run_member(
@@ -435,23 +435,51 @@ impl AgentTool {
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
-        let owed = run.owed_keys();
-        let recorded: Vec<String> = if same_ledger {
+        let shared: Vec<String> = if same_ledger {
             run.period_keys()
                 .into_iter()
-                .filter(|k| ctx.ledger_keys.contains(k) && !owed.contains(k))
+                .filter(|k| ctx.ledger_keys.contains(k))
                 .collect()
         } else {
             Vec::new()
         };
+        let (recorded, owed) = self.hand_over(&mut run, shared).await;
         assert!(
-            recorded
-                .iter()
-                .all(|k| ctx.ledger_keys.contains(k) && !owed.contains(k)),
-            "only caller keys are reported as recorded"
+            recorded.iter().all(|k| ctx.ledger_keys.contains(k))
+                && owed.iter().all(|(k, _)| recorded.contains(k)),
+            "only caller keys are reported as recorded or owed"
         );
         self.reply(member, outcome, run.usage())
             .with_recorded_keys(recorded)
+            .with_owed(owed)
+    }
+
+    /// Hands the caller what member `run` owes under the `shared` caller
+    /// keys, so the caller records only that part and the member never
+    /// records it again. A stored member is saved without the debt first;
+    /// when that save fails, the debt stays with the member and its keys
+    /// are left to the caller, which can overcount but never drops spend.
+    /// Output: the keys reported as recorded and the owed entries.
+    async fn hand_over(
+        &self,
+        run: &mut AgentRun,
+        shared: Vec<String>,
+    ) -> (Vec<String>, Vec<(String, Usage)>) {
+        let owed = run.hand_over_owed(&shared);
+        if owed.is_empty() {
+            return (shared, Vec::new());
+        }
+        if let Some(store) = &self.settings.store {
+            if store.save(run.checkpoint()).await.is_err() {
+                let keys: Vec<String> = owed.iter().map(|(k, _, _)| k.clone()).collect();
+                run.take_back_owed(owed);
+                let recorded = shared.into_iter().filter(|k| !keys.contains(k)).collect();
+                return (recorded, Vec::new());
+            }
+        }
+        run.release_if_settled(self.io.as_ref(), &owed).await;
+        let owed = owed.into_iter().map(|(k, u, _)| (k, u)).collect();
+        (shared, owed)
     }
 }
 

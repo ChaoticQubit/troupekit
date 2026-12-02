@@ -75,7 +75,9 @@ impl ToolContext {
 /// describes a failure the model may react to, such as an HTTP error status.
 /// `usage` is spend made inside the call, such as a member agent run, which
 /// the caller adds to its own; `recorded_keys` are caller keys the tool
-/// already recorded that spend under in the caller's ledger.
+/// already recorded that spend under in the caller's ledger, and `owed`
+/// is what the tool still owes under some of them, per key, which the
+/// caller takes over and records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ToolOutput {
@@ -83,6 +85,7 @@ pub struct ToolOutput {
     pub is_error: bool,
     pub usage: Usage,
     pub recorded_keys: Vec<String>,
+    pub owed: Vec<(String, Usage)>,
 }
 
 impl ToolOutput {
@@ -94,6 +97,7 @@ impl ToolOutput {
             is_error: false,
             usage: Usage::default(),
             recorded_keys: Vec::new(),
+            owed: Vec::new(),
         }
     }
 
@@ -105,6 +109,7 @@ impl ToolOutput {
             is_error: true,
             usage: Usage::default(),
             recorded_keys: Vec::new(),
+            owed: Vec::new(),
         }
     }
 
@@ -121,6 +126,15 @@ impl ToolOutput {
     /// Returns the output.
     pub fn with_recorded_keys(mut self, keys: Vec<String>) -> Self {
         self.recorded_keys = keys;
+        self
+    }
+
+    /// Hands the caller what the tool still owes under caller keys it
+    /// reports as recorded: per key, the part the ledger has not taken.
+    /// The caller records it, so it is counted once and never dropped.
+    /// Returns the output.
+    pub fn with_owed(mut self, owed: Vec<(String, Usage)>) -> Self {
+        self.owed = owed;
         self
     }
 
