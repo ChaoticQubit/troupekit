@@ -1,3 +1,5 @@
+#[cfg(feature = "kit")]
+mod agent_lease;
 mod builder;
 mod common;
 #[cfg(feature = "kit")]

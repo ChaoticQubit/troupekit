@@ -20,11 +20,11 @@ use troupekit::tools::{ToolOutput, ToolRegistry};
 use troupekit::{BuiltGraph, Graph, GraphReport, KitError, Progress, Storage};
 use troupekit_store_shard::{Router, Shard, ShardOpener, Sharded};
 
-const LEASE_MS: i64 = 600;
+pub(crate) const LEASE_MS: i64 = 600;
 
 const COST: u64 = 700;
 
-const START_MS: i64 = 1_000_000;
+pub(crate) const START_MS: i64 = 1_000_000;
 
 /// Holds the graph's only step until `open` is notified, so a test acts
 /// while the step runs. `entered` is notified when the step starts, `run`
@@ -80,9 +80,9 @@ fn held<T>(result: &Result<T, KitError>) -> bool {
 
 /// An in-memory ledger that refuses its next `refusals` records.
 #[derive(Default)]
-struct Shaky {
+pub(crate) struct Shaky {
     inner: InMemoryLedger,
-    refusals: AtomicUsize,
+    pub(crate) refusals: AtomicUsize,
 }
 
 impl Shaky {
@@ -196,14 +196,14 @@ async fn entered(gate: &Gate) -> RunId {
     gate.run.lock().unwrap().expect("the step ran in a run")
 }
 
-fn lease_wait() -> Duration {
+pub(crate) fn lease_wait() -> Duration {
     Duration::from_millis(u64::try_from(LEASE_MS).unwrap())
 }
 
 /// Delegates to an in-memory queue; renew fails while `refuse` is set.
-struct Flaky {
-    inner: Arc<InMemQueue>,
-    refuse: AtomicBool,
+pub(crate) struct Flaky {
+    pub(crate) inner: Arc<InMemQueue>,
+    pub(crate) refuse: AtomicBool,
 }
 
 #[async_trait]
@@ -246,7 +246,7 @@ impl JobQueue for Flaky {
 
 /// Delegates to an in-memory queue and keeps the default `renew`, as a
 /// third-party queue written before leases were renewed does.
-struct NoRenew(Arc<InMemQueue>);
+pub(crate) struct NoRenew(pub(crate) Arc<InMemQueue>);
 
 #[async_trait]
 impl JobQueue for NoRenew {
