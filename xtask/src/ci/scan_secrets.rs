@@ -116,20 +116,25 @@ impl Rules {
 }
 
 /// Reads the secrets a list names. Input: the comma-separated names, a
-/// lookup, and `unset`, called with each name that is unset or empty.
-/// Output: (name, trimmed value) pairs for the set, non-empty ones.
+/// lookup, and `unset`, called with each name that is unset or empty, by
+/// name only. Not a failure: the workflow guard gives every scan step each
+/// secret its job reads, so an unset one is not held and cannot be in the
+/// files. Output: (name, trimmed value) pairs for the set, non-empty ones.
 pub fn secrets_from(
     list: &str,
     lookup: impl Fn(&str) -> Option<String>,
-    unset: impl FnMut(&str),
+    mut unset: impl FnMut(&str),
 ) -> Vec<(String, String)> {
-    let _ = unset;
     list.split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .filter_map(|name| {
-            let value = lookup(name)?.trim().to_string();
-            (!value.is_empty()).then(|| (name.to_string(), value))
+            let value = lookup(name).unwrap_or_default().trim().to_string();
+            if value.is_empty() {
+                unset(name);
+                return None;
+            }
+            Some((name.to_string(), value))
         })
         .collect()
 }
@@ -479,8 +484,46 @@ mod tests {
     /// Finds the secrets a job reads that its scan-secrets step does not
     /// get. Input: a workflow's text. Output: (job, secret) per gap.
     fn scan_env_gaps(workflow: &str) -> Vec<(String, String)> {
-        let _ = workflow;
-        Vec::new()
+        let secret = Regex::new(r"secrets\.([A-Za-z0-9_]+)").expect("regex");
+        let names = |text: &str| -> HashSet<String> {
+            secret
+                .captures_iter(text)
+                .map(|c| c[1].to_string())
+                .filter(|n| n != "GITHUB_TOKEN")
+                .collect()
+        };
+        let (top, jobs) = workflow
+            .split_once("\njobs:\n")
+            .expect("a workflow has jobs");
+        let job_header = Regex::new(r"^  ([A-Za-z0-9_-]+):\s*$").expect("regex");
+        let mut bodies: Vec<(String, Vec<&str>)> = Vec::new();
+        for line in jobs.lines() {
+            match job_header.captures(line) {
+                Some(c) => bodies.push((c[1].to_string(), Vec::new())),
+                None => bodies.last_mut().expect("lines follow a job").1.push(line),
+            }
+        }
+        let mut gaps = Vec::new();
+        for (job, lines) in bodies {
+            let mut steps: Vec<String> = vec![String::new()];
+            for line in &lines {
+                if line.starts_with("      - ") {
+                    steps.push(String::new());
+                }
+                let step = steps.last_mut().expect("one part at least");
+                step.push_str(line);
+                step.push('\n');
+            }
+            let shared: HashSet<String> = names(top).union(&names(&steps[0])).cloned().collect();
+            let read = names(&lines.join("\n"));
+            for scan in steps[1..].iter().filter(|s| s.contains("scan-secrets")) {
+                let got: HashSet<String> = shared.union(&names(scan)).cloned().collect();
+                let mut missing: Vec<&String> = read.difference(&got).collect();
+                missing.sort();
+                gaps.extend(missing.into_iter().map(|n| (job.clone(), n.clone())));
+            }
+        }
+        gaps
     }
 
     #[test]
