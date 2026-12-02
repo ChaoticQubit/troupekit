@@ -787,14 +787,14 @@ async fn a_delegate_step_of_a_lost_agent_run_is_not_saved() {
 }
 
 /// An agent whose lease is under the 1000 ms floor is refused at build,
-/// naming the floor, also for a lease of 0, which no longer panics; at
-/// the floor it builds.
+/// naming the floor, also for 0 and -1, which no longer panic; at the
+/// floor it builds.
 #[tokio::test]
 async fn an_agent_lease_under_the_floor_is_refused_at_build() {
     let shared = Shared::new();
     let model = Gated::new("done", false);
     let agent = || shared.plain("solo", model.clone(), shared.queue.clone());
-    for low in [999, 0] {
+    for low in [999, 0, -1] {
         let refused = agent().lease_ms(low).build().await;
         let Err(KitError::Config { message, .. }) = &refused else {
             panic!("{:?}", refused.err());

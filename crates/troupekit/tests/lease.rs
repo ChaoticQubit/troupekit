@@ -757,20 +757,23 @@ async fn a_kit_graph_leases_for_30_s_by_default() {
 }
 
 /// A kit graph whose lease is under the 1000 ms floor is refused at build,
-/// naming the floor; at the floor it builds.
+/// naming the floor, also for 0 and -1, which no longer panic; at the
+/// floor it builds.
 #[tokio::test]
 async fn a_kit_graph_lease_under_the_floor_is_refused_at_build() {
     assert_eq!(troupekit::MIN_LEASE_MS, 1_000);
     let shared = Shared::new();
     let gate = Arc::new(Gate::default());
     let spec = || shared.spec(gate.clone(), shared.queue.clone(), shared.store.clone());
-    let refused = spec().lease_ms(999).build().await;
-    let Err(KitError::Config { message, .. }) = &refused else {
-        panic!("{:?}", refused.err());
-    };
-    assert!(
-        message.contains("999") && message.contains("1000"),
-        "{message}"
-    );
+    for low in [999, 0, -1] {
+        let refused = spec().lease_ms(low).build().await;
+        let Err(KitError::Config { message, .. }) = &refused else {
+            panic!("{:?}", refused.err());
+        };
+        assert!(
+            message.contains(&low.to_string()) && message.contains("1000"),
+            "{message}"
+        );
+    }
     assert!(spec().lease_ms(1_000).build().await.is_ok());
 }
