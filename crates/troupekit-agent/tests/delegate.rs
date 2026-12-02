@@ -669,6 +669,17 @@ fn tool_results(run: &troupekit_agent::AgentRun) -> Vec<String> {
         .collect()
 }
 
+/// Returns the `error` text of member reply `content`, read from its JSON
+/// body so the quotes the body escapes are plain again. Panics when the
+/// reply carries no error. Input: the reply. Output: the error text.
+fn member_error(content: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(content).unwrap();
+    body["error"]
+        .as_str()
+        .expect("a member error reply")
+        .to_string()
+}
+
 #[tokio::test]
 async fn a_member_without_limits_pauses_on_the_leaders_user_cap() {
     let limits = Limits {
@@ -690,7 +701,13 @@ async fn a_member_without_limits_pauses_on_the_leaders_user_cap() {
         member_side.model.seen().is_empty(),
         "the member estimate is above what the user has left"
     );
-    let error = tool_results(&run)[0].clone();
+    let is_error = run
+        .messages()
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|p| matches!(p, ContentPart::ToolResult { is_error: true, .. }));
+    assert!(is_error, "the paused member comes back as a tool error");
+    let error = member_error(&tool_results(&run)[0]);
     assert!(
         error.contains(r#""limit":"user""#),
         "the member pauses on the user cap that binds, not a run cap it never had: {error}"
@@ -805,7 +822,7 @@ async fn a_restored_member_takes_the_callers_current_period() {
     let second = tool.call(json!({"task": "Go"}), &tuesday).await.unwrap();
     assert!(second.is_error, "{}", second.content);
     assert!(
-        second.content.contains(r#""limit":"user""#),
+        member_error(&second.content).contains(r#""limit":"user""#),
         "{}",
         second.content
     );
