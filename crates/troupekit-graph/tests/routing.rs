@@ -822,19 +822,95 @@ fn run_ids_in(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// A delegate node's member run id: fresh when the graph io has no member
+/// store, so a replayed call is a new member run (R4B-1); derived from the
+/// agent run id and the call key when it has one, so a re-run resumes it.
 #[tokio::test]
-async fn member_run_id_is_derived_from_the_call() {
+async fn a_member_run_id_is_derived_only_with_a_member_store() {
+    let d = delegating_io();
+    let (agents, member, answer) = delegated(&d.io, &d.sink).await;
+    assert!(
+        !derived_ids(&agents).contains(&member),
+        "a store-less member id is derived from the call"
+    );
+    assert!(answer.contains(&member.to_string()), "{answer}");
+    let d = delegating_io();
+    let stored = Stored(
+        d.io,
+        Arc::new(troupekit_core::inmem::InMemCheckpoints::default()),
+    );
+    let (agents, member, answer) = delegated(&stored, &d.sink).await;
+    assert!(
+        derived_ids(&agents).contains(&member),
+        "the member run id is derived from the agent run id and the call key"
+    );
+    assert!(answer.contains(&member.to_string()), "{answer}");
+}
+
+/// A delegating io whose members checkpoint to a store.
+struct Stored(
+    SimpleGraphIo,
+    Arc<dyn troupekit_core::store::CheckpointStore>,
+);
+
+#[async_trait::async_trait]
+impl GraphIo for Stored {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.0.agent()
+    }
+
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.0.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.0.conditions()
+    }
+
+    fn agent_arc(&self) -> Option<Arc<dyn troupekit_agent::AgentIo>> {
+        self.0.agent_arc()
+    }
+
+    fn checkpoints(&self) -> Option<Arc<dyn troupekit_core::store::CheckpointStore>> {
+        Some(self.1.clone())
+    }
+}
+
+/// The member run ids a call key of each run in `agents` derives, for
+/// steps 0 to 7 and call index 0. Output: the ids.
+fn derived_ids(agents: &[troupekit_core::ids::RunId]) -> Vec<troupekit_core::ids::RunId> {
     use troupekit_agent::delegate::member_run_id;
     use troupekit_tools::ToolContext;
-    let d = delegating_io();
+    agents
+        .iter()
+        .flat_map(|agent| {
+            (0..8).map(move |step| member_run_id(&ToolContext::for_call(*agent, step, 0)))
+        })
+        .collect()
+}
+
+/// Runs `delegate_flow` on `io` to its end. Output: the agent node run ids
+/// its checkpoints held, the first member run id `sink` saw, and the
+/// answer.
+async fn delegated(
+    io: &dyn GraphIo,
+    sink: &troupekit_agent::VecSink,
+) -> (
+    Vec<troupekit_core::ids::RunId>,
+    troupekit_core::ids::RunId,
+    String,
+) {
     let flow = Flow::parse("test/r.toml", &delegate_flow()).unwrap();
-    let mut graph = GraphRun::start(flow, Map::new(), Limits::default(), &d.io)
+    let mut graph = GraphRun::start(flow, Map::new(), Limits::default(), io)
         .await
         .unwrap();
     let mut seen = Vec::new();
     let mut out = GraphOutcome::Continue;
     for _ in 0..40 {
-        out = graph.step(&d.io).await;
+        out = graph.step(io).await;
         run_ids_in(&graph.checkpoint().state, &mut seen);
         if out != GraphOutcome::Continue {
             break;
@@ -849,28 +925,15 @@ async fn member_run_id_is_derived_from_the_call() {
         !agents.is_empty(),
         "the agent branch was checkpointed with its run id"
     );
-    let member: Vec<_> = d
-        .sink
+    let member = sink
         .events()
         .iter()
         .map(|e| e.run_id)
-        .filter(|id| id.to_string() != graph_id && !agents.contains(&id.to_string()))
-        .collect();
-    assert!(!member.is_empty(), "member events reach the sink");
-    let expected: Vec<_> = agents
+        .find(|id| id.to_string() != graph_id && !agents.contains(&id.to_string()))
+        .expect("member events reach the sink");
+    let agents = agents
         .iter()
-        .map(|id| serde_json::from_value::<troupekit_core::ids::RunId>(json!(id)).unwrap())
-        .flat_map(|agent| {
-            (0..8).map(move |step| member_run_id(&ToolContext::for_call(agent, step, 0)))
-        })
+        .map(|id| serde_json::from_value(json!(id)).unwrap())
         .collect();
-    assert!(
-        expected.contains(&member[0]),
-        "the member run id is derived from the agent run id and the call key"
-    );
-    let answer = state["out"].as_str().unwrap();
-    assert!(
-        answer.contains(&member[0].to_string()),
-        "the tool result names the member run: {answer}"
-    );
+    (agents, member, state["out"].as_str().unwrap().to_string())
 }

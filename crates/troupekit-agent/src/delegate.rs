@@ -108,8 +108,9 @@ impl DelegateSettings {
     }
 
     /// Checkpoints member runs in `store`, so a re-run of the same call
-    /// resumes the member instead of starting it again.
-    /// Returns the settings.
+    /// resumes the member instead of starting it again. Only then is a
+    /// member id derived from the call; without a store each call is a new
+    /// member run with a fresh id. Returns the settings.
     pub fn with_store(mut self, store: Arc<dyn CheckpointStore>) -> Self {
         self.store = Some(store);
         self
@@ -232,8 +233,8 @@ impl Drop for Active {
 
 /// The member run id of a call: derived from the caller's run id and the
 /// call's idempotency key, so a re-run of the same call finds the same
-/// member run. A context without both gets a fresh id and never resumes.
-/// Returns the id.
+/// member run. `AgentTool` uses it only with a member store; without one,
+/// and for a context without both, a member gets a fresh id. Returns the id.
 pub fn member_run_id(ctx: &ToolContext) -> RunId {
     match (ctx.run_id, ctx.idempotency_key.as_deref()) {
         (Some(run_id), Some(key)) => RunId::derived(run_id, key),
@@ -243,8 +244,9 @@ pub fn member_run_id(ctx: &ToolContext) -> RunId {
 
 /// An agent called as a tool: the model sends `{task, context?}`, the
 /// persona runs to its end inside the call and its final text comes back
-/// fenced as untrusted output with the member run id, in a JSON object.
-/// Members see only `task` and `context`, never the caller's messages.
+/// fenced as untrusted output with the member run id, in a JSON object:
+/// derived from the call with a member store, fresh without one. Members
+/// see only `task` and `context`, never the caller's messages.
 pub struct AgentTool {
     spec: ToolSpec,
     persona: Persona,
@@ -580,7 +582,10 @@ impl Tool for AgentTool {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let task = text_arg(&args, "task", true)?.expect("a required argument is present");
         let context = text_arg(&args, "context", false)?;
-        let member = member_run_id(ctx);
+        let member = match self.settings.store {
+            Some(_) => member_run_id(ctx),
+            None => RunId::new(),
+        };
         let (active, depth) = Active::enter(ctx.run_id, member, self.settings.max_depth)
             .map_err(ToolError::Failed)?;
         assert!(

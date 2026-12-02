@@ -86,9 +86,12 @@ async fn agent_tool_runs_member_and_returns_text() {
     );
 }
 
+/// The reply names the member run. Without a member store the id is
+/// fresh, so two calls with one context are two runs (R4B-1); with a store
+/// it is derived from the call, so a re-run of the call finds the member.
 #[tokio::test]
 async fn agent_tool_output_carries_member_run_id() {
-    let s = setup(vec![text("ok")], PRICE);
+    let s = setup(vec![text("ok"), text("ok")], PRICE);
     let tool = helper(Arc::new(s.io), DelegateSettings::default());
     let (parent, ctx) = ctx();
     let expected = RunId::derived(parent, &format!("{parent}:3:0"));
@@ -96,6 +99,25 @@ async fn agent_tool_output_carries_member_run_id() {
     assert_eq!(member_run_id(&ctx), member_run_id(&ctx));
     let bare = ToolContext::default();
     assert_ne!(member_run_id(&bare), member_run_id(&bare));
+    let first = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    let second = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    let (first, second) = (
+        body(&first)["member_run_id"].clone(),
+        body(&second)["member_run_id"].clone(),
+    );
+    assert!(first.is_string(), "the reply names the member run");
+    assert_ne!(
+        first,
+        json!(expected.to_string()),
+        "a store-less member id is fresh"
+    );
+    assert_ne!(first, second, "each store-less call is its own member run");
+    let s = setup(vec![text("ok")], PRICE);
+    let store = Arc::new(InMemCheckpoints::default());
+    let tool = helper(
+        Arc::new(s.io),
+        DelegateSettings::default().with_store(store),
+    );
     let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
     assert_eq!(body(&out)["member_run_id"], json!(expected.to_string()));
 }
@@ -120,17 +142,40 @@ async fn member_answer_is_fenced_untrusted() {
     );
 }
 
+/// Member events reach the caller's sink under the member run id the reply
+/// names: fresh without a member store (R4B-1), derived from the call with
+/// one.
 #[tokio::test]
 async fn member_events_reach_parent_sink_with_member_run_id() {
     let s = setup(vec![text("ok")], PRICE);
     let sink: Arc<VecSink> = s.sink.clone();
     let tool = helper(Arc::new(s.io), DelegateSettings::default());
     let (_, ctx) = ctx();
-    tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    let named: RunId = body(&out)["member_run_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        named,
+        member_run_id(&ctx),
+        "a store-less member id is fresh"
+    );
     let events = sink.events();
+    assert!(events.iter().all(|e| e.run_id == named));
+    let s = setup(vec![text("ok")], PRICE);
+    let stored: Arc<VecSink> = s.sink.clone();
+    let store = Arc::new(InMemCheckpoints::default());
+    let tool = helper(
+        Arc::new(s.io),
+        DelegateSettings::default().with_store(store),
+    );
+    tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    let derived = member_run_id(&ctx);
+    assert!(!stored.events().is_empty());
+    assert!(stored.events().iter().all(|e| e.run_id == derived));
     assert!(!events.is_empty());
-    let id = member_run_id(&ctx);
-    assert!(events.iter().all(|e| e.run_id == id));
     assert!(matches!(events[0].body, EventBody::RunStarted { .. }));
     assert!(events
         .iter()

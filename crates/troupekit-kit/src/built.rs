@@ -141,7 +141,8 @@ impl RunOutcome {
 
     /// Returns the run ids of the member agents this run called, through
     /// `agent_tool` or `delegates`, in call order. Empty for an agent
-    /// without members. Each id opens the member's own checkpoints.
+    /// without members. With a store, each id opens the member's own
+    /// checkpoints; without one, a member id is fresh and has none.
     pub fn member_runs(&self) -> &[RunId] {
         &self.member_runs
     }

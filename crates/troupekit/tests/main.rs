@@ -11,6 +11,7 @@ mod knowledge;
 #[cfg(feature = "knowledge")]
 mod knowledge_smoke;
 mod lines;
+mod member_replay;
 #[cfg(feature = "knowledge")]
 mod offline;
 #[cfg(feature = "sqlite")]

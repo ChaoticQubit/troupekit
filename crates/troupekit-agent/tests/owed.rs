@@ -1936,6 +1936,52 @@ impl UsageLedger for Refuses {
     }
 }
 
+/// R4B-1: a member without a store owes its refused first reply at its
+/// step 1 and records it at step 2 by its record-once op, on each of two
+/// calls with one context. Each call is a new member run with a fresh id,
+/// so its op is new and both calls' spend counts.
+#[tokio::test]
+async fn a_store_less_member_called_twice_with_one_context_counts_both_calls() {
+    let ledger = Refuses::new(&[1, 4]);
+    let model = FakeModel::new(vec![
+        calls(&[("m1", "nope")]),
+        text("first"),
+        calls(&[("m2", "nope")]),
+        text("second"),
+    ]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0)
+        .with_ledger(
+            troupekit_core::store::LedgerId::of(ledger.as_ref()),
+            vec!["goal:1".into()],
+        )
+        .with_periods(goal().scope, None);
+    let first = Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    let second = Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    assert!(!first.is_error && !second.is_error, "{}", second.content);
+    assert!(first.owed.is_empty() && second.owed.is_empty());
+    assert_ne!(member_of(&first), member_of(&second));
+    assert!(first.usage.cost_usd_micros > 0);
+    assert_eq!(
+        ledger.cost("goal:1"),
+        first.usage.cost_usd_micros + second.usage.cost_usd_micros,
+        "the second call's refused reply was dropped as a repeat of the first"
+    );
+}
+
 /// A run with tool `spend`, which reports 30 micro-dollars, on `ledger`
 /// under the `goal:1` cap, answering with `replies`. Output: the setup
 /// and the run.
