@@ -335,6 +335,8 @@ impl AgentRun {
     /// Returns true while a call's cost is not yet in the ledger: the
     /// next `step` records it before anything else, even on a run that is
     /// done, failed or paused. A restored checkpoint keeps it.
+    /// A call's debt is durable once its step is saved: a lost save loses it;
+    /// the rerun records its own.
     pub fn owes(&self) -> bool {
         !self.unrecorded.is_empty()
     }
@@ -435,7 +437,9 @@ impl AgentRun {
     /// one repair prompt, emitting its events through `io`. Final and paused
     /// runs return their outcome again and change nothing. With a trace
     /// spec the step nests in the active scope, keeping content only when
-    /// both the scope and the spec keep it, or writes its trace file.
+    /// both the scope and the spec keep it, or writes its trace file. After
+    /// a failed save, drop the in-memory run and restore it from the store;
+    /// stepping it on records its debt under ops a restore will not reproduce.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -1082,7 +1086,9 @@ impl AgentRun {
 
 /// Drives `run` until it is done, failed, paused or asks for a retry,
 /// saving a checkpoint to `store` before the first step (when the store has
-/// none) and after every step. Returns the last outcome.
+/// none) and after every step. Returns the last outcome. After a failed
+/// save, drop the in-memory run and restore it from the store; stepping it
+/// on records its debt under ops a restore will not reproduce.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,
