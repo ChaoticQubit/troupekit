@@ -686,7 +686,10 @@ async fn a_partial_hand_over_releases_no_hold() {
         r.ledger.released().is_empty(),
         "hold 1 was released while user:1 still owes under it"
     );
-    assert_eq!(r.unrecorded(), json!([["user:1", usage, 1]]));
+    assert_eq!(
+        spent_at_known(r.unrecorded()),
+        json!([["user:1", usage, 1]])
+    );
     assert_eq!(r.saved("handed"), json!([1]));
     assert_eq!(
         r.ledger.held("user:1").await.unwrap(),
