@@ -183,4 +183,17 @@ final class CancelTests: XCTestCase {
         XCTAssertEqual(input, 6, "each model call billed once")
         XCTAssertEqual(output, 2, "each model call billed once")
     }
+
+    func test_protocol_typed_handles_keep_the_wrapper_names() async throws {
+        let agent: AgentHandleProtocol = try await named("helper", ScriptedModel(["hello"])).build()
+        let answer = try await agent.run(input: "hi")
+        XCTAssertEqual(answer, "hello")
+        let stream: RunStreamProtocol = try await agent.stream(input: "hi")
+        while try await stream.next() != nil {}
+        let result = try await stream.result()
+        XCTAssertEqual(result.text, "hello")
+        let graph: GraphHandleProtocol = try await parallelGraph().build()
+        let output = try await graph.run(input: "go")
+        XCTAssertTrue(output.contains("DRAFT:n5"), output)
+    }
 }
