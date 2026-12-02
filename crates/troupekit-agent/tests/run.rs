@@ -2745,7 +2745,7 @@ async fn a_hold_less_owed_cost_is_recorded_once_from_a_checkpoint_saved_before_i
     let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:1", None), &s.io)
         .await
         .unwrap();
-    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     assert!(run.owes());
     let saved = run.checkpoint();
     ledger.down.store(false, Ordering::SeqCst);
@@ -2788,8 +2788,6 @@ async fn costs_owed_at_different_steps_are_each_recorded() {
     .await
     .unwrap();
     let out = step_to_end(&mut run, &s.io).await;
-    assert!(matches!(out, StepOutcome::Retry { .. }), "{out:?}");
-    let out = step_to_end(&mut run, &s.io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
     assert_eq!(s.model.seen().len(), 2);
     assert_eq!(ledger.once_calls.load(Ordering::SeqCst), 2);
@@ -2814,7 +2812,7 @@ async fn a_failed_owed_key_is_recorded_once_on_a_later_step() {
     )
     .await
     .unwrap();
-    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.fail_once_at.store(2, Ordering::SeqCst);
@@ -2842,7 +2840,7 @@ async fn a_partial_settle_owed_then_a_step_records_each_owed_entry_once() {
     let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:4", None), &s.io)
         .await
         .unwrap();
-    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     let mut saved = run.checkpoint();
     let first = Usage {
         cost_usd_micros: 30,
@@ -2883,7 +2881,7 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
     )
     .await
     .unwrap();
-    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
