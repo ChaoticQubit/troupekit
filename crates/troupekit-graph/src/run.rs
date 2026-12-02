@@ -3809,9 +3809,9 @@ struct ToolNode<'a> {
 /// Calls `target`'s tool on its node's reads with `ctx`, capped at the
 /// branch's part of the run budget, and records the spend it reports under
 /// each of `ctx.ledger_keys` it did not record, plus what it hands over as
-/// owed. Returns the output or the failure, the spend, which the run
-/// charges, and the entries the ledger refused, which the run keeps owed
-/// and the step's kept write carries.
+/// owed, with `record_held` under the hold id an entry carries. Returns
+/// the output or the failure, the spend, and the refused entries with
+/// their ids, which the run keeps owed and the step's kept write carries.
 async fn call_tool(
     io: &dyn GraphIo,
     em: &Emitter<'_>,
@@ -3875,20 +3875,25 @@ async fn call_tool(
     let recorded = result.as_ref().map_or(&[][..], |o| o.recorded_keys.as_slice());
     let handed = result.as_ref().map_or(&[][..], |o| o.owed.as_slice());
     let unrecorded = ctx.ledger_keys.iter().filter(|k| !recorded.contains(k));
-    let mut due: Vec<(String, Usage)> = unrecorded
+    let mut due: Vec<Owed> = unrecorded
         .filter(|_| spent != Usage::default())
-        .map(|k| (k.clone(), spent))
+        .map(|k| (k.clone(), spent, None))
         .collect();
     due.extend(
         handed
             .iter()
-            .filter(|(k, _)| ctx.ledger_keys.contains(k))
+            .filter(|(k, _, _)| ctx.ledger_keys.contains(k))
             .cloned(),
     );
     let mut refused: Vec<Owed> = Vec::new();
-    for (k, usage) in due {
-        if io.agent().ledger().record(&k, usage).await.is_err() {
-            refused.push((k, usage, None));
+    for (k, usage, hold) in due {
+        let ledger = io.agent().ledger();
+        let recorded = match hold {
+            Some(id) => ledger.record_held(&k, usage, id).await,
+            None => ledger.record(&k, usage).await,
+        };
+        if recorded.is_err() {
+            refused.push((k, usage, hold));
         }
     }
     let result = match result {

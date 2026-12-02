@@ -299,7 +299,7 @@ async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
             Ok(ToolOutput::text("ok")
                 .with_usage(spend)
                 .with_recorded_keys(vec!["goal:1".into()])
-                .with_owed(vec![("goal:1".into(), owed)]))
+                .with_owed(vec![("goal:1".into(), owed, None)]))
         }))
         .unwrap();
     let io = io(calls_then_answers(), tools, ledger.clone(), "");
@@ -316,4 +316,134 @@ async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
         "the tool recorded the rest itself"
     );
     assert_eq!(run.usage().cost_usd_micros, 700);
+}
+
+/// A ledger with store holds, refusing every record while `down` is set.
+/// Holds behave as the SQLite store's: `record_held` ends the key's hold
+/// and counts at most once per key, and a released hold keeps what it
+/// recorded.
+#[derive(Default)]
+struct Holding {
+    inner: InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+    next: std::sync::atomic::AtomicU64,
+    holds: std::sync::Mutex<std::collections::HashMap<u64, (u64, Vec<String>, bool)>>,
+}
+
+impl Holding {
+    fn usage_of(&self, key: &str) -> u64 {
+        self.inner.usage(key).cost_usd_micros
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Holding {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, CoreError> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let keys = caps.iter().map(|(k, _)| k.to_string()).collect();
+        self.holds.lock().unwrap().insert(id, (amount, keys, false));
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        let holds = self.holds.lock().unwrap();
+        let live = holds
+            .values()
+            .filter(|(_, keys, ended)| !ended && keys.iter().any(|k| k == key));
+        Ok(live.map(|(amount, _, _)| amount).sum())
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        if let Some(h) = self.holds.lock().unwrap().get_mut(&id) {
+            h.2 = true;
+        }
+        Ok(())
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        if let Some((_, keys, _)) = self.holds.lock().unwrap().get_mut(&hold) {
+            let Some(at) = keys.iter().position(|k| k == key) else {
+                return Ok(());
+            };
+            keys.remove(at);
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A tool hands the graph a debt on `goal:1` under its store hold on
+/// `goal:1` and `user:1`, and the ledger refuses it. The graph keeps the
+/// hold id with the debt, so a settle retried from a checkpoint taken
+/// before the write counts it once and the tool's hold on `user:1` stays.
+#[tokio::test]
+async fn a_graph_settle_retried_after_the_write_counts_a_handed_debt_once() {
+    let ledger = Arc::new(Holding::default());
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    let l = ledger.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            let l = l.clone();
+            async move {
+                let caps = [("goal:1", 1_000_000), ("user:1", 1_000_000)];
+                let troupekit_core::store::Hold::Held(id) = l.hold(&caps, 100).await.unwrap() else {
+                    panic!("the hold fits");
+                };
+                l.down.store(true, Ordering::SeqCst);
+                Ok(ToolOutput::text("ok")
+                    .with_usage(owed)
+                    .with_recorded_keys(vec!["goal:1".into()])
+                    .with_owed(vec![("goal:1".into(), owed, Some(id))]))
+            }
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    for _ in 0..10 {
+        if run.owes() {
+            break;
+        }
+        run.step(&io).await;
+    }
+    assert!(run.owes(), "the refused handed debt stays owed");
+    let cut = run.checkpoint();
+    ledger.down.store(false, Ordering::SeqCst);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.usage_of("goal:1"), 300);
+    assert_eq!(ledger.held("user:1").await.unwrap(), 100, "the graph released the tool's hold");
+    let mut retried = GraphRun::from_checkpoint(&cut).unwrap();
+    assert!(matches!(drive(&mut retried, &io).await, GraphOutcome::Done(_)));
+    assert!(!retried.owes());
+    assert_eq!(
+        ledger.usage_of("goal:1"),
+        300,
+        "a settle retried after the ledger wrote counted the handed debt twice"
+    );
 }

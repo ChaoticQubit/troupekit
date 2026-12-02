@@ -85,7 +85,7 @@ pub struct ToolOutput {
     pub is_error: bool,
     pub usage: Usage,
     pub recorded_keys: Vec<String>,
-    pub owed: Vec<(String, Usage)>,
+    pub owed: Vec<(String, Usage, Option<u64>)>,
 }
 
 impl ToolOutput {
@@ -130,10 +130,11 @@ impl ToolOutput {
     }
 
     /// Hands the caller what the tool still owes under caller keys it
-    /// reports as recorded: per key, the part the ledger has not taken.
-    /// The caller records it, so it is counted once and never dropped.
-    /// Returns the output.
-    pub fn with_owed(mut self, owed: Vec<(String, Usage)>) -> Self {
+    /// reports as recorded: per key, the part the ledger has not taken,
+    /// with the id of the store hold it was admitted under, if any. The
+    /// caller records it with `record_held` when an id is given, so it is
+    /// counted once and never dropped, and never releases that hold.
+    pub fn with_owed(mut self, owed: Vec<(String, Usage, Option<u64>)>) -> Self {
         self.owed = owed;
         self
     }

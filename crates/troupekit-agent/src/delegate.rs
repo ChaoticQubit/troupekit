@@ -446,7 +446,7 @@ impl AgentTool {
         let (recorded, owed) = self.hand_over(&mut run, shared).await;
         assert!(
             recorded.iter().all(|k| ctx.ledger_keys.contains(k))
-                && owed.iter().all(|(k, _)| recorded.contains(k)),
+                && owed.iter().all(|(k, _, _)| recorded.contains(k)),
             "only caller keys are reported as recorded or owed"
         );
         self.reply(member, outcome, run.usage())
@@ -459,12 +459,13 @@ impl AgentTool {
     /// records it again. A stored member is saved without the debt first;
     /// when that save fails, the debt stays with the member and its keys
     /// are left to the caller, which can overcount but never drops spend.
-    /// Output: the keys reported as recorded and the owed entries.
+    /// Output: the keys reported as recorded and the owed entries, each
+    /// with the id of the hold it was admitted under.
     async fn hand_over(
         &self,
         run: &mut AgentRun,
         shared: Vec<String>,
-    ) -> (Vec<String>, Vec<(String, Usage)>) {
+    ) -> (Vec<String>, Vec<(String, Usage, Option<u64>)>) {
         let owed = run.hand_over_owed(&shared);
         if owed.is_empty() {
             return (shared, Vec::new());
@@ -478,7 +479,6 @@ impl AgentTool {
             }
         }
         run.release_if_settled(self.io.as_ref(), &owed).await;
-        let owed = owed.into_iter().map(|(k, u, _)| (k, u)).collect();
         (shared, owed)
     }
 }
