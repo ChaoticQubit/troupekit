@@ -2298,6 +2298,48 @@ async fn a_call_limit_covers_every_resend_of_one_call() {
     );
 }
 
+#[tokio::test]
+async fn a_call_limit_covers_every_try_of_a_retried_call() {
+    let probe = Arc::new(Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    });
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", probe.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    let sent = probe.seen.lock().unwrap()[0].clone();
+    let limits = Limits {
+        call: Some(troupekit_agent::budget::estimate(&sent, &PRICE)),
+        ..Limits::default()
+    };
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 0,
+        max_delay_ms: 0,
+    };
+    let inner = Resends {
+        extra: 0,
+        seen: Mutex::new(Vec::new()),
+    };
+    let retried = RetryModel::new(Box::new(inner), policy).unwrap();
+    let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", Arc::new(retried), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.step(&io).await,
+        StepOutcome::Paused(PauseReason::Budget {
+            limit: "call".into()
+        }),
+        "a call that can bill three tries was budgeted as one"
+    );
+}
+
 /// A ledger that keeps holds and fails the `fail_at`-th `record` call
 /// (1-based) once, so a test can fail recording after one key was
 /// already charged.

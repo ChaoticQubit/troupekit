@@ -101,7 +101,9 @@ impl RetryPolicy {
 /// A stream is retried only while no delta has reached the caller, so a UI
 /// never sees a reply twice. `complete` and `stream` return the reply's own
 /// usage; `complete_billed` and `stream_billed` add every failed try's
-/// usage, which the run records in the ledger.
+/// usage, which the run records in the ledger. `extra_calls` counts every
+/// try `max_attempts` allows, each with the inner model's own extra calls,
+/// so a run reserves the worst case of all of them before the call.
 ///
 /// # Examples
 ///
@@ -252,7 +254,10 @@ impl Model for RetryModel {
     }
 
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
-        self.inner.extra_calls(req)
+        let tries = self.policy.max_attempts;
+        assert!((1..=10).contains(&tries), "new checks the attempt range");
+        let per_try = self.inner.extra_calls(req).saturating_add(1);
+        per_try.saturating_mul(tries) - 1
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
