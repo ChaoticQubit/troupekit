@@ -3,41 +3,6 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-## [0.4.3](https://github.com/ChaoticQubit/troupekit/compare/v0.4.2...v0.4.3) - 2026-12-02
-
-### Changed
-
-- Make migrate's lock-free path text-identical to 0.5
-- Name the parked spend snapshot type
-
-### Fixed
-
-- Open a file that has usage_op without the write lock
-- Skip the migration lock on a file at the latest version
-- Keep record-once ops for the hold retention, as holds are
-- Read parked route spend under the reservation lock again
-- Bill a priced host model's failed call at the request bound
-- Return the reply's own usage from a plain retry or fallback call
-- Write held route spend per hold, at most once
-- Park a reused hold id's spend as loose spend
-- Bill a request whose send failed after it may have left at its bound
-- Hold a route's cloud call in the spend store across processes
-- Bill a failed call of any model at least its bound
-- Release a cancelled route call's store hold on drop
-- Link every crate to the docs site as its homepage
-- Read a route file without blocking on a named pipe (#104)
-- Refuse one named local agent with two sampling settings in a graph (#105)
-- Refuse a graph agent node whose persona turns on tracing (#151)
-- Add UsageLedger::record_once with a record default
-- Embed unchanged files again after the embedder changes
-- Record a call's cost and end its hold as one ledger step
-- Take the settle turn on the ledger a kept hold was admitted on
-- Assert a run's kept holds share one admission ledger
-- Record an op once per key and keep usage_op on a version 3 file
-- Refuse a record-once op outside 1 to 512 chars before any write
-- Record a hold-less owed cost once per saved step
-- Keep an owed entry's index when a step is cut inside its settle
-- Take the next step after settle_owed's settle returns
 ## [0.4.2](https://github.com/ChaoticQubit/troupekit/compare/v0.4.1...v0.4.2) - 2026-12-02
 
 ### Fixed
