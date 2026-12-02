@@ -96,11 +96,13 @@ impl StoreFactory for Factory {
 
 /// The cases a sharded store skips: it declares no ledger, vector,
 /// keyword, blob-cap or multi-process capability.
-const SKIPPED: [&str; 10] = [
+const SKIPPED: [&str; 12] = [
     "blob_above_the_cap_is_too_large",
     "ledger_sums_spend_per_key",
     "ledger_refuses_a_total_above_i64_max",
     "eight_recorders_lose_no_spend",
+    "ledger_records_an_op_once_per_key",
+    "ledger_keeps_an_op_for_thirty_days",
     "vectors_refuse_other_dims",
     "vector_search_matches_a_brute_force_scan",
     "vector_filter_and_k_bound_the_hits",

@@ -282,6 +282,47 @@ impl UsageLedger for PgStore {
         tx.commit().await.map_err(pg)
     }
 
+    /// Adds `usage` to `key` and keeps `(op, key)` in one transaction; a
+    /// kept pair adds nothing. Ops older than 30 days and older than the
+    /// store's `hold_ms` are dropped in the same transaction, a bounded
+    /// batch at a time. Output: `Ok` or a store error.
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let s = self.schema();
+        let horizon = HOLD_RETENTION_MS.max(self.hold_ms());
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        let now = self.now_in(&tx).await?;
+        let cutoff = now.saturating_sub(horizon);
+        assert!(cutoff <= now && horizon >= HOLD_RETENTION_MS);
+        tx.execute_typed(
+            &format!(
+                "DELETE FROM {s}.usage_op WHERE (op, ledger_key) IN (SELECT op, ledger_key FROM {s}.usage_op \
+                 WHERE at_ms < $1 ORDER BY at_ms LIMIT $2 FOR UPDATE SKIP LOCKED)"
+            ),
+            &[(&cutoff, INT8), (&EXPIRED_SWEEP_MAX, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+        lock_keys(&tx, s, &[key]).await?;
+        let new = tx
+            .execute_typed(
+                &format!(
+                    "INSERT INTO {s}.usage_op (op, ledger_key, at_ms) VALUES ($1, $2, $3) \
+                     ON CONFLICT (op, ledger_key) DO NOTHING"
+                ),
+                &[(&op, TEXT), (&key, TEXT), (&now, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        assert!(new <= 1, "an op is kept once per key");
+        if new == 1 {
+            add_usage(&tx, s, key, usage).await?;
+        }
+        tx.commit().await.map_err(pg)
+    }
+
     /// Ends hold `hold` on `key` and adds `usage` to `key` in one
     /// transaction. A hold that is still live but no longer holds `key`
     /// was recorded before, so nothing is added; an unknown or swept hold

@@ -1423,6 +1423,19 @@ impl troupekit_core::store::UsageLedger for Downable {
         }
         self.inner.record(key, usage).await
     }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+        op: &str,
+    ) -> Result<(), CoreError> {
+        let n = self.records.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.down.load(Ordering::SeqCst) || self.refuse.lock().unwrap().contains(&n) {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record_once(key, usage, op).await
+    }
 }
 
 const OWING_FAN: &str = "name = 'owing'\nstart = 's'\n[state]\nseed = 'string'\nmore = 'string'\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'g'\nkind = 'agent'\npersona = 'writer'\nreads = ['seed']\nwrites = 'x'\n[[nodes]]\nid = 'p'\nkind = 'tool'\ntool = 's'\nwrites = 'more'\n[[nodes]]\nid = 'bn'\nkind = 'tool'\ntool = 'a'\nwrites = 'y'\n[[nodes]]\nid = 'dn'\nkind = 'tool'\ntool = 'b'\nwrites = 'z'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'g'\n[[edges]]\nfrom = 's'\nto = 'p'\n[[edges]]\nfrom = 'p'\nto = 'bn'\n[[edges]]\nfrom = 'p'\nto = 'dn'\n[[edges]]\nfrom = 'g'\nto = 'j'\n[[edges]]\nfrom = 'bn'\nto = 'j'\n[[edges]]\nfrom = 'dn'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
@@ -2011,6 +2024,66 @@ async fn a_kept_tool_write_carries_the_spend_its_ledger_refused() {
         ledger.period_total("user-1").await.unwrap(),
         700,
         "recorded once"
+    );
+}
+const ONE_SPEND: &str = "name = 'one'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+/// A tool whose record is refused and then taken by the step-end retry,
+/// in a step whose checkpoint is never saved, is applied again from its
+/// kept write on resume: the kept debt names its record-once op, so the
+/// second record adds nothing and the 700 counts once.
+#[tokio::test]
+async fn a_kept_tool_debt_recorded_before_a_lost_save_counts_once() {
+    use troupekit_core::store::UsageLedger;
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let ledger = Arc::new(Downable::default());
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("a", move |_| ToolOutput::text("a1").with_usage(spend)))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        Vec::<(String, String)>::new(),
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let workflow = Workflow::parse("test/one.toml", ONE_SPEND).unwrap();
+    let mut run = GraphRun::new(workflow, Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let first = ledger.records.load(Ordering::SeqCst);
+    *ledger.refuse.lock().unwrap() = vec![first + 1];
+    gates.open("a");
+    let _lost = run.step_durable(&io, &store).await.unwrap();
+    assert!(!run.owes(), "the step-end retry took the refused 700");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    done(drive(&mut run, &io, &store).await);
+    assert_eq!(
+        gates.calls("a").len(),
+        1,
+        "a's kept result is applied, not run again"
+    );
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once, not 1,400"
     );
 }
 /// A run restored with a refused tool spend in its next step's kept write

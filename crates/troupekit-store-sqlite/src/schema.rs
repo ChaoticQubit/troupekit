@@ -159,11 +159,22 @@ const STEP_5: &str = "
 ALTER TABLE vector_index ADD COLUMN embedder TEXT CHECK (embedder IS NULL OR length(embedder) BETWEEN 1 AND 256);
 ";
 
+const STEP_6: &str = "
+CREATE TABLE usage_op (
+  op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
+  ledger_key TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY (op, ledger_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_op_at ON usage_op (at_ms);
+";
+
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
 /// appended at the end. Step 3 is the step v0.4.1 released; 0.5's steps
 /// follow it, so a file opened by 0.4.1 gets every 0.5 table.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5, STEP_6];
 
 /// What the header of a store file says before any migration.
 /// Read by `read_header` on any connection, keyed or not.

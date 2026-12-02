@@ -513,7 +513,62 @@ impl PartialEq for OwedGuards {
 /// One cost the ledger has not taken: its key, the usage, and the id of
 /// the store hold that covers it, if any, so recording it ends that hold
 /// and a repeated record never counts twice.
-type Owed = (String, Usage, Option<u64>);
+/// One debt the ledger has not taken: the ledger key, the usage, the id
+/// of the hold that covers it and the record-once op that names it. A
+/// checkpoint keeps it as `[key, usage, hold]`, the 0.5 shape, or with the
+/// op as a fourth element.
+#[derive(Debug, Clone, PartialEq)]
+struct Owed {
+    key: String,
+    usage: Usage,
+    hold: Option<u64>,
+    op: Option<String>,
+}
+
+impl From<(String, Usage, Option<u64>)> for Owed {
+    fn from((key, usage, hold): (String, Usage, Option<u64>)) -> Owed {
+        Owed {
+            key,
+            usage,
+            hold,
+            op: None,
+        }
+    }
+}
+
+impl Serialize for Owed {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.op {
+            None => (&self.key, &self.usage, &self.hold).serialize(s),
+            Some(op) => (&self.key, &self.usage, &self.hold, op).serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Owed {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Owed, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            WithOp(String, Usage, Option<u64>, String),
+            Plain(String, Usage, Option<u64>),
+        }
+        Ok(match Shape::deserialize(d)? {
+            Shape::WithOp(key, usage, hold, op) => Owed {
+                key,
+                usage,
+                hold,
+                op: Some(op),
+            },
+            Shape::Plain(key, usage, hold) => Owed {
+                key,
+                usage,
+                hold,
+                op: None,
+            },
+        })
+    }
+}
 
 /// Whether a count is zero, such as owed settle tries or goto moves, so
 /// a checkpoint without them keeps the 0.4.0 shape. Input: the count.
@@ -963,14 +1018,16 @@ impl GraphRun {
     /// loaded by `restore`, that carry spend their ledger refused and have
     /// not given it to `owed` yet: a stopped run never applies them, so
     /// `owes` and `settle_owed` read them here. Read only.
-    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, &[Owed])> {
+    fn pending_kept_owed(&self) -> impl Iterator<Item = (&Slot, Vec<Owed>)> {
         self.marks
             .iter()
             .filter(|m| m.step == self.steps + 1)
             .flat_map(|m| m.done.iter())
             .filter_map(|(slot, f)| match f {
-                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed.as_slice())),
-                Finished::Agent { run, .. } if run.owes() => Some((slot, run.owed())),
+                Finished::Tool { owed, .. } if !owed.is_empty() => Some((slot, owed.clone())),
+                Finished::Agent { run, .. } if run.owes() => {
+                    Some((slot, run.owed().iter().cloned().map(Owed::from).collect()))
+                }
                 _ => None,
             })
             .filter(|(slot, _)| !self.owed_taken.contains(slot))
@@ -1744,7 +1801,8 @@ impl GraphRun {
                 }
                 Finished::Agent { run: kept, .. } => {
                     if !taken {
-                        self.owed.extend(kept.owed().iter().cloned());
+                        self.owed
+                            .extend(kept.owed().iter().cloned().map(Owed::from));
                     }
                     match i.map(|i| &mut self.branches[i].at) {
                         Some(At::Agent { run: current, .. }) if kept.run_id() == current.run_id() => {
@@ -1921,6 +1979,7 @@ impl GraphRun {
             run_id: self.run_id,
             seq: &seq,
             io: io.agent(),
+            attempt: first_seq,
         };
         if self.seq == 0 {
             em.emit(EventBody::RunStarted {
@@ -2047,7 +2106,7 @@ impl GraphRun {
     fn take_pending_kept_owed(&mut self) {
         let pending: Vec<(Slot, Vec<Owed>)> = self
             .pending_kept_owed()
-            .map(|(slot, owed)| (slot.clone(), owed.to_vec()))
+            .map(|(slot, owed)| (slot.clone(), owed))
             .collect();
         for (slot, owed) in pending {
             self.owed.extend(owed);
@@ -2061,11 +2120,18 @@ impl GraphRun {
     /// key took it; agent and child branches settle on their own. Stops at
     /// the first ledger failure and keeps the rest owed. Output: none.
     async fn settle_own_owed(&mut self, io: &dyn GraphIo) {
-        while let Some((key, usage, hold)) = self.owed.first().cloned() {
+        while let Some(Owed {
+            key,
+            usage,
+            hold,
+            op,
+        }) = self.owed.first().cloned()
+        {
             let ledger = io.agent().ledger();
-            let recorded = match hold {
-                Some(id) => ledger.record_held(&key, usage, id).await,
-                None => ledger.record(&key, usage).await,
+            let recorded = match (hold, op) {
+                (Some(id), _) => ledger.record_held(&key, usage, id).await,
+                (None, Some(op)) => ledger.record_once(&key, usage, &op).await,
+                (None, None) => ledger.record(&key, usage).await,
             };
             if recorded.is_err() {
                 return;
@@ -3675,7 +3741,7 @@ fn take_branch_owed(at: &mut At, guards: &mut OwedGuards) -> Vec<Owed> {
         At::Agent { run, .. } => {
             let (owed, holds) = run.take_owed_with_holds();
             guards.0.push(holds);
-            owed
+            owed.into_iter().map(Owed::from).collect()
         }
         At::Flow { run } => run.take_owed(guards),
         _ => Vec::new(),
@@ -3874,6 +3940,7 @@ async fn call_tool(
     ctx: ToolContext,
 ) -> (Result<Value, ToolFailure>, Usage, Vec<Owed>) {
     let ToolNode { node, tool, item } = target;
+    let idem = ctx.idempotency_key.clone();
     let args = match reads(workflow, state, &node.reads, item) {
         Ok(args) => args,
         Err(message) => {
@@ -3939,9 +4006,15 @@ async fn call_tool(
             .cloned(),
     );
     let mut refused: Vec<Owed> = Vec::new();
-    for (k, usage) in due {
+    for (n, (k, usage)) in due.into_iter().enumerate() {
         if io.agent().ledger().record(&k, usage).await.is_err() {
-            refused.push((k, usage, None));
+            let op = idem.as_ref().map(|i| format!("{i}@{}#{n}", em.attempt));
+            refused.push(Owed {
+                key: k,
+                usage,
+                hold: None,
+                op,
+            });
         }
     }
     let result = match result {
@@ -4341,6 +4414,7 @@ mod tests {
                 run_id: run.run_id,
                 seq: &seq,
                 io: io.agent(),
+                attempt: 0,
             };
             let mut done = BTreeMap::new();
             done.insert(

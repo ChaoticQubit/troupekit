@@ -721,6 +721,21 @@ fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Deletes the record-once ops older than `horizon_ms` before `now_ms`, in
+/// the caller's transaction, so a repeated record within the horizon still
+/// finds its op. Output: `Ok` or the database error.
+fn drop_old_ops(tx: &Transaction<'_>, now_ms: i64, horizon_ms: i64) -> Result<(), CoreError> {
+    assert!(
+        horizon_ms >= HOLD_RETENTION_MS,
+        "ops outlive the hold retention"
+    );
+    let cutoff = now_ms.saturating_sub(horizon_ms);
+    assert!(cutoff <= now_ms);
+    tx.execute("DELETE FROM usage_op WHERE at_ms < ?1", [cutoff])
+        .map_err(db)?;
+    Ok(())
+}
+
 #[async_trait]
 impl UsageLedger for SqliteStore {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
@@ -734,6 +749,32 @@ impl UsageLedger for SqliteStore {
         self.call(move |conn| {
             let tx = immediate(conn)?;
             add_usage(&tx, &key, usage)?;
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    /// Adds `usage` to `key` and keeps `(op, key)` in one transaction; a
+    /// kept pair adds nothing. Ops older than 30 days and older than the
+    /// store's `hold_ms` are dropped in the same transaction.
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let (key, op) = (key.to_string(), op.to_string());
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        let horizon_ms = HOLD_RETENTION_MS.max(self.inner.hold_ms);
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let now_ms = clock.now_ms();
+            drop_old_ops(&tx, now_ms, horizon_ms)?;
+            let new = tx
+                .execute(
+                    "INSERT OR IGNORE INTO usage_op (op, ledger_key, at_ms) VALUES (?1, ?2, ?3)",
+                    params![op, key, now_ms],
+                )
+                .map_err(db)?;
+            assert!(new <= 1, "an op is kept once per key");
+            if new == 1 {
+                add_usage(&tx, &key, usage)?;
+            }
             tx.commit().map_err(db)
         })
         .await
