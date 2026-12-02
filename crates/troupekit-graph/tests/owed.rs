@@ -374,6 +374,10 @@ async fn tool_node_records_only_what_a_tool_hands_over_as_owed() {
     assert_eq!(run.usage().cost_usd_micros, 700);
 }
 
+/// One hold of `Holding`: its amount, the keys it still holds, and
+/// whether it ended.
+type HoldRow = (u64, Vec<String>, bool);
+
 /// A ledger with store holds, refusing every record while `down` is set.
 /// Holds behave as the SQLite store's: `record_held` ends the key's hold
 /// and counts at most once per key, and a released hold keeps what it
@@ -383,7 +387,7 @@ struct Holding {
     inner: InMemoryLedger,
     down: std::sync::atomic::AtomicBool,
     next: std::sync::atomic::AtomicU64,
-    holds: std::sync::Mutex<std::collections::HashMap<u64, (u64, Vec<String>, bool)>>,
+    holds: std::sync::Mutex<std::collections::HashMap<u64, HoldRow>>,
 }
 
 impl Holding {

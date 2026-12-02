@@ -2730,6 +2730,22 @@ struct RoomTaker {
     taken: AtomicBool,
 }
 
+/// Takes one refusal from `left` when any remain, with a compare-exchange
+/// loop that runs on every toolchain from the 1.85 MSRV on. Input: the
+/// count. Output: true when a refusal was taken, so the record fails.
+fn take_refusal(left: &AtomicUsize) -> bool {
+    let mut n = left.load(Ordering::SeqCst);
+    loop {
+        if n == 0 {
+            return false;
+        }
+        match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(seen) => n = seen,
+        }
+    }
+}
+
 #[async_trait]
 impl troupekit_core::store::UsageLedger for RoomTaker {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
@@ -2741,10 +2757,7 @@ impl troupekit_core::store::UsageLedger for RoomTaker {
         key: &str,
         usage: troupekit_core::event::Usage,
     ) -> Result<(), CoreError> {
-        let refused = self
-            .refuse
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+        let refused = take_refusal(&self.refuse);
         if refused {
             return Err(CoreError::Store("database is locked".into()));
         }

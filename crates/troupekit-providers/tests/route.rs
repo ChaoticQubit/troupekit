@@ -1128,6 +1128,22 @@ struct HoldingLedger {
     refusals: AtomicUsize,
 }
 
+/// Takes one refusal from `left` when any remain, with a compare-exchange
+/// loop that runs on every toolchain from the 1.85 MSRV on. Input: the
+/// count. Output: true when a refusal was taken, so the record fails.
+fn take_refusal(left: &AtomicUsize) -> bool {
+    let mut n = left.load(Ordering::SeqCst);
+    loop {
+        if n == 0 {
+            return false;
+        }
+        match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(seen) => n = seen,
+        }
+    }
+}
+
 #[async_trait]
 impl troupekit_core::store::UsageLedger for HoldingLedger {
     async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
@@ -1135,10 +1151,7 @@ impl troupekit_core::store::UsageLedger for HoldingLedger {
     }
 
     async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
-        let refused = self
-            .refusals
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+        let refused = take_refusal(&self.refusals);
         if refused {
             return Err(troupekit_core::error::CoreError::Store(
                 "ledger down".into(),

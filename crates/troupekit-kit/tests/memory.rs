@@ -1106,11 +1106,9 @@ async fn knowledge_ingest_bills_its_embeds_to_the_ledger() {
 async fn knowledge_ingest_stops_at_the_period_cap() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
-    let err = priced_reader(dir.path(), ledger.clone(), 5)
-        .build()
-        .await
-        .err()
-        .expect("a 23-byte file at one micro per byte passes a cap of 5");
+    let Err(err) = priced_reader(dir.path(), ledger.clone(), 5).build().await else {
+        panic!("a 23-byte file at one micro per byte passes a cap of 5");
+    };
     assert!(err.to_string().contains("spend cap"), "{err}");
     assert_eq!(
         ledger.usage("team").cost_usd_micros,

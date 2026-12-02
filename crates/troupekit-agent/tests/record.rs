@@ -266,7 +266,7 @@ async fn a_row_still_too_large_without_images_omits_its_bodies() {
     let mut s = setup(vec![text("done")], PRICE);
     let store = FlakyStore::new(0, 3_000);
     s.io.interactions = Some(store.clone());
-    let input = vec![Message::text(Role::User, &"x".repeat(4_000))];
+    let input = vec![Message::text(Role::User, "x".repeat(4_000))];
     let mut run = AgentRun::new(&persona(RECORD_ON), input, Limits::default(), &s.io)
         .await
         .unwrap();
