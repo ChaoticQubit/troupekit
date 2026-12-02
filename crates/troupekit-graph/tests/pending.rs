@@ -1512,6 +1512,25 @@ struct Downable {
     down: AtomicBool,
     records: AtomicUsize,
     refuse: Mutex<Vec<usize>>,
+    log: Mutex<Vec<(usize, String, u64, bool)>>,
+}
+
+impl Downable {
+    /// Counts one record attempt of `usage` under `key` and logs its
+    /// number, key, cost and whether it was refused. Output: the store
+    /// error for a refused attempt, else Ok.
+    fn attempt(&self, key: &str, usage: troupekit_core::event::Usage) -> Result<(), CoreError> {
+        let n = self.records.fetch_add(1, Ordering::SeqCst) + 1;
+        let refused = self.down.load(Ordering::SeqCst) || self.refuse.lock().unwrap().contains(&n);
+        self.log
+            .lock()
+            .unwrap()
+            .push((n, key.to_string(), usage.cost_usd_micros, refused));
+        if refused {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1525,10 +1544,7 @@ impl troupekit_core::store::UsageLedger for Downable {
         key: &str,
         usage: troupekit_core::event::Usage,
     ) -> Result<(), CoreError> {
-        let n = self.records.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.down.load(Ordering::SeqCst) || self.refuse.lock().unwrap().contains(&n) {
-            return Err(CoreError::Store("database is locked".into()));
-        }
+        self.attempt(key, usage)?;
         self.inner.record(key, usage).await
     }
 
@@ -1538,10 +1554,7 @@ impl troupekit_core::store::UsageLedger for Downable {
         usage: troupekit_core::event::Usage,
         op: &str,
     ) -> Result<(), CoreError> {
-        let n = self.records.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.down.load(Ordering::SeqCst) || self.refuse.lock().unwrap().contains(&n) {
-            return Err(CoreError::Store("database is locked".into()));
-        }
+        self.attempt(key, usage)?;
         self.inner.record_once(key, usage, op).await
     }
 }
@@ -1979,8 +1992,8 @@ async fn a_kept_agent_write_that_owes_its_own_cost_is_settled_once() {
     assert_eq!(
         calls,
         2,
-        "the cut step made the agent's second call: user-1 recorded {each}, record attempts {}, refused {:?}, finished {:?}",
-        ledger.records.load(Ordering::SeqCst),
+        "the cut step made the agent's second call: user-1 recorded {each}, attempts (n, key, cost, refused) {:?}, refused {:?}, finished {:?}",
+        ledger.log.lock().unwrap(),
         ledger.refuse.lock().unwrap(),
         gates.finished()
     );
@@ -2119,12 +2132,12 @@ async fn dropping_a_kept_agent_write_keeps_its_debt_and_never_records_the_restor
     assert!(dropped.contains(&"g".to_string()), "{dropped:?}");
     assert!(
         run.owes(),
-        "the dropped write's Y is owed: dropped {dropped:?}, debts {:?}, owed_tries {}, steps {}, user-1 recorded {}, record attempts {}, refused {:?}",
+        "the dropped write's Y is owed: dropped {dropped:?}, debts {:?}, owed_tries {}, steps {}, user-1 recorded {}, attempts (n, key, cost, refused) {:?}, refused {:?}",
         run.debts(),
         run.owed_tries(),
         run.steps(),
         ledger.inner.period_total("user-1").await.unwrap(),
-        ledger.records.load(Ordering::SeqCst),
+        ledger.log.lock().unwrap(),
         ledger.refuse.lock().unwrap()
     );
     let mut run = restart(&store, &run).await;
