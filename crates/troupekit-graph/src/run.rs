@@ -1783,6 +1783,7 @@ impl GraphRun {
             GraphStatus::Running => unreachable!("a step never starts inside another"),
             GraphStatus::Queued | GraphStatus::Checkpointed => {}
         }
+        self.settle_own_owed(io).await;
         self.unread_kept = false;
         self.worked = false;
         self.gone.clear();
@@ -1905,17 +1906,7 @@ impl GraphRun {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let mut tried = !self.owed.is_empty();
-            while let Some((key, usage, hold)) = self.owed.first().cloned() {
-                let ledger = io.agent().ledger();
-                let recorded = match hold {
-                    Some(id) => ledger.record_held(&key, usage, id).await,
-                    None => ledger.record(&key, usage).await,
-                };
-                if recorded.is_err() {
-                    break;
-                }
-                self.owed.remove(0);
-            }
+            self.settle_own_owed(io).await;
             for branch in &mut self.branches {
                 match &mut branch.at {
                     At::Agent { run, .. } if run.owes() => {
@@ -1935,6 +1926,24 @@ impl GraphRun {
             };
             tried
         })
+    }
+
+    /// Records this run's own `owed` list, entry by entry, with
+    /// `record_held` for an entry a hold covers, dropping each once its
+    /// key took it; agent and child branches settle on their own. Stops at
+    /// the first ledger failure and keeps the rest owed. Output: none.
+    async fn settle_own_owed(&mut self, io: &dyn GraphIo) {
+        while let Some((key, usage, hold)) = self.owed.first().cloned() {
+            let ledger = io.agent().ledger();
+            let recorded = match hold {
+                Some(id) => ledger.record_held(&key, usage, id).await,
+                None => ledger.record(&key, usage).await,
+            };
+            if recorded.is_err() {
+                return;
+            }
+            self.owed.remove(0);
+        }
     }
 
     /// Removes and returns everything this run owes: its own refused tool

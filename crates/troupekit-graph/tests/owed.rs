@@ -175,6 +175,46 @@ async fn tool_node_spend_the_ledger_refuses_is_recorded_before_the_run_ends() {
     );
 }
 
+const THREE_TOOLS: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'u'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 'u'\nwrites = 'z'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'c'\n[[edges]]\nfrom = 'c'\nto = 'e'\n";
+
+/// A running graph retries its owed tool spend at the start of each
+/// step, not only once it ends: refused at step 1, the spend is recorded
+/// by the time step 2 returns, and the end of the run records nothing
+/// more.
+#[tokio::test]
+async fn owed_tool_spend_is_retried_at_the_next_step_of_a_running_graph() {
+    let ledger = FailsOnce::new(1);
+    let mut tools = ToolRegistry::new();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| async move {
+            Ok(ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("u", |_, _| async {
+            Ok(ToolOutput::text("free"))
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", THREE_TOOLS).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(run.owes(), "step 1's spend is refused");
+    assert_eq!(ledger.cost("goal:1"), 0);
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(!run.owes(), "step 2 retried the owed spend first");
+    assert_eq!(ledger.cost("goal:1"), 700);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(ledger.cost("goal:1"), 700, "recorded once");
+}
 #[tokio::test]
 async fn raise_budget_with_a_new_key_moves_a_running_agent_branch_to_it() {
     let ledger = Arc::new(InMemoryLedger::default());
