@@ -160,14 +160,14 @@ ALTER TABLE vector_index ADD COLUMN embedder TEXT CHECK (embedder IS NULL OR len
 ";
 
 const STEP_6: &str = "
-CREATE TABLE usage_op (
+CREATE TABLE IF NOT EXISTS usage_op (
   op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
   ledger_key TEXT NOT NULL,
   at_ms INTEGER NOT NULL,
   PRIMARY KEY (op, ledger_key)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX usage_op_at ON usage_op (at_ms);
+CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
 ";
 
 const STEP_7: &str = "
@@ -334,24 +334,54 @@ CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
         rows.map(Result::unwrap).collect()
     }
 
-    /// Step 6 exactly as it landed on the 0.5 line: the record-once op
-    /// table. A 0.5 file that has it is at version 6, before step 7 adds
-    /// the interaction and response cache tables.
+    /// Step 6 exactly as the 0.5 line ships it and 0.4.3 copies it byte for
+    /// byte: the record-once op table, created only when missing, so a
+    /// version 3 file that 0.4.3 gave the table still migrates. A file that
+    /// has it at version 6 gets the cache tables from step 7.
     const LANDED_0_5_STEP_6: &str = "
-CREATE TABLE usage_op (
+CREATE TABLE IF NOT EXISTS usage_op (
   op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
   ledger_key TEXT NOT NULL,
   at_ms INTEGER NOT NULL,
   PRIMARY KEY (op, ledger_key)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX usage_op_at ON usage_op (at_ms);
+CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
 ";
 
     #[test]
     fn step_6_is_the_record_once_step_the_0_5_line_landed() {
         assert_eq!(STEPS[5], LANDED_0_5_STEP_6);
         assert_eq!(crate::SCHEMA_VERSION, 7);
+    }
+
+    /// A version 3 file that 0.4.3 gave the record-once table at open, with
+    /// the step 6 text, migrates to the latest version. The table keeps
+    /// refusing an empty op and still takes each (op, key) pair once.
+    #[test]
+    fn a_version_3_file_that_already_has_the_op_table_migrates() {
+        let mut conn = memory();
+        assert_eq!(migrate(&mut conn, &STEPS[..3]).unwrap(), 3);
+        conn.execute_batch(STEPS[5]).unwrap();
+        assert_eq!(read_header(&conn).unwrap().user_version, 3);
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        assert_eq!(read_header(&conn).unwrap().user_version, 7);
+        let insert = |conn: &Connection, op: &str| {
+            conn.execute(
+                "INSERT INTO usage_op (op, ledger_key, at_ms) VALUES (?1, 'user:1', 1)",
+                [op],
+            )
+        };
+        insert(&conn, "r:1@0#0").unwrap();
+        assert!(
+            insert(&conn, "r:1@0#0").is_err(),
+            "an (op, key) pair is taken once"
+        );
+        assert!(insert(&conn, "").is_err(), "an empty op is refused");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_op", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
     }
 
     /// Opens a version 6 file holding one record-once op through the
