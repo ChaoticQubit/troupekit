@@ -441,8 +441,9 @@ impl AgentRun {
     /// runs return their outcome again and change nothing. With a trace
     /// spec the step nests in the active scope, keeping content only when
     /// both the scope and the spec keep it, or writes its trace file. After
-    /// a failed save, drop the in-memory run and restore it from the store;
-    /// stepping it on records its debt under ops a restore will not reproduce.
+    /// a failed save, or once a step's future was dropped before it returned,
+    /// drop the in-memory run without saving it and restore it from the
+    /// store; stepping or saving it on can record its debt twice.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -1090,8 +1091,9 @@ impl AgentRun {
 /// Drives `run` until it is done, failed, paused or asks for a retry,
 /// saving a checkpoint to `store` before the first step (when the store has
 /// none) and after every step. Returns the last outcome. After a failed
-/// save, drop the in-memory run and restore it from the store; stepping it
-/// on records its debt under ops a restore will not reproduce.
+/// save, or once this future was dropped before it returned, drop the
+/// in-memory run without saving it and restore it from the store; stepping
+/// or saving it on can record its debt twice.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,
