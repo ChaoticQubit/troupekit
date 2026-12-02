@@ -3140,3 +3140,122 @@ async fn a_free_call_on_a_reused_parked_hold_id_keeps_the_first_spend() {
         "the free call released the parked hold, so its spend recorded nothing"
     );
 }
+
+/// A ledger that keeps no holds and whose second `hold` call signals
+/// `entered`, then waits for `release`, so a test acts while an
+/// admission waits on the store. Records add up the cost.
+#[derive(Default)]
+struct SlowHold {
+    total: Mutex<u64>,
+    holds: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowHold {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        if self.holds.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(troupekit_core::store::Hold::Unsupported)
+    }
+}
+
+/// A cloud model whose first call signals `entered`, waits for
+/// `release` and reports `cost`; later calls report `cost` at once.
+#[derive(Default)]
+struct CostlyGated {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+    cost: u64,
+}
+
+#[async_trait]
+impl Model for CostlyGated {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(answer("cloud", self.cost))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_charge_cancelled_while_an_admission_waits_on_the_store_is_counted() {
+    let ledger = Arc::new(SlowHold::default());
+    let cloud = Arc::new(CostlyGated {
+        cost: 2_000_000,
+        ..CostlyGated::default()
+    });
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let model = Arc::new(
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud.clone(), price(1, 2))
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap(),
+    );
+    let first = tokio::spawn({
+        let model = model.clone();
+        async move { model.complete(&req()).await }
+    });
+    cloud.entered.notified().await;
+    let second = tokio::spawn({
+        let model = model.clone();
+        async move { model.complete(&req()).await }
+    });
+    ledger.entered.notified().await;
+    cloud.release.notify_one();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    first.abort();
+    assert!(
+        first.await.unwrap_err().is_cancelled(),
+        "the first call's charge waits on the admission lock"
+    );
+    ledger.release.notify_one();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("the second call ended")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        text(&second),
+        "local",
+        "the cancelled charge parked a cost past the cap, and the cloud call started anyway"
+    );
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
+}
