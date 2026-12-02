@@ -416,7 +416,11 @@ impl AgentTool {
         let mut run = match restored {
             Some(mut run) => {
                 run.tighten(&limits);
-                run.record_handed(self.io.as_ref()).await;
+                if run.record_handed(self.io.as_ref()).await {
+                    if let Some(store) = &self.settings.store {
+                        run.save_next(store.as_ref()).await;
+                    }
+                }
                 run
             }
             None => match self.start(member, task, context, limits).await {
@@ -482,8 +486,9 @@ impl AgentTool {
         Vec<(String, Usage, Option<u64>)>,
         Vec<Reservation>,
     ) {
-        let again = run.handed_again(&shared);
-        let owed = run.hand_over_owed(&shared);
+        let now_ms = self.io.clock().now_ms();
+        let again = run.handed_again(&shared, now_ms);
+        let owed = run.hand_over_owed(&shared, now_ms);
         if owed.is_empty() {
             return (shared, again, Vec::new());
         }

@@ -160,6 +160,60 @@ const EXPIRED_VECTORS_ROUNDS: usize = 16;
 /// The key prefix of every entry stored for matching by meaning.
 const SIMILAR_PREFIX: &str = "similar:";
 
+/// How long a handed entry may be recorded or handed again: one day less
+/// than the 30 days the SQLite and Postgres stores keep an ended hold, so
+/// `record_held` still finds the hold and counts the key at most once.
+const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
+
+/// One debt this run handed its caller: the key, the usage, the id of the
+/// hold that covers it, and the clock time in ms it was handed, `None` for
+/// an entry an earlier 0.5 build saved without one. Saved as an array.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "HandedSaved", into = "HandedSaved")]
+struct Handed {
+    key: String,
+    usage: Usage,
+    hold: u64,
+    at_ms: Option<i64>,
+}
+
+/// The saved form of `Handed`: four items with the hand-over time, or the
+/// three an earlier 0.5 build wrote. Read in that order.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum HandedSaved {
+    At(String, Usage, u64, i64),
+    Untimed(String, Usage, u64),
+}
+
+impl From<HandedSaved> for Handed {
+    fn from(saved: HandedSaved) -> Handed {
+        match saved {
+            HandedSaved::At(key, usage, hold, at) => Handed {
+                key,
+                usage,
+                hold,
+                at_ms: Some(at),
+            },
+            HandedSaved::Untimed(key, usage, hold) => Handed {
+                key,
+                usage,
+                hold,
+                at_ms: None,
+            },
+        }
+    }
+}
+
+impl From<Handed> for HandedSaved {
+    fn from(h: Handed) -> HandedSaved {
+        match h.at_ms {
+            Some(at) => HandedSaved::At(h.key, h.usage, h.hold, at),
+            None => HandedSaved::Untimed(h.key, h.usage, h.hold),
+        }
+    }
+}
+
 /// One agent run as plain serializable data: the persona snapshot, the
 /// conversation, the state, counters, usage and the event sequence. The
 /// host calls `step` and saves `checkpoint()` after every step.
@@ -198,7 +252,7 @@ pub struct AgentRun {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handed: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    handed_out: Vec<(String, Usage, u64)>,
+    handed_out: Vec<Handed>,
     #[serde(skip)]
     passed: Vec<u64>,
     #[serde(skip)]
@@ -695,10 +749,14 @@ impl AgentRun {
     /// marked handed, so this run never releases it while the caller may
     /// still record under it; a handed id no entry left here names is
     /// passed on, so the saved run no longer lists it. A taken entry with
-    /// a hold id is kept in `handed_out`, saved with the run, so a rerun
-    /// of the same call after a caller crash can hand it again.
+    /// a hold id is kept in `handed_out` with `now_ms`, saved with the run,
+    /// so a rerun of the same call after a caller crash can hand it again.
     /// Output: the entries taken, with hold ids.
-    pub(crate) fn hand_over_owed(&mut self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
+    pub(crate) fn hand_over_owed(
+        &mut self,
+        keys: &[String],
+        now_ms: i64,
+    ) -> Vec<(String, Usage, Option<u64>)> {
         let before = self.unrecorded.len();
         let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unrecorded)
             .into_iter()
@@ -712,7 +770,12 @@ impl AgentRun {
         }
         for (k, u, h) in &taken {
             if let Some(id) = h {
-                self.handed_out.push((k.clone(), *u, *id));
+                self.handed_out.push(Handed {
+                    key: k.clone(),
+                    usage: *u,
+                    hold: *id,
+                    at_ms: Some(now_ms),
+                });
             }
         }
         let was = self.handed.clone();
@@ -739,7 +802,7 @@ impl AgentRun {
             let at = self
                 .handed_out
                 .iter()
-                .rposition(|(hk, hu, hid)| hk == k && hu == u && hid == id);
+                .rposition(|h| h.key == *k && h.usage == *u && h.hold == *id);
             let at = at.expect("hand_over_owed kept every entry with an id");
             self.handed_out.remove(at);
         }
@@ -748,34 +811,88 @@ impl AgentRun {
     }
 
     /// Returns the entries with a hold id this run handed over under `keys`
-    /// in earlier calls, as saved with it. A caller that crashed before
-    /// saving its step reruns the call and gets them again; its
-    /// `record_held` adds nothing for a key it already recorded.
+    /// in earlier calls and has not recorded itself, after dropping stale
+    /// ones as `drop_stale_handed` does at `now_ms`. A caller that crashed
+    /// before saving its step reruns the call and gets them again.
     /// Output: the entries, with hold ids, in the order handed.
-    pub(crate) fn handed_again(&self, keys: &[String]) -> Vec<(String, Usage, Option<u64>)> {
+    pub(crate) fn handed_again(
+        &mut self,
+        keys: &[String],
+        now_ms: i64,
+    ) -> Vec<(String, Usage, Option<u64>)> {
+        self.drop_stale_handed(now_ms);
         self.handed_out
             .iter()
-            .filter(|(k, _, _)| keys.contains(k))
-            .map(|(k, u, id)| (k.clone(), *u, Some(*id)))
+            .filter(|h| keys.contains(&h.key))
+            .map(|h| (h.key.clone(), h.usage, Some(h.hold)))
             .collect()
     }
 
     /// Records each entry this run handed over earlier with `record_held`
-    /// under its hold id, so a restored run frees the room share a crashed
-    /// caller never ended. `record_held` counts a key once per hold, so a
-    /// caller recording before or after adds nothing. Stops at the first
-    /// ledger refusal, leaving the rest to the caller. Output: none.
-    pub(crate) async fn record_handed(&self, io: &dyn AgentIo) {
-        for (key, usage, id) in &self.handed_out {
-            if let Err(e) = io.ledger().record_held(key, *usage, *id).await {
+    /// and drops it once recorded, so a restored run frees the room share a
+    /// crashed caller never ended and never records it again. Stale entries
+    /// are dropped first; the first refusal leaves the rest to the caller.
+    /// Output: true when the entries changed, so the run is saved.
+    pub(crate) async fn record_handed(&mut self, io: &dyn AgentIo) -> bool {
+        let before = self.handed_out.clone();
+        self.drop_stale_handed(io.clock().now_ms());
+        while let Some(h) = self.handed_out.first().cloned() {
+            if let Err(e) = io.ledger().record_held(&h.key, h.usage, h.hold).await {
                 trace!(
                     Trace::Budget,
                     "budget.record",
                     ok = false,
                     error = content(e.to_string()),
                 );
-                return;
+                break;
             }
+            self.handed_out.remove(0);
+        }
+        assert!(
+            self.handed_out.len() <= before.len(),
+            "recording only drops entries"
+        );
+        self.handed_out != before
+    }
+
+    /// Gives an entry an earlier 0.5 build saved without a time `now_ms`,
+    /// then drops each entry handed `HANDED_MAX_AGE_MS` or more ago, whose
+    /// hold the store may have swept, so a record could count it twice.
+    /// Each dropped entry is reported as a failed `budget.handed` trace.
+    /// Output: none.
+    fn drop_stale_handed(&mut self, now_ms: i64) {
+        let (stale, fresh): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed_out)
+            .into_iter()
+            .map(|mut h| {
+                h.at_ms.get_or_insert(now_ms);
+                h
+            })
+            .partition(|h| {
+                now_ms.saturating_sub(h.at_ms.expect("stamped above")) >= HANDED_MAX_AGE_MS
+            });
+        self.handed_out = fresh;
+        for h in stale {
+            trace!(
+                Trace::Budget,
+                "budget.handed",
+                ok = false,
+                key = content(h.key.as_str()),
+                cost_usd_micros = h.usage.cost_usd_micros,
+                hold = h.hold,
+                age_ms = now_ms.saturating_sub(h.at_ms.expect("stamped above")),
+            );
+        }
+        assert!(self.handed_out.iter().all(|h| h.at_ms.is_some()));
+    }
+
+    /// Saves this run to `store` as its next step, after `record_handed`
+    /// changed it outside a step. A refused save leaves the step count as
+    /// it was, so the next save in order still fits the store.
+    /// Output: none.
+    pub(crate) async fn save_next(&mut self, store: &dyn CheckpointStore) {
+        self.steps += 1;
+        if store.save(self.checkpoint()).await.is_err() {
+            self.steps -= 1;
         }
     }
 

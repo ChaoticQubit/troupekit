@@ -494,8 +494,9 @@ async fn a_live_member_hands_its_kept_hold_over_with_its_debt() {
 
 /// A member hands `user:1` over with its hold and its caller never records
 /// it. Called again, the restored member records the handed entry under
-/// that hold before it steps, so the hold stops taking the call's room
-/// share; the caller's later `record_held` and a rerun add nothing.
+/// that hold before it steps and drops it, so the hold stops taking the
+/// call's room share and the entry is never handed again; the caller's
+/// late `record_held` and a rerun add nothing.
 #[tokio::test]
 async fn a_restored_member_records_what_it_handed_before_it_steps() {
     let mut r = Restored::live();
@@ -518,8 +519,12 @@ async fn a_restored_member_records_what_it_handed_before_it_steps() {
         0,
         "the handed hold still takes its room share of {share}"
     );
-    assert_eq!(again.owed, [("user:1".to_string(), first.usage, Some(1))]);
-    for (key, usage, id) in &again.owed {
+    assert!(
+        again.owed.is_empty(),
+        "a recorded entry was handed again: {:?}",
+        again.owed
+    );
+    for (key, usage, id) in &first.owed {
         r.ledger
             .record_held(key, *usage, id.unwrap())
             .await
@@ -536,7 +541,8 @@ async fn a_restored_member_records_what_it_handed_before_it_steps() {
 
 /// A live member owes `goal:1` and `user:1` under its one hold and hands
 /// over `user:1` only. The hold is marked handed in the saved member, so
-/// neither this call nor the later one that hands `goal:1` over ends it.
+/// neither this call nor the later one that hands `goal:1` over ends it;
+/// the restored member records the `user:1` it handed before itself.
 #[tokio::test]
 async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
     let mut r = Restored::live();
@@ -557,12 +563,14 @@ async fn a_live_member_never_releases_a_hold_it_shares_with_its_caller() {
     let first = out.usage;
     let out = r.call(&["goal:1", "user:1"]).await;
     assert_eq!(
+        r.ledger.cost("user:1"),
+        first.cost_usd_micros,
+        "the restored member did not record the user:1 it handed before"
+    );
+    assert_eq!(
         out.owed,
-        [
-            ("goal:1".to_string(), out.usage, Some(1)),
-            ("user:1".to_string(), first, Some(1)),
-        ],
-        "the second call hands goal:1 and again the user:1 it handed before"
+        [("goal:1".to_string(), out.usage, Some(1))],
+        "the second call hands goal:1 and never again the user:1 it recorded"
     );
     assert!(
         r.ledger.released().is_empty(),
@@ -1245,4 +1253,96 @@ async fn a_members_refused_tool_spend_survives_a_caller_crash_once() {
         0,
         "a hold outlived the recorded spend"
     );
+}
+
+/// sec-02 G6-1 on SQLite: a stored member hands `user:1` over under hold H
+/// and its caller records it. Past H's expiry, the store's hold retention
+/// and a sweep, two restores of the member drop the stale entry, report it
+/// once with a `budget.handed` trace and never record the spend again.
+#[tokio::test]
+async fn a_member_restored_past_the_hold_retention_never_records_its_handed_debt_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_700_000_000_000));
+    let ledger = Arc::new(RefusingSqlite {
+        inner: troupekit_store_sqlite::SqliteStore::builder(dir.path().join("ledger.db"))
+            .clock(clock.clone())
+            .hold_ms(60_000)
+            .open()
+            .await
+            .unwrap(),
+        refused: std::sync::Mutex::new(vec!["user:1".into()]),
+    });
+    let model = FakeModel::new(vec![text("member answer")]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    member_io.clock = clock.clone();
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default().with_store(Arc::new(Saves::default())),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0)
+        .with_ledger(
+            troupekit_core::store::LedgerId::of(ledger.as_ref()),
+            vec!["user:1".into()],
+        )
+        .with_periods(
+            None,
+            Some(PeriodLimit {
+                key: "user:1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+        );
+    let call = || troupekit_tools::Tool::call(&tool, json!({"task": "Go"}), &ctx);
+    let first = call().await.unwrap();
+    let [(key, usage, Some(hold))] = first.owed.as_slice() else {
+        panic!("the member hands one entry with its hold: {:?}", first.owed);
+    };
+    let spend = usage.cost_usd_micros;
+    assert!(spend > 0);
+    ledger.refused.lock().unwrap().clear();
+    ledger.record_held(key, *usage, *hold).await.unwrap();
+    assert_eq!(ledger.period_total("user:1").await.unwrap(), spend);
+    clock.advance(60_000 + 30 * 24 * 3_600_000 + 1);
+    let troupekit_core::store::Hold::Held(sweep) =
+        ledger.hold(&[("user:1", 1_000_000)], 1).await.unwrap()
+    else {
+        panic!("the sweeping hold fits");
+    };
+    ledger.release(sweep).await.unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let out = tracer.in_scope(call()).await.unwrap();
+        for (k, u, h) in &out.owed {
+            ledger.record_held(k, *u, h.unwrap()).await.unwrap();
+        }
+    }
+    drop(tracer);
+    assert_eq!(
+        ledger.period_total("user:1").await.unwrap(),
+        spend,
+        "a handed entry whose hold was swept was recorded again"
+    );
+    let reports: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["name"] == "budget.handed")
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "the stale entry is reported once: {reports:?}"
+    );
+    assert_eq!(reports[0]["fields"]["ok"], false);
+    assert_eq!(reports[0]["fields"]["hold"], *hold);
+    assert_eq!(reports[0]["fields"]["cost_usd_micros"], spend);
 }

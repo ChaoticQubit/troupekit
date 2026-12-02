@@ -337,3 +337,21 @@ async fn fork_at_message_refuses_a_cut_between_tool_results() {
     let whole = AgentRun::fork_at_message(&cp, 4, None).unwrap();
     assert_eq!(whole.messages().len(), 4);
 }
+
+/// A checkpoint an earlier 0.5 build saved lists each handed entry as key,
+/// usage and hold id, with no hand-over time. It still loads, and saves
+/// back unchanged until a restore stamps the entry with its clock time.
+#[test]
+fn a_handed_entry_saved_without_its_time_still_loads() {
+    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let usage = json!({"input_tokens": 10, "output_tokens": 5, "cost_usd_micros": 20});
+    let mut state = v1_state(run_id, usage.clone());
+    state["handed_out"] = json!([["user:1", usage, 7]]);
+    let cp = Checkpoint {
+        run_id: serde_json::from_value::<RunId>(json!(run_id)).unwrap(),
+        step: 1,
+        state: state.clone(),
+    };
+    let run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(run.checkpoint().state, state);
+}
