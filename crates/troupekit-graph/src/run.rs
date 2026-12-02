@@ -891,8 +891,9 @@ impl GraphRun {
 
     /// Returns true while an agent node, at any depth of child flows, or
     /// tool node spend the run keeps, holds a cost the ledger has not
-    /// taken: the next `step` records it first, even on a failed or waiting
-    /// run, so a host keeps the job queued until it does.
+    /// taken: a step that ends the run tries it once, and the next `step`
+    /// records it first, even on a done, failed or waiting run, so a host
+    /// keeps the job queued until it does.
     pub fn owes(&self) -> bool {
         !self.owed.is_empty()
             || self.branches.iter().any(|b| match &b.at {
@@ -1850,6 +1851,13 @@ impl GraphRun {
                     error: error.clone(),
                 });
             }
+        }
+        let ended = !matches!(
+            outcome,
+            GraphOutcome::Continue | GraphOutcome::RetryAt { .. }
+        );
+        if ended && self.owes() {
+            let _tried = self.settle_owed(io).await;
         }
         self.seq = seq.load(Ordering::SeqCst);
         check_seq_range(first_seq, self.seq);

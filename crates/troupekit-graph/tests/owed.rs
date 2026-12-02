@@ -137,8 +137,11 @@ async fn first_call(run: &mut GraphRun, io: &SimpleGraphIo, model: &FnModel) {
     panic!("the agent never made its first call");
 }
 
+/// A tool's spend the ledger refuses is owed, and the step that ends the
+/// run `Done` records it before it returns, so a host that completes a
+/// done job leaves nothing outside the ledger.
 #[tokio::test]
-async fn tool_node_spend_the_ledger_refuses_is_kept_owed_and_recorded_later() {
+async fn tool_node_spend_the_ledger_refuses_is_recorded_before_the_run_ends() {
     let ledger = FailsOnce::new(1);
     let mut tools = ToolRegistry::new();
     let spend = Usage {
@@ -162,10 +165,9 @@ async fn tool_node_spend_the_ledger_refuses_is_kept_owed_and_recorded_later() {
         matches!(out, GraphOutcome::Done(_)),
         "a ledger failure failed a tool that ran and paid: {out:?}"
     );
-    assert!(run.owes(), "the refused spend is owed");
-    assert_eq!(ledger.cost("goal:1"), 0);
+    assert!(!run.owes(), "the ending step records the refused spend");
+    assert_eq!(ledger.cost("goal:1"), 700);
     run.step(&io).await;
-    assert!(!run.owes());
     assert_eq!(
         ledger.cost("goal:1"),
         700,

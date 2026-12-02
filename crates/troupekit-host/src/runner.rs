@@ -15,12 +15,12 @@ use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
 
-/// The longest wait before a failed or waiting run that still owes a
-/// cost is picked up again to record it, in milliseconds.
+/// The longest wait before a done, failed or waiting run that still owes
+/// a cost is picked up again to record it, in milliseconds.
 const MAX_OWED_RETRY_MS: i64 = 300_000;
 
-/// The wait before the next try to record what a failed or waiting run
-/// owes, after `tries` failed tries in a row: `STORE_RETRY_MS` doubled per
+/// The wait before the next try to record what a done, failed or waiting
+/// run owes, after `tries` failed tries in a row: `STORE_RETRY_MS` doubled per
 /// try, at most `MAX_OWED_RETRY_MS`. Output: the wait in milliseconds.
 fn owed_retry_ms(tries: u32) -> i64 {
     let wait = STORE_RETRY_MS.saturating_mul(1i64 << tries.min(20));
@@ -249,7 +249,9 @@ impl Runner {
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
-            GraphOutcome::Failed(_) | GraphOutcome::Waiting(_) if run.owes() => {
+            GraphOutcome::Failed(_) | GraphOutcome::Waiting(_) | GraphOutcome::Done(_)
+                if run.owes() =>
+            {
                 let wait = owed_retry_ms(run.owed_tries());
                 self.queue.reschedule(lease, self.now() + wait).await
             }
