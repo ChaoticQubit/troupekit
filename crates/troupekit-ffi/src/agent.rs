@@ -1,3 +1,4 @@
+use crate::cancel::{neutral as neutral_token, CancelToken};
 use crate::error::TroupekitError;
 use crate::host::{
     HostModel, HostTool, HostTransport, ModelBridge, ToolBridge, TraceBridge, TraceListener,
@@ -210,28 +211,53 @@ pub struct AgentHandle(Arc<neutral::AgentHandle>);
 
 #[uniffi::export]
 impl AgentHandle {
-    pub async fn run(&self, input: String) -> Result<String, TroupekitError> {
-        Ok(self.0.run(input).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.run(input)).await?)
     }
 
-    pub async fn run_outcome(&self, input: String) -> Result<RunResult, TroupekitError> {
-        Ok(self.0.run_outcome(input).await?.into())
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run_outcome(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<RunResult, TroupekitError> {
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.run_outcome(input))
+                .await?
+                .into(),
+        )
     }
 
     pub async fn start(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.start(input).await?)
     }
 
-    pub async fn resume(&self, run_id: String) -> Result<String, TroupekitError> {
-        Ok(self.0.resume(run_id).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn resume(
+        &self,
+        run_id: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.resume(run_id)).await?)
     }
 
+    #[uniffi::method(default(cancel = None))]
     pub async fn resume_for(
         &self,
         run_id: String,
         budget_ms: u64,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<Progress, TroupekitError> {
-        Ok(self.0.resume_for(run_id, budget_ms).await?.into())
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.resume_for(run_id, budget_ms))
+                .await?
+                .into(),
+        )
     }
 
     pub async fn history(&self, run_id: String) -> Result<Vec<Checkpoint>, TroupekitError> {
@@ -248,17 +274,20 @@ impl AgentHandle {
         Ok(self.0.fork(run_id, step).await?)
     }
 
+    #[uniffi::method(default(cancel = None))]
     pub async fn continue_from(
         &self,
         run_id: String,
         message_index: u64,
         input: String,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<RunResult, TroupekitError> {
-        Ok(self
-            .0
-            .continue_from(run_id, message_index, input)
-            .await?
-            .into())
+        Ok(neutral::until_cancelled(
+            neutral_token(&cancel),
+            self.0.continue_from(run_id, message_index, input),
+        )
+        .await?
+        .into())
     }
 
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {

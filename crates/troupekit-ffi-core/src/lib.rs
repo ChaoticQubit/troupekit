@@ -1,4 +1,5 @@
 mod agent;
+mod cancel;
 mod error;
 mod graph;
 mod history;
@@ -19,6 +20,7 @@ mod stream_tests;
 mod team;
 
 pub use agent::{AgentBuilder, AgentHandle};
+pub use cancel::{until_cancelled, CancelToken};
 pub use error::{ErrorCode, FfiError};
 pub use graph::{GraphBuilder, GraphHandle};
 #[cfg(feature = "knowledge")]

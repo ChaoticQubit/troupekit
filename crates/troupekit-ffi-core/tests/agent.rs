@@ -7,6 +7,8 @@ use troupekit_ffi_core::{
     init, AgentBuilder, ErrorCode, GraphBuilder, HostError, HostModel, HostModelCaps, HostReply,
     HostRequest, HostTool, RuntimeSettings, TokenSink,
 };
+#[cfg(feature = "sqlite")]
+use troupekit_ffi_core::{until_cancelled, CancelToken};
 
 /// Builds the test agent with a host transport that never reaches the
 /// network, so a successful `build` needs no `reqwest` feature.
@@ -286,4 +288,130 @@ fn open_builder_keeps_its_host_transport() {
     let transport = Arc::new(Offline);
     builder.host_transport(transport.clone());
     assert_eq!(Arc::strong_count(&transport), 2);
+}
+
+/// A host model with native tools whose first call waits on `gate`, then
+/// calls `echo`; every later call answers "back". Each call reports 3
+/// input and 1 output token. Input: none. Output: `calls` counts calls.
+#[cfg(feature = "sqlite")]
+struct GatedEcho {
+    gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    calls: AtomicU32,
+}
+
+#[cfg(feature = "sqlite")]
+impl HostModel for GatedEcho {
+    fn id(&self) -> String {
+        "host/gated-echo".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        let mut caps = HostModelCaps::default();
+        caps.tools = true;
+        caps
+    }
+
+    fn generate(
+        &self,
+        _request: HostRequest,
+        _sink: Arc<TokenSink>,
+    ) -> Result<HostReply, HostError> {
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let mut reply = HostReply::default();
+        reply.input_tokens = 3;
+        reply.output_tokens = 1;
+        if first {
+            let _ = self
+                .gate
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+            reply.tool_calls_json =
+                Some(r#"[{"id":"c1","name":"echo","arguments":{"text":"hi"}}]"#.into());
+        } else {
+            reply.text = "back".into();
+        }
+        Ok(reply)
+    }
+}
+
+/// A tool named `echo` that returns its `text` argument unchanged.
+/// Input: the arguments JSON. Output: the raw arguments text.
+#[cfg(feature = "sqlite")]
+struct Echo;
+
+#[cfg(feature = "sqlite")]
+impl HostTool for Echo {
+    fn name(&self) -> String {
+        "echo".into()
+    }
+
+    fn description(&self) -> String {
+        "Repeats the text it is given.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        r#"{"type":"object","properties":{"text":{"type":"string"}}}"#.into()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        Ok(args_json)
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn cancel_token_stops_run_before_next_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (open, gate) = std::sync::mpsc::channel();
+    let model = Arc::new(GatedEcho {
+        gate: std::sync::Mutex::new(gate),
+        calls: AtomicU32::new(0),
+    });
+    let handle = AgentBuilder::new("helper".into())
+        .instructions("Use the echo tool, then answer.".into())
+        .host_model(model.clone())
+        .tool(Arc::new(Echo))
+        .max_turns(4)
+        .sqlite(dir.path().join("runs.db").to_string_lossy().into_owned())
+        .build()
+        .await
+        .unwrap();
+    let run_id = handle.start("hi".into()).await.unwrap();
+    let token = CancelToken::new();
+    let call = tokio::spawn({
+        let handle = handle.clone();
+        let token = token.clone();
+        let run_id = run_id.clone();
+        async move { until_cancelled(Some(&token), handle.resume(run_id)).await }
+    });
+    for _ in 0..500 {
+        if model.calls.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "the first call waits"
+    );
+    token.cancel();
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("a set token ends the call while the model call is in flight")
+        .unwrap();
+    assert_eq!(cancelled.unwrap_err().code, ErrorCode::Cancelled);
+    open.send(()).unwrap();
+    assert_eq!(handle.resume(run_id.clone()).await.unwrap(), "back");
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        2,
+        "the call in flight is never sent again"
+    );
+    let history = handle.history(run_id).await.unwrap();
+    let last = history.last().expect("the run keeps checkpoints");
+    let state: serde_json::Value = serde_json::from_str(&last.state_json).unwrap();
+    assert_eq!(state["usage"]["input_tokens"], 6, "each call billed once");
+    assert_eq!(state["usage"]["output_tokens"], 2, "each call billed once");
 }

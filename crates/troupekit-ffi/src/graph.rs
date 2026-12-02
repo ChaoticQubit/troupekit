@@ -1,4 +1,5 @@
 use crate::agent::AgentBuilder;
+use crate::cancel::{neutral as neutral_token, CancelToken};
 use crate::error::TroupekitError;
 use crate::host::{HostTool, ToolBridge, TraceBridge, TraceListener};
 use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
@@ -121,28 +122,53 @@ pub struct GraphHandle(Arc<neutral::GraphHandle>);
 
 #[uniffi::export]
 impl GraphHandle {
-    pub async fn run(&self, input: String) -> Result<String, TroupekitError> {
-        Ok(self.0.run(input).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.run(input)).await?)
     }
 
-    pub async fn run_result(&self, input: String) -> Result<GraphResult, TroupekitError> {
-        Ok(self.0.run_result(input).await?.into())
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run_result(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<GraphResult, TroupekitError> {
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.run_result(input))
+                .await?
+                .into(),
+        )
     }
 
     pub async fn start(&self, input: String) -> Result<String, TroupekitError> {
         Ok(self.0.start(input).await?)
     }
 
-    pub async fn resume(&self, run_id: String) -> Result<String, TroupekitError> {
-        Ok(self.0.resume(run_id).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn resume(
+        &self,
+        run_id: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.resume(run_id)).await?)
     }
 
+    #[uniffi::method(default(cancel = None))]
     pub async fn resume_for(
         &self,
         run_id: String,
         budget_ms: u64,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<Progress, TroupekitError> {
-        Ok(self.0.resume_for(run_id, budget_ms).await?.into())
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.resume_for(run_id, budget_ms))
+                .await?
+                .into(),
+        )
     }
 
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {
@@ -181,13 +207,19 @@ impl GraphHandle {
         Ok(self.0.replay_from(run_id, node).await?)
     }
 
+    #[uniffi::method(default(cancel = None))]
     pub async fn answer(
         &self,
         run_id: String,
         node: String,
         value_json: String,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<String, TroupekitError> {
-        Ok(self.0.answer(run_id, node, value_json).await?)
+        Ok(neutral::until_cancelled(
+            neutral_token(&cancel),
+            self.0.answer(run_id, node, value_json),
+        )
+        .await?)
     }
 
     pub async fn update_state(

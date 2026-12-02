@@ -1,6 +1,7 @@
 uniffi::setup_scaffolding!();
 
 mod agent;
+mod cancel;
 mod error;
 mod graph;
 mod host;
@@ -8,6 +9,7 @@ mod records;
 mod stream;
 
 pub use agent::{AgentBuilder, AgentHandle};
+pub use cancel::CancelToken;
 pub use error::{ErrorCode, HostError, TroupekitError};
 pub use graph::{GraphBuilder, GraphHandle};
 #[cfg(feature = "knowledge")]
