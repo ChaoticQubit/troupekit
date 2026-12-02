@@ -443,9 +443,11 @@ impl AgentRun {
     /// both the scope and the spec keep it, or writes its trace file. After
     /// a failed save, or once a step's future was dropped before it returned,
     /// drop the in-memory run without saving it and restore it from the
-    /// store; stepping or saving it on can record its debt twice. A ledger
-    /// write that committed but returned an error stays owed the same way:
-    /// stepping on can record it twice, and a restore reruns its call.
+    /// store; stepping or saving it on can record its debt twice. That
+    /// restore does not cover a ledger write that commits and then returns
+    /// an error: the cost stays owed in the run, and the next step records
+    /// it again, which a host cannot prevent before 0.5. The SQLite and
+    /// Postgres stores record through a store hold and are not affected.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -1095,9 +1097,11 @@ impl AgentRun {
 /// none) and after every step. Returns the last outcome. After a failed
 /// save, or once this future was dropped before it returned, drop the
 /// in-memory run without saving it and restore it from the store; stepping
-/// or saving it on can record its debt twice. A ledger write that committed
-/// but returned an error stays owed the same way: stepping on can record it
-/// twice, and a restore reruns its call.
+/// or saving it on can record its debt twice. That restore does not cover a
+/// ledger write that commits and then returns an error: the cost stays owed
+/// in the run, and the next step records it again, which a host cannot
+/// prevent before 0.5. The SQLite and Postgres stores record through a
+/// store hold and are not affected.
 pub async fn drive(
     run: &mut AgentRun,
     io: &dyn AgentIo,
