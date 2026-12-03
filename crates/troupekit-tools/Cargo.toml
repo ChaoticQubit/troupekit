@@ -24,7 +24,7 @@ url = "2"
 percent-encoding = "2"
 toml = "1"
 schemars = "1"
-jsonschema = { version = "0.60", default-features = false }
+jsonschema = { version = "0.63", default-features = false }
 
 [features]
 default = ["reqwest"]
