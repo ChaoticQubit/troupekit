@@ -204,11 +204,12 @@ impl HostModelAdapter {
 
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
-        let Some(job) = self.stuck.spawn(move || host.capabilities()) else {
+        let Some(mut job) = self.stuck.spawn(move || host.capabilities()) else {
             return Err(failed(self.refused()));
         };
-        let read = tokio::time::timeout(HOST_IDLE, job).await;
+        let read = tokio::time::timeout(HOST_IDLE, &mut job).await;
         let Ok(read) = read else {
+            job.abandon();
             return Err(stalled(format!(
                 "host model `{}` did not answer capabilities within {} s",
                 self.id,
@@ -251,6 +252,7 @@ impl HostModelAdapter {
                 () = rest.active() => {}
                 joined = &mut job => break joined,
                 () = tokio::time::sleep(crate::host::HOST_IDLE) => {
+                    job.abandon();
                     return Err(FailedCall {
                         error: stalled(format!(
                             "host model `{}` sent nothing for {} s",

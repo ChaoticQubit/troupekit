@@ -105,6 +105,7 @@ impl Transport for HostTransportAdapter {
             sent = &mut job => (head_rx.try_recv().ok(), Some(sent)),
             () = tokio::time::sleep(HOST_IDLE) => {
                 sink.close();
+                job.abandon();
                 return Err(stalled("a response head"));
             }
         };
@@ -193,6 +194,9 @@ impl Body for HostBody {
             return next;
         }
         self.sink.close();
+        if let Done::Running(job) = &self.job {
+            job.abandon();
+        }
         Err(stalled("body chunk"))
     }
 }
