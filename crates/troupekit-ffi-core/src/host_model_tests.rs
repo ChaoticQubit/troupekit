@@ -622,6 +622,64 @@ async fn a_priced_host_model_that_stalls_bills_the_request_bound() {
     );
 }
 
+#[derive(Default)]
+struct StallsFirst {
+    generated: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::host::HostModel for StallsFirst {
+    fn id(&self) -> String {
+        "host/stalls-first".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        HostModelCaps::default()
+    }
+
+    fn generate(
+        &self,
+        _request: crate::records::HostRequest,
+        _sink: std::sync::Arc<TokenSink>,
+    ) -> Result<HostReply, crate::records::HostError> {
+        let seen = self
+            .generated
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if seen < crate::host::MAX_STUCK {
+            std::thread::sleep(crate::host::HOST_STALL);
+        }
+        Ok(text_reply("done"))
+    }
+}
+
+/// A priced host model with its stuck calls at the limit refuses the next
+/// call before the host sees it, so that call bills nothing.
+#[tokio::test]
+async fn a_host_model_with_its_stuck_calls_at_the_limit_refuses_the_next_and_bills_nothing() {
+    let host = std::sync::Arc::new(StallsFirst::default());
+    let (model, _) = crate::host_model::wrap_model(host.clone(), true).unwrap();
+    for _ in 0..crate::host::MAX_STUCK {
+        let failed = model.complete_billed(&plain()).await.unwrap_err();
+        assert_eq!(
+            failed.error.kind,
+            troupekit_core::error::ProviderErrorKind::Stalled
+        );
+    }
+    let failed = tokio::time::timeout(crate::host::HOST_IDLE / 2, model.complete_billed(&plain()))
+        .await
+        .expect("a refused call does not wait on the host")
+        .unwrap_err();
+    assert!(
+        failed.error.message.contains("is refused"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(failed.usage, troupekit_core::event::Usage::default());
+    assert_eq!(
+        host.generated.load(std::sync::atomic::Ordering::SeqCst),
+        crate::host::MAX_STUCK
+    );
+}
+
 #[tokio::test]
 async fn host_model_streaming_inside_the_idle_limit_answers() {
     let host = std::sync::Arc::new(Slow {

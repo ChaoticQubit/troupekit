@@ -6,8 +6,12 @@ use crate::runtime::check_input;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use troupekit_core::http::{HttpError, HttpErrorKind};
 use troupekit_core::tool::ToolSpec;
@@ -30,6 +34,112 @@ pub(crate) const HOST_IDLE: Duration = Duration::from_millis(200);
 /// short enough that the test runtime's shutdown does not wait long.
 #[cfg(test)]
 pub(crate) const HOST_STALL: Duration = Duration::from_secs(2);
+
+/// How many callbacks of one wrapped host may still run after troupekit
+/// stopped waiting on them before its next call is refused. Each holds a
+/// thread of the runtime's blocking pool until the host returns.
+#[cfg(not(test))]
+pub(crate) const MAX_STUCK: usize = 16;
+
+#[cfg(not(test))]
+const _: () = assert!(MAX_STUCK == 16, "the host trait docs say 16");
+
+/// `MAX_STUCK` in this crate's unit tests, so a test reaches it with a
+/// few stalled calls.
+#[cfg(test)]
+pub(crate) const MAX_STUCK: usize = 2;
+
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const ABANDONED: u8 = 2;
+
+/// The callbacks of one wrapped host that troupekit stopped waiting on,
+/// after a timeout or a cancel, and that still run on a blocking thread.
+#[derive(Default)]
+pub(crate) struct Stuck(Arc<AtomicUsize>);
+
+impl Stuck {
+    /// Runs `call` on a blocking thread, catching a panic, and returns its
+    /// job. Returns `None` without running it while [`MAX_STUCK`] earlier
+    /// callbacks of this host still run after troupekit stopped waiting.
+    pub(crate) fn spawn<T, F>(&self, call: F) -> Option<HostJob<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if self.count() >= MAX_STUCK {
+            return None;
+        }
+        let state = Arc::new(AtomicU8::new(RUNNING));
+        let finish = Finish {
+            state: state.clone(),
+            stuck: self.0.clone(),
+        };
+        let handle = tokio::task::spawn_blocking(move || {
+            let _finish = finish;
+            catch_unwind(AssertUnwindSafe(call))
+        });
+        Some(HostJob {
+            handle,
+            state,
+            stuck: self.0.clone(),
+        })
+    }
+
+    /// Returns how many callbacks of this host still run unwaited.
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Marks a callback done when its blocking closure ends, returning or
+/// panicking, and frees its slot if troupekit had stopped waiting on it.
+struct Finish {
+    state: Arc<AtomicU8>,
+    stuck: Arc<AtomicUsize>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        if self.state.swap(DONE, Ordering::AcqRel) == ABANDONED {
+            let before = self.stuck.fetch_sub(1, Ordering::AcqRel);
+            assert!(before > 0, "a stuck slot is freed once");
+        }
+    }
+}
+
+/// A host callback running on a blocking thread. Awaiting it gives the
+/// closure's result; dropping it before the callback returns counts the
+/// callback as stuck until it does.
+pub(crate) struct HostJob<T> {
+    handle: tokio::task::JoinHandle<std::thread::Result<T>>,
+    state: Arc<AtomicU8>,
+    stuck: Arc<AtomicUsize>,
+}
+
+impl<T> Future for HostJob<T> {
+    type Output = Result<std::thread::Result<T>, tokio::task::JoinError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().handle).poll(cx)
+    }
+}
+
+impl<T> Drop for HostJob<T> {
+    fn drop(&mut self) {
+        if self.state.load(Ordering::Acquire) == DONE {
+            return;
+        }
+        self.stuck.fetch_add(1, Ordering::AcqRel);
+        let marked =
+            self.state
+                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire);
+        if marked.is_err() {
+            let before = self.stuck.fetch_sub(1, Ordering::AcqRel);
+            assert!(before > 0, "the slot taken above is still counted");
+        }
+    }
+}
 
 pub(crate) const MAX_TOOL_NAME_BYTES: usize = 64;
 pub(crate) const MAX_TOOL_DESCRIPTION_BYTES: usize = 16 * 1024;
@@ -113,7 +223,8 @@ pub trait HostTool: Send + Sync {
     /// returns the result text, at most 1 MiB.
     ///
     /// Runs on a blocking worker thread; after 300 s the run goes on with
-    /// a timeout error result.
+    /// a timeout error result. While 16 earlier calls still run past that
+    /// timeout, the next call is refused with an error result, unrun.
     ///
     /// # Errors
     ///
@@ -137,7 +248,9 @@ pub trait HostModel: Send + Sync {
     /// returns the whole reply with token counts.
     ///
     /// Runs on a blocking worker thread; 300 s with no delta and no reply
-    /// fails the call as stalled.
+    /// fails the call as stalled. While 16 earlier calls, `capabilities`
+    /// included, still run past that timeout, the next call fails unrun
+    /// and bills nothing.
     ///
     /// # Errors
     ///
@@ -156,6 +269,8 @@ pub trait HostEmbedder: Send + Sync {
 
     /// Embeds `texts`, one vector per text, in order.
     /// Runs on a blocking worker thread; after 300 s the call fails.
+    /// While 16 earlier calls still run past that timeout, the next call
+    /// fails unrun.
     ///
     /// # Errors
     ///
@@ -172,7 +287,8 @@ pub trait HostTransport: Send + Sync {
     /// returns `Ok` once the body is done.
     ///
     /// Runs on a blocking worker thread; 300 s without the head or between
-    /// chunks fails the call as a timeout.
+    /// chunks fails the call as a timeout. While 16 earlier sends still run
+    /// past that timeout, the next send fails unrun and bills nothing.
     ///
     /// # Errors
     ///
@@ -466,12 +582,17 @@ pub(crate) fn host_tool(host: Arc<dyn HostTool>) -> Result<HostToolAdapter, FfiE
         schema,
         hosted: None,
     };
-    Ok(HostToolAdapter { host, spec })
+    Ok(HostToolAdapter {
+        host,
+        spec,
+        stuck: Stuck::default(),
+    })
 }
 
 pub(crate) struct HostToolAdapter {
     host: Arc<dyn HostTool>,
     spec: ToolSpec,
+    stuck: Stuck,
 }
 
 #[async_trait]
@@ -483,13 +604,14 @@ impl Tool for HostToolAdapter {
     async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let host = self.host.clone();
         let args_json = args.to_string();
-        let called = tokio::time::timeout(
-            HOST_IDLE,
-            tokio::task::spawn_blocking(move || {
-                catch_unwind(AssertUnwindSafe(|| host.call(args_json)))
-            }),
-        )
-        .await;
+        let Some(job) = self.stuck.spawn(move || host.call(args_json)) else {
+            return Ok(ToolOutput::error(format!(
+                "host tool `{}` is refused: {MAX_STUCK} earlier calls still run past the {} s timeout",
+                self.spec.name,
+                HOST_IDLE.as_secs()
+            )));
+        };
+        let called = tokio::time::timeout(HOST_IDLE, job).await;
         let panicked = || ToolOutput::error(format!("host tool `{}` panicked", self.spec.name));
         let output = match called {
             Ok(Ok(Ok(Ok(text)))) => ToolOutput::text(text),
@@ -528,6 +650,7 @@ pub(crate) fn wrap_embedder(
     Ok(Arc::new(HostEmbedderAdapter {
         host,
         dims: dims as usize,
+        stuck: Stuck::default(),
     }))
 }
 
@@ -535,6 +658,7 @@ pub(crate) fn wrap_embedder(
 struct HostEmbedderAdapter {
     host: Arc<dyn HostEmbedder>,
     dims: usize,
+    stuck: Stuck,
 }
 
 #[cfg(feature = "knowledge")]
@@ -553,13 +677,13 @@ impl troupekit_context::embed::Embedder for HostEmbedderAdapter {
         for batch in texts.chunks(MAX_EMBED_BATCH) {
             let host = self.host.clone();
             let sent = batch.to_vec();
-            let called = tokio::time::timeout(
-                HOST_IDLE,
-                tokio::task::spawn_blocking(move || {
-                    catch_unwind(AssertUnwindSafe(|| host.embed(sent)))
-                }),
-            )
-            .await;
+            let Some(job) = self.stuck.spawn(move || host.embed(sent)) else {
+                return Err(ContextError::Embed(format!(
+                    "host embedder is refused: {MAX_STUCK} earlier batches still run past the {} s timeout",
+                    HOST_IDLE.as_secs()
+                )));
+            };
+            let called = tokio::time::timeout(HOST_IDLE, job).await;
             let Ok(called) = called else {
                 return Err(ContextError::Embed(format!(
                     "host embedder did not answer within {} s",

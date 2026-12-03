@@ -1,11 +1,9 @@
-use crate::host::{HOST_IDLE, HostTransport, HttpSink};
+use crate::host::{HOST_IDLE, HostJob, HostTransport, HttpSink, MAX_STUCK, Stuck};
 use crate::records::{HostError, HostHeader, HostHttpRequest};
 use async_trait::async_trait;
 use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 use troupekit_core::http::{Body, HttpError, HttpErrorKind, HttpRequest, HttpResponse, Transport};
 
 pub(crate) const CHUNK_QUEUE: usize = 64;
@@ -39,6 +37,7 @@ pub(crate) fn wrap_transport(
         base,
         plain_ok,
         cap,
+        stuck: Stuck::default(),
     })
 }
 
@@ -47,6 +46,7 @@ struct HostTransportAdapter {
     base: String,
     plain_ok: bool,
     cap: usize,
+    stuck: Stuck,
 }
 
 impl HostTransportAdapter {
@@ -91,9 +91,15 @@ impl Transport for HostTransportAdapter {
         let sink = Arc::new(HttpSink::open(head_tx, chunk_tx, self.cap));
         let host = self.host.clone();
         let job_sink = sink.clone();
-        let mut job = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.send(request, job_sink)))
-        });
+        let Some(mut job) = self.stuck.spawn(move || host.send(request, job_sink)) else {
+            return Err(HttpError::new(
+                HttpErrorKind::Blocked,
+                format!(
+                    "host transport is refused: {MAX_STUCK} earlier sends still run past the {} s timeout",
+                    HOST_IDLE.as_secs()
+                ),
+            ));
+        };
         let (head, finished) = tokio::select! {
             head = &mut head_rx => (head.ok(), None),
             sent = &mut job => (head_rx.try_recv().ok(), Some(sent)),
@@ -160,7 +166,7 @@ fn failure(sent: Result<Sent, tokio::task::JoinError>) -> Option<String> {
 }
 
 enum Done {
-    Running(JoinHandle<Sent>),
+    Running(HostJob<Result<(), HostError>>),
     Finished(Option<String>),
 }
 

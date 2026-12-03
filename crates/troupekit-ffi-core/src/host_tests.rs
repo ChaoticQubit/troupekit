@@ -1,6 +1,7 @@
-use crate::host::{HostTool, MAX_TOOL_OUTPUT_BYTES, wrap_tool};
+use crate::host::{HOST_IDLE, HOST_STALL, HostTool, MAX_STUCK, MAX_TOOL_OUTPUT_BYTES, wrap_tool};
 use crate::records::HostError;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_tools::ToolContext;
 
@@ -145,6 +146,53 @@ async fn host_tool_that_never_answers_is_an_error_output() {
     .unwrap();
     assert!(out.is_error);
     assert!(out.content.contains("did not answer"), "{}", out.content);
+}
+
+#[derive(Default)]
+struct StallsFirst {
+    calls: AtomicUsize,
+}
+
+impl HostTool for StallsFirst {
+    fn name(&self) -> String {
+        "stalls_first".into()
+    }
+
+    fn description(&self) -> String {
+        "Stalls on its first calls, then answers.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        r#"{"type":"object"}"#.into()
+    }
+
+    fn call(&self, _args_json: String) -> Result<String, HostError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < MAX_STUCK {
+            std::thread::sleep(HOST_STALL);
+        }
+        Ok("answered".into())
+    }
+}
+
+#[tokio::test]
+async fn a_host_tool_with_its_stuck_calls_at_the_limit_is_refused_until_they_return() {
+    let host = Arc::new(StallsFirst::default());
+    let tool = wrap_tool(host.clone()).unwrap();
+    for _ in 0..MAX_STUCK {
+        let out = tool.call(json!({}), &ToolContext::default()).await.unwrap();
+        assert!(out.content.contains("did not answer"), "{}", out.content);
+    }
+    let out = tokio::time::timeout(HOST_IDLE / 2, tool.call(json!({}), &ToolContext::default()))
+        .await
+        .expect("a refused call does not wait on the host")
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.content.contains("is refused"), "{}", out.content);
+    assert_eq!(host.calls.load(Ordering::SeqCst), MAX_STUCK);
+    tokio::time::sleep(HOST_STALL + 2 * HOST_IDLE).await;
+    let out = tool.call(json!({}), &ToolContext::default()).await.unwrap();
+    assert_eq!(out.content, "answered");
+    assert_eq!(host.calls.load(Ordering::SeqCst), MAX_STUCK + 1);
 }
 
 #[cfg(feature = "knowledge")]
