@@ -259,6 +259,44 @@ mod embedder {
         assert!(error.contains("did not answer"), "{error}");
     }
 
+    #[derive(Default)]
+    struct StallsFirst {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HostEmbedder for StallsFirst {
+        fn dims(&self) -> u32 {
+            2
+        }
+
+        fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, HostError> {
+            let seen = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen < crate::host::MAX_STUCK {
+                std::thread::sleep(crate::host::HOST_STALL);
+            }
+            Ok(good(texts.len(), 2))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedder_with_its_stuck_batches_at_the_limit_refuses_the_next_unrun() {
+        let host = Arc::new(StallsFirst::default());
+        let embedder = wrap_embedder(host.clone()).unwrap();
+        for _ in 0..crate::host::MAX_STUCK {
+            let error = embedder.embed(&texts(1)).await.unwrap_err().to_string();
+            assert!(error.contains("did not answer"), "{error}");
+        }
+        let got = tokio::time::timeout(crate::host::HOST_IDLE / 2, embedder.embed(&texts(1)))
+            .await
+            .expect("a refused batch does not wait on the host");
+        let error = got.unwrap_err().to_string();
+        assert!(error.contains("is refused"), "{error}");
+        assert_eq!(
+            host.calls.load(std::sync::atomic::Ordering::SeqCst),
+            crate::host::MAX_STUCK
+        );
+    }
+
     #[tokio::test]
     async fn embedder_batches_at_256() {
         let host = shaped(3, good);
