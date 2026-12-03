@@ -426,3 +426,58 @@ async fn transport_slower_than_the_idle_limit_overall_still_answers() {
     let body = body_of(transport.as_ref(), &format!("{BASE}/chat")).await;
     assert_eq!(body, Ok(b"aaaaaaaa".to_vec()));
 }
+
+/// A host transport with its stuck sends at the limit refuses the next
+/// send before the host sees it, so the model call over it bills nothing.
+#[tokio::test]
+async fn a_transport_with_its_stuck_sends_at_the_limit_refuses_the_next_and_bills_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use troupekit_core::event::Usage;
+    use troupekit_providers::model::{Endpoint, HttpModel, Model};
+    use troupekit_providers::request::CompletionRequest;
+    use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
+    let sends = Arc::new(AtomicUsize::new(0));
+    let seen = sends.clone();
+    let stalls = host(Box::new(move |_, _| {
+        if seen.fetch_add(1, Ordering::SeqCst) < crate::host::MAX_STUCK {
+            std::thread::sleep(crate::host::HOST_STALL);
+        }
+        Ok(())
+    }));
+    let transport = wrap_transport(stalls, BASE, false, 1024);
+    let endpoint = Endpoint {
+        protocol: Protocol::Anthropic,
+        base_url: BASE.into(),
+        auth: AuthStyle::NoKey,
+        quirks: Quirks::default(),
+    };
+    let model = HttpModel::new("vendor/m-1", "m-1", endpoint, None, transport).unwrap();
+    let req = CompletionRequest::user("hi", 10);
+    for _ in 0..crate::host::MAX_STUCK {
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            failed.error.kind,
+            troupekit_core::error::ProviderErrorKind::Stalled,
+            "{}",
+            failed.error
+        );
+        assert!(failed.usage.output_tokens >= u64::from(req.max_tokens));
+    }
+    let failed = tokio::time::timeout(crate::host::HOST_IDLE / 2, model.complete_billed(&req))
+        .await
+        .expect("a refused send does not wait on the host")
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::BadRequest,
+        "{}",
+        failed.error
+    );
+    assert!(
+        failed.error.message.contains("is refused"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(failed.usage, Usage::default());
+    assert_eq!(sends.load(Ordering::SeqCst), crate::host::MAX_STUCK);
+}

@@ -103,8 +103,13 @@ impl RunState {
 pub enum StepOutcome {
     /// Step again.
     Continue,
-    /// A transient provider or ledger failure left the state unchanged;
-    /// step again later.
+    /// A transient provider or ledger failure; step again later.
+    ///
+    /// The run may still owe the ledger a call's spend: when that spend is
+    /// not recorded yet, a step that ends the run returns `Retry` with the
+    /// state already done, failed or paused. Each later step tries to
+    /// record that spend, returning `Retry` again while the ledger fails,
+    /// and returns the final outcome once it is recorded.
     Retry {
         /// The failure.
         error: String,

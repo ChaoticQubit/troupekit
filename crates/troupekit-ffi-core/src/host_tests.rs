@@ -1,6 +1,7 @@
-use crate::host::{HostTool, MAX_TOOL_OUTPUT_BYTES, wrap_tool};
+use crate::host::{HOST_IDLE, HOST_STALL, HostTool, MAX_STUCK, MAX_TOOL_OUTPUT_BYTES, wrap_tool};
 use crate::records::HostError;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_tools::ToolContext;
 
@@ -147,6 +148,53 @@ async fn host_tool_that_never_answers_is_an_error_output() {
     assert!(out.content.contains("did not answer"), "{}", out.content);
 }
 
+#[derive(Default)]
+struct StallsFirst {
+    calls: AtomicUsize,
+}
+
+impl HostTool for StallsFirst {
+    fn name(&self) -> String {
+        "stalls_first".into()
+    }
+
+    fn description(&self) -> String {
+        "Stalls on its first calls, then answers.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        r#"{"type":"object"}"#.into()
+    }
+
+    fn call(&self, _args_json: String) -> Result<String, HostError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < MAX_STUCK {
+            std::thread::sleep(HOST_STALL);
+        }
+        Ok("answered".into())
+    }
+}
+
+#[tokio::test]
+async fn a_host_tool_with_its_stuck_calls_at_the_limit_is_refused_until_they_return() {
+    let host = Arc::new(StallsFirst::default());
+    let tool = wrap_tool(host.clone()).unwrap();
+    for _ in 0..MAX_STUCK {
+        let out = tool.call(json!({}), &ToolContext::default()).await.unwrap();
+        assert!(out.content.contains("did not answer"), "{}", out.content);
+    }
+    let out = tokio::time::timeout(HOST_IDLE / 2, tool.call(json!({}), &ToolContext::default()))
+        .await
+        .expect("a refused call does not wait on the host")
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.content.contains("is refused"), "{}", out.content);
+    assert_eq!(host.calls.load(Ordering::SeqCst), MAX_STUCK);
+    tokio::time::sleep(HOST_STALL + 2 * HOST_IDLE).await;
+    let out = tool.call(json!({}), &ToolContext::default()).await.unwrap();
+    assert_eq!(out.content, "answered");
+    assert_eq!(host.calls.load(Ordering::SeqCst), MAX_STUCK + 1);
+}
+
 #[cfg(feature = "knowledge")]
 mod embedder {
     use crate::ErrorCode;
@@ -209,6 +257,44 @@ mod embedder {
             .expect("the run waited on the host embedder");
         let error = got.unwrap_err().to_string();
         assert!(error.contains("did not answer"), "{error}");
+    }
+
+    #[derive(Default)]
+    struct StallsFirst {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HostEmbedder for StallsFirst {
+        fn dims(&self) -> u32 {
+            2
+        }
+
+        fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, HostError> {
+            let seen = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen < crate::host::MAX_STUCK {
+                std::thread::sleep(crate::host::HOST_STALL);
+            }
+            Ok(good(texts.len(), 2))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedder_with_its_stuck_batches_at_the_limit_refuses_the_next_unrun() {
+        let host = Arc::new(StallsFirst::default());
+        let embedder = wrap_embedder(host.clone()).unwrap();
+        for _ in 0..crate::host::MAX_STUCK {
+            let error = embedder.embed(&texts(1)).await.unwrap_err().to_string();
+            assert!(error.contains("did not answer"), "{error}");
+        }
+        let got = tokio::time::timeout(crate::host::HOST_IDLE / 2, embedder.embed(&texts(1)))
+            .await
+            .expect("a refused batch does not wait on the host");
+        let error = got.unwrap_err().to_string();
+        assert!(error.contains("is refused"), "{error}");
+        assert_eq!(
+            host.calls.load(std::sync::atomic::Ordering::SeqCst),
+            crate::host::MAX_STUCK
+        );
     }
 
     #[tokio::test]

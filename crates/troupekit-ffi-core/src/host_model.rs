@@ -1,9 +1,8 @@
 use crate::error::{ErrorCode, FfiError};
-use crate::host::{HostModel, TokenSink};
+use crate::host::{HOST_IDLE, HostModel, MAX_STUCK, Stuck, TokenSink};
 use crate::records::{HostMessage, HostModelCaps, HostReply, HostRequest};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
@@ -46,6 +45,7 @@ pub(crate) fn wrap_model(
             host,
             id: id.clone(),
             priced,
+            stuck: Stuck::default(),
         }),
         id,
     ))
@@ -55,6 +55,7 @@ struct HostModelAdapter {
     host: Arc<dyn HostModel>,
     id: String,
     priced: bool,
+    stuck: Stuck,
 }
 
 #[async_trait]
@@ -173,6 +174,17 @@ impl HostModelAdapter {
         usage
     }
 
+    /// The message of a call refused because [`MAX_STUCK`] earlier
+    /// callbacks of this host still run past the timeout. The host never
+    /// sees the call, so it bills nothing.
+    fn refused(&self) -> String {
+        format!(
+            "host model `{}` is refused: {MAX_STUCK} earlier calls still run past the {} s timeout",
+            self.id,
+            HOST_IDLE.as_secs()
+        )
+    }
+
     /// The usage of a `generate` call that failed with no reply: zero for
     /// an unpriced model, else one input token per byte of `request` plus
     /// `REQUEST_OVERHEAD_TOKENS`, and its whole `max_tokens` out, since
@@ -192,14 +204,12 @@ impl HostModelAdapter {
 
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
-        let read = tokio::time::timeout(
-            crate::host::HOST_IDLE,
-            tokio::task::spawn_blocking(move || {
-                catch_unwind(AssertUnwindSafe(|| host.capabilities()))
-            }),
-        )
-        .await;
+        let Some(mut job) = self.stuck.spawn(move || host.capabilities()) else {
+            return Err(failed(self.refused()));
+        };
+        let read = tokio::time::timeout(HOST_IDLE, &mut job).await;
         let Ok(read) = read else {
+            job.abandon();
             return Err(stalled(format!(
                 "host model `{}` did not answer capabilities within {} s",
                 self.id,
@@ -230,15 +240,19 @@ impl HostModelAdapter {
         let (sink, mut deltas) = TokenSink::channel(forward, MAX_REPLY_BYTES, queue);
         let rest = sink.clone();
         let host = self.host.clone();
-        let mut job = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.generate(sent, sink)))
-        });
+        let Some(mut job) = self.stuck.spawn(move || host.generate(sent, sink)) else {
+            return Err(FailedCall {
+                error: failed(self.refused()),
+                usage: Usage::default(),
+            });
+        };
         let joined = loop {
             tokio::select! {
                 Some(text) = deltas.recv() => on_delta(&Delta::TextDelta { text }),
                 () = rest.active() => {}
                 joined = &mut job => break joined,
                 () = tokio::time::sleep(crate::host::HOST_IDLE) => {
+                    job.abandon();
                     return Err(FailedCall {
                         error: stalled(format!(
                             "host model `{}` sent nothing for {} s",

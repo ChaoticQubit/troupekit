@@ -104,7 +104,8 @@ impl Price {
     /// its tokens plus the fee of every hosted web search `req` allows,
     /// since the vendor may have run them and no reply says how many.
     ///
-    /// A call that reported no usage never reached the vendor and costs 0.
+    /// A failed call with no usage costs 0, such as one that got a non-2xx
+    /// status reply or whose request never left.
     /// Saturates at `u64::MAX`.
     pub fn failure_cost_usd_micros(&self, req: &CompletionRequest, usage: &Usage) -> u64 {
         if *usage == Usage::default() {

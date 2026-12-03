@@ -145,6 +145,33 @@ async fn retries_retryable_errors_with_backoff_and_server_delays() {
 }
 
 #[tokio::test]
+async fn extra_calls_cover_every_try_the_retry_bills() {
+    let server = || Step::Fail(err(ProviderErrorKind::Server));
+    let (inner, calls) = fake("a", vec![server(), server(), server()]);
+    let (model, _) = retrying(inner, policy());
+    let request = req();
+    let failed = model.complete_billed(&request).await.unwrap_err();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let extra = model.extra_calls(&request);
+    assert_eq!(extra, 2, "three tries are the first call and two more");
+    let bound = u64::from(request.max_tokens);
+    assert_eq!(failed.usage.output_tokens, 3 * bound);
+    assert!(
+        failed.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the retry billed more calls than it reported"
+    );
+
+    let (inner, _) = fake("a", vec![]);
+    let twice = RetryPolicy {
+        max_attempts: 2,
+        ..policy()
+    };
+    let (once_retried, _) = retrying(inner, twice);
+    let (nested, _) = retrying(Box::new(once_retried), policy());
+    assert_eq!(nested.extra_calls(&request), 5, "three tries of two calls");
+}
+
+#[tokio::test]
 async fn stops_at_max_attempts_and_on_permanent_errors() {
     let server = || Step::Fail(err(ProviderErrorKind::Server));
     let (inner, calls) = fake("a", vec![server(), server(), server(), Step::Reply]);
@@ -454,6 +481,30 @@ async fn fallback_bills_every_failed_model() {
     let mut want = spent(5).usage;
     want += spent(2).usage;
     assert_eq!(failed.usage, want);
+}
+
+#[tokio::test]
+async fn fallback_extra_calls_cover_every_model_it_bills() {
+    let server = || Step::Fail(err(ProviderErrorKind::Server));
+    let (first, _) = fake("a", vec![server()]);
+    let (second, _) = fake("b", vec![server()]);
+    let model = FallbackModel::new(first, vec![second]);
+    let request = req();
+    let failed = model.complete_billed(&request).await.unwrap_err();
+    let extra = model.extra_calls(&request);
+    assert_eq!(extra, 1, "two models are the first call and one more");
+    let bound = u64::from(request.max_tokens);
+    assert_eq!(failed.usage.output_tokens, 2 * bound);
+    assert!(
+        failed.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the fallback billed more calls than it reported"
+    );
+
+    let (first, _) = fake("a", vec![]);
+    let (inner, _) = fake("b", vec![]);
+    let (retried, _) = retrying(inner, policy());
+    let chained = FallbackModel::new(first, vec![Box::new(retried)]);
+    assert_eq!(chained.extra_calls(&request), 3, "one call and three tries");
 }
 
 #[tokio::test]

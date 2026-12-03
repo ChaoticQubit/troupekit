@@ -1300,6 +1300,37 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
     );
 }
 
+#[tokio::test]
+async fn a_routed_call_that_falls_back_reports_every_target_it_bills() {
+    let two_clouds = |extra: &str| {
+        let policy = RoutePolicy::parse(
+            "two.toml",
+            &format!("name = \"two\"\n[[target]]\nid = \"a\"\n[[target]]\nid = \"b\"\n{extra}"),
+        )
+        .unwrap();
+        let (a, _) = scripted("a", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let (b, _) = scripted("b", vec![Step::Fail(ProviderErrorKind::Server)]);
+        RoutedModel::builder(policy)
+            .remote("a", a, price(1, 2))
+            .remote("b", b, price(1, 2))
+            .build()
+            .unwrap()
+    };
+    let model = two_clouds("");
+    let request = req();
+    let failed = model.complete_billed(&request).await.unwrap_err();
+    let extra = model.extra_calls(&request);
+    assert_eq!(extra, 1, "a fallback to the second cloud is one more call");
+    let bound = u64::from(request.max_tokens);
+    assert_eq!(failed.usage.output_tokens, 2 * bound);
+    assert!(
+        failed.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the route billed more calls than it reported"
+    );
+    let stops = two_clouds("[fallback]\non_error = false\n");
+    assert_eq!(stops.extra_calls(&request), 0, "no fallback, one call");
+}
+
 const LOCAL_FIRST: &str = r#"
 name = "office"
 default = "local"
@@ -2342,15 +2373,97 @@ async fn a_cloud_call_held_by_another_store_handle_takes_the_last_room() {
 #[tokio::test]
 async fn a_cloud_call_that_spent_nothing_releases_its_store_hold() {
     let store = HoldHandle::default();
-    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
     let model = cloud_only(cloud, Arc::new(store.clone()));
     let err = model.complete(&req()).await.unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Server);
+    assert_eq!(err.kind, ProviderErrorKind::Auth);
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    let left = store.0.lock().unwrap();
     assert!(
-        store.0.lock().unwrap().holds.is_empty(),
+        left.holds.is_empty(),
         "a failed call with no usage holds nothing"
     );
+    assert_eq!(left.total, 0, "a refused call records no spend");
+}
+
+/// A hold store whose first `release` signals `entered` and then waits
+/// for `gate`, so a test can cancel a call while its release is pending.
+struct SlowRelease {
+    store: HoldHandle,
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+    releases: AtomicUsize,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowRelease {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.store.record(key, usage).await
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.store.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.store.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        if self.releases.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            let _open = self.gate.acquire().await.unwrap();
+        }
+        self.store.release(id).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_cancelled_during_its_hold_release_still_releases_the_hold() {
+    use troupekit_core::store::UsageLedger;
+    let store = HoldHandle::default();
+    let slow = Arc::new(SlowRelease {
+        store: store.clone(),
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        releases: AtomicUsize::new(0),
+    });
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
+    let model = cloud_only(cloud, slow.clone());
+    let request = req();
+    {
+        let call = model.complete(&request);
+        tokio::pin!(call);
+        tokio::select! {
+            done = &mut call => panic!("the call ended with the release shut: {done:?}"),
+            () = slow.entered.notified() => {}
+        }
+        assert_eq!(store.0.lock().unwrap().holds.len(), 1);
+    }
+    for _ in 0..100 {
+        if store.0.lock().unwrap().holds.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        store.0.lock().unwrap().holds.is_empty(),
+        "a call cancelled during its release kept its hold until expiry"
+    );
+    assert_eq!(slow.releases.load(Ordering::SeqCst), 2);
+    assert_eq!(store.period_total("any").await.unwrap(), 0);
 }
 
 #[tokio::test]

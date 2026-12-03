@@ -80,8 +80,9 @@ pub trait Model: Send + Sync {
     }
 
     /// Returns how many more provider calls one call with `req` can make
-    /// after the first, each resending `req` with the previous reply and
-    /// at most [`RESEND_NOTE_BYTES`] of note.
+    /// after the first, each resending `req` with at most the previous
+    /// reply and [`RESEND_NOTE_BYTES`] of note: a repair resend, or a retry
+    /// or fallback that sends `req` again.
     ///
     /// A run budgets them before the call. Default 0.
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
