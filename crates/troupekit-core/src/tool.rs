@@ -2,13 +2,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Name of the hosted web search tool, on the wire and in tool registries.
-/// Cost meters count its hosted calls.
-/// `HostedTool::WebSearch` returns it from `name`.
+///
+/// Cost meters count its hosted calls. [`HostedTool::WebSearch`] returns it
+/// from [`name`](HostedTool::name).
 pub const WEB_SEARCH: &str = "web_search";
 
 /// A server-side tool a vendor can run itself instead of the local tool
-/// of the same name. `max_uses` caps calls per agent run; fetch also caps
-/// the page tokens it reads. Serializes with a `kind` tag in snake case.
+/// of the same name.
+///
+/// `max_uses` caps calls per agent run; fetch also caps the page tokens it
+/// reads. Serializes with a `kind` tag in snake case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostedTool {
@@ -22,9 +25,9 @@ pub enum HostedTool {
 }
 
 impl HostedTool {
-    /// The tool name vendors use for this server-side tool and the local
-    /// tool that stands in for it must carry: `web_search` or `web_fetch`.
-    /// Returns the name.
+    /// Returns the tool name vendors use for this server-side tool and the
+    /// local tool that stands in for it must carry: `web_search` or
+    /// `web_fetch`.
     pub fn name(&self) -> &'static str {
         match self {
             HostedTool::WebSearch { .. } => WEB_SEARCH,
@@ -33,8 +36,8 @@ impl HostedTool {
     }
 
     /// Returns the calls per run this tool allows.
+    ///
     /// The agent sends what is left and drops the tool at zero.
-    /// Same for every kind.
     pub fn max_uses(&self) -> u32 {
         match self {
             HostedTool::WebSearch { max_uses } | HostedTool::WebFetch { max_uses, .. } => *max_uses,
@@ -42,8 +45,9 @@ impl HostedTool {
     }
 
     /// Returns a copy allowing `uses` calls, for the calls left in a run.
-    /// Every other setting stays.
-    /// Pair it with `max_uses`.
+    ///
+    /// Every other setting stays. Pair it with
+    /// [`max_uses`](HostedTool::max_uses).
     pub fn with_max_uses(self, uses: u32) -> Self {
         match self {
             HostedTool::WebSearch { .. } => HostedTool::WebSearch { max_uses: uses },
@@ -58,8 +62,10 @@ impl HostedTool {
 }
 
 /// A tool as a model sees it: its name, what it does and a JSON Schema
-/// for its arguments. `hosted` marks a tool a vendor may run server-side;
-/// wires without that send it as a plain tool and the local one runs.
+/// for its arguments.
+///
+/// `hosted` marks a tool a vendor may run server-side; wires without that
+/// send it as a plain tool and the local one runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,

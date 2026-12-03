@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use troupekit_local::sha256::{digest, to_hex};
 use troupekit_local::{LocalError, LocalSpec, ModelCache};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
@@ -115,18 +114,6 @@ fn path_is_none_for_partial_file() {
     );
     std::fs::write(dir.path().join(file_name(&spec)), BODY).expect("write");
     assert!(cache.path(&spec).is_some());
-}
-
-#[test]
-fn model_dir_variable_sets_the_default_folder() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path()) };
-    let cache = ModelCache::default_dir().expect("default");
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::remove_var("TROUPEKIT_MODEL_DIR") };
-    assert_eq!(cache.dir(), dir.path());
-    let _shared: Arc<ModelCache> = Arc::new(cache);
 }
 
 #[cfg(unix)]

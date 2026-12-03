@@ -1,6 +1,9 @@
-//! Model routing: a TOML policy, a pure route decision over bound targets
-//! and network or device signals, and `RoutedModel`, a `Model` that tries
-//! the planned targets in order. A private request never leaves the device.
+//! Model routing.
+//!
+//! A TOML policy ([`RoutePolicy`]), a pure route decision ([`decide`]) over
+//! bound targets and network or device signals, and [`RoutedModel`], a
+//! [`Model`](crate::Model) that tries the planned targets in order. A
+//! private request never leaves the device.
 
 mod decide;
 mod model;
@@ -17,6 +20,7 @@ pub use policy::{
 pub use signals::{DeviceState, NetworkProbe, NetworkState, PassiveProbe, RouteTags, Signals};
 
 /// Why a route policy could not be loaded or a routed model built.
+///
 /// `Parse` is bad TOML or an unknown key, `Invalid` a value that breaks a
 /// rule, both naming the policy file; `Bind` is a target binding error.
 #[non_exhaustive]

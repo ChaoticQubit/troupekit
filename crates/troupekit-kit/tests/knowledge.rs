@@ -28,6 +28,54 @@ async fn ingest_dir_lives_in_the_kit_and_skips_unchanged_files() {
     assert_eq!((again.added, again.skipped), (0, 1));
 }
 
+struct OtherModel(HashingEmbedder);
+
+#[async_trait::async_trait]
+impl Embedder for OtherModel {
+    fn dims(&self) -> usize {
+        self.0.dims()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        self.0.embed(texts).await
+    }
+
+    fn id(&self) -> Option<String> {
+        Some("other/model".into())
+    }
+}
+
+#[tokio::test]
+async fn unchanged_files_are_embedded_again_after_the_embedder_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("refunds.md"), "Refunds take five days.").unwrap();
+    let store = SqliteStore::open(dir.path().join("kb.db")).await.unwrap();
+    let vectors = store
+        .vectors("docs", VectorSettings::new(32))
+        .await
+        .unwrap();
+    let settings = IngestSettings::default();
+    let first = ingest_dir(&vectors, &HashingEmbedder::new(32), &docs, &settings)
+        .await
+        .unwrap();
+    assert_eq!((first.added, first.skipped), (1, 0));
+    let other = OtherModel(HashingEmbedder::new(32));
+    let switched = ingest_dir(&vectors, &other, &docs, &settings)
+        .await
+        .unwrap();
+    assert_eq!(
+        (switched.replaced, switched.skipped),
+        (1, 0),
+        "a file kept its vectors from the previous embedder"
+    );
+    let again = ingest_dir(&vectors, &other, &docs, &settings)
+        .await
+        .unwrap();
+    assert_eq!((again.replaced, again.skipped), (0, 1));
+}
+
 struct LateWriter {
     inner: HashingEmbedder,
     vectors: SqliteVectors,
@@ -39,6 +87,10 @@ struct LateWriter {
 impl Embedder for LateWriter {
     fn dims(&self) -> usize {
         self.inner.dims()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.inner.id()
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {

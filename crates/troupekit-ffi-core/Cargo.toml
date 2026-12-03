@@ -9,18 +9,18 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [dependencies]
 troupekit-core.workspace = true
-troupekit-kit = { path = "../troupekit-kit", version = "0.4.2", default-features = false }
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.2", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.2", default-features = false }
-troupekit-graph = { path = "../troupekit-graph", version = "0.4.2", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.2", default-features = false }
-troupekit-context = { path = "../troupekit-context", version = "0.4.2", optional = true }
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.2" }
+troupekit-kit = { path = "../troupekit-kit", version = "0.4.3", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.3", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.3", default-features = false }
+troupekit-graph = { path = "../troupekit-graph", version = "0.4.3", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.3", default-features = false }
+troupekit-context = { path = "../troupekit-context", version = "0.4.3", optional = true }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
 async-trait.workspace = true
 serde_json.workspace = true
@@ -34,6 +34,9 @@ knowledge = ["troupekit-kit/knowledge", "dep:troupekit-context"]
 
 [lints.cargo]
 unused_dependencies = "allow"
+
+[lints.rust]
+unsafe_code = "deny"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

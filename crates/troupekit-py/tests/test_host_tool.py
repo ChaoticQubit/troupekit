@@ -1,7 +1,9 @@
 import asyncio
 import json
 import pathlib
+import subprocess
 import sys
+import textwrap
 import threading
 
 import pytest
@@ -327,3 +329,87 @@ def test_aio_graph_cancel_stops_run(tmp_path, name):
     handle = aio.GraphHandle(graph)
     asyncio.run(cancel_mid_call(lambda: graph_calls()[name](handle, graph), writer))
     assert editor.requests == 0
+
+
+FLOOD_CHUNKS = 3000
+
+
+def test_blocked_transport_chunk_lets_other_python_threads_run():
+    """A host transport blocked on a full chunk queue does not hold the GIL.
+
+    Input: a child process with one runtime worker; one thread runs a
+    host transport that pushes FLOOD_CHUNKS chunks, another runs traced
+    agents whose Python trace listener needs the GIL on that worker.
+    Output: passes when both finish; a `chunk` that keeps the GIL while it
+    waits for the reader deadlocks the child until the timeout.
+    """
+    catalog = stub_server.catalog_for("http://127.0.0.1:9/v1")
+    selector = f"{stub_server.VENDOR_ID}/{stub_server.MODEL_ID}"
+    script = textwrap.dedent(
+        f"""
+        import json, threading
+        import troupekit
+
+        CATALOG = {catalog!r}
+        SELECTOR = {selector!r}
+        CHUNKS = {FLOOD_CHUNKS}
+
+        def sse(payload):
+            return b"data: " + json.dumps(payload).encode() + b"\\n\\n"
+
+        class Flood(troupekit.HostTransport):
+            def send(self, request, sink):
+                sink.head(200, request.url, [troupekit.HostHeader("content-type", "text/event-stream")])
+                for _ in range(CHUNKS):
+                    if not sink.chunk(sse({{"choices": [{{"index": 0, "delta": {{"content": "x"}}}}]}})):
+                        return
+                sink.chunk(sse({{"choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}]}}))
+                sink.chunk(b"data: [DONE]\\n\\n")
+
+        class Quiet(troupekit.HostModel):
+            def id(self):
+                return "quiet"
+            def capabilities(self):
+                return troupekit.HostModelCaps()
+            def generate(self, request, sink):
+                return troupekit.HostReply("ok")
+
+        class Lines(troupekit.TraceListener):
+            def on_record(self, line):
+                pass
+
+        troupekit.init(troupekit.RuntimeSettings(worker_threads=1))
+        done = threading.Event()
+
+        def traced():
+            agent = (
+                troupekit.AgentBuilder("traced").instructions("Answer.")
+                .host_model(Quiet()).tracing(True).trace_listener(Lines()).build()
+            )
+            while not done.is_set():
+                agent.run("hi")
+
+        tracer = threading.Thread(target=traced, daemon=True)
+        tracer.start()
+        flooded = (
+            troupekit.AgentBuilder("flood").instructions("Answer.").model(SELECTOR)
+            .catalog_toml(CATALOG).host_transport(Flood()).build()
+        )
+        answer = flooded.stream("hi").result().text
+        done.set()
+        tracer.join()
+        print(len(answer))
+        """
+    )
+    try:
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=RUN_SECONDS_MAX,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the child deadlocked for {RUN_SECONDS_MAX} s")
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip().splitlines()[-1] == str(FLOOD_CHUNKS)

@@ -1,14 +1,14 @@
 use crate::error::{ErrorCode, FfiError};
-use crate::host::{HostModel, TokenSink};
+use crate::host::{HOST_IDLE, HostModel, MAX_STUCK, Stuck, TokenSink};
 use crate::records::{HostMessage, HostModelCaps, HostReply, HostRequest};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::model::MAX_REPLY_BYTES;
+use troupekit_providers::request::REQUEST_OVERHEAD_TOKENS;
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Model, RESEND_NOTE_BYTES, StopReason,
 };
@@ -26,7 +26,7 @@ const REPAIR: &str = "Your last reply was not valid. Reply again with only one J
 /// Wraps host model `host` as a kit model, reading its id once. When
 /// `priced`, token counts the host leaves low are raised to a byte
 /// estimate so a priced reply is never billed as free.
-/// Output: the model and its id, or `InvalidArgument` for an empty or
+/// Returns the model and its id, or `InvalidArgument` for an empty or
 /// over-long id. Each request reads `capabilities` again.
 pub(crate) fn wrap_model(
     host: Arc<dyn HostModel>,
@@ -45,6 +45,7 @@ pub(crate) fn wrap_model(
             host,
             id: id.clone(),
             priced,
+            stuck: Stuck::default(),
         }),
         id,
     ))
@@ -54,6 +55,7 @@ struct HostModelAdapter {
     host: Arc<dyn HostModel>,
     id: String,
     priced: bool,
+    stuck: Stuck,
 }
 
 #[async_trait]
@@ -157,8 +159,7 @@ impl Model for HostModelAdapter {
 impl HostModelAdapter {
     /// The usage of one `generate` call: the host's counts, raised for a
     /// priced model to a quarter of the request and reply bytes, rounded
-    /// up.
-    /// Input: the request sent and the reply. Output: the usage, unpriced.
+    /// up. The usage is unpriced.
     fn usage_of(&self, request: &HostRequest, reply: &HostReply) -> Usage {
         let mut usage = Usage {
             input_tokens: reply.input_tokens,
@@ -173,12 +174,48 @@ impl HostModelAdapter {
         usage
     }
 
+    /// The message of a call refused because [`MAX_STUCK`] earlier
+    /// callbacks of this host still run past the timeout. The host never
+    /// sees the call, so it bills nothing.
+    fn refused(&self) -> String {
+        format!(
+            "host model `{}` is refused: {MAX_STUCK} earlier calls still run past the {} s timeout",
+            self.id,
+            HOST_IDLE.as_secs()
+        )
+    }
+
+    /// The usage of a `generate` call that failed with no reply: zero for
+    /// an unpriced model, else one input token per byte of `request` plus
+    /// `REQUEST_OVERHEAD_TOKENS`, and its whole `max_tokens` out, since
+    /// the host may have reached a provider that billed it. The usage is
+    /// unpriced.
+    fn unreported(&self, request: &HostRequest) -> Usage {
+        if !self.priced {
+            return Usage::default();
+        }
+        let bytes = u64::try_from(request_bytes(request)).expect("byte count fits in u64");
+        Usage {
+            input_tokens: bytes.saturating_add(REQUEST_OVERHEAD_TOKENS),
+            output_tokens: u64::from(request.max_tokens),
+            cost_usd_micros: 0,
+        }
+    }
+
     async fn capabilities(&self) -> Result<HostModelCaps, ProviderError> {
         let host = self.host.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.capabilities()))
-        })
-        .await;
+        let Some(mut job) = self.stuck.spawn(move || host.capabilities()) else {
+            return Err(failed(self.refused()));
+        };
+        let read = tokio::time::timeout(HOST_IDLE, &mut job).await;
+        let Ok(read) = read else {
+            job.abandon();
+            return Err(stalled(format!(
+                "host model `{}` did not answer capabilities within {} s",
+                self.id,
+                crate::host::HOST_IDLE.as_secs()
+            )));
+        };
         match read {
             Ok(Ok(caps)) => Ok(caps),
             _ => Err(failed(format!(
@@ -189,8 +226,9 @@ impl HostModelAdapter {
     }
 
     /// Sends `request` to the host model, passing streamed text to
-    /// `on_delta` when `forward`. Output: the reply, or the failure with
-    /// the usage of a reply that arrived but is over the reply cap.
+    /// `on_delta` when `forward`. Returns the reply, or the failure with
+    /// the usage of a reply that arrived but is over the reply cap, or
+    /// with `unreported` usage when the host stalled, failed or panicked.
     async fn generate(
         &self,
         request: &HostRequest,
@@ -202,13 +240,28 @@ impl HostModelAdapter {
         let (sink, mut deltas) = TokenSink::channel(forward, MAX_REPLY_BYTES, queue);
         let rest = sink.clone();
         let host = self.host.clone();
-        let mut job = tokio::task::spawn_blocking(move || {
-            catch_unwind(AssertUnwindSafe(|| host.generate(sent, sink)))
-        });
+        let Some(mut job) = self.stuck.spawn(move || host.generate(sent, sink)) else {
+            return Err(FailedCall {
+                error: failed(self.refused()),
+                usage: Usage::default(),
+            });
+        };
         let joined = loop {
             tokio::select! {
                 Some(text) = deltas.recv() => on_delta(&Delta::TextDelta { text }),
+                () = rest.active() => {}
                 joined = &mut job => break joined,
+                () = tokio::time::sleep(crate::host::HOST_IDLE) => {
+                    job.abandon();
+                    return Err(FailedCall {
+                        error: stalled(format!(
+                            "host model `{}` sent nothing for {} s",
+                            self.id,
+                            crate::host::HOST_IDLE.as_secs()
+                        )),
+                        usage: self.unreported(request),
+                    });
+                }
             }
         };
         while let Ok(text) = deltas.try_recv() {
@@ -220,8 +273,18 @@ impl HostModelAdapter {
         }
         let reply = match joined {
             Ok(Ok(Ok(reply))) => reply,
-            Ok(Ok(Err(error))) => return Err(failed(error.message).into()),
-            Ok(Err(_)) | Err(_) => return Err(failed(format!("`{}` panicked", self.id)).into()),
+            Ok(Ok(Err(error))) => {
+                return Err(FailedCall {
+                    error: failed(error.message),
+                    usage: self.unreported(request),
+                });
+            }
+            Ok(Err(_)) | Err(_) => {
+                return Err(FailedCall {
+                    error: failed(format!("`{}` panicked", self.id)),
+                    usage: self.unreported(request),
+                });
+            }
         };
         if reply_bytes(&reply) > MAX_REPLY_BYTES {
             return Err(FailedCall {
@@ -235,6 +298,10 @@ impl HostModelAdapter {
 
 fn failed(message: String) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Host, format!("{HOST_CALLBACK}{message}"))
+}
+
+fn stalled(message: String) -> ProviderError {
+    ProviderError::new(ProviderErrorKind::Stalled, message)
 }
 
 fn decode(message: &str) -> ProviderError {
@@ -278,7 +345,7 @@ fn host_message(role: &str, text: &str) -> HostMessage {
 /// Renders kit request `req` for a host model with `caps`: native tools
 /// as `tools_json`, else the tool list and the JSON reply shape in the
 /// system text, with that shape as `schema_json` when supported.
-/// Output: the host request, or `BadRequest` for a non-text part.
+/// Fails with `BadRequest` for a non-text part.
 pub(crate) fn render(
     req: &CompletionRequest,
     caps: &HostModelCaps,
@@ -322,7 +389,7 @@ pub(crate) fn render(
 /// Reports whether an emulated answer under output schema `schema` is
 /// stored as JSON text. With any schema set, `parse_envelope` keeps every
 /// answer, strings with their quotes, as its JSON, so the agent's output
-/// check and the replay read back the exact value. Output: the flag.
+/// check and the replay read back the exact value.
 fn typed_answer(schema: Option<&Value>) -> bool {
     schema.is_some()
 }
@@ -499,7 +566,7 @@ struct CallIds {
 impl CallIds {
     /// Returns the first free id at or after `call_{from}` and reserves
     /// it. The search is bounded: of `used.len() + 1` candidates at
-    /// least one is free. Output: the id.
+    /// least one is free.
     fn fresh(&mut self, from: usize) -> String {
         self.next = self.next.max(from);
         let bound = self.used.len() + 1;
@@ -518,7 +585,7 @@ impl CallIds {
 /// when tools are emulated, else the text and any native tool calls.
 /// Generated call ids start at the count of prior calls in `req` and skip
 /// every id in the history or the reply, so a replayed step gets the same
-/// ids. Output: the parts, or `None` when the reply does not parse.
+/// ids. Returns `None` when the reply does not parse.
 pub(crate) fn parse(
     req: &CompletionRequest,
     caps: &HostModelCaps,

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 const SIGNAL_POLL: Duration = Duration::from_millis(100);
 
 /// Wakes the thread that is blocked in `poll_for`.
-/// Input: the thread to unpark. Output: none.
 /// One per `poll_for` call.
 struct ThreadWaker(Thread);
 
@@ -29,7 +28,7 @@ impl Wake for ThreadWaker {
 /// Polls one neutral future on the calling thread for at most `slice`.
 /// The neutral futures only await a tokio `JoinHandle` (decision P4), which
 /// needs no executor of its own, so parking between polls is enough.
-/// Output: the value, or `None` when `slice` ran out first.
+/// Returns `None` when `slice` ran out first.
 fn poll_for<F: Future>(mut future: Pin<&mut F>, slice: Duration) -> Option<F::Output> {
     assert!(!slice.is_zero());
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
@@ -48,8 +47,8 @@ fn poll_for<F: Future>(mut future: Pin<&mut F>, slice: Duration) -> Option<F::Ou
 }
 
 /// A stop flag that `troupekit.aio` hands to a blocking call it runs on a
-/// thread and sets when the awaiting task is cancelled. Input: none.
-/// Output: `set` asks the call to drop its run at the next signal check.
+/// thread and sets when the awaiting task is cancelled. `set` asks the
+/// call to drop its run at the next signal check.
 #[pyclass(frozen, name = "_Cancel", module = "troupekit")]
 pub struct Cancel(Arc<AtomicBool>);
 
@@ -66,7 +65,7 @@ impl Cancel {
 }
 
 /// Copies the flag out of an optional `_Cancel`, so the wait can read it
-/// with the GIL released. Input: the argument. Output: the shared flag.
+/// with the GIL released.
 pub(crate) fn flag(cancel: Option<PyRef<'_, Cancel>>) -> Option<Arc<AtomicBool>> {
     cancel.map(|cancel| cancel.0.clone())
 }
@@ -74,7 +73,7 @@ pub(crate) fn flag(cancel: Option<PyRef<'_, Cancel>>) -> Option<Arc<AtomicBool>>
 /// Runs one neutral call with the GIL released, then raises its error.
 /// Every `SIGNAL_POLL` it checks for a signal; a raised one, such as
 /// `KeyboardInterrupt`, drops the call, which cancels the run after its
-/// step in flight. Output: the value, the signal's error or the
+/// step in flight. Returns the value, the signal's error or the
 /// `TroupekitError` its `FfiError` becomes.
 pub(crate) fn wait<T, F>(py: pyo3::Python<'_>, future: F) -> pyo3::PyResult<T>
 where
@@ -86,7 +85,7 @@ where
 
 /// Runs one neutral call as `wait` does, and also drops it once `cancel`
 /// is set, checked before the first poll and after every `SIGNAL_POLL`,
-/// so the run stops after its step in flight, which is billed. Output: the
+/// so the run stops after its step in flight, which is billed. Returns the
 /// value, the signal's error, or `TroupekitError` with code `Cancelled`.
 pub(crate) fn wait_or_cancel<T, F>(
     py: pyo3::Python<'_>,

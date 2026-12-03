@@ -12,9 +12,8 @@ pub fn render_html(tree: &SpanTree) -> String {
     render_html_only(tree, TraceSet::all())
 }
 
-/// Renders the page like `render_html`, with only the categories in
+/// Renders the page like [`render_html`], with only the categories in
 /// `only` selected when it opens; the others stay one click away.
-/// Input: the tree and the categories to show. Output: the page.
 pub fn render_html_only(tree: &SpanTree, only: TraceSet) -> String {
     assert_eq!(PAGE.matches(SLOT).count(), 1, "the page has one data slot");
     let data = data_json(tree, only);

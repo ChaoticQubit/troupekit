@@ -87,7 +87,9 @@ uint32_t tk_ctx_n_ctx(const tk_ctx *ctx);
 
 /// Returns the most tokens one tk_decode_batch call accepts.
 /// Input: a context. Output: tokens.
-/// Equal to the n_batch given to tk_ctx_new.
+/// The context's n_batch (llama_n_batch): the n_batch given to tk_ctx_new,
+/// capped at the context length when the model uses causal attention and
+/// not capped otherwise.
 uint32_t tk_ctx_n_batch(const tk_ctx *ctx);
 
 /// Turns text into token ids.
@@ -121,7 +123,9 @@ int32_t tk_chat_template_apply(const tk_model *model, const char *const *roles, 
 
 /// Decodes tokens at positions pos0 onwards in sequence 0.
 /// Inputs: context, ids and count (1 to n_batch), first position, and
-/// all-logits flag (0: last token only). Output: llama_decode's code.
+/// all-logits flag (0: last token only). Output: llama_process's code
+/// (same codes as llama_decode), or -1 for a bad count or position or a
+/// token id outside the vocabulary.
 int32_t tk_decode_batch(tk_ctx *ctx, const int32_t *tokens, int32_t n_tokens, int32_t pos0, int32_t all_logits);
 
 /// Builds a sampler chain.

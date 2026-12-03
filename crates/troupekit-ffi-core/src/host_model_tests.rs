@@ -306,6 +306,33 @@ async fn failed_repair_bills_the_first_reply() {
 }
 
 #[tokio::test]
+async fn a_priced_host_failure_with_no_reply_bills_the_request_bound() {
+    let host = std::sync::Arc::new(Billed {
+        caps: HostModelCaps::default(),
+        replies: std::sync::Mutex::new(Vec::new()),
+    });
+    let (model, _) = crate::host_model::wrap_model(host, true).unwrap();
+    let failed = model.complete_billed(&with_tool()).await.unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Host
+    );
+    assert!(
+        failed.usage.input_tokens > troupekit_providers::request::REQUEST_OVERHEAD_TOKENS,
+        "a priced host failure was billed nothing: {:?}",
+        failed.usage
+    );
+    assert_eq!(failed.usage.output_tokens, 100);
+    let host = std::sync::Arc::new(Billed {
+        caps: HostModelCaps::default(),
+        replies: std::sync::Mutex::new(Vec::new()),
+    });
+    let (free, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let failed = free.complete_billed(&with_tool()).await.unwrap_err();
+    assert_eq!(failed.usage, troupekit_core::event::Usage::default());
+}
+
+#[tokio::test]
 async fn unparsed_repair_bills_both_replies() {
     let failed = billed_failure(
         HostModelCaps::default(),
@@ -506,4 +533,181 @@ fn generated_ids_skip_explicit_ids_in_the_history() {
     native.tool_calls_json = Some(r#"[{"name": "add"}]"#.into());
     let parts = parse(&req, &caps, &native).unwrap();
     assert!(matches!(&parts[0], ContentPart::ToolCall { id, .. } if id == "call_2"));
+}
+
+struct Slow {
+    pause: std::time::Duration,
+    deltas: usize,
+}
+
+impl crate::host::HostModel for Slow {
+    fn id(&self) -> String {
+        "host/slow".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        HostModelCaps {
+            streaming: true,
+            ..HostModelCaps::default()
+        }
+    }
+
+    fn generate(
+        &self,
+        _request: crate::records::HostRequest,
+        sink: std::sync::Arc<TokenSink>,
+    ) -> Result<HostReply, crate::records::HostError> {
+        for _ in 0..self.deltas {
+            std::thread::sleep(self.pause);
+            sink.delta("a".into());
+        }
+        std::thread::sleep(self.pause);
+        Ok(text_reply("done"))
+    }
+}
+
+fn plain() -> CompletionRequest {
+    CompletionRequest::user("hi", 100)
+}
+
+#[tokio::test]
+async fn host_model_that_never_answers_is_stalled() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_STALL,
+        deltas: 0,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let failed = tokio::time::timeout(crate::host::HOST_STALL / 2, model.complete_billed(&plain()))
+        .await
+        .expect("the run waited on the host model")
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Stalled
+    );
+}
+
+/// A priced host model that stalls may still have reached a provider
+/// that bills it, so the stalled call is billed the request bound, as a
+/// callback error is, and its price puts that bound above zero.
+#[tokio::test]
+async fn a_priced_host_model_that_stalls_bills_the_request_bound() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_STALL,
+        deltas: 0,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, true).unwrap();
+    let price = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 1_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let failed = tokio::time::timeout(crate::host::HOST_STALL / 2, model.complete_billed(&plain()))
+        .await
+        .expect("the run waited on the host model")
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Stalled
+    );
+    assert!(
+        failed.usage.input_tokens > troupekit_providers::request::REQUEST_OVERHEAD_TOKENS,
+        "a stalled priced host call was billed nothing: {:?}",
+        failed.usage
+    );
+    assert_eq!(failed.usage.output_tokens, 100);
+    assert!(
+        price.cost_usd_micros(&failed.usage) > 0,
+        "the stall was priced at 0"
+    );
+}
+
+#[derive(Default)]
+struct StallsFirst {
+    generated: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::host::HostModel for StallsFirst {
+    fn id(&self) -> String {
+        "host/stalls-first".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        HostModelCaps::default()
+    }
+
+    fn generate(
+        &self,
+        _request: crate::records::HostRequest,
+        _sink: std::sync::Arc<TokenSink>,
+    ) -> Result<HostReply, crate::records::HostError> {
+        let seen = self
+            .generated
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if seen < crate::host::MAX_STUCK {
+            std::thread::sleep(crate::host::HOST_STALL);
+        }
+        Ok(text_reply("done"))
+    }
+}
+
+/// A priced host model with its stuck calls at the limit refuses the next
+/// call before the host sees it, so that call bills nothing.
+#[tokio::test]
+async fn a_host_model_with_its_stuck_calls_at_the_limit_refuses_the_next_and_bills_nothing() {
+    let host = std::sync::Arc::new(StallsFirst::default());
+    let (model, _) = crate::host_model::wrap_model(host.clone(), true).unwrap();
+    for _ in 0..crate::host::MAX_STUCK {
+        let failed = model.complete_billed(&plain()).await.unwrap_err();
+        assert_eq!(
+            failed.error.kind,
+            troupekit_core::error::ProviderErrorKind::Stalled
+        );
+    }
+    let failed = tokio::time::timeout(crate::host::HOST_IDLE / 2, model.complete_billed(&plain()))
+        .await
+        .expect("a refused call does not wait on the host")
+        .unwrap_err();
+    assert!(
+        failed.error.message.contains("is refused"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(failed.usage, troupekit_core::event::Usage::default());
+    assert_eq!(
+        host.generated.load(std::sync::atomic::Ordering::SeqCst),
+        crate::host::MAX_STUCK
+    );
+}
+
+#[tokio::test]
+async fn host_model_streaming_inside_the_idle_limit_answers() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_IDLE / 4,
+        deltas: 8,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let reply = model.complete_billed(&plain()).await.unwrap();
+    assert_eq!(
+        reply.message.parts,
+        vec![ContentPart::Text {
+            text: "done".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn host_model_with_emulated_tools_streaming_inside_the_idle_limit_answers() {
+    let host = std::sync::Arc::new(Slow {
+        pause: crate::host::HOST_IDLE / 4,
+        deltas: 8,
+    });
+    let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
+    let failed = model.complete_billed(&with_tool()).await.unwrap_err();
+    assert_ne!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::Stalled,
+        "{}",
+        failed.error
+    );
 }

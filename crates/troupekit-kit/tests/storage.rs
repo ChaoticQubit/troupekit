@@ -281,3 +281,130 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
         "one call billed within its estimate: {spent}"
     );
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn two_store_handles_cannot_both_start_the_last_cloud_call() {
+    use std::sync::Arc;
+    use troupekit_core::store::UsageLedger;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("route.db");
+    let model = Arc::new(GatedModel {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let capped = troupekit_providers::route::RoutePolicy::parse(
+        "route.toml",
+        "name = \"office\"\n[budget]\ncloud_usd_per_day = 0.0001\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let agent = |ledger: Arc<dyn UsageLedger>| {
+        troupekit::Agent::new("router")
+            .instructions("Answer.")
+            .model("fake/m")
+            .model_client(model.clone())
+            .price(paid)
+            .retries(0)
+            .route(capped.clone())
+            .ledger(ledger)
+    };
+    let first = agent(Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap(),
+    ))
+    .build()
+    .await
+    .unwrap();
+    let second = agent(Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap(),
+    ))
+    .build()
+    .await
+    .unwrap();
+    let running = first.run("hi");
+    tokio::pin!(running);
+    tokio::select! {
+        done = &mut running => panic!("the first run ended with the gate shut: {done:?}"),
+        () = model.entered.notified() => {}
+    }
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), second.run("hi"))
+        .await
+        .expect("the second handle started a cloud call: the first call's hold was not seen")
+        .unwrap_err();
+    assert!(refused.to_string().contains("in-flight"), "{refused}");
+    model.gate.add_permits(1);
+    assert_eq!(running.await.unwrap(), "paid");
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_cancelled_cloud_call_gives_its_cap_room_back() {
+    use std::sync::Arc;
+    use troupekit_providers::Model;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel.db");
+    let model = Arc::new(GatedModel {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let capped = troupekit_providers::route::RoutePolicy::parse(
+        "route.toml",
+        "name = \"office\"\n[budget]\ncloud_usd_per_day = 0.0001\n[[target]]\nid = \"cloud\"\n",
+    )
+    .unwrap();
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let store = Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap(),
+    );
+    let routed = troupekit_providers::route::RoutedModel::builder(capped)
+        .remote("cloud", model.clone(), paid)
+        .ledger(store)
+        .clock(Arc::new(troupekit_core::clock::FixedClock::new(
+            1_800_000_000_000,
+        )))
+        .build()
+        .unwrap();
+    let request = troupekit_providers::CompletionRequest::user("hi", 16);
+    {
+        let mut cancelled = Box::pin(routed.complete(&request));
+        tokio::select! {
+            done = &mut cancelled => panic!("the call ended with the gate shut: {done:?}"),
+            () = model.entered.notified() => {}
+        }
+    }
+    model.gate.add_permits(16);
+    let mut answer = None;
+    for _ in 0..100 {
+        match routed.complete(&request).await {
+            Ok(reply) => {
+                answer = Some(reply.message.text_content());
+                break;
+            }
+            Err(e) => {
+                assert!(e.to_string().contains("in-flight"), "{e}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+    assert_eq!(
+        answer.as_deref(),
+        Some("paid"),
+        "the cancelled call still holds the day's cloud room"
+    );
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

@@ -1,3 +1,5 @@
+//! The error types of this crate.
+
 use troupekit_agent::AgentError;
 use troupekit_core::error::CoreError;
 
@@ -7,15 +9,17 @@ use troupekit_core::error::CoreError;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{file}: {field}: {message}")]
 pub struct WorkflowError {
+    /// The workflow file name.
     pub file: String,
+    /// The dotted field path.
     pub field: String,
+    /// What is wrong with the field.
     pub message: String,
 }
 
 impl WorkflowError {
     /// Builds the error for `field` of `file` with `message`.
     /// Every workflow check reports through it.
-    /// Returns the error.
     pub fn new(file: &str, field: &str, message: impl Into<String>) -> Self {
         Self {
             file: file.to_string(),
@@ -26,20 +30,29 @@ impl WorkflowError {
 }
 
 /// Why parsing a workflow, building a graph run, restoring one or applying
-/// a human answer or new budget failed. Failures during a step are not
-/// errors: they end the run in its `failed` status instead.
+/// a human answer or new budget failed.
+///
+/// Failures during a step are not errors: they end the run in its `failed`
+/// status instead.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum GraphError {
+    /// A workflow file failed validation.
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
+    /// A graph run or a condition could not be set up; holds the reason.
     #[error("setup: {0}")]
     Setup(String),
+    /// A checkpoint could not be restored; holds the reason.
     #[error("checkpoint: {0}")]
     Checkpoint(String),
+    /// The run cannot take an answer, budget raise, stop or retry in its
+    /// current state; holds the reason.
     #[error("resume: {0}")]
     Resume(String),
+    /// An agent error, passed through.
     #[error(transparent)]
     Agent(#[from] AgentError),
+    /// A store error, passed through.
     #[error(transparent)]
     Store(#[from] CoreError),
 }

@@ -2,18 +2,20 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Source of the current time in Unix milliseconds.
-/// Code that needs the time takes a `Clock`, so tests can inject
-/// a `FixedClock` instead of the wall clock.
+///
+/// Code that needs the time takes a `Clock`, so tests can inject a
+/// [`FixedClock`] instead of the wall clock.
 pub trait Clock: Send + Sync {
     /// Returns the current time in milliseconds since the Unix epoch.
-    /// Takes no input and never fails.
+    ///
     /// The value is what timestamps on events and records use.
     fn now_ms(&self) -> i64;
 }
 
 /// The real wall clock.
-/// Reads `SystemTime::now` on every call.
-/// Use it in production; use `FixedClock` in tests.
+///
+/// Reads [`SystemTime::now`] on every call. Use it in production; use
+/// [`FixedClock`] in tests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
@@ -27,22 +29,37 @@ impl Clock for SystemClock {
 }
 
 /// A clock that only moves when told to, for deterministic tests.
-/// Starts at the time given to `new` and moves forward with `advance`.
-/// Safe to share across threads.
+///
+/// Starts at the time given to [`new`](FixedClock::new) and moves forward
+/// with [`advance`](FixedClock::advance). Safe to share across threads.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::clock::{Clock, FixedClock};
+///
+/// let clock = FixedClock::new(1_000);
+/// clock.advance(500);
+/// assert_eq!(clock.now_ms(), 1_500);
+/// ```
 #[derive(Debug, Default)]
 pub struct FixedClock(AtomicI64);
 
 impl FixedClock {
     /// Creates a clock reading `ms` milliseconds since the Unix epoch.
-    /// The clock stays at that value until `advance` is called.
-    /// Returns the new clock.
+    ///
+    /// The clock stays at that value until
+    /// [`advance`](FixedClock::advance) is called.
     pub fn new(ms: i64) -> Self {
         Self(AtomicI64::new(ms))
     }
 
-    /// Moves the clock forward by `ms` milliseconds.
+    /// Moves the clock forward by `ms` milliseconds; later
+    /// [`now_ms`](Clock::now_ms) calls see the new time.
+    ///
+    /// # Panics
+    ///
     /// Panics when `ms` is negative, since time never runs backwards.
-    /// Returns nothing; later `now_ms` calls see the new time.
     pub fn advance(&self, ms: i64) {
         assert!(ms >= 0, "clock cannot go backwards");
         self.0.fetch_add(ms, Ordering::SeqCst);

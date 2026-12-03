@@ -5,7 +5,7 @@ use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// Vector length of `intfloat/multilingual-e5-small`, the model `OnnxEmbedder` loads.
+/// Vector length of `intfloat/multilingual-e5-small`, the model [`OnnxEmbedder`] loads.
 /// Vector stores and database columns that hold its output use this dimension;
 /// a model change needs a new store and a re-embed.
 pub const ONNX_DIMS: usize = 384;
@@ -13,7 +13,9 @@ pub const ONNX_DIMS: usize = 384;
 const E5_PREFIX: &str = "query: ";
 
 /// Local embedder running `intfloat/multilingual-e5-small` through ONNX Runtime.
-/// The model downloads into the cache on first `new`, then runs offline.
+///
+/// The model downloads into the cache on the first [`OnnxEmbedder::new`],
+/// then runs offline.
 /// Every input gets the E5 `query: ` prefix, the model card's rule for symmetric use.
 pub struct OnnxEmbedder {
     model: Arc<Mutex<TextEmbedding>>,
@@ -21,8 +23,12 @@ pub struct OnnxEmbedder {
 
 impl OnnxEmbedder {
     /// Loads the model, downloading it into `cache_dir` (or fastembed's default
-    /// cache) when it is not there yet. Returns `ContextError::Embed` when the
-    /// download or the ONNX session fails, otherwise the ready embedder.
+    /// cache) when it is not there yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::Embed`] when the download or the ONNX session
+    /// fails.
     pub fn new(cache_dir: Option<PathBuf>) -> Result<Self, ContextError> {
         let mut options = TextInitOptions::new(EmbeddingModel::MultilingualE5Small)
             .with_show_download_progress(false);
@@ -41,6 +47,10 @@ impl OnnxEmbedder {
 impl Embedder for OnnxEmbedder {
     fn dims(&self) -> usize {
         ONNX_DIMS
+    }
+
+    fn id(&self) -> Option<String> {
+        Some(format!("onnx/multilingual-e5-small@{ONNX_DIMS}"))
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {

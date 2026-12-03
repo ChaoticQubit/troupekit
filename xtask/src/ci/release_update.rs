@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn workspace_version_reads_only_the_package_table() {
-        let text = "[package]\nversion = \"9.9.9\"\n[workspace.package]\nedition = \"2021\"\nversion = \"0.3.2\"\n[x]\nversion = \"1.0.0\"\n";
+        let text = "[package]\nversion = \"9.9.9\"\n[workspace.package]\nedition = \"2024\"\nversion = \"0.3.2\"\n[x]\nversion = \"1.0.0\"\n";
         assert_eq!(workspace_version(text), "0.3.2");
         assert_eq!(
             workspace_version("[workspace.package]\n[x]\nversion = \"1\"\n"),

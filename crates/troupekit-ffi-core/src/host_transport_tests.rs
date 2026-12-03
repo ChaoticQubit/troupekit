@@ -228,13 +228,12 @@ async fn transport_refuses_a_reported_redirect() {
 
 #[tokio::test]
 async fn sink_tells_the_host_to_stop_once_over_the_cap() {
-    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
-    let record = seen.clone();
+    let (done_tx, done_rx) = mpsc::channel::<Vec<bool>>();
+    let done_tx = Mutex::new(done_tx);
     let host = host(Box::new(move |request, sink| {
         sink.head(200, request.url, Vec::new());
-        for _ in 0..4 {
-            record.lock().unwrap().push(sink.chunk(vec![b'a'; 400]));
-        }
+        let seen: Vec<bool> = (0..4).map(|_| sink.chunk(vec![b'a'; 400])).collect();
+        done_tx.lock().unwrap().send(seen).unwrap();
         Ok(())
     }));
     let transport = wrap_transport(host, BASE, false, 1000);
@@ -242,7 +241,10 @@ async fn sink_tells_the_host_to_stop_once_over_the_cap() {
         .await
         .unwrap_err();
     assert_eq!(err, HttpErrorKind::Rejected);
-    assert_eq!(*seen.lock().unwrap(), vec![true, true, false, false]);
+    let seen = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the host call finished its four chunks");
+    assert_eq!(seen, vec![true, true, false, false]);
 }
 
 #[tokio::test]
@@ -370,4 +372,112 @@ async fn a_stream_past_the_host_reply_cap_bills_at_least_max_tokens() {
         req.max_tokens
     );
     assert!(failed.usage.input_tokens >= req.max_input_tokens());
+}
+
+#[tokio::test]
+async fn transport_without_a_head_in_time_is_a_timeout() {
+    let stalled = host(Box::new(|_, _| {
+        std::thread::sleep(crate::host::HOST_STALL);
+        Ok(())
+    }));
+    let transport = wrap_transport(stalled, BASE, false, 1024);
+    let got = tokio::time::timeout(
+        crate::host::HOST_STALL / 2,
+        body_of(transport.as_ref(), &format!("{BASE}/chat")),
+    )
+    .await;
+    assert_eq!(
+        got.expect("the run waited on the host"),
+        Err(HttpErrorKind::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn transport_with_a_stalled_body_is_a_timeout() {
+    let stalled = host(Box::new(|request, sink| {
+        sink.head(200, request.url, vec![]);
+        sink.chunk(b"hel".to_vec());
+        std::thread::sleep(crate::host::HOST_STALL);
+        Ok(())
+    }));
+    let transport = wrap_transport(stalled, BASE, false, 1024);
+    let got = tokio::time::timeout(
+        crate::host::HOST_STALL / 2,
+        body_of(transport.as_ref(), &format!("{BASE}/chat")),
+    )
+    .await;
+    assert_eq!(
+        got.expect("the run waited on the host"),
+        Err(HttpErrorKind::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn transport_slower_than_the_idle_limit_overall_still_answers() {
+    let steady = host(Box::new(|request, sink| {
+        sink.head(200, request.url, vec![]);
+        for _ in 0..8 {
+            std::thread::sleep(crate::host::HOST_IDLE / 4);
+            sink.chunk(b"a".to_vec());
+        }
+        Ok(())
+    }));
+    let transport = wrap_transport(steady, BASE, false, 1024);
+    let body = body_of(transport.as_ref(), &format!("{BASE}/chat")).await;
+    assert_eq!(body, Ok(b"aaaaaaaa".to_vec()));
+}
+
+/// A host transport with its stuck sends at the limit refuses the next
+/// send before the host sees it, so the model call over it bills nothing.
+#[tokio::test]
+async fn a_transport_with_its_stuck_sends_at_the_limit_refuses_the_next_and_bills_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use troupekit_core::event::Usage;
+    use troupekit_providers::model::{Endpoint, HttpModel, Model};
+    use troupekit_providers::request::CompletionRequest;
+    use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
+    let sends = Arc::new(AtomicUsize::new(0));
+    let seen = sends.clone();
+    let stalls = host(Box::new(move |_, _| {
+        if seen.fetch_add(1, Ordering::SeqCst) < crate::host::MAX_STUCK {
+            std::thread::sleep(crate::host::HOST_STALL);
+        }
+        Ok(())
+    }));
+    let transport = wrap_transport(stalls, BASE, false, 1024);
+    let endpoint = Endpoint {
+        protocol: Protocol::Anthropic,
+        base_url: BASE.into(),
+        auth: AuthStyle::NoKey,
+        quirks: Quirks::default(),
+    };
+    let model = HttpModel::new("vendor/m-1", "m-1", endpoint, None, transport).unwrap();
+    let req = CompletionRequest::user("hi", 10);
+    for _ in 0..crate::host::MAX_STUCK {
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            failed.error.kind,
+            troupekit_core::error::ProviderErrorKind::Stalled,
+            "{}",
+            failed.error
+        );
+        assert!(failed.usage.output_tokens >= u64::from(req.max_tokens));
+    }
+    let failed = tokio::time::timeout(crate::host::HOST_IDLE / 2, model.complete_billed(&req))
+        .await
+        .expect("a refused send does not wait on the host")
+        .unwrap_err();
+    assert_eq!(
+        failed.error.kind,
+        troupekit_core::error::ProviderErrorKind::BadRequest,
+        "{}",
+        failed.error
+    );
+    assert!(
+        failed.error.message.contains("is refused"),
+        "{}",
+        failed.error
+    );
+    assert_eq!(failed.usage, Usage::default());
+    assert_eq!(sends.load(Ordering::SeqCst), crate::host::MAX_STUCK);
 }

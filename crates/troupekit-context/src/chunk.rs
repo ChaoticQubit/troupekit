@@ -1,3 +1,5 @@
+//! Splits text into overlapping chunks sized in estimated tokens.
+
 use crate::error::ContextError;
 use crate::text::CHARS_PER_TOKEN;
 
@@ -5,12 +7,13 @@ const PARAGRAPH_SEP: &str = "\n\n";
 const SPACE_SEP: &str = " ";
 const NO_SEP: &str = "";
 
-/// Size limits for `chunk`, in estimated tokens of four chars each.
-/// `max_tokens` bounds every chunk; `overlap_tokens` is how much of a chunk's
-/// end is repeated at the start of the next one, and must be below `max_tokens`.
+/// Size limits for [`chunk`], in estimated tokens of four chars each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkConfig {
+    /// The most tokens in any chunk; must be positive.
     pub max_tokens: usize,
+    /// How much of a chunk's end is repeated at the start of the next one;
+    /// must be below `max_tokens`.
     pub overlap_tokens: usize,
 }
 
@@ -23,9 +26,27 @@ struct Unit {
 }
 
 /// Splits `text` into overlapping chunks of at most `cfg.max_tokens` tokens.
-/// Prefers paragraph breaks, then sentence ends, then spaces, then a char cut.
-/// Returns `ContextError::Invalid` for a zero limit or an overlap not below it,
-/// and no chunks for blank text. The same input always gives the same chunks.
+///
+/// Prefers paragraph breaks, then sentence ends, then spaces, then a char
+/// cut. Blank text gives no chunks, and the same input always gives the
+/// same chunks.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] for a zero `max_tokens`, an
+/// `overlap_tokens` not below it, or a `max_tokens` too large to count in
+/// chars.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_context::chunk::{ChunkConfig, chunk};
+///
+/// let cfg = ChunkConfig { max_tokens: 8, overlap_tokens: 0 };
+/// let chunks = chunk("First paragraph.\n\nSecond paragraph.", &cfg)?;
+/// assert_eq!(chunks, ["First paragraph.", "Second paragraph."]);
+/// # Ok::<(), troupekit_context::ContextError>(())
+/// ```
 pub fn chunk(text: &str, cfg: &ChunkConfig) -> Result<Vec<String>, ContextError> {
     if cfg.max_tokens == 0 {
         return Err(ContextError::Invalid("max_tokens must be positive".into()));
@@ -76,7 +97,6 @@ pub fn chunk(text: &str, cfg: &ChunkConfig) -> Result<Vec<String>, ContextError>
 
 /// Counts the Unicode scalar values in `s`.
 /// Used for every length check so a cut never lands inside a code point.
-/// Returns the char count.
 fn char_len(s: &str) -> usize {
     s.chars().count()
 }
@@ -126,8 +146,8 @@ fn units(text: &str, max: usize, piece: usize) -> Vec<Unit> {
 }
 
 /// Groups the lines of `text` into paragraphs separated by blank lines.
-/// Lines inside a paragraph keep their newlines; edges are trimmed.
-/// Returns the non-empty paragraphs in order.
+/// Lines inside a paragraph keep their newlines; edges are trimmed. Only
+/// non-empty paragraphs are kept, in order.
 fn paragraphs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut lines: Vec<&str> = Vec::new();
@@ -180,7 +200,7 @@ fn sentences(para: &str) -> Vec<(String, &'static str)> {
 
 /// Takes the last `overlap` chars of `chunk` to repeat at the start of the next.
 /// When the cut lands inside the chunk and the tail holds whitespace, the tail
-/// starts after its first whitespace so it begins on a word. Returns "" for 0.
+/// starts after its first whitespace so it begins on a word. Empty for 0.
 fn overlap_tail(chunk: &str, overlap: usize) -> String {
     if overlap == 0 {
         return String::new();
