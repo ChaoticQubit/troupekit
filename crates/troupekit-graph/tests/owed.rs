@@ -1249,10 +1249,10 @@ async fn a_graph_tool_step_counts_a_landed_member_write_once() {
     );
     let mut tools = ToolRegistry::new();
     tools
-        .register(FnTool::new("t", move |_, ctx| {
+        .register(Arc::new(RunsAMember(FnTool::new("t", move |_, ctx| {
             let member = member.clone();
             async move { ask(&member, &ctx).await }
-        }))
+        }))))
         .unwrap();
     let io = io(calls_then_answers(), tools, ledger.clone(), "");
     let limits = Limits {
@@ -1372,10 +1372,10 @@ async fn a_graph_tool_node_gets_the_answer_of_a_member_that_handed_its_debt_over
     );
     let mut tools = ToolRegistry::new();
     tools
-        .register(FnTool::new("t", move |_, ctx| {
+        .register(Arc::new(RunsAMember(FnTool::new("t", move |_, ctx| {
             let member = member.clone();
             async move { ask(&member, &ctx).await }
-        }))
+        }))))
         .unwrap();
     let io = io(calls_then_answers(), tools, ledger.clone(), "");
     let limits = Limits {
