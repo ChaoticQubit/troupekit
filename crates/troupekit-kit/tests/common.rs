@@ -6,7 +6,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::secret::Secret;
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 use troupekit_tools::Tool;

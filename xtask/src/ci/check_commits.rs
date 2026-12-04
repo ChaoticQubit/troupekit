@@ -1,7 +1,8 @@
-//! `cargo xtask check-commits <base> <head>`: every non-merge commit in
-//! base..head has a Conventional Commit subject (or GitHub's `Revert "..."`),
-//! no message line credits a coding tool, and no tool is author or
-//! committer. Exits 1 naming each problem.
+//! `cargo xtask check-commits <base> <head> [<trunk>]`: every non-merge
+//! commit in base..head that is not already on trunk has a Conventional
+//! Commit subject (or GitHub's `Revert "..."`), no message line credits a
+//! coding tool, and no tool is author or committer. Exits 1 naming each
+//! problem.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -38,15 +39,21 @@ static AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
     .expect("author pattern")
 });
 
-/// Runs the command. Input: base and head refs. Output: the exit code.
+/// Runs the command. Input: base and head refs, and optionally the trunk
+/// ref whose commits were checked when they landed there. Output: the exit
+/// code.
 pub fn main(args: &[String]) -> Result<u8, String> {
-    let [base, head] = args else {
-        return code(Err(fail(
-            2,
-            "usage: cargo xtask check-commits <base> <head>",
-        )));
+    let (base, head, trunk) = match args {
+        [base, head] => (base, head, None),
+        [base, head, trunk] => (base, head, Some(trunk.as_str())),
+        _ => {
+            return code(Err(fail(
+                2,
+                "usage: cargo xtask check-commits <base> <head> [<trunk>]",
+            )));
+        }
     };
-    let result = check(Path::new("."), base, head).and_then(|problems| {
+    let result = check(Path::new("."), base, head, trunk).and_then(|problems| {
         for p in &problems {
             eprintln!("{p}");
         }
@@ -60,11 +67,15 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     code(result)
 }
 
-/// The problems in base..head, newest commit first. Input: the repository
-/// and the range ends. Output: one message per problem, or git's exit code.
-fn check(dir: &Path, base: &str, head: &str) -> Result<Vec<String>, u8> {
+/// The problems in base..head, newest commit first, leaving out commits
+/// already on trunk. Input: the repository, the range ends and the trunk
+/// ref, if any. Output: one message per problem, or git's exit code.
+fn check(dir: &Path, base: &str, head: &str, trunk: Option<&str>) -> Result<Vec<String>, u8> {
     let range = format!("{base}..{head}");
-    let shas = capture(&mut git(dir, &["rev-list", "--no-merges", &range]))?;
+    let mut args = vec!["rev-list", "--no-merges", range.as_str()];
+    let not_trunk = trunk.map(|t| format!("^{t}"));
+    args.extend(not_trunk.as_deref());
+    let shas = capture(&mut git(dir, &args))?;
     let mut problems = Vec::new();
     for sha in shas.lines().filter(|s| !s.is_empty()) {
         let record = capture(&mut git(
@@ -283,10 +294,10 @@ mod tests {
                 "side",
             ],
         );
-        assert_eq!(check(repo, &base, "HEAD"), Ok(vec![]));
+        assert_eq!(check(repo, &base, "HEAD", None), Ok(vec![]));
 
         c("wip");
-        let bad = check(repo, &base, "HEAD").unwrap();
+        let bad = check(repo, &base, "HEAD", None).unwrap();
         assert_eq!(bad.len(), 1);
         assert!(bad[0].starts_with("not a Conventional Commit: ") && bad[0].ends_with(" wip"));
 
@@ -304,12 +315,56 @@ mod tests {
                 "fix(kit): by a tool",
             ],
         );
-        assert_eq!(check(repo, &base, "HEAD").unwrap().len(), 2);
+        assert_eq!(check(repo, &base, "HEAD", None).unwrap().len(), 2);
 
         assert!(
-            check(repo, &base, "no-such-ref").is_err(),
+            check(repo, &base, "no-such-ref", None).is_err(),
             "unknown ref passed"
         );
         assert_eq!(main(&[]), Ok(2), "missing arguments passed");
+    }
+
+    #[test]
+    fn trunk_commits_merged_into_a_release_branch_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        tgit(repo, &["init", "-q", "-b", "main"]);
+        let c = |m: &str| tgit(repo, &["commit", "-q", "--allow-empty", "-m", m]);
+        c("chore: root");
+        tgit(repo, &["checkout", "-q", "-b", "release"]);
+        c("fix(kit): on the release branch");
+        let base = tgit(repo, &["rev-parse", "HEAD"]);
+        tgit(repo, &["checkout", "-q", "main"]);
+        c("Update Cargo.toml");
+        tgit(repo, &["checkout", "-q", "release"]);
+        tgit(
+            repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge: main into release",
+                "main",
+            ],
+        );
+        let without = check(repo, &base, "HEAD", None).unwrap();
+        assert_eq!(without.len(), 1);
+        assert!(without[0].ends_with(" Update Cargo.toml"));
+        assert_eq!(check(repo, &base, "HEAD", Some("main")), Ok(vec![]));
+
+        c("wip");
+        let bad = check(repo, &base, "HEAD", Some("main")).unwrap();
+        assert_eq!(bad.len(), 1, "a new release commit is still checked");
+        assert!(bad[0].ends_with(" wip"));
+        assert!(
+            check(repo, &base, "HEAD", Some("no-such-trunk")).is_err(),
+            "unknown trunk passed"
+        );
+        assert_eq!(
+            main(&["a".into(), "b".into(), "c".into(), "d".into()]),
+            Ok(2),
+            "extra arguments passed"
+        );
     }
 }

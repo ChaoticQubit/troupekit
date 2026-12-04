@@ -1,6 +1,6 @@
-use crate::support::{lock, num, Collect};
+use crate::support::{Collect, lock, num};
 use std::sync::Arc;
-use troupekit_trace::{content, trace, trace_span, url_for_trace, Trace, TraceSet, Tracer};
+use troupekit_trace::{Trace, TraceSet, Tracer, content, trace, trace_span, url_for_trace};
 
 const SECRET: &str = "sk-canary-0123456789";
 
@@ -171,15 +171,33 @@ fn url_for_trace_drops_query_and_userinfo() {
         ("https:///alice:pw@example.com/v1", "https://example.com/v1"),
         ("https:////alice:pw@example.com", "https://example.com"),
         ("https:/alice:pw@example.com/v1", "https://example.com/v1"),
-        ("https:\\\\alice:pw@example.com\\v1", "https://example.com\\v1"),
+        (
+            "https:\\\\alice:pw@example.com\\v1",
+            "https://example.com\\v1",
+        ),
         ("HTTPS://alice@example.com/p", "HTTPS://example.com/p"),
         (" https://alice:pw@example.com/v1", "https://example.com/v1"),
-        ("\thttps://alice:pw@example.com/v1", "https://example.com/v1"),
-        ("ht\ttps://alice:pw@example.com/v1", "https://example.com/v1"),
-        ("https:\t//alice:pw@example.com/v1", "https://example.com/v1"),
-        ("https://ali\nce:pw@example.com/v1", "https://example.com/v1"),
+        (
+            "\thttps://alice:pw@example.com/v1",
+            "https://example.com/v1",
+        ),
+        (
+            "ht\ttps://alice:pw@example.com/v1",
+            "https://example.com/v1",
+        ),
+        (
+            "https:\t//alice:pw@example.com/v1",
+            "https://example.com/v1",
+        ),
+        (
+            "https://ali\nce:pw@example.com/v1",
+            "https://example.com/v1",
+        ),
         ("//alice:pw@example.com/v1", "//example.com/v1"),
-        ("\u{1}https://alice:pw@example.com/v1 \r\n", "https://example.com/v1"),
+        (
+            "\u{1}https://alice:pw@example.com/v1 \r\n",
+            "https://example.com/v1",
+        ),
         ("\nhttps://user:pw@host/", "https://host/"),
         ("user@a:/b@c/d", "a://c/d"),
         ("", ""),
@@ -189,7 +207,10 @@ fn url_for_trace_drops_query_and_userinfo() {
         ("https://user:12/ss@host/x", "https://[redacted]"),
         ("https://[::1]:8080/v1", "https://[::1]:8080/v1"),
         ("https://example.com:/v1", "https://example.com:/v1"),
-        ("https://registry.example.com/@scope/pkg", "https://registry.example.com/@scope/pkg"),
+        (
+            "https://registry.example.com/@scope/pkg",
+            "https://registry.example.com/@scope/pkg",
+        ),
     ];
     for (input, expected) in cases {
         assert_eq!(url_for_trace(input), expected, "{input}");

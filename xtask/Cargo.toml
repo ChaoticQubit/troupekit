@@ -19,3 +19,6 @@ walkdir = "2"
 
 [features]
 ledger = ["dep:rusqlite"]
+
+[lints]
+workspace = true

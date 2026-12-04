@@ -1,7 +1,7 @@
 use super::{BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
 use async_trait::async_trait;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -77,14 +77,13 @@ struct CancelState {
 
 impl Cancel {
     /// Asks the run to stop at its next step boundary and wakes a retry
-    /// wait. Input: none. Output: none. Never blocks.
+    /// wait. Never blocks.
     pub(crate) fn set(&self) {
         self.0.set.store(true, Ordering::SeqCst);
         self.0.changed.notify_waiters();
     }
 
-    /// Whether a stop was asked for. Input: none.
-    /// Output: true once `set` was called.
+    /// Reports whether a stop was asked for: true once `set` was called.
     pub(crate) fn is_set(&self) -> bool {
         self.0.set.load(Ordering::SeqCst)
     }
@@ -101,27 +100,93 @@ impl Cancel {
         }
     }
 
-    /// Sleeps for `duration` unless a stop is asked for first.
-    /// Input: the wait. Output: true when a stop cut the wait short.
+    /// Sleeps for `duration` unless a stop is asked for first, and
+    /// returns true when a stop cut the wait short.
     pub(crate) async fn sleep(&self, duration: Duration) -> bool {
         tokio::time::timeout(duration, self.wait()).await.is_ok()
+    }
+}
+
+static CLAIMS: Mutex<BTreeMap<RunId, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// The right to step one run in this process. Every path that steps a
+/// run holds its claim from before it loads the checkpoint until its
+/// work task ends, so two callers never make the same step's model and
+/// tool calls. Other processes on one store are not covered. Dropping it,
+/// also while still waiting, removes the run's entry once unused.
+pub(crate) struct Claim {
+    run_id: RunId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Claim {
+    fn entry(run_id: RunId) -> Claim {
+        let lock = CLAIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(run_id)
+            .or_default()
+            .clone();
+        Claim {
+            run_id,
+            lock,
+            guard: None,
+        }
+    }
+
+    /// Waits until no other caller steps `run_id`, then claims it.
+    pub(crate) async fn wait(run_id: RunId) -> Claim {
+        let mut claim = Claim::entry(run_id);
+        claim.guard = Some(Arc::clone(&claim.lock).lock_owned().await);
+        claim
+    }
+
+    /// Claims `run_id` when no other caller steps it; `None` while another
+    /// caller holds it.
+    pub(crate) fn try_take(run_id: RunId) -> Option<Claim> {
+        let mut claim = Claim::entry(run_id);
+        claim.guard = Some(Arc::clone(&claim.lock).try_lock_owned().ok()?);
+        Some(claim)
+    }
+}
+
+impl Drop for Claim {
+    /// Releases the claim and drops the table entry when this was its last
+    /// user.
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            Arc::strong_count(&self.lock) >= 2,
+            "the table and this claim hold the lock"
+        );
+        if Arc::strong_count(&self.lock) == 2 {
+            claims.remove(&self.run_id);
+        }
     }
 }
 
 /// Runs `work` on its own task and waits for it. Dropping the returned
 /// future sets `work`'s stop flag instead of dropping `work`, so a model
 /// call in flight finishes and is billed before the run ends Cancelled.
-/// Input: the run id and the work given its flag. Output: its result.
+/// The task holds `claim` until `work` ends, also after the caller drops.
+/// Returns the result of `work`.
 pub(crate) async fn detached<T, F>(
-    run_id: RunId,
+    claim: Claim,
     work: impl FnOnce(Cancel) -> F,
 ) -> Result<T, KitError>
 where
     F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
     T: Send + 'static,
 {
+    let run_id = claim.run_id;
     let cancel = Cancel::default();
     let work = work(cancel.clone());
+    let work = async move {
+        let _claim = claim;
+        work.await
+    };
     let task = match troupekit_trace::current() {
         Some(scope) => tokio::spawn(scope.in_scope(work)),
         None => tokio::spawn(work),
@@ -169,22 +234,21 @@ impl<T> RunStream<T> {
     }
 
     /// Waits for the next event of the run.
-    /// Output: the event, or `None` once the run is over and every
-    /// queued event has been read. Safe to call from several tasks.
+    ///
+    /// Returns `None` once the run is over and every queued event has been
+    /// read. Safe to call from several tasks.
     pub async fn next(&self) -> Option<Event> {
         self.queue.pop().await
     }
 
     /// Returns the run id, known before the first event.
     /// Store it to resume the run after a cancel or a restart.
-    /// Output: the id.
     pub fn run_id(&self) -> RunId {
         self.run_id
     }
 
     /// Returns how many text deltas were dropped because the buffer was
-    /// full. The answer in `finish` is complete either way.
-    /// Output: the count.
+    /// full. The answer in [`finish`](Self::finish) is complete either way.
     pub fn dropped_deltas(&self) -> u64 {
         self.queue.dropped()
     }
@@ -197,10 +261,20 @@ impl<T> RunStream<T> {
         self.cancel.set();
     }
 
-    /// Waits for the run to end and returns its result, once. Dropping
-    /// this future before the run ends cancels the run, like `cancel`.
-    /// Output: the outcome, the run's error, `Cancelled` after a cancel,
-    /// or `Config` on a second call. A panic in the run resumes here.
+    /// Waits for the run to end and returns its result, once.
+    ///
+    /// Dropping this future before the run ends cancels the run, like
+    /// [`cancel`](Self::cancel).
+    ///
+    /// # Errors
+    ///
+    /// Returns the run's own error (as from [`BuiltAgent::run`]),
+    /// [`KitError::Cancelled`] after a cancel, or [`KitError::Config`] on a
+    /// second call.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the panic when the run's task panicked.
     pub async fn finish(&self) -> Result<T, KitError> {
         let mut slot = self.task.lock().await;
         let Some(task) = slot.as_mut() else {
@@ -228,7 +302,7 @@ impl<T> RunStream<T> {
 struct CancelOnDrop<'a>(&'a Cancel);
 
 impl Drop for CancelOnDrop<'_> {
-    /// Asks the run to stop at its next step boundary. Output: none.
+    /// Asks the run to stop at its next step boundary.
     /// Safe on a run that has already ended.
     /// Never blocks.
     fn drop(&mut self) {
@@ -248,7 +322,6 @@ impl<T> Drop for RunStream<T> {
 impl<T> std::fmt::Debug for RunStream<T> {
     /// Writes the run id and the dropped delta count.
     /// The queued events are not shown.
-    /// Output: the debug text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunStream")
             .field("run_id", &self.run_id)
@@ -259,15 +332,25 @@ impl<T> std::fmt::Debug for RunStream<T> {
 
 impl BuiltAgent {
     /// Starts a run on `input` and returns its event stream once the run
-    /// id is known, with the default buffer. Fails at the call on a bad
-    /// input or setup, as `start` does. Needs no durable storage.
+    /// id is known, with the default buffer. Needs no durable storage.
+    ///
+    /// # Errors
+    ///
+    /// [`KitError::Agent`] when the input cannot start a run, such as an
+    /// empty conversation, and [`KitError::Store`] when the first
+    /// checkpoint cannot be saved. Errors of the run itself come from
+    /// [`RunStream::finish`].
     pub async fn stream(&self, input: impl Into<Input>) -> Result<RunStream, KitError> {
         self.stream_with(input, StreamSettings::default()).await
     }
 
     /// Starts a streamed run on `input` with `settings`. Events also reach
-    /// the agent's own `.events(..)` sink. Fails with `Config` when the
-    /// capacity is out of range, else as `stream`.
+    /// the agent's own [`events`](crate::Agent::events) sink.
+    ///
+    /// # Errors
+    ///
+    /// [`KitError::Config`] when the capacity is out of range, else as
+    /// [`stream`](Self::stream).
     pub async fn stream_with(
         &self,
         input: impl Into<Input>,
@@ -283,6 +366,7 @@ impl BuiltAgent {
         };
         let mut run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &io).await?;
         let run_id = run.run_id();
+        let claim = Claim::wait(run_id).await;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
@@ -291,7 +375,10 @@ impl BuiltAgent {
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { agent.finish(&io, &mut run, store.as_ref(), &stop).await };
+        let task = async move {
+            let _claim = claim;
+            agent.finish(&io, &mut run, store.as_ref(), &stop).await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

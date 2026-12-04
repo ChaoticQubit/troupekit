@@ -5,7 +5,7 @@ use serde_json::json;
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
-use troupekit_providers::wire::{decode_body, encode, Decoder, Protocol, Quirks};
+use troupekit_providers::wire::{Decoder, Protocol, Quirks, decode_body, encode};
 
 #[test]
 fn encodes_the_golden_request() {

@@ -1,6 +1,6 @@
-use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role};
 use crate::row;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit::host::TickOptions;
 use troupekit::providers::Catalog;
 use troupekit::tools::ToolRegistry;
-use troupekit::{tool, AsTool, Json, SqliteStore, Troupe};
+use troupekit::{AsTool, Json, SqliteStore, Troupe, tool};
 
 const CATALOG: &str = include_str!("../../../troupekit-providers/catalog/providers.toml");
 const DB: &str = "E2E_WF_DB";

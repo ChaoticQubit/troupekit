@@ -1,6 +1,6 @@
-use crate::args::{parse_args, split_top_level, Arg};
+use crate::args::{Arg, parse_args, split_top_level};
 use crate::doc::doc_text;
-use crate::item::{parse_fn, Attr};
+use crate::item::{Attr, parse_fn};
 use crate::lit::quote_str;
 use crate::tokens::{Delim, Error, Piece, SpanId, Tok};
 use crate::tool::crate_path;
@@ -100,7 +100,9 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
     if let Some(span) = extra {
         return Err(Error::new(
             span,
-            format!("{WHAT} fn must take no arguments, return nothing and have an empty body {{}}; configure it with attribute keys or use Agent::new"),
+            format!(
+                "{WHAT} fn must take no arguments, return nothing and have an empty body {{}}; configure it with attribute keys or use Agent::new"
+            ),
         ));
     }
     let ident = f.ident.strip_prefix("r#").unwrap_or(&f.ident);
@@ -211,7 +213,11 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                 });
             }
             "route" => calls.push(Call {
-                method: if is_string(&arg.value) { "route_file" } else { "route" },
+                method: if is_string(&arg.value) {
+                    "route_file"
+                } else {
+                    "route"
+                },
                 value: spans(),
             }),
             "tier" => {
@@ -244,7 +250,9 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
     if instructions.is_none() {
         return Err(Error::new(
             f.ident_span,
-            format!("{WHAT} needs a /// doc comment or instructions = \"...\"; it becomes the instructions"),
+            format!(
+                "{WHAT} needs a /// doc comment or instructions = \"...\"; it becomes the instructions"
+            ),
         ));
     }
     Ok(AgentFn {
@@ -588,7 +596,10 @@ mod tests {
     fn rejects_missing_doc() {
         let item = lex("fn calc() {}");
         let err = parse_agent(&[], &item).unwrap_err();
-        assert_eq!(err.message, "#[agent] needs a /// doc comment or instructions = \"...\"; it becomes the instructions");
+        assert_eq!(
+            err.message,
+            "#[agent] needs a /// doc comment or instructions = \"...\"; it becomes the instructions"
+        );
         assert_eq!(err.span, item[1].span());
     }
 
@@ -611,7 +622,11 @@ mod tests {
 
     #[test]
     fn rejects_unknown_key() {
-        rejects("x = 1", &format!("{DOC}fn calc() {{}}"), "unknown #[agent] key `x`; known keys: model, tools, evals, limits, checkpoints, max_turns, max_tokens, retries, role, goal, display_name, instructions, laws, auto_laws, memory, knowledge, model_client, transport, events, name, crate, trace, trace_content, local, download, route, private, tier");
+        rejects(
+            "x = 1",
+            &format!("{DOC}fn calc() {{}}"),
+            "unknown #[agent] key `x`; known keys: model, tools, evals, limits, checkpoints, max_turns, max_tokens, retries, role, goal, display_name, instructions, laws, auto_laws, memory, knowledge, model_client, transport, events, name, crate, trace, trace_content, local, download, route, private, tier",
+        );
     }
 
     #[test]
@@ -666,7 +681,12 @@ mod tests {
         );
         let empty = parse("trace = []", &item).unwrap();
         assert_eq!(code_of(&empty.calls[0].value), "[]");
-        for bad in ["trace = true", "trace = \"all\"", "trace = [1]", "trace = none"] {
+        for bad in [
+            "trace = true",
+            "trace = \"all\"",
+            "trace = [1]",
+            "trace = none",
+        ] {
             rejects(bad, &item, TRACE_MESSAGE);
         }
     }
@@ -683,7 +703,11 @@ mod tests {
         let b = parse("local = my_model(), route = office_policy()", &item).unwrap();
         assert_eq!(methods(&b), ["local", "route"]);
         assert_eq!(b.calls[0].value.len(), 2);
-        rejects("tier = small", &item, "#[agent] key `tier` takes a string literal");
+        rejects(
+            "tier = small",
+            &item,
+            "#[agent] key `tier` takes a string literal",
+        );
         for key in ["private", "trace_content", "download"] {
             rejects(
                 &format!("{key} = maybe"),

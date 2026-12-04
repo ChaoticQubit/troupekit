@@ -28,7 +28,7 @@ pub(crate) struct TkSampler {
     _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
-extern "C" {
+unsafe extern "C" {
     pub(crate) fn tk_backend_init();
     pub(crate) fn tk_system_info() -> *const c_char;
     pub(crate) fn tk_model_load(path: *const c_char, gpu_layers: i32, mmap: i32) -> *mut TkModel;

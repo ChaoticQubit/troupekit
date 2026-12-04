@@ -13,7 +13,9 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
 }
 
 fn vendor(extra: &str) -> String {
-    format!("[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\n{extra}\n")
+    format!(
+        "[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\n{extra}\n"
+    )
 }
 
 #[test]
@@ -197,10 +199,12 @@ fn rejects_bad_catalogs() {
             "output_usd_micros_per_mtok = 5",
         )
         .replace("price_verified = false", "price_verified = true");
-    assert!(Catalog::load(&vendor(&format!(
-        "price_source = \"https://v.test/prices\"\n{paid}"
-    )))
-    .is_ok());
+    assert!(
+        Catalog::load(&vendor(&format!(
+            "price_source = \"https://v.test/prices\"\n{paid}"
+        )))
+        .is_ok()
+    );
     let parse = [
         "vendor = = 1".to_string(),
         vendor("color = \"red\""),
@@ -221,7 +225,9 @@ fn rejects_bad_catalogs() {
         vendor("").replace("https://v.test/v1", "ftp://v.test"),
         vendor(&model.replace("id = \"m\"", "id = \"a b\"")),
         vendor(&format!("{model}{model}")),
-        vendor(&format!("{model}long_context = {{ above_input_tokens = 0, input_usd_micros_per_mtok = 1, output_usd_micros_per_mtok = 1 }}\n")),
+        vendor(&format!(
+            "{model}long_context = {{ above_input_tokens = 0, input_usd_micros_per_mtok = 1, output_usd_micros_per_mtok = 1 }}\n"
+        )),
         vendor(&paid),
         vendor(&format!("price_source = \"http://v.test/prices\"\n{paid}")),
     ];
@@ -238,7 +244,9 @@ fn rejects_bad_catalogs() {
 }
 
 fn embedding(vendor_id: &str, extra: &str) -> String {
-    format!("[[embedding]]\nvendor = \"{vendor_id}\"\nid = \"e\"\ndims = 8\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n{extra}\n")
+    format!(
+        "[[embedding]]\nvendor = \"{vendor_id}\"\nid = \"e\"\ndims = 8\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n{extra}\n"
+    )
 }
 
 #[test]

@@ -668,60 +668,180 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
  */
 public protocol AgentBuilderProtocol: AnyObject, Sendable {
     
+    /**
+     * Sets the vendor API key. It is held as a secret and never appears
+     * in a handle, record, debug text or error.
+     */
     func apiKey(key: String)  -> AgentBuilder
     
+    /**
+     * Reads the vendor API key from environment variable `name` at build.
+     * A missing variable fails with `MissingKey` naming the variable.
+     */
     func apiKeyEnv(name: String)  -> AgentBuilder
     
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */
     func autoLaws(on: Bool)  -> AgentBuilder
     
+    /**
+     * Checks every setting, tool and model and returns a ready agent.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func build() async throws  -> AgentHandle
     
+    /**
+     * Replaces the model catalog with the catalog TOML `text`.
+     * Parsed at build; a bad catalog fails with `Catalog`.
+     */
     func catalogToml(text: String)  -> AgentBuilder
     
+    /**
+     * Sets the name the agent introduces itself by.
+     * Defaults to the builder name.
+     */
     func displayName(text: String)  -> AgentBuilder
     
+    /**
+     * Adds an eval call such as `max_words(80)`, run on every answer.
+     * A failed eval asks the model for one repair.
+     */
     func eval(call: String)  -> AgentBuilder
     
+    /**
+     * Sets the goal line in the system prompt.
+     * Has a neutral default.
+     */
     func goal(text: String)  -> AgentBuilder
     
+    /**
+     * Runs the agent on a model the host provides, such as the phone's
+     * built-in model. Free unless priced with `host_model_priced`.
+     */
     func hostModel(model: HostModel)  -> AgentBuilder
     
+    /**
+     * Runs the agent on a host model with a price per million tokens,
+     * in millionths of a US dollar, for input and output.
+     */
     func hostModelPriced(model: HostModel, inputMicrosPerMtok: UInt64, outputMicrosPerMtok: UInt64)  -> AgentBuilder
     
+    /**
+     * Sends model and embedding HTTP calls through the host's client.
+     * Only the resolved vendor's origin is allowed; tools never use it.
+     */
     func hostTransport(transport: HostTransport)  -> AgentBuilder
     
+    /**
+     * Sets the instructions, the core of the system prompt.
+     * Needed unless the persona TOML has them.
+     */
     func instructions(text: String)  -> AgentBuilder
     
+    /**
+     * Ingests the documents of `config` at build and gives the agent a
+     * search tool. `embedder` replaces the default cloud embedder.
+     */
     func knowledge(config: KnowledgeConfig, embedder: HostEmbedder?)  -> AgentBuilder
     
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */
     func law(text: String)  -> AgentBuilder
     
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */
     func laws(path: String)  -> AgentBuilder
     
+    /**
+     * Caps the tokens of one model reply.
+     * Zero is refused at build.
+     */
     func maxTokens(tokens: UInt32)  -> AgentBuilder
     
+    /**
+     * Caps the model turns of one run.
+     * Zero or a value over the engine bound is refused at build.
+     */
     func maxTurns(turns: UInt32)  -> AgentBuilder
     
+    /**
+     * Gives the agent fact memory for the user and session of `config`,
+     * with the memory tools.
+     */
     func memory(config: MemoryConfig)  -> AgentBuilder
     
+    /**
+     * Sets the model as `vendor/model`, resolved in the catalog at build.
+     * A host model set with `host_model` takes its place.
+     */
     func model(selector: String)  -> AgentBuilder
     
+    /**
+     * Sets how often a transient provider failure is retried per run.
+     * At most 32; counted across resume windows.
+     */
     func retries(retries: UInt32)  -> AgentBuilder
     
+    /**
+     * Sets the one-line role in the system prompt.
+     * Has a neutral default.
+     */
     func role(text: String)  -> AgentBuilder
     
+    /**
+     * Keeps checkpoints in the SQLite file at `path`, so runs survive
+     * a restart. Without it checkpoints live in memory and `start` and
+     * `resume_for` are refused.
+     */
     func sqlite(path: String)  -> AgentBuilder
     
+    /**
+     * Adds a host tool the model may call.
+     * Name and schema are checked at build; two tools may not share a name.
+     */
     func tool(tool: HostTool)  -> AgentBuilder
     
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */
     func trace(categories: [String])  -> AgentBuilder
     
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */
     func traceContent(on: Bool)  -> AgentBuilder
     
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */
     func traceJsonl(path: String)  -> AgentBuilder
     
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */
     func traceListener(listener: TraceListener)  -> AgentBuilder
     
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */
     func tracing(on: Bool)  -> AgentBuilder
     
 }
@@ -769,6 +889,12 @@ open class AgentBuilder: AgentBuilderProtocol, @unchecked Sendable {
     public func uniffiCloneHandle() -> UInt64 {
         return try! rustCall { uniffi_troupekit_ffi_fn_clone_agentbuilder(self.handle, $0) }
     }
+    /**
+     * Starts a builder for an agent named `name`: 1 to 64 lowercase
+     * letters, digits and `-`, not starting with `-`;
+     * `build` checks it. The name keys the agent in graphs
+     * and events.
+     */
 public convenience init(name: String) {
     let handle =
         try! rustCall() {
@@ -790,6 +916,10 @@ public convenience init(name: String) {
     }
 
     
+    /**
+     * Starts a builder from persona TOML `text`, parsed at build.
+     * Builder settings beat the TOML; at most 1 MiB.
+     */
 public static func fromToml(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -799,6 +929,11 @@ public static func fromToml(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Starts a builder from the persona file at `path`, read at build.
+     * The path must have no `..`, end in `.toml` and name a file of at
+     * most 1 MiB.
+     */
 public static func fromTomlFile(path: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -810,6 +945,10 @@ public static func fromTomlFile(path: String) -> AgentBuilder  {
     
 
     
+    /**
+     * Sets the vendor API key. It is held as a secret and never appears
+     * in a handle, record, debug text or error.
+     */
 open func apiKey(key: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -820,6 +959,10 @@ open func apiKey(key: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Reads the vendor API key from environment variable `name` at build.
+     * A missing variable fails with `MissingKey` naming the variable.
+     */
 open func apiKeyEnv(name: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -830,6 +973,10 @@ open func apiKeyEnv(name: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */
 open func autoLaws(on: Bool) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -840,6 +987,14 @@ open func autoLaws(on: Bool) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Checks every setting, tool and model and returns a ready agent.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func build()async throws  -> AgentHandle  {
     return
         try  await uniffiRustCallAsync(
@@ -856,6 +1011,10 @@ open func build()async throws  -> AgentHandle  {
         )
 }
     
+    /**
+     * Replaces the model catalog with the catalog TOML `text`.
+     * Parsed at build; a bad catalog fails with `Catalog`.
+     */
 open func catalogToml(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -866,6 +1025,10 @@ open func catalogToml(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sets the name the agent introduces itself by.
+     * Defaults to the builder name.
+     */
 open func displayName(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -876,6 +1039,10 @@ open func displayName(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Adds an eval call such as `max_words(80)`, run on every answer.
+     * A failed eval asks the model for one repair.
+     */
 open func eval(call: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -886,6 +1053,10 @@ open func eval(call: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sets the goal line in the system prompt.
+     * Has a neutral default.
+     */
 open func goal(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -896,6 +1067,10 @@ open func goal(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Runs the agent on a model the host provides, such as the phone's
+     * built-in model. Free unless priced with `host_model_priced`.
+     */
 open func hostModel(model: HostModel) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -906,6 +1081,10 @@ open func hostModel(model: HostModel) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Runs the agent on a host model with a price per million tokens,
+     * in millionths of a US dollar, for input and output.
+     */
 open func hostModelPriced(model: HostModel, inputMicrosPerMtok: UInt64, outputMicrosPerMtok: UInt64) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -918,6 +1097,10 @@ open func hostModelPriced(model: HostModel, inputMicrosPerMtok: UInt64, outputMi
 })
 }
     
+    /**
+     * Sends model and embedding HTTP calls through the host's client.
+     * Only the resolved vendor's origin is allowed; tools never use it.
+     */
 open func hostTransport(transport: HostTransport) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -928,6 +1111,10 @@ open func hostTransport(transport: HostTransport) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sets the instructions, the core of the system prompt.
+     * Needed unless the persona TOML has them.
+     */
 open func instructions(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -938,6 +1125,10 @@ open func instructions(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Ingests the documents of `config` at build and gives the agent a
+     * search tool. `embedder` replaces the default cloud embedder.
+     */
 open func knowledge(config: KnowledgeConfig, embedder: HostEmbedder?) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -949,6 +1140,11 @@ open func knowledge(config: KnowledgeConfig, embedder: HostEmbedder?) -> AgentBu
 })
 }
     
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */
 open func law(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -959,6 +1155,11 @@ open func law(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */
 open func laws(path: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -969,6 +1170,10 @@ open func laws(path: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Caps the tokens of one model reply.
+     * Zero is refused at build.
+     */
 open func maxTokens(tokens: UInt32) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -979,6 +1184,10 @@ open func maxTokens(tokens: UInt32) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Caps the model turns of one run.
+     * Zero or a value over the engine bound is refused at build.
+     */
 open func maxTurns(turns: UInt32) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -989,6 +1198,10 @@ open func maxTurns(turns: UInt32) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Gives the agent fact memory for the user and session of `config`,
+     * with the memory tools.
+     */
 open func memory(config: MemoryConfig) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -999,6 +1212,10 @@ open func memory(config: MemoryConfig) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sets the model as `vendor/model`, resolved in the catalog at build.
+     * A host model set with `host_model` takes its place.
+     */
 open func model(selector: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1009,6 +1226,10 @@ open func model(selector: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sets how often a transient provider failure is retried per run.
+     * At most 32; counted across resume windows.
+     */
 open func retries(retries: UInt32) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1019,6 +1240,10 @@ open func retries(retries: UInt32) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sets the one-line role in the system prompt.
+     * Has a neutral default.
+     */
 open func role(text: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1029,6 +1254,11 @@ open func role(text: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Keeps checkpoints in the SQLite file at `path`, so runs survive
+     * a restart. Without it checkpoints live in memory and `start` and
+     * `resume_for` are refused.
+     */
 open func sqlite(path: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1039,6 +1269,10 @@ open func sqlite(path: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Adds a host tool the model may call.
+     * Name and schema are checked at build; two tools may not share a name.
+     */
 open func tool(tool: HostTool) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1049,6 +1283,11 @@ open func tool(tool: HostTool) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */
 open func trace(categories: [String]) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1059,6 +1298,10 @@ open func trace(categories: [String]) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */
 open func traceContent(on: Bool) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1069,6 +1312,10 @@ open func traceContent(on: Bool) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */
 open func traceJsonl(path: String) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1079,6 +1326,10 @@ open func traceJsonl(path: String) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */
 open func traceListener(listener: TraceListener) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1089,6 +1340,10 @@ open func traceListener(listener: TraceListener) -> AgentBuilder  {
 })
 }
     
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */
 open func tracing(on: Bool) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1156,16 +1411,64 @@ public func FfiConverterTypeAgentBuilder_lift(_ handle: UInt64) throws -> AgentB
  */
 public protocol AgentHandleProtocol: AnyObject, Sendable {
     
+    /**
+     * Continues run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func resume(runId: String) async throws  -> String
     
+    /**
+     * Continues run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func resumeFor(runId: String, budgetMs: UInt64) async throws  -> Progress
     
+    /**
+     * Runs the agent on `input` to the end and returns the answer text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func run(input: String) async throws  -> String
     
+    /**
+     * Runs the agent on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run_outcome`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func runOutcome(input: String) async throws  -> RunResult
     
+    /**
+     * Starts a run on `input` with no model call and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func start(input: String) async throws  -> String
     
+    /**
+     * Starts a run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func stream(input: String) async throws  -> RunStream
     
 }
@@ -1227,6 +1530,14 @@ open class AgentHandle: AgentHandleProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Continues run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func resume(runId: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -1243,6 +1554,14 @@ open func resume(runId: String)async throws  -> String  {
         )
 }
     
+    /**
+     * Continues run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
     return
         try  await uniffiRustCallAsync(
@@ -1259,6 +1578,14 @@ open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
         )
 }
     
+    /**
+     * Runs the agent on `input` to the end and returns the answer text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func run(input: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -1275,6 +1602,14 @@ open func run(input: String)async throws  -> String  {
         )
 }
     
+    /**
+     * Runs the agent on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run_outcome`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func runOutcome(input: String)async throws  -> RunResult  {
     return
         try  await uniffiRustCallAsync(
@@ -1291,6 +1626,14 @@ open func runOutcome(input: String)async throws  -> RunResult  {
         )
 }
     
+    /**
+     * Starts a run on `input` with no model call and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func start(input: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -1307,6 +1650,14 @@ open func start(input: String)async throws  -> String  {
         )
 }
     
+    /**
+     * Starts a run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func stream(input: String)async throws  -> RunStream  {
     return
         try  await uniffiRustCallAsync(
@@ -1375,8 +1726,8 @@ public func FfiConverterTypeAgentHandle_lift(_ handle: UInt64) throws -> AgentHa
 
 /**
  * Receives every event of a run, implemented in Swift or Kotlin.
- * Called on a Rust worker thread, never on the caller's thread.
- * Input: one event. Output: none.
+ * Called on a Rust worker thread, never on the caller's thread, once per
+ * event.
  */
 public protocol EventListener: AnyObject, Sendable {
     
@@ -1385,8 +1736,8 @@ public protocol EventListener: AnyObject, Sendable {
 }
 /**
  * Receives every event of a run, implemented in Swift or Kotlin.
- * Called on a Rust worker thread, never on the caller's thread.
- * Input: one event. Output: none.
+ * Called on a Rust worker thread, never on the caller's thread, once per
+ * event.
  */
 open class EventListenerImpl: EventListener, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -1590,34 +1941,102 @@ public func FfiConverterTypeEventListener_lift(_ handle: UInt64) throws -> Event
  */
 public protocol GraphBuilderProtocol: AnyObject, Sendable {
     
+    /**
+     * Adds node `id` that runs `agent` on the text its feeder wrote.
+     * The agent builder's settings are taken now, so it cannot be built
+     * on its own afterwards.
+     */
     func agent(id: String, agent: AgentBuilder)  -> GraphBuilder
     
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */
     func autoLaws(on: Bool)  -> GraphBuilder
     
+    /**
+     * Checks the nodes, edges, agents, tools and storage and returns a ready graph.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func build() async throws  -> GraphHandle
     
+    /**
+     * Connects node `from` to node `to`. Without edges the nodes run in
+     * the order they were added.
+     */
     func edge(from: String, to: String)  -> GraphBuilder
     
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */
     func law(text: String)  -> GraphBuilder
     
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */
     func laws(path: String)  -> GraphBuilder
     
+    /**
+     * Caps the steps of one graph run.
+     * Zero is refused at build.
+     */
     func maxSteps(steps: UInt32)  -> GraphBuilder
     
+    /**
+     * Sets how often a failed node is retried.
+     * Bounded by the graph engine; checked at build.
+     */
     func retries(retries: UInt32)  -> GraphBuilder
     
+    /**
+     * Keeps graph checkpoints in the SQLite file at `path`, so runs
+     * survive a restart. Needed by `start` and `resume_for`.
+     */
     func sqlite(path: String)  -> GraphBuilder
     
+    /**
+     * Adds node `id` that calls host tool `tool`; its argument names
+     * must be the ids of the nodes that feed it (`input` for the first).
+     */
     func step(id: String, tool: HostTool)  -> GraphBuilder
     
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */
     func trace(categories: [String])  -> GraphBuilder
     
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */
     func traceContent(on: Bool)  -> GraphBuilder
     
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */
     func traceJsonl(path: String)  -> GraphBuilder
     
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */
     func traceListener(listener: TraceListener)  -> GraphBuilder
     
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */
     func tracing(on: Bool)  -> GraphBuilder
     
 }
@@ -1665,6 +2084,10 @@ open class GraphBuilder: GraphBuilderProtocol, @unchecked Sendable {
     public func uniffiCloneHandle() -> UInt64 {
         return try! rustCall { uniffi_troupekit_ffi_fn_clone_graphbuilder(self.handle, $0) }
     }
+    /**
+     * Starts a builder for a graph named `name`, shown in events and
+     * errors.
+     */
 public convenience init(name: String) {
     let handle =
         try! rustCall() {
@@ -1688,6 +2111,11 @@ public convenience init(name: String) {
     
 
     
+    /**
+     * Adds node `id` that runs `agent` on the text its feeder wrote.
+     * The agent builder's settings are taken now, so it cannot be built
+     * on its own afterwards.
+     */
 open func agent(id: String, agent: AgentBuilder) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1699,6 +2127,10 @@ open func agent(id: String, agent: AgentBuilder) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */
 open func autoLaws(on: Bool) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1709,6 +2141,14 @@ open func autoLaws(on: Bool) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Checks the nodes, edges, agents, tools and storage and returns a ready graph.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func build()async throws  -> GraphHandle  {
     return
         try  await uniffiRustCallAsync(
@@ -1725,6 +2165,10 @@ open func build()async throws  -> GraphHandle  {
         )
 }
     
+    /**
+     * Connects node `from` to node `to`. Without edges the nodes run in
+     * the order they were added.
+     */
 open func edge(from: String, to: String) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1736,6 +2180,11 @@ open func edge(from: String, to: String) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */
 open func law(text: String) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1746,6 +2195,11 @@ open func law(text: String) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */
 open func laws(path: String) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1756,6 +2210,10 @@ open func laws(path: String) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Caps the steps of one graph run.
+     * Zero is refused at build.
+     */
 open func maxSteps(steps: UInt32) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1766,6 +2224,10 @@ open func maxSteps(steps: UInt32) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Sets how often a failed node is retried.
+     * Bounded by the graph engine; checked at build.
+     */
 open func retries(retries: UInt32) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1776,6 +2238,10 @@ open func retries(retries: UInt32) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Keeps graph checkpoints in the SQLite file at `path`, so runs
+     * survive a restart. Needed by `start` and `resume_for`.
+     */
 open func sqlite(path: String) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1786,6 +2252,10 @@ open func sqlite(path: String) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Adds node `id` that calls host tool `tool`; its argument names
+     * must be the ids of the nodes that feed it (`input` for the first).
+     */
 open func step(id: String, tool: HostTool) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1797,6 +2267,11 @@ open func step(id: String, tool: HostTool) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */
 open func trace(categories: [String]) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1807,6 +2282,10 @@ open func trace(categories: [String]) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */
 open func traceContent(on: Bool) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1817,6 +2296,10 @@ open func traceContent(on: Bool) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */
 open func traceJsonl(path: String) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1827,6 +2310,10 @@ open func traceJsonl(path: String) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */
 open func traceListener(listener: TraceListener) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1837,6 +2324,10 @@ open func traceListener(listener: TraceListener) -> GraphBuilder  {
 })
 }
     
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */
 open func tracing(on: Bool) -> GraphBuilder  {
     return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1904,16 +2395,64 @@ public func FfiConverterTypeGraphBuilder_lift(_ handle: UInt64) throws -> GraphB
  */
 public protocol GraphHandleProtocol: AnyObject, Sendable {
     
+    /**
+     * Continues graph run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func resume(runId: String) async throws  -> String
     
+    /**
+     * Continues graph run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func resumeFor(runId: String, budgetMs: UInt64) async throws  -> Progress
     
+    /**
+     * Runs the graph on `input` to the end and returns the last output as JSON text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func run(input: String) async throws  -> String
     
+    /**
+     * Runs the graph on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run_result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func runResult(input: String) async throws  -> GraphResult
     
+    /**
+     * Starts a graph run on `input` and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func start(input: String) async throws  -> String
     
+    /**
+     * Starts a graph run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func stream(input: String) async throws  -> RunStream
     
 }
@@ -1975,6 +2514,14 @@ open class GraphHandle: GraphHandleProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Continues graph run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func resume(runId: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -1991,6 +2538,14 @@ open func resume(runId: String)async throws  -> String  {
         )
 }
     
+    /**
+     * Continues graph run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
     return
         try  await uniffiRustCallAsync(
@@ -2007,6 +2562,14 @@ open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
         )
 }
     
+    /**
+     * Runs the graph on `input` to the end and returns the last output as JSON text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func run(input: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2023,6 +2586,14 @@ open func run(input: String)async throws  -> String  {
         )
 }
     
+    /**
+     * Runs the graph on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run_result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func runResult(input: String)async throws  -> GraphResult  {
     return
         try  await uniffiRustCallAsync(
@@ -2039,6 +2610,14 @@ open func runResult(input: String)async throws  -> GraphResult  {
         )
 }
     
+    /**
+     * Starts a graph run on `input` and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func start(input: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2055,6 +2634,14 @@ open func start(input: String)async throws  -> String  {
         )
 }
     
+    /**
+     * Starts a graph run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func stream(input: String)async throws  -> RunStream  {
     return
         try  await uniffiRustCallAsync(
@@ -3179,24 +3766,37 @@ public func FfiConverterTypeHostTransport_lift(_ handle: UInt64) throws -> HostT
 
 
 /**
- * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: `chunk` returns false
- * once Rust stops reading (closed, cancelled or over the cap), and the
- * host must then stop reading and cancel the request.
+ * Where a host transport pushes the reply, wrapping the neutral sink:
+ * the head once, then body chunks. `chunk` returns false once Rust stops
+ * reading (closed, cancelled or over the cap), and the host must then
+ * stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 public protocol HttpSinkProtocol: AnyObject, Sendable {
     
+    /**
+     * Reports the next part of the response body. Call it from the
+     * host's own thread, after `head`. It blocks while the reader is
+     * behind, and bytes past the reply cap end the body. Returns true
+     * while the core reads on; false once the sink is closed, the reply
+     * is over the cap or `head` was not sent, and the host must then stop
+     * reading and cancel the request.
+     */
     func chunk(bytes: Data)  -> Bool
     
+    /**
+     * Reports the response head: `status`, the `url` it came from (the
+     * request URL, since redirects are never followed), and `headers`.
+     * Call it once, before any chunk; a second is ignored.
+     */
     func head(status: UInt16, url: String, headers: [HostHeader]) 
     
 }
 /**
- * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: `chunk` returns false
- * once Rust stops reading (closed, cancelled or over the cap), and the
- * host must then stop reading and cancel the request.
+ * Where a host transport pushes the reply, wrapping the neutral sink:
+ * the head once, then body chunks. `chunk` returns false once Rust stops
+ * reading (closed, cancelled or over the cap), and the host must then
+ * stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 open class HttpSink: HttpSinkProtocol, @unchecked Sendable {
@@ -3252,6 +3852,14 @@ open class HttpSink: HttpSinkProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Reports the next part of the response body. Call it from the
+     * host's own thread, after `head`. It blocks while the reader is
+     * behind, and bytes past the reply cap end the body. Returns true
+     * while the core reads on; false once the sink is closed, the reply
+     * is over the cap or `head` was not sent, and the host must then stop
+     * reading and cancel the request.
+     */
 open func chunk(bytes: Data) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3262,6 +3870,11 @@ open func chunk(bytes: Data) -> Bool  {
 })
 }
     
+    /**
+     * Reports the response head: `status`, the `url` it came from (the
+     * request URL, since redirects are never followed), and `headers`.
+     * Call it once, before any chunk; a second is ignored.
+     */
 open func head(status: UInt16, url: String, headers: [HostHeader])  {try! rustCall() {
         uniffiCallStatus in
     uniffi_troupekit_ffi_fn_method_httpsink_head(
@@ -3330,16 +3943,54 @@ public func FfiConverterTypeHttpSink_lift(_ handle: UInt64) throws -> HttpSink {
  */
 public protocol RunStreamProtocol: AnyObject, Sendable {
     
+    /**
+     * Stops the run at its next await point, which may be inside a model
+     * call. The last saved checkpoint stays, so the run can be resumed by
+     * id. Calling it twice, or after the end, does nothing.
+     */
     func cancel() 
     
+    /**
+     * Returns how many text deltas were dropped because the buffer
+     * was full. The final text in `result` is complete
+     * either way.
+     */
     func droppedDeltas()  -> UInt64
     
+    /**
+     * Waits for the next event of the run; `None` once the run is over.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.next`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func next() async throws  -> Event?
     
+    /**
+     * Waits for the run to end and returns its result, once.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func result() async throws  -> RunResult
     
+    /**
+     * Returns the run id text, known before the first event.
+     * Store it to resume the run after the app restarts.
+     */
     func runId()  -> String
     
+    /**
+     * Sends every remaining event to `listener` instead of `next`.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.set_listener`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     func setListener(listener: EventListener) throws 
     
 }
@@ -3401,6 +4052,11 @@ open class RunStream: RunStreamProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Stops the run at its next await point, which may be inside a model
+     * call. The last saved checkpoint stays, so the run can be resumed by
+     * id. Calling it twice, or after the end, does nothing.
+     */
 open func cancel()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_troupekit_ffi_fn_method_runstream_cancel(
@@ -3409,6 +4065,11 @@ open func cancel()  {try! rustCall() {
 }
 }
     
+    /**
+     * Returns how many text deltas were dropped because the buffer
+     * was full. The final text in `result` is complete
+     * either way.
+     */
 open func droppedDeltas() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3418,6 +4079,14 @@ open func droppedDeltas() -> UInt64  {
 })
 }
     
+    /**
+     * Waits for the next event of the run; `None` once the run is over.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.next`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func next()async throws  -> Event?  {
     return
         try  await uniffiRustCallAsync(
@@ -3434,6 +4103,14 @@ open func next()async throws  -> Event?  {
         )
 }
     
+    /**
+     * Waits for the run to end and returns its result, once.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func result()async throws  -> RunResult  {
     return
         try  await uniffiRustCallAsync(
@@ -3450,6 +4127,10 @@ open func result()async throws  -> RunResult  {
         )
 }
     
+    /**
+     * Returns the run id text, known before the first event.
+     * Store it to resume the run after the app restarts.
+     */
 open func runId() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3459,6 +4140,14 @@ open func runId() -> String  {
 })
 }
     
+    /**
+     * Sends every remaining event to `listener` instead of `next`.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.set_listener`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
 open func setListener(listener: EventListener)throws   {try rustCallWithError(FfiConverterTypeTroupekitError_lift) {
         uniffiCallStatus in
     uniffi_troupekit_ffi_fn_method_runstream_set_listener(
@@ -3519,19 +4208,25 @@ public func FfiConverterTypeRunStream_lift(_ handle: UInt64) throws -> RunStream
 
 
 /**
- * Where a host model pushes its text deltas, wrapping the neutral sink.
- * Input: text pieces in order. Output: none; Rust caps the total bytes.
- * Created by Rust and handed to `HostModel::generate`.
+ * Where a host model pushes its text deltas in order, wrapping the
+ * neutral sink; Rust caps the total bytes. Created by Rust and handed to
+ * `HostModel::generate`.
  */
 public protocol TokenSinkProtocol: AnyObject, Sendable {
     
+    /**
+     * Pushes one text delta of the reply in progress: the new text only,
+     * not the text so far. Never blocks.
+     * Empty deltas and deltas past the reply cap are dropped; while the
+     * queue is full, deltas are joined and sent as one once it drains.
+     */
     func delta(text: String) 
     
 }
 /**
- * Where a host model pushes its text deltas, wrapping the neutral sink.
- * Input: text pieces in order. Output: none; Rust caps the total bytes.
- * Created by Rust and handed to `HostModel::generate`.
+ * Where a host model pushes its text deltas in order, wrapping the
+ * neutral sink; Rust caps the total bytes. Created by Rust and handed to
+ * `HostModel::generate`.
  */
 open class TokenSink: TokenSinkProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -3586,6 +4281,12 @@ open class TokenSink: TokenSinkProtocol, @unchecked Sendable {
     
 
     
+    /**
+     * Pushes one text delta of the reply in progress: the new text only,
+     * not the text so far. Never blocks.
+     * Empty deltas and deltas past the reply cap are dropped; while the
+     * queue is full, deltas are joined and sent as one once it drains.
+     */
 open func delta(text: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_troupekit_ffi_fn_method_tokensink_delta(
@@ -3648,8 +4349,8 @@ public func FfiConverterTypeTokenSink_lift(_ handle: UInt64) throws -> TokenSink
 /**
  * Receives every trace record of a traced build or run, implemented in
  * Swift or Kotlin: the callback form of `trace_jsonl`. Called on the
- * thread that writes the record; keys are scrubbed before the call.
- * Input: one JSON object on one line, no newline. Output: none.
+ * thread that writes the record, with one JSON object on one line and no
+ * newline; keys are scrubbed before the call.
  */
 public protocol TraceListener: AnyObject, Sendable {
     
@@ -3659,8 +4360,8 @@ public protocol TraceListener: AnyObject, Sendable {
 /**
  * Receives every trace record of a traced build or run, implemented in
  * Swift or Kotlin: the callback form of `trace_jsonl`. Called on the
- * thread that writes the record; keys are scrubbed before the call.
- * Input: one JSON object on one line, no newline. Output: none.
+ * thread that writes the record, with one JSON object on one line and no
+ * newline; keys are scrubbed before the call.
  */
 open class TraceListenerImpl: TraceListener, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -4645,9 +5346,9 @@ public func FfiConverterTypeRunResult_lift(_ buf: RustBuffer) throws -> RunResul
 
 
 /**
- * Process-wide settings for `initialize`, mirrored from `RuntimeSettings`.
- * The neutral layer checks the bounds of plan section 8 (S1 to S3).
- * Input: worker threads, max caller string bytes, event buffer size.
+ * Process-wide settings for `initialize`, mirrored from `RuntimeSettings`:
+ * worker threads, the largest caller string in bytes and the stream
+ * event buffer. The neutral layer checks the bounds.
  */
 public struct RuntimeSettings: Equatable, Hashable {
     public var workerThreads: UInt32
@@ -5114,8 +5815,9 @@ public func FfiConverterTypeEventKind_lift(_ buf: RustBuffer) throws -> EventKin
 /**
  * Error a Swift or Kotlin host callback returns; the neutral layer turns it
  * into a tool error output, a model failure or a transport failure.
- * Input: the foreign text as `detail`, named so for the same Kotlin clash.
- * Output: the neutral `HostError` with that text.
+ *
+ * The foreign text goes in `detail`, named so for the same Kotlin clash,
+ * and becomes the neutral `HostError` text.
  */
 public 
 enum HostError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
@@ -5359,9 +6061,9 @@ public func FfiConverterTypeProgress_lift(_ buf: RustBuffer) throws -> Progress 
 /**
  * The one error Swift and Kotlin see: the neutral `FfiError` with its code
  * as a number, so a code added later still reaches the app unchanged.
- * Input: a neutral error. Output: `Failure { code, detail, run_id }`; the
- * text is `detail` because a Kotlin exception field named `message` clashes
- * with `Throwable.message` in the generated code.
+ *
+ * The text is `detail` because a Kotlin exception field named `message`
+ * clashes with `Throwable.message` in the generated code.
  */
 public 
 enum TroupekitError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
@@ -5687,8 +6389,12 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
 }
 /**
  * Sets the process-wide runtime once, before the first agent is built.
- * Exported as `initialize` (freeze open question Q2). Input: the settings.
- * Output: the neutral layer's result, its error converted.
+ * Exported as `initialize`.
+ *
+ * # Errors
+ *
+ * The errors of `troupekit_ffi_core::init`, as
+ * `TroupekitError::Failure` with the code as a number.
  */
 public func initialize(settings: RuntimeSettings)throws   {try rustCallWithError(FfiConverterTypeTroupekitError_lift) {
         uniffiCallStatus in
@@ -5698,9 +6404,8 @@ public func initialize(settings: RuntimeSettings)throws   {try rustCallWithError
 }
 }
 /**
- * Returns the troupekit version, exported to Swift and Kotlin.
- * Input: none. Output: the value of `troupekit_ffi_core::version`,
- * passed through unchanged.
+ * Returns the troupekit version, exported to Swift and Kotlin: the value
+ * of `troupekit_ffi_core::version`, passed through unchanged.
  */
 public func version() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
@@ -5725,175 +6430,175 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_func_initialize() != 48834) {
+    if (uniffi_troupekit_ffi_checksum_func_initialize() != 35391) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_func_version() != 59358) {
+    if (uniffi_troupekit_ffi_checksum_func_version() != 41296) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key() != 7345) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key() != 29581) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key_env() != 38995) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key_env() != 44100) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_auto_laws() != 47904) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_auto_laws() != 3842) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_build() != 57858) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_build() != 45220) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml() != 31387) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml() != 9741) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name() != 4604) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name() != 9369) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_eval() != 49496) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_eval() != 13195) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_goal() != 48853) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_goal() != 50251) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model() != 2703) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model() != 30679) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model_priced() != 57156) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model_priced() != 13559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_transport() != 9300) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_transport() != 47429) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_instructions() != 1707) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_instructions() != 7500) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_knowledge() != 56896) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_knowledge() != 17728) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_law() != 59838) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_law() != 16538) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_laws() != 32252) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_laws() != 46547) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens() != 252) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens() != 63977) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns() != 56289) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns() != 40757) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_memory() != 65398) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_memory() != 23928) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_model() != 26438) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_model() != 51215) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_retries() != 1095) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_retries() != 21665) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_role() != 13410) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_role() != 10518) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() != 30271) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() != 8104) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_tool() != 46265) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_tool() != 50885) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace() != 38041) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace() != 56448) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_content() != 6696) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_content() != 26021) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_jsonl() != 51096) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_jsonl() != 58824) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_listener() != 2047) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_listener() != 62151) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing() != 23094) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing() != 37926) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume() != 4536) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume() != 44073) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() != 4291) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() != 15941) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run() != 30687) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run() != 23869) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() != 46142) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() != 54820) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_start() != 41331) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_start() != 44712) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_stream() != 7354) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_stream() != 46442) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_agent() != 55425) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_agent() != 40243) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws() != 43972) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws() != 17425) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_build() != 53111) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_build() != 36266) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_edge() != 45567) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_edge() != 24396) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_law() != 42578) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_law() != 54296) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_laws() != 4961) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_laws() != 14345) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() != 6180) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() != 4042) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_retries() != 3633) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_retries() != 18767) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite() != 35714) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite() != 56431) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_step() != 59390) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_step() != 3478) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace() != 53077) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace() != 63687) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_content() != 6451) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_content() != 46939) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_jsonl() != 48268) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_jsonl() != 30602) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_listener() != 11169) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_listener() != 44480) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing() != 9274) {
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing() != 35425) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume() != 46745) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume() != 12273) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() != 19558) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() != 14932) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run() != 38490) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run() != 33198) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() != 27486) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() != 47417) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_start() != 57973) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_start() != 52110) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_stream() != 8919) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_stream() != 12699) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_eventlistener_on_event() != 13089) {
@@ -5929,46 +6634,46 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_hosttransport_send() != 21499) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_httpsink_chunk() != 4443) {
+    if (uniffi_troupekit_ffi_checksum_method_httpsink_chunk() != 4298) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_httpsink_head() != 6259) {
+    if (uniffi_troupekit_ffi_checksum_method_httpsink_head() != 33121) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_tokensink_delta() != 59874) {
+    if (uniffi_troupekit_ffi_checksum_method_tokensink_delta() != 52924) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_tracelistener_on_record() != 25040) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_cancel() != 63943) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_cancel() != 54151) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() != 60562) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() != 27225) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 31757) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 46209) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 50826) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 50404) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_run_id() != 27053) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_run_id() != 23067) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_set_listener() != 4322) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_set_listener() != 52007) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml() != 30726) {
+    if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml() != 40421) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml_file() != 37523) {
+    if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml_file() != 35344) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new() != 37594) {
+    if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new() != 6422) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new() != 53909) {
+    if (uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new() != 42276) {
         return InitializationResult.apiChecksumMismatch
     }
 

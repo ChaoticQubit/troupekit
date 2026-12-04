@@ -57,7 +57,7 @@ final class ResultBox<T>: @unchecked Sendable {
 /// Host callbacks run on a tokio blocking thread, never the main thread (plan P6).
 /// Input: the async operation. Output: its value, or its error rethrown.
 enum Blocking {
-    static func run<T>(_ operation: @escaping () async throws -> T) throws -> T {
+    static func run<T>(_ operation: @escaping @Sendable () async throws -> T) throws -> T {
         precondition(!Thread.isMainThread, "host callbacks must not run on the main thread")
         let box = ResultBox<T>()
         let done = DispatchSemaphore(value: 0)

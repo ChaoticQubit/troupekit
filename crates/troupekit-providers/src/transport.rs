@@ -8,8 +8,13 @@ pub use troupekit_core::http::{
 };
 
 /// Reads all of `body` into memory.
-/// Returns the bytes, or `Decode` as soon as more than `limit` bytes
-/// have arrived, so a hostile server cannot exhaust memory.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `Decode` as soon as more than
+/// `limit` bytes have arrived, so a hostile server cannot exhaust memory,
+/// and the transport failure converted to a [`ProviderError`] when a chunk
+/// fails to read.
 pub async fn read_body(body: &mut dyn Body, limit: usize) -> Result<Vec<u8>, ProviderError> {
     let (bytes, over) = troupekit_core::http::read_limited(body, limit).await?;
     if over {
@@ -18,9 +23,12 @@ pub async fn read_body(body: &mut dyn Body, limit: usize) -> Result<Vec<u8>, Pro
     Ok(bytes)
 }
 
-/// One reply a `ScriptedTransport` gives back: a status with headers and
+/// One reply a [`ScriptedTransport`] gives back: a status with headers and
 /// body chunks, or a transport failure.
-/// Build replies with `body`, `chunked` and `with_header`.
+///
+/// Build replies with [`body`](Scripted::body),
+/// [`chunked`](Scripted::chunked) and
+/// [`with_header`](Scripted::with_header).
 #[derive(Debug, Clone)]
 pub enum Scripted {
     Reply {
@@ -32,9 +40,10 @@ pub enum Scripted {
 }
 
 impl Scripted {
-    /// A reply with `status` and the whole `body` in one chunk.
-    /// Returns the scripted reply, without headers.
-    /// Add headers with `with_header`.
+    /// Builds a reply with `status` and the whole `body` in one chunk, and
+    /// no headers.
+    ///
+    /// Add headers with [`with_header`](Scripted::with_header).
     pub fn body(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Scripted::Reply {
             status,
@@ -43,8 +52,13 @@ impl Scripted {
         }
     }
 
-    /// A 200 reply whose `body` arrives in chunks of `size` bytes, the way
-    /// a slow stream would. Chunks may split UTF-8 characters.
+    /// Builds a 200 reply whose `body` arrives in chunks of `size` bytes,
+    /// the way a slow stream would.
+    ///
+    /// Chunks may split UTF-8 characters.
+    ///
+    /// # Panics
+    ///
     /// Panics when `size` is zero.
     pub fn chunked(body: &str, size: usize) -> Self {
         assert!(size > 0, "chunk size must be above zero");
@@ -57,7 +71,7 @@ impl Scripted {
     }
 
     /// Adds header `name` with `value` to a reply; failures are unchanged.
-    /// Returns the scripted reply.
+    ///
     /// Use it for `retry-after` and similar headers in tests.
     pub fn with_header(self, name: &str, value: &str) -> Self {
         match self {
@@ -80,7 +94,31 @@ impl Scripted {
 
 /// A fake transport that replays scripted replies in order and records
 /// every request sent to it, so tests never touch the network.
+///
 /// Once the script runs out, `send` fails with `Network`.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_providers::model::{Endpoint, HttpModel};
+/// use troupekit_providers::transport::{Scripted, ScriptedTransport};
+/// use troupekit_providers::wire::{AuthStyle, Protocol, Quirks};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let transport = Arc::new(ScriptedTransport::new(vec![Scripted::body(503, "busy")]));
+/// let endpoint = Endpoint {
+///     protocol: Protocol::OpenAiCompatible,
+///     base_url: "http://127.0.0.1:11434/v1".into(),
+///     auth: AuthStyle::NoKey,
+///     quirks: Quirks::default(),
+/// };
+/// let model = HttpModel::new("local/llama", "llama3", endpoint, None, transport.clone())?;
+/// # let _ = model;
+/// assert!(transport.sent().is_empty());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct ScriptedTransport {
     replies: Mutex<VecDeque<Scripted>>,
@@ -89,7 +127,7 @@ pub struct ScriptedTransport {
 
 impl ScriptedTransport {
     /// Builds a transport that answers with `replies`, first to last.
-    /// Returns the transport.
+    ///
     /// Once every reply is used, sends fail with `Network`.
     pub fn new(replies: Vec<Scripted>) -> Self {
         Self {
@@ -98,8 +136,8 @@ impl ScriptedTransport {
         }
     }
 
-    /// Copies every request sent so far, oldest first.
-    /// Returns the copies.
+    /// Returns a copy of every request sent so far, oldest first.
+    ///
     /// Tests read them to check URLs, headers and bodies.
     pub fn sent(&self) -> Vec<HttpRequest> {
         lock(&self.sent).clone()

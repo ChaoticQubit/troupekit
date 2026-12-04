@@ -6,7 +6,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolSpec};
+use troupekit_tools::{Tool, ToolContext, ToolSpec, typed_tool};
 
 /// Anything an agent or graph accepts as a tool: every `Tool + 'static`.
 /// A `#[tool]` fn and the `tool(..)` function form both qualify; an
@@ -45,10 +45,26 @@ impl<T: Tool + 'static> AsTool for T {
 }
 
 /// Builds a tool from argument type `A` and async fn `f`, without a macro.
-/// `f` takes the parsed arguments and returns any `IntoToolOutput` value;
-/// `name` and `description` are what the model sees. The schema is the
-/// same one `typed_tool` derives from `A`.
-pub fn tool<A, F, Fut>(name: &str, description: &str, f: F) -> impl Tool + 'static
+///
+/// `f` takes the parsed arguments and returns any [`IntoToolOutput`]
+/// value; `name` and `description` are what the model sees. The schema is
+/// the same one [`typed_tool`] derives from `A`.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_kit::{Agent, tool};
+///
+/// #[derive(serde::Deserialize, schemars::JsonSchema)]
+/// struct AddArgs {
+///     a: i64,
+///     b: i64,
+/// }
+///
+/// let add = tool("add", "Adds a and b.", |x: AddArgs| async move { x.a + x.b });
+/// let agent = Agent::new("calc").tool(add);
+/// ```
+pub fn tool<A, F, Fut>(name: &str, description: &str, f: F) -> impl Tool + 'static + use<A, F, Fut>
 where
     A: DeserializeOwned + JsonSchema + Send + 'static,
     F: Fn(A) -> Fut + Send + Sync + 'static,

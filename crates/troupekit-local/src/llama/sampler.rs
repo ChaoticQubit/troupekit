@@ -11,8 +11,8 @@ pub(crate) struct Sampler(NonNull<ffi::TkSampler>);
 
 impl Sampler {
     /// Builds the chain: grammar, end-of-text ban, then top-p,
-    /// temperature and seed (or greedy at temperature 0).
-    /// Output: the sampler, or `Grammar` when llama.cpp refuses the GBNF.
+    /// temperature and seed (or greedy at temperature 0); `Grammar` when
+    /// llama.cpp refuses the GBNF.
     pub(crate) fn new(
         model: NonNull<ffi::TkModel>,
         params: &GenParams,
@@ -42,6 +42,7 @@ impl Sampler {
             Some((g, r)) => (g.as_ptr(), r.as_ptr()),
             None => (std::ptr::null(), std::ptr::null()),
         };
+        // SAFETY: model is a loaded model the caller keeps alive past this call, and gbnf and root are null or point into CStrings in grammar, alive until after it returns.
         let raw = unsafe {
             ffi::tk_sampler_new(
                 model.as_ptr(),
@@ -64,16 +65,17 @@ impl Sampler {
         }
     }
 
-    /// Samples and accepts one token from the last output row.
-    /// Input: the context of the last decode.
-    /// Output: the token id as llama.cpp returns it.
+    /// Samples and accepts one token from the last output row of `ctx`,
+    /// returning the id as llama.cpp gives it.
     pub(crate) fn sample(&mut self, ctx: NonNull<ffi::TkCtx>) -> i32 {
+        // SAFETY: self.0 is a live sampler owned by self, and ctx is the live context the caller holds under its model's state lock.
         unsafe { ffi::tk_sample(self.0.as_ptr(), ctx.as_ptr(), -1) }
     }
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
+        // SAFETY: self.0 came from tk_sampler_new, is owned only by self and is freed only here, once.
         unsafe { ffi::tk_sampler_free(self.0.as_ptr()) }
     }
 }

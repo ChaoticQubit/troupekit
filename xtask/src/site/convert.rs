@@ -44,10 +44,10 @@ pub fn outline(path: &Path) -> Result<Vec<(String, String)>, String> {
             section = Some(strip(rest).to_string());
             continue;
         }
-        if let (Some(m), Some(s)) = (ROW.captures(line), section.as_deref()) {
-            if SECTIONS.contains(&s) {
-                rows.push((s.to_string(), m["file"].to_string()));
-            }
+        if let (Some(m), Some(s)) = (ROW.captures(line), section.as_deref())
+            && SECTIONS.contains(&s)
+        {
+            rows.push((s.to_string(), m["file"].to_string()));
         }
     }
     if rows.is_empty() {
@@ -258,9 +258,11 @@ mod tests {
             fs::read_to_string(out.join("c/a.md")).unwrap(),
             "# c/a.md\n"
         );
-        assert!(fs::read_to_string(out.join("SUMMARY.md"))
-            .unwrap()
-            .starts_with("# Summary\n\n[index.md](index.md)\n"));
+        assert!(
+            fs::read_to_string(out.join("SUMMARY.md"))
+                .unwrap()
+                .starts_with("# Summary\n\n[index.md](index.md)\n")
+        );
         fs::write(src.join("extra.md"), "x").unwrap();
         assert_eq!(
             main(&args).unwrap_err(),

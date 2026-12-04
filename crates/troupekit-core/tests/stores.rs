@@ -11,10 +11,35 @@ use troupekit_core::store::*;
 async fn checkpoints_must_advance_by_one() {
     let s = InMemCheckpoints::default();
     let run = RunId::new();
-    s.save(Checkpoint { run_id: run, step: 0, state: json!({"a":1}) }).await.unwrap();
-    s.save(Checkpoint { run_id: run, step: 1, state: json!({"a":2}) }).await.unwrap();
-    let err = s.save(Checkpoint { run_id: run, step: 1, state: json!({}) }).await.unwrap_err();
-    assert_eq!(err, CoreError::Conflict { expected: 2, actual: 1 });
+    s.save(Checkpoint {
+        run_id: run,
+        step: 0,
+        state: json!({"a":1}),
+    })
+    .await
+    .unwrap();
+    s.save(Checkpoint {
+        run_id: run,
+        step: 1,
+        state: json!({"a":2}),
+    })
+    .await
+    .unwrap();
+    let err = s
+        .save(Checkpoint {
+            run_id: run,
+            step: 1,
+            state: json!({}),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        CoreError::Conflict {
+            expected: 2,
+            actual: 1
+        }
+    );
     assert_eq!(s.latest(run).await.unwrap().unwrap().state, json!({"a":2}));
     assert!(s.latest(RunId::new()).await.unwrap().is_none());
 }
@@ -22,7 +47,12 @@ async fn checkpoints_must_advance_by_one() {
 #[tokio::test]
 async fn second_concurrent_writer_conflicts() {
     let m = Arc::new(InMemMemory::default());
-    assert_eq!(m.append("g1", 0, vec![Message::text(Role::User, "a")]).await.unwrap(), 1);
+    assert_eq!(
+        m.append("g1", 0, vec![Message::text(Role::User, "a")])
+            .await
+            .unwrap(),
+        1
+    );
     let (a, b) = tokio::join!(
         m.append("g1", 1, vec![Message::text(Role::User, "b")]),
         m.append("g1", 1, vec![Message::text(Role::User, "c")]),
@@ -36,15 +66,49 @@ async fn vector_search_ranks_and_filters() {
     let v = InMemVectors::new(2);
     let meta = |g: &str| BTreeMap::from([("goal".to_string(), g.to_string())]);
     v.upsert(vec![
-        VectorRecord { id: "a".into(), vector: vec![1.0, 0.0], text: "protein".into(), meta: meta("g1") },
-        VectorRecord { id: "b".into(), vector: vec![0.7, 0.7], text: "sleep".into(), meta: meta("g1") },
-        VectorRecord { id: "c".into(), vector: vec![1.0, 0.1], text: "piano".into(), meta: meta("g2") },
-    ]).await.unwrap();
+        VectorRecord {
+            id: "a".into(),
+            vector: vec![1.0, 0.0],
+            text: "protein".into(),
+            meta: meta("g1"),
+        },
+        VectorRecord {
+            id: "b".into(),
+            vector: vec![0.7, 0.7],
+            text: "sleep".into(),
+            meta: meta("g1"),
+        },
+        VectorRecord {
+            id: "c".into(),
+            vector: vec![1.0, 0.1],
+            text: "piano".into(),
+            meta: meta("g2"),
+        },
+    ])
+    .await
+    .unwrap();
     let hits = v.search(&[1.0, 0.0], 2, &Filter(meta("g1"))).await.unwrap();
-    assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(
+        hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
     assert!(hits[0].score > hits[1].score);
-    let err = v.upsert(vec![VectorRecord { id: "d".into(), vector: vec![1.0], text: String::new(), meta: BTreeMap::new() }]).await.unwrap_err();
-    assert_eq!(err, CoreError::DimensionMismatch { expected: 2, actual: 1 });
+    let err = v
+        .upsert(vec![VectorRecord {
+            id: "d".into(),
+            vector: vec![1.0],
+            text: String::new(),
+            meta: BTreeMap::new(),
+        }])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        CoreError::DimensionMismatch {
+            expected: 2,
+            actual: 1
+        }
+    );
 }
 
 #[tokio::test]
@@ -65,7 +129,11 @@ fn cosine_basics() {
 #[test]
 fn queue_types_live_in_core() {
     let run = RunId::new();
-    let lease = troupekit_core::store::Lease { run_id: run, token: 1, attempts: 0 };
+    let lease = troupekit_core::store::Lease {
+        run_id: run,
+        token: 1,
+        attempts: 0,
+    };
     let pending = troupekit_core::store::JobState::Pending { due_ms: 5 };
     assert_eq!(lease.run_id, run);
     assert_eq!(pending, JobState::Pending { due_ms: 5 });
@@ -87,7 +155,13 @@ impl CheckpointStore for OnlySaveAndLatest {
 async fn impl_with_only_save_and_latest_still_compiles() {
     let s: Arc<dyn CheckpointStore> = Arc::new(OnlySaveAndLatest(InMemCheckpoints::default()));
     let run = RunId::new();
-    s.save(Checkpoint { run_id: run, step: 0, state: json!(1) }).await.unwrap();
+    s.save(Checkpoint {
+        run_id: run,
+        step: 0,
+        state: json!(1),
+    })
+    .await
+    .unwrap();
     assert_eq!(s.history(run).await.unwrap().len(), 1);
     assert_eq!(s.prune(run, 1).await.unwrap(), 0);
 }
@@ -96,8 +170,20 @@ async fn impl_with_only_save_and_latest_still_compiles() {
 async fn default_history_is_the_latest_checkpoint() {
     let s = InMemCheckpoints::default();
     let run = RunId::new();
-    s.save(Checkpoint { run_id: run, step: 0, state: json!({"a":1}) }).await.unwrap();
-    s.save(Checkpoint { run_id: run, step: 1, state: json!({"a":2}) }).await.unwrap();
+    s.save(Checkpoint {
+        run_id: run,
+        step: 0,
+        state: json!({"a":1}),
+    })
+    .await
+    .unwrap();
+    s.save(Checkpoint {
+        run_id: run,
+        step: 1,
+        state: json!({"a":2}),
+    })
+    .await
+    .unwrap();
     let history = s.history(run).await.unwrap();
     assert_eq!(history, vec![s.latest(run).await.unwrap().unwrap()]);
 }
@@ -112,7 +198,13 @@ async fn default_history_of_unknown_run_is_empty() {
 async fn default_prune_deletes_nothing() {
     let s = InMemCheckpoints::default();
     let run = RunId::new();
-    s.save(Checkpoint { run_id: run, step: 0, state: json!(0) }).await.unwrap();
+    s.save(Checkpoint {
+        run_id: run,
+        step: 0,
+        state: json!(0),
+    })
+    .await
+    .unwrap();
     assert_eq!(s.prune(run, 1).await.unwrap(), 0);
     assert_eq!(s.latest(run).await.unwrap().unwrap().step, 0);
 }
@@ -128,8 +220,18 @@ struct OneHit;
 
 #[async_trait::async_trait]
 impl KeywordStore for OneHit {
-    async fn search_text(&self, query: &str, k: usize, filter: &Filter) -> Result<Vec<Scored>, CoreError> {
-        let hit = Scored { id: query.into(), score: 1.0, text: query.into(), meta: filter.0.clone() };
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Scored>, CoreError> {
+        let hit = Scored {
+            id: query.into(),
+            score: 1.0,
+            text: query.into(),
+            meta: filter.0.clone(),
+        };
         Ok(std::iter::once(hit).take(k).collect())
     }
 }
@@ -148,24 +250,63 @@ async fn keyword_store_is_object_safe() {
 async fn inmem_checkpoints_emit_store_spans() {
     use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer};
     let sink = Arc::new(MemorySink::default());
-    let tracer = Tracer::builder().categories(TraceSet::none().with(Trace::Store)).sink(sink.clone()).build().unwrap();
+    let tracer = Tracer::builder()
+        .categories(TraceSet::none().with(Trace::Store))
+        .sink(sink.clone())
+        .build()
+        .unwrap();
     let s = InMemCheckpoints::default();
     let run = RunId::new();
-    s.save(Checkpoint { run_id: run, step: 0, state: json!({}) }).await.unwrap();
+    s.save(Checkpoint {
+        run_id: run,
+        step: 0,
+        state: json!({}),
+    })
+    .await
+    .unwrap();
     tracer
         .in_scope(async {
-            s.save(Checkpoint { run_id: run, step: 1, state: json!({}) }).await.unwrap();
-            assert!(s.save(Checkpoint { run_id: run, step: 5, state: json!({}) }).await.is_err());
+            s.save(Checkpoint {
+                run_id: run,
+                step: 1,
+                state: json!({}),
+            })
+            .await
+            .unwrap();
+            assert!(
+                s.save(Checkpoint {
+                    run_id: run,
+                    step: 5,
+                    state: json!({})
+                })
+                .await
+                .is_err()
+            );
             s.latest(run).await.unwrap();
         })
         .await;
     drop(tracer);
-    let records: Vec<serde_json::Value> = sink.lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let records: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     let starts: Vec<&serde_json::Value> = records.iter().filter(|r| r["t"] == "start").collect();
     let names: Vec<&str> = starts.iter().map(|r| r["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["checkpoint.save", "checkpoint.save", "checkpoint.latest"]);
-    assert!(starts.iter().all(|r| r["cat"] == "store" && r["fields"]["run"] == run.to_string().as_str()));
+    assert_eq!(
+        names,
+        ["checkpoint.save", "checkpoint.save", "checkpoint.latest"]
+    );
+    assert!(
+        starts
+            .iter()
+            .all(|r| r["cat"] == "store" && r["fields"]["run"] == run.to_string().as_str())
+    );
     assert_eq!(starts[0]["fields"]["step"], 1);
-    let oks: Vec<bool> = records.iter().filter(|r| r["t"] == "end").map(|r| r["ok"].as_bool().unwrap()).collect();
+    let oks: Vec<bool> = records
+        .iter()
+        .filter(|r| r["t"] == "end")
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
     assert_eq!(oks, [true, false, true]);
 }

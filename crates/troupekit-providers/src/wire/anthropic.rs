@@ -1,30 +1,39 @@
-use super::{index_at, position, push_turn, str_at, text_delta, u64_at, Quirks, SchemaMode};
+use super::{Quirks, SchemaMode, index_at, position, push_turn, str_at, text_delta, u64_at};
 use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::decode_error;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::message::{ContentPart, MediaSource, Role};
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
 /// The `anthropic-version` header this encoder targets.
+///
 /// On it Claude rejects sampling parameters, so the catalog sets the
 /// `temperature` quirk to false for Anthropic.
 pub const API_VERSION: &str = "2026-10-21";
 
-/// Server tool types for hosted web search and fetch. The basic versions
-/// run on every current Claude model without a beta header.
-/// Hosted tools are sent with these and their fixed names.
+/// The hosted web search server tool type.
+///
+/// The basic versions of the search and fetch types run on every current
+/// Claude model without a beta header. Hosted tools are sent with these and
+/// their fixed names.
 pub const WEB_SEARCH_TYPE: &str = "web_search_20250305";
 
-/// The hosted web fetch tool type; see `WEB_SEARCH_TYPE`.
-/// It fetches only URLs already in the conversation.
-/// Its page size is capped by the tool's `max_content_tokens`.
+/// The hosted web fetch server tool type; see [`WEB_SEARCH_TYPE`].
+///
+/// It fetches only URLs already in the conversation. Its page size is
+/// capped by the tool's `max_content_tokens`.
 pub const WEB_FETCH_TYPE: &str = "web_fetch_20250910";
 
 /// Encodes `req` as an Anthropic Messages body for `model`.
-/// Tool results ride in user turns and same-role turns are merged.
-/// Hosted tools become server tools and drop `output_config`, since
-/// cited search results cannot be combined with a JSON output format.
+///
+/// Tool results ride in user turns and same-role turns are merged. Hosted
+/// tools become server tools and drop `output_config`, since cited search
+/// results cannot be combined with a JSON output format.
+///
+/// # Errors
+///
+/// Never returns an error; the `Result` matches the other wires.
 pub fn encode(
     quirks: &Quirks,
     model: &str,
@@ -70,7 +79,12 @@ pub fn encode(
 }
 
 /// Turns a whole Messages reply into the deltas its stream would yield.
-/// Thinking is skipped; server tool blocks become `Hosted`. Returns `Decode` without a
+///
+/// Thinking is skipped; server tool blocks become `Hosted`.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `Decode` for a body without a
 /// content array, or the mapped error for an error body.
 pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     if body["type"] == "error" {
@@ -102,16 +116,23 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     Ok(out)
 }
 
-/// Decodes one Anthropic Messages stream. Wire block indexes key tool
-/// calls; thinking, signature, ping and stop events yield nothing.
-/// Make one per streamed reply.
+/// Decodes one Anthropic Messages stream.
+///
+/// Wire block indexes key tool calls; thinking, signature, ping and stop
+/// events yield nothing. Make one per streamed reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder;
 
 impl StreamDecoder {
-    /// Decodes one event's parsed `data`.
-    /// Returns its deltas, or the mapped error for an `error` event.
-    /// Usage arrives in message_start and message_delta.
+    /// Decodes one event's parsed `data` and returns its deltas.
+    ///
+    /// Usage arrives in `message_start` and `message_delta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mapped error for an `error` event, or a
+    /// [`ProviderError`] of kind `Decode` for a block event without a valid
+    /// index.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         Ok(match str_at(data, "/type").unwrap_or("") {
             "message_start" => vec![usage(&data["message"]["usage"])],
@@ -213,6 +234,13 @@ fn started(index: u32, block: &Value) -> Delta {
         id: str_at(block, "/id").unwrap_or_default().to_owned(),
         name: str_at(block, "/name").unwrap_or_default().to_owned(),
     }
+}
+
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported. The usage delta
+/// is empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usage"])
 }
 
 /// Maps an Anthropic `usage` object to a usage delta whose input count is
