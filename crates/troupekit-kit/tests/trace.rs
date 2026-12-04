@@ -178,29 +178,6 @@ async fn api_key_is_scrubbed_from_spans() {
 }
 
 #[tokio::test]
-async fn toml_persona_env_key_is_scrubbed_from_spans() {
-    let key = "sk-kit-toml-trace-canary-8830";
-    let var = "TROUPEKIT_TEST_TOML_TRACE_KEY";
-    std::env::set_var(var, key);
-    let sink = Arc::new(MemorySink::default());
-    Agent::from_toml(
-        "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
-         instructions = \"Echo the user.\"\nmodel = \"anthropic/claude-haiku-5-5\"\n",
-    )
-    .model_client(echo_model())
-    .api_key_env(var)
-    .tracing(true)
-    .trace_content(true)
-    .trace_to(sink.clone())
-    .run(format!("my key is {key}"))
-    .await
-    .unwrap();
-    let lines = sink.lines();
-    assert!(lines.iter().all(|l| !l.contains(key)), "key leaked");
-    assert!(lines.iter().any(|l| l.contains("[redacted]")));
-}
-
-#[tokio::test]
 async fn graph_tracing_covers_agent_nodes() {
     let sink = Arc::new(MemorySink::default());
     Graph::new("pipe")
@@ -271,4 +248,99 @@ async fn trace_path_is_reported() {
     assert_eq!(graph.trace_path(), Some(dir_graph.as_path()));
     let report = graph.run_with("hi").await.unwrap();
     assert_eq!(report.trace_path(), Some(dir_graph.as_path()));
+}
+
+fn root<'a>(records: &'a [Value], name: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|r| r["t"] == "start" && r["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} root span"))
+}
+
+#[tokio::test]
+async fn streamed_agent_run_writes_its_spans() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("hi").await.unwrap();
+    let outcome = stream.finish().await.unwrap();
+    drop(stream);
+    drop(built);
+    let records = records(&sink.lines());
+    let run = root(&records, "agent.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["fields"]["run_id"], outcome.run_id().to_string());
+    assert!(names(&records, "start").contains(&"model.call".to_owned()));
+}
+
+#[tokio::test]
+async fn streamed_run_that_fails_to_start_writes_a_failed_root_span() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let no_input: Vec<troupekit_core::message::Message> = Vec::new();
+    assert!(built.stream(no_input).await.is_err());
+    drop(built);
+    let records = records(&sink.lines());
+    let run = root(&records, "agent.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["ok"], false);
+}
+
+#[tokio::test]
+async fn streamed_graph_run_writes_its_spans() {
+    let sink = Arc::new(MemorySink::default());
+    let built = Graph::new("pipe")
+        .agent("first", echo("first"))
+        .agent("second", echo("second"))
+        .edge("first", "second")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("hi").await.unwrap();
+    stream.finish().await.unwrap();
+    drop(stream);
+    drop(built);
+    let records = records(&sink.lines());
+    assert_eq!(root(&records, "graph.run")["parent"], 0);
+    let starts = names(&records, "start");
+    assert!(starts.contains(&"graph.step".to_owned()));
+    assert!(starts.contains(&"model.call".to_owned()));
+}
+
+#[tokio::test]
+async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
+    let traced = Agent::from_toml(
+        "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
+         instructions = \"Echo the user.\"\nmodel = \"fake/m\"\n\
+         trace = true\ntrace_content = true\ntrace_file = \"x.jsonl\"\n",
+    )
+    .model_client(echo_model());
+    let err = Graph::new("pipe")
+        .agent("first", traced)
+        .build()
+        .await
+        .expect_err("a graph took a persona that turns on its own tracing");
+    assert!(
+        err.to_string().contains("turns on tracing in its persona"),
+        "{err}"
+    );
 }

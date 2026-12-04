@@ -1,4 +1,4 @@
-use crate::harness::{child, is_role, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, child, is_role};
 use crate::row;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -50,11 +50,11 @@ fn stamp(input: String) -> String {
 /// inside it and knows which draft the model wrote before the kill.
 #[tool]
 async fn hold(draft: String) -> String {
-    if let Ok(marker) = std::env::var(MARKER) {
-        if std::env::var(GATE).is_ok() {
-            std::fs::write(marker, draft.as_bytes()).expect("write the marker");
-            std::future::pending::<()>().await;
-        }
+    if let Ok(marker) = std::env::var(MARKER)
+        && std::env::var(GATE).is_ok()
+    {
+        std::fs::write(marker, draft.as_bytes()).expect("write the marker");
+        std::future::pending::<()>().await;
     }
     draft
 }

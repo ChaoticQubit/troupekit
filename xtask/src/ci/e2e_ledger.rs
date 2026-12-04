@@ -25,7 +25,7 @@ pub fn main(_args: &[String]) -> Result<u8, String> {
 /// The ledger total for one run. Input: the database and ledger key.
 /// Output: the cost in micro-dollars, 0 for no row.
 #[cfg(feature = "ledger")]
-fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
+pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| fail(1, &format!("e2e-ledger: open {}: {e}", path.display())))?;
@@ -44,7 +44,7 @@ fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
 
 /// Without the ledger feature there is no SQLite reader. Output: exit 2.
 #[cfg(not(feature = "ledger"))]
-fn total(_path: &std::path::Path, _key: &str) -> Result<i64, u8> {
+pub(crate) fn total(_path: &std::path::Path, _key: &str) -> Result<i64, u8> {
     Err(fail(
         2,
         "e2e-ledger: run cargo run --locked -q -p xtask --features ledger -- e2e-ledger",

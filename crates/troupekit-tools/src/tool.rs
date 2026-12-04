@@ -6,6 +6,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
 /// Per-call context handed to every tool.
+///
 /// Cheap to clone, so typed tool closures can own a copy across awaits.
 /// `run_id` names the run that made the call; `idempotency_key` is the same
 /// for a replayed call and new for every other, for tools that dedupe.
@@ -17,6 +18,7 @@ pub struct ToolContext {
 
 impl ToolContext {
     /// Builds the context for call `index` of step `step` of run `run_id`.
+    ///
     /// The key is `"{run_id}:{step}:{index}"`, so replaying a step from its
     /// checkpoint gives the same keys and the next step new ones.
     pub fn for_call(run_id: RunId, step: u64, index: usize) -> ToolContext {
@@ -28,8 +30,9 @@ impl ToolContext {
 }
 
 /// What a tool returns to the model.
-/// `is_error` marks content that describes a failure the model may react to,
-/// such as an HTTP error status from a remote API.
+///
+/// `is_error` marks content that describes a failure the model may react
+/// to, such as an HTTP error status from a remote API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub content: String,
@@ -37,8 +40,8 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
-    /// Builds a successful output holding `content`.
-    /// Returns the output with `is_error` false.
+    /// Builds a successful output holding `content`, with `is_error`
+    /// false.
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
@@ -46,8 +49,7 @@ impl ToolOutput {
         }
     }
 
-    /// Builds an error output holding `content`.
-    /// Returns the output with `is_error` true.
+    /// Builds an error output holding `content`, with `is_error` true.
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
@@ -56,6 +58,7 @@ impl ToolOutput {
     }
 
     /// Folds a tool result into what the model sees.
+    ///
     /// `Ok` passes through; `Err` becomes an error output whose content is
     /// the error's display text, which never holds secret values.
     pub fn from_result(result: Result<ToolOutput, ToolError>) -> Self {
@@ -64,6 +67,7 @@ impl ToolOutput {
 }
 
 /// Why a tool call or tool setup failed.
+///
 /// Unknown tools, schema-invalid arguments, blocked addresses, transport
 /// and decode failures and bad configuration each have their own variant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -99,20 +103,31 @@ impl From<HttpError> for ToolError {
 }
 
 /// A capability an agent can call: a spec the model sees and an async call.
-/// Object safe, so registries hold `Arc<dyn Tool>`. Arguments arrive as JSON
-/// already checked against `spec().schema` when called through a registry.
+///
+/// Object safe, so registries hold `Arc<dyn Tool>`. Arguments arrive as
+/// JSON already checked against `spec().schema` when called through a
+/// [`ToolRegistry`](crate::ToolRegistry). Most tools are built with
+/// [`typed_tool`](crate::typed_tool) instead of implementing this trait.
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Returns the name, description and argument schema the model sees.
     fn spec(&self) -> &ToolSpec;
 
-    /// Runs the tool with JSON `args` and the per-call `ctx`.
-    /// Returns the model-facing output or a `ToolError`.
+    /// Runs the tool with JSON `args` and the per-call `ctx` and returns
+    /// the model-facing output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ToolError`] when the call fails; the variant names the
+    /// cause, such as [`ToolError::InvalidArgs`] for arguments the tool
+    /// cannot use or [`ToolError::Http`] for a failed request.
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
 
     /// Reports whether a call sends a request over the network, as
-    /// `web_fetch`, `web_search`, HTTP and hosted tools do. A private agent
-    /// refuses such a tool at build. Default false: override it when true.
+    /// `web_fetch`, `web_search`, HTTP and hosted tools do.
+    ///
+    /// A private agent refuses such a tool at build. Default false: override
+    /// it when true.
     fn uses_network(&self) -> bool {
         false
     }
@@ -137,7 +152,6 @@ impl Tool for Networked {
 
 /// Marks `inner` as a tool whose calls go over the network, so a private
 /// agent refuses it. Spec and calls pass through unchanged.
-/// Output: the marked tool.
 pub(crate) fn networked(inner: Arc<dyn Tool>) -> Arc<dyn Tool> {
     let tool: Arc<dyn Tool> = Arc::new(Networked(inner));
     assert!(tool.uses_network(), "a networked tool reports the network");
@@ -164,9 +178,15 @@ impl Tool for Hosted {
     }
 }
 
-/// Marks local tool `inner` as standing in for server-side tool `kind`:
-/// vendors that host it run theirs, every other vendor calls `inner`.
-/// Panics when `inner` is not named as `kind` requires.
+/// Marks local tool `inner` as standing in for server-side tool `kind`.
+///
+/// Vendors that host it run theirs, every other vendor calls `inner`. The
+/// returned tool reports [`uses_network`](Tool::uses_network) as true.
+///
+/// # Panics
+///
+/// Panics when `inner` is not named as `kind` requires, `web_search` or
+/// `web_fetch`.
 pub fn hosted(inner: Arc<dyn Tool>, kind: HostedTool) -> Arc<dyn Tool> {
     assert_eq!(
         inner.spec().name,

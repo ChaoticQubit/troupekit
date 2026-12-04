@@ -11,8 +11,32 @@ pub(crate) type Opened = (
 );
 
 /// Where an agent or graph keeps run checkpoints.
-/// `memory()` (the default) uses a fresh in-memory store per run, so
-/// nothing grows; `sqlite(path)` and `custom(store)` keep runs for `resume`.
+///
+/// [`memory`](Self::memory) (the default) uses a fresh in-memory store per
+/// run, so nothing grows; `sqlite(path)` and [`custom`](Self::custom) keep
+/// runs for [`BuiltAgent::resume`](crate::BuiltAgent::resume).
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use troupekit_core::inmem::InMemCheckpoints;
+/// use troupekit_kit::{Agent, KitError, Storage};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), KitError> {
+/// let store = Arc::new(InMemCheckpoints::default());
+/// let agent = Agent::new("helper")
+///     .model("anthropic/claude-haiku-5-5")
+///     .instructions("Answer briefly.")
+///     .checkpoints(Storage::custom(store))
+///     .build()
+///     .await?;
+/// let run_id = agent.start("What is a checkpoint?").await?;
+/// println!("{}", agent.resume(run_id).await?);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Storage(Kind);
 
@@ -41,23 +65,25 @@ impl Storage {
     }
 
     /// Keeps checkpoints in the SQLite file at `path`, opened at `build`.
-    /// Enables `resume(run_id)`, also from a later process. A route's daily
-    /// cloud spend is kept there too. Needs the `sqlite` feature, on by default.
+    ///
+    /// Enables [`BuiltAgent::resume`](crate::BuiltAgent::resume), also from
+    /// a later process. A route's daily cloud spend is kept there too.
+    /// Needs the `sqlite` feature, on by default.
     #[cfg(feature = "sqlite")]
     pub fn sqlite(path: impl Into<PathBuf>) -> Self {
         Storage(Kind::Sqlite(path.into()))
     }
 
     /// Keeps checkpoints in `store`, shared by every run.
-    /// Enables `resume(run_id)`.
+    /// Enables [`BuiltAgent::resume`](crate::BuiltAgent::resume).
     /// Use it for a store the host already opened.
     pub fn custom(store: Arc<dyn CheckpointStore>) -> Self {
         Storage(Kind::Custom(store))
     }
 
     /// Opens the checkpoint store and, for `sqlite`, the same file as the
-    /// durable default ledger for a route's daily cloud spend. Output: the
-    /// store and the ledger; `memory` and `custom` give no ledger.
+    /// durable default ledger for a route's daily cloud spend; `memory` and
+    /// `custom` give no ledger.
     pub(crate) async fn open(&self) -> Result<Opened, KitError> {
         match &self.0 {
             Kind::Memory => Ok((None, None)),

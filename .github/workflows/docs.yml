@@ -7,6 +7,13 @@ on:
       - 'xtask/**'
       - '.cargo/config.toml'
       - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - 'xtask/**'
+      - '.cargo/config.toml'
+      - '.github/workflows/docs.yml'
   workflow_run:
     workflows: [release]
     types: [completed]
@@ -28,6 +35,8 @@ jobs:
     name: build site and PDF
     if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    outputs:
+      tagged: ${{ steps.tagged.outputs.tagged }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,10 +54,24 @@ jobs:
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
 
+      - name: Check the version on this commit is tagged
+        id: tagged
+        shell: bash
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "troupekit") | .version')"
+          test -n "$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$version is not tagged yet; the release run deploys it"
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Test the site tooling
         run: cargo test -p xtask --locked
 
-      - name: Check the docs workflow deploys only after a release
+      - name: Check the docs workflow deploys only released docs
         run: cargo xtask workflow-test .
 
       - name: Check code samples against their sources
@@ -62,7 +85,7 @@ jobs:
 
       - name: Install mdBook
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/mdbook.tar.gz" \
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/mdbook.tar.gz" \
             "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           echo "${MDBOOK_SHA256}  $RUNNER_TEMP/mdbook.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/mdbook"
@@ -97,6 +120,10 @@ jobs:
         with:
           args: >-
             --no-progress
+            --max-concurrency 4
+            --max-retries 4
+            --retry-wait-time 5
+            --exclude '^https://github\.com/[^/]+/[^/]+/blob/[0-9a-f]{40}/'
             --exclude '^https://docs\.rs/troupekit'
             --exclude '^https://github\.com/ChaoticQubit/troupekit/blob/main/CONTRIBUTING\.md$'
             --exclude-path 'website/build/html/404\.html'
@@ -111,10 +138,11 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:
           path: website/build/html
+          include-hidden-files: true
 
   deploy:
     name: deploy to GitHub Pages
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.build.outputs.tagged == 'true') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     needs: build
     runs-on: ubuntu-latest
     permissions:

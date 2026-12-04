@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["macros", "proc-macro", "llm", "agents", "tools"]
 categories = ["development-tools::procedural-macro-helpers"]
@@ -16,3 +17,6 @@ proc-macro = true
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

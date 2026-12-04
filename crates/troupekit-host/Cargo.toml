@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["job-queue", "workflow", "serverless", "llm", "agents"]
 categories = ["asynchronous"]
@@ -12,15 +13,14 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.0", default-features = false }
-troupekit-graph = { path = "../troupekit-graph", version = "0.4.0", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.3", default-features = false }
+troupekit-graph = { path = "../troupekit-graph", version = "0.4.3", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "macros"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [features]
 default = ["reqwest"]
@@ -28,8 +28,8 @@ reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
-troupekit-tools = { path = "../troupekit-tools" }
-troupekit-providers = { path = "../troupekit-providers", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.0" }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.0", default-features = false }
 
 [[test]]
 name = "main"
@@ -37,3 +37,6 @@ path = "tests/main.rs"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

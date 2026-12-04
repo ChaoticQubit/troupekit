@@ -1454,175 +1454,175 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if ((lib.uniffi_troupekit_ffi_checksum_func_initialize() and 0xFFFF) != 48834) {
+    if ((lib.uniffi_troupekit_ffi_checksum_func_initialize() and 0xFFFF) != 35391) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_func_version() and 0xFFFF) != 59358) {
+    if ((lib.uniffi_troupekit_ffi_checksum_func_version() and 0xFFFF) != 41296) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key() and 0xFFFF) != 7345) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key() and 0xFFFF) != 29581) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key_env() and 0xFFFF) != 38995) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key_env() and 0xFFFF) != 44100) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_auto_laws() and 0xFFFF) != 47904) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_auto_laws() and 0xFFFF) != 3842) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_build() and 0xFFFF) != 57858) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_build() and 0xFFFF) != 45220) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml() and 0xFFFF) != 31387) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml() and 0xFFFF) != 9741) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name() and 0xFFFF) != 4604) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name() and 0xFFFF) != 9369) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_eval() and 0xFFFF) != 49496) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_eval() and 0xFFFF) != 13195) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_goal() and 0xFFFF) != 48853) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_goal() and 0xFFFF) != 50251) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model() and 0xFFFF) != 2703) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model() and 0xFFFF) != 30679) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model_priced() and 0xFFFF) != 57156) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model_priced() and 0xFFFF) != 13559) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_transport() and 0xFFFF) != 9300) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_transport() and 0xFFFF) != 47429) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_instructions() and 0xFFFF) != 1707) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_instructions() and 0xFFFF) != 7500) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_knowledge() and 0xFFFF) != 56896) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_knowledge() and 0xFFFF) != 17728) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_law() and 0xFFFF) != 59838) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_law() and 0xFFFF) != 16538) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_laws() and 0xFFFF) != 32252) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_laws() and 0xFFFF) != 46547) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens() and 0xFFFF) != 252) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens() and 0xFFFF) != 63977) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns() and 0xFFFF) != 56289) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns() and 0xFFFF) != 40757) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_memory() and 0xFFFF) != 65398) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_memory() and 0xFFFF) != 23928) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_model() and 0xFFFF) != 26438) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_model() and 0xFFFF) != 51215) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_retries() and 0xFFFF) != 1095) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_retries() and 0xFFFF) != 21665) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_role() and 0xFFFF) != 13410) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_role() and 0xFFFF) != 10518) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() and 0xFFFF) != 30271) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() and 0xFFFF) != 8104) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_tool() and 0xFFFF) != 46265) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_tool() and 0xFFFF) != 50885) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace() and 0xFFFF) != 38041) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace() and 0xFFFF) != 56448) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_content() and 0xFFFF) != 6696) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_content() and 0xFFFF) != 26021) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_jsonl() and 0xFFFF) != 51096) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_jsonl() and 0xFFFF) != 58824) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_listener() and 0xFFFF) != 2047) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_trace_listener() and 0xFFFF) != 62151) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing() and 0xFFFF) != 23094) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing() and 0xFFFF) != 37926) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume() and 0xFFFF) != 4536) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume() and 0xFFFF) != 44073) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() and 0xFFFF) != 4291) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() and 0xFFFF) != 15941) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run() and 0xFFFF) != 30687) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run() and 0xFFFF) != 23869) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() and 0xFFFF) != 46142) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() and 0xFFFF) != 54820) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_start() and 0xFFFF) != 41331) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_start() and 0xFFFF) != 44712) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_stream() and 0xFFFF) != 7354) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_stream() and 0xFFFF) != 46442) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_agent() and 0xFFFF) != 55425) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_agent() and 0xFFFF) != 40243) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws() and 0xFFFF) != 43972) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws() and 0xFFFF) != 17425) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_build() and 0xFFFF) != 53111) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_build() and 0xFFFF) != 36266) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_edge() and 0xFFFF) != 45567) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_edge() and 0xFFFF) != 24396) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_law() and 0xFFFF) != 42578) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_law() and 0xFFFF) != 54296) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_laws() and 0xFFFF) != 4961) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_laws() and 0xFFFF) != 14345) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() and 0xFFFF) != 6180) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() and 0xFFFF) != 4042) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_retries() and 0xFFFF) != 3633) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_retries() and 0xFFFF) != 18767) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite() and 0xFFFF) != 35714) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite() and 0xFFFF) != 56431) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_step() and 0xFFFF) != 59390) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_step() and 0xFFFF) != 3478) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace() and 0xFFFF) != 53077) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace() and 0xFFFF) != 63687) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_content() and 0xFFFF) != 6451) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_content() and 0xFFFF) != 46939) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_jsonl() and 0xFFFF) != 48268) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_jsonl() and 0xFFFF) != 30602) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_listener() and 0xFFFF) != 11169) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_trace_listener() and 0xFFFF) != 44480) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing() and 0xFFFF) != 9274) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing() and 0xFFFF) != 35425) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume() and 0xFFFF) != 46745) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume() and 0xFFFF) != 12273) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() and 0xFFFF) != 19558) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() and 0xFFFF) != 14932) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run() and 0xFFFF) != 38490) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run() and 0xFFFF) != 33198) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() and 0xFFFF) != 27486) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() and 0xFFFF) != 47417) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_start() and 0xFFFF) != 57973) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_start() and 0xFFFF) != 52110) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_stream() and 0xFFFF) != 8919) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_stream() and 0xFFFF) != 12699) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_eventlistener_on_event() and 0xFFFF) != 13089) {
@@ -1658,46 +1658,46 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_hosttransport_send() and 0xFFFF) != 21499) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_chunk() and 0xFFFF) != 4443) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_chunk() and 0xFFFF) != 4298) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_head() and 0xFFFF) != 6259) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_httpsink_head() and 0xFFFF) != 33121) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_tokensink_delta() and 0xFFFF) != 59874) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_tokensink_delta() and 0xFFFF) != 52924) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_tracelistener_on_record() and 0xFFFF) != 25040) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_cancel() and 0xFFFF) != 63943) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_cancel() and 0xFFFF) != 54151) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() and 0xFFFF) != 60562) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() and 0xFFFF) != 27225) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 31757) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 46209) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 50826) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 50404) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_run_id() and 0xFFFF) != 27053) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_run_id() and 0xFFFF) != 23067) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_set_listener() and 0xFFFF) != 4322) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_set_listener() and 0xFFFF) != 52007) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml() and 0xFFFF) != 30726) {
+    if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml() and 0xFFFF) != 40421) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml_file() and 0xFFFF) != 37523) {
+    if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_from_toml_file() and 0xFFFF) != 35344) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new() and 0xFFFF) != 37594) {
+    if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new() and 0xFFFF) != 6422) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new() and 0xFFFF) != 53909) {
+    if ((lib.uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new() and 0xFFFF) != 42276) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2253,60 +2253,180 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
  */
 public interface AgentBuilderInterface {
     
+    /**
+     * Sets the vendor API key. It is held as a secret and never appears
+     * in a handle, record, debug text or error.
+     */
     fun `apiKey`(`key`: kotlin.String): AgentBuilder
     
+    /**
+     * Reads the vendor API key from environment variable `name` at build.
+     * A missing variable fails with `MissingKey` naming the variable.
+     */
     fun `apiKeyEnv`(`name`: kotlin.String): AgentBuilder
     
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */
     fun `autoLaws`(`on`: kotlin.Boolean): AgentBuilder
     
+    /**
+     * Checks every setting, tool and model and returns a ready agent.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `build`(): AgentHandle
     
+    /**
+     * Replaces the model catalog with the catalog TOML `text`.
+     * Parsed at build; a bad catalog fails with `Catalog`.
+     */
     fun `catalogToml`(`text`: kotlin.String): AgentBuilder
     
+    /**
+     * Sets the name the agent introduces itself by.
+     * Defaults to the builder name.
+     */
     fun `displayName`(`text`: kotlin.String): AgentBuilder
     
+    /**
+     * Adds an eval call such as `max_words(80)`, run on every answer.
+     * A failed eval asks the model for one repair.
+     */
     fun `eval`(`call`: kotlin.String): AgentBuilder
     
+    /**
+     * Sets the goal line in the system prompt.
+     * Has a neutral default.
+     */
     fun `goal`(`text`: kotlin.String): AgentBuilder
     
+    /**
+     * Runs the agent on a model the host provides, such as the phone's
+     * built-in model. Free unless priced with `host_model_priced`.
+     */
     fun `hostModel`(`model`: HostModel): AgentBuilder
     
+    /**
+     * Runs the agent on a host model with a price per million tokens,
+     * in millionths of a US dollar, for input and output.
+     */
     fun `hostModelPriced`(`model`: HostModel, `inputMicrosPerMtok`: kotlin.ULong, `outputMicrosPerMtok`: kotlin.ULong): AgentBuilder
     
+    /**
+     * Sends model and embedding HTTP calls through the host's client.
+     * Only the resolved vendor's origin is allowed; tools never use it.
+     */
     fun `hostTransport`(`transport`: HostTransport): AgentBuilder
     
+    /**
+     * Sets the instructions, the core of the system prompt.
+     * Needed unless the persona TOML has them.
+     */
     fun `instructions`(`text`: kotlin.String): AgentBuilder
     
+    /**
+     * Ingests the documents of `config` at build and gives the agent a
+     * search tool. `embedder` replaces the default cloud embedder.
+     */
     fun `knowledge`(`config`: KnowledgeConfig, `embedder`: HostEmbedder?): AgentBuilder
     
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */
     fun `law`(`text`: kotlin.String): AgentBuilder
     
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */
     fun `laws`(`path`: kotlin.String): AgentBuilder
     
+    /**
+     * Caps the tokens of one model reply.
+     * Zero is refused at build.
+     */
     fun `maxTokens`(`tokens`: kotlin.UInt): AgentBuilder
     
+    /**
+     * Caps the model turns of one run.
+     * Zero or a value over the engine bound is refused at build.
+     */
     fun `maxTurns`(`turns`: kotlin.UInt): AgentBuilder
     
+    /**
+     * Gives the agent fact memory for the user and session of `config`,
+     * with the memory tools.
+     */
     fun `memory`(`config`: MemoryConfig): AgentBuilder
     
+    /**
+     * Sets the model as `vendor/model`, resolved in the catalog at build.
+     * A host model set with `host_model` takes its place.
+     */
     fun `model`(`selector`: kotlin.String): AgentBuilder
     
+    /**
+     * Sets how often a transient provider failure is retried per run.
+     * At most 32; counted across resume windows.
+     */
     fun `retries`(`retries`: kotlin.UInt): AgentBuilder
     
+    /**
+     * Sets the one-line role in the system prompt.
+     * Has a neutral default.
+     */
     fun `role`(`text`: kotlin.String): AgentBuilder
     
+    /**
+     * Keeps checkpoints in the SQLite file at `path`, so runs survive
+     * a restart. Without it checkpoints live in memory and `start` and
+     * `resume_for` are refused.
+     */
     fun `sqlite`(`path`: kotlin.String): AgentBuilder
     
+    /**
+     * Adds a host tool the model may call.
+     * Name and schema are checked at build; two tools may not share a name.
+     */
     fun `tool`(`tool`: HostTool): AgentBuilder
     
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */
     fun `trace`(`categories`: List<kotlin.String>): AgentBuilder
     
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */
     fun `traceContent`(`on`: kotlin.Boolean): AgentBuilder
     
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */
     fun `traceJsonl`(`path`: kotlin.String): AgentBuilder
     
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */
     fun `traceListener`(`listener`: TraceListener): AgentBuilder
     
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */
     fun `tracing`(`on`: kotlin.Boolean): AgentBuilder
     
     companion object
@@ -2341,6 +2461,12 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         this.handle = 0
         this.cleanable = null
     }
+    /**
+     * Starts a builder for an agent named `name`: 1 to 64 lowercase
+     * letters, digits and `-`, not starting with `-`;
+     * `build` checks it. The name keys the agent in graphs
+     * and events.
+     */
     constructor(`name`: kotlin.String) :
         this(UniffiWithHandle, 
     uniffiRustCall() { _status ->
@@ -2432,7 +2558,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         }
     }
 
-    override fun `apiKey`(`key`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Sets the vendor API key. It is held as a secret and never appears
+     * in a handle, record, debug text or error.
+     */override fun `apiKey`(`key`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2446,7 +2576,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `apiKeyEnv`(`name`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Reads the vendor API key from environment variable `name` at build.
+     * A missing variable fails with `MissingKey` naming the variable.
+     */override fun `apiKeyEnv`(`name`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2460,7 +2594,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `autoLaws`(`on`: kotlin.Boolean): AgentBuilder {
+    
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */override fun `autoLaws`(`on`: kotlin.Boolean): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2475,6 +2613,14 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     
 
     
+    /**
+     * Checks every setting, tool and model and returns a ready agent.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `build`() : AgentHandle {
@@ -2495,7 +2641,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     )
     }
 
-    override fun `catalogToml`(`text`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Replaces the model catalog with the catalog TOML `text`.
+     * Parsed at build; a bad catalog fails with `Catalog`.
+     */override fun `catalogToml`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2509,7 +2659,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `displayName`(`text`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Sets the name the agent introduces itself by.
+     * Defaults to the builder name.
+     */override fun `displayName`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2523,7 +2677,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `eval`(`call`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Adds an eval call such as `max_words(80)`, run on every answer.
+     * A failed eval asks the model for one repair.
+     */override fun `eval`(`call`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2537,7 +2695,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `goal`(`text`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Sets the goal line in the system prompt.
+     * Has a neutral default.
+     */override fun `goal`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2551,7 +2713,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `hostModel`(`model`: HostModel): AgentBuilder {
+    
+    /**
+     * Runs the agent on a model the host provides, such as the phone's
+     * built-in model. Free unless priced with `host_model_priced`.
+     */override fun `hostModel`(`model`: HostModel): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2565,7 +2731,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `hostModelPriced`(`model`: HostModel, `inputMicrosPerMtok`: kotlin.ULong, `outputMicrosPerMtok`: kotlin.ULong): AgentBuilder {
+    
+    /**
+     * Runs the agent on a host model with a price per million tokens,
+     * in millionths of a US dollar, for input and output.
+     */override fun `hostModelPriced`(`model`: HostModel, `inputMicrosPerMtok`: kotlin.ULong, `outputMicrosPerMtok`: kotlin.ULong): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2581,7 +2751,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `hostTransport`(`transport`: HostTransport): AgentBuilder {
+    
+    /**
+     * Sends model and embedding HTTP calls through the host's client.
+     * Only the resolved vendor's origin is allowed; tools never use it.
+     */override fun `hostTransport`(`transport`: HostTransport): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2595,7 +2769,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `instructions`(`text`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Sets the instructions, the core of the system prompt.
+     * Needed unless the persona TOML has them.
+     */override fun `instructions`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2609,7 +2787,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `knowledge`(`config`: KnowledgeConfig, `embedder`: HostEmbedder?): AgentBuilder {
+    
+    /**
+     * Ingests the documents of `config` at build and gives the agent a
+     * search tool. `embedder` replaces the default cloud embedder.
+     */override fun `knowledge`(`config`: KnowledgeConfig, `embedder`: HostEmbedder?): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2624,7 +2806,12 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `law`(`text`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */override fun `law`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2638,7 +2825,12 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `laws`(`path`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */override fun `laws`(`path`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2652,7 +2844,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `maxTokens`(`tokens`: kotlin.UInt): AgentBuilder {
+    
+    /**
+     * Caps the tokens of one model reply.
+     * Zero is refused at build.
+     */override fun `maxTokens`(`tokens`: kotlin.UInt): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2666,7 +2862,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `maxTurns`(`turns`: kotlin.UInt): AgentBuilder {
+    
+    /**
+     * Caps the model turns of one run.
+     * Zero or a value over the engine bound is refused at build.
+     */override fun `maxTurns`(`turns`: kotlin.UInt): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2680,7 +2880,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `memory`(`config`: MemoryConfig): AgentBuilder {
+    
+    /**
+     * Gives the agent fact memory for the user and session of `config`,
+     * with the memory tools.
+     */override fun `memory`(`config`: MemoryConfig): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2694,7 +2898,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `model`(`selector`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Sets the model as `vendor/model`, resolved in the catalog at build.
+     * A host model set with `host_model` takes its place.
+     */override fun `model`(`selector`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2708,7 +2916,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `retries`(`retries`: kotlin.UInt): AgentBuilder {
+    
+    /**
+     * Sets how often a transient provider failure is retried per run.
+     * At most 32; counted across resume windows.
+     */override fun `retries`(`retries`: kotlin.UInt): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2722,7 +2934,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `role`(`text`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Sets the one-line role in the system prompt.
+     * Has a neutral default.
+     */override fun `role`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2736,7 +2952,12 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `sqlite`(`path`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Keeps checkpoints in the SQLite file at `path`, so runs survive
+     * a restart. Without it checkpoints live in memory and `start` and
+     * `resume_for` are refused.
+     */override fun `sqlite`(`path`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2750,7 +2971,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `tool`(`tool`: HostTool): AgentBuilder {
+    
+    /**
+     * Adds a host tool the model may call.
+     * Name and schema are checked at build; two tools may not share a name.
+     */override fun `tool`(`tool`: HostTool): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2764,7 +2989,12 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `trace`(`categories`: List<kotlin.String>): AgentBuilder {
+    
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */override fun `trace`(`categories`: List<kotlin.String>): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2778,7 +3008,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `traceContent`(`on`: kotlin.Boolean): AgentBuilder {
+    
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */override fun `traceContent`(`on`: kotlin.Boolean): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2792,7 +3026,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `traceJsonl`(`path`: kotlin.String): AgentBuilder {
+    
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */override fun `traceJsonl`(`path`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2806,7 +3044,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `traceListener`(`listener`: TraceListener): AgentBuilder {
+    
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */override fun `traceListener`(`listener`: TraceListener): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2820,7 +3062,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-    override fun `tracing`(`on`: kotlin.Boolean): AgentBuilder {
+    
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */override fun `tracing`(`on`: kotlin.Boolean): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -2841,7 +3087,11 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
 
     
     companion object {
-         fun `fromToml`(`text`: kotlin.String): AgentBuilder {
+        
+    /**
+     * Starts a builder from persona TOML `text`, parsed at build.
+     * Builder settings beat the TOML; at most 1 MiB.
+     */ fun `fromToml`(`text`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_troupekit_ffi_fn_constructor_agentbuilder_from_toml(
@@ -2853,7 +3103,12 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
-         fun `fromTomlFile`(`path`: kotlin.String): AgentBuilder {
+        
+    /**
+     * Starts a builder from the persona file at `path`, read at build.
+     * The path must have no `..`, end in `.toml` and name a file of at
+     * most 1 MiB.
+     */ fun `fromTomlFile`(`path`: kotlin.String): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_troupekit_ffi_fn_constructor_agentbuilder_from_toml_file(
@@ -2997,16 +3252,64 @@ public object FfiConverterTypeAgentBuilder: FfiConverter<AgentBuilder, Long> {
  */
 public interface AgentHandleInterface {
     
+    /**
+     * Continues run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `resume`(`runId`: kotlin.String): kotlin.String
     
+    /**
+     * Continues run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong): Progress
     
+    /**
+     * Runs the agent on `input` to the end and returns the answer text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `run`(`input`: kotlin.String): kotlin.String
     
+    /**
+     * Runs the agent on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run_outcome`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `runOutcome`(`input`: kotlin.String): RunResult
     
+    /**
+     * Starts a run on `input` with no model call and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `start`(`input`: kotlin.String): kotlin.String
     
+    /**
+     * Starts a run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `stream`(`input`: kotlin.String): RunStream
     
     companion object
@@ -3124,6 +3427,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    /**
+     * Continues run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `resume`(`runId`: kotlin.String) : kotlin.String {
@@ -3146,6 +3457,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    /**
+     * Continues run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong) : Progress {
@@ -3169,6 +3488,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    /**
+     * Runs the agent on `input` to the end and returns the answer text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `run`(`input`: kotlin.String) : kotlin.String {
@@ -3191,6 +3518,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    /**
+     * Runs the agent on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.run_outcome`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `runOutcome`(`input`: kotlin.String) : RunResult {
@@ -3213,6 +3548,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    /**
+     * Starts a run on `input` with no model call and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `start`(`input`: kotlin.String) : kotlin.String {
@@ -3235,6 +3578,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    /**
+     * Starts a run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `AgentHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `stream`(`input`: kotlin.String) : RunStream {
@@ -3392,8 +3743,8 @@ public object FfiConverterTypeAgentHandle: FfiConverter<AgentHandle, Long> {
 
 /**
  * Receives every event of a run, implemented in Swift or Kotlin.
- * Called on a Rust worker thread, never on the caller's thread.
- * Input: one event. Output: none.
+ * Called on a Rust worker thread, never on the caller's thread, once per
+ * event.
  */
 public interface EventListener {
     
@@ -3404,8 +3755,8 @@ public interface EventListener {
 
 /**
  * Receives every event of a run, implemented in Swift or Kotlin.
- * Called on a Rust worker thread, never on the caller's thread.
- * Input: one event. Output: none.
+ * Called on a Rust worker thread, never on the caller's thread, once per
+ * event.
  */
 open class EventListenerImpl: Disposable, AutoCloseable, EventListener
 {
@@ -3723,34 +4074,102 @@ public object FfiConverterTypeEventListener: FfiConverter<EventListener, Long> {
  */
 public interface GraphBuilderInterface {
     
+    /**
+     * Adds node `id` that runs `agent` on the text its feeder wrote.
+     * The agent builder's settings are taken now, so it cannot be built
+     * on its own afterwards.
+     */
     fun `agent`(`id`: kotlin.String, `agent`: AgentBuilder): GraphBuilder
     
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */
     fun `autoLaws`(`on`: kotlin.Boolean): GraphBuilder
     
+    /**
+     * Checks the nodes, edges, agents, tools and storage and returns a ready graph.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `build`(): GraphHandle
     
+    /**
+     * Connects node `from` to node `to`. Without edges the nodes run in
+     * the order they were added.
+     */
     fun `edge`(`from`: kotlin.String, `to`: kotlin.String): GraphBuilder
     
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */
     fun `law`(`text`: kotlin.String): GraphBuilder
     
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */
     fun `laws`(`path`: kotlin.String): GraphBuilder
     
+    /**
+     * Caps the steps of one graph run.
+     * Zero is refused at build.
+     */
     fun `maxSteps`(`steps`: kotlin.UInt): GraphBuilder
     
+    /**
+     * Sets how often a failed node is retried.
+     * Bounded by the graph engine; checked at build.
+     */
     fun `retries`(`retries`: kotlin.UInt): GraphBuilder
     
+    /**
+     * Keeps graph checkpoints in the SQLite file at `path`, so runs
+     * survive a restart. Needed by `start` and `resume_for`.
+     */
     fun `sqlite`(`path`: kotlin.String): GraphBuilder
     
+    /**
+     * Adds node `id` that calls host tool `tool`; its argument names
+     * must be the ids of the nodes that feed it (`input` for the first).
+     */
     fun `step`(`id`: kotlin.String, `tool`: HostTool): GraphBuilder
     
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */
     fun `trace`(`categories`: List<kotlin.String>): GraphBuilder
     
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */
     fun `traceContent`(`on`: kotlin.Boolean): GraphBuilder
     
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */
     fun `traceJsonl`(`path`: kotlin.String): GraphBuilder
     
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */
     fun `traceListener`(`listener`: TraceListener): GraphBuilder
     
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */
     fun `tracing`(`on`: kotlin.Boolean): GraphBuilder
     
     companion object
@@ -3785,6 +4204,10 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
         this.handle = 0
         this.cleanable = null
     }
+    /**
+     * Starts a builder for a graph named `name`, shown in events and
+     * errors.
+     */
     constructor(`name`: kotlin.String) :
         this(UniffiWithHandle, 
     uniffiRustCall() { _status ->
@@ -3876,7 +4299,12 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
         }
     }
 
-    override fun `agent`(`id`: kotlin.String, `agent`: AgentBuilder): GraphBuilder {
+    
+    /**
+     * Adds node `id` that runs `agent` on the text its feeder wrote.
+     * The agent builder's settings are taken now, so it cannot be built
+     * on its own afterwards.
+     */override fun `agent`(`id`: kotlin.String, `agent`: AgentBuilder): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3891,7 +4319,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `autoLaws`(`on`: kotlin.Boolean): GraphBuilder {
+    
+    /**
+     * Turns the built-in laws on or off.
+     * On by default.
+     */override fun `autoLaws`(`on`: kotlin.Boolean): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3906,6 +4338,14 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     
 
     
+    /**
+     * Checks the nodes, edges, agents, tools and storage and returns a ready graph.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphBuilder.build`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `build`() : GraphHandle {
@@ -3926,7 +4366,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     )
     }
 
-    override fun `edge`(`from`: kotlin.String, `to`: kotlin.String): GraphBuilder {
+    
+    /**
+     * Connects node `from` to node `to`. Without edges the nodes run in
+     * the order they were added.
+     */override fun `edge`(`from`: kotlin.String, `to`: kotlin.String): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3941,7 +4385,12 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `law`(`text`: kotlin.String): GraphBuilder {
+    
+    /**
+     * Refuses a law given as text: no run enforces explicit laws yet,
+     * so `build` returns `Unsupported`. Over-cap text is
+     * `InvalidArgument`, checked first.
+     */override fun `law`(`text`: kotlin.String): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3955,7 +4404,12 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `laws`(`path`: kotlin.String): GraphBuilder {
+    
+    /**
+     * Refuses a law file: no run enforces explicit laws yet, so `build`
+     * returns `Unsupported`. An over-cap path is `InvalidArgument` and a
+     * path with `..` is `Config`, both checked first.
+     */override fun `laws`(`path`: kotlin.String): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3969,7 +4423,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `maxSteps`(`steps`: kotlin.UInt): GraphBuilder {
+    
+    /**
+     * Caps the steps of one graph run.
+     * Zero is refused at build.
+     */override fun `maxSteps`(`steps`: kotlin.UInt): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3983,7 +4441,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `retries`(`retries`: kotlin.UInt): GraphBuilder {
+    
+    /**
+     * Sets how often a failed node is retried.
+     * Bounded by the graph engine; checked at build.
+     */override fun `retries`(`retries`: kotlin.UInt): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3997,7 +4459,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `sqlite`(`path`: kotlin.String): GraphBuilder {
+    
+    /**
+     * Keeps graph checkpoints in the SQLite file at `path`, so runs
+     * survive a restart. Needed by `start` and `resume_for`.
+     */override fun `sqlite`(`path`: kotlin.String): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4011,7 +4477,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `step`(`id`: kotlin.String, `tool`: HostTool): GraphBuilder {
+    
+    /**
+     * Adds node `id` that calls host tool `tool`; its argument names
+     * must be the ids of the nodes that feed it (`input` for the first).
+     */override fun `step`(`id`: kotlin.String, `tool`: HostTool): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4026,7 +4496,12 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `trace`(`categories`: List<kotlin.String>): GraphBuilder {
+    
+    /**
+     * Turns tracing on for the named categories only, such as `tools`
+     * or `models`; an empty list turns it off. An unknown name fails
+     * the build with `InvalidArgument`.
+     */override fun `trace`(`categories`: List<kotlin.String>): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4040,7 +4515,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `traceContent`(`on`: kotlin.Boolean): GraphBuilder {
+    
+    /**
+     * Keeps prompt, reply and tool text in spans. Default off: spans
+     * then hold byte counts only. Keys are scrubbed either way.
+     */override fun `traceContent`(`on`: kotlin.Boolean): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4054,7 +4533,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `traceJsonl`(`path`: kotlin.String): GraphBuilder {
+    
+    /**
+     * Writes trace records to the new JSON Lines file `path`; an
+     * existing file is refused at build. Replaces `trace_listener`.
+     */override fun `traceJsonl`(`path`: kotlin.String): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4068,7 +4551,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `traceListener`(`listener`: TraceListener): GraphBuilder {
+    
+    /**
+     * Sends each trace record to `listener` instead of a file.
+     * Replaces `trace_jsonl`; takes effect only with tracing on.
+     */override fun `traceListener`(`listener`: TraceListener): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4082,7 +4569,11 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
-    override fun `tracing`(`on`: kotlin.Boolean): GraphBuilder {
+    
+    /**
+     * Turns tracing on with every category, or off. Default off.
+     * Spans go to `trace_listener`, `trace_jsonl` or the default file.
+     */override fun `tracing`(`on`: kotlin.Boolean): GraphBuilder {
             return FfiConverterTypeGraphBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -4237,16 +4728,64 @@ public object FfiConverterTypeGraphBuilder: FfiConverter<GraphBuilder, Long> {
  */
 public interface GraphHandleInterface {
     
+    /**
+     * Continues graph run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `resume`(`runId`: kotlin.String): kotlin.String
     
+    /**
+     * Continues graph run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong): Progress
     
+    /**
+     * Runs the graph on `input` to the end and returns the last output as JSON text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `run`(`input`: kotlin.String): kotlin.String
     
+    /**
+     * Runs the graph on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run_result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `runResult`(`input`: kotlin.String): GraphResult
     
+    /**
+     * Starts a graph run on `input` and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `start`(`input`: kotlin.String): kotlin.String
     
+    /**
+     * Starts a graph run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `stream`(`input`: kotlin.String): RunStream
     
     companion object
@@ -4364,6 +4903,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    /**
+     * Continues graph run `run_id` from its last checkpoint to the end.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `resume`(`runId`: kotlin.String) : kotlin.String {
@@ -4386,6 +4933,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    /**
+     * Continues graph run `run_id` for about `budget_ms` milliseconds.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.resume_for`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong) : Progress {
@@ -4409,6 +4964,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    /**
+     * Runs the graph on `input` to the end and returns the last output as JSON text.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `run`(`input`: kotlin.String) : kotlin.String {
@@ -4431,6 +4994,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    /**
+     * Runs the graph on `input` to the end and returns the whole result.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.run_result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `runResult`(`input`: kotlin.String) : GraphResult {
@@ -4453,6 +5024,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    /**
+     * Starts a graph run on `input` and returns its run id.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.start`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `start`(`input`: kotlin.String) : kotlin.String {
@@ -4475,6 +5054,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    /**
+     * Starts a graph run on `input` and returns its event stream.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `GraphHandle.stream`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `stream`(`input`: kotlin.String) : RunStream {
@@ -6128,26 +6715,39 @@ public object FfiConverterTypeHostTransport: FfiConverter<HostTransport, Long> {
 
 
 /**
- * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: `chunk` returns false
- * once Rust stops reading (closed, cancelled or over the cap), and the
- * host must then stop reading and cancel the request.
+ * Where a host transport pushes the reply, wrapping the neutral sink:
+ * the head once, then body chunks. `chunk` returns false once Rust stops
+ * reading (closed, cancelled or over the cap), and the host must then
+ * stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 public interface HttpSinkInterface {
     
+    /**
+     * Reports the next part of the response body. Call it from the
+     * host's own thread, after `head`. It blocks while the reader is
+     * behind, and bytes past the reply cap end the body. Returns true
+     * while the core reads on; false once the sink is closed, the reply
+     * is over the cap or `head` was not sent, and the host must then stop
+     * reading and cancel the request.
+     */
     fun `chunk`(`bytes`: kotlin.ByteArray): kotlin.Boolean
     
+    /**
+     * Reports the response head: `status`, the `url` it came from (the
+     * request URL, since redirects are never followed), and `headers`.
+     * Call it once, before any chunk; a second is ignored.
+     */
     fun `head`(`status`: kotlin.UShort, `url`: kotlin.String, `headers`: List<HostHeader>)
     
     companion object
 }
 
 /**
- * Where a host transport pushes the reply, wrapping the neutral sink.
- * Input: the head once, then body chunks. Output: `chunk` returns false
- * once Rust stops reading (closed, cancelled or over the cap), and the
- * host must then stop reading and cancel the request.
+ * Where a host transport pushes the reply, wrapping the neutral sink:
+ * the head once, then body chunks. `chunk` returns false once Rust stops
+ * reading (closed, cancelled or over the cap), and the host must then
+ * stop reading and cancel the request.
  * Created by Rust and handed to `HostTransport::send`.
  */
 open class HttpSink: Disposable, AutoCloseable, HttpSinkInterface
@@ -6256,7 +6856,15 @@ open class HttpSink: Disposable, AutoCloseable, HttpSinkInterface
         }
     }
 
-    override fun `chunk`(`bytes`: kotlin.ByteArray): kotlin.Boolean {
+    
+    /**
+     * Reports the next part of the response body. Call it from the
+     * host's own thread, after `head`. It blocks while the reader is
+     * behind, and bytes past the reply cap end the body. Returns true
+     * while the core reads on; false once the sink is closed, the reply
+     * is over the cap or `head` was not sent, and the host must then stop
+     * reading and cancel the request.
+     */override fun `chunk`(`bytes`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -6270,7 +6878,12 @@ open class HttpSink: Disposable, AutoCloseable, HttpSinkInterface
     }
     
 
-    override fun `head`(`status`: kotlin.UShort, `url`: kotlin.String, `headers`: List<HostHeader>)
+    
+    /**
+     * Reports the response head: `status`, the `url` it came from (the
+     * request URL, since redirects are never followed), and `headers`.
+     * Call it once, before any chunk; a second is ignored.
+     */override fun `head`(`status`: kotlin.UShort, `url`: kotlin.String, `headers`: List<HostHeader>)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -6426,16 +7039,54 @@ public object FfiConverterTypeHttpSink: FfiConverter<HttpSink, Long> {
  */
 public interface RunStreamInterface {
     
+    /**
+     * Stops the run at its next await point, which may be inside a model
+     * call. The last saved checkpoint stays, so the run can be resumed by
+     * id. Calling it twice, or after the end, does nothing.
+     */
     fun `cancel`()
     
+    /**
+     * Returns how many text deltas were dropped because the buffer
+     * was full. The final text in `result` is complete
+     * either way.
+     */
     fun `droppedDeltas`(): kotlin.ULong
     
+    /**
+     * Waits for the next event of the run; `None` once the run is over.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.next`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `next`(): Event?
     
+    /**
+     * Waits for the run to end and returns its result, once.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     suspend fun `result`(): RunResult
     
+    /**
+     * Returns the run id text, known before the first event.
+     * Store it to resume the run after the app restarts.
+     */
     fun `runId`(): kotlin.String
     
+    /**
+     * Sends every remaining event to `listener` instead of `next`.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.set_listener`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     fun `setListener`(`listener`: EventListener)
     
     companion object
@@ -6552,7 +7203,12 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
         }
     }
 
-    override fun `cancel`()
+    
+    /**
+     * Stops the run at its next await point, which may be inside a model
+     * call. The last saved checkpoint stays, so the run can be resumed by
+     * id. Calling it twice, or after the end, does nothing.
+     */override fun `cancel`()
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -6564,7 +7220,12 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     
     
 
-    override fun `droppedDeltas`(): kotlin.ULong {
+    
+    /**
+     * Returns how many text deltas were dropped because the buffer
+     * was full. The final text in `result` is complete
+     * either way.
+     */override fun `droppedDeltas`(): kotlin.ULong {
             return FfiConverterULong.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -6578,6 +7239,14 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     
 
     
+    /**
+     * Waits for the next event of the run; `None` once the run is over.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.next`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `next`() : Event? {
@@ -6599,6 +7268,14 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     }
 
     
+    /**
+     * Waits for the run to end and returns its result, once.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.result`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `result`() : RunResult {
@@ -6619,7 +7296,11 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     )
     }
 
-    override fun `runId`(): kotlin.String {
+    
+    /**
+     * Returns the run id text, known before the first event.
+     * Store it to resume the run after the app restarts.
+     */override fun `runId`(): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -6633,6 +7314,14 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     
 
     
+    /**
+     * Sends every remaining event to `listener` instead of `next`.
+     *
+     * # Errors
+     *
+     * The errors of the neutral `RunStream.set_listener`, as a
+     * `TroupekitError` failure with the code as a number.
+     */
     @Throws(TroupekitException::class)override fun `setListener`(`listener`: EventListener)
         = 
     callWithHandle {
@@ -6781,21 +7470,27 @@ public object FfiConverterTypeRunStream: FfiConverter<RunStream, Long> {
 
 
 /**
- * Where a host model pushes its text deltas, wrapping the neutral sink.
- * Input: text pieces in order. Output: none; Rust caps the total bytes.
- * Created by Rust and handed to `HostModel::generate`.
+ * Where a host model pushes its text deltas in order, wrapping the
+ * neutral sink; Rust caps the total bytes. Created by Rust and handed to
+ * `HostModel::generate`.
  */
 public interface TokenSinkInterface {
     
+    /**
+     * Pushes one text delta of the reply in progress: the new text only,
+     * not the text so far. Never blocks.
+     * Empty deltas and deltas past the reply cap are dropped; while the
+     * queue is full, deltas are joined and sent as one once it drains.
+     */
     fun `delta`(`text`: kotlin.String)
     
     companion object
 }
 
 /**
- * Where a host model pushes its text deltas, wrapping the neutral sink.
- * Input: text pieces in order. Output: none; Rust caps the total bytes.
- * Created by Rust and handed to `HostModel::generate`.
+ * Where a host model pushes its text deltas in order, wrapping the
+ * neutral sink; Rust caps the total bytes. Created by Rust and handed to
+ * `HostModel::generate`.
  */
 open class TokenSink: Disposable, AutoCloseable, TokenSinkInterface
 {
@@ -6903,7 +7598,13 @@ open class TokenSink: Disposable, AutoCloseable, TokenSinkInterface
         }
     }
 
-    override fun `delta`(`text`: kotlin.String)
+    
+    /**
+     * Pushes one text delta of the reply in progress: the new text only,
+     * not the text so far. Never blocks.
+     * Empty deltas and deltas past the reply cap are dropped; while the
+     * queue is full, deltas are joined and sent as one once it drains.
+     */override fun `delta`(`text`: kotlin.String)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -7053,8 +7754,8 @@ public object FfiConverterTypeTokenSink: FfiConverter<TokenSink, Long> {
 /**
  * Receives every trace record of a traced build or run, implemented in
  * Swift or Kotlin: the callback form of `trace_jsonl`. Called on the
- * thread that writes the record; keys are scrubbed before the call.
- * Input: one JSON object on one line, no newline. Output: none.
+ * thread that writes the record, with one JSON object on one line and no
+ * newline; keys are scrubbed before the call.
  */
 public interface TraceListener {
     
@@ -7066,8 +7767,8 @@ public interface TraceListener {
 /**
  * Receives every trace record of a traced build or run, implemented in
  * Swift or Kotlin: the callback form of `trace_jsonl`. Called on the
- * thread that writes the record; keys are scrubbed before the call.
- * Input: one JSON object on one line, no newline. Output: none.
+ * thread that writes the record, with one JSON object on one line and no
+ * newline; keys are scrubbed before the call.
  */
 open class TraceListenerImpl: Disposable, AutoCloseable, TraceListener
 {
@@ -7896,9 +8597,9 @@ public object FfiConverterTypeRunResult: FfiConverterRustBuffer<RunResult> {
 
 
 /**
- * Process-wide settings for `initialize`, mirrored from `RuntimeSettings`.
- * The neutral layer checks the bounds of plan section 8 (S1 to S3).
- * Input: worker threads, max caller string bytes, event buffer size.
+ * Process-wide settings for `initialize`, mirrored from `RuntimeSettings`:
+ * worker threads, the largest caller string in bytes and the stream
+ * event buffer. The neutral layer checks the bounds.
  */
 data class RuntimeSettings (
     var `workerThreads`: kotlin.UInt
@@ -8324,8 +9025,9 @@ public object FfiConverterTypeEventKind : FfiConverterRustBuffer<EventKind>{
 /**
  * Error a Swift or Kotlin host callback returns; the neutral layer turns it
  * into a tool error output, a model failure or a transport failure.
- * Input: the foreign text as `detail`, named so for the same Kotlin clash.
- * Output: the neutral `HostError` with that text.
+ *
+ * The foreign text goes in `detail`, named so for the same Kotlin clash,
+ * and becomes the neutral `HostError` text.
  */
 sealed class HostException: kotlin.Exception() {
     
@@ -8592,9 +9294,9 @@ public object FfiConverterTypeProgress : FfiConverterRustBuffer<Progress>{
 /**
  * The one error Swift and Kotlin see: the neutral `FfiError` with its code
  * as a number, so a code added later still reaches the app unchanged.
- * Input: a neutral error. Output: `Failure { code, detail, run_id }`; the
- * text is `detail` because a Kotlin exception field named `message` clashes
- * with `Throwable.message` in the generated code.
+ *
+ * The text is `detail` because a Kotlin exception field named `message`
+ * clashes with `Throwable.message` in the generated code.
  */
 sealed class TroupekitException: kotlin.Exception() {
     
@@ -8909,8 +9611,12 @@ public object FfiConverterSequenceSequenceFloat: FfiConverterRustBuffer<List<Lis
 
         /**
          * Sets the process-wide runtime once, before the first agent is built.
-         * Exported as `initialize` (freeze open question Q2). Input: the settings.
-         * Output: the neutral layer's result, its error converted.
+         * Exported as `initialize`.
+         *
+         * # Errors
+         *
+         * The errors of `troupekit_ffi_core::init`, as
+         * `TroupekitError::Failure` with the code as a number.
          */
     @Throws(TroupekitException::class) fun `initialize`(`settings`: RuntimeSettings)
         = 
@@ -8924,9 +9630,8 @@ public object FfiConverterSequenceSequenceFloat: FfiConverterRustBuffer<List<Lis
     
 
         /**
-         * Returns the troupekit version, exported to Swift and Kotlin.
-         * Input: none. Output: the value of `troupekit_ffi_core::version`,
-         * passed through unchanged.
+         * Returns the troupekit version, exported to Swift and Kotlin: the value
+         * of `troupekit_ffi_core::version`, passed through unchanged.
          */ fun `version`(): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->

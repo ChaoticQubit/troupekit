@@ -13,11 +13,14 @@ pub mod check_boundary;
 pub mod check_commits;
 pub mod check_dev_deps;
 pub mod check_leaks;
+pub mod code_changed;
+pub mod dep_budget;
 pub mod e2e_ledger;
 pub mod fetch_llama;
 pub mod fetch_test_model;
 pub mod kiri;
 pub mod no_warnings;
+pub mod publish_crates;
 pub mod release_push;
 pub mod release_update;
 pub mod run_examples;
@@ -25,15 +28,18 @@ pub mod size_report;
 
 pub const USAGE: &str = "repository and CI commands:
   changed-crates [base]             -p flags for crates changed since base
+  code-changed <base>               true unless only docs changed since base
   check-boundary                    no reference to the host app
   check-commits <base> <head>       Conventional Commits, no tool credit
-  check-dev-deps [dir]              no versioned path dev-deps
+  check-dev-deps [dir]              versioned path dev-deps, publish phases
   check-leaks [dir]                 no internal agent files tracked
+  dep-budget [--record]             external packages the published crates use
   fetch-llama                       pinned llama.cpp source
   fetch-test-model [chat|embed]     pinned test model, prints its path
   no-warnings <command> [args...]   runs a command, fails on warning: lines
   release-update <release/0.x>      release-plz update on a new branch
   release-push <bundle> <branch> <base-sha>   pushes a checked bundle
+  publish-crates <version>          release-plz release within the crates.io limit
   run-examples [--check]            runs every example in the table
   e2e-ledger                        e2e spend ledger total (feature ledger)
   kiri <command> [args...]          runs a command in the test container
@@ -47,15 +53,18 @@ pub const USAGE: &str = "repository and CI commands:
 pub fn main(cmd: &str, args: &[String]) -> Option<Result<u8, String>> {
     let result = match cmd {
         "changed-crates" => changed_crates::main(args),
+        "code-changed" => code_changed::main(args),
         "check-boundary" => check_boundary::main(args),
         "check-commits" => check_commits::main(args),
         "check-dev-deps" => check_dev_deps::main(args),
         "check-leaks" => check_leaks::main(args),
+        "dep-budget" => dep_budget::main(args),
         "fetch-llama" => fetch_llama::main(args),
         "fetch-test-model" => fetch_test_model::main(args),
         "no-warnings" => no_warnings::main(args),
         "release-update" => release_update::main(args),
         "release-push" => release_push::main(args),
+        "publish-crates" => publish_crates::main(args),
         "run-examples" => run_examples::main(args),
         "e2e-ledger" => e2e_ledger::main(args),
         "kiri" => kiri::main(args),

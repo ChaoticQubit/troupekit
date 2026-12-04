@@ -1,6 +1,6 @@
 use crate::category::Trace;
 use crate::json::{push_f64, push_i64, push_key, push_str, push_u64};
-use crate::redact::{self, Clean, Policy, FIELDS_MAX};
+use crate::redact::{self, Clean, FIELDS_MAX, Policy};
 use crate::span::Open;
 use crate::tracer::{Ctx, Inner, Shared};
 use crate::value::Value;
@@ -10,7 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const VERSION: u64 = 1;
 
 /// Returns wall-clock microseconds since the Unix epoch, 0 before it.
-/// Input: none. Output: the timestamp.
 pub(crate) fn now_us() -> u64 {
     let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,7 +33,6 @@ fn push_num(out: &mut String, key: &str, value: u64) {
 }
 
 /// Returns the `header` record line of a new tracer.
-/// Input: the tracer's inner state. Output: one JSON line.
 pub(crate) fn header(inner: &Inner) -> String {
     let mut out = String::with_capacity(256);
     open_record(&mut out, "header", inner.shared.trace_id);
@@ -59,7 +57,6 @@ pub(crate) fn header(inner: &Inner) -> String {
 }
 
 /// Returns the `start` record line of span `span` under the scope's span.
-/// Input: scope, new span id, category, name and fields. Output: one line.
 pub(crate) fn start(
     scope: &Ctx,
     span: u64,
@@ -82,7 +79,6 @@ pub(crate) fn start(
 }
 
 /// Returns an `event` record line under the scope's current span.
-/// Input: scope, category, name and fields. Output: one line.
 pub(crate) fn event(
     scope: &Ctx,
     cat: Trace,
@@ -120,7 +116,6 @@ fn point_tail(
 }
 
 /// Returns the `end` record line of an open span.
-/// Input: the span state. Output: one line.
 pub(crate) fn end(open: &Open) -> String {
     let ctx = &open.ctx;
     let mut out = String::with_capacity(128);
@@ -142,7 +137,7 @@ pub(crate) fn end(open: &Open) -> String {
 
 /// Returns the `footer` record line written when a trace ends.
 /// `dropped` counts fields dropped past the per-record cap and `truncated`
-/// counts string values cut at the size cap. Input: the trace. Output: a line.
+/// counts string values cut at the size cap.
 pub(crate) fn footer(shared: &Shared) -> String {
     let mut out = String::with_capacity(96);
     open_record(&mut out, "footer", shared.trace_id);
@@ -213,7 +208,7 @@ fn scrub(inner: &Inner, text: &str) -> String {
 }
 
 /// Returns the `truncated` record a file sink writes when it stops, using
-/// the trace id of the line it refused. Input: that line. Output: one line.
+/// the trace id of the line it refused.
 /// A line without a readable trace id gives the id of all zeros.
 pub(crate) fn truncated_from(line: &str) -> String {
     let trace_id = line

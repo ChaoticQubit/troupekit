@@ -15,7 +15,9 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 serde_json.workspace = true
 tempfile = "3"
 toml.workspace = true
-walkdir = "2"
 
 [features]
 ledger = ["dep:rusqlite"]
+
+[lints]
+workspace = true

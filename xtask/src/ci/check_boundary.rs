@@ -4,8 +4,6 @@
 
 use std::path::Path;
 
-use walkdir::WalkDir;
-
 use super::{code, fail, repo_root};
 
 /// The host app's name, built from pieces so this file does not match it.
@@ -30,20 +28,19 @@ pub fn main(_args: &[String]) -> Result<u8, String> {
 /// the folder and a lowercase needle. Output: "path:line:text" rows.
 fn matches(root: &Path, needle: &str) -> Vec<String> {
     assert!(!needle.is_empty() && needle == needle.to_ascii_lowercase());
-    let walk = WalkDir::new(root)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| {
-            !(e.file_type().is_dir()
-                && e.depth() > 0
-                && matches!(e.file_name().to_str(), Some("target" | ".git")))
-        });
+    let skip = |dir: &Path| {
+        matches!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("target" | ".git")
+        )
+    };
     let mut hits = Vec::new();
-    for entry in walk.filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+    let files = match crate::walk::files(root, &skip) {
+        Ok(files) => files,
+        Err(e) => return vec![format!("{e}: cannot be read")],
+    };
+    for path in files {
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
         if bytes.iter().take(32 * 1024).any(|&b| b == 0) {
@@ -53,7 +50,7 @@ fn matches(root: &Path, needle: &str) -> Vec<String> {
             let lower = line.to_ascii_lowercase();
             if lower.windows(needle.len()).any(|w| w == needle.as_bytes()) {
                 let text = String::from_utf8_lossy(line);
-                hits.push(format!("{}:{}:{text}", entry.path().display(), n + 1));
+                hits.push(format!("{}:{}:{text}", path.display(), n + 1));
             }
         }
     }

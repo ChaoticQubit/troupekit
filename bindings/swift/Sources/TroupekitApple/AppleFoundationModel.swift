@@ -59,7 +59,7 @@ public final class AppleFoundationModel: HostModel, @unchecked Sendable {
     /// Runs one model turn for a request, pushing streamed text through `onDelta`.
     /// With `schemaJson` the call is guided and returns the JSON text without deltas.
     /// Input: the request and a delta callback. Output: the reply text; throws a named error.
-    func generateText(request: HostRequest, onDelta: @escaping (String) -> Void) throws -> String {
+    func generateText(request: HostRequest, onDelta: @escaping @Sendable (String) -> Void) throws -> String {
         if let message = unavailableMessage() {
             throw AppleAdapterError(message)
         }

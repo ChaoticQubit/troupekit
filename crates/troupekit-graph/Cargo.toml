@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["workflow", "llm", "agents", "durable", "human-in-the-loop"]
 categories = ["asynchronous"]
@@ -12,17 +13,16 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.0", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.0", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.0", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.3", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.3", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.3", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 toml.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [features]
 default = ["reqwest"]
@@ -38,3 +38,6 @@ path = "tests/main.rs"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

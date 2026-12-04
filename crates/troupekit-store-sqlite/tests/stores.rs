@@ -204,7 +204,9 @@ async fn history_above_the_setting_is_rejected() {
 #[tokio::test]
 async fn history_above_the_byte_setting_is_rejected() {
     let t = temp();
-    let one = serde_json::to_vec(&cp(RunId::new(), 0).state).unwrap().len() as u64;
+    let one = serde_json::to_vec(&cp(RunId::new(), 0).state)
+        .unwrap()
+        .len() as u64;
     let s = t.with(|b| b.max_history_bytes(2 * one + 1)).await;
     let run = RunId::new();
     save_steps(&s, run, 0..=2).await;
@@ -322,7 +324,13 @@ async fn append_reads_the_length_from_the_last_index() {
     assert_eq!(m.append("gap", 5, more).await.unwrap(), 6);
     let err = m.append("gap", 2, Vec::new()).await.unwrap_err();
     assert!(
-        matches!(err, CoreError::Conflict { expected: 2, actual: 6 }),
+        matches!(
+            err,
+            CoreError::Conflict {
+                expected: 2,
+                actual: 6
+            }
+        ),
         "{err:?}"
     );
 }
@@ -553,7 +561,7 @@ async fn hostile_names_are_stored_as_plain_data() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 17);
+    assert_eq!(tables, 20);
 }
 
 fn nested(depth: usize) -> serde_json::Value {
@@ -691,7 +699,7 @@ async fn blocking_store_call_keeps_parent_span() {
     use std::sync::Arc;
     use troupekit_core::store::{Filter, VectorRecord, VectorStore};
     use troupekit_store_sqlite::VectorSettings;
-    use troupekit_trace::{trace_span, MemorySink, Trace, Tracer};
+    use troupekit_trace::{MemorySink, Trace, Tracer, trace_span};
     let t = temp();
     let s = t.open().await;
     let vectors = s.vectors("docs", VectorSettings::new(4)).await.unwrap();
@@ -729,4 +737,507 @@ async fn blocking_store_call_keeps_parent_span() {
         "the span from inside spawn_blocking keeps the caller as parent"
     );
     assert_eq!(search["cat"], "knowledge");
+}
+
+fn paid(cost_usd_micros: u64) -> troupekit_core::event::Usage {
+    troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros,
+    }
+}
+
+#[tokio::test]
+async fn two_handles_cannot_both_hold_the_last_room() {
+    let t = temp();
+    let first = t.open().await;
+    let second = t.open().await;
+    first.record("user:1", paid(50)).await.unwrap();
+    let caps = [("user:1", 200)];
+    let Hold::Held(id) = first.hold(&caps, 100).await.unwrap() else {
+        panic!("the first hold fits");
+    };
+    assert_eq!(second.hold(&caps, 100).await.unwrap(), Hold::Crossed(0));
+    assert_eq!(second.held("user:1").await.unwrap(), 100);
+    assert_eq!(
+        second.period_total("user:1").await.unwrap(),
+        50,
+        "a hold is not spend"
+    );
+    first.release(id).await.unwrap();
+    assert_eq!(second.held("user:1").await.unwrap(), 0);
+    assert!(matches!(
+        second.hold(&caps, 100).await.unwrap(),
+        Hold::Held(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_hold_its_caller_gave_up_on_holds_nothing() {
+    let t = temp();
+    let store = t.open().await;
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let caps = [("user:5", 1_000)];
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        store.hold(&caps, 100),
+    )
+    .await;
+    assert!(waited.is_err(), "the hold waited on the write lock");
+    lock.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        store.held("user:5").await.unwrap(),
+        0,
+        "a hold whose caller gave up kept the room"
+    );
+    assert!(matches!(
+        store.hold(&caps, 1_000).await.unwrap(),
+        Hold::Held(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_hold_its_caller_gave_up_before_the_commit_writes_no_row() {
+    let wait = std::time::Duration::from_millis(50);
+    let t = temp();
+    let store = t.with(|b| b.busy_timeout_ms(60_000)).await;
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let caps = [("user:6", 1_000)];
+    let mut hold = Box::pin(store.hold(&caps, 100));
+    assert!(
+        tokio::time::timeout(wait, hold.as_mut()).await.is_err(),
+        "the hold waited on the write lock"
+    );
+    let mut probe = None;
+    for _ in 0..200 {
+        let mut next = Box::pin(store.held("user:6"));
+        if tokio::time::timeout(wait, next.as_mut()).await.is_err() {
+            probe = Some(next);
+            break;
+        }
+    }
+    let probe = probe.expect("the hold job never took the store's connection");
+    drop(hold);
+    lock.execute_batch("COMMIT").unwrap();
+    assert_eq!(probe.await.unwrap(), 0);
+    let rows: i64 = lock
+        .query_row("SELECT count(*) FROM usage_hold", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "the hold was written and ended, not rolled back");
+    let sequenced: i64 = lock
+        .query_row(
+            "SELECT count(*) FROM sqlite_sequence WHERE name = 'usage_hold'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sequenced, 0, "a hold row was inserted and committed");
+}
+
+#[tokio::test]
+async fn a_hold_checks_every_cap_and_holds_each_key_once() {
+    let t = temp();
+    let store = t.open().await;
+    store.record("user:2", paid(90)).await.unwrap();
+    let caps = [("team:2", 1_000), ("user:2", 100)];
+    assert_eq!(store.hold(&caps, 20).await.unwrap(), Hold::Crossed(1));
+    assert_eq!(
+        store.held("team:2").await.unwrap(),
+        0,
+        "a refusal holds nothing"
+    );
+    let same = [("team:2", 1_000), ("team:2", 1_000)];
+    assert!(matches!(
+        store.hold(&same, 30).await.unwrap(),
+        Hold::Held(_)
+    ));
+    assert_eq!(store.held("team:2").await.unwrap(), 30);
+    assert!(store.hold(&caps, 0).await.is_err());
+}
+
+#[tokio::test]
+async fn an_expired_hold_stops_counting() {
+    let t = temp();
+    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let store = t.with(|b| b.clock(clock.clone()).hold_ms(60_000)).await;
+    let caps = [("user:3", 100)];
+    let Hold::Held(id) = store.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    clock.advance(59_999);
+    assert_eq!(store.hold(&caps, 1).await.unwrap(), Hold::Crossed(0));
+    clock.advance(1);
+    assert_eq!(store.held("user:3").await.unwrap(), 0);
+    assert!(matches!(
+        store.hold(&caps, 100).await.unwrap(),
+        Hold::Held(_)
+    ));
+    store.release(id).await.unwrap();
+    assert_eq!(
+        store.held("user:3").await.unwrap(),
+        100,
+        "a stale release frees no newer hold"
+    );
+}
+
+/// A clock that reads `CALLER_MS` on the thread that built it and
+/// `WORKER_MS` on any other thread, so a test can tell a time read before
+/// the store queues its write from one read inside the write.
+struct ThreadClock(std::thread::ThreadId);
+
+const CALLER_MS: i64 = 1_000;
+const WORKER_MS: i64 = 900_000;
+
+impl troupekit_core::clock::Clock for ThreadClock {
+    fn now_ms(&self) -> i64 {
+        if std::thread::current().id() == self.0 {
+            CALLER_MS
+        } else {
+            WORKER_MS
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_record_against_a_live_hold_counts_once() {
+    let t = temp();
+    let store = t.open().await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:3", 1_000), ("user:3", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:3", usage, id).await.unwrap();
+    assert_eq!(store.period_total("goal:3").await.unwrap(), 40);
+    assert_eq!(
+        store.held("goal:3").await.unwrap(),
+        0,
+        "the record ends the key's hold"
+    );
+    assert_eq!(
+        store.held("user:3").await.unwrap(),
+        100,
+        "the other key is still held"
+    );
+    store.record_held("goal:3", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:3").await.unwrap(),
+        40,
+        "a repeated record after a cancelled settle counts once"
+    );
+    store.record_held("user:3", usage, id).await.unwrap();
+    assert_eq!(store.period_total("user:3").await.unwrap(), 40);
+    store
+        .record_held("goal:3", usage, id + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.period_total("goal:3").await.unwrap(),
+        80,
+        "a hold that is gone records as record does, never dropping a cost"
+    );
+}
+
+#[tokio::test]
+async fn a_record_retried_after_its_hold_was_released_counts_once() {
+    let t = temp();
+    let store = t.open().await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:6", 1_000), ("user:6", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:6", usage, id).await.unwrap();
+    store.release(id).await.unwrap();
+    assert_eq!(
+        store.held("user:6").await.unwrap(),
+        0,
+        "a released hold holds nothing"
+    );
+    store.record_held("goal:6", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:6").await.unwrap(),
+        40,
+        "a settle restored from an older checkpoint after the release counts once"
+    );
+    store.record_held("user:6", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("user:6").await.unwrap(),
+        40,
+        "a key the released hold still names records, never dropping a cost"
+    );
+    store.record_held("user:6", usage, id).await.unwrap();
+    assert_eq!(store.period_total("user:6").await.unwrap(), 40);
+}
+
+#[tokio::test]
+async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
+    let t = temp();
+    let ahead = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(500_000));
+    let behind = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(100_000));
+    let first = t.with(|b| b.clock(ahead.clone()).hold_ms(60_000)).await;
+    let second = t.with(|b| b.clock(behind.clone()).hold_ms(60_000)).await;
+    let caps = [("user:7", 100)];
+    let Hold::Held(id) = first.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    first.release(id).await.unwrap();
+    assert!(
+        matches!(second.hold(&caps, 100).await.unwrap(), Hold::Held(_)),
+        "a released hold must not count for a process whose clock reads earlier"
+    );
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 1,
+        output_tokens: 1,
+        cost_usd_micros: 30,
+    };
+    first.record_held("user:7", usage, id).await.unwrap();
+    assert_eq!(first.period_total("user:7").await.unwrap(), 30);
+    ahead.advance(30 * 24 * 3_600_000);
+    assert!(matches!(
+        first.hold(&[("other:7", 100)], 1).await.unwrap(),
+        Hold::Held(_)
+    ));
+    first.record_held("user:7", usage, id).await.unwrap();
+    assert_eq!(
+        first.period_total("user:7").await.unwrap(),
+        60,
+        "a released hold is purged after the retention, then records as record does"
+    );
+}
+
+#[tokio::test]
+async fn a_record_retried_after_its_hold_expired_counts_once() {
+    let t = temp();
+    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let store = t.with(|b| b.clock(clock.clone()).hold_ms(60_000)).await;
+    let Hold::Held(id) = store
+        .hold(&[("goal:5", 1_000), ("user:5", 1_000)], 100)
+        .await
+        .unwrap()
+    else {
+        panic!("the hold fits");
+    };
+    let usage = troupekit_core::event::Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd_micros: 40,
+    };
+    store.record_held("goal:5", usage, id).await.unwrap();
+    clock.advance(60_001);
+    assert_eq!(
+        store.held("user:5").await.unwrap(),
+        0,
+        "an expired hold holds nothing"
+    );
+    assert!(matches!(
+        store.hold(&[("other:5", 1_000)], 1).await.unwrap(),
+        Hold::Held(_)
+    ));
+    store.record_held("goal:5", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("goal:5").await.unwrap(),
+        40,
+        "a settle retried after its hold expired and another admission ran counts once"
+    );
+    store.record_held("user:5", usage, id).await.unwrap();
+    assert_eq!(
+        store.period_total("user:5").await.unwrap(),
+        40,
+        "a key the expired hold still names records once"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_expires_hold_ms_after_its_write_runs() {
+    let t = temp();
+    let clock = std::sync::Arc::new(ThreadClock(std::thread::current().id()));
+    let store = t.with(|b| b.clock(clock).hold_ms(60_000)).await;
+    let Hold::Held(id) = store.hold(&[("user:4", 100)], 10).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let expires: i64 = conn
+        .query_row(
+            "SELECT expires_at_ms FROM usage_hold WHERE id = ?1",
+            [i64::try_from(id).unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        expires,
+        WORKER_MS + 60_000,
+        "the hold must run hold_ms from its write, not from before the write was queued"
+    );
+}
+
+#[tokio::test]
+async fn a_held_record_takes_its_key_and_ends_the_hold_there_in_one_write() {
+    let t = temp();
+    let first = t.open().await;
+    let second = t.open().await;
+    let caps = [("user:5", 1_000), ("team:5", 1_000)];
+    let Hold::Held(id) = first.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    first.record_held("user:5", paid(40), id).await.unwrap();
+    assert_eq!(second.period_total("user:5").await.unwrap(), 40);
+    assert_eq!(
+        second.held("user:5").await.unwrap(),
+        0,
+        "the key's hold outlived the write that recorded its cost"
+    );
+    assert_eq!(second.period_total("team:5").await.unwrap(), 0);
+    assert_eq!(
+        second.held("team:5").await.unwrap(),
+        100,
+        "a key not yet recorded keeps its hold"
+    );
+    first.record_held("team:5", paid(40), id).await.unwrap();
+    assert_eq!(second.period_total("team:5").await.unwrap(), 40);
+    assert_eq!(second.held("team:5").await.unwrap(), 0);
+    first.record_held("user:5", paid(5), id).await.unwrap();
+    assert_eq!(
+        second.period_total("user:5").await.unwrap(),
+        40,
+        "a repeated record of a key the hold took counted twice"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_held_record_keeps_its_hold_and_the_keys_already_taken() {
+    let t = temp();
+    let store = t.open().await;
+    let caps = [("user:6", 1_000), ("team:6", u64::MAX)];
+    let Hold::Held(id) = store.hold(&caps, 100).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    let max = u64::try_from(i64::MAX).unwrap();
+    store.record("team:6", paid(max)).await.unwrap();
+    store.record_held("user:6", paid(1), id).await.unwrap();
+    assert!(store.record_held("team:6", paid(1), id).await.is_err());
+    assert_eq!(store.period_total("team:6").await.unwrap(), max);
+    assert_eq!(
+        store.held("team:6").await.unwrap(),
+        100,
+        "a failed record freed its key's hold"
+    );
+    store.record_held("user:6", paid(1), id).await.unwrap();
+    assert_eq!(
+        store.period_total("user:6").await.unwrap(),
+        1,
+        "a key the hold already took was recorded again"
+    );
+    assert_eq!(store.held("user:6").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn hold_ms_of_zero_is_refused() {
+    let t = temp();
+    let err = SqliteStore::builder(&t.path)
+        .hold_ms(0)
+        .open()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("hold_ms"), "{err}");
+}
+
+#[tokio::test]
+async fn record_once_adds_each_op_and_key_once() {
+    let t = temp();
+    let store = t.open().await;
+    store
+        .record_once("user:1", paid(10), "r@0#0")
+        .await
+        .unwrap();
+    store
+        .record_once("user:1", paid(10), "r@0#0")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.period_total("user:1").await.unwrap(),
+        10,
+        "a repeated op and key added again"
+    );
+    store
+        .record_once("team:1", paid(10), "r@0#0")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.period_total("team:1").await.unwrap(),
+        10,
+        "the same op under another key is its own record"
+    );
+    store.record_once("user:1", paid(7), "r@0#1").await.unwrap();
+    assert_eq!(store.period_total("user:1").await.unwrap(), 17);
+}
+
+#[tokio::test]
+async fn record_once_keeps_an_op_for_the_longer_of_30_days_and_the_hold() {
+    const DAY_MS: i64 = 86_400_000;
+    let t = temp();
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let store = t
+        .with(|b| b.clock(clock.clone()).hold_ms(40 * DAY_MS as u64))
+        .await;
+    store.record_once("user:4", paid(5), "r@1#0").await.unwrap();
+    clock.advance(40 * DAY_MS);
+    store.record_once("user:4", paid(5), "r@1#0").await.unwrap();
+    assert_eq!(
+        store.period_total("user:4").await.unwrap(),
+        5,
+        "an op within the hold length was forgotten"
+    );
+    clock.advance(1);
+    store.record_once("user:4", paid(5), "r@1#0").await.unwrap();
+    assert_eq!(
+        store.period_total("user:4").await.unwrap(),
+        10,
+        "an op past the horizon was kept"
+    );
+}
+
+#[tokio::test]
+async fn record_once_refuses_an_op_outside_1_to_512_chars() {
+    let t = temp();
+    let store = t.open().await;
+    assert!(store.record_once("user:7", paid(10), "").await.is_err());
+    assert!(
+        store
+            .record_once("user:7", paid(10), &"a".repeat(513))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .record_once("user:7", paid(10), &"é".repeat(513))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.period_total("user:7").await.unwrap(),
+        0,
+        "a refused op recorded"
+    );
+    let wide = "é".repeat(512);
+    assert!(wide.len() > 512);
+    store.record_once("user:7", paid(10), &wide).await.unwrap();
+    store.record_once("user:7", paid(10), &wide).await.unwrap();
+    assert_eq!(store.period_total("user:7").await.unwrap(), 10);
 }

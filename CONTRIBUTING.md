@@ -32,7 +32,7 @@ type(scope)!: subject
 - `!` marks a breaking change. Explain the break in the commit body.
 - The subject starts right after `: ` and says what the change does.
 
-CI runs `cargo xtask check-commits` on every pull request and fails on any subject that does not match. Merge commits are skipped, and the `Revert "..."` subject that GitHub's Revert button and `git revert` write is accepted. Messages credit people only: the check also fails on a trailer such as `Co-Authored-By` that credits a coding tool, a "generated with" line that names one, or an author or committer that is a coding tool or its bot account. Trailers that credit people, such as `Co-Authored-By` or `Signed-off-by`, pass, whatever their email domain. Check your branch before you push:
+CI runs `cargo xtask check-commits` on every pull request and fails on any subject that does not match. Merge commits are skipped, and so are commits already on `main` when main is merged into a release branch, since they were checked when they landed. The `Revert "..."` subject that GitHub's Revert button and `git revert` write is accepted. Messages credit people only: the check also fails on a trailer such as `Co-Authored-By` that credits a coding tool, a "generated with" line that names one, or an author or committer that is a coding tool or its bot account. Trailers that credit people, such as `Co-Authored-By` or `Signed-off-by`, pass, whatever their email domain. Check your branch before you push:
 
 ```sh
 cargo xtask check-commits origin/main HEAD

@@ -103,14 +103,13 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
 /// `rglob("*" + suffix)`. Input: a folder and a suffix ("" for all files).
 /// Output: the paths, sorted component by component as Python sorts paths.
 pub fn rglob(dir: &Path, suffix: &str) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    for entry in walkdir::WalkDir::new(dir).min_depth(1) {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-        let name = entry.file_name().to_string_lossy();
-        if entry.file_type().is_file() && name.ends_with(suffix) {
-            out.push(entry.into_path());
-        }
-    }
+    let mut out: Vec<PathBuf> = crate::walk::files(dir, &|_| false)?
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(suffix))
+        })
+        .collect();
     out.sort();
     Ok(out)
 }

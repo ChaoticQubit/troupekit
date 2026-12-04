@@ -3,8 +3,8 @@ use crate::row;
 use std::collections::BTreeMap;
 use troupekit::context::chunk::ChunkConfig;
 use troupekit::context::embed::HashingEmbedder;
-use troupekit::context::hybrid::{hybrid_search, HybridConfig};
-use troupekit::context::ingest::{ingest, Document, Origin, META_SOURCE};
+use troupekit::context::hybrid::{HybridConfig, hybrid_search};
+use troupekit::context::ingest::{Document, META_SOURCE, Origin, ingest};
 use troupekit::core::store::Filter;
 use troupekit::{SqliteStore, VectorSettings};
 

@@ -1,11 +1,11 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use troupekit::SqliteStore;
 use troupekit::agent::{Limits, PeriodLimit};
 use troupekit::context::embed::HashingEmbedder;
 use troupekit::core::store::UsageLedger;
 use troupekit::prelude::*;
-use troupekit::SqliteStore;
 
 const MODEL: &str = "anthropic/claude-haiku-5-5";
 const USER_CAP: u64 = 50_000;

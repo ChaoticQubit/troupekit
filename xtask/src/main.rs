@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 mod ci;
 mod site;
+mod walk;
 
 const USAGE: &str = "usage: cargo xtask <command> [args]
 website commands:
@@ -12,8 +13,8 @@ website commands:
   contrast [root]                   theme text colours pass WCAG AA
   pdf-front [root]                  cover and contents page for the PDF
   pdf-check [root]                  built PDF has cover, contents, bookmarks
-  seo <root> [--check]              sitemap.xml, robots.txt, canonical links
-  workflow-test [root]              docs.yml deploys only after a release
+  seo <root> [--check]              sitemap.xml, robots.txt, canonical links, agent skills
+  workflow-test [root]              docs.yml deploys only released docs
   versions [root]                   docs pin troupekit at major.minor";
 
 /// Dispatches one command. Input: the arguments after `cargo xtask`.

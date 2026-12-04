@@ -1,15 +1,15 @@
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use troupekit::SqliteStore;
 use troupekit::agent::EventSink;
 use troupekit::core::event::Event;
 use troupekit::core::ids::RunId;
 use troupekit::local::llama::{LlamaModel, LlamaSettings};
 use troupekit::local::{LocalChat, LocalChatSettings};
 use troupekit::trace::{CallbackSink, Trace};
-use troupekit::SqliteStore;
 use troupekit_kit::{Agent, BuiltAgent, Storage};
 
 const CONTEXT: usize = 1_024;

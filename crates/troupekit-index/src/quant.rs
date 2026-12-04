@@ -2,8 +2,7 @@ use crate::Quantization;
 
 const F16_MAX_FINITE: u16 = 0x7bff;
 
-/// Converts an f32 to IEEE 754 binary16 bits, round to nearest even.
-/// Input: any f32; callers pass finite values. Output: the f16 bits,
+/// Converts an f32 to IEEE 754 binary16 bits, round to nearest even,
 /// subnormals kept, values past 65504 and infinities clamped to 65504.
 pub(crate) fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
@@ -43,9 +42,8 @@ pub(crate) fn f32_to_f16(x: f32) -> u16 {
     sign | h as u16
 }
 
-/// Converts IEEE 754 binary16 bits to the f32 of the same value.
-/// Input: any f16 bits. Output: the exact f32; subnormals included,
-/// infinities and NaNs map to their f32 counterparts.
+/// Converts IEEE 754 binary16 bits to the f32 of the same value,
+/// subnormals, infinities and NaNs included.
 pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let negative = h & 0x8000 != 0;
     let exp = u32::from((h >> 10) & 0x1f);
@@ -61,9 +59,8 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
 
-/// Encodes one vector to symmetric i8 codes and returns its scale.
-/// Input: a finite vector and the code buffer to append to.
-/// Output: `scale = max_abs / 127`; a zero vector gets scale 0.0.
+/// Appends one vector's symmetric i8 codes to `codes` and returns its
+/// scale, `max_abs / 127`, or 0.0 for a zero vector.
 fn encode_i8(v: &[f32], codes: &mut Vec<i8>) -> f32 {
     let max_abs = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
     if max_abs == 0.0 {
@@ -71,7 +68,10 @@ fn encode_i8(v: &[f32], codes: &mut Vec<i8>) -> f32 {
         return 0.0;
     }
     let scale = f64::from(max_abs) / 127.0;
-    codes.extend(v.iter().map(|&x| (f64::from(x) / scale).round().clamp(-127.0, 127.0) as i8));
+    codes.extend(
+        v.iter()
+            .map(|&x| (f64::from(x) / scale).round().clamp(-127.0, 127.0) as i8),
+    );
     scale as f32
 }
 
@@ -90,7 +90,10 @@ impl Slots {
         match quant {
             Quantization::F32 => Slots::F32(Vec::new()),
             Quantization::F16 => Slots::F16(Vec::new()),
-            Quantization::I8 => Slots::I8 { codes: Vec::new(), scales: Vec::new() },
+            Quantization::I8 => Slots::I8 {
+                codes: Vec::new(),
+                scales: Vec::new(),
+            },
         }
     }
 
@@ -176,7 +179,11 @@ impl Slots {
                 let s = f64::from(scales[i]);
                 buf.clear();
                 let max = f64::from(f32::MAX);
-                buf.extend(codes[range].iter().map(|&c| (f64::from(c) * s).clamp(-max, max) as f32));
+                buf.extend(
+                    codes[range]
+                        .iter()
+                        .map(|&c| (f64::from(c) * s).clamp(-max, max) as f32),
+                );
                 buf
             }
         }
@@ -201,7 +208,11 @@ mod tests {
         ];
         for (x, bits) in table {
             assert_eq!(f32_to_f16(x), bits, "encode {x}");
-            assert_eq!(f16_to_f32(bits).to_bits(), x.to_bits(), "decode {bits:#06x}");
+            assert_eq!(
+                f16_to_f32(bits).to_bits(),
+                x.to_bits(),
+                "decode {bits:#06x}"
+            );
         }
         assert_eq!(f32_to_f16(65520.0), 0x7bff);
         assert_eq!(f32_to_f16(1.0e9), 0x7bff);
@@ -227,7 +238,10 @@ mod tests {
                 continue;
             }
             let back = f16_to_f32(f32_to_f16(x));
-            assert!((back - x).abs() <= x.abs() * 2f32.powi(-11), "{x} came back as {back}");
+            assert!(
+                (back - x).abs() <= x.abs() * 2f32.powi(-11),
+                "{x} came back as {back}"
+            );
         }
     }
 }

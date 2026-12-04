@@ -23,7 +23,6 @@ pub(crate) fn push_str(out: &mut String, text: &str) {
 }
 
 /// Appends `value` as a JSON number, or `null` when it is not finite.
-/// Input: the output buffer and value. Output: none.
 pub(crate) fn push_f64(out: &mut String, value: f64) {
     if value.is_finite() {
         let _ = write!(out, "{value}");
@@ -32,18 +31,17 @@ pub(crate) fn push_f64(out: &mut String, value: f64) {
     }
 }
 
-/// Appends `value` as a JSON number. Input: buffer and value. Output: none.
+/// Appends `value` as a JSON number.
 pub(crate) fn push_u64(out: &mut String, value: u64) {
     let _ = write!(out, "{value}");
 }
 
-/// Appends `value` as a JSON number. Input: buffer and value. Output: none.
+/// Appends `value` as a JSON number.
 pub(crate) fn push_i64(out: &mut String, value: i64) {
     let _ = write!(out, "{value}");
 }
 
 /// Appends `"key":` to `out`, with a leading comma unless `first`.
-/// Input: buffer, key and position flag. Output: none.
 pub(crate) fn push_key(out: &mut String, key: &str, first: bool) {
     if !first {
         out.push(',');

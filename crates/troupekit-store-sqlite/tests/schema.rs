@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 use troupekit_core::error::CoreError;
-use troupekit_store_sqlite::{SqliteStore, SCHEMA_VERSION};
+use troupekit_store_sqlite::{SCHEMA_VERSION, SqliteStore};
 
 fn pragma_i64(path: &Path, name: &str) -> i64 {
     let conn = Connection::open(path).unwrap();
@@ -131,14 +131,14 @@ fn v1_rows(path: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn v1_file_migrates_to_v2_and_keeps_rows() {
+async fn v1_file_migrates_to_v3_and_keeps_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.db");
     write_v1_file(&path);
     let before = v1_rows(&path);
     assert_eq!(before.len(), 6);
     drop(SqliteStore::open(&path).await.unwrap());
-    assert_eq!(pragma_i64(&path, "user_version"), 2);
+    assert_eq!(pragma_i64(&path, "user_version"), 3);
     assert_eq!(v1_rows(&path), before);
     let tables = table_names(&path);
     for table in [
@@ -148,12 +148,69 @@ async fn v1_file_migrates_to_v2_and_keeps_rows() {
         "chunk_fts",
         "index_page",
         "ingest_source",
+        "usage_op",
     ] {
         assert!(
             tables.iter().any(|t| t == table),
             "{table} missing: {tables:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_version_3_file_gets_usage_op_and_stays_version_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE IF EXISTS usage_op")
+        .unwrap();
+    assert!(!table_names(&path).iter().any(|t| t == "usage_op"));
+    drop(SqliteStore::open(&path).await.unwrap());
+    assert!(table_names(&path).iter().any(|t| t == "usage_op"));
+    assert_eq!(pragma_i64(&path, "user_version"), 3);
+    let index: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'usage_op_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1);
+}
+
+#[tokio::test]
+async fn a_newer_file_is_refused_before_usage_op_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer-op.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS usage_op").unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+    }
+    assert!(SqliteStore::open(&path).await.is_err());
+    assert!(!table_names(&path).iter().any(|t| t == "usage_op"));
+    assert_eq!(pragma_i64(&path, "user_version"), 9);
+}
+
+#[tokio::test]
+async fn a_current_file_opens_while_another_connection_holds_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    drop(SqliteStore::open(&path).await.unwrap());
+    let holder = Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let opened = SqliteStore::builder(&path).busy_timeout_ms(50).open().await;
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        opened.is_ok(),
+        "open waited on the write lock: {:?}",
+        opened.err()
+    );
+    assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
 }
 
 #[tokio::test]
@@ -219,7 +276,7 @@ async fn file_reopens_at_the_same_version() {
     let tables = table_names(&path);
     drop(SqliteStore::open(&path).await.unwrap());
     assert_eq!(pragma_i64(&path, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     assert_eq!(table_names(&path), tables);
     assert_eq!(
         tables,
@@ -239,6 +296,9 @@ async fn file_reopens_at_the_same_version() {
             "lease_token",
             "memory_entry",
             "sqlite_sequence",
+            "usage_hold",
+            "usage_hold_key",
+            "usage_op",
             "usage_total",
             "vector_index"
         ]

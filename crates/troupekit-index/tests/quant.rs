@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use troupekit_index::{new_index, IndexKind, Quantization, VectorIndex};
+use troupekit_index::{IndexKind, Quantization, VectorIndex, new_index};
 
-use crate::contract::{cosine, Rng};
+use crate::contract::{Rng, cosine};
 
 fn index(dims: usize, quant: Quantization) -> Box<dyn VectorIndex> {
     new_index(&IndexKind::BruteForce, dims, quant).expect("brute force index")
@@ -25,7 +25,12 @@ fn i8_cosine_error_is_bounded() {
     }
     for _ in 0..5 {
         let q = unit(&mut rng, 384);
-        let got: HashMap<u64, f32> = q8.search(&q, 1_000, None).unwrap().into_iter().map(|n| (n.id, n.score)).collect();
+        let got: HashMap<u64, f32> = q8
+            .search(&q, 1_000, None)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.id, n.score))
+            .collect();
         assert_eq!(got.len(), 1_000);
         for (i, v) in items.iter().enumerate() {
             let err = (got[&(i as u64)] - cosine(&q, v)).abs();
@@ -43,13 +48,22 @@ fn i8_zero_vector_stays_zero() {
     assert_eq!(got[1].id, 1);
     assert_eq!(got[1].score, 0.0);
     q8.insert(2, &[0.0; 4]).unwrap();
-    assert!(q8.search(&[1.0, 2.0, 3.0, 4.0], 2, None).unwrap().iter().all(|n| n.score == 0.0));
+    assert!(
+        q8.search(&[1.0, 2.0, 3.0, 4.0], 2, None)
+            .unwrap()
+            .iter()
+            .all(|n| n.score == 0.0)
+    );
 }
 
 #[test]
 fn heap_bytes_per_quantization() {
     let dims = 96;
-    for (quant, per) in [(Quantization::F32, 4 * dims), (Quantization::F16, 2 * dims), (Quantization::I8, dims + 4)] {
+    for (quant, per) in [
+        (Quantization::F32, 4 * dims),
+        (Quantization::F16, 2 * dims),
+        (Quantization::I8, dims + 4),
+    ] {
         let mut rng = Rng::new(3);
         let mut idx = index(dims, quant);
         assert_eq!(idx.heap_bytes(), 0);
@@ -91,8 +105,18 @@ fn brute_force_contract_holds_for_f16_and_i8() {
         let queries = 200;
         for _ in 0..queries {
             let query = rng.vector(64);
-            let want: HashSet<u64> = exact.search(&query, 10, None).unwrap().into_iter().map(|n| n.id).collect();
-            found += q.search(&query, 10, None).unwrap().iter().filter(|n| want.contains(&n.id)).count();
+            let want: HashSet<u64> = exact
+                .search(&query, 10, None)
+                .unwrap()
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            found += q
+                .search(&query, 10, None)
+                .unwrap()
+                .iter()
+                .filter(|n| want.contains(&n.id))
+                .count();
         }
         let recall = found as f64 / (queries * 10) as f64;
         assert!(recall >= 0.99, "{quant:?} recall@10 {recall}");

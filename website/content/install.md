@@ -9,7 +9,7 @@ This page adds troupekit to your own Rust project and helps you pick the Cargo f
 
 ## Requirements
 
-You need Rust 1.89 or newer, the `rust-version` of `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `troupekit-cli` and the binding crates; the other engine crates need 1.85. Troupekit is async, so you also need a tokio runtime; the examples use `#[tokio::main]`.
+You need Rust 1.89 or newer for every crate. Troupekit is async, so you also need a tokio runtime; the examples use `#[tokio::main]`.
 
 The default build needs a C compiler: the `sqlite` feature compiles the bundled SQLite from C, and the TLS stack behind `reqwest` builds `aws-lc-sys` from C too. The `llama` feature adds a C++ compiler and `cmake` 3.14 or newer.
 

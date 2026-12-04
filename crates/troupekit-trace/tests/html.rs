@@ -1,5 +1,5 @@
 use std::io::Cursor;
-use troupekit_trace::view::{read_jsonl, render_html, SpanTree, ViewLimits};
+use troupekit_trace::view::{SpanTree, ViewLimits, read_jsonl, render_html};
 
 const SAMPLE: &str = include_str!("data/sample.jsonl");
 const HOSTILE: &str = "</script><img src=x onerror=alert(1)>";
@@ -103,8 +103,14 @@ fn html_uses_text_content_only() {
 #[test]
 fn html_lays_out_events_as_points() {
     let page = render_html(&tree_with_hostile());
-    assert!(page.contains("function endOf(node) {"), "one interval rule for bars and rows");
-    assert!(page.contains("if (node.k === \"e\") { return node.s + 1; }"), "events end at their start");
+    assert!(
+        page.contains("function endOf(node) {"),
+        "one interval rule for bars and rows"
+    );
+    assert!(
+        page.contains("if (node.k === \"e\") { return node.s + 1; }"),
+        "events end at their start"
+    );
     assert!(
         page.contains("\"min(\" + left + \"%, calc(100% - 3px))\""),
         "an event at the trace end stays inside the track"

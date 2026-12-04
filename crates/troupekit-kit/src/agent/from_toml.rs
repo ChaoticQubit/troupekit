@@ -21,21 +21,40 @@ pub(crate) enum PersonaSource {
 }
 
 impl Agent {
-    /// Starts a builder from persona TOML `text`, parsed at `build`.
+    /// Starts a builder from persona TOML `text`, parsed at
+    /// [`build`](Self::build).
+    ///
     /// Builder settings shared with the persona (model, instructions,
     /// display name, role, goal, evals, turn and token caps) beat the TOML.
-    /// Tools the TOML names must be added with `.tool(..)`.
+    /// Tools the TOML names must be added with [`tool`](Self::tool).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use troupekit_kit::Agent;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let persona = std::fs::read_to_string("personas/researcher.toml")?;
+    /// let agent = Agent::from_toml(persona).build().await?;
+    /// println!("{}", agent.run("Summarise the open issues.").await?);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn from_toml(text: impl Into<String>) -> Agent {
         let mut agent = Agent::new(TOML_NAME);
         agent.persona_source = Some(PersonaSource::Text(text.into()));
         agent
     }
 
-    /// Starts a builder from the persona file at `path`, read at `build`.
-    /// The path must have no `..`, end in `.toml` and name a regular
-    /// UTF-8 file of at most `MAX_PERSONA_BYTES`. An `instructions_file`
-    /// is read from the persona's own directory, no symlinks, no escape.
-    /// Otherwise as `from_toml`, where `instructions_file` is refused.
+    /// Starts a builder from the persona file at `path`, read at
+    /// [`build`](Self::build).
+    ///
+    /// The path must have no `..`, end in `.toml` and name a regular UTF-8
+    /// file of at most [`MAX_PERSONA_BYTES`]. An `instructions_file` is read
+    /// from the persona's own directory, no symlinks, no escape. Otherwise
+    /// as [`from_toml`](Self::from_toml), where `instructions_file` is
+    /// refused.
     pub fn from_toml_file(path: impl AsRef<Path>) -> Agent {
         let mut agent = Agent::new(TOML_NAME);
         agent.persona_source = Some(PersonaSource::File(path.as_ref().to_path_buf()));

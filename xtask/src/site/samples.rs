@@ -284,12 +284,14 @@ mod tests {
         assert!(!found("rust", "fn a() {\nx\n", &files).unwrap());
         let g = dir.path().join("b.rs");
         fs::write(&g, "println!(\"usage: run \\\"x\\\"\\nnext line\");\n").unwrap();
-        assert!(found(
-            "text",
-            "usage: run \"x\"\nnext line\n",
-            std::slice::from_ref(&g)
-        )
-        .unwrap());
+        assert!(
+            found(
+                "text",
+                "usage: run \"x\"\nnext line\n",
+                std::slice::from_ref(&g)
+            )
+            .unwrap()
+        );
         assert!(!found("rust", "usage: run \"x\"\nnext line\n", &[g]).unwrap());
     }
 
@@ -366,7 +368,9 @@ mod tests {
         )
         .unwrap();
         let toml = |starts: &str, extra: &str| {
-            format!("[[block]]\npage = \"p.md\"\nn = 1\nstarts = \"{starts}\"\nfiles = [\"src.rs\"]\n{extra}")
+            format!(
+                "[[block]]\npage = \"p.md\"\nn = 1\nstarts = \"{starts}\"\nfiles = [\"src.rs\"]\n{extra}"
+            )
         };
         let run = |samples: String| {
             fs::write(root.join("website/tools/samples.toml"), samples).unwrap();

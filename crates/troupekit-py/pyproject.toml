@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.9.4,<2"]
+requires = ["maturin>=1.16.0,<2"]
 build-backend = "maturin"
 
 [project]
@@ -8,6 +8,11 @@ description = "Build and run troupekit agents from Python."
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://troupekit.org"
+Documentation = "https://troupekit.org/"
+Repository = "https://github.com/ChaoticQubit/troupekit"
 
 [tool.maturin]
 python-source = "python"
