@@ -1,4 +1,4 @@
-use crate::harness::{nonce, Mode, Online, Spend, ANTHROPIC, GEMINI, OPENAI};
+use crate::harness::{ANTHROPIC, GEMINI, Mode, OPENAI, Online, Spend, nonce};
 use crate::row;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -243,9 +243,11 @@ async fn evals_pass_and_fail_a_run() {
         .await
         .expect("min_items(items, 3) passes on three colors");
     charge(&row, &outcome);
-    assert!(outcome.output()["items"]
-        .as_array()
-        .is_some_and(|a| a.len() >= 3));
+    assert!(
+        outcome.output()["items"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 3)
+    );
     let strict: troupekit::agent::EvalFn = Arc::new(|_out, _args| Err("never good enough".into()));
     let failed = spend
         .cap(

@@ -205,8 +205,17 @@ async fn dims_mismatch_on_reopen_is_refused() {
     drop(vectors);
     drop(store);
     let store = SqliteStore::open(&t.path).await.unwrap();
-    let err = store.vectors("docs", VectorSettings::new(16)).await.unwrap_err();
-    assert_eq!(err, CoreError::DimensionMismatch { expected: DIMS, actual: 16 });
+    let err = store
+        .vectors("docs", VectorSettings::new(16))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        CoreError::DimensionMismatch {
+            expected: DIMS,
+            actual: 16
+        }
+    );
     let vectors = docs(&store).await;
     assert_eq!(vectors.len().await.unwrap(), 0);
     assert!(vectors.is_empty().await.unwrap());
@@ -321,12 +330,21 @@ async fn killed_mid_upsert_leaves_a_consistent_index() {
         )
         .unwrap();
     let committed = count(&t.path, "SELECT COUNT(*) FROM chunk");
-    let generation = count(&t.path, "SELECT generation FROM vector_index WHERE name = 'docs'");
+    let generation = count(
+        &t.path,
+        "SELECT generation FROM vector_index WHERE name = 'docs'",
+    );
     control.busy_timeout(Duration::ZERO).unwrap();
     let mut held_since: Option<Instant> = None;
     while held_since.is_none_or(|since| since.elapsed() < Duration::from_secs(1)) {
-        assert!(start.elapsed() < 2 * DEADLINE, "child never stalled inside a batch");
-        assert!(matches!(worker.0.try_wait(), Ok(None)), "child exited early");
+        assert!(
+            start.elapsed() < 2 * DEADLINE,
+            "child never stalled inside a batch"
+        );
+        assert!(
+            matches!(worker.0.try_wait(), Ok(None)),
+            "child exited early"
+        );
         match control.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
             Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
                 held_since.get_or_insert_with(Instant::now);
@@ -342,8 +360,18 @@ async fn killed_mid_upsert_leaves_a_consistent_index() {
     control.busy_timeout(DEADLINE).unwrap();
     control.execute_batch("DROP TRIGGER stall").unwrap();
     drop(control);
-    assert_eq!(count(&t.path, "SELECT COUNT(*) FROM chunk"), committed, "the interrupted batch did not persist");
-    assert_eq!(count(&t.path, "SELECT generation FROM vector_index WHERE name = 'docs'"), generation);
+    assert_eq!(
+        count(&t.path, "SELECT COUNT(*) FROM chunk"),
+        committed,
+        "the interrupted batch did not persist"
+    );
+    assert_eq!(
+        count(
+            &t.path,
+            "SELECT generation FROM vector_index WHERE name = 'docs'"
+        ),
+        generation
+    );
     let store = SqliteStore::open(&t.path).await.unwrap();
     let vectors = docs(&store).await;
     let chunks = count(&t.path, "SELECT COUNT(*) FROM chunk");
@@ -801,11 +829,13 @@ async fn deleted_chunk_leaves_no_bytes_in_the_file() {
                 .replace_source("docs", "a.md", kept, "h2")
                 .await
                 .unwrap();
-            assert!(vectors
-                .search_text(MARKER, 1, &filter(&[]))
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                vectors
+                    .search_text(MARKER, 1, &filter(&[]))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
         let conn = rusqlite::Connection::open(&t.path).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -912,7 +942,13 @@ async fn failed_source_is_retried_and_cleared_by_replace() {
             .as_deref(),
         Some("h2")
     );
-    assert_eq!(count(&t.path, "SELECT COUNT(*) FROM ingest_source WHERE source = 'a.md' AND status = 'done' AND error IS NULL"), 1);
+    assert_eq!(
+        count(
+            &t.path,
+            "SELECT COUNT(*) FROM ingest_source WHERE source = 'a.md' AND status = 'done' AND error IS NULL"
+        ),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1030,11 +1066,12 @@ async fn other_connection_sees_new_records() {
     let second = SqliteStore::open(&t.path).await.unwrap();
     let mine = docs(&first).await;
     let theirs = docs(&second).await;
-    assert!(mine
-        .search(&[1.0; DIMS], 5, &filter(&[]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        mine.search(&[1.0; DIMS], 5, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     theirs
         .upsert(vec![rec("new", vec![1.0; DIMS], "t", &[])])
         .await
@@ -1264,12 +1301,39 @@ async fn keyword_search_ranks_by_bm25() {
             hit.score
         );
     }
-    assert!(ids(&vectors.search_text("resume", 10, &filter(&[])).await.unwrap()).contains(&"résumé"));
-    let decomposed = vectors.search_text("Re\u{301}sume\u{301}", 10, &filter(&[])).await.unwrap();
+    assert!(
+        ids(&vectors
+            .search_text("resume", 10, &filter(&[]))
+            .await
+            .unwrap())
+        .contains(&"résumé")
+    );
+    let decomposed = vectors
+        .search_text("Re\u{301}sume\u{301}", 10, &filter(&[]))
+        .await
+        .unwrap();
     assert_eq!(ids(&decomposed), ["résumé"]);
-    assert_eq!(ids(&vectors.search_text("refund", 1, &filter(&[])).await.unwrap()), ["twice"]);
-    assert!(vectors.search_text("refund", 0, &filter(&[])).await.unwrap().is_empty());
-    assert!(vectors.search_text("absent", 10, &filter(&[])).await.unwrap().is_empty());
+    assert_eq!(
+        ids(&vectors
+            .search_text("refund", 1, &filter(&[]))
+            .await
+            .unwrap()),
+        ["twice"]
+    );
+    assert!(
+        vectors
+            .search_text("refund", 0, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        vectors
+            .search_text("absent", 10, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1361,11 +1425,13 @@ async fn keyword_filter_respects_scope() {
         .await
         .unwrap();
     assert_eq!(ids(&both), ["b2"]);
-    assert!(vectors
-        .search_text("refund", 10, &filter(&[("scope", "x' OR '1'='1")]))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        vectors
+            .search_text("refund", 10, &filter(&[("scope", "x' OR '1'='1")]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1398,10 +1464,12 @@ async fn query_term_and_length_caps() {
         vectors.search_text(&"x".repeat(21), 10, &filter(&[])).await,
         "max_query_chars",
     );
-    assert!(vectors
-        .search_text(&"é".repeat(20), 10, &filter(&[]))
-        .await
-        .is_ok());
+    assert!(
+        vectors
+            .search_text(&"é".repeat(20), 10, &filter(&[]))
+            .await
+            .is_ok()
+    );
     store_error(
         vectors.search_text("one", 1_001, &filter(&[])).await,
         "k must be",
@@ -1424,11 +1492,23 @@ async fn query_term_and_length_caps() {
 async fn failed_first_open_leaves_no_cache_entry() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();
-    let broken = VectorSettings::new(DIMS).with_kind(IndexKind::Hnsw(HnswParams::default().with_m(0)));
+    let broken =
+        VectorSettings::new(DIMS).with_kind(IndexKind::Hnsw(HnswParams::default().with_m(0)));
     assert!(store.vectors("fresh", broken).await.is_err());
-    assert_eq!(count(&t.path, "SELECT COUNT(*) FROM vector_index WHERE name = 'fresh'"), 0);
-    let wide = store.vectors("fresh", VectorSettings::new(2 * DIMS)).await.unwrap();
-    wide.upsert(vec![rec("a", vec![0.5; 2 * DIMS], "text", &[])]).await.unwrap();
+    assert_eq!(
+        count(
+            &t.path,
+            "SELECT COUNT(*) FROM vector_index WHERE name = 'fresh'"
+        ),
+        0
+    );
+    let wide = store
+        .vectors("fresh", VectorSettings::new(2 * DIMS))
+        .await
+        .unwrap();
+    wide.upsert(vec![rec("a", vec![0.5; 2 * DIMS], "text", &[])])
+        .await
+        .unwrap();
     assert_eq!(wide.len().await.unwrap(), 1);
 }
 
@@ -1436,12 +1516,17 @@ async fn failed_first_open_leaves_no_cache_entry() {
 async fn failed_reconfigure_keeps_the_previous_settings() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();
-    let old = store.vectors("docs", VectorSettings::new(DIMS).with_max_text_bytes(8)).await.unwrap();
+    let old = store
+        .vectors("docs", VectorSettings::new(DIMS).with_max_text_bytes(8))
+        .await
+        .unwrap();
     let lowered = VectorSettings::new(DIMS)
         .with_max_text_bytes(4)
         .with_kind(IndexKind::Hnsw(HnswParams::default().with_m(0)));
     assert!(store.vectors("docs", lowered).await.is_err());
-    old.upsert(vec![rec("six", vec![0.5; DIMS], "sixsix", &[])]).await.unwrap();
+    old.upsert(vec![rec("six", vec![0.5; DIMS], "sixsix", &[])])
+        .await
+        .unwrap();
     assert_eq!(old.len().await.unwrap(), 1);
 }
 
@@ -1450,13 +1535,30 @@ async fn invalid_query_is_refused_before_an_empty_filter_result() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();
     let vectors = docs(&store).await;
-    vectors.upsert(vec![rec("a", vec![0.5; DIMS], "text", &[("scope", "here")])]).await.unwrap();
+    vectors
+        .upsert(vec![rec(
+            "a",
+            vec![0.5; DIMS],
+            "text",
+            &[("scope", "here")],
+        )])
+        .await
+        .unwrap();
     let missing = filter(&[("scope", "missing")]);
     let mut nan = vec![0.5; DIMS];
     nan[0] = f32::NAN;
     store_error(vectors.search(&nan, 1, &missing).await, "finite");
-    store_error(vectors.search(&[0.5; DIMS], 1_001, &missing).await, "k must be");
-    assert!(vectors.search(&[0.5; DIMS], 1, &missing).await.unwrap().is_empty());
+    store_error(
+        vectors.search(&[0.5; DIMS], 1_001, &missing).await,
+        "k must be",
+    );
+    assert!(
+        vectors
+            .search(&[0.5; DIMS], 1, &missing)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1464,20 +1566,44 @@ async fn secure_delete_off_cannot_lower_a_file_that_has_it_on() {
     let t = temp();
     let on = SqliteStore::open(&t.path).await.unwrap();
     on.vectors("docs", VectorSettings::new(DIMS)).await.unwrap();
-    let off = SqliteStore::builder(&t.path).secure_delete(false).open().await.unwrap();
-    let err = off.vectors("docs", VectorSettings::new(DIMS)).await.unwrap_err();
-    assert!(matches!(&err, CoreError::Store(m) if m.contains("secure-delete")), "{err:?}");
+    let off = SqliteStore::builder(&t.path)
+        .secure_delete(false)
+        .open()
+        .await
+        .unwrap();
+    let err = off
+        .vectors("docs", VectorSettings::new(DIMS))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Store(m) if m.contains("secure-delete")),
+        "{err:?}"
+    );
     on.vectors("docs", VectorSettings::new(DIMS)).await.unwrap();
 }
 
 #[tokio::test]
 async fn secure_delete_on_may_raise_a_file_opened_with_it_off() {
     let t = temp();
-    let off = SqliteStore::builder(&t.path).secure_delete(false).open().await.unwrap();
-    off.vectors("docs", VectorSettings::new(DIMS)).await.unwrap();
-    off.vectors("docs", VectorSettings::new(DIMS)).await.unwrap();
+    let off = SqliteStore::builder(&t.path)
+        .secure_delete(false)
+        .open()
+        .await
+        .unwrap();
+    off.vectors("docs", VectorSettings::new(DIMS))
+        .await
+        .unwrap();
+    off.vectors("docs", VectorSettings::new(DIMS))
+        .await
+        .unwrap();
     let on = SqliteStore::open(&t.path).await.unwrap();
     on.vectors("docs", VectorSettings::new(DIMS)).await.unwrap();
-    let err = off.vectors("docs", VectorSettings::new(DIMS)).await.unwrap_err();
-    assert!(matches!(&err, CoreError::Store(m) if m.contains("secure-delete")), "{err:?}");
+    let err = off
+        .vectors("docs", VectorSettings::new(DIMS))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Store(m) if m.contains("secure-delete")),
+        "{err:?}"
+    );
 }

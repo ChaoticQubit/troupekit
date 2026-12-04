@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_local::{
     ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, Grammar, LocalError, LocalInfo,
     LocalMetrics, LocalModel,

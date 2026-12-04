@@ -16,7 +16,7 @@ final class StubProtocol: URLProtocol {
     }
 
     private static let lock = NSLock()
-    private static var table: [String: Reply] = [:]
+    nonisolated(unsafe) private static var table: [String: Reply] = [:]
 
     static func set(_ url: String, _ reply: Reply) {
         lock.lock()

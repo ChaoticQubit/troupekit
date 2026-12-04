@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use troupekit_local::llama::{system_info, LlamaModel, LlamaSettings};
+use troupekit_local::llama::{LlamaModel, LlamaSettings, system_info};
 use troupekit_local::{Flow, GenParams, LocalMetrics, LocalModel};
 
 const USAGE: &str =
@@ -64,7 +64,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             _ => {
                 return Err(format!(
                     "unknown flag or value out of range: {flag} {value}"
-                ))
+                ));
             }
         }
     }

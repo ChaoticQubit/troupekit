@@ -1,10 +1,10 @@
-use std::future::{ready, Future};
+use std::future::{Future, ready};
 use std::hint::black_box;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
-use troupekit_trace::{trace, trace_span, MemorySink, Trace, TraceSet, Tracer};
+use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer, trace, trace_span};
 
 const CALLS: u64 = 10_000_000;
 const RUNS: usize = 3;

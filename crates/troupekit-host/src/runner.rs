@@ -10,14 +10,30 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::CheckpointStore;
 use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, Stop};
-use troupekit_trace::{trace_span, Trace, TraceSink, Tracer};
+use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
 
-/// What `process` did with one lease. `Stepped`: the run moved and was
-/// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
-/// another worker advanced the run first; the job was left alone.
+/// The longest wait before a failed or waiting run that still owes a
+/// cost is picked up again to record it, in milliseconds.
+const MAX_OWED_RETRY_MS: i64 = 300_000;
+
+/// Returns the wait in milliseconds before the next try to record what a
+/// failed or waiting run owes, after `tries` failed tries in a row:
+/// `STORE_RETRY_MS` doubled per try, at most `MAX_OWED_RETRY_MS`.
+fn owed_retry_ms(tries: u32) -> i64 {
+    let wait = STORE_RETRY_MS.saturating_mul(1i64 << tries.min(20));
+    let wait = wait.min(MAX_OWED_RETRY_MS);
+    assert!((STORE_RETRY_MS..=MAX_OWED_RETRY_MS).contains(&wait));
+    wait
+}
+
+/// What [`Runner::process`] did with one lease.
+///
+/// `Stepped`: the run moved and was saved. `Unchanged`: it was waiting or
+/// final, nothing saved. `Lost`: another worker advanced the run first; the
+/// job was left alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Processed {
     Stepped(GraphOutcome),
@@ -25,9 +41,11 @@ pub enum Processed {
     Lost,
 }
 
-/// Limits for one `tick`: at most `max_jobs` processed, and no new claim
-/// once `budget_ms` has passed. The defaults (16 jobs, 250 s) fit a
-/// serverless request capped at 300 s.
+/// Limits for one [`Runner::tick`].
+///
+/// At most `max_jobs` are processed, and no new claim starts once
+/// `budget_ms` has passed. The defaults (16 jobs, 250 s) fit a serverless
+/// request capped at 300 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickOptions {
     pub max_jobs: usize,
@@ -43,9 +61,10 @@ impl Default for TickOptions {
     }
 }
 
-/// What one `tick` did: jobs processed, how many of them were lost to
-/// another worker, and the error text of each that failed.
-/// A quiet tick processes nothing.
+/// What one [`Runner::tick`] did.
+///
+/// Holds the jobs processed, how many of them were lost to another worker,
+/// and the error text of each that failed. A quiet tick processes nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub processed: usize,
@@ -53,9 +72,10 @@ pub struct TickReport {
     pub errors: Vec<String>,
 }
 
-/// Worker mode settings: the options of every tick and how long to sleep
-/// when a tick found nothing to do or its claim failed.
-/// The default sleeps one second.
+/// Worker mode settings for [`Runner::work`].
+///
+/// Holds the options of every tick and how long to sleep when a tick found
+/// nothing to do or its claim failed. The default sleeps one second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkOptions {
     pub tick: TickOptions,
@@ -71,9 +91,11 @@ impl Default for WorkOptions {
     }
 }
 
-/// Runs graph runs from a job queue: claims due jobs, loads each run's
-/// latest checkpoint, steps it once, saves it and reschedules, completes
-/// or fails the job. Time comes from the io's clock.
+/// Runs graph runs from a job queue.
+///
+/// Claims due jobs, loads each run's latest checkpoint, steps it once,
+/// saves it and reschedules, completes or fails the job. Time comes from
+/// the io's clock.
 pub struct Runner {
     queue: Arc<dyn JobQueue>,
     checkpoints: Arc<dyn CheckpointStore>,
@@ -85,8 +107,9 @@ pub struct Runner {
 
 impl Runner {
     /// Builds a runner over `queue`, `checkpoints` and `io` with a 300 s
-    /// lease. Several runners may share the same three.
-    /// Returns the runner.
+    /// lease.
+    ///
+    /// Several runners may share the same three.
     pub fn new(
         queue: Arc<dyn JobQueue>,
         checkpoints: Arc<dyn CheckpointStore>,
@@ -104,15 +127,16 @@ impl Runner {
 
     /// Sends the trace of every run with a trace spec (set in code or by
     /// the workflow's `trace` keys) to `sink` instead of its JSONL file.
-    /// Returns the runner.
     pub fn with_trace_sink(mut self, sink: Arc<dyn TraceSink>) -> Self {
         self.trace_sink = Some(sink);
         self
     }
 
-    /// Lets runs keep content in the trace sink when their spec also asks
-    /// for it; off by default, so a workflow file cannot turn content on
-    /// for the host's sink. Input: the flag. Returns the runner.
+    /// Lets runs keep content in the trace sink when `content` is true and
+    /// their spec also asks for it.
+    ///
+    /// Off by default, so a workflow file cannot turn content on for the
+    /// host's sink.
     pub fn with_trace_content(mut self, content: bool) -> Self {
         self.trace_content = content;
         self
@@ -136,9 +160,12 @@ impl Runner {
         }
     }
 
-    /// Sets the lease length to `lease_ms`, which must be positive and
-    /// longer than one step takes.
-    /// Returns the runner.
+    /// Sets the lease length to `lease_ms`, which must be longer than one
+    /// step takes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `lease_ms` is not positive.
     pub fn with_lease_ms(mut self, lease_ms: i64) -> Self {
         assert!(lease_ms > 0, "a lease lasts some time");
         self.lease_ms = lease_ms;
@@ -150,8 +177,15 @@ impl Runner {
     }
 
     /// Saves `run` as step 0 when it has no checkpoint yet and enqueues
-    /// its job now. Returns the store or queue error.
+    /// its job now.
+    ///
     /// Call it once after `GraphRun::new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Store`] when the checkpoint store or the queue
+    /// fails, including a [`CoreError::Conflict`] when another worker saved
+    /// step 0 first.
     pub async fn enqueue(&self, run: &GraphRun) -> Result<(), HostError> {
         if self.checkpoints.latest(run.run_id()).await?.is_none() {
             self.checkpoints.save(run.checkpoint()).await?;
@@ -160,10 +194,23 @@ impl Runner {
         Ok(())
     }
 
-    /// Processes one claimed `lease`: load, step (timed as active work, or
-    /// stopped instead once over its time limit), save when it moved, then
-    /// queue the outcome. A save conflict returns `Lost`; store errors
-    /// reschedule the job after one second and return the error.
+    /// Processes one claimed `lease`.
+    ///
+    /// Loads the run, steps it (timed as active work, or stopped instead
+    /// once over its time limit), saves it when it moved, then queues the
+    /// outcome. A save or queue conflict returns [`Processed::Lost`]. A
+    /// failed or waiting run that still owes a cost is rescheduled to record
+    /// it, with a wait that doubles per failed try up to five minutes.
+    ///
+    /// # Errors
+    ///
+    /// - [`HostError::NoCheckpoint`] when the run has no checkpoint; the job
+    ///   is failed.
+    /// - [`HostError::Graph`] when the checkpoint does not restore; the job
+    ///   is failed.
+    /// - [`HostError::Store`] when loading or saving the checkpoint fails,
+    ///   after the job is rescheduled one second later, or when the queue
+    ///   fails.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
@@ -194,7 +241,9 @@ impl Runner {
         };
         let before = run.steps();
         let outcome = if run.over_time() {
-            let limit_ms = run.time_limit_ms().expect("only a limited run is over time");
+            let limit_ms = run
+                .time_limit_ms()
+                .expect("only a limited run is over time");
             let _finished = run.stop(Stop::TimeLimit { limit_ms });
             self.step(&mut run).await
         } else {
@@ -214,6 +263,10 @@ impl Runner {
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
+            GraphOutcome::Failed(_) | GraphOutcome::Waiting(_) if run.owes() => {
+                let wait = owed_retry_ms(run.owed_tries());
+                self.queue.reschedule(lease, self.now() + wait).await
+            }
             GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => self.queue.complete(lease).await,
             GraphOutcome::Failed(error) => self.queue.fail(lease, error).await,
         };
@@ -237,9 +290,15 @@ impl Runner {
         e.into()
     }
 
-    /// Step mode: claims due jobs and processes each batch concurrently,
-    /// until nothing is due, `max_jobs` were processed or `budget_ms` has
-    /// passed (checked before each claim). Returns the report or the claim error.
+    /// Step mode: claims due jobs and processes each batch concurrently.
+    ///
+    /// Stops when nothing is due, `max_jobs` were processed or `budget_ms`
+    /// has passed (checked before each claim). A job that fails to process
+    /// adds its error text to the report instead of failing the tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Store`] when a claim fails.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         let start = self.now();
         let mut report = TickReport::default();
@@ -265,8 +324,10 @@ impl Runner {
     }
 
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
-    /// processed nothing or failed to claim. Returns once `shutdown` is
-    /// true (or its sender is gone), after the tick in progress.
+    /// processed nothing or failed to claim.
+    ///
+    /// Returns once `shutdown` is true (or its sender is gone), after the
+    /// tick in progress.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         while !*shutdown.borrow() {
             let idle = self
@@ -288,8 +349,16 @@ impl Runner {
     }
 
     /// Answers human node `node` of `run_id` with `answer`, saves the run
-    /// under the next-step rule and enqueues it now. Returns `Resume` when
-    /// the answer does not fit, or `Conflict` when the run moved meanwhile.
+    /// under the next-step rule and enqueues it now.
+    ///
+    /// # Errors
+    ///
+    /// - [`HostError::NoCheckpoint`] when the run has no checkpoint.
+    /// - [`HostError::Graph`] when the checkpoint does not restore, or with
+    ///   `GraphError::Resume` when no branch waits at `node` or the answer
+    ///   does not fit.
+    /// - [`HostError::Store`] when the store or queue fails, with
+    ///   [`CoreError::Conflict`] when the run moved meanwhile.
     pub async fn resume(&self, run_id: RunId, node: &str, answer: Value) -> Result<(), HostError> {
         let mut run = self.load(run_id).await?;
         run.resume(node, answer)?;
@@ -298,7 +367,14 @@ impl Runner {
 
     /// Replaces the limits of `run_id` with `limits`, resumes its budget
     /// pauses, saves it under the next-step rule and enqueues it now.
-    /// Returns the graph, store or queue error.
+    ///
+    /// # Errors
+    ///
+    /// - [`HostError::NoCheckpoint`] when the run has no checkpoint.
+    /// - [`HostError::Graph`] when the checkpoint does not restore, or with
+    ///   `GraphError::Resume` when the run is finished.
+    /// - [`HostError::Store`] when the store or queue fails, with
+    ///   [`CoreError::Conflict`] when the run moved meanwhile.
     pub async fn raise_budget(&self, run_id: RunId, limits: Limits) -> Result<(), HostError> {
         let mut run = self.load(run_id).await?;
         run.raise_budget(limits)?;

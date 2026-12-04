@@ -1,6 +1,6 @@
-use crate::support::{lock, Collect};
+use crate::support::{Collect, lock};
 use std::sync::atomic::{AtomicU32, Ordering};
-use troupekit_trace::{enabled, live_categories, trace, Trace, TraceSet, Tracer};
+use troupekit_trace::{Trace, TraceSet, Tracer, enabled, live_categories, trace};
 
 fn bump(calls: &AtomicU32) -> u32 {
     calls.fetch_add(1, Ordering::SeqCst)

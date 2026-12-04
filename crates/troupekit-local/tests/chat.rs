@@ -6,12 +6,12 @@ use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_local::{
-    output_grammar, tool_grammar, ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation,
-    Grammar, LocalChat, LocalChatSettings, LocalError, LocalInfo, LocalMetrics, LocalModel,
-    ToolMode,
+    ChatMessage, ChatRole, Flow, GenParams, GenStop, Generation, Grammar, LocalChat,
+    LocalChatSettings, LocalError, LocalInfo, LocalMetrics, LocalModel, ToolMode, output_grammar,
+    tool_grammar,
 };
-use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 use troupekit_providers::Model;
+use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 
 /// A scripted model double: one token per byte of the prompt text, a
 /// fixed reply streamed in 3-byte pieces ending with a set stop, and a
@@ -291,9 +291,11 @@ async fn tools_add_the_tool_prompt_and_parse_a_call() {
     let mut req = CompletionRequest::user("weather?", 64);
     req.tools = vec![weather()];
     let (resp, deltas) = both(&chat, &req).await;
-    assert!(model.saw_messages.lock().expect("lock")[0]
-        .content()
-        .contains(r#""get_weather""#));
+    assert!(
+        model.saw_messages.lock().expect("lock")[0]
+            .content()
+            .contains(r#""get_weather""#)
+    );
     assert_eq!(resp.stop, StopReason::ToolUse);
     assert!(
         matches!(&resp.message.parts[0], ContentPart::ToolCall { name, .. } if name == "get_weather")
@@ -302,12 +304,16 @@ async fn tools_add_the_tool_prompt_and_parse_a_call() {
         !deltas.iter().any(|d| matches!(d, Delta::TextDelta { .. })),
         "no text before a tool call: {deltas:?}"
     );
-    assert!(deltas
-        .iter()
-        .any(|d| matches!(d, Delta::ToolCallStarted { name, .. } if name == "get_weather")));
-    assert!(deltas
-        .iter()
-        .any(|d| matches!(d, Delta::ToolCallArgs { .. })));
+    assert!(
+        deltas
+            .iter()
+            .any(|d| matches!(d, Delta::ToolCallStarted { name, .. } if name == "get_weather"))
+    );
+    assert!(
+        deltas
+            .iter()
+            .any(|d| matches!(d, Delta::ToolCallArgs { .. }))
+    );
 }
 
 fn streamed_text(deltas: &[Delta]) -> String {
@@ -485,10 +491,11 @@ async fn low_confidence_returns_server_error() {
     sure.logprob = Some(-0.01);
     let chat = LocalChat::new(Arc::new(sure), "local/test")
         .with_settings(LocalChatSettings::default().with_min_confidence(Some(0.5)));
-    assert!(chat
-        .complete(&CompletionRequest::user("hi", 16))
-        .await
-        .is_ok());
+    assert!(
+        chat.complete(&CompletionRequest::user("hi", 16))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -655,9 +662,11 @@ async fn tool_call_ids_are_unique_across_turns() {
         "{:?}",
         resp.message.parts
     );
-    assert!(deltas
-        .iter()
-        .any(|d| matches!(d, Delta::ToolCallStarted { id, .. } if id == "local-2")));
+    assert!(
+        deltas
+            .iter()
+            .any(|d| matches!(d, Delta::ToolCallStarted { id, .. } if id == "local-2"))
+    );
 }
 
 #[tokio::test]

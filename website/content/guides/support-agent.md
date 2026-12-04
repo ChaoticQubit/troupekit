@@ -53,9 +53,17 @@ max_turns = 8
 First we open the store and its vector index, and ingest the articles folder. Files that did not change since the last run are skipped. The check covers each file's content and the chunk settings, not the embedder, so after you switch embedders start from a new database:
 
 ```rust
-pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
+pub async fn open(
+    db: &Path,
+    docs: &Path,
+    embedder: &dyn Embedder,
+) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {
     let store = SqliteStore::open(db).await?;
-    let vectors = Arc::new(store.vectors(INDEX, VectorSettings::new(embedder.dims())).await?);
+    let vectors = Arc::new(
+        store
+            .vectors(INDEX, VectorSettings::new(embedder.dims()))
+            .await?,
+    );
     let report = ingest_dir(&vectors, embedder, docs, &IngestSettings::default()).await?;
     Ok((store, vectors, report))
 }
@@ -66,7 +74,13 @@ pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(S
 Next we bind a knowledge kit to one customer. The kit gives the agent `search_knowledge` and the five memory tools, all bound to that user and session, so the agent cannot read another customer's facts:
 
 ```rust
-pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn Embedder>, user: &str, session: &str) -> Outcome<KnowledgeKit> {
+pub fn kit(
+    store: &SqliteStore,
+    vectors: &Arc<SqliteVectors>,
+    embedder: Arc<dyn Embedder>,
+    user: &str,
+    session: &str,
+) -> Outcome<KnowledgeKit> {
     Ok(KnowledgeKit::builder(user, session)
         .vectors(vectors.clone())
         .keywords(vectors.clone())
@@ -82,7 +96,14 @@ pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn 
 Finally we register the kit's tools, build the agent from the persona and run it on the question:
 
 ```rust
-pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, model: Arc<dyn Model>, price: Price, question: &str) -> Outcome<String> {
+pub async fn answer(
+    store: &SqliteStore,
+    kit: &KnowledgeKit,
+    selector: &str,
+    model: Arc<dyn Model>,
+    price: Price,
+    question: &str,
+) -> Outcome<String> {
     let mut tools = ToolRegistry::new();
     tools.register_toolkit(kit.toolkit())?;
     let io = SimpleIo::new(tools).with_model(selector, model, price);
@@ -92,7 +113,9 @@ pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, mod
     let input = vec![Message::text(Role::User, format!("{preamble}{question}"))];
     let mut run = AgentRun::new(&persona, input, Limits::default(), &io).await?;
     match drive(&mut run, &io, store).await? {
-        StepOutcome::Done(value) => Ok(value.as_str().map_or_else(|| value.to_string(), str::to_string)),
+        StepOutcome::Done(value) => Ok(value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)),
         other => Err(format!("support run ended without an answer: {other:?}").into()),
     }
 }

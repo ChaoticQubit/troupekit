@@ -1,0 +1,46 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "troupekit",
+    "identifier": "https://troupekit.org",
+    "documentationUrl": "https://troupekit.org/"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:troupekit.org:troupekit:skill",
+      "displayName": "troupekit agent skill",
+      "type": "text/markdown; profile=\"urn:air:agent-skills\"",
+      "url": "https://troupekit.org/.well-known/agent-skills/troupekit/SKILL.md",
+      "description": "A SKILL.md that teaches a coding agent to build LLM agents in Rust with troupekit: the #[agent] macro and persona TOML files, #[tool] functions, graphs, checkpoint and resume, spend limits, and hosted or on-device models.",
+      "representativeQueries": [
+        "write an LLM agent in Rust",
+        "give a Rust agent tools it can call",
+        "resume a Rust agent workflow after the process crashes",
+        "cap what an LLM agent may spend per call and per run in Rust"
+      ]
+    },
+    {
+      "identifier": "urn:air:troupekit.org:guide:docs",
+      "displayName": "troupekit guide",
+      "type": "text/html",
+      "url": "https://troupekit.org/",
+      "description": "The troupekit guide: concepts, a step-by-step course, how-to guides and reference for the Rust framework for LLM agents that run inside your own program.",
+      "representativeQueries": [
+        "Rust framework for LLM agents",
+        "tutorial for building agents in Rust",
+        "durable agent workflows that survive a restart in Rust"
+      ]
+    },
+    {
+      "identifier": "urn:air:troupekit.org:rustdoc:docs",
+      "displayName": "troupekit crate documentation on docs.rs",
+      "type": "text/html",
+      "url": "https://docs.rs/troupekit",
+      "description": "The rustdoc reference for the troupekit crate: every public type, trait and function.",
+      "representativeQueries": [
+        "troupekit Agent builder methods",
+        "troupekit Graph and BuiltGraph reference"
+      ]
+    }
+  ]
+}

@@ -4,15 +4,33 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 const REDACTED: &str = "[redacted]";
 
 /// An API key or token that never leaks through formatting or serialization.
-/// Debug and Serialize both print "[redacted]" and there is no Display;
-/// only `expose` returns the value, at the point of use.
+///
+/// `Debug` and `Serialize` both print `[redacted]` and there is no
+/// `Display`; only [`expose`](Secret::expose) returns the value, at the
+/// point of use.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::secret::Secret;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let key = Secret::new("sk-live-123".into())?;
+/// assert_eq!(format!("{key:?}"), "Secret([redacted])");
+/// assert_eq!(key.expose(), "sk-live-123");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
 impl Secret {
     /// Wraps a secret `value`.
-    /// Returns `CoreError::InvalidMessage` when the value is empty or
-    /// whitespace only, otherwise the wrapped secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidMessage`] when `value` is empty or
+    /// whitespace only.
     pub fn new(value: String) -> Result<Self, CoreError> {
         if value.trim().is_empty() {
             return Err(CoreError::InvalidMessage("secret is blank".into()));
@@ -21,8 +39,9 @@ impl Secret {
     }
 
     /// Returns the raw value as a string slice.
-    /// Call it only where the value is sent to its provider,
-    /// never to log, store or display it.
+    ///
+    /// Call it only where the value is sent to its provider, never to log,
+    /// store or display it.
     pub fn expose(&self) -> &str {
         &self.0
     }

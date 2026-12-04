@@ -1,7 +1,7 @@
 #[path = "build/plan.rs"]
 mod plan;
 
-use plan::{decide, first_set, source_dir, watched, Link, Plan, Probe};
+use plan::{Link, Plan, Probe, decide, first_set, source_dir, watched};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;

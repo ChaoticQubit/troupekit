@@ -2,8 +2,8 @@ use super::Flow;
 
 /// The text of one generation as it streams: decodes token bytes as
 /// UTF-8, holds back a tail that could still start a stop string, and
-/// hands each settled piece to the token callback.
-/// Input: the stop strings. Output: the kept text, through `into_text`.
+/// hands each settled piece to the token callback; `into_text` returns the
+/// kept text.
 pub(crate) struct Gen<'a> {
     text: String,
     pending: Vec<u8>,
@@ -14,7 +14,7 @@ pub(crate) struct Gen<'a> {
 
 impl<'a> Gen<'a> {
     /// Starts an empty stream that holds back one byte less than the
-    /// longest stop string. Input: the stop strings. Output: the stream.
+    /// longest stop string.
     pub(crate) fn new(stops: &'a [String]) -> Self {
         let hold = stops
             .iter()
@@ -33,7 +33,7 @@ impl<'a> Gen<'a> {
 
     /// Adds one token's bytes and emits what can no longer change.
     /// Invalid bytes become U+FFFD; an incomplete trailing sequence waits
-    /// for the next piece. Output: `Stop` on a stop string or when the
+    /// for the next piece. Returns `Stop` on a stop string or when the
     /// callback stops, and then the kept text ends at what was emitted.
     pub(crate) fn push(&mut self, bytes: &[u8], on_token: &mut dyn FnMut(&str) -> Flow) -> Flow {
         self.pending.extend_from_slice(bytes);
@@ -71,7 +71,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Emits the held tail at the end of the run; leftover incomplete
-    /// bytes become U+FFFD. Output: the callback's `Flow` for that last
+    /// bytes become U+FFFD. Returns the callback's `Flow` for that last
     /// piece, `Continue` when nothing was left to emit.
     pub(crate) fn finish(&mut self, on_token: &mut dyn FnMut(&str) -> Flow) -> Flow {
         if !self.pending.is_empty() {
@@ -82,7 +82,7 @@ impl<'a> Gen<'a> {
         self.emit_to(end, on_token)
     }
 
-    /// Returns the kept text. Input: the stream. Output: the text.
+    /// Returns the kept text.
     pub(crate) fn into_text(self) -> String {
         self.text
     }

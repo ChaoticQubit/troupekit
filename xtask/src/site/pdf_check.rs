@@ -85,7 +85,7 @@ fn from_hex(digits: &[u8]) -> Result<Vec<u8>, String> {
         .copied()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Err(format!(
             "odd hex string {}",
             String::from_utf8_lossy(digits)
@@ -106,8 +106,10 @@ fn from_hex(digits: &[u8]) -> Result<Vec<u8>, String> {
 /// Input: the bytes. Output: the text.
 fn utf16_lossy(raw: &[u8]) -> String {
     let units = raw
-        .chunks_exact(2)
-        .map(|p| u16::from_be_bytes([p[0], p[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&p| u16::from_be_bytes(p));
     let mut out: String = char::decode_utf16(units)
         .map(|c| c.unwrap_or('\u{fffd}'))
         .collect();
@@ -164,8 +166,10 @@ fn pdf_string(token: &[u8]) -> Result<String, String> {
             return Err("odd UTF-16 string".into());
         }
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| u16::from_be_bytes(p))
             .collect();
         return String::from_utf16(&units).map_err(|e| e.to_string());
     }
@@ -300,10 +304,10 @@ impl Pdf {
         let mut keys: Vec<&u64> = objs.keys().collect();
         keys.sort();
         for k in keys {
-            if let (head, Some(data)) = &objs[k] {
-                if head.windows(7).any(|w| w == b"/ObjStm") {
-                    packed.extend(Self::unpack(head, data)?);
-                }
+            if let (head, Some(data)) = &objs[k]
+                && head.windows(7).any(|w| w == b"/ObjStm")
+            {
+                packed.extend(Self::unpack(head, data)?);
             }
         }
         for (n, body) in packed {

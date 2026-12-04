@@ -67,7 +67,7 @@ jobs:
             cross: false
             phone: false
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             cross: false
             phone: false
           - target: aarch64-linux-android
@@ -122,7 +122,7 @@ jobs:
       - name: store test on Windows
         if: env.CODE != 'false' && (matrix.target == 'x86_64-pc-windows-msvc')
         shell: bash
-        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --test main -- smoke::"
+        run: "cargo xtask no-warnings cargo test -p troupekit-store-sqlite --locked --no-fail-fast --test main -- smoke::"
 
   test:
     name: test ${{ matrix.runner }}
@@ -163,7 +163,7 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
       - name: check every troupekit example
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
 
@@ -374,13 +374,13 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked $pkgs
+          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: cargo xtask no-warnings cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
 
   clippy:
     needs: changes
@@ -396,7 +396,9 @@ jobs:
             target
           key: ${{ runner.os }}-clippy-${{ hashFiles('Cargo.lock') }}
       - name: clippy component
-        run: rustup component add clippy
+        run: rustup component add clippy rustfmt
+      - name: rustfmt
+        run: cargo fmt --all --check
       - name: clippy
         shell: bash
         run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
@@ -411,10 +413,10 @@ jobs:
         id: deny-cache
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-cargo-deny-0.22.1
+          key: ${{ runner.os }}-cargo-deny-0.22.2
       - name: install cargo-deny
         if: steps.deny-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-deny --version 0.22.1 --locked
+        run: cargo install cargo-deny --version 0.22.2 --locked
       - name: check
         run: cargo deny check
       - name: binding crates stay outside the core
@@ -435,15 +437,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: binding crates build on their rust-version
+      - name: every crate builds on the workspace rust-version
         shell: bash
         run: |
           set -euo pipefail
-          for crate in troupekit-ffi troupekit-ffi-core troupekit-py; do
-            grep -qx 'rust-version = "1.89"' "crates/$crate/Cargo.toml"
+          grep -qx 'rust-version = "1.89"' Cargo.toml
+          for manifest in crates/*/Cargo.toml xtask/Cargo.toml; do
+            grep -qx 'rust-version.workspace = true' "$manifest"
           done
           rustup toolchain install 1.89 --profile minimal
-          cargo +1.89 check --locked --all-targets -p troupekit-ffi -p troupekit-ffi-core -p troupekit-py
+          cargo +1.89 check --locked --all-targets --workspace
 
   bindings-drift:
     needs: changes
@@ -503,7 +506,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
@@ -542,7 +545,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
@@ -561,7 +564,8 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask build-aar --emulator
       - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 34
+          api-level: '37.0'
+          target: google_apis
           arch: x86_64
           working-directory: bindings/kotlin
           script: ./gradlew --no-daemon :troupekit:connectedDebugAndroidTest
@@ -590,7 +594,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
@@ -702,7 +706,7 @@ jobs:
             python: /opt/python/cp311-cp311/bin/python3
             compat: manylinux_2_28
           - name: linux-aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             container: quay.io/pypa/manylinux_2_28_aarch64
             python: /opt/python/cp311-cp311/bin/python3
             compat: manylinux_2_28
@@ -791,7 +795,7 @@ jobs:
         env:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
-        run: cargo xtask no-warnings cargo test --workspace --locked
+        run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
 
   publish-dry-run:
     name: publish dry run
@@ -804,10 +808,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-publish-${{ hashFiles('Cargo.lock') }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-publish-v2-${{ hashFiles('Cargo.lock') }}
       - name: stable toolchain with workspace publish
         run: rustup update stable --no-self-update && rustup default stable
       - name: dry run
@@ -843,7 +847,7 @@ jobs:
           done
           echo "exclude: $exclude"
           echo "exclude=$exclude" >> "$GITHUB_OUTPUT"
-      - uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d
         with:
           baseline-rev: ${{ steps.baseline.outputs.tag }}
           exclude: ${{ steps.baseline.outputs.exclude }}

@@ -1,4 +1,4 @@
-use crate::pooling_src::{embedding_pooling, Pooling};
+use crate::pooling_src::{Pooling, embedding_pooling};
 
 #[test]
 fn embeddings_read_the_pooling_the_model_declares() {

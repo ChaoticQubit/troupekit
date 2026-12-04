@@ -1,11 +1,11 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
-use troupekit_context::embed::Embedder;
 use troupekit_context::ContextError;
+use troupekit_context::embed::Embedder;
 use troupekit_core::secret::Secret;
+use troupekit_providers::HttpEmbedder;
 use troupekit_providers::catalog::{Catalog, CatalogError};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
-use troupekit_providers::HttpEmbedder;
 
 const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
 const SMALL: &str = "[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\n\n[[embedding]]\nvendor = \"v\"\nid = \"e\"\ndims = 2\nmax_batch = 2\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n";
@@ -95,7 +95,10 @@ async fn gemini_batch_embed_request_shape() {
     assert_eq!(out.len(), 2);
     assert_eq!(out[1].len(), 3072);
     let sent = transport.sent();
-    assert_eq!(sent[0].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents");
+    assert_eq!(
+        sent[0].url,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents"
+    );
     assert_eq!(
         header(&transport, 0, "x-goog-api-key").as_deref(),
         Some("g-key")

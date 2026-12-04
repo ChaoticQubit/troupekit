@@ -37,8 +37,13 @@ impl Default for RuntimeSettings {
 }
 
 /// Sets the runtime settings once, before the first agent or graph call.
-/// Input: the settings. Output: `Ok`, also for a repeat with the same
-/// settings, or `InvalidArgument` for a value out of range or other settings.
+///
+/// A repeat call with the same settings succeeds.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] for a value out of range, or for
+/// settings that differ from those already in force.
 pub fn init(settings: RuntimeSettings) -> Result<(), FfiError> {
     check(&settings)?;
     let current = SETTINGS.get_or_init(|| settings.clone());
@@ -54,7 +59,7 @@ pub fn init(settings: RuntimeSettings) -> Result<(), FfiError> {
 
 /// Returns the settings in force: those of `init`, or the defaults
 /// when the first call came before any `init`. From then on they
-/// never change. Output: the settings.
+/// never change.
 pub(crate) fn settings() -> &'static RuntimeSettings {
     let settings = SETTINGS.get_or_init(RuntimeSettings::default);
     assert!(WORKER_THREADS.contains(&settings.worker_threads));
@@ -63,7 +68,7 @@ pub(crate) fn settings() -> &'static RuntimeSettings {
 }
 
 /// Refuses caller text `text` for `what` when it is longer than the
-/// `max_input_bytes` setting. Output: `Ok`, or `InvalidArgument` naming
+/// `max_input_bytes` setting, with an `InvalidArgument` error naming
 /// `what`, the length and the cap, never the text itself.
 pub(crate) fn check_input(what: &str, text: &str) -> Result<(), FfiError> {
     let cap = settings().max_input_bytes;
@@ -86,7 +91,7 @@ pub(crate) fn check_input(what: &str, text: &str) -> Result<(), FfiError> {
 struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
-    /// Aborts the task. Output: none.
+    /// Aborts the task.
     /// A no-op on a task that already ended.
     /// Never blocks.
     fn drop(&mut self) {
@@ -97,7 +102,7 @@ impl Drop for AbortOnDrop {
 /// Runs `task` on the troupekit runtime and waits for it from any
 /// executor. A panic in the task becomes `Panic` with its text; the
 /// runtime keeps serving later calls. Dropping the returned future aborts
-/// the task. Output: the task's own result.
+/// the task. Returns the task's own result.
 pub(crate) async fn spawn<T, F>(task: F) -> Result<T, FfiError>
 where
     T: Send + 'static,
@@ -123,8 +128,8 @@ where
 }
 
 /// Returns a handle to the troupekit runtime, starting it on first use,
-/// for code on a plain thread that must wait on runtime work.
-/// Output: the handle, or `Internal` when the runtime did not start.
+/// for code on a plain thread that must wait on runtime work; `Internal`
+/// when the runtime did not start.
 pub(crate) fn handle() -> Result<tokio::runtime::Handle, FfiError> {
     match RUNTIME.get_or_init(start) {
         Ok(runtime) => Ok(runtime.handle().clone()),
@@ -179,9 +184,7 @@ mod tests {
     #[tokio::test]
     async fn panic_in_task_becomes_panic_code() {
         let blow_up = || -> Result<(), FfiError> { panic!("host tool blew up") };
-        let err = spawn(async move { blow_up() })
-            .await
-            .unwrap_err();
+        let err = spawn(async move { blow_up() }).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Panic);
         assert!(err.message.contains("host tool blew up"), "{err}");
         let next = spawn(async { Ok::<u32, FfiError>(7) }).await.unwrap();

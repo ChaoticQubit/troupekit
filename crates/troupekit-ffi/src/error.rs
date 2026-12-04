@@ -30,9 +30,9 @@ pub enum ErrorCode {
 
 /// The one error Swift and Kotlin see: the neutral `FfiError` with its code
 /// as a number, so a code added later still reaches the app unchanged.
-/// Input: a neutral error. Output: `Failure { code, detail, run_id }`; the
-/// text is `detail` because a Kotlin exception field named `message` clashes
-/// with `Throwable.message` in the generated code.
+///
+/// The text is `detail` because a Kotlin exception field named `message`
+/// clashes with `Throwable.message` in the generated code.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
 pub enum TroupekitError {
     Failure {
@@ -63,8 +63,9 @@ impl From<neutral::FfiError> for TroupekitError {
 
 /// Error a Swift or Kotlin host callback returns; the neutral layer turns it
 /// into a tool error output, a model failure or a transport failure.
-/// Input: the foreign text as `detail`, named so for the same Kotlin clash.
-/// Output: the neutral `HostError` with that text.
+///
+/// The foreign text goes in `detail`, named so for the same Kotlin clash,
+/// and becomes the neutral `HostError` text.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
 pub enum HostError {
     Failed { detail: String },
