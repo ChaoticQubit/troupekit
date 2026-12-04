@@ -119,8 +119,11 @@ impl Agent {
     /// model, tools and limits plus the leader's scope and user period
     /// limits, and its answer comes back fenced as untrusted text. A member
     /// with no ledger writes the leader's; one with another ledger is
-    /// refused while the leader has period limits. Transient member
-    /// failures come back as a tool error.
+    /// refused while the leader has period limits. A member with no
+    /// storage checkpoints its runs in the leader's, behind the calling
+    /// run's lease, so a resumed leader resumes its member runs; one with
+    /// its own storage keeps it. Nested members inherit the same way.
+    /// Transient member failures come back as a tool error.
     pub fn agent_tool(mut self, member: Agent) -> Self {
         self.members.agent_tools.push(member);
         self
@@ -128,8 +131,9 @@ impl Agent {
 
     /// Adds `coworkers` behind two tools, `delegate_work` and
     /// `ask_question`, each naming one coworker. Coworkers run like
-    /// `agent_tool` members. `build` refuses an empty set, duplicate names
-    /// and more than 64 members.
+    /// `agent_tool` members, with the leader's ledger and, unless they set
+    /// their own, its storage. `build` refuses an empty set, duplicate
+    /// names and more than 64 members.
     pub fn delegates(mut self, coworkers: impl IntoIterator<Item = Agent>) -> Self {
         self.members.delegates.extend(coworkers);
         self.members.delegating = true;
@@ -176,6 +180,11 @@ impl Agent {
             .or_else(|| self.leader_ledger.clone())
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
         self.leader_ledger = Some(shared.clone());
+        let store = if self.storage.is_memory() {
+            self.leader_store.clone()
+        } else {
+            self.storage.open().await?.0
+        };
         assert!(
             members.has_tools(),
             "attach runs only for an agent with tool members"
@@ -190,14 +199,16 @@ impl Agent {
         }
         let mut names = Vec::new();
         for member in members.agent_tools {
-            let built = build_member(member, members.nest, &leader, &shared).await?;
+            let built =
+                build_member(member, members.nest, &leader, &shared, store.as_ref()).await?;
             names.push(built.persona().name.clone());
             self = self.tool_arc(built.agent_tool().clone());
         }
         if members.delegating {
             let mut coworkers = Vec::with_capacity(members.delegates.len());
             for member in members.delegates {
-                let built = build_member(member, members.nest, &leader, &shared).await?;
+                let built =
+                    build_member(member, members.nest, &leader, &shared, store.as_ref()).await?;
                 let persona = built.persona();
                 let settings = member_settings(built.limits(), built.store());
                 let tool = AgentTool::new(
@@ -230,17 +241,23 @@ impl Agent {
 
 /// Builds tool member `member` of leader `leader` at depth `nest + 1`.
 /// A member that sets no ledger writes `shared`, the leader's, so the
-/// leader's period limits hold for it. Fails like `Agent::build`, or for a
-/// member that leads a team or has memory or knowledge.
+/// leader's period limits hold for it; one that sets no storage keeps its
+/// member runs in `store`, the leader's, when the leader has one. Fails
+/// like `Agent::build`, or for a member that leads a team or has memory
+/// or knowledge.
 async fn build_member(
     mut member: Agent,
     nest: u32,
     leader: &str,
     shared: &Arc<dyn UsageLedger>,
+    store: Option<&Arc<dyn CheckpointStore>>,
 ) -> Result<BuiltAgent, KitError> {
     member.members.nest = nest + 1;
     if member.ledger.is_none() {
         member.leader_ledger = Some(shared.clone());
+    }
+    if member.storage.is_memory() {
+        member.leader_store = store.cloned();
     }
     let built = Box::pin(member.build()).await?;
     if built.is_team() {

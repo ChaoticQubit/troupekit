@@ -18,7 +18,7 @@ use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors}
 use troupekit_core::message::{Message, Role};
 use troupekit_core::redact::RedactConfig;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::{InteractionStore, ResponseCache, VectorStore};
+use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache, VectorStore};
 use troupekit_providers::catalog::VendorSpec;
 use troupekit_providers::{CacheMode, Catalog, Model, Price, Transport};
 use troupekit_tools::{Tool, ToolRegistry, Toolkit};
@@ -98,6 +98,7 @@ pub struct Agent {
     events: Option<Arc<dyn EventSink>>,
     pub(crate) ledger: Option<Arc<dyn UsageLedger>>,
     pub(crate) leader_ledger: Option<Arc<dyn UsageLedger>>,
+    pub(crate) leader_store: Option<Arc<dyn CheckpointStore>>,
     pub(crate) retries: u32,
     pub(crate) retries_set: bool,
     lease_ms: i64,
@@ -158,6 +159,7 @@ impl Agent {
             events: None,
             ledger: None,
             leader_ledger: None,
+            leader_store: None,
             retries: DEFAULT_RETRIES,
             retries_set: false,
             lease_ms: crate::graph::DEFAULT_LEASE_MS,
@@ -580,6 +582,7 @@ impl Agent {
         #[cfg(not(feature = "local"))]
         let this = self;
         let (store, durable, opened_record, opened_cache, queue) = this.storage.open().await?;
+        let store = store.or_else(|| this.leader_store.clone());
         let ledger = this
             .ledger
             .clone()

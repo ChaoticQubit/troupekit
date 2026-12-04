@@ -877,9 +877,11 @@ fn reply_run_id(content: &str) -> Option<RunId> {
 }
 
 /// Returns the delegate settings a member run of this agent uses: its own
-/// limits as the base, and its store behind the calling run's lease, so a
-/// member run resumes after a crash and never saves once that run is lost.
-/// The depth cap stays at its default.
+/// limits as the base, and its store (its own storage, else the leader's
+/// it inherited) behind the calling run's lease, so a member run resumes
+/// from the store after a crash under the same derived run id and never
+/// saves once that run is lost. Without a store a member run lives only
+/// inside the call. The depth cap stays at its default.
 pub(crate) fn member_settings(
     limits: &Limits,
     store: Option<&Arc<dyn CheckpointStore>>,
