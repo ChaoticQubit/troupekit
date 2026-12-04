@@ -92,7 +92,7 @@ jobs:
             echo "no Rust file changed"
             exit 0
           fi
-          out="$(rustfmt --check --edition 2021 "${files[@]}" 2>&1 || true)"
+          out="$(rustfmt --check --edition 2024 "${files[@]}" 2>&1 || true)"
           bad="$(printf '%s\n' "$out" | sed -n "s|^Diff in $PWD/\([^:]*\):.*|\1|p" | sort -u | grep -Fx -f <(printf '%s\n' "${files[@]}") || true)"
           if [ -n "$bad" ]; then
             printf '%s\n' "$out"
