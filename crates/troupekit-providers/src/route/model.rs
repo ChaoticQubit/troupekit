@@ -117,11 +117,14 @@ struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
-    /// Releases the ledger hold now, awaited. A failed release is traced
-    /// and leaves the hold to expire, which only blocks spend. Output: none.
+    /// Releases the ledger hold now, awaited. The id stays set until the
+    /// ledger answers, so a caller cancelled during the release leaves
+    /// `Drop` to release it. A failed release is traced and leaves the hold
+    /// to expire, which only blocks spend.
     async fn release_ledger_hold(&mut self) {
-        if let Some((id, _)) = self.ledger_hold.take() {
+        if let Some((id, _)) = self.ledger_hold {
             release_hold(self.shared, id).await;
+            self.ledger_hold = None;
         }
         assert!(self.ledger_hold.is_none());
     }
@@ -314,12 +317,39 @@ impl RoutedModelBuilder {
     }
 }
 
-/// A `Model` that routes each request by a `RoutePolicy`: it plans the
-/// eligible targets with `decide` and tries them in order. A private
-/// request never reaches a remote target, even when every local one fails.
-/// A plain `complete` or `stream` returns the reply's own usage, priced
-/// at its target; `complete_billed` and the ledger keep the sum with every
-/// failed try and target before it, and `complete_split` returns both.
+/// A [`Model`] that routes each request by a [`RoutePolicy`].
+///
+/// It plans the eligible targets with [`decide`](crate::route::decide) and
+/// tries them in order. A private request never reaches a remote target,
+/// even when every local one fails. A plain `complete` or `stream` returns
+/// the reply's own usage, priced at its target; `complete_billed` and the
+/// ledger keep the sum with every failed try and target before it, and
+/// `complete_split` returns both. With `[fallback] on_error`,
+/// `extra_calls` counts a call to every reachable target that is priced or
+/// prices its own replies, each with its own extra calls, so a run reserves
+/// every target a failure can move the call to.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_providers::route::{RoutePolicy, RouteTags, RoutedModel};
+/// use troupekit_providers::{Model, Price};
+///
+/// fn route(
+///     local: Arc<dyn Model>,
+///     cloud: Arc<dyn Model>,
+///     cloud_price: Price,
+/// ) -> Result<RoutedModel, Box<dyn std::error::Error>> {
+///     let text = "name = \"office\"\n[[target]]\nid = \"local\"\n[[target]]\nid = \"cloud\"\n[budget]\ncloud_usd_per_day = 1.0\n";
+///     let policy = RoutePolicy::parse("route.toml", text)?;
+///     let model = RoutedModel::builder(policy)
+///         .on_device("local", local, Price::FREE)
+///         .remote("cloud", cloud, cloud_price)
+///         .build()?;
+///     Ok(model.view(RouteTags::default().with_private(true)))
+/// }
+/// ```
 #[derive(Clone)]
 pub struct RoutedModel {
     shared: Arc<Shared>,
@@ -1202,10 +1232,18 @@ impl Model for RoutedModel {
     }
 
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
-        self.reachable()
-            .map(|b| b.model.extra_calls(req))
-            .max()
-            .unwrap_or(0)
+        let extra = |b: &Bound| b.model.extra_calls(req);
+        let most = self.reachable().map(extra).max().unwrap_or(0);
+        if !self.shared.policy.fallback().on_error() {
+            return most;
+        }
+        let calls = self
+            .reachable()
+            .filter(|b| b.price != Price::FREE || b.model.prices_replies())
+            .fold(0u32, |sum, b| {
+                sum.saturating_add(extra(b).saturating_add(1))
+            });
+        calls.saturating_sub(1).max(most)
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {

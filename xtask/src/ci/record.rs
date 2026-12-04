@@ -113,10 +113,7 @@ fn env_dump(command: &[String]) -> Option<String> {
     }
     command[1..]
         .iter()
-        .flat_map(|script| {
-            script
-                .split([';', '|', '&', '(', ')', '`', '\n', '{', '}'])
-        })
+        .flat_map(|script| script.split([';', '|', '&', '(', ')', '`', '\n', '{', '}']))
         .find_map(|part| dumps(&part.split_whitespace().collect::<Vec<_>>()))
 }
 

@@ -96,7 +96,7 @@ let both = RoutePolicy::parse(
 | `[network] mode` | `auto`, `online` or `offline` | `auto` |
 | `[network] offline_after_failures` | network errors in a row before the probe reports offline, 1 to 1 000 | 1 |
 | `[network] retry_online_after_ms` | wait before an offline probe tries online, 1 to 86 400 000 | 30 000 |
-| `[budget] cloud_usd_per_day` | daily cap on remote spend; at the cap, remote targets are skipped; on the SQLite store each cloud call is held across processes until its cost is recorded or the store's `hold_ms` passes, one hour by default | no cap |
+| `[budget] cloud_usd_per_day` | daily cap on remote spend; at the cap, remote targets are skipped; on the SQLite store each cloud call is held across processes until its cost is recorded, until it fails with nothing spent or is cancelled, which release the hold at once, or until the store's `hold_ms` passes, one hour by default, which also ends a hold whose release failed | no cap |
 | `[device] min_battery_percent` | below it, on-device targets are skipped, 0 to 100 | no limit |
 | `[device] max_thermal` | `nominal`, `fair`, `serious` or `critical`; hotter, on-device targets are skipped | no limit |
 | `[fallback] on_error` | whether an error moves the request to the next target | `true` |

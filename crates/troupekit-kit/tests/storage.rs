@@ -375,6 +375,9 @@ async fn a_cancelled_cloud_call_gives_its_cap_room_back() {
     let routed = troupekit_providers::route::RoutedModel::builder(capped)
         .remote("cloud", model.clone(), paid)
         .ledger(store)
+        .clock(Arc::new(troupekit_core::clock::FixedClock::new(
+            1_800_000_000_000,
+        )))
         .build()
         .unwrap();
     let request = troupekit_providers::CompletionRequest::user("hi", 16);
