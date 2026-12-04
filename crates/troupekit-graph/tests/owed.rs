@@ -1187,6 +1187,10 @@ impl UsageLedger for LandsThenFails {
     }
 }
 
+/// `TOOL_FLOW` with `x` typed as a member's reply object, so a tool node
+/// that returns an `AgentTool` reply writes it.
+const MEMBER_FLOW: &str = "name = 'w'\nstart = 'a'\n[state]\nx = '{member_run_id: string, answer: string}'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
 /// A graph tool node asks a member whose second call is recorded but the
 /// ledger's reply is lost, so the member hands that call over as owed
 /// under its call op. The node records it under that op, so the ledger
@@ -1255,9 +1259,17 @@ async fn a_graph_tool_step_counts_a_landed_member_write_once() {
         scope: period("goal:1"),
         ..Limits::default()
     };
-    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let flow = Workflow::parse("test/wf.toml", MEMBER_FLOW).unwrap();
     let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
-    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert!(
+        run.state()["x"]["answer"]
+            .as_str()
+            .is_some_and(|x| x.contains("member answer")),
+        "the member's answer was not the node's write: {:?}",
+        run.state()
+    );
     assert!(!run.owes());
     assert!(
         ledger.seen.load(Ordering::SeqCst) >= 2,

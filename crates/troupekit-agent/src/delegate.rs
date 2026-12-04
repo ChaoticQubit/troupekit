@@ -460,6 +460,7 @@ impl AgentTool {
                 && owed.iter().all(|e| recorded.contains(&e.key)),
             "only caller keys are reported as recorded or owed"
         );
+        let outcome = settled(&run, outcome);
         let out = self
             .reply(member, outcome, run.usage())
             .with_recorded_keys(recorded)
@@ -524,6 +525,23 @@ impl AgentTool {
         let mut owed = owed;
         owed.extend(again);
         (shared, owed, room)
+    }
+}
+
+/// Returns the outcome member `run` answers with once its debt is handed
+/// over: a `Retry` from a finished run that now owes nothing waited only
+/// on a ledger write the caller took, so the run's answer, failure or
+/// pause stands, as a restored finished member reports it. Any other
+/// outcome is kept.
+fn settled(run: &AgentRun, outcome: StepOutcome) -> StepOutcome {
+    if !matches!(outcome, StepOutcome::Retry { .. }) || run.owes() {
+        return outcome;
+    }
+    match run.state() {
+        RunState::Done { output } => StepOutcome::Done(output.clone()),
+        RunState::Failed { error } => StepOutcome::Failed(error.clone()),
+        RunState::Paused { reason, .. } => StepOutcome::Paused(reason.clone()),
+        _ => outcome,
     }
 }
 
