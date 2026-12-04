@@ -378,9 +378,12 @@ impl Agent {
     /// Takes the team or the handoffs off this agent and returns the
     /// pattern TOML, the other agents, the state key of the answer
     /// (`answers` for broadcast, else `output`) and whether the mode is
-    /// `tasks`. Fails for members and handoffs at once.
+    /// `tasks`. Names leader and members by persona, the TOML `name` of a
+    /// `from_toml` agent, as their persona files are named. Fails for
+    /// members and handoffs at once, or for a persona TOML with no name.
     fn pattern(&mut self) -> Result<(String, Vec<Agent>, &'static str, bool), KitError> {
         let name = self.name().to_string();
+        let leader = self.persona_identity()?.0;
         let team = self.members.team.take();
         let handoffs = std::mem::take(&mut self.members.handoffs);
         match (team, handoffs.is_empty()) {
@@ -389,7 +392,7 @@ impl Agent {
                 Err(KitError::config(&name, m))
             }
             (Some((mode, members)), true) => {
-                let text = team_text(&name, mode, &members)?;
+                let text = team_text(&leader, mode, &persona_names(&members)?)?;
                 let answer = if mode == TeamMode::Broadcast {
                     "answers"
                 } else {
@@ -397,7 +400,10 @@ impl Agent {
                 };
                 Ok((text, members, answer, mode == TeamMode::Tasks))
             }
-            (None, false) => Ok((handoff_text(&name, &handoffs)?, handoffs, "output", false)),
+            (None, false) => {
+                let text = handoff_text(&leader, &persona_names(&handoffs)?)?;
+                Ok((text, handoffs, "output", false))
+            }
             (None, true) => panic!("build_team runs for a team or handoffs"),
         }
     }
@@ -426,11 +432,20 @@ fn team_flow(file: &str, text: &str, retries: Option<u32>) -> Result<Flow, KitEr
     Ok(flow)
 }
 
-fn handoff_text(name: &str, agents: &[Agent]) -> Result<String, KitError> {
-    let names: Vec<Toml> = agents
+/// Returns the persona name of each of `agents`, in order: the TOML
+/// `name` of a `from_toml` agent, else its builder name. Output: the
+/// names, or the first persona TOML error.
+fn persona_names(agents: &[Agent]) -> Result<Vec<String>, KitError> {
+    let names = agents
         .iter()
-        .map(|a| Toml::String(a.name().to_string()))
-        .collect();
+        .map(|a| a.persona_identity().map(|(name, _)| name))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(names.len(), agents.len());
+    Ok(names)
+}
+
+fn handoff_text(name: &str, agents: &[String]) -> Result<String, KitError> {
+    let names: Vec<Toml> = agents.iter().map(|a| Toml::String(a.clone())).collect();
     assert_eq!(names.len(), agents.len());
     let mut allow = toml::Table::new();
     allow.insert(name.into(), Toml::Array(names));
@@ -444,14 +459,11 @@ fn handoff_text(name: &str, agents: &[Agent]) -> Result<String, KitError> {
         .map_err(|e| KitError::config(name, format!("handoffs do not serialize: {e}")))
 }
 
-fn team_text(name: &str, mode: TeamMode, members: &[Agent]) -> Result<String, KitError> {
+fn team_text(name: &str, mode: TeamMode, members: &[String]) -> Result<String, KitError> {
     let mut team = toml::Table::new();
     team.insert("mode".into(), Toml::String(mode.as_str().into()));
     team.insert("leader".into(), Toml::String(name.into()));
-    let names = members
-        .iter()
-        .map(|m| Toml::String(m.name().to_string()))
-        .collect();
+    let names = members.iter().map(|m| Toml::String(m.clone())).collect();
     team.insert("members".into(), Toml::Array(names));
     let mut table = toml::Table::new();
     table.insert("name".into(), Toml::String(name.into()));
@@ -487,7 +499,7 @@ fn team_io(
         if files.insert(file, prepared.persona_text).is_some() {
             return Err(fail(format!(
                 "two team agents are named `{}`",
-                agent.name()
+                prepared.persona.name
             )));
         }
         for tool in &prepared.tools {
