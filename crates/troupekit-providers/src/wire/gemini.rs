@@ -1,14 +1,19 @@
-use super::{error_object, push_turn, str_at, text_delta, u64_at, Quirks, SchemaMode};
+use super::{Quirks, SchemaMode, error_object, push_turn, str_at, text_delta, u64_at};
 use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::{bad_request, decode_error};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use troupekit_core::error::ProviderError;
 use troupekit_core::message::{ContentPart, MediaSource, Role};
 
 /// Encodes `req` as a Gemini generateContent body; the model id goes in
-/// the URL. Returns `BadRequest` for a tool result whose call id matches
-/// no earlier tool call, since Gemini needs the function name.
+/// the URL.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `BadRequest` for a tool result
+/// whose call id matches no earlier tool call, since Gemini needs the
+/// function name.
 pub fn encode(
     quirks: &Quirks,
     _model: &str,
@@ -98,25 +103,38 @@ pub fn encode(
     Ok(body)
 }
 
-/// Turns a whole generateContent reply into deltas. Streamed chunks have
-/// the same shape, so this is one event of a fresh `StreamDecoder`.
-/// Returns the error an error body carries.
+/// Turns a whole generateContent reply into deltas.
+///
+/// Streamed chunks have the same shape, so this is one event of a fresh
+/// [`StreamDecoder`].
+///
+/// # Errors
+///
+/// Returns the errors of [`StreamDecoder::event`].
 pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     StreamDecoder::default().event(body)
 }
 
-/// Decodes one Gemini stream. Thought parts are skipped, each function
-/// call arrives whole, and calls without a wire id get `call_<n>`,
-/// numbered per reply. Make one per streamed reply.
+/// Decodes one Gemini stream.
+///
+/// Thought parts are skipped, each function call arrives whole, and calls
+/// without a wire id get `call_<n>`, numbered per reply. Make one per
+/// streamed reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     next_call: u32,
 }
 
 impl StreamDecoder {
-    /// Decodes one chunk's parsed `data`, reading the first candidate.
+    /// Decodes one chunk's parsed `data`, reading the first candidate, and
+    /// returns its deltas.
+    ///
     /// Usage values are running totals; output counts thought tokens.
-    /// Returns its deltas, or the error an error chunk carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error an error chunk carries, or a [`ProviderError`] of
+    /// kind `Decode` for a reply with too many function calls.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
@@ -166,19 +184,30 @@ impl StreamDecoder {
             });
         }
         if let Some(u) = data.get("usageMetadata") {
-            let output = [
-                u64_at(u, "/candidatesTokenCount"),
-                u64_at(u, "/thoughtsTokenCount"),
-            ]
-            .into_iter()
-            .flatten()
-            .reduce(u64::saturating_add);
-            out.push(Delta::Usage {
-                input_tokens: u64_at(u, "/promptTokenCount"),
-                output_tokens: output,
-            });
+            out.push(usage(u));
         }
         Ok(out)
+    }
+}
+
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported. The usage delta
+/// is empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usageMetadata"])
+}
+
+fn usage(u: &Value) -> Delta {
+    let output = [
+        u64_at(u, "/candidatesTokenCount"),
+        u64_at(u, "/thoughtsTokenCount"),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(u64::saturating_add);
+    Delta::Usage {
+        input_tokens: u64_at(u, "/promptTokenCount"),
+        output_tokens: output,
     }
 }
 

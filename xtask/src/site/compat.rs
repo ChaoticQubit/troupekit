@@ -105,7 +105,10 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
 pub fn rglob(dir: &Path, suffix: &str) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = crate::walk::files(dir, &|_| false)?
         .into_iter()
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(suffix)))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(suffix))
+        })
         .collect();
     out.sort();
     Ok(out)

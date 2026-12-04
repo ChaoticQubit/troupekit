@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use troupekit_core::http::ChunkBody;
 use troupekit_tools::{
-    is_public_ip, receive, HttpError, HttpLimits, HttpRequest, HttpResponse, Received, Transport,
+    HttpError, HttpLimits, HttpRequest, HttpResponse, Received, Transport, is_public_ip, receive,
 };
 
 #[cfg(feature = "reqwest")]

@@ -1,4 +1,4 @@
-use crate::build_plan_src::{decide, first_set, source_dir, watched, Plan, Probe};
+use crate::build_plan_src::{Plan, Probe, decide, first_set, source_dir, watched};
 use std::path::{Path, PathBuf};
 
 fn probe() -> Probe {
@@ -248,9 +248,11 @@ fn linux_cross_build_uses_the_target_toolchain() {
     let mut native = probe();
     native.target_os = "linux".into();
     native.target_arch = "x86_64".into();
-    assert!(!build_args(&native)
-        .iter()
-        .any(|a| a.starts_with("-DCMAKE_SYSTEM_NAME")));
+    assert!(
+        !build_args(&native)
+            .iter()
+            .any(|a| a.starts_with("-DCMAKE_SYSTEM_NAME"))
+    );
 }
 
 #[test]

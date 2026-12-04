@@ -6,7 +6,6 @@
 use std::path::Path;
 use std::process::Command;
 
-
 use super::{cargo, code, fail, need_file, repo_root, run};
 
 const TARGETS: [&str; 3] = [
@@ -32,7 +31,7 @@ pub fn main(args: &[String]) -> Result<u8, String> {
                 return code(Err(fail(
                     2,
                     "usage: cargo xtask build-xcframework [--check]",
-                )))
+                )));
             }
         }
     }

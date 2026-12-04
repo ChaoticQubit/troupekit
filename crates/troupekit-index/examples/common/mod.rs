@@ -46,9 +46,14 @@ pub fn normalize(v: Vec<f32>) -> Vec<f32> {
 /// unit sphere, with per-component noise of deviation `spread`.
 /// Input: seed, count, dims, clusters, spread. Output: the vectors.
 pub fn clustered(seed: u64, n: usize, dims: usize, clusters: usize, spread: f32) -> Vec<Vec<f32>> {
-    assert!(clusters > 0 && dims > 0, "clusters and dims must be positive");
+    assert!(
+        clusters > 0 && dims > 0,
+        "clusters and dims must be positive"
+    );
     let mut rng = Rng::new(seed);
-    let centres: Vec<Vec<f32>> = (0..clusters).map(|_| normalize((0..dims).map(|_| rng.gaussian()).collect())).collect();
+    let centres: Vec<Vec<f32>> = (0..clusters)
+        .map(|_| normalize((0..dims).map(|_| rng.gaussian()).collect()))
+        .collect();
     (0..n)
         .map(|_| {
             let c = &centres[(rng.next_u64() % clusters as u64) as usize];

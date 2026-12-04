@@ -563,7 +563,11 @@ async fn cancel_keeps_checkpoint_and_resumes() {
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(err.run_id.as_deref(), Some(run_id.as_str()));
     assert_eq!(handle.resume(run_id).await.unwrap(), "late");
-    assert_eq!(*gated.calls.lock().unwrap(), 1, "the call in flight is never sent again");
+    assert_eq!(
+        *gated.calls.lock().unwrap(),
+        1,
+        "the call in flight is never sent again"
+    );
 }
 
 const PERSONA: &str = r#"
@@ -802,9 +806,10 @@ async fn host_transport_refuses_other_origin() {
     let err = handle.run("hi".into()).await.unwrap_err();
     assert!(err.message.contains("origin"), "{err}");
     let seen = transport.seen.lock().unwrap().clone();
-    assert!(seen
-        .iter()
-        .all(|r| r.url.starts_with("https://api.stub.test/v1/")));
+    assert!(
+        seen.iter()
+            .all(|r| r.url.starts_with("https://api.stub.test/v1/"))
+    );
 }
 
 #[tokio::test]
@@ -837,12 +842,16 @@ async fn full_buffer_drops_deltas_not_lifecycle() {
     let events = pull(&stream).await;
     assert!(stream.dropped_deltas() > 0);
     assert!(deltas(&events).len() < 10_000);
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, FfiEventKind::RunStarted { .. })));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, FfiEventKind::RunFinished { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, FfiEventKind::RunStarted { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, FfiEventKind::RunFinished { .. }))
+    );
 }
 
 struct CallsBack {

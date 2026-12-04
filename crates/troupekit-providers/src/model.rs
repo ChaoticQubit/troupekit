@@ -3,8 +3,8 @@ use crate::fold::Fold;
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use crate::sse::{SseEvent, SseParser};
 use crate::status::{bad_request, decode_error, redact_secret, redacted_status_error};
-use crate::transport::{read_body, HttpRequest, Transport};
-use crate::wire::{self, anthropic, AuthStyle, Decoder, Protocol, Quirks};
+use crate::transport::{HttpError, HttpErrorKind, HttpRequest, Transport, read_body};
+use crate::wire::{self, AuthStyle, Decoder, Protocol, Quirks, anthropic};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,25 +12,49 @@ use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
-use troupekit_trace::{trace_span, url_for_trace, Span, Trace};
+use troupekit_trace::{Span, Trace, trace_span, url_for_trace};
 
 /// Largest reply body or stream, in bytes, a model reads before failing
-/// with `Decode`. Bounds memory against a runaway or hostile server.
-/// Applies to unary bodies and to the total bytes of a stream.
+/// with `Decode`.
+///
+/// Bounds memory against a runaway or hostile server. Applies to unary
+/// bodies and to the total bytes of a stream.
 pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Most bytes of note a model may add to a request it resends after its
-/// first reply, such as a repair prompt. A run budgets each extra call
-/// from `Model::extra_calls` with this many input bytes on top.
+/// first reply, such as a repair prompt.
+///
+/// A run budgets each extra call from [`Model::extra_calls`] with this many
+/// input bytes on top.
 pub const RESEND_NOTE_BYTES: usize = 512;
 
-/// A chat model behind one object-safe interface. Providers, fakes and
-/// middleware all implement it, so callers hold `Box<dyn Model>`.
-/// `stream` hands each delta to `on_delta` and returns what `complete` would.
+/// A chat model behind one object-safe interface.
+///
+/// Providers, fakes and middleware all implement it, so callers hold
+/// `Box<dyn Model>`. Build one from the catalog with
+/// `Catalog::connect`, or directly with
+/// [`HttpModel::new`].
 #[async_trait]
 pub trait Model: Send + Sync {
+    /// Returns the model's name, usually `vendor/model`.
     fn id(&self) -> &str;
+    /// Sends `req` and returns the whole reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] whose kind names the failure: a request
+    /// the model refuses ([`ProviderErrorKind::BadRequest`]), a missing or
+    /// rejected key, a rate limit, a server or network failure, a stall or
+    /// a reply that does not decode. [`ProviderError::is_retryable`] tells
+    /// whether a retry may help.
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError>;
+    /// Sends `req` as a stream, hands each delta to `on_delta` and returns
+    /// what [`complete`](Model::complete) would.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`complete`](Model::complete); an error can
+    /// arrive after some deltas were handed out.
     async fn stream(
         &self,
         req: &CompletionRequest,
@@ -39,6 +63,7 @@ pub trait Model: Send + Sync {
 
     /// Reports whether each reply's `usage.cost_usd_micros` is already the
     /// cost of the model that served it, as a routed or metered model's is.
+    ///
     /// A run then bills that cost instead of its own price, so a retry or
     /// fallback that sums priced tries is billed that sum. Default false.
     fn prices_replies(&self) -> bool {
@@ -47,6 +72,7 @@ pub trait Model: Send + Sync {
 
     /// Returns the price that meters each try when every reply is priced
     /// at one price, as a metered model and a retry over one are.
+    ///
     /// A caller trusts the reply cost only when it equals its own declared
     /// price. Default `None`.
     fn meter_price(&self) -> Option<Price> {
@@ -54,40 +80,96 @@ pub trait Model: Send + Sync {
     }
 
     /// Returns how many more provider calls one call with `req` can make
-    /// after the first, each resending `req` with the previous reply and
-    /// at most `RESEND_NOTE_BYTES` of note. A run budgets them before the
-    /// call. Default 0.
+    /// after the first, each resending `req` with at most the previous
+    /// reply and [`RESEND_NOTE_BYTES`] of note: a repair resend, or a retry
+    /// or fallback that sends `req` again.
+    ///
+    /// A run budgets them before the call. Default 0.
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
         let _ = req;
         0
     }
 
-    /// Runs `complete` and, when the call fails, keeps the usage the
-    /// provider reported before it failed, so a caller can bill it.
-    /// Default: `complete` with zero usage. A model that sees usage
-    /// overrides it, and a wrapper forwards it to its inner model.
+    /// Runs [`complete`](Model::complete) and, when the call fails, keeps
+    /// the usage the provider reported before it failed, so a caller can
+    /// bill it.
+    ///
+    /// Default: `complete`; since this model reports no usage, a failure
+    /// is billed the request bound, `max_input_tokens` in and
+    /// `max_tokens` out, unless the provider refused the call with a
+    /// rate-limit, auth or bad-request error, which is billed nothing. A
+    /// model that sees usage overrides it, and a wrapper forwards it to its
+    /// inner model.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FailedCall`] holding the error of `complete` and the
+    /// usage to bill for it.
     async fn complete_billed(
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        self.complete(req).await.map_err(FailedCall::from)
+        self.complete(req)
+            .await
+            .map_err(|error| unreported(req, error))
     }
 
-    /// Runs `stream` and, when the call fails, keeps the usage the
-    /// provider reported before it failed, as `complete_billed` does.
-    /// Default: `stream` with zero usage.
+    /// Runs [`stream`](Model::stream) and, when the call fails, keeps the
+    /// usage the provider reported before it failed, as
+    /// [`complete_billed`](Model::complete_billed) does.
+    ///
+    /// Default: `stream`, a failure billed as for `complete_billed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FailedCall`] holding the error of `stream` and the usage
+    /// to bill for it.
     async fn stream_billed(
         &self,
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        self.stream(req, on_delta).await.map_err(FailedCall::from)
+        self.stream(req, on_delta)
+            .await
+            .map_err(|error| unreported(req, error))
     }
 }
 
-/// A failed model call and the usage its provider reported before it
-/// failed, zero when none arrived. `cost_usd_micros` is set by whatever
-/// prices the call, as for a reply. Returned by the `*_billed` calls.
+/// The failed call of a model that reports no usage of its own: zero
+/// usage when the provider refused `req` (rate limit, auth or bad
+/// request), else the request bound, `max_input_tokens` in and
+/// `max_tokens` out, since the call may have reached the provider and
+/// been billed.
+fn unreported(req: &CompletionRequest, error: ProviderError) -> FailedCall {
+    let usage = if refused(&error) {
+        Usage::default()
+    } else {
+        cut_off(req, Usage::default())
+    };
+    FailedCall { error, usage }
+}
+
+/// Reports whether `error` says the provider refused the request before
+/// generating anything: a rate limit, auth or bad-request error.
+fn refused(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited | ProviderErrorKind::Auth | ProviderErrorKind::BadRequest
+    )
+}
+
+/// A failed model call and the usage to bill for it.
+///
+/// The usage is what its provider reported, zero when the provider never
+/// accepted the request. A model that keeps the default `*_billed` methods
+/// bills a failure that is not a rate-limit, auth or bad-request refusal
+/// at the request bound. An [`HttpModel`] reply accepted and then cut off,
+/// unread or reporting no usage bills the request bound,
+/// `max_input_tokens` in and `max_tokens` out. A provider-declared error,
+/// such as an in-band overloaded event, keeps the usage the reply
+/// reported. `cost_usd_micros` is set by whatever prices the call, as for
+/// a reply. Returned by [`Model::complete_billed`] and
+/// [`Model::stream_billed`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailedCall {
     pub error: ProviderError,
@@ -104,8 +186,10 @@ impl From<ProviderError> for FailedCall {
 }
 
 /// Where and how to reach one vendor: protocol, base URL, auth style and
-/// quirks. Catalog vendors turn into one; hosts may also build one for
-/// a self-hosted server.
+/// quirks.
+///
+/// Catalog vendors turn into one; hosts may also build one for a
+/// self-hosted server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub protocol: Protocol,
@@ -116,8 +200,16 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// Builds the HTTP request for one call of wire `model` with `req`:
-    /// URL, content and auth headers, encoded body. Pure, no I/O. Returns
-    /// `Auth` when a key is needed and `key` is `None`.
+    /// URL, content and auth headers, encoded body.
+    ///
+    /// Pure, no I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderErrorKind::BadRequest`] when `req` cannot be
+    /// encoded for the protocol, such as one with no message left to send,
+    /// and [`ProviderErrorKind::Auth`] when the endpoint needs a key and
+    /// `key` is `None`.
     pub fn request(
         &self,
         model: &str,
@@ -150,7 +242,7 @@ impl Endpoint {
                 return Err(ProviderError::new(
                     ProviderErrorKind::Auth,
                     "this endpoint needs an API key",
-                ))
+                ));
             }
             (AuthStyle::Bearer, Some(k)) => {
                 Some(("authorization", format!("Bearer {}", k.expose())))
@@ -168,8 +260,18 @@ impl Endpoint {
 }
 
 /// Reports whether `id` is safe to place in a URL path as a model id:
-/// 1 to 200 ASCII letters, digits and `._:/-`, with no `..` segment.
-/// Catalog and `HttpModel` both check it.
+/// 1 to 200 ASCII letters, digits and `._:/-`, with no `..` anywhere.
+///
+/// The catalog and [`HttpModel`] both check it.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_providers::model::valid_model_id;
+///
+/// assert!(valid_model_id("claude-sonnet-4-5"));
+/// assert!(!valid_model_id("../admin"));
+/// ```
 pub fn valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 200
@@ -179,9 +281,10 @@ pub fn valid_model_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
 
-/// A model reached over HTTP through an injected `Transport`.
+/// A model reached over HTTP through an injected [`Transport`].
+///
 /// Unary and streamed calls share one encoder, one decoder per protocol
-/// and one `Fold`, so both return the same response for the same reply.
+/// and one [`Fold`], so both return the same response for the same reply.
 pub struct HttpModel {
     id: String,
     model: String,
@@ -193,7 +296,11 @@ pub struct HttpModel {
 impl HttpModel {
     /// Builds a model named `id` (usually `vendor/model`) that sends wire
     /// `model` to `endpoint` with an optional `key` through `transport`.
-    /// Returns `BadRequest` when `model` fails `valid_model_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderErrorKind::BadRequest`] when `model` fails
+    /// [`valid_model_id`].
     pub fn new(
         id: impl Into<String>,
         model: impl Into<String>,
@@ -214,17 +321,21 @@ impl HttpModel {
         })
     }
 
-    /// Builds the error for a non-success reply with this model's API key
-    /// replaced by `[redacted]` before the detail is cut, since error
-    /// bodies can echo the request. Input: status, headers and body.
-    /// Output: the error.
-    fn status_error(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> ProviderError {
+    /// Builds the error for a non-success reply of `status`, `headers` and
+    /// `body` with this model's API key replaced by `[redacted]` before the
+    /// detail is cut, since error bodies can echo the request.
+    fn status_error(
+        &self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> ProviderError {
         redacted_status_error(status, headers, body, self.exposed_key())
     }
 
-    /// Replaces this model's API key with `[redacted]` in a failed call's
+    /// Replaces this model's API key with `[redacted]` in `failed`'s
     /// message, so no error leaving the HTTP paths, status or in-band,
-    /// carries the key. Input: the failed call. Output: the same, scrubbed.
+    /// carries the key.
     fn redact_failed(&self, mut failed: FailedCall) -> FailedCall {
         if let Some(key) = self.exposed_key() {
             failed.error.message = redact_secret(&failed.error.message, key);
@@ -259,7 +370,9 @@ impl Model for HttpModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_billed(req).await.map_err(|failed| failed.error)
+        self.complete_billed(req)
+            .await
+            .map_err(|failed| failed.error)
     }
 
     async fn stream(
@@ -341,21 +454,52 @@ impl HttpModel {
         stats: &mut HttpStats,
     ) -> Result<CompletionResponse, FailedCall> {
         let request = self.prepare(req, false)?;
-        let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
+        let mut reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|error| unsent(req, error))?;
         stats.status = Some(reply.status);
-        let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await?;
+        let accepted = (200..300).contains(&reply.status);
+        let cut = |error: ProviderError| FailedCall {
+            error,
+            usage: cut_off(req, Usage::default()),
+        };
+        let body = match read_body(reply.body.as_mut(), MAX_REPLY_BYTES).await {
+            Ok(body) => body,
+            Err(error) if accepted => return Err(cut(error)),
+            Err(error) => return Err(error.into()),
+        };
         stats.reply_bytes = body.len();
-        if !(200..300).contains(&reply.status) {
-            return Err(self.status_error(reply.status, &reply.headers, &body).into());
+        if !accepted {
+            return Err(self
+                .status_error(reply.status, &reply.headers, &body)
+                .into());
         }
         let value: Value = serde_json::from_slice(&body)
-            .map_err(|e| decode_error(format!("reply is not JSON: {e}")))?;
-        let deltas = wire::decode_body(self.endpoint.protocol, &value)?;
-        let usage = reported(&deltas);
+            .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
+        let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
+            let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
+            if declared(&error) {
+                FailedCall { error, usage }
+            } else {
+                FailedCall {
+                    error,
+                    usage: cut_off(req, usage),
+                }
+            }
+        })?;
+        let stopped = deltas.iter().any(|d| matches!(d, Delta::Stop { .. }));
+        let usage = if stopped {
+            whole(req, reported(&deltas))
+        } else {
+            cut_off(req, reported(&deltas))
+        };
         let mut fold = Fold::new();
         let folded = deltas.iter().try_for_each(|delta| fold.push(delta));
         folded
             .and_then(|()| fold.finish())
+            .map(|reply| billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
 
@@ -366,40 +510,143 @@ impl HttpModel {
         stats: &mut HttpStats,
     ) -> Result<CompletionResponse, FailedCall> {
         let request = self.prepare(req, true)?;
-        let mut reply = self.transport.send(request).await.map_err(ProviderError::from)?;
+        let mut reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|error| unsent(req, error))?;
         stats.status = Some(reply.status);
         if !(200..300).contains(&reply.status) {
             let body = read_body(reply.body.as_mut(), MAX_REPLY_BYTES)
                 .await
                 .unwrap_or_default();
             stats.reply_bytes = body.len();
-            return Err(self.status_error(reply.status, &reply.headers, &body).into());
+            return Err(self
+                .status_error(reply.status, &reply.headers, &body)
+                .into());
         }
         let mut parser = SseParser::new();
         let mut decoder = Decoder::new(self.endpoint.protocol);
         let mut fold = Fold::new();
-        let read: Result<(), ProviderError> = async {
+        let read: Result<(), StreamError> = async {
             let mut received = 0usize;
-            while let Some(chunk) = reply.body.chunk().await? {
+            while let Some(chunk) = reply.body.chunk().await.map_err(StreamError::local)? {
                 received += chunk.len();
                 stats.reply_bytes = received;
                 if received > MAX_REPLY_BYTES {
-                    return Err(decode_error("reply stream is too large"));
+                    return Err(StreamError::local(decode_error(
+                        "reply stream is too large",
+                    )));
                 }
-                apply(parser.push(&chunk)?, &mut decoder, &mut fold, on_delta)?;
+                let events = parser.push(&chunk).map_err(StreamError::local)?;
+                apply(events, &mut decoder, &mut fold, on_delta)?;
             }
-            apply(parser.finish()?, &mut decoder, &mut fold, on_delta)
+            let events = parser.finish().map_err(StreamError::local)?;
+            apply(events, &mut decoder, &mut fold, on_delta)
         }
         .await;
-        let usage = fold.usage();
-        read.and_then(|()| fold.finish())
+        let usage = match &read {
+            Ok(()) if fold.stopped() => whole(req, fold.usage()),
+            Err(StreamError { declared: true, .. }) => fold.usage(),
+            _ => cut_off(req, fold.usage()),
+        };
+        read.map_err(|e| e.error)
+            .and_then(|()| fold.finish())
+            .map(|reply| billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
 }
 
-/// The usage the deltas of one reply report, totalled as a fold totals
-/// it. Input: the decoded deltas. Output: the usage, zero cost, so a
-/// unary reply that fails to fold is still billed for what it reported.
+/// An error that ended an accepted stream. `declared` is true only for an
+/// error the provider declared in the reply, decoded by `Decoder::sse`;
+/// a transport, chunk, SSE parser or fold error is local and bills the
+/// cut-off bound.
+struct StreamError {
+    error: ProviderError,
+    declared: bool,
+}
+
+impl StreamError {
+    /// Wraps an error that did not come from the provider's reply as a
+    /// local stream error.
+    fn local(error: impl Into<ProviderError>) -> StreamError {
+        StreamError {
+            error: error.into(),
+            declared: false,
+        }
+    }
+}
+
+/// Reports whether `error`, decoded from the provider's reply by
+/// `wire::decode_body` or `Decoder::sse`, is one the provider declared,
+/// such as an overloaded or rate-limit error event. Call it only on
+/// errors of that origin: the same kinds from a transport or a parser
+/// are local. A declared error keeps the usage the reply reported.
+fn declared(error: &ProviderError) -> bool {
+    matches!(
+        error.kind,
+        ProviderErrorKind::RateLimited
+            | ProviderErrorKind::Auth
+            | ProviderErrorKind::BadRequest
+            | ProviderErrorKind::Server
+    )
+}
+
+/// The failed call of a request whose transport `send` failed with
+/// `error`: zero usage when it never left or the head that came back is no
+/// model reply (Invalid, Blocked, Rejected), else `cut_off(req, 0)`, the
+/// bound. A refused connection is billed too: Network and Timeout cannot
+/// tell it from a request that left and then got no head.
+fn unsent(req: &CompletionRequest, error: HttpError) -> FailedCall {
+    let usage = match error.kind {
+        HttpErrorKind::Invalid | HttpErrorKind::Blocked | HttpErrorKind::Rejected => {
+            Usage::default()
+        }
+        HttpErrorKind::Network | HttpErrorKind::Timeout => cut_off(req, Usage::default()),
+    };
+    FailedCall {
+        error: error.into(),
+        usage,
+    }
+}
+
+/// The usage to bill for an accepted reply that was cut off before it
+/// ended: each of `reported` raised to the request bound,
+/// `max_input_tokens` in and `max_tokens` out, since the provider counts
+/// what it generated, not what arrived.
+fn cut_off(req: &CompletionRequest, reported: Usage) -> Usage {
+    Usage {
+        input_tokens: reported.input_tokens.max(req.max_input_tokens()),
+        output_tokens: reported.output_tokens.max(u64::from(req.max_tokens)),
+        cost_usd_micros: 0,
+    }
+}
+
+/// The usage to bill for a reply that arrived whole, folded or not:
+/// what it `reported`, or `cut_off` when it reported none.
+fn whole(req: &CompletionRequest, reported: Usage) -> Usage {
+    if reported == Usage::default() {
+        cut_off(req, reported)
+    } else {
+        reported
+    }
+}
+
+/// A reply that arrived whole and folded, with its usage set to what
+/// `whole` bills, so a reply that reported no usage is billed the bound
+/// and never zero.
+fn billed(req: &CompletionRequest, mut reply: CompletionResponse) -> CompletionResponse {
+    reply.usage = whole(req, reply.usage);
+    assert!(
+        reply.usage != Usage::default(),
+        "a whole reply is never billed zero"
+    );
+    reply
+}
+
+/// The usage the `deltas` of one reply report, totalled as a fold totals
+/// it, with zero cost, so a unary reply that fails to fold is still billed
+/// for what it reported.
 fn reported(deltas: &[Delta]) -> Usage {
     let mut fold = Fold::new();
     for delta in deltas.iter().filter(|d| matches!(d, Delta::Usage { .. })) {
@@ -413,10 +660,14 @@ fn apply(
     decoder: &mut Decoder,
     fold: &mut Fold,
     on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-) -> Result<(), ProviderError> {
+) -> Result<(), StreamError> {
     for event in &events {
-        for delta in decoder.sse(event)? {
-            fold.push(&delta)?;
+        let deltas = decoder.sse(event).map_err(|error| StreamError {
+            declared: declared(&error),
+            error,
+        })?;
+        for delta in deltas {
+            fold.push(&delta).map_err(StreamError::local)?;
             on_delta(&delta);
         }
     }

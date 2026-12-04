@@ -5,13 +5,14 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["llm", "tools", "tool-calling", "web-search", "agents"]
 categories = ["web-programming::http-client"]
 rust-version.workspace = true
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
 troupekit-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,3 +34,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "tim
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

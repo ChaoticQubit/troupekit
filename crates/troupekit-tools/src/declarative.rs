@@ -1,7 +1,7 @@
-use crate::http::{receive, HttpRequest, Method, Transport};
+use crate::http::{HttpRequest, Method, Transport, receive};
 use crate::registry::Toolkit;
 use crate::secrets::SecretSource;
-use crate::text::{fence_capped, response_text, MAX_TEXT_CHARS};
+use crate::text::{MAX_TEXT_CHARS, fence_capped, response_text};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -54,6 +54,7 @@ impl HeaderValue {
 }
 
 /// One HTTP endpoint described in TOML and called through a transport.
+///
 /// Path placeholders are filled from arguments, the rest go to the query
 /// or a JSON body; header secrets were resolved at load time.
 struct HttpTool {
@@ -75,11 +76,41 @@ impl std::fmt::Debug for HttpTool {
     }
 }
 
-/// Loads declarative HTTP tools from TOML into a toolkit called `toolkit`:
-/// each `[[tool]]` has `name`, `description`, `method`, `url` with `{arg}`
+/// Loads declarative HTTP tools from TOML into a toolkit called `toolkit`.
+///
+/// Each `[[tool]]` has `name`, `description`, `method`, `url` with `{arg}`
 /// path placeholders, optional `headers` (values may hold `${secret:NAME}`,
-/// read from `secrets` now) and a JSON `schema`. Returns `Config` for any
-/// malformed or unsafe definition. Pass a `GuardedHttp`, never an unguarded one.
+/// read from `secrets` now) and a JSON `schema`. Pass a `GuardedHttp`,
+/// never an unguarded transport. Names and schemas are checked when the
+/// toolkit is registered with
+/// [`ToolRegistry::register_toolkit`](crate::ToolRegistry::register_toolkit).
+///
+/// # Errors
+///
+/// Returns [`ToolError::Config`] for any malformed or unsafe definition:
+/// TOML that does not parse, a bad or unclosed placeholder, a placeholder
+/// before the path or not a required schema property, a URL that is not
+/// http or https with a host, or a header secret that is unclosed, not set
+/// or blank.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use troupekit_tools::{EnvSecrets, ToolError, Toolkit, Transport, http_toolkit_from_toml};
+///
+/// fn issues(http: Arc<dyn Transport>) -> Result<Toolkit, ToolError> {
+///     let text = r#"
+///         [[tool]]
+///         name = "get_issue"
+///         description = "Read one issue by id"
+///         method = "GET"
+///         url = "https://api.example.com/issues/{id}"
+///         schema = { type = "object", properties = { id = { type = "string" } }, required = ["id"] }
+///     "#;
+///     http_toolkit_from_toml("issues", text, &EnvSecrets, http)
+/// }
+/// ```
 pub fn http_toolkit_from_toml(
     toolkit: &str,
     text: &str,
@@ -351,7 +382,10 @@ fn encode_segment(url: &mut String, value: &str) {
             url.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
     }
-    assert!(url.len() >= start + value.len(), "encoding never shortens a value");
+    assert!(
+        url.len() >= start + value.len(),
+        "encoding never shortens a value"
+    );
 }
 
 #[cfg(test)]
@@ -415,7 +449,8 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
 
     #[test]
     fn http_tools_report_the_network() {
-        let kit = http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
+        let kit =
+            http_toolkit_from_toml("example", WEATHER, &secrets(), FakeHttp::new(vec![])).unwrap();
         assert!(!kit.tools().is_empty());
         assert!(kit.tools().iter().all(|t| t.uses_network()));
     }
@@ -469,9 +504,10 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             (Method::Post, "https://api.example.com/v1/notes/7")
         );
         assert_eq!(req.body.as_deref(), Some(br#"{"note":"hi"}"#.as_slice()));
-        assert!(req
-            .headers
-            .contains(&("Content-Type".to_string(), "application/json".to_string())));
+        assert!(
+            req.headers
+                .contains(&("Content-Type".to_string(), "application/json".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -482,9 +518,10 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             .await
             .unwrap();
         let req = &fake.requests()[0];
-        assert!(req
-            .headers
-            .contains(&("Authorization".to_string(), "Bearer k-123".to_string())));
+        assert!(
+            req.headers
+                .contains(&("Authorization".to_string(), "Bearer k-123".to_string()))
+        );
         assert_eq!(req.url, "https://api.example.com/v1/Oslo/forecast");
         let tools = parse_tools(WEATHER, &secrets(), fake).unwrap();
         let dbg = format!("{:?}", tools[0]);
@@ -492,9 +529,11 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             dbg.contains("Authorization") && !dbg.contains("k-123"),
             "{dbg}"
         );
-        assert!(!serde_json::to_string(tools[0].spec())
-            .unwrap()
-            .contains("k-123"));
+        assert!(
+            !serde_json::to_string(tools[0].spec())
+                .unwrap()
+                .contains("k-123")
+        );
     }
 
     #[tokio::test]
@@ -558,13 +597,15 @@ schema = { type = "object", properties = { id = { type = "integer" }, note = { t
             let res = http_toolkit_from_toml("k", case, &secrets(), FakeHttp::new(vec![]));
             assert!(matches!(res, Err(ToolError::Config(_))), "{case}");
         }
-        assert!(http_toolkit_from_toml(
-            "k",
-            &tool("GET", "https://api.example.com/{a}", "\"a\"", ""),
-            &secrets(),
-            FakeHttp::new(vec![])
-        )
-        .is_ok());
+        assert!(
+            http_toolkit_from_toml(
+                "k",
+                &tool("GET", "https://api.example.com/{a}", "\"a\"", ""),
+                &secrets(),
+                FakeHttp::new(vec![])
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]

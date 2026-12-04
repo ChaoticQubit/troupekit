@@ -1,7 +1,7 @@
 use crate::stores::{corrupt, immediate};
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -41,7 +41,7 @@ fn to_state(row: Row) -> Result<JobState, CoreError> {
         (state, ..) => {
             return Err(corrupt(format!(
                 "job row in state {state:?} has a bad shape"
-            )))
+            )));
         }
     };
     Ok(state)
@@ -213,7 +213,7 @@ fn claim_one(tx: &Transaction<'_>, run: &str, now: i64, until_ms: i64) -> Result
             None
         }
         JobState::Done | JobState::Failed { .. } => {
-            return Err(corrupt(format!("ended job {run} has a claim time")))
+            return Err(corrupt(format!("ended job {run} has a claim time")));
         }
     };
     let attempts = attempts
@@ -238,9 +238,17 @@ fn claim_one(tx: &Transaction<'_>, run: &str, now: i64, until_ms: i64) -> Result
 }
 
 impl SqliteStore {
-    /// Returns the state of `run_id`'s job, as `InMemQueue::job` does.
-    /// Input: the run. Output: `None` when the run was never enqueued, or
-    /// `CoreError::Store` for a row the file should not hold.
+    /// Returns the state of `run_id`'s job, or `None` when the run was
+    /// never enqueued, as `troupekit_host`'s `InMemQueue::job` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Store`] when the read fails or the job row
+    /// holds a value the file should not hold.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     pub async fn job(&self, run_id: RunId) -> Result<Option<JobState>, CoreError> {
         let run = run_id.to_string();
         self.call(move |conn| Ok(read_job(conn, &run)?.map(|(state, _)| state)))

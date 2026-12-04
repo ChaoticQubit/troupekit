@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center"><a href="https://chaoticqubit.github.io/troupekit/">Docs</a> · <a href="https://chaoticqubit.github.io/troupekit/install.html">Install</a> · <a href="https://github.com/ChaoticQubit/troupekit/tree/main/crates/troupekit/examples">Examples</a> · <a href="https://docs.rs/troupekit">API reference</a> · <a href="https://crates.io/crates/troupekit">crates.io</a></h3>
+<h3 align="center"><a href="https://troupekit.org/">Docs</a> · <a href="https://troupekit.org/install.html">Install</a> · <a href="https://github.com/ChaoticQubit/troupekit/tree/main/crates/troupekit/examples">Examples</a> · <a href="https://docs.rs/troupekit">API reference</a> · <a href="https://crates.io/crates/troupekit">crates.io</a></h3>
 
 ```sh
 cargo add troupekit
@@ -14,7 +14,7 @@ cargo add tokio --features rt-multi-thread,macros
 
 # Troupekit: a Rust framework for LLM agents
 
-[![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs](https://img.shields.io/badge/docs-guide-2A7058?labelColor=231A2C)](https://chaoticqubit.github.io/troupekit/) [![API](https://img.shields.io/docsrs/troupekit?label=API&labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml?query=branch%3Amain) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
+[![crates.io](https://img.shields.io/crates/v/troupekit?labelColor=231A2C&color=7A2848)](https://crates.io/crates/troupekit) [![docs](https://img.shields.io/badge/docs-guide-2A7058?labelColor=231A2C)](https://troupekit.org/) [![API](https://img.shields.io/docsrs/troupekit?label=API&labelColor=231A2C&color=2A7058)](https://docs.rs/troupekit) [![CI](https://img.shields.io/github/actions/workflow/status/ChaoticQubit/troupekit/ci.yml?branch=main&labelColor=231A2C)](https://github.com/ChaoticQubit/troupekit/actions/workflows/ci.yml?query=branch%3Amain) [![MSRV](https://img.shields.io/crates/msrv/troupekit?labelColor=231A2C&color=7A2848)](#supported-rust) [![license](https://img.shields.io/crates/l/troupekit?labelColor=231A2C&color=7A2848)](#license)
 
 Troupekit is an open-source Rust framework for LLM agents that run inside your own program. You write an agent as a Rust function with `#[agent]`, or as a persona TOML file. You give it tools, memory and documents, and you can run it in graph workflows that survive a restart.
 
@@ -81,6 +81,30 @@ It has two commands. `troupekit ingest` builds a searchable index from a folder 
 
 <p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
+## How the crates fit together
+
+Most programs depend on `troupekit` alone. It re-exports the engines as modules (`agent`, `core`, `graph`, `host`, `providers`, `tools` and `trace`, plus `local` with the `local` feature and `context` with `knowledge`), and its feature flags turn the optional crates on, so one dependency line brings in a matching set. Three other entry points sit beside it: `troupekit-cli` for the command line, `troupekit-ffi` for Swift and Kotlin, and `troupekit-py` for Python.
+
+The 17 crates on crates.io stack in layers. A crate depends only on crates in its own layer or a lower one:
+
+| Layer | Crates |
+|---|---|
+| Entry points | `troupekit`, `troupekit-cli`, `troupekit-ffi` |
+| APIs over the engines | `troupekit-kit`, `troupekit-macros`, `troupekit-ffi-core` |
+| Runs | `troupekit-host` runs graphs from a job queue, `troupekit-graph` runs workflows of agents, `troupekit-agent` runs one agent |
+| Engines | `troupekit-providers`, `troupekit-local`, `troupekit-tools`, `troupekit-context` |
+| Storage | `troupekit-store-sqlite`, which implements the storage traits of `troupekit-core` and keeps vectors through `troupekit-index` |
+| Foundation | `troupekit-core`, `troupekit-index`, `troupekit-trace` |
+
+`troupekit-py` is built from source and is not on crates.io, and `troupekit-e2e` is the end-to-end test suite, also unpublished.
+
+Why the split:
+
+- **Native code stays opt-in.** SQLite is compiled only by `troupekit-store-sqlite`, llama.cpp only by `troupekit-local` with its `llama` feature, SQLCipher only with the `sqlcipher` or `sqlcipher-system` feature (the first also compiles OpenSSL), the HTTP and TLS stack only with `reqwest`, and ONNX embeddings only with the `onnx` feature of `troupekit-context`, which no other crate turns on. With these features off, none of that code is built.
+- **Macros need a crate of their own.** Rust builds procedural macros as a separate crate type, so `#[agent]` and `#[tool]` live in `troupekit-macros`, which depends on nothing but the compiler's `proc_macro` crate.
+- **Engines work alone.** A program that only needs vector search can depend on `troupekit-index`, and one that runs persona TOML agents without the builders can depend on `troupekit-agent` and `troupekit-providers`.
+- **One API for every language.** `troupekit-ffi-core` holds the binding-neutral handles, records and host traits once. `troupekit-ffi` (UniFFI) and `troupekit-py` (PyO3) only translate them, so Swift, Kotlin and Python share one implementation.
+
 ## Crates
 
 | Crate | What |
@@ -121,7 +145,13 @@ Features of the `troupekit` crate:
 
 ## Supported Rust
 
-Rust 1.89 or newer for `troupekit`, `troupekit-kit`, `troupekit-store-sqlite`, `troupekit-cli` and the binding crates `troupekit-ffi-core`, `troupekit-ffi` and `troupekit-py`; 1.85 or newer for the other crates on crates.io.
+Rust 1.89 or newer for every crate, on edition 2024.
+
+## Supported Swift and Android toolchains
+
+The Swift package needs Xcode 26.4 or newer (Swift tools version 6.3) and runs on iOS 16 and macOS 13 or newer.
+
+The Kotlin bindings build with Gradle 9.9.3, Android Gradle plugin 9.5.3 and Kotlin 2.5.0 against Android API 37, need JDK 17 or newer, and run on Android 8.0 (API 26) or newer. An app that uses them needs compileSdk 35 or newer and Kotlin 2.4 or newer.
 
 ## Status and roadmap
 

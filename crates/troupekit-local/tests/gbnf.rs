@@ -1,6 +1,6 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
-use troupekit_local::{schema_to_gbnf, Grammar, LocalError};
+use troupekit_local::{Grammar, LocalError, schema_to_gbnf};
 
 const BASE_RULES: [&str; 7] = [
     "ws", "null", "boolean", "char", "string", "integer", "number",
@@ -81,9 +81,11 @@ fn optional_properties_follow_required() {
 #[test]
 fn enum_and_const_are_literals() {
     let grammar = check_fixture("enum_const");
-    assert!(grammar
-        .gbnf()
-        .contains("r1 ::= \"\\\"low\\\"\" | \"\\\"high\\\"\" | \"3\" | \"null\"\n"));
+    assert!(
+        grammar
+            .gbnf()
+            .contains("r1 ::= \"\\\"low\\\"\" | \"\\\"high\\\"\" | \"3\" | \"null\"\n")
+    );
     let one = schema_to_gbnf(&json!({"const": {"b": [1, true]}})).unwrap();
     assert!(
         one.gbnf()

@@ -5,7 +5,7 @@ use serde_json::json;
 use std::sync::Arc;
 use troupekit::Agent;
 use troupekit_core::ids::RunId;
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry};
+use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, typed_tool};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -167,21 +167,13 @@ async fn params_named_like_the_tool_or_its_internals_still_bind() {
 /// Counts down to zero.
 #[troupekit::tool]
 fn countdown(n: u32) -> u32 {
-    if n == 0 {
-        0
-    } else {
-        1 + Self::invoke(n - 1)
-    }
+    if n == 0 { 0 } else { 1 + Self::invoke(n - 1) }
 }
 
 /// Counts down to zero by name.
 #[troupekit::tool]
 fn descend(n: u32) -> u32 {
-    if n == 0 {
-        0
-    } else {
-        1 + descend(n - 1)
-    }
+    if n == 0 { 0 } else { 1 + descend(n - 1) }
 }
 
 /// Counts down to zero by name, asynchronously.

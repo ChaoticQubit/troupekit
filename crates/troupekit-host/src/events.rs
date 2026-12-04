@@ -4,16 +4,19 @@ use troupekit_agent::EventSink;
 use troupekit_core::event::Event;
 use troupekit_core::ids::RunId;
 
-/// An in-memory event store that upserts on `(run_id, seq)`, as a durable
-/// one does with a unique key: a step replayed after a crash re-emits the
-/// same numbers, which replace the earlier copies instead of duplicating.
+/// An in-memory event store that upserts on `(run_id, seq)`.
+///
+/// It behaves as a durable store does with a unique key: a step replayed
+/// after a crash re-emits the same numbers, which replace the earlier
+/// copies instead of duplicating.
 #[derive(Debug, Default)]
 pub struct EventLog(Mutex<BTreeMap<(RunId, u64), Event>>);
 
 impl EventLog {
     /// Returns every stored event of `run_id` in `seq` order.
-    /// A replayed `seq` appears once, holding its latest copy.
-    /// Empty for an unknown run.
+    ///
+    /// A replayed `seq` appears once, holding its latest copy. Empty for an
+    /// unknown run.
     pub fn events(&self, run_id: RunId) -> Vec<Event> {
         let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
         map.range((run_id, 0)..=(run_id, u64::MAX))

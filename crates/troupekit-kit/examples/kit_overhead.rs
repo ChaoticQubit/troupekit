@@ -1,10 +1,10 @@
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use troupekit_agent::{drive, AgentRun, Limits, Persona, SimpleIo};
+use troupekit_agent::{AgentRun, Limits, Persona, SimpleIo, drive};
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_kit::Agent;
 use troupekit_providers::{Model, Price};
 use troupekit_tools::ToolRegistry;

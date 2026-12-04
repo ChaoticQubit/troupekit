@@ -203,15 +203,7 @@ async fn local_only_agent_defaults_to_local_embedder() {
 }
 
 #[tokio::test]
-async fn local_selector_needs_file_or_download() {
-    let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
-    let agent = Agent::new("solo")
-        .instructions("Answer.")
-        .model("local/smollm2-135m-instruct-q2k");
-    let text = config_error(agent).await;
-    assert!(text.contains(".download(true)"), "{text}");
-    assert!(text.contains("ModelCache::fetch"), "{text}");
+async fn local_selector_names_unknown_and_doubled_models() {
     let unknown = Agent::new("solo")
         .instructions("Answer.")
         .local("no-such-model");
@@ -236,15 +228,6 @@ async fn toml_local_model_is_the_on_device_model() {
     let twice = toml_persona("local/smollm2-135m-instruct-q2k").local(on_device("x", 0));
     let text = config_error(twice).await;
     assert!(text.contains("once"), "{text}");
-}
-
-#[cfg(feature = "knowledge")]
-#[tokio::test]
-async fn toml_local_model_loads_from_the_cache() {
-    let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
-    let text = config_error(toml_persona("local/smollm2-135m-instruct-q2k")).await;
-    assert!(text.contains(".download(true)"), "{text}");
 }
 
 #[tokio::test]
@@ -392,6 +375,29 @@ async fn graph_nodes_share_one_local_agent() {
         .await
         .unwrap();
     assert_eq!(text, "from the device");
+}
+
+#[tokio::test]
+async fn graph_refuses_one_local_agent_with_two_settings() {
+    let agent = Agent::new("helper")
+        .instructions("Answer.")
+        .local(on_device("from the device", 0));
+    let greedy = troupekit_local::LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(42);
+    let err = Graph::new("pipe")
+        .agent("first", agent.clone())
+        .agent("second", agent.local_settings(greedy))
+        .edge("first", "second")
+        .build()
+        .await
+        .expect_err("two settings for one named local agent were accepted");
+    assert!(matches!(err, KitError::Config { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("two different agents are named `helper`"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

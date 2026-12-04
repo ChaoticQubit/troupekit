@@ -50,7 +50,7 @@ pub fn main(args: &[String]) -> Result<u8, String> {
 
 /// The first `version` in the [workspace.package] table, like the sed
 /// range the script used. Input: Cargo.toml text. Output: the version or "".
-fn workspace_version(manifest: &str) -> String {
+pub(crate) fn workspace_version(manifest: &str) -> String {
     let mut inside = false;
     for line in manifest.lines() {
         if !inside {
@@ -85,11 +85,16 @@ fn parse(version: &str) -> Option<(u64, u64, u64)> {
     Some((0, num(minor)?, num(patch)?))
 }
 
-/// Whether a ref is a release branch "release/0.N". Input: the ref.
+/// Whether a ref is a release branch "release/0.N" or a patch branch
+/// "release/0.N.P". Input: the ref. Output: true when every part is digits.
 fn release_ref(reference: &str) -> bool {
-    reference
-        .strip_prefix("release/0.")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    reference.strip_prefix("release/0.").is_some_and(|rest| {
+        let parts: Vec<&str> = rest.split('.').collect();
+        parts.len() <= 2
+            && parts
+                .iter()
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// The update config: release-plz.toml with git_only and git_tag_name set
@@ -257,7 +262,7 @@ fn update(
     if !release_ref(reference) {
         return Err(fail(
             2,
-            &format!("refused ref '{reference}': only release/0.x"),
+            &format!("refused ref '{reference}': only release/0.x or release/0.x.y"),
         ));
     }
     if !capture(&mut git(dir, &["status", "--porcelain"]))?.is_empty() {
@@ -742,6 +747,9 @@ mod tests {
             "feat/release/0.3",
             "release/0.3 ",
             "release/0.",
+            "release/0.4.",
+            "release/0.4.1.2",
+            "release/0.4.x",
         ] {
             assert_eq!(
                 update(&dir, reference, &w.spy(), &mut Vec::new()),
@@ -750,6 +758,13 @@ mod tests {
             );
         }
         assert!(!w.called().exists(), "release-plz ran for a refused ref");
+    }
+
+    #[test]
+    fn minor_and_patch_release_branches_are_release_refs() {
+        for reference in ["release/0.4", "release/0.4.1", "release/0.12.30"] {
+            assert!(release_ref(reference), "ref '{reference}' refused");
+        }
     }
 
     #[test]
@@ -802,7 +817,7 @@ mod tests {
 
     #[test]
     fn workspace_version_reads_only_the_package_table() {
-        let text = "[package]\nversion = \"9.9.9\"\n[workspace.package]\nedition = \"2021\"\nversion = \"0.3.2\"\n[x]\nversion = \"1.0.0\"\n";
+        let text = "[package]\nversion = \"9.9.9\"\n[workspace.package]\nedition = \"2024\"\nversion = \"0.3.2\"\n[x]\nversion = \"1.0.0\"\n";
         assert_eq!(workspace_version(text), "0.3.2");
         assert_eq!(
             workspace_version("[workspace.package]\n[x]\nversion = \"1\"\n"),

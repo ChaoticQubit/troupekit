@@ -1,17 +1,16 @@
 plugins {
     id("com.android.test")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "dev.troupekit.demo.e2e"
-    compileSdk = 35
+    compileSdk = 37
     targetProjectPath = ":app"
     experimentalProperties["android.experimental.self-instrumenting"] = true
 
     defaultConfig {
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -21,7 +20,7 @@ android {
     }
 
     sourceSets {
-        getByName("main").java.srcDirs("src/main/kotlin")
+        getByName("main").kotlin.directories += "src/main/kotlin"
     }
 }
 
@@ -30,6 +29,6 @@ kotlin {
 }
 
 dependencies {
-    implementation("androidx.test:runner:1.6.2")
+    implementation("androidx.test:runner:1.7.0")
     implementation("junit:junit:4.13.2")
 }

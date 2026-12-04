@@ -1,3 +1,16 @@
+//! The Python bindings of Troupekit, built with PyO3 as the
+//! `troupekit` wheel: a thin adapter over `troupekit-ffi-core`, so Python
+//! behaves as the Swift and Kotlin bindings do.
+//!
+//! Python programs `import troupekit` (or `troupekit.aio` for asyncio);
+//! Rust programs use the `troupekit` crate instead.
+//!
+//! # Features
+//!
+//! - `sqlite`, `reqwest` and `knowledge` (all default): passed through to
+//!   `troupekit-ffi-core`. Without `knowledge` the module has no
+//!   `HostEmbedder`, `KnowledgeConfig` or `MemoryConfig`.
+
 use pyo3::prelude::*;
 
 mod agent;
@@ -8,25 +21,23 @@ mod host;
 mod records;
 mod stream;
 
-/// Returns the troupekit version, exported to Python.
-/// Input: none. Output: the value of `troupekit_ffi_core::version`,
-/// passed through unchanged.
+/// Returns the troupekit version, exported to Python: the value of
+/// `troupekit_ffi_core::version`, passed through unchanged.
 #[pyfunction]
 fn version() -> String {
     troupekit_ffi_core::version()
 }
 
 /// Sets the process-wide runtime once, before the first agent is built.
-/// Input: the settings. Output: None, or `TroupekitError` from the neutral
-/// layer (for example settings out of bounds, or a second call).
+/// Raises `TroupekitError` from the neutral layer, for example for
+/// settings out of bounds or a second call with other settings.
 #[pyfunction]
 fn init(py: Python<'_>, settings: records::RuntimeSettings) -> PyResult<()> {
     troupekit_ffi_core::init(settings.into()).map_err(|e| error::raise(py, e))
 }
 
-/// The native module `troupekit._troupekit` that the Python package re-exports.
-/// Input: the module object Python creates on import. Output: the module with
-/// every exported function, class and exception added, or the import error.
+/// The native module `troupekit._troupekit` that the Python package
+/// re-exports, with every exported function, class and exception added.
 #[pymodule]
 fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
@@ -40,6 +51,7 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<graph::GraphBuilder>()?;
     module.add_class::<graph::GraphHandle>()?;
     module.add_class::<stream::RunStream>()?;
+    module.add_class::<block::Cancel>()?;
     module.add_class::<host::EventListener>()?;
     module.add_class::<host::TraceListener>()?;
     module.add_class::<host::HostTool>()?;
@@ -64,9 +76,8 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_knowledge(module)
 }
 
-/// Adds the knowledge and memory names when the `knowledge` feature is on.
-/// Input: the module. Output: the module with `HostEmbedder`,
-/// `KnowledgeConfig` and `MemoryConfig` added, or the error that stopped it.
+/// Adds `HostEmbedder`, `KnowledgeConfig` and `MemoryConfig` to the module
+/// when the `knowledge` feature is on.
 #[cfg(feature = "knowledge")]
 fn add_knowledge(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<host::HostEmbedder>()?;
@@ -75,9 +86,8 @@ fn add_knowledge(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Adds nothing: this build has no `knowledge` feature.
-/// Input: the module. Output: always `Ok`, so the import still succeeds.
-/// The knowledge names are then missing from the module.
+/// Adds nothing: this build has no `knowledge` feature. The import still
+/// succeeds; the knowledge names are then missing from the module.
 #[cfg(not(feature = "knowledge"))]
 fn add_knowledge(_module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())

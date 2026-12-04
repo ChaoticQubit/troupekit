@@ -246,7 +246,7 @@ fn missing(names: &[String], version: &str) -> Result<usize, u8> {
                 return Err(fail(
                     1,
                     &format!("crates.io answered {other} for {name} {version}"),
-                ))
+                ));
             }
         }
     }

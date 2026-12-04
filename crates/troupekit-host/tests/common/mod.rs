@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo};
 use troupekit_core::clock::FixedClock;
@@ -8,7 +8,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::Role;
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphRun, SimpleGraphIo, Workflow};
 use troupekit_host::{EventLog, InMemQueue, Runner};
 use troupekit_providers::Price;
@@ -156,11 +156,26 @@ pub struct Stack {
 /// persona, at clock time 1_000_000.
 /// Returns the stack.
 pub fn stack(model: FnModel, tools: ToolRegistry) -> Stack {
+    stack_with_ledger(
+        model,
+        tools,
+        Arc::new(troupekit_agent::InMemoryLedger::default()),
+    )
+}
+
+/// Builds a stack as `stack` does, recording usage in `ledger`.
+/// Returns the stack.
+pub fn stack_with_ledger(
+    model: FnModel,
+    tools: ToolRegistry,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> Stack {
     let model = Arc::new(model);
     let clock = Arc::new(FixedClock::new(1_000_000));
     let events = Arc::new(EventLog::default());
     let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
     agent.events = events.clone();
+    agent.ledger = ledger;
     agent.clock = clock.clone();
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",

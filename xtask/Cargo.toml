@@ -18,3 +18,6 @@ toml.workspace = true
 
 [features]
 ledger = ["dep:rusqlite"]
+
+[lints]
+workspace = true

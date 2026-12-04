@@ -3,9 +3,9 @@ use troupekit_ffi_core as neutral;
 
 const UNMIRRORED: &str = "troupekit-ffi has no mirror for a new neutral variant";
 
-/// Process-wide settings for `initialize`, mirrored from `RuntimeSettings`.
-/// The neutral layer checks the bounds of plan section 8 (S1 to S3).
-/// Input: worker threads, max caller string bytes, event buffer size.
+/// Process-wide settings for `initialize`, mirrored from `RuntimeSettings`:
+/// worker threads, the largest caller string in bytes and the stream
+/// event buffer. The neutral layer checks the bounds.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct RuntimeSettings {
     pub worker_threads: u32,
@@ -334,7 +334,6 @@ impl From<neutral::HostHeader> for HostHeader {
 impl From<HostHeader> for neutral::HostHeader {
     /// Builds the neutral header; a header the host marked sensitive stays
     /// sensitive, and the neutral layer also flags credential header names.
-    /// Input: the mirror. Output: the neutral header.
     fn from(value: HostHeader) -> Self {
         let mut header = neutral::HostHeader::new(value.name, value.value);
         header.sensitive = header.sensitive || value.sensitive;
@@ -345,7 +344,6 @@ impl From<HostHeader> for neutral::HostHeader {
 impl fmt::Debug for HostHeader {
     /// Writes the neutral layer's redacting form, so Kotlin `toString` and
     /// Swift `debugDescription` never show a credential value.
-    /// Input: the formatter. Output: the neutral `Debug` text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&neutral::HostHeader::from(self.clone()), f)
     }
@@ -353,7 +351,7 @@ impl fmt::Debug for HostHeader {
 
 impl fmt::Display for HostHeader {
     /// Same text as `Debug`; Swift `description` and Kotlin `toString`
-    /// read this one. Input: the formatter. Output: the redacted text.
+    /// read this one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
     }
@@ -384,8 +382,7 @@ impl From<neutral::HostHttpRequest> for HostHttpRequest {
 
 impl From<HostHttpRequest> for neutral::HostHttpRequest {
     /// Builds the neutral request, keeping every header's `sensitive` flag.
-    /// Input: the mirror. Output: the neutral request, used for its
-    /// redacting `Debug`.
+    /// The neutral request is used for its redacting `Debug`.
     fn from(value: HostHttpRequest) -> Self {
         let mut request = neutral::HostHttpRequest::default();
         request.method = value.method;
@@ -398,7 +395,6 @@ impl From<HostHttpRequest> for neutral::HostHttpRequest {
 
 impl fmt::Debug for HostHttpRequest {
     /// Writes the neutral layer's form, with credential headers redacted.
-    /// Input: the formatter. Output: the neutral `Debug` text.
     /// Swift and Kotlin print this for the request.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&neutral::HostHttpRequest::from(self.clone()), f)
@@ -407,7 +403,6 @@ impl fmt::Debug for HostHttpRequest {
 
 impl fmt::Display for HostHttpRequest {
     /// Same text as `Debug`, for Swift `description` and Kotlin `toString`.
-    /// Input: the formatter. Output: the redacted text.
     /// Never shows a credential header value.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)

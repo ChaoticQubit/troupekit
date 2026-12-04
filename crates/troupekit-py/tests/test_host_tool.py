@@ -1,11 +1,15 @@
+import asyncio
 import json
 import pathlib
+import subprocess
 import sys
+import textwrap
 import threading
 
 import pytest
 
 import troupekit
+from troupekit import aio
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import stub_server
@@ -177,3 +181,235 @@ def test_host_reply_carries_tool_calls():
     reply = troupekit.HostReply("x", 3, 1, tool_calls_json=calls)
     assert reply.tool_calls_json == calls
     assert troupekit.HostReply("x").tool_calls_json is None
+
+
+SETTLE_SECONDS = 0.5
+TOOL_CALL_JSON = json.dumps([{"id": "c1", "name": TOOL_NAME, "arguments": TOOL_ARGS}])
+
+
+class GatedModel(troupekit.HostModel):
+    """A host model whose first call waits on a gate, then calls echo.
+
+    Input: the text every later call answers with. Output: `requests`
+    counts calls; `entered` is set once the first call waits on `release`.
+    """
+
+    def __init__(self, answer):
+        super().__init__()
+        self.answer = answer
+        self.requests = 0
+        self.lock = threading.Lock()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def id(self):
+        """Returns the model id.
+
+        Input: none. Output: a fixed id.
+        """
+        return "gated"
+
+    def capabilities(self):
+        """Declares native tool calls, so the first reply calls echo.
+
+        Input: none. Output: `HostModelCaps` with tools on.
+        """
+        return troupekit.HostModelCaps(tools=True, json_schema=False, streaming=True)
+
+    def generate(self, request, sink):
+        """Counts the call; the first waits on the gate and calls echo.
+
+        Input: the `HostRequest` and its `TokenSink`. Output: a `HostReply`.
+        """
+        with self.lock:
+            self.requests += 1
+            first = self.requests == 1
+        if not first:
+            return troupekit.HostReply(self.answer, input_tokens=3, output_tokens=1)
+        self.entered.set()
+        assert self.release.wait(RUN_SECONDS_MAX), "the gate was never released"
+        return troupekit.HostReply("", 3, 1, tool_calls_json=TOOL_CALL_JSON)
+
+
+def gated_agent(model, tool, sqlite=None, name="helper"):
+    """Builds an unbuilt agent on a gated host model with an echo tool.
+
+    Input: the model, the echo tool (one shared tool for every agent of a
+    graph), an optional SQLite path and the agent name. Output: the builder.
+    """
+    builder = (
+        troupekit.AgentBuilder(name)
+        .instructions("Use the echo tool, then answer.")
+        .host_model(model)
+        .tool(tool)
+        .max_turns(4)
+    )
+    if sqlite is not None:
+        builder = builder.sqlite(str(sqlite))
+    return builder
+
+
+async def cancel_mid_call(call, model):
+    """Awaits `call()` in a task and cancels it while the model call waits.
+
+    Input: a function returning the coroutine, the gated model. Output:
+    none; the task ended cancelled, then the gate opened and SETTLE_SECONDS
+    passed, longer than the native signal check, for any next call.
+    """
+    task = asyncio.ensure_future(call())
+    try:
+        assert await asyncio.to_thread(model.entered.wait, RUN_SECONDS_MAX)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(SETTLE_SECONDS)
+    finally:
+        model.release.set()
+    await asyncio.sleep(SETTLE_SECONDS)
+
+
+AGENT_CALLS = {
+    "resume": lambda handle, run_id: handle.resume(run_id),
+    "resume_for": lambda handle, run_id: handle.resume_for(run_id, 60_000),
+}
+
+
+@pytest.mark.parametrize("name", sorted(AGENT_CALLS))
+def test_aio_agent_resume_cancel_stops_run(tmp_path, name):
+    """Cancelling an awaited aio agent resume stops the run after its call.
+
+    Input: a started run resumed through `troupekit.aio`, cancelled while
+    the first model call waits. Output: passes when no second model call
+    is made, and a later resume finishes from the kept checkpoint.
+    """
+    model = GatedModel("done")
+    native = gated_agent(model, EchoTool(), tmp_path / "runs.db").build()
+    run_id = native.start("hi")
+    handle = aio.AgentHandle(native)
+    asyncio.run(cancel_mid_call(lambda: AGENT_CALLS[name](handle, run_id), model))
+    assert model.requests == 1
+    assert native.resume(run_id) == "done"
+    assert model.requests == 2
+
+
+def graph_calls():
+    """Names each async graph call that runs a model step.
+
+    Input: none. Output: name to a function of (aio handle, native handle)
+    returning the coroutine; resumes start their run first.
+    """
+    return {
+        "run": lambda handle, native: handle.run("go"),
+        "run_result": lambda handle, native: handle.run_result("go"),
+        "resume": lambda handle, native: handle.resume(native.start("go")),
+        "resume_for": lambda handle, native: handle.resume_for(native.start("go"), 60_000),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(graph_calls()))
+def test_aio_graph_cancel_stops_run(tmp_path, name):
+    """Cancelling an awaited aio graph call stops the run before its next node.
+
+    Input: a graph `writer` then `editor`, the writer on a gated model,
+    cancelled while the writer's first model call waits. Output: passes when
+    the editor's model is never called.
+    """
+    writer = GatedModel("draft")
+    editor = GatedModel("final")
+    editor.release.set()
+    echo = EchoTool()
+    graph = (
+        troupekit.GraphBuilder("flow")
+        .agent("writer", gated_agent(writer, echo, name="writer"))
+        .agent("editor", gated_agent(editor, echo, name="editor"))
+        .edge("writer", "editor")
+        .sqlite(str(tmp_path / "graph.db"))
+        .build()
+    )
+    handle = aio.GraphHandle(graph)
+    asyncio.run(cancel_mid_call(lambda: graph_calls()[name](handle, graph), writer))
+    assert editor.requests == 0
+
+
+FLOOD_CHUNKS = 3000
+
+
+def test_blocked_transport_chunk_lets_other_python_threads_run():
+    """A host transport blocked on a full chunk queue does not hold the GIL.
+
+    Input: a child process with one runtime worker; one thread runs a
+    host transport that pushes FLOOD_CHUNKS chunks, another runs traced
+    agents whose Python trace listener needs the GIL on that worker.
+    Output: passes when both finish; a `chunk` that keeps the GIL while it
+    waits for the reader deadlocks the child until the timeout.
+    """
+    catalog = stub_server.catalog_for("http://127.0.0.1:9/v1")
+    selector = f"{stub_server.VENDOR_ID}/{stub_server.MODEL_ID}"
+    script = textwrap.dedent(
+        f"""
+        import json, threading
+        import troupekit
+
+        CATALOG = {catalog!r}
+        SELECTOR = {selector!r}
+        CHUNKS = {FLOOD_CHUNKS}
+
+        def sse(payload):
+            return b"data: " + json.dumps(payload).encode() + b"\\n\\n"
+
+        class Flood(troupekit.HostTransport):
+            def send(self, request, sink):
+                sink.head(200, request.url, [troupekit.HostHeader("content-type", "text/event-stream")])
+                for _ in range(CHUNKS):
+                    if not sink.chunk(sse({{"choices": [{{"index": 0, "delta": {{"content": "x"}}}}]}})):
+                        return
+                sink.chunk(sse({{"choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}]}}))
+                sink.chunk(b"data: [DONE]\\n\\n")
+
+        class Quiet(troupekit.HostModel):
+            def id(self):
+                return "quiet"
+            def capabilities(self):
+                return troupekit.HostModelCaps()
+            def generate(self, request, sink):
+                return troupekit.HostReply("ok")
+
+        class Lines(troupekit.TraceListener):
+            def on_record(self, line):
+                pass
+
+        troupekit.init(troupekit.RuntimeSettings(worker_threads=1))
+        done = threading.Event()
+
+        def traced():
+            agent = (
+                troupekit.AgentBuilder("traced").instructions("Answer.")
+                .host_model(Quiet()).tracing(True).trace_listener(Lines()).build()
+            )
+            while not done.is_set():
+                agent.run("hi")
+
+        tracer = threading.Thread(target=traced, daemon=True)
+        tracer.start()
+        flooded = (
+            troupekit.AgentBuilder("flood").instructions("Answer.").model(SELECTOR)
+            .catalog_toml(CATALOG).host_transport(Flood()).build()
+        )
+        answer = flooded.stream("hi").result().text
+        done.set()
+        tracer.join()
+        print(len(answer))
+        """
+    )
+    try:
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=RUN_SECONDS_MAX,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the child deadlocked for {RUN_SECONDS_MAX} s")
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip().splitlines()[-1] == str(FLOOD_CHUNKS)

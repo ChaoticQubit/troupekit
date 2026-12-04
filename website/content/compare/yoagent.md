@@ -89,7 +89,7 @@ Nothing else is needed: no server, no second process to run the engine, no Pytho
 | | yoagent 0.27.9 | Troupekit 0.4 |
 |---|---|---|
 | Durability | Save and restore messages yourself; a crash is recorded, not resumed ([gasp.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/concepts/gasp.md#L56-L57)) | Checkpoint after every step and resume by run id in a new process, once checkpoints use `Storage::sqlite`; the default in-memory store is lost when the process exits |
-| Spend limits | USD `Budget`, checked before each request on the spend so far, and a total-token cap ([context.rs](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/src/context.rs#L1176)) | USD per call, per run and per period, when you set them; checked before each call on an estimate that counts the full `max_tokens` of output but only approximates input as a quarter of the request's JSON bytes |
+| Spend limits | USD `Budget`, checked before each request on the spend so far, and a total-token cap ([context.rs](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/src/context.rs#L1176)) | USD per call, per run and per period, when you set them; checked before each call on an estimate that counts the full `max_tokens` of output and input at one token per byte of the request's JSON |
 | Tracing | `tracing` spans with tokens and cost per model stream ([telemetry.md](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/docs/concepts/telemetry.md#L1-L12)) | Own tracer, JSONL and an HTML viewer |
 | Evals | None for users; a mock provider for tests | Evals on the persona, checked on every run |
 | Offline and on-device | Ollama ([README](https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md#L120)); no in-process model | llama.cpp in process, Ollama, and a route policy per call |
@@ -102,4 +102,4 @@ It runs in a Cloudflare Worker on wasm32 as well as natively, and ships MCP over
 
 ## Where troupekit is different
 
-With `Storage::sqlite` checkpoints the run itself is durable rather than the message list, and a cap you set is checked before a call goes out, so a call the estimate says would cross it is not sent. Input tokens are estimated, and a shared period cap is enforced only among runs in one process that share a ledger. The model can also run in the same process.
+With `Storage::sqlite` checkpoints the run itself is durable rather than the message list, and a cap you set is checked before a call goes out, so a call the estimate says would cross it is not sent. A shared period cap on the SQLite ledger holds across processes that share the file while each call's hold is live, which is until the call's cost is recorded or `SqliteStoreBuilder::hold_ms` passes, one hour by default. The model can also run in the same process.

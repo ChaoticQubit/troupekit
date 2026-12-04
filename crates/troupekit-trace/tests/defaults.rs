@@ -1,4 +1,4 @@
-use crate::support::{lock, Collect};
+use crate::support::{Collect, lock};
 use troupekit_trace::view::{TermOptions, ViewLimits};
 use troupekit_trace::{JsonlOptions, MemorySink, TraceSet, TraceSpec, Tracer};
 

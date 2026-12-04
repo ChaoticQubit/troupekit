@@ -117,10 +117,93 @@ CREATE TABLE ingest_source (
 ) STRICT, WITHOUT ROWID;
 ";
 
+const STEP_3: &str = "
+CREATE TABLE usage_hold (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  expires_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX usage_hold_expiry ON usage_hold (expires_at_ms);
+
+CREATE TABLE usage_hold_key (
+  hold INTEGER NOT NULL,
+  ledger_key TEXT NOT NULL,
+  PRIMARY KEY (ledger_key, hold)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
+";
+
+/// The record-once table, text for text 0.5's step 6, made on a version 3
+/// file after `migrate` without a version change. 0.5's step 6 then finds
+/// it in place and leaves it, since both statements say `IF NOT EXISTS`.
+/// Never edited.
+pub(crate) const USAGE_OP: &str = "
+CREATE TABLE IF NOT EXISTS usage_op (
+  op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
+  ledger_key TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY (op, ledger_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
+";
+
+/// Makes `usage_op` with `USAGE_OP` on a file at version `latest`, left
+/// at that version. When the table and its index are already there it
+/// only reads, so open never waits on another writer for it; otherwise it
+/// makes them in one `BEGIN IMMEDIATE` transaction. A file at any other
+/// version is refused untouched with `CoreError::Store`.
+pub(crate) fn make_usage_op(conn: &mut Connection, latest: u32) -> Result<(), CoreError> {
+    if usage_op_made(conn)? {
+        return at_version(read_header(conn)?, latest);
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db)?;
+    at_version(read_header(&tx)?, latest)?;
+    tx.execute_batch(USAGE_OP).map_err(db)?;
+    assert!(usage_op_made(&tx)?, "usage_op and its index were made");
+    assert_eq!(
+        read_header(&tx)?.user_version,
+        latest,
+        "usage_op keeps the version"
+    );
+    tx.commit().map_err(db)
+}
+
+/// Tells whether the file has both the `usage_op` table and its
+/// `usage_op_at` index, in one read.
+fn usage_op_made(conn: &Connection) -> Result<bool, CoreError> {
+    let found: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE \
+             (type = 'table' AND name = 'usage_op') OR (type = 'index' AND name = 'usage_op_at')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    assert!((0..=2).contains(&found), "one table and one index");
+    Ok(found == 2)
+}
+
+/// Refuses a `header` whose version is not `latest`, such as a file a
+/// newer troupekit migrated meanwhile, with `CoreError::Store`.
+fn at_version(header: Header, latest: u32) -> Result<(), CoreError> {
+    let version = header.user_version;
+    if version != latest {
+        return Err(CoreError::Store(format!(
+            "store is version {version}, this troupekit reads up to {latest}"
+        )));
+    }
+    Ok(())
+}
+
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
 /// appended at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3];
 
 /// What the header of a store file says before any migration.
 /// Read by `read_header` on any connection, keyed or not.
@@ -133,9 +216,8 @@ pub(crate) struct Header {
 
 /// Reads `application_id`, `user_version` and whether the file has tables
 /// in one statement, so one snapshot: another connection's migration that
-/// commits meanwhile is seen whole or not at all. Input: an open
-/// connection. Output: the header, or `CoreError::Store` when the file
-/// cannot be read, for example a wrong key.
+/// commits meanwhile is seen whole or not at all. A file that cannot be
+/// read, for example under a wrong key, is `CoreError::Store`.
 pub(crate) fn read_header(conn: &Connection) -> Result<Header, CoreError> {
     let (application_id, user_version, has_tables): (i32, i64, bool) = conn
         .query_row(
@@ -158,7 +240,6 @@ pub(crate) fn read_header(conn: &Connection) -> Result<Header, CoreError> {
 /// Refuses a header this troupekit must not touch: a foreign
 /// `application_id`, a versioned file without the troupekit id, an
 /// unversioned file that already has tables, or a version above `latest`.
-/// Output: `Ok` when migrating is safe.
 pub(crate) fn check_header(header: Header, latest: u32) -> Result<(), CoreError> {
     if header.application_id != 0 && header.application_id != APPLICATION_ID {
         return Err(CoreError::Store("not a troupekit store".into()));
@@ -179,12 +260,18 @@ pub(crate) fn check_header(header: Header, latest: u32) -> Result<(), CoreError>
 }
 
 /// Applies the missing `steps` in one `BEGIN IMMEDIATE` transaction and
-/// sets `user_version` to `steps.len()`. Any error rolls back every step of
-/// this call. Input: the connection and the ordered steps. Output: the
-/// version the file is at afterwards.
+/// sets `user_version` to `steps.len()`; a file already at that version
+/// is only read, so opening it never waits on another writer. Any error
+/// rolls back every step of this call. Returns the version the file is at
+/// afterwards.
 pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<u32, CoreError> {
     let latest = u32::try_from(steps.len()).expect("step list fits in u32");
     assert!(latest > 0, "migration step list is empty");
+    let current = read_header(conn)?;
+    check_header(current, latest)?;
+    if current.user_version == latest {
+        return Ok(latest);
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db)?;
@@ -247,6 +334,8 @@ mod tests {
                 "lease_token",
                 "memory_entry",
                 "sqlite_sequence",
+                "usage_hold",
+                "usage_hold_key",
                 "usage_total",
                 "vector_index"
             ]
@@ -382,5 +471,28 @@ mod tests {
         assert_eq!(header.user_version, 0);
         assert_eq!(header.application_id, 0);
         assert!(tables(&conn).is_empty());
+    }
+
+    #[test]
+    fn usage_op_in_place_is_checked_without_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+        migrate(&mut conn, STEPS).unwrap();
+        make_usage_op(&mut conn, crate::SCHEMA_VERSION).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        make_usage_op(&mut conn, crate::SCHEMA_VERSION).unwrap();
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            read_header(&conn).unwrap().user_version,
+            crate::SCHEMA_VERSION
+        );
     }
 }

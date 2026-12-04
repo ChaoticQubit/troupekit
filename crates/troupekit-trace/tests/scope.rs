@@ -1,7 +1,7 @@
-use crate::support::{lock, num, poll_once, Collect, YieldOnce};
+use crate::support::{Collect, YieldOnce, lock, num, poll_once};
 use std::sync::{Arc, Barrier};
 use std::task::Poll;
-use troupekit_trace::{current, enabled, trace, trace_span, Trace, TraceSet, Tracer};
+use troupekit_trace::{Trace, TraceSet, Tracer, current, enabled, trace, trace_span};
 
 fn tracer(sink: &Arc<Collect>, categories: TraceSet) -> Tracer {
     Tracer::builder()
@@ -129,10 +129,12 @@ fn nested_scope_unions_categories() {
     let outer_id = format!("{:016x}", outer.trace_id());
     drop((outer, inner));
     assert_eq!(outer_sink.named("law.check")["trace"], outer_id.as_str());
-    assert!(inner_sink
-        .records()
-        .iter()
-        .all(|r| r["t"] == "header" || r["t"] == "footer"));
+    assert!(
+        inner_sink
+            .records()
+            .iter()
+            .all(|r| r["t"] == "header" || r["t"] == "footer")
+    );
 }
 
 #[test]
@@ -173,10 +175,11 @@ fn span_outside_scope_is_disabled() {
     assert_eq!(span.id(), 0);
     drop(span);
     drop(t);
-    assert!(sink
-        .records()
-        .iter()
-        .all(|r| r["t"] == "header" || r["t"] == "footer"));
+    assert!(
+        sink.records()
+            .iter()
+            .all(|r| r["t"] == "header" || r["t"] == "footer")
+    );
 }
 
 #[test]

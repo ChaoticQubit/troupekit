@@ -152,12 +152,12 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("a/Cargo.toml"),
-            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
         std::fs::write(
             dir.join("b/Cargo.toml"),
-            format!("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{package}\n\n[dev-dependencies]\n{dev}\n"),
+            format!("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{package}\n\n[dev-dependencies]\n{dev}\n"),
         )
         .unwrap();
         dir
@@ -228,5 +228,27 @@ mod tests {
         assert_eq!(check(&repo_root()), Ok(vec![]));
         let level = levels(&metadata(&repo_root()).unwrap()).unwrap();
         assert!(level["troupekit-store-sqlite"] < level["troupekit-context"]);
+    }
+
+    #[test]
+    fn every_published_crate_links_the_docs_site() {
+        let meta = capture(cargo().current_dir(repo_root()).args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ]))
+        .unwrap();
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        let packages = meta["packages"].as_array().unwrap();
+        let wrong: Vec<&str> = packages
+            .iter()
+            .filter(|p| p["publish"].is_null())
+            .filter(|p| p["homepage"] != "https://troupekit.org")
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(packages.len() > 1);
+        assert_eq!(wrong, Vec::<&str>::new());
     }
 }
