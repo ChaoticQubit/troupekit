@@ -921,6 +921,12 @@ impl AgentRun {
         !self.unrecorded.is_empty()
     }
 
+    /// Returns true while an interaction record row the store refused
+    /// waits for the next `step` to write it. Read only.
+    pub(crate) fn rows_pending(&self) -> bool {
+        !self.unrecorded_rows.is_empty()
+    }
+
     /// Returns what this run owes, per key with the id of the hold that
     /// covers it, in the order owed, for a caller that reads a saved run's
     /// debt without taking it. Returns an owned copy: the run is unchanged.
