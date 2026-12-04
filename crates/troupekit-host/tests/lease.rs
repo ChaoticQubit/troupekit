@@ -184,10 +184,19 @@ async fn a_step_longer_than_its_lease_keeps_the_job_and_its_spend() {
     );
     gate.open.notify_one();
     let report = stepping.await.unwrap();
-    assert_eq!((report.processed, report.lost), (2, 0), "{report:?}");
+    assert_eq!((report.processed, report.lost), (1, 0), "{report:?}");
     assert!(report.errors.is_empty(), "{report:?}");
     let saved = s.saved(id).await;
-    assert_eq!(saved.steps(), 2, "the tool step and the end step");
+    assert_eq!(
+        saved.steps(),
+        1,
+        "the tool step enters the end node and ends the run"
+    );
+    assert_eq!(
+        s.queue.job(id),
+        Some(JobState::Done),
+        "the run ended in its one step"
+    );
     assert_eq!(
         saved.usage().cost_usd_micros,
         COST,
