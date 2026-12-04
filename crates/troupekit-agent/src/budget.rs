@@ -1,40 +1,59 @@
+//! Spend limits, cost estimates, and admission and recording against the usage ledger.
+
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::tool::WEB_SEARCH;
+use troupekit_core::store::Hold;
+pub use troupekit_core::store::PeriodLimit;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
-use troupekit_trace::{content, trace_span, Trace};
-
-/// A spend limit for one period, such as a goal's or a user's month.
-/// `key` names the ledger total (for example `goal:42`); the ledger decides
-/// what the period is. Amounts are millionths of a US dollar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeriodLimit {
-    pub key: String,
-    pub max_usd_micros: u64,
-}
+use troupekit_trace::{Trace, content, trace_span};
 
 /// The layered limits a run checks before every model call: one call,
 /// the whole run, the scope's period and the user's period. `None` is no
 /// limit. Amounts are millionths of a US dollar.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_agent::{Budget, Limits, PeriodLimit};
+///
+/// let host = Limits {
+///     call: Some(100_000),
+///     run: None,
+///     scope: Some(PeriodLimit { key: "goal:42".into(), max_usd_micros: 5_000_000 }),
+///     user: None,
+/// };
+/// let persona = Budget { call_usd_micros: Some(50_000), run_usd_micros: Some(500_000) };
+/// let limits = host.with_budget(&persona);
+/// assert_eq!(limits.call, Some(50_000));
+/// assert_eq!(limits.run, Some(500_000));
+/// assert!(Limits::default().is_empty());
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    /// The cap on one call: a call whose estimate is above it is refused.
     pub call: Option<u64>,
+    /// The cap on the run: a call is refused when the run's spend plus its
+    /// estimate is above it.
     pub run: Option<u64>,
+    /// The period limit of the run's scope, such as a goal.
     pub scope: Option<PeriodLimit>,
+    /// The period limit of the user.
     pub user: Option<PeriodLimit>,
 }
 
 impl Limits {
     /// Applies a persona `budget` on top: each of `call` and `run` becomes
     /// the stricter of the two, so neither side can loosen the other.
-    /// Returns the combined limits.
     pub fn with_budget(mut self, budget: &Budget) -> Self {
         let stricter = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),
@@ -49,7 +68,7 @@ impl Limits {
     /// and `run`, and per period the lower amount when both name the same
     /// key. A period whose key differs is replaced by `other`'s, the host's
     /// current ledger (for example a new day): a replacement, not a
-    /// tightening. Input: the other set. Output: the combined limits.
+    /// tightening. Returns the combined limits.
     pub fn stricter(self, other: &Limits) -> Limits {
         let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),
@@ -83,9 +102,13 @@ pub use troupekit_core::store::UsageLedger;
 
 /// In-memory `UsageLedger` for tests and examples.
 /// It has one period that never ends; `usage` reads a key's totals.
+/// `record_once` keeps every op it took for the ledger's life.
 /// Safe to share across threads.
 #[derive(Debug, Default)]
-pub struct InMemoryLedger(Mutex<HashMap<String, Usage>>);
+pub struct InMemoryLedger(
+    Mutex<HashMap<String, Usage>>,
+    Mutex<HashSet<(String, String)>>,
+);
 
 impl InMemoryLedger {
     /// Returns the usage recorded under `key`.
@@ -101,6 +124,16 @@ impl InMemoryLedger {
     }
 }
 
+/// Adds `more` to the total `total` of counter `name`, refusing a sum above
+/// `i64::MAX`, the largest total a SQL store keeps. Output: the sum, or
+/// `CoreError::Store` naming the counter; a total is never clamped.
+fn add_total(name: &str, total: u64, more: u64) -> Result<u64, CoreError> {
+    total
+        .checked_add(more)
+        .filter(|sum| i64::try_from(*sum).is_ok())
+        .ok_or_else(|| CoreError::Store(format!("{name} total would overflow")))
+}
+
 #[async_trait]
 impl UsageLedger for InMemoryLedger {
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
@@ -108,61 +141,82 @@ impl UsageLedger for InMemoryLedger {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(key.to_string())
-            .or_default() += usage;
+        self.add(key, usage)
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        troupekit_core::store::check_record_op(op)?;
+        let mut ops = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        let id = (op.to_string(), key.to_string());
+        if ops.contains(&id) {
+            return Ok(());
+        }
+        self.add(key, usage)?;
+        ops.insert(id);
         Ok(())
     }
 }
 
-/// Worst-case cost of sending `req` at `price`: input tokens counted as
-/// a quarter of the JSON bytes of system text, messages and tool specs,
-/// rounded up, plus `max_tokens` output tokens and every web search the
-/// hosted tools allow. Never under-counts output.
+impl InMemoryLedger {
+    /// Adds `usage` to `key`'s totals, refusing a total above `i64::MAX`.
+    /// Output: `Ok`, or `CoreError::Store` naming the counter.
+    fn add(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let total = totals.get(key).copied().unwrap_or_default();
+        let sum = Usage {
+            input_tokens: add_total("input_tokens", total.input_tokens, usage.input_tokens)?,
+            output_tokens: add_total("output_tokens", total.output_tokens, usage.output_tokens)?,
+            cost_usd_micros: add_total(
+                "cost_usd_micros",
+                total.cost_usd_micros,
+                usage.cost_usd_micros,
+            )?,
+            ..total + usage
+        };
+        assert!(sum.cost_usd_micros >= total.cost_usd_micros);
+        totals.insert(key.to_string(), sum);
+        Ok(())
+    }
+}
+
+/// Returns the cost bound of sending `req` at `price`: `max_input_tokens` input
+/// tokens, one per request byte plus the provider overhead, `max_tokens`
+/// output tokens and every web search the hosted tools allow. It does not
+/// count the search results a hosted search adds to the input. The prompt
+/// is priced as a cold cache write.
 pub fn estimate(req: &CompletionRequest, price: &Price) -> u64 {
-    let bytes = req.system.as_ref().map_or(0, String::len)
-        + serde_json::to_string(&req.messages)
-            .expect("messages serialize")
-            .len()
-        + serde_json::to_string(&req.tools)
-            .expect("tool specs serialize")
-            .len();
-    let input_tokens = u64::try_from(bytes.div_ceil(4)).expect("byte count fits in u64");
-    let searches: u64 = req
-        .tools
-        .iter()
-        .filter_map(|t| t.hosted)
-        .filter(|h| h.name() == WEB_SEARCH)
-        .map(|h| u64::from(h.max_uses()))
-        .sum();
+    priced_with(req, price, 0)
+}
+
+/// Returns the cost of `req` at `price` with `extra_input` more input tokens:
+/// `max_input_tokens` plus `extra_input` in, `max_tokens` out, priced
+/// together so a long-context rate applies to the whole call, plus every
+/// web search the hosted tools allow.
+fn priced_with(req: &CompletionRequest, price: &Price, extra_input: u64) -> u64 {
+    let searches = req.max_web_searches();
     price
-        .cost_usd_micros(&Usage {
-            input_tokens,
+        .worst_case_cost_usd_micros(&Usage {
+            input_tokens: req.max_input_tokens().saturating_add(extra_input),
             output_tokens: u64::from(req.max_tokens),
             cost_usd_micros: 0,
+            ..Default::default()
         })
         .saturating_add(searches.saturating_mul(price.search_usd_micros))
 }
 
-/// Worst-case cost of one call with `req` at `price` that makes `extra`
-/// more provider calls: `estimate` for the first, and for each extra one
-/// `estimate` again plus the previous reply (`max_tokens`) and
-/// `RESEND_NOTE_BYTES` as input. Equals `estimate` when `extra` is 0.
+/// Returns the cost bound of one call with `req` at `price` that makes `extra` more
+/// provider calls: `estimate` for the first, and for each extra one the
+/// same request with the previous reply (`max_tokens`) and
+/// `RESEND_NOTE_BYTES` of note added to its input, one token per byte.
+/// Equals `estimate` when `extra` is 0.
 pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64 {
     let first = estimate(req, price);
     if extra == 0 {
         return first;
     }
-    let resent = price.cost_usd_micros(&Usage {
-        input_tokens: u64::from(req.max_tokens)
-            + u64::try_from(RESEND_NOTE_BYTES.div_ceil(4)).expect("note bytes fit in u64"),
-        output_tokens: 0,
-        cost_usd_micros: 0,
-    });
-    let each = first.saturating_add(resent);
+    let resent = u64::from(req.max_tokens)
+        + u64::try_from(RESEND_NOTE_BYTES).expect("note bytes fit in u64");
+    let each = priced_with(req, price, resent);
     let total = first.saturating_add(each.saturating_mul(u64::from(extra)));
     assert!(total >= first);
     total
@@ -174,14 +228,15 @@ static TURNS: Mutex<BTreeMap<usize, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(B
 /// ledger's admission lock, so admissions on other ledgers never queue
 /// behind it. Dropping it, also while still waiting, removes the lock
 /// from the table once no other admission holds or waits for it.
-struct Turn {
+pub(crate) struct Turn {
     id: usize,
     lock: Arc<tokio::sync::Mutex<()>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Turn {
-    /// Waits for the admission lock of the ledger `id`. Output: the held turn.
+    /// Waits for the admission lock of the ledger `id` and returns the held
+    /// turn.
     async fn take(id: usize) -> Turn {
         let lock = TURNS
             .lock()
@@ -201,7 +256,7 @@ impl Turn {
 
 impl Drop for Turn {
     /// Releases the lock and drops the table entry when this turn was its
-    /// last user. Output: none.
+    /// last user.
     fn drop(&mut self) {
         drop(self.guard.take());
         let mut turns = TURNS.lock().unwrap_or_else(|p| p.into_inner());
@@ -218,22 +273,89 @@ static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::ne
 
 /// The cost estimate of one admitted call, held against the scope and
 /// user totals of its ledger from admission until the call's cost is
-/// recorded, so concurrent runs on one ledger see it. The hold is the
-/// estimate, so a call that costs more than its estimate can still pass
-/// the cap. Dropping it, after
-/// `record` or when the call fails or is dropped, releases the amount.
-/// It covers runs in this process that share one ledger value; two ledger
-/// values over one store, or other processes, do not see it.
+/// recorded, so concurrent runs see it. The hold is the estimate, so a
+/// call that costs more than its estimate can still pass the cap.
+/// A ledger that keeps holds (`UsageLedger::hold`) holds it in the store,
+/// where other ledger values and other processes see it; `release` ends
+/// that hold, and one dropped without `release` lasts until the store
+/// expires it. Any other ledger is held in this process, by ledger value,
+/// and dropping releases it.
 #[must_use = "dropping the reservation releases it before the call is recorded"]
 #[derive(Debug)]
 pub(crate) struct Reservation {
     slots: Vec<(usize, String)>,
     amount: u64,
+    stored: Option<u64>,
+}
+
+impl Reservation {
+    /// Returns the id of the store's hold, `None` for an in-process one.
+    /// A checkpoint saves it, so a restored run can still end the hold.
+    pub(crate) fn stored(&self) -> Option<u64> {
+        self.stored
+    }
+
+    /// Ends the hold: the store's hold when the ledger keeps it, else the
+    /// in-process one, on drop. Call it once the call's cost is recorded;
+    /// an in-process hold is dropped inside `settling`'s turn, so no
+    /// admission sees its cost both recorded and held. Pass the ledger it
+    /// was admitted on; a store failure is returned.
+    pub(crate) async fn release(mut self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
+        match self.stored.take() {
+            Some(id) => ledger.release(id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Moves this in-process hold's slots for `keys` into a new hold of
+    /// the same amount, so a caller can keep that room after this run
+    /// hands the keys' debt over. A store hold has no slots to move.
+    /// Output: the moved part, or None when no slot names a key.
+    pub(crate) fn split_off(&mut self, keys: &[String]) -> Option<Reservation> {
+        let before = self.slots.len();
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slots)
+            .into_iter()
+            .partition(|(_, k)| keys.contains(k));
+        self.slots = kept;
+        assert_eq!(
+            moved.len() + self.slots.len(),
+            before,
+            "a split loses no slot"
+        );
+        if moved.is_empty() {
+            return None;
+        }
+        assert!(self.stored.is_none(), "a store hold has no slots");
+        Some(Reservation {
+            slots: moved,
+            amount: self.amount,
+            stored: None,
+        })
+    }
+}
+
+/// In-process holds a member hands its caller with its debt, carried in
+/// `ToolOutput::room`. The caller takes them once into its own kept
+/// holds; any still here are freed when the last handle drops, so each
+/// slot is freed exactly once.
+pub(crate) struct HandedRoom(Mutex<Vec<Reservation>>);
+
+impl HandedRoom {
+    /// Wraps `room` for the hand-over. Output: the wrapper.
+    pub(crate) fn new(room: Vec<Reservation>) -> HandedRoom {
+        HandedRoom(Mutex::new(room))
+    }
+
+    /// Removes and returns the holds, leaving none for a clone of the
+    /// handle to take or free again. Output: the holds.
+    pub(crate) fn take(&self) -> Vec<Reservation> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
 }
 
 impl Drop for Reservation {
     /// Subtracts the amount from every key it holds and removes a key
-    /// whose reservations reach zero. Output: none.
+    /// whose reservations reach zero.
     fn drop(&mut self) {
         let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
         for slot in &self.slots {
@@ -250,13 +372,14 @@ impl Drop for Reservation {
     }
 }
 
-/// The table identity of `ledger`: its address, stable while any run
-/// holds it. Input: the ledger. Output: the address.
+/// Returns the table identity of `ledger`: its address, stable while any
+/// run holds it.
 fn ledger_id(ledger: &dyn UsageLedger) -> usize {
     std::ptr::from_ref(ledger).cast::<()>() as usize
 }
 
-/// The in-flight reservations on `key` of the ledger `id`. Output: the sum.
+/// Returns the sum of the in-flight reservations on `key` of the ledger
+/// `id`.
 fn reserved(id: usize, key: &str) -> u64 {
     RESERVED
         .lock()
@@ -266,10 +389,25 @@ fn reserved(id: usize, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the in-process reservations on `key` of `ledger`: the
+/// estimates of calls admitted in this process whose cost is not recorded
+/// yet, for a ledger that keeps no holds of its own. Read only.
+pub fn reserved_in_process(ledger: &dyn UsageLedger, key: &str) -> u64 {
+    reserved(ledger_id(ledger), key)
+}
+
 /// Checks a call costing up to `estimate` against every layer of `limits`,
 /// given `run_spent` so far and the ledger's period totals plus in-flight
-/// reservations, and reserves nothing. Returns the first crossed layer:
-/// `unverified_price`, `call`, `run`, `scope`, `user`.
+/// holds, in this process and in the store, and holds nothing. The turn
+/// and the reads are bounded by the ledger's `admission_timeout`. Returns
+/// the first crossed layer: `unverified_price`, `call`, `run`, `scope`,
+/// `user`, or `scope_held`, `user_held` when only other calls' holds cross
+/// that cap; `None` when the call fits.
+///
+/// # Errors
+///
+/// Returns a [`CoreError`] when a ledger read fails, or when the turn and
+/// the reads take longer than the ledger's `admission_timeout`.
 pub async fn check(
     limits: &Limits,
     price: &Price,
@@ -277,16 +415,50 @@ pub async fn check(
     estimate: u64,
     ledger: &dyn UsageLedger,
 ) -> Result<Option<&'static str>, CoreError> {
-    Ok(admit(limits, price, run_spent, estimate, ledger)
-        .await?
-        .err())
+    let mut span = trace_span!(
+        Trace::Budget,
+        "budget.check",
+        estimate = estimate,
+        run_spent = run_spent,
+    );
+    let id = ledger_id(ledger);
+    let result = span
+        .instrument(in_turn(
+            limits,
+            ledger,
+            id,
+            crossed(limits, price, run_spent, estimate, ledger, id),
+        ))
+        .await;
+    traced(&mut span, &result);
+    result
+}
+
+/// Records on `span` the layer a check crossed, or the ledger's failure.
+fn traced<T>(span: &mut troupekit_trace::Span, result: &Result<Option<&'static str>, T>)
+where
+    T: std::fmt::Display,
+{
+    match result {
+        Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
+        Err(e) => {
+            span.fail("usage ledger failed");
+            span.record("error", content(e.to_string()));
+        }
+    }
 }
 
 /// Checks a call like `check` and, when it fits, reserves `estimate`
-/// under the scope and user keys in the same step: admissions on one
-/// ledger run one at a time, so two runs can never both take the last
-/// room under a cap, and admissions on other ledgers do not wait. Keep the reservation until the call's cost is
-/// recorded. Output: the reservation, or the first crossed layer.
+/// under the scope and user keys in the same step. A ledger that keeps
+/// holds checks and holds in one store step, so runs in other processes
+/// on the same store can never both take the last room. Any other ledger
+/// is checked and held in this process, one admission per ledger at a
+/// time, so runs that share the ledger value cannot either, and
+/// admissions on other ledgers do not wait. The wait for the turn plus
+/// the ledger calls is bounded by the ledger's `admission_timeout`; past
+/// it the admission fails with a ledger error and reserves nothing. Keep
+/// the reservation until the call's cost is recorded, then `release` it.
+/// Returns the reservation, or the first crossed layer.
 pub(crate) async fn admit(
     limits: &Limits,
     price: &Price,
@@ -300,38 +472,129 @@ pub(crate) async fn admit(
         estimate = estimate,
         run_spent = run_spent,
     );
-    let periodic = limits.scope.is_some() || limits.user.is_some();
     let id = ledger_id(ledger);
-    let _turn = if periodic {
-        Some(Turn::take(id).await)
-    } else {
-        None
-    };
     let result = span
-        .instrument(crossed(limits, price, run_spent, estimate, ledger, id))
+        .instrument(in_turn(
+            limits,
+            ledger,
+            id,
+            admit_in_turn(limits, price, run_spent, estimate, ledger, id),
+        ))
         .await;
-    match &result {
-        Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
-        Err(e) => {
-            span.fail("usage ledger failed");
-            span.record("error", content(e.to_string()));
+    let layer = result.as_ref().map(|r| r.as_ref().err().copied());
+    traced(&mut span, &layer);
+    result
+}
+
+/// Runs `work` while holding the ledger's turn when `limits` has a period
+/// layer, and bounds the wait for the turn plus `work` by the ledger's
+/// `admission_timeout`. The turn is released when `work` ends. Returns the
+/// work's result, or a ledger error past the timeout.
+async fn in_turn<T>(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+    id: usize,
+    work: impl Future<Output = Result<T, CoreError>>,
+) -> Result<T, CoreError> {
+    let periodic = limits.scope.is_some() || limits.user.is_some();
+    let limit = ledger.admission_timeout();
+    let done = within(limit, async {
+        let _turn = if periodic {
+            Some(Turn::take(id).await)
+        } else {
+            None
+        };
+        work.await
+    })
+    .await;
+    done.unwrap_or_else(|| {
+        let waited = limit.as_millis();
+        Err(CoreError::Store(format!(
+            "usage ledger did not answer within {waited} ms"
+        )))
+    })
+}
+
+/// The body of `admit`, run while holding the ledger's turn when a period
+/// layer is set. Flat layers first; then the store's hold when the ledger
+/// keeps holds and the estimate is above zero, else the in-process check
+/// and reservation. A store refusal is the named cap when its recorded
+/// spend crosses it on its own, else the layer `period_crossed` reads over
+/// every cap, else the named cap's held layer; it never admits.
+/// Returns the reservation, or the first crossed layer.
+async fn admit_in_turn(
+    limits: &Limits,
+    price: &Price,
+    run_spent: u64,
+    estimate: u64,
+    ledger: &dyn UsageLedger,
+    id: usize,
+) -> Result<Result<Reservation, &'static str>, CoreError> {
+    if let Some(layer) = flat_crossed(limits, price, run_spent, estimate) {
+        return Ok(Err(layer));
+    }
+    let named: Vec<(&'static str, &'static str, &PeriodLimit)> = [
+        ("scope", "scope_held", &limits.scope),
+        ("user", "user_held", &limits.user),
+    ]
+    .into_iter()
+    .filter_map(|(name, held_name, l)| l.as_ref().map(|l| (name, held_name, l)))
+    .collect();
+    if !named.is_empty() && estimate > 0 {
+        let caps: Vec<(&str, u64)> = named
+            .iter()
+            .map(|(_, _, l)| (l.key.as_str(), l.max_usd_micros))
+            .collect();
+        match ledger.hold(&caps, estimate).await? {
+            Hold::Held(stored) => {
+                return Ok(Ok(Reservation {
+                    slots: Vec::new(),
+                    amount: estimate,
+                    stored: Some(stored),
+                }));
+            }
+            Hold::Crossed(at) => {
+                let &(name, held_name, l) = named
+                    .get(at)
+                    .expect("the store names one of the caps it was given");
+                let spent = ledger.period_total(&l.key).await;
+                if spent.is_ok_and(|s| s.saturating_add(estimate) > l.max_usd_micros) {
+                    return Ok(Err(name));
+                }
+                let layer = period_crossed(limits, estimate, ledger, id).await;
+                return Ok(Err(layer.ok().flatten().unwrap_or(held_name)));
+            }
+            Hold::Unsupported => {}
         }
     }
-    Ok(match result? {
+    Ok(match period_crossed(limits, estimate, ledger, id).await? {
         Some(layer) => Err(layer),
         None => Ok(reserve(limits, id, estimate)),
     })
 }
 
+/// Runs `work` until it ends or `limit` passes. The timer starts only
+/// once `work` pends, so work that ends on its first poll, such as an
+/// in-memory ledger read, needs no timer driver. Dropping `work` at the
+/// limit releases what it holds. Returns its result, or None past `limit`.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
+    if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
+        return Some(done);
+    }
+    tokio::time::timeout(limit, work).await.ok()
+}
+
 /// Adds `estimate` under each distinct period key of `limits` for the
 /// ledger `id`. A zero estimate holds nothing and takes no slot, so its
 /// release never looks for a key another release already removed.
-/// Output: the reservation that gives it back.
+/// Returns the reservation that gives it back.
 fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
     if estimate == 0 {
         return Reservation {
             slots: Vec::new(),
             amount: 0,
+            stored: None,
         };
     }
     let mut slots: Vec<(usize, String)> = [&limits.scope, &limits.user]
@@ -348,14 +611,12 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
     Reservation {
         slots,
         amount: estimate,
+        stored: None,
     }
 }
 
-/// The first crossed layer for a call costing up to `estimate`. Each
-/// period key's reservations are read before its ledger total, so a call
-/// recorded and released between the two reads counts twice, never zero
-/// times. A key whose reservations plus `estimate` would overflow is
-/// crossed. Output: the layer, or None when the call fits.
+/// Returns the first crossed layer for a call costing up to `estimate`:
+/// the flat layers, then the period layers; None when the call fits.
 async fn crossed(
     limits: &Limits,
     price: &Price,
@@ -364,59 +625,250 @@ async fn crossed(
     ledger: &dyn UsageLedger,
     id: usize,
 ) -> Result<Option<&'static str>, CoreError> {
+    if let Some(layer) = flat_crossed(limits, price, run_spent, estimate) {
+        return Ok(Some(layer));
+    }
+    period_crossed(limits, estimate, ledger, id).await
+}
+
+/// The first crossed layer that needs no ledger: `unverified_price`,
+/// `call`, `run`. An empty set crosses nothing. Output: the layer, or None.
+fn flat_crossed(
+    limits: &Limits,
+    price: &Price,
+    run_spent: u64,
+    estimate: u64,
+) -> Option<&'static str> {
     if limits.is_empty() {
-        return Ok(None);
+        return None;
     }
     if !price.verified {
-        return Ok(Some("unverified_price"));
+        return Some("unverified_price");
     }
     if limits.call.is_some_and(|max| estimate > max) {
-        return Ok(Some("call"));
+        return Some("call");
     }
     if limits
         .run
         .is_some_and(|max| run_spent.saturating_add(estimate) > max)
     {
-        return Ok(Some("run"));
+        return Some("run");
     }
-    for (name, limit) in [("scope", &limits.scope), ("user", &limits.user)] {
+    None
+}
+
+/// Returns the first crossed period layer, `scope` then `user`. Each key's holds,
+/// in this process and in the store, are read before its ledger total, so
+/// a call recorded and released between the reads counts twice, never zero
+/// times. A key whose holds plus `estimate` would overflow is crossed. A
+/// cap crossed only with other calls' holds counted is `scope_held` or
+/// `user_held`, room that may come back once those calls are billed; a cap
+/// the recorded spend crosses on its own wins over a held one. None when
+/// the call fits.
+async fn period_crossed(
+    limits: &Limits,
+    estimate: u64,
+    ledger: &dyn UsageLedger,
+    id: usize,
+) -> Result<Option<&'static str>, CoreError> {
+    let mut first_held = None;
+    for (name, held_name, limit) in [
+        ("scope", "scope_held", &limits.scope),
+        ("user", "user_held", &limits.user),
+    ] {
         if let Some(l) = limit {
-            let held = reserved(id, &l.key);
-            let Some(holding) = held.checked_add(estimate) else {
-                return Ok(Some(name));
-            };
-            let total = ledger.period_total(&l.key).await?.saturating_add(holding);
-            if total > l.max_usd_micros {
+            let held = reserved(id, &l.key).checked_add(ledger.held(&l.key).await?);
+            let spent = ledger.period_total(&l.key).await?;
+            let over = held
+                .and_then(|h| h.checked_add(estimate))
+                .is_none_or(|holding| spent.saturating_add(holding) > l.max_usd_micros);
+            if !over {
+                continue;
+            }
+            if spent.saturating_add(estimate) > l.max_usd_micros {
                 return Ok(Some(name));
             }
+            assert!(
+                held.is_none_or(|h| h > 0),
+                "a cap crossed without a hold is spent"
+            );
+            first_held.get_or_insert(held_name);
         }
     }
-    Ok(None)
+    Ok(first_held)
+}
+
+/// The room left under the scope and user caps of `limits`: each cap
+/// minus its ledger total and its holds, in this process and in the
+/// store, and the smaller of the two. Read only, so a caller that spends
+/// it must still record what it spent. Output: the room, or `None` when
+/// no period cap is set.
+pub async fn period_room(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<u64>, CoreError> {
+    let id = ledger_id(ledger);
+    let mut room: Option<u64> = None;
+    for cap in [&limits.scope, &limits.user].into_iter().flatten() {
+        let held = reserved(id, &cap.key).saturating_add(ledger.held(&cap.key).await?);
+        let used = ledger.period_total(&cap.key).await?.saturating_add(held);
+        let left = cap.max_usd_micros.saturating_sub(used);
+        room = Some(room.map_or(left, |r| r.min(left)));
+    }
+    assert!(room.is_some() == (limits.scope.is_some() || limits.user.is_some()));
+    Ok(room)
+}
+
+/// A hold on the room left under the period caps of some limits, from
+/// `hold_period_room`. `release` ends it once the spend it covered is
+/// recorded. Dropping it keeps a store hold until the store expires it,
+/// and ends a hold kept in this process at once.
+#[must_use = "dropping the hold ends an in-process hold before the spend is recorded"]
+#[derive(Debug)]
+pub struct PeriodHold(Reservation);
+
+impl PeriodHold {
+    /// The amount held in USD micros: the most its holder may spend.
+    pub fn amount(&self) -> u64 {
+        self.0.amount
+    }
+
+    /// The id of the store's hold, `None` for one kept in this process.
+    /// Spend recorded with `UsageLedger::record_held` under this id ends
+    /// the hold on each key it records.
+    pub fn stored(&self) -> Option<u64> {
+        self.0.stored()
+    }
+
+    /// Ends the hold after the spend it covered is recorded.
+    /// Input: the ledger it was taken on. Output: the store's error.
+    pub async fn release(self, ledger: &dyn UsageLedger) -> Result<(), CoreError> {
+        self.0.release(ledger).await
+    }
+}
+
+/// Holds all the room left under the scope and user caps of `limits` on
+/// `ledger`, in the store when it keeps holds, else in this process, so
+/// a concurrent spender sees none of it until it is released; a room
+/// above `i64::MAX`, more than a SQL store holds, is held as `i64::MAX`.
+/// Output: `None` with no period cap, else the hold, of 0 when the room
+/// is gone or another admission took it between the read and the hold.
+pub async fn hold_period_room(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<PeriodHold>, CoreError> {
+    let Some(room) = period_room(limits, ledger).await? else {
+        return Ok(None);
+    };
+    let room = room.min(i64::MAX as u64);
+    let periods = Limits {
+        scope: limits.scope.clone(),
+        user: limits.user.clone(),
+        ..Limits::default()
+    };
+    let held = match admit(&periods, &Price::FREE, 0, room, ledger).await? {
+        Ok(reservation) => reservation,
+        Err(_) => reserve(&periods, ledger_id(ledger), 0),
+    };
+    assert!(held.amount <= room, "a hold never passes the room it read");
+    Ok(Some(PeriodHold(held)))
+}
+
+/// Holds `amount` under the scope and user caps of `limits` on `ledger`,
+/// as `admit` holds a call, for a spender outside a run such as a graph
+/// tool node. Input: limits, amount (clamped to `i64::MAX`), ledger.
+/// Output: `None` with no period cap or an amount of 0, else the hold or
+/// the crossed layer.
+pub async fn hold_room(
+    limits: &Limits,
+    amount: u64,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<Result<PeriodHold, &'static str>>, CoreError> {
+    if (limits.scope.is_none() && limits.user.is_none()) || amount == 0 {
+        return Ok(None);
+    }
+    let periods = Limits {
+        scope: limits.scope.clone(),
+        user: limits.user.clone(),
+        ..Limits::default()
+    };
+    let amount = amount.min(i64::MAX as u64);
+    let held = admit(&periods, &Price::FREE, 0, amount, ledger).await?;
+    assert!(
+        held.as_ref().is_ok_and(|r| r.amount == amount) || held.is_err(),
+        "a hold is the amount asked"
+    );
+    Ok(Some(held.map(PeriodHold)))
 }
 
 /// Adds one call's `usage` to the ledger under the scope and user keys of
 /// `limits`, when they are set, once per distinct key, so scope and user
-/// caps on one key charge it once. Returns the first ledger failure.
+/// caps on one key charge it once.
+///
+/// # Errors
+///
+/// Returns the first ledger failure; keys recorded before it stay
+/// recorded.
 pub async fn record(
     limits: &Limits,
     ledger: &dyn UsageLedger,
     usage: Usage,
 ) -> Result<(), CoreError> {
-    let mut keys: Vec<&str> = [&limits.scope, &limits.user]
-        .into_iter()
-        .flatten()
-        .map(|l| l.key.as_str())
-        .collect();
-    keys.dedup();
-    for key in keys {
-        ledger.record(key, usage).await?;
+    record_except(limits, ledger, usage, &[]).await
+}
+
+/// Adds `usage` to the ledger under the scope and user keys of `limits`,
+/// except the keys in `skip`, which already hold it in this ledger.
+/// Returns the first ledger failure.
+pub async fn record_except(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+    usage: Usage,
+    skip: &[String],
+) -> Result<(), CoreError> {
+    for key in period_keys(limits) {
+        if !skip.contains(&key) {
+            ledger.record(&key, usage).await?;
+        }
     }
     Ok(())
+}
+
+/// Takes the admission turn of the ledger `held` reserves on in this
+/// process, the one it was admitted on, so a run records their cost and
+/// drops them as one step for every admission there. No timeout bounds
+/// the turn: a record cut short may still land, and a retry would record
+/// it twice. Returns the turn, or `None` when `held` holds no in-process
+/// slot.
+pub(crate) async fn settling(held: &[Reservation]) -> Option<Turn> {
+    let mut slots = held.iter().flat_map(|r| &r.slots);
+    let (id, _) = slots.next()?;
+    assert!(
+        slots.all(|(at, _)| at == id),
+        "a run's kept holds share the ledger they were admitted on"
+    );
+    Some(Turn::take(*id).await)
+}
+
+/// Returns the scope and user keys of `limits`, in that order, once per
+/// distinct key, so scope and user caps on one key charge it once.
+/// Empty when neither period limit is set. The keys a run records its
+/// spend under.
+pub fn period_keys(limits: &Limits) -> Vec<String> {
+    let mut keys: Vec<String> = [&limits.scope, &limits.user]
+        .into_iter()
+        .flatten()
+        .map(|l| l.key.clone())
+        .collect();
+    keys.dedup();
+    assert!(keys.len() <= 2, "at most a scope and a user key");
+    keys
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use troupekit_providers::request::{IMAGE_URL_TOKENS, REQUEST_OVERHEAD_TOKENS};
 
     /// A ledger whose `period_total` reads its total, signals `read` and
     /// then yields once before returning, like a store whose read is a
@@ -439,6 +891,58 @@ mod tests {
         async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
             self.inner.record(key, usage).await
         }
+    }
+
+    #[tokio::test]
+    async fn in_memory_record_once_adds_each_op_and_key_once() {
+        let ledger = InMemoryLedger::default();
+        let paid = Usage {
+            cost_usd_micros: 10,
+            ..Usage::default()
+        };
+        ledger.record_once("user:1", paid, "r@0#0").await.unwrap();
+        ledger.record_once("user:1", paid, "r@0#0").await.unwrap();
+        assert_eq!(
+            ledger.period_total("user:1").await.unwrap(),
+            10,
+            "a repeated op and key added again"
+        );
+        ledger.record_once("team:1", paid, "r@0#0").await.unwrap();
+        assert_eq!(ledger.period_total("team:1").await.unwrap(), 10);
+        ledger.record_once("user:1", paid, "r@0#1").await.unwrap();
+        assert_eq!(ledger.period_total("user:1").await.unwrap(), 20);
+    }
+
+    #[tokio::test]
+    async fn in_memory_record_once_refuses_an_op_outside_1_to_512_chars() {
+        let ledger = InMemoryLedger::default();
+        let paid = Usage {
+            cost_usd_micros: 10,
+            ..Usage::default()
+        };
+        assert!(ledger.record_once("user:7", paid, "").await.is_err());
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"a".repeat(513))
+                .await
+                .is_err()
+        );
+        assert!(
+            ledger
+                .record_once("user:7", paid, &"é".repeat(513))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            ledger.period_total("user:7").await.unwrap(),
+            0,
+            "a refused op recorded"
+        );
+        let wide = "é".repeat(512);
+        assert!(wide.len() > 512);
+        ledger.record_once("user:7", paid, &wide).await.unwrap();
+        ledger.record_once("user:7", paid, &wide).await.unwrap();
+        assert_eq!(ledger.period_total("user:7").await.unwrap(), 10);
     }
 
     fn capped(key: &str, max_usd_micros: u64) -> Limits {
@@ -476,10 +980,15 @@ mod tests {
         let (second, ()) = tokio::join!(admit(&limits, &PRICE, 0, 100, &ledger), settle);
         assert_eq!(
             second.unwrap().err(),
-            Some("scope"),
+            Some("scope_held"),
             "a call recorded and released during the read was counted zero times"
         );
         assert_eq!(ledger.inner.usage("goal:race").cost_usd_micros, 100);
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope"),
+            "the next check still read the billed call as held"
+        );
     }
 
     #[tokio::test]
@@ -502,6 +1011,65 @@ mod tests {
         );
     }
 
+    /// A ledger whose reads never return, as a remote store that stopped
+    /// answering, with a short admission timeout.
+    struct HungLedger;
+
+    #[async_trait]
+    impl UsageLedger for HungLedger {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            std::future::pending().await
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn admission_timeout(&self) -> Duration {
+            Duration::from_millis(50)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_ledger_fails_its_admissions_and_frees_the_turn() {
+        let ledger = HungLedger;
+        let limits = capped("goal:hung", 150);
+        let (holder, waiter) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                admit(&limits, &PRICE, 0, 100, &ledger),
+                admit(&limits, &PRICE, 0, 100, &ledger)
+            )
+        })
+        .await
+        .expect("an admission waited on a hung ledger without end");
+        let id = ledger_id(&ledger);
+        for admitted in [holder, waiter] {
+            let err = admitted.expect_err("a hung ledger read admitted a call");
+            assert!(matches!(err, CoreError::Store(_)), "{err:?}");
+        }
+        assert_eq!(reserved(id, "goal:hung"), 0);
+        assert!(
+            !TURNS.lock().unwrap().contains_key(&id),
+            "a timed-out admission kept the ledger's lock"
+        );
+    }
+
+    #[test]
+    fn a_capped_admission_on_a_ready_ledger_needs_no_timer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ledger = InMemoryLedger::default();
+        let admitted = runtime.block_on(admit(
+            &capped("goal:timerless", 150),
+            &PRICE,
+            0,
+            100,
+            &ledger,
+        ));
+        assert!(admitted.unwrap().is_ok());
+    }
+
     #[tokio::test]
     async fn reservations_near_u64_max_refuse_instead_of_overflowing() {
         let ledger = InMemoryLedger::default();
@@ -512,7 +1080,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             check(&limits, &PRICE, 0, 2, &ledger).await.unwrap(),
-            Some("scope")
+            Some("scope_held")
         );
         drop(first);
         assert_eq!(reserved(ledger_id(&ledger), "goal:max"), 0);
@@ -534,13 +1102,347 @@ mod tests {
         );
     }
 
+    /// The shared state of a store that keeps holds: totals and live holds
+    /// per key, as several processes on one file would see them.
+    #[derive(Default)]
+    struct HoldStore {
+        totals: HashMap<String, u64>,
+        holds: BTreeMap<u64, (Vec<String>, u64)>,
+        next: u64,
+    }
+
+    /// One handle on a `HoldStore`. Two handles are two ledger values, so
+    /// the in-process table, keyed by ledger address, never joins them.
+    #[derive(Clone, Default)]
+    struct StoreHandle(Arc<Mutex<HoldStore>>);
+
+    impl HoldStore {
+        fn held(&self, key: &str) -> u64 {
+            self.holds
+                .values()
+                .filter(|(keys, _)| keys.iter().any(|k| k == key))
+                .map(|(_, amount)| amount)
+                .sum()
+        }
+    }
+
+    #[async_trait]
+    impl UsageLedger for StoreHandle {
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            Ok(self.0.lock().unwrap().totals.get(key).copied().unwrap_or(0))
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            *self.0.lock().unwrap().totals.entry(key.into()).or_default() += usage.cost_usd_micros;
+            Ok(())
+        }
+
+        async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+            assert!(amount > 0);
+            let mut store = self.0.lock().unwrap();
+            for (at, (key, max)) in caps.iter().enumerate() {
+                let total = store.totals.get(*key).copied().unwrap_or(0) + store.held(key) + amount;
+                if total > *max {
+                    return Ok(Hold::Crossed(at));
+                }
+            }
+            let mut keys: Vec<String> = caps.iter().map(|(k, _)| (*k).to_owned()).collect();
+            keys.dedup();
+            store.next += 1;
+            let id = store.next;
+            store.holds.insert(id, (keys, amount));
+            Ok(Hold::Held(id))
+        }
+
+        async fn held(&self, key: &str) -> Result<u64, CoreError> {
+            Ok(self.0.lock().unwrap().held(key))
+        }
+
+        async fn release(&self, id: u64) -> Result<(), CoreError> {
+            self.0.lock().unwrap().holds.remove(&id);
+            Ok(())
+        }
+    }
+
+    /// A ledger whose first `record` writes, signals `recorded` and then
+    /// waits for `resume` before returning, like a store whose write
+    /// commits before its await ends.
+    #[derive(Default)]
+    struct ParkingLedger {
+        inner: InMemoryLedger,
+        parked: std::sync::atomic::AtomicBool,
+        recorded: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl UsageLedger for ParkingLedger {
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            self.inner.period_total(key).await
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            self.inner.record(key, usage).await?;
+            if !self.parked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.recorded.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "a run's kept holds share the ledger they were admitted on")]
+    async fn settling_holds_admitted_on_two_ledgers_panics() {
+        let first = InMemoryLedger::default();
+        let second = InMemoryLedger::default();
+        let limits = capped("goal:two", 150);
+        let held = [
+            admit(&limits, &PRICE, 0, 100, &first)
+                .await
+                .unwrap()
+                .unwrap(),
+            admit(&limits, &PRICE, 0, 100, &second)
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        drop(settling(&held).await);
+    }
+
+    #[tokio::test]
+    async fn no_admission_sees_a_settling_cost_both_recorded_and_held() {
+        use futures_util::FutureExt;
+        let ledger = ParkingLedger::default();
+        let limits = capped("goal:settle", 150);
+        let first = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let cost = Usage {
+            cost_usd_micros: 40,
+            ..Usage::default()
+        };
+        let probe = async {
+            ledger.recorded.notified().await;
+            let mut next = std::pin::pin!(admit(&limits, &PRICE, 0, 100, &ledger));
+            let early = next.as_mut().now_or_never();
+            ledger.resume.notify_one();
+            match early {
+                Some(ran) => Err(ran.unwrap().err()),
+                None => Ok(next.await),
+            }
+        };
+        let settle = async {
+            let turn = settling(std::slice::from_ref(&first)).await;
+            assert!(turn.is_some(), "an in-process hold takes the turn");
+            let recorded = record(&limits, &ledger, cost).await;
+            drop(first);
+            drop(turn);
+            recorded
+        };
+        let (settled, next) = tokio::join!(settle, probe);
+        settled.unwrap();
+        let next = next
+            .expect("an admission ran between the record and the release of a settle")
+            .unwrap();
+        assert!(next.is_ok(), "the settled call left room: {next:?}");
+        drop(next);
+        assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 40);
+        assert_eq!(reserved(ledger_id(&ledger), "goal:settle"), 0);
+    }
+
+    #[tokio::test]
+    async fn two_ledger_values_over_one_store_share_the_hold() {
+        let first = StoreHandle::default();
+        let second = first.clone();
+        let limits = Limits {
+            user: Some(PeriodLimit {
+                key: "user:7".into(),
+                max_usd_micros: 150,
+            }),
+            ..Limits::default()
+        };
+        let held = admit(&limits, &PRICE, 0, 100, &first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            admit(&limits, &PRICE, 0, 100, &second).await.unwrap().err(),
+            Some("user_held"),
+            "another handle on the store took the last room"
+        );
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &second).await.unwrap(),
+            Some("user_held")
+        );
+        assert_eq!(check(&limits, &PRICE, 0, 50, &second).await.unwrap(), None);
+        assert!(
+            RESERVED
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(_, key)| key != "user:7")
+        );
+        held.release(&first).await.unwrap();
+        let again = admit(&limits, &PRICE, 0, 100, &second).await.unwrap();
+        assert!(again.is_ok(), "the released hold freed the room");
+        again.unwrap().release(&second).await.unwrap();
+        assert_eq!(second.held("user:7").await.unwrap(), 0);
+    }
+
+    /// A store that refuses every hold and fails every total read.
+    struct RefusingStore;
+
+    #[async_trait]
+    impl UsageLedger for RefusingStore {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            Err(CoreError::Store("database is locked".into()))
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn hold(&self, _caps: &[(&str, u64)], _amount: u64) -> Result<Hold, CoreError> {
+            Ok(Hold::Crossed(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_with_an_unread_total_is_held_and_never_admits() {
+        let limits = Limits {
+            user: Some(PeriodLimit {
+                key: "user:9".into(),
+                max_usd_micros: 1_000,
+            }),
+            ..Limits::default()
+        };
+        assert_eq!(
+            admit(&limits, &PRICE, 0, 20, &RefusingStore)
+                .await
+                .unwrap()
+                .err(),
+            Some("user_held"),
+            "a failed read after a store refusal admitted or named a spent cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_names_the_cap_it_crossed() {
+        let store = StoreHandle::default();
+        store
+            .record(
+                "user:8",
+                Usage {
+                    cost_usd_micros: 90,
+                    ..Usage::default()
+                },
+            )
+            .await
+            .unwrap();
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "team:8".into(),
+                max_usd_micros: 1_000,
+            }),
+            user: Some(PeriodLimit {
+                key: "user:8".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        assert_eq!(
+            admit(&limits, &PRICE, 0, 20, &store).await.unwrap().err(),
+            Some("user")
+        );
+        assert_eq!(
+            store.held("team:8").await.unwrap(),
+            0,
+            "a refusal holds nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_on_a_held_cap_names_another_cap_spent_alone() {
+        let store = StoreHandle::default();
+        let other = store.clone();
+        assert!(matches!(
+            other.hold(&[("team:3", 1_000)], 990).await.unwrap(),
+            Hold::Held(_)
+        ));
+        store
+            .record(
+                "user:3",
+                Usage {
+                    cost_usd_micros: 90,
+                    ..Usage::default()
+                },
+            )
+            .await
+            .unwrap();
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "team:3".into(),
+                max_usd_micros: 1_000,
+            }),
+            user: Some(PeriodLimit {
+                key: "user:3".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        assert_eq!(
+            admit(&limits, &PRICE, 0, 20, &store).await.unwrap().err(),
+            Some("user"),
+            "the store named the held scope cap, but user is spent on its own"
+        );
+        assert_eq!(
+            check(&limits, &PRICE, 0, 20, &store).await.unwrap(),
+            Some("user")
+        );
+        assert_eq!(
+            store.held("team:3").await.unwrap(),
+            990,
+            "a refusal holds nothing"
+        );
+        assert_eq!(store.held("user:3").await.unwrap(), 0);
+    }
+
     const PRICE: Price = Price {
         input_usd_micros_per_mtok: 1_000_000,
         output_usd_micros_per_mtok: 2_000_000,
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
+
+    #[test]
+    fn estimate_prices_the_prompt_as_a_cold_cache_write() {
+        let cached = Price {
+            cache_write_usd_micros_per_mtok: Some(1_250_000),
+            ..PRICE
+        };
+        let r = req();
+        let bytes = serde_json::to_string(&r.messages).unwrap().len() + 2;
+        let input = bytes as u64 + REQUEST_OVERHEAD_TOKENS;
+        assert_eq!(
+            estimate(&r, &cached),
+            input * 2 + 2_000,
+            "a cold 1-hour write costs twice the input"
+        );
+        assert_eq!(
+            estimate(&r, &PRICE),
+            input * 2 + 2_000,
+            "an unset write price bills a cold write at twice the input, so the bound does too"
+        );
+        assert_eq!(
+            estimate_calls(&r, &cached, 1),
+            estimate_calls(&r, &PRICE, 1)
+        );
+    }
 
     fn req() -> CompletionRequest {
         CompletionRequest::user("x".repeat(400), 1000)
@@ -551,9 +1453,9 @@ mod tests {
         let r = req();
         let one = estimate(&r, &PRICE);
         assert_eq!(estimate_calls(&r, &PRICE, 0), one);
-        let resend = (1000 + RESEND_NOTE_BYTES.div_ceil(4)) as u64;
-        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + resend);
-        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + resend));
+        let resend = (1000 + RESEND_NOTE_BYTES) as u64;
+        assert_eq!(estimate_calls(&r, &PRICE, 1), one + one + 2 * resend);
+        assert_eq!(estimate_calls(&r, &PRICE, 2), one + 2 * (one + 2 * resend));
         assert_eq!(estimate_calls(&r, &Price::FREE, 3), 0);
     }
 
@@ -561,13 +1463,15 @@ mod tests {
     fn estimate_is_worst_case() {
         let r = req();
         let bytes = serde_json::to_string(&r.messages).unwrap().len() + 2;
-        let input = bytes.div_ceil(4) as u64;
+        let input = bytes as u64 + REQUEST_OVERHEAD_TOKENS;
         assert_eq!(
             estimate(&r, &PRICE),
             PRICE.cost_usd_micros(&Usage {
                 input_tokens: input,
                 output_tokens: 1000,
-                cost_usd_micros: 0
+                cost_usd_micros: 0,
+                cache_write_tokens: input,
+                ..Default::default()
             })
         );
         assert!(estimate(&r, &PRICE) >= 2000 + 100);
@@ -591,7 +1495,48 @@ mod tests {
         });
         let tools = serde_json::to_string(&r.tools).unwrap().len() as u64;
         assert!(estimate(&r, &priced) >= base + 30_000);
-        assert!(estimate(&r, &priced) <= base + 30_000 + tools.div_ceil(4) + 1);
+        assert!(estimate(&r, &priced) <= base + 30_000 + 2 * tools);
+    }
+
+    #[test]
+    fn dense_script_input_is_counted_at_one_token_per_byte() {
+        let text = "漢字かな".repeat(250);
+        let r = CompletionRequest::user(text.clone(), 1);
+        let floor = PRICE.cost_usd_micros(&Usage {
+            input_tokens: text.len() as u64 + REQUEST_OVERHEAD_TOKENS,
+            output_tokens: 1,
+            cost_usd_micros: 0,
+            ..Default::default()
+        });
+        assert!(
+            estimate(&r, &PRICE) >= floor,
+            "a token-dense input was estimated below one token per byte"
+        );
+    }
+
+    #[test]
+    fn output_schema_and_url_images_are_counted() {
+        use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
+        let mut r = req();
+        let base = estimate(&r, &PRICE);
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let schema_bytes = serde_json::to_string(&schema).unwrap().len() as u64;
+        r.output_schema = Some(schema);
+        assert_eq!(estimate(&r, &PRICE), base + 2 * schema_bytes);
+        let with_schema = estimate(&r, &PRICE);
+        r.messages.push(
+            Message::new(
+                Role::User,
+                vec![ContentPart::Image {
+                    media_type: "image/png".into(),
+                    source: MediaSource::Url {
+                        url: "https://x.test/a.png".into(),
+                    },
+                }],
+            )
+            .unwrap(),
+        );
+        assert!(estimate(&r, &PRICE) >= with_schema + IMAGE_URL_TOKENS);
     }
 
     #[tokio::test]
@@ -697,6 +1642,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cap_crossed_only_by_a_hold_is_held_and_a_spent_cap_wins() {
+        let ledger = InMemoryLedger::default();
+        let scope = capped("goal:held", 150);
+        let hold = admit(&scope, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            check(&scope, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope_held"),
+            "a pause another call's hold caused reads like a spent cap"
+        );
+        let spent = |n| Usage {
+            cost_usd_micros: n,
+            ..Usage::default()
+        };
+        ledger.record("user:spent", spent(100)).await.unwrap();
+        let both = Limits {
+            user: Some(PeriodLimit {
+                key: "user:spent".into(),
+                max_usd_micros: 150,
+            }),
+            ..scope.clone()
+        };
+        assert_eq!(
+            check(&both, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("user"),
+            "a held scope hid a user cap the recorded spend crosses"
+        );
+        ledger.record("goal:held", spent(100)).await.unwrap();
+        assert_eq!(
+            check(&scope, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope"),
+            "a cap the recorded spend crosses on its own read as held"
+        );
+        drop(hold);
+        assert_eq!(
+            check(&scope, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope")
+        );
+        assert_eq!(check(&scope, &PRICE, 0, 50, &ledger).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn concurrent_checks_never_share_the_last_room() {
         let ledger = InMemoryLedger::default();
         let limits = Limits {
@@ -723,7 +1712,7 @@ mod tests {
         let held = if a.is_ok() { a } else { b }.unwrap();
         assert_eq!(
             check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
-            Some("scope"),
+            Some("scope_held"),
             "a third check passed while the first call was in flight"
         );
         record(
@@ -882,6 +1871,7 @@ mod tests {
             input_tokens: 3,
             output_tokens: 4,
             cost_usd_micros: 7,
+            ..Default::default()
         };
         record(&limits, &ledger, u).await.unwrap();
         record(&limits, &ledger, u).await.unwrap();
@@ -889,5 +1879,52 @@ mod tests {
         assert_eq!(ledger.usage("goal:1"), u + u);
         assert_eq!(ledger.period_total("user:1").await.unwrap(), 14);
         assert_eq!(ledger.usage("other"), Usage::default());
+    }
+
+    #[test]
+    fn a_split_hold_frees_each_slot_once_wherever_it_ends() {
+        let limits = Limits {
+            scope: Some(PeriodLimit {
+                key: "split:scope".into(),
+                max_usd_micros: 100,
+            }),
+            user: Some(PeriodLimit {
+                key: "split:user".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        let id = 0x5911_7001;
+        let mut r = reserve(&limits, id, 7);
+        assert_eq!(reserved(id, "split:scope"), 7);
+        assert_eq!(reserved(id, "split:user"), 7);
+        let part = r.split_off(&["split:user".into()]).unwrap();
+        assert!(r.split_off(&["split:user".into()]).is_none());
+        drop(r);
+        assert_eq!(reserved(id, "split:scope"), 0);
+        assert_eq!(reserved(id, "split:user"), 7, "the split part still holds");
+        let room = Arc::new(HandedRoom::new(vec![part]));
+        let copy = room.clone();
+        let taken = copy.take();
+        assert!(room.take().is_empty(), "a hold was taken twice");
+        drop((room, copy));
+        assert_eq!(
+            reserved(id, "split:user"),
+            7,
+            "the taker's hold was freed early"
+        );
+        drop(taken);
+        assert_eq!(reserved(id, "split:user"), 0);
+        let mut r = reserve(&limits, id, 5);
+        let part = r.split_off(&["split:scope".into()]).unwrap();
+        drop(Arc::new(HandedRoom::new(vec![part])));
+        assert_eq!(
+            reserved(id, "split:scope"),
+            0,
+            "a dropped hand-over leaked its room"
+        );
+        assert_eq!(reserved(id, "split:user"), 5);
+        drop(r);
+        assert_eq!(reserved(id, "split:user"), 0);
     }
 }

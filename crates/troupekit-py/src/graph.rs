@@ -1,7 +1,8 @@
 use crate::agent::AgentBuilder;
-use crate::block::wait;
+use crate::block::{Cancel, flag, wait, wait_or_cancel};
 use crate::host::{PyTool, PyTraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
+use crate::records::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -33,8 +34,53 @@ impl GraphBuilder {
         GraphBuilder(self.0.edge(from, to))
     }
 
+    fn parallel(&self, from: String, to: Vec<String>) -> Self {
+        GraphBuilder(self.0.parallel(from, to))
+    }
+
+    fn join(&self, id: String, from: Vec<String>) -> Self {
+        GraphBuilder(self.0.join(id, from))
+    }
+
+    fn join_any(&self, id: String, from: Vec<String>) -> Self {
+        GraphBuilder(self.0.join_any(id, from))
+    }
+
+    fn approval(&self, id: String, prompt: String) -> Self {
+        GraphBuilder(self.0.approval(id, prompt))
+    }
+
+    fn question(&self, id: String, prompt: String, routes: Vec<QuestionRoute>) -> Self {
+        GraphBuilder(
+            self.0
+                .question(id, prompt, routes.into_iter().map(Into::into).collect()),
+        )
+    }
+
+    fn reducer(&self, join: String, reducer: Reducer) -> Self {
+        GraphBuilder(self.0.reducer(join, reducer.into()))
+    }
+
     fn sqlite(&self, path: String) -> Self {
         GraphBuilder(self.0.sqlite(path))
+    }
+
+    fn lease_ms(&self, lease_ms: u64) -> Self {
+        GraphBuilder(self.0.lease_ms(lease_ms))
+    }
+
+    #[pyo3(signature = (path, options=None, key=None))]
+    fn sqlite_with(
+        &self,
+        path: String,
+        options: Option<SqliteOptions>,
+        key: Option<PyRef<'_, StoreKey>>,
+    ) -> Self {
+        let options = options.map_or_else(Default::default, Into::into);
+        GraphBuilder(
+            self.0
+                .sqlite_with(path, options, key.map(|key| key.0.clone())),
+        )
     }
 
     fn max_steps(&self, steps: u32) -> Self {
@@ -90,24 +136,87 @@ pub struct GraphHandle(Arc<neutral::GraphHandle>);
 
 #[pymethods]
 impl GraphHandle {
-    fn run(&self, py: Python<'_>, input: String) -> PyResult<String> {
-        wait(py, self.0.run(input))
+    #[pyo3(signature = (input, *, _cancel=None))]
+    fn run(
+        &self,
+        py: Python<'_>,
+        input: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.run(input), flag(_cancel))
     }
 
-    fn run_result(&self, py: Python<'_>, input: String) -> PyResult<GraphResult> {
-        wait(py, self.0.run_result(input)).map(Into::into)
+    #[pyo3(signature = (input, *, _cancel=None))]
+    fn run_result(
+        &self,
+        py: Python<'_>,
+        input: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<GraphResult> {
+        wait_or_cancel(py, self.0.run_result(input), flag(_cancel)).map(Into::into)
     }
 
     fn start(&self, py: Python<'_>, input: String) -> PyResult<String> {
         wait(py, self.0.start(input))
     }
 
-    fn resume(&self, py: Python<'_>, run_id: String) -> PyResult<String> {
-        wait(py, self.0.resume(run_id))
+    #[pyo3(signature = (run_id, *, _cancel=None))]
+    fn resume(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.resume(run_id), flag(_cancel))
     }
 
-    fn resume_for(&self, py: Python<'_>, run_id: String, budget_ms: u64) -> PyResult<Progress> {
-        wait(py, self.0.resume_for(run_id, budget_ms)).map(Into::into)
+    #[pyo3(signature = (run_id, budget_ms, *, _cancel=None))]
+    fn resume_for(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        budget_ms: u64,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<Progress> {
+        wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(_cancel)).map(Into::into)
+    }
+
+    fn history(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<Checkpoint>> {
+        wait(py, self.0.history(run_id)).map(|h| h.into_iter().map(Into::into).collect())
+    }
+
+    fn fork(&self, py: Python<'_>, run_id: String, step: u64) -> PyResult<String> {
+        wait(py, self.0.fork(run_id, step))
+    }
+
+    fn forks(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<ForkLink>> {
+        wait(py, self.0.forks(run_id)).map(|l| l.into_iter().map(Into::into).collect())
+    }
+
+    fn replay_from(&self, py: Python<'_>, run_id: String, node: String) -> PyResult<String> {
+        wait(py, self.0.replay_from(run_id, node))
+    }
+
+    #[pyo3(signature = (run_id, node, value_json, *, _cancel=None))]
+    fn answer(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        node: String,
+        value_json: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.answer(run_id, node, value_json), flag(_cancel))
+    }
+
+    fn update_state(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> PyResult<()> {
+        wait(py, self.0.update_state(run_id, node, value_json))
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

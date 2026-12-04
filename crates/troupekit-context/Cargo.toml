@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["rag", "embeddings", "hybrid-search", "memory", "llm"]
 categories = ["text-processing"]
@@ -12,19 +13,14 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
 troupekit-core.workspace = true
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.0", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
-fastembed = { version = "7", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"], optional = true }
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"], optional = true }
-
-[features]
-onnx = ["dep:fastembed", "dep:tokenizers"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -35,9 +31,8 @@ tempfile = "3"
 name = "main"
 path = "tests/main.rs"
 
-[[example]]
-name = "embed_fixture"
-required-features = ["onnx"]
-
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

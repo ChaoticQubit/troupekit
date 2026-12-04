@@ -1,6 +1,7 @@
 use crate::agent::Agent;
 use crate::error::KitError;
 use crate::graph::Graph;
+use crate::laws::open_nonblocking;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use troupekit_providers::request::{CompletionRequest, CompletionResponse, Delta}
 use troupekit_providers::route::{
     DeviceState, NetworkState, RouteError, RoutePolicy, RouteTags, RoutedModel,
 };
-use troupekit_providers::{Model, Price};
+use troupekit_providers::{FailedCall, Model, Price};
 
 const LOCAL: &str = "local";
 const CLOUD: &str = "cloud";
@@ -39,10 +40,19 @@ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     }
 }
 
+/// Reads and parses the route policy file at `path`: a regular file of at
+/// most `RoutePolicy::MAX_BYTES`, opened without waiting on a named pipe.
+/// Errors name `owner` and the reason the file was refused.
 fn read_policy(owner: &str, path: &Path) -> Result<RoutePolicy, KitError> {
     let shown = path.display().to_string();
     let fail = |m: String| KitError::config(owner, format!("route file `{shown}` {m}"));
-    let file = std::fs::File::open(path).map_err(|e| fail(format!("cannot be read: {e}")))?;
+    let file = open_nonblocking(path).map_err(|e| fail(format!("cannot be read: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| fail(format!("cannot be read: {e}")))?;
+    if !meta.is_file() {
+        return Err(fail("is not a regular file".into()));
+    }
     let limit = u64::try_from(RoutePolicy::MAX_BYTES).expect("64 KiB fits in u64");
     let mut text = String::new();
     file.take(limit + 1)
@@ -113,7 +123,7 @@ impl RouteConfig {
     /// Picks the model handle the agent runs on; a route keeps its daily
     /// cloud spend in `ledger`. `cloud` resolves the `.model(..)` selector
     /// and is called only when the result can use it, so a private or
-    /// local-only agent needs no cloud key. Output: the handle or an error.
+    /// local-only agent needs no cloud key.
     pub(crate) fn handle(
         &self,
         owner: &str,
@@ -148,14 +158,14 @@ impl RouteConfig {
                         return Err(KitError::config(
                             owner,
                             "route target `local` needs an on-device model: call .local(..)",
-                        ))
+                        ));
                     }
                 },
                 CLOUD if self.local_only => {
                     return Err(KitError::config(
                         owner,
                         "route target `cloud` needs a cloud model: call .model(\"vendor/model\")",
-                    ))
+                    ));
                 }
                 CLOUD if self.private => builder.remote(CLOUD, Arc::new(Unreachable), Price::FREE),
                 CLOUD => {
@@ -167,9 +177,9 @@ impl RouteConfig {
                     return Err(KitError::config(
                         owner,
                         format!(
-                        "route target `{other}` is not a kit target: name them `local` and `cloud`"
-                    ),
-                    ))
+                            "route target `{other}` is not a kit target: name them `local` and `cloud`"
+                        ),
+                    ));
                 }
             };
         }
@@ -240,6 +250,23 @@ impl Model for Unreachable {
         _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
         Err(unreachable_call())
+    }
+
+    /// Fails like `complete` with zero usage, since no request is sent.
+    async fn complete_billed(
+        &self,
+        _req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(FailedCall::from(unreachable_call()))
+    }
+
+    /// Fails like `stream` with zero usage, since no request is sent.
+    async fn stream_billed(
+        &self,
+        _req: &CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        Err(FailedCall::from(unreachable_call()))
     }
 }
 

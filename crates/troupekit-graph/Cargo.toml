@@ -5,6 +5,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords = ["workflow", "llm", "agents", "durable", "human-in-the-loop"]
 categories = ["asynchronous"]
@@ -12,11 +13,11 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.0", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.0", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.0", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.1", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.1", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -30,7 +31,8 @@ reqwest = ["troupekit-agent/reqwest", "troupekit-tools/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
-schemars = "1"
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite" }
+tempfile = "3"
 
 [[test]]
 name = "main"
@@ -38,3 +40,6 @@ path = "tests/main.rs"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

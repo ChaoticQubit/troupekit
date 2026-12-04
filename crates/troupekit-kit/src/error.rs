@@ -1,6 +1,6 @@
 use troupekit_agent::{AgentError, PersonaError};
 use troupekit_core::error::CoreError;
-use troupekit_core::event::PauseReason;
+use troupekit_core::event::{PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, WorkflowError};
 use troupekit_providers::CatalogError;
@@ -8,59 +8,113 @@ use troupekit_tools::ToolError;
 
 /// Every failure of the kit: builder settings, catalog and key problems,
 /// and the wrapped engine errors, plus run outcomes that are not an answer.
+///
 /// Messages name the agent and the fix; they never hold an API key.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KitError {
+    /// A builder setting is wrong or missing; `agent` names the agent,
+    /// graph or run it belongs to.
     #[error("agent `{agent}`: {message}")]
     Config { agent: String, message: String },
+    /// A catalog model's vendor needs an API key and none was set.
     #[error("vendor `{vendor}` needs an API key: set {env} or call .api_key(..)")]
     MissingKey { vendor: String, env: String },
+    /// The model selector is not in the catalog; `hint` lists what is.
     #[error("agent `{agent}`: {source}; {hint}")]
     Catalog {
         agent: String,
         source: CatalogError,
         hint: String,
     },
+    /// The persona built from the settings or the TOML is invalid.
     #[error(transparent)]
     Persona(#[from] PersonaError),
+    /// The agent engine refused to start or restore a run.
     #[error(transparent)]
     Agent(#[from] AgentError),
+    /// A tool could not be registered, such as under a taken name.
     #[error(transparent)]
     Tool(#[from] ToolError),
+    /// A graph's generated workflow is invalid.
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
+    /// The graph engine refused to start or restore a run.
     #[error(transparent)]
     Graph(#[from] GraphError),
+    /// A store could not be opened, read or written.
     #[error(transparent)]
     Store(#[from] CoreError),
+    /// Memory or knowledge failed, such as a folder ingest.
     #[cfg(feature = "knowledge")]
     #[error(transparent)]
     Context(#[from] troupekit_context::ContextError),
+    /// A route policy is invalid or does not fit this agent.
     #[error(transparent)]
     Route(troupekit_providers::route::RouteError),
+    /// An on-device model failed: catalog, cache, load or inference.
     #[cfg(feature = "local")]
     #[error(transparent)]
     Local(#[from] troupekit_local::LocalError),
+    /// The run ended failed, for the reason given.
     #[error("run {run_id} failed: {reason}")]
     Failed { run_id: RunId, reason: String },
+    /// The run ended failed because a host model failed it in its own
+    /// callback. Displays as [`Failed`](Self::Failed) does.
     #[error("run {run_id} failed: {reason}")]
     HostFailed { run_id: RunId, reason: String },
+    /// The run paused on a budget limit, an approval or a question, and
+    /// can be resumed.
     #[error("run {run_id} paused: {reason:?}")]
     Paused { run_id: RunId, reason: PauseReason },
+    /// The run was stopped after its step in flight and can be resumed
+    /// from its last checkpoint.
     #[error("run {run_id} was cancelled; resume it from its last checkpoint")]
     Cancelled { run_id: RunId },
+    /// Transient provider failures used up the retry budget.
     #[error("run {run_id}: gave up after {attempts} retries: {last_error}")]
     Retries {
         run_id: RunId,
         attempts: u32,
         last_error: String,
     },
+    /// Run `run_id` lost its lease or save to another holder before its
+    /// step was saved, so the saved run is the other holder's. What it
+    /// owed was recorded in the ledger, by hold or op where it had one;
+    /// `unsettled` names each entry the ledger refused.
+    #[error("{}: {source}", troupekit_graph::settle::lost_text(*.run_id, .unsettled))]
+    LeaseLost {
+        run_id: RunId,
+        unsettled: Vec<troupekit_graph::settle::Unsettled>,
+        source: CoreError,
+    },
     #[error("run {run_id}: {source}")]
     InRun {
         run_id: RunId,
         source: Box<KitError>,
     },
+    /// A build's knowledge ingest paid for embeds the ledger would not
+    /// record. `owed` names each period key and the usage it misses;
+    /// `debt_holds` pairs each paid key with the debt hold that keeps it
+    /// counted. Settle each with `record_held(key, usage, hold)`; release
+    /// is cleanup. Never re-run a settle that succeeded. A retried one is
+    /// safe while the store keeps the released hold (30 days on SQLite and
+    /// Postgres); after that `record_held` records as `record` does.
+    #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted): {source}", owed_text(.owed), .debt_holds.len())]
+    SpendNotRecorded {
+        owed: Vec<(String, Usage)>,
+        debt_holds: Vec<(String, u64)>,
+        source: CoreError,
+    },
+}
+
+/// Names each owed key with its USD micros, for `SpendNotRecorded`.
+fn owed_text(owed: &[(String, Usage)]) -> String {
+    let each: Vec<String> = owed
+        .iter()
+        .map(|(key, usage)| format!("{} USD micros under `{key}`", usage.cost_usd_micros))
+        .collect();
+    each.join(", ")
 }
 
 impl KitError {
@@ -71,10 +125,9 @@ impl KitError {
         }
     }
 
-    /// Builds the error of run `run_id` that failed with `reason`.
-    /// Input: `host` is true when a host model failed the run in its own
-    /// callback, read from the run's typed state. Output: `HostFailed`
-    /// then, else `Failed`; both display the same message.
+    /// Builds the error of run `run_id` that failed with `reason`:
+    /// `HostFailed` when `host` is set, because a host model failed the run
+    /// in its own callback, else `Failed`. Both display the same message.
     pub(crate) fn failed(run_id: RunId, reason: String, host: bool) -> Self {
         if host {
             KitError::HostFailed { run_id, reason }
@@ -83,9 +136,9 @@ impl KitError {
         }
     }
 
-    /// Ties an execution failure to run `run_id`, so the caller can
-    /// resume or inspect it. Input: the run id and the failure.
-    /// Output: `InRun`, or `err` as is when it already names a run.
+    /// Ties an execution failure to run `run_id` as `InRun`, so the caller
+    /// can resume or inspect it; `err` is returned as is when it already
+    /// names a run.
     pub(crate) fn in_run(run_id: RunId, err: KitError) -> Self {
         if err.run_id().is_some() {
             return err;
@@ -96,9 +149,9 @@ impl KitError {
         }
     }
 
-    /// Returns the run this error belongs to, for traces and callers.
-    /// Input: any error. Output: the run id of a failed, paused,
-    /// cancelled, retried or wrapped run; `None` for pre-run errors.
+    /// Returns the run this error belongs to, for traces and callers: the
+    /// run id of a failed, paused, cancelled, retried or wrapped run, and
+    /// `None` for pre-run errors.
     pub(crate) fn run_id(&self) -> Option<RunId> {
         match self {
             KitError::Failed { run_id, .. }
@@ -106,6 +159,7 @@ impl KitError {
             | KitError::Paused { run_id, .. }
             | KitError::Cancelled { run_id }
             | KitError::Retries { run_id, .. }
+            | KitError::LeaseLost { run_id, .. }
             | KitError::InRun { run_id, .. } => Some(*run_id),
             _ => None,
         }

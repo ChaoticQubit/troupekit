@@ -6,7 +6,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::secret::Secret;
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 use troupekit_tools::Tool;
@@ -19,7 +19,7 @@ pub const SSE_HI: &str = concat!(
     "data: [DONE]\n\n",
 );
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 pub struct AddArgs {
     pub a: i64,
     pub b: i64,
@@ -66,6 +66,7 @@ pub fn calc_model() -> Arc<dyn Model> {
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),

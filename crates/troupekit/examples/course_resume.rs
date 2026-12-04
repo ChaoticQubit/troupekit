@@ -3,9 +3,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use troupekit::ToolContext;
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
-use troupekit::ToolContext;
 
 const MODE: &str = "COURSE_RESUME_MODE";
 const DIR: &str = "COURSE_RESUME_DIR";
@@ -82,7 +82,8 @@ fn child(mode: &str, folder: &Path, run: Option<&str>) -> Result<bool, Box<dyn E
 /// Parent: starts a child that dies inside the second step, then a second
 /// child that resumes the same run, then counts how often each step ran.
 /// Children: run or resume the pipeline. Input: none, no key needed.
-/// Output: the report and the step counts on stdout.
+/// Output: the report and the step counts on stdout; an error exit when
+/// a count differs from gather 1, condense 2, publish 1.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     match std::env::var(MODE).as_deref() {
@@ -107,16 +108,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let folder = tempfile::tempdir()?;
             let first = child("crash", folder.path(), None)?;
             println!("first process finished cleanly: {first}");
+            if first {
+                return Err("the crash child exited cleanly instead of dying in condense".into());
+            }
             let run = std::fs::read_to_string(folder.path().join("run-id"))?;
             println!("run {run} was left halfway");
             if !child("resume", folder.path(), Some(&run))? {
                 return Err("the resume child failed".into());
             }
             let log = std::fs::read_to_string(folder.path().join("steps.log"))?;
-            for step in ["gather", "condense", "publish"] {
-                println!(
-                    "{step} ran {} time(s)",
-                    log.lines().filter(|l| *l == step).count()
+            let mut wrong = Vec::new();
+            for (step, want) in [("gather", 1), ("condense", 2), ("publish", 1)] {
+                let ran = log.lines().filter(|l| *l == step).count();
+                println!("{step} ran {ran} time(s)");
+                if ran != want {
+                    wrong.push(format!("{step} ran {ran} time(s), expected {want}"));
+                }
+            }
+            if !wrong.is_empty() {
+                return Err(
+                    format!("the resume did not behave as claimed: {}", wrong.join("; ")).into(),
                 );
             }
             Ok(())

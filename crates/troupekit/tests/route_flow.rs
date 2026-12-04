@@ -1,10 +1,10 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use troupekit::core::secret::Secret;
 use troupekit::{Agent, KitError, Storage};
+use troupekit_providers::Price;
 use troupekit_providers::route::RoutePolicy;
 use troupekit_providers::transport::{Scripted, ScriptedTransport};
-use troupekit_providers::Price;
 
 const KEY: &str = "sk-TROUPEKIT-ROUTE-0123456789";
 

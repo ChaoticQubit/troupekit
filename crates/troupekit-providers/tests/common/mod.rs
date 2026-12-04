@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
@@ -70,6 +70,9 @@ pub fn rich_request() -> CompletionRequest {
         max_tokens: 1024,
         temperature: Some(0.5),
         output_schema: Some(json!({"type":"object","properties":{"plan":{"type":"string"}}})),
+        cache: None,
+        cache_scope: None,
+        keep_reasoning: false,
     }
 }
 
@@ -109,26 +112,44 @@ pub fn stream_deltas(protocol: Protocol, text: &str) -> (Vec<Delta>, CompletionR
     (deltas, response)
 }
 
-pub fn expected_reply(call_id: &str) -> CompletionResponse {
+/// The reply every golden fixture of `protocol` folds to: its reasoning
+/// part first where the fixture carries one (Anthropic and Gemini, kept
+/// since 069ed7e5), then the text and the `call_id` tool call. Anthropic
+/// reports 2 cache-read tokens, decoded since f0d69a0b.
+pub fn expected_reply(protocol: Protocol, call_id: &str) -> CompletionResponse {
+    let mut parts = match protocol {
+        Protocol::Anthropic => vec![ContentPart::Reasoning {
+            text: String::new(),
+            block: json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+        }],
+        Protocol::Gemini => vec![ContentPart::Reasoning {
+            text: "Weighing rest days.".into(),
+            block: json!({"thinking": "Weighing rest days.", "thought": true}),
+        }],
+        _ => Vec::new(),
+    };
+    parts.extend([
+        ContentPart::Text {
+            text: "Mon: run 5k.".into(),
+        },
+        ContentPart::ToolCall {
+            id: call_id.into(),
+            name: "calendar".into(),
+            arguments: json!({"days": 3}),
+        },
+    ]);
     CompletionResponse {
-        message: Message::new(
-            Role::Assistant,
-            vec![
-                ContentPart::Text {
-                    text: "Mon: run 5k.".into(),
-                },
-                ContentPart::ToolCall {
-                    id: call_id.into(),
-                    name: "calendar".into(),
-                    arguments: json!({"days": 3}),
-                },
-            ],
-        )
-        .unwrap(),
+        message: Message::new(Role::Assistant, parts).unwrap(),
         usage: Usage {
             input_tokens: 12,
             output_tokens: 30,
             cost_usd_micros: 0,
+            cache_read_tokens: if protocol == Protocol::Anthropic {
+                2
+            } else {
+                0
+            },
+            ..Default::default()
         },
         stop: StopReason::ToolUse,
     }

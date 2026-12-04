@@ -1,10 +1,10 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use troupekit::ToolContext;
 use troupekit::agent::Limits;
 use troupekit::core::ids::RunId;
 use troupekit::prelude::*;
-use troupekit::ToolContext;
 
 const MODEL: &str = "anthropic/claude-haiku-5-5";
 const MODE: &str = "COURSE_RESEARCH_MODE";
@@ -101,7 +101,8 @@ fn child(mode: &str, folder: &Path, run: Option<&str>) -> Result<bool, Box<dyn E
 /// Parent: a first child dies after the outline step, a second child
 /// resumes the run; the two outline copies are compared to show the
 /// outline agent was not asked again. Input: ANTHROPIC_API_KEY. Output:
-/// the comparison and the report on stdout.
+/// the comparison and the report on stdout; an error exit when the
+/// outlines differ or the report is empty.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     match mode().as_str() {
@@ -121,10 +122,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             let folder = tempfile::tempdir()?;
-            println!(
-                "first process finished cleanly: {}",
-                child("crash", folder.path(), None)?
-            );
+            let first = child("crash", folder.path(), None)?;
+            println!("first process finished cleanly: {first}");
+            if first {
+                return Err("the crash child exited cleanly instead of dying in hold".into());
+            }
             let run = std::fs::read_to_string(folder.path().join("run-id"))?;
             if !child("resume", folder.path(), Some(&run))? {
                 return Err("the resume child failed".into());
@@ -132,10 +134,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let before = std::fs::read_to_string(folder.path().join("outline-crash.txt"))?;
             let after = std::fs::read_to_string(folder.path().join("outline-resume.txt"))?;
             println!("outline identical in both processes: {}", before == after);
-            println!(
-                "\n{}",
-                std::fs::read_to_string(folder.path().join("report.md"))?
-            );
+            if before.trim().is_empty() {
+                return Err("the outline agent wrote an empty outline before the crash".into());
+            }
+            if before != after {
+                return Err("the resumed process got a different outline: the outline agent ran again instead of reading the checkpoint".into());
+            }
+            let report = std::fs::read_to_string(folder.path().join("report.md"))?;
+            if report.trim().is_empty() {
+                return Err("the resumed run saved an empty report".into());
+            }
+            println!("\n{report}");
             Ok(())
         }
     }

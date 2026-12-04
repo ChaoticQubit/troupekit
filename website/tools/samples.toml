@@ -25,7 +25,7 @@ files = ["crates/troupekit-kit/tests/memory.rs"]
 [[block]]
 page = "concepts/knowledge.md"
 n = 2
-starts = "pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {"
+starts = "pub async fn open("
 files = ["crates/troupekit/examples/support/agent.rs"]
 
 [[block]]
@@ -73,7 +73,7 @@ files = ["crates/troupekit/examples/tool_agent/tools.rs"]
 [[block]]
 page = "concepts/tools.md"
 n = 2
-starts = "#[derive(Deserialize, schemars::JsonSchema)]"
+starts = "#[derive(Deserialize, troupekit::JsonSchema)]"
 files = ["crates/troupekit-kit/tests/output.rs"]
 
 [[block]]
@@ -199,19 +199,19 @@ files = ["crates/troupekit/examples/support/support.toml"]
 [[block]]
 page = "guides/support-agent.md"
 n = 2
-starts = "pub async fn open(db: &Path, docs: &Path, embedder: &dyn Embedder) -> Outcome<(SqliteStore, Arc<SqliteVectors>, IngestReport)> {"
+starts = "pub async fn open("
 files = ["crates/troupekit/examples/support/agent.rs"]
 
 [[block]]
 page = "guides/support-agent.md"
 n = 3
-starts = "pub fn kit(store: &SqliteStore, vectors: &Arc<SqliteVectors>, embedder: Arc<dyn Embedder>, user: &str, session: &str) -> Outcome<KnowledgeKit> {"
+starts = "pub fn kit("
 files = ["crates/troupekit/examples/support/agent.rs"]
 
 [[block]]
 page = "guides/support-agent.md"
 n = 4
-starts = "pub async fn answer(store: &SqliteStore, kit: &KnowledgeKit, selector: &str, model: Arc<dyn Model>, price: Price, question: &str) -> Outcome<String> {"
+starts = "pub async fn answer("
 files = ["crates/troupekit/examples/support/agent.rs"]
 
 [[block]]

@@ -6,7 +6,9 @@ import dev.troupekit.ErrorCode
 import dev.troupekit.Event
 import dev.troupekit.EventKind
 import dev.troupekit.EventListener
+import dev.troupekit.ForkLink
 import dev.troupekit.GraphBuilder
+import dev.troupekit.GraphHandle
 import dev.troupekit.HostEmbedder
 import dev.troupekit.HostException
 import dev.troupekit.HostHeader
@@ -21,8 +23,14 @@ import dev.troupekit.HttpSink
 import dev.troupekit.KnowledgeConfig
 import dev.troupekit.MemoryConfig
 import dev.troupekit.Progress
+import dev.troupekit.QuestionRoute
+import dev.troupekit.Reducer
 import dev.troupekit.RunStream
 import dev.troupekit.RuntimeSettings
+import dev.troupekit.SqliteOptions
+import dev.troupekit.StoreDurability
+import dev.troupekit.StoreKey
+import dev.troupekit.TeamMode
 import dev.troupekit.TokenSink
 import dev.troupekit.TroupekitException
 import dev.troupekit.initialize
@@ -374,6 +382,125 @@ fun deltaText(events: List<Event>): String =
     events.mapNotNull { (it.kind as? EventKind.TextDelta)?.text }.joinToString("")
 
 /**
+ * Builds an agent called `name` on a host model.
+ * Input: the agent name and a model. Output: the unbuilt `AgentBuilder`.
+ * Team cases give every member its own name.
+ */
+fun named(name: String, model: HostModel): AgentBuilder =
+    AgentBuilder(name).instructions("Do the work.").hostModel(model)
+
+/**
+ * A step tool named after its node that combines the nodes it reads.
+ * Input: the node name, the feed node names and a function of their
+ * outputs. Output: the function's text.
+ */
+class CombineTool(
+    private val toolName: String,
+    private val feeds: List<String>,
+    private val combine: (List<String>) -> String,
+) : HostTool {
+    override fun name(): String = toolName
+
+    override fun description(): String = "Combines the outputs it is fed."
+
+    override fun schemaJson(): String {
+        val properties = feeds.joinToString(",") { "${jsonString(it)}:{\"type\":\"string\"}" }
+        val required = feeds.joinToString(",") { jsonString(it) }
+        return """{"type":"object","properties":{$properties},"required":[$required]}"""
+    }
+
+    override fun call(argsJson: String): String = combine(feeds.map { stringField(argsJson, it) })
+}
+
+/**
+ * Builds writer, then `upper` and `count` in parallel, joined into `report`.
+ * Input: none. Output: the unbuilt `GraphBuilder`.
+ * Same graph as the other runners' `parallel_graph`.
+ */
+fun parallelGraph(): GraphBuilder =
+    GraphBuilder("fan")
+        .agent("writer", named("writer", ScriptedModel(listOf("draft"))))
+        .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+        .step("count", CombineTool("count", listOf("writer")) { "n${it[0].length}" })
+        .step("report", CombineTool("report", listOf("upper", "count")) { "${it[0]}:${it[1]}" })
+        .parallel("writer", listOf("upper", "count"))
+        .join("both", listOf("upper", "count"))
+        .edge("both", "report")
+
+/**
+ * Reads `upper` and `count`, either may be null, and joins them with `|`.
+ * Input: none. Output: the joined text; a null branch reads as "".
+ * The step after an any-join, whose dropped branch reads as null.
+ */
+class PickTool : HostTool {
+    override fun name(): String = "pick"
+
+    override fun description(): String = "Joins the branches that arrived."
+
+    override fun schemaJson(): String =
+        """{"properties":{"count":{"type":["string","null"]},"upper":{"type":["string","null"]}},""" +
+            """"required":["upper","count"],"type":"object"}"""
+
+    override fun call(argsJson: String): String =
+        "${stringField(argsJson, "upper")}|${stringField(argsJson, "count")}"
+}
+
+/**
+ * Reads the list a reducing join `both` wrote and joins it with `+`.
+ * Input: none. Output: the joined text.
+ * The list holds plain strings, so a string match reads it.
+ */
+class GlueTool : HostTool {
+    override fun name(): String = "glue"
+
+    override fun description(): String = "Joins the reduced list."
+
+    override fun schemaJson(): String =
+        """{"properties":{"both":{"items":{"type":"string"},"type":"array"}},"required":["both"],"type":"object"}"""
+
+    override fun call(argsJson: String): String {
+        val list = Regex("\"both\"\\s*:\\s*\\[([^\\]]*)\\]").find(argsJson)?.groupValues?.get(1) ?: ""
+        return Regex("\"((?:[^\"\\\\]|\\\\.)*)\"").findAll(list).joinToString("+") { it.groupValues[1] }
+    }
+}
+
+/**
+ * Builds writer fanned out into `upper` and a lower-casing `second`.
+ * Input: the second branch's node name. Output: the unbuilt `GraphBuilder`.
+ * Same graph as the other runners' `branches`.
+ */
+fun branches(second: String): GraphBuilder =
+    GraphBuilder("fan")
+        .agent("writer", named("writer", ScriptedModel(listOf("draft"))))
+        .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+        .step(second, CombineTool(second, listOf("writer")) { it[0].lowercase() })
+        .parallel("writer", listOf("upper", second))
+
+/**
+ * Builds writer, approval `ok`, then an upper-casing step.
+ * Input: none. Output: the unbuilt `GraphBuilder`.
+ * Same graph as the other runners' `approval_graph`.
+ */
+fun approvalGraph(): GraphBuilder =
+    GraphBuilder("gate")
+        .agent("writer", named("writer", ScriptedModel(listOf("draft"))))
+        .approval("ok", "Ship it?")
+        .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+        .edge("writer", "ok")
+        .edge("ok", "upper")
+
+/**
+ * Runs a graph until it pauses.
+ * Input: a built graph. Output: the paused run id; fails the test unless
+ * the run threw `Paused` with its run id.
+ */
+suspend fun pausedRun(graph: GraphHandle): String {
+    val paused = expectFailure { graph.run("go") }
+    assertEquals(CODES["Paused"], paused.code)
+    return paused.runId ?: throw AssertionError("a paused run names its run id")
+}
+
+/**
  * Runs `body` and returns its `TroupekitException.Failure`.
  * Input: a suspending body. Output: the failure; fails the test when the
  * body returns normally. Every body is built (K10), so no code skips.
@@ -388,7 +515,7 @@ suspend fun expectFailure(body: suspend () -> Unit): TroupekitException.Failure 
 }
 
 /**
- * The 25 contract cases of `troupekit-ffi-core/contract/cases.txt`, through
+ * Every contract case of `troupekit-ffi-core/contract/cases.txt`, through
  * the UniFFI Kotlin bindings. The JVM and Android runners subclass it and
  * supply the shared files and a scratch directory.
  */
@@ -695,6 +822,229 @@ abstract class ContractCases {
             assertFalse(text, text.contains("sk-flagged-secret"))
         }
         assertTrue(texts[0], texts[0].contains("application/json"))
+    }
+
+    @Test
+    fun test_team_route_picks_one_member() = runBlocking<Unit> {
+        val billing = ScriptedModel(listOf("Billing here."))
+        val tech = ScriptedModel(listOf("Replace the screen."))
+        val router = ScriptedModel(listOf("""{"next":"tech","reason":"broken device"}"""))
+        val team = named("desk", router)
+            .members(listOf(named("billing", billing), named("tech", tech)), TeamMode.ROUTE)
+        assertEquals("Replace the screen.", team.build().run("My laptop broke"))
+        assertEquals(0, billing.requests.size)
+        assertTrue(tech.requests.joinToString("\n").contains("My laptop broke"))
+    }
+
+    @Test
+    fun test_crew_manager_delegates_to_member() = runBlocking<Unit> {
+        val tech = ScriptedModel(listOf("The cable is loose."))
+        val manager = ScriptedModel(
+            listOf(
+                toolReply("delegate_work", mapOf("coworker" to "tech", "task" to "check the cable")),
+                answerReply("Fixed: the cable was loose."),
+            ),
+        )
+        val crew = named("manager", manager).manages(listOf(named("tech", tech)))
+        assertEquals("Fixed: the cable was loose.", crew.build().run("Fix my network"))
+        assertTrue(tech.requests.joinToString("\n").contains("check the cable"))
+    }
+
+    @Test
+    fun test_handoff_answers_from_target() = runBlocking<Unit> {
+        val billing = ScriptedModel(listOf("""{"next":"end","reason":"done","answer":"Refunded."}"""))
+        val tech =
+            ScriptedModel(listOf("""{"next":"end","reason":"done","answer":"Replace the screen."}"""))
+        val desk = ScriptedModel(listOf("""{"next":"tech","reason":"hardware","answer":""}"""))
+        val agent = named("desk", desk).handoffs(listOf(named("billing", billing), named("tech", tech)))
+        assertEquals("Replace the screen.", agent.build().run("My laptop broke"))
+        assertEquals(0, billing.requests.size)
+    }
+
+    @Test
+    fun test_agent_tool_member_answers() = runBlocking<Unit> {
+        val researcher = ScriptedModel(listOf("Rust 1.0 shipped in 2015."))
+        val lead = ScriptedModel(
+            listOf(
+                toolReply("researcher", mapOf("task" to "find when Rust 1.0 shipped")),
+                answerReply("It shipped in 2015."),
+            ),
+        )
+        val agent = named("lead", lead).agentTool(named("researcher", researcher))
+        val result = agent.build().runOutcome("When did Rust 1.0 ship?")
+        assertEquals("It shipped in 2015.", result.text)
+        assertEquals(1, result.memberRuns.size)
+        assertEquals(36, result.memberRuns[0].length)
+        assertTrue(researcher.requests.joinToString("\n").contains("find when Rust 1.0 shipped"))
+    }
+
+    @Test
+    fun test_member_cannot_be_its_leader() = runBlocking<Unit> {
+        val lead = named("lead", ScriptedModel(listOf("hi")))
+        val error = expectFailure { lead.members(listOf(lead), TeamMode.ROUTE).build() }
+        assertEquals(CODES["InvalidArgument"], error.code)
+        assertTrue(error.detail, error.detail.contains("own member"))
+    }
+
+    @Test
+    fun test_parallel_join_runs_both_branches() = runBlocking<Unit> {
+        val output = parallelGraph().build().run("go")
+        assertTrue(output, output.contains("DRAFT:n5"))
+    }
+
+    @Test
+    fun test_agent_fork_resumes_from_step() = runBlocking<Unit> {
+        val database = File(scratch(), "runs.db").path
+        val agent = named("helper", ScriptedModel(listOf("hello"))).sqlite(database).build()
+        val result = agent.runOutcome("hi")
+        val history = agent.history(result.runId)
+        assertTrue(history.size >= 2)
+        assertTrue(history.all { it.runId == result.runId })
+        assertEquals(history.map { it.step }.sorted(), history.map { it.step })
+        val child = agent.fork(result.runId, history[0].step)
+        assertNotEquals(result.runId, child)
+        assertEquals("hello", agent.resume(child))
+        val error = expectFailure { agent.fork(result.runId, 10_000uL) }
+        assertEquals(CODES["Config"], error.code)
+    }
+
+    @Test
+    fun test_graph_fork_is_listed_in_forks() = runBlocking<Unit> {
+        val database = File(scratch(), "graph.db").path
+        val graph = parallelGraph().sqlite(database).build()
+        val result = graph.runResult("go")
+        val history = graph.history(result.runId)
+        assertTrue(history.size >= 2)
+        val step = history[0].step
+        val child = graph.fork(result.runId, step)
+        assertEquals(listOf(ForkLink(child, result.runId, step)), graph.forks(result.runId))
+        val replayed = graph.resume(child)
+        assertTrue(replayed, replayed.contains("DRAFT:n5"))
+    }
+
+    @Test
+    fun test_delegates_coworker_answers() = runBlocking<Unit> {
+        val researcher = ScriptedModel(listOf("Found it."))
+        val checker = ScriptedModel(listOf("Facts hold."))
+        val lead = ScriptedModel(
+            listOf(
+                toolReply("delegate_work", mapOf("coworker" to "checker", "task" to "check facts")),
+                answerReply("Checked."),
+            ),
+        )
+        val agent = named("lead", lead)
+            .delegates(listOf(named("researcher", researcher), named("checker", checker)))
+        val result = agent.build().runOutcome("Go")
+        assertEquals("Checked.", result.text)
+        assertEquals(1, result.memberRuns.size)
+        assertTrue(checker.requests.joinToString("\n").contains("check facts"))
+        assertEquals(0, researcher.requests.size)
+    }
+
+    @Test
+    fun test_join_any_takes_first_branch() = runBlocking<Unit> {
+        val graph = branches("count").step("pick", PickTool())
+            .joinAny("first", listOf("upper", "count")).edge("first", "pick")
+        val output = graph.build().run("go")
+        assertTrue(output, output.contains("DRAFT|"))
+    }
+
+    @Test
+    fun test_reducer_appends_branch_outputs() = runBlocking<Unit> {
+        val graph = branches("lower").step("glue", GlueTool())
+            .join("both", listOf("upper", "lower")).reducer("both", Reducer.APPEND)
+            .edge("both", "glue")
+        val output = graph.build().run("go")
+        assertTrue(output, output.contains("DRAFT+draft"))
+    }
+
+    @Test
+    fun test_continue_from_runs_from_message() = runBlocking<Unit> {
+        val database = File(scratch(), "runs.db").path
+        val model = ScriptedModel(listOf("hello", "second", "third"))
+        val agent = named("helper", model).sqlite(database).build()
+        val first = agent.runOutcome("hi")
+        val again = agent.continueFrom(first.runId, 1uL, "")
+        assertNotEquals(first.runId, again.runId)
+        assertEquals("second", again.text)
+        val asked = agent.continueFrom(first.runId, 1uL, "and again")
+        assertEquals("third", asked.text)
+        assertTrue(model.requests.last().contains("and again"))
+        val cut = expectFailure { agent.continueFrom(first.runId, 2uL, "x") }
+        assertTrue(cut.detail, cut.detail.contains("user or tool message"))
+    }
+
+    @Test
+    fun test_replay_from_reruns_node() = runBlocking<Unit> {
+        val graph = parallelGraph().build()
+        val result = graph.runResult("go")
+        val child = graph.replayFrom(result.runId, "report")
+        assertNotEquals(result.runId, child)
+        val replayed = graph.resume(child)
+        assertTrue(replayed, replayed.contains("DRAFT:n5"))
+        val first = expectFailure { graph.replayFrom(result.runId, "writer") }
+        assertEquals(CODES["Config"], first.code)
+    }
+
+    @Test
+    fun test_update_state_refuses_finished_run() = runBlocking<Unit> {
+        val graph = parallelGraph().build()
+        val result = graph.runResult("go")
+        val finished = expectFailure { graph.updateState(result.runId, "upper", "\"EDITED\"") }
+        assertEquals(CODES["Graph"], finished.code)
+        val bad = expectFailure {
+            graph.updateState(result.runId, "upper", "{not json sk-update-state-0001")
+        }
+        assertEquals(CODES["InvalidArgument"], bad.code)
+        assertFalse(bad.detail, bad.detail.contains("sk-update-state-0001"))
+    }
+
+    @Test
+    fun test_approval_pauses_then_answer_continues() = runBlocking<Unit> {
+        val graph = approvalGraph().build()
+        val runId = pausedRun(graph)
+        val output = graph.answer(runId, "ok", "true")
+        assertTrue(output, output.contains("DRAFT"))
+        val declined = pausedRun(graph)
+        expectFailure { graph.answer(declined, "ok", "false") }
+    }
+
+    @Test
+    fun test_question_routes_on_answer() = runBlocking<Unit> {
+        val routes = listOf(QuestionRoute("loud", "upper"), QuestionRoute("quiet", "lower"))
+        val graph = GraphBuilder("ask")
+            .agent("writer", named("writer", ScriptedModel(listOf("Draft"))))
+            .question("pick", "Loud or quiet?", routes)
+            .step("upper", CombineTool("upper", listOf("writer")) { it[0].uppercase() })
+            .step("lower", CombineTool("lower", listOf("writer")) { it[0].lowercase() })
+            .edge("writer", "pick")
+            .build()
+        val runId = pausedRun(graph)
+        val output = graph.answer(runId, "pick", "\"quiet\"")
+        assertTrue(output, output.contains("draft"))
+        assertFalse(output, output.contains("DRAFT"))
+    }
+
+    @Test
+    fun test_update_state_edits_paused_run() = runBlocking<Unit> {
+        val graph = approvalGraph().build()
+        val runId = pausedRun(graph)
+        graph.updateState(runId, "writer", "\"edited\"")
+        val output = graph.answer(runId, "ok", "true")
+        assertTrue(output, output.contains("EDITED"))
+    }
+
+    @Test
+    fun test_store_key_needs_sqlcipher() = runBlocking<Unit> {
+        val path = File(scratch(), "locked.db")
+        val key = StoreKey("s3cret-store-key")
+        val agent = hostAgent(ScriptedModel(listOf("x")))
+            .sqliteWith(path.path, SqliteOptions(StoreDurability.NORMAL), key)
+        val failure = expectFailure { agent.build() }
+        assertEquals(CODES["Unsupported"], failure.code)
+        assertTrue(failure.detail, failure.detail.contains("#239"))
+        assertFalse(failure.detail, failure.detail.contains("s3cret"))
+        assertFalse("no plain file is made", path.exists())
     }
 
     @Test

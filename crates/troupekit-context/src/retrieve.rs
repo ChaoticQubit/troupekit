@@ -1,4 +1,6 @@
-use crate::embed::{embed_checked, Embedder};
+//! Weighted retrieval: cosine, BM25 and recency over linked scopes.
+
+use crate::embed::{Embedder, embed_checked};
 use crate::error::ContextError;
 use crate::ingest::{META_AT, META_SCOPE};
 use crate::text::terms;
@@ -10,23 +12,36 @@ const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
 const DAY_MS: i64 = 86_400_000;
 
-/// Tuning for `retrieve`.
-/// `candidates` hits are fetched per scope, `top_k` are returned, and the
-/// three weights mix cosine, normalised BM25 and recency, where recency halves
-/// every `half_life_ms`. The default is 20, 8, 0.6, 0.3, 0.1 and 30 days.
+/// Tuning for [`retrieve`].
+///
+/// The three weights mix cosine, normalised BM25 and recency. The default is
+/// 20 candidates, top 8, weights 0.6, 0.3 and 0.1, and a 30-day half-life.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetrievalConfig {
+    /// Hits fetched per scope; must be at least `top_k`.
     pub candidates: usize,
+    /// Hits returned; must be positive.
     pub top_k: usize,
+    /// Weight of the cosine similarity; finite and non-negative.
     pub vector_weight: f32,
+    /// Weight of the normalised BM25 score; finite and non-negative.
     pub keyword_weight: f32,
+    /// Weight of the recency score; finite and non-negative.
     pub recency_weight: f32,
+    /// Time in milliseconds over which recency halves; must be positive.
     pub half_life_ms: i64,
 }
 
 impl Default for RetrievalConfig {
     fn default() -> Self {
-        Self { candidates: 20, top_k: 8, vector_weight: 0.6, keyword_weight: 0.3, recency_weight: 0.1, half_life_ms: 30 * DAY_MS }
+        Self {
+            candidates: 20,
+            top_k: 8,
+            vector_weight: 0.6,
+            keyword_weight: 0.3,
+            recency_weight: 0.1,
+            half_life_ms: 30 * DAY_MS,
+        }
     }
 }
 
@@ -38,31 +53,47 @@ impl RetrievalConfig {
         if self.top_k == 0 || self.candidates < self.top_k {
             return Err(ContextError::Invalid("need 0 < top_k <= candidates".into()));
         }
-        if [self.vector_weight, self.keyword_weight, self.recency_weight].iter().any(|w| !w.is_finite() || *w < 0.0) {
-            return Err(ContextError::Invalid("weights must be finite and non-negative".into()));
+        if [self.vector_weight, self.keyword_weight, self.recency_weight]
+            .iter()
+            .any(|w| !w.is_finite() || *w < 0.0)
+        {
+            return Err(ContextError::Invalid(
+                "weights must be finite and non-negative".into(),
+            ));
         }
         if self.half_life_ms <= 0 {
-            return Err(ContextError::Invalid("half_life_ms must be positive".into()));
+            return Err(ContextError::Invalid(
+                "half_life_ms must be positive".into(),
+            ));
         }
         Ok(())
     }
 }
 
 /// One retrieved chunk with its scores.
-/// `record.score` is the cosine similarity, `keyword` the BM25 score divided by
-/// the best in the candidate set, `recency` in 0.0..=1.0, and `score` the mix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
+    /// The stored chunk; its `score` is the cosine similarity.
     pub record: Scored,
+    /// The weighted mix of the three scores.
     pub score: f32,
+    /// The BM25 score divided by the best in the candidate set.
     pub keyword: f32,
+    /// The recency score, in `0.0..=1.0`.
     pub recency: f32,
 }
 
 /// Searches each of `scopes` under `base` plus its scope key and ranks the merged
 /// candidates by vector, keyword and recency score, highest first, ties by id.
-/// Returns at most `cfg.top_k` hits, or `ContextError::Invalid` for a blank query,
-/// no or a blank scope, a `base` that sets the scope key, or a bad `cfg`.
+/// Returns at most `cfg.top_k` hits.
+///
+/// # Errors
+///
+/// Returns [`ContextError::Invalid`] for a blank query, no or a blank scope,
+/// a `base` that sets the scope key, or a bad `cfg` (see
+/// [`RetrievalConfig`]); the errors of
+/// [`embed_checked`]; and
+/// [`ContextError::Core`] when the vector search fails.
 pub async fn retrieve(
     vectors: &dyn VectorStore,
     embedder: &dyn Embedder,
@@ -77,12 +108,18 @@ pub async fn retrieve(
         return Err(ContextError::Invalid("query must not be empty".into()));
     }
     if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
-        return Err(ContextError::Invalid("need at least one non-empty scope".into()));
+        return Err(ContextError::Invalid(
+            "need at least one non-empty scope".into(),
+        ));
     }
     if base.0.contains_key(META_SCOPE) {
-        return Err(ContextError::Invalid("base filter must not set the scope key".into()));
+        return Err(ContextError::Invalid(
+            "base filter must not set the scope key".into(),
+        ));
     }
-    let query_vec = embed_checked(embedder, &[query.to_string()]).await?.remove(0);
+    let query_vec = embed_checked(embedder, &[query.to_string()])
+        .await?
+        .remove(0);
     let mut merged: BTreeMap<String, Scored> = BTreeMap::new();
     for scope in scopes {
         let mut filter = base.clone();
@@ -92,7 +129,13 @@ pub async fn retrieve(
         }
     }
     let candidates: Vec<Scored> = merged.into_values().collect();
-    let keyword = bm25(query, &candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>());
+    let keyword = bm25(
+        query,
+        &candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+    );
     let best = keyword.iter().copied().fold(0.0f32, f32::max);
     let now = clock.now_ms();
     let mut hits: Vec<Hit> = candidates
@@ -101,18 +144,29 @@ pub async fn retrieve(
         .map(|(record, kw)| {
             let keyword = if best > 0.0 { kw / best } else { 0.0 };
             let recency = recency(&record.meta, now, cfg.half_life_ms);
-            let score = cfg.vector_weight * record.score + cfg.keyword_weight * keyword + cfg.recency_weight * recency;
-            Hit { record, score, keyword, recency }
+            let score = cfg.vector_weight * record.score
+                + cfg.keyword_weight * keyword
+                + cfg.recency_weight * recency;
+            Hit {
+                record,
+                score,
+                keyword,
+                recency,
+            }
         })
         .collect();
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.record.id.cmp(&b.record.id)));
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.record.id.cmp(&b.record.id))
+    });
     hits.truncate(cfg.top_k);
     Ok(hits)
 }
 
 /// Scores each of `texts` against `query` with Okapi BM25 (k1 1.2, b 0.75).
 /// Document frequencies come from `texts` alone, the candidate set.
-/// Returns one non-negative score per text, in order.
+/// Gives one non-negative score per text, in order.
 fn bm25(query: &str, texts: &[&str]) -> Vec<f32> {
     let docs: Vec<Vec<String>> = texts.iter().map(|t| terms(t)).collect();
     let n = docs.len() as f32;
@@ -153,7 +207,7 @@ mod tests {
     use super::*;
     use crate::chunk::ChunkConfig;
     use crate::embed::HashingEmbedder;
-    use crate::ingest::{ingest, Document, Origin, META_SOURCE};
+    use crate::ingest::{Document, META_SOURCE, Origin, ingest};
     use async_trait::async_trait;
     use std::collections::BTreeMap;
     use troupekit_core::clock::FixedClock;
@@ -171,7 +225,11 @@ mod tests {
 
     impl Env {
         fn new() -> Self {
-            Self { store: InMemVectors::new(DIMS), embedder: HashingEmbedder::new(DIMS), clock: FixedClock::new(NOW) }
+            Self {
+                store: InMemVectors::new(DIMS),
+                embedder: HashingEmbedder::new(DIMS),
+                clock: FixedClock::new(NOW),
+            }
         }
 
         async fn add(&self, scope: &str, source: &str, text: &str, at_ms: i64, user: &str) {
@@ -183,20 +241,52 @@ mod tests {
                 origin: Origin::Internal,
                 meta: BTreeMap::from([("user".to_string(), user.to_string())]),
             };
-            ingest(&self.store, &self.embedder, &doc, &ChunkConfig { max_tokens: 200, overlap_tokens: 0 }).await.unwrap();
+            ingest(
+                &self.store,
+                &self.embedder,
+                &doc,
+                &ChunkConfig {
+                    max_tokens: 200,
+                    overlap_tokens: 0,
+                },
+            )
+            .await
+            .unwrap();
         }
 
-        async fn run(&self, query: &str, scopes: &[&str], base: &Filter, cfg: &RetrievalConfig) -> Result<Vec<Hit>, ContextError> {
-            retrieve(&self.store, &self.embedder, &self.clock, query, scopes, base, cfg).await
+        async fn run(
+            &self,
+            query: &str,
+            scopes: &[&str],
+            base: &Filter,
+            cfg: &RetrievalConfig,
+        ) -> Result<Vec<Hit>, ContextError> {
+            retrieve(
+                &self.store,
+                &self.embedder,
+                &self.clock,
+                query,
+                scopes,
+                base,
+                cfg,
+            )
+            .await
         }
     }
 
     fn only(vector: f32, keyword: f32, recency: f32) -> RetrievalConfig {
-        RetrievalConfig { vector_weight: vector, keyword_weight: keyword, recency_weight: recency, ..RetrievalConfig::default() }
+        RetrievalConfig {
+            vector_weight: vector,
+            keyword_weight: keyword,
+            recency_weight: recency,
+            ..RetrievalConfig::default()
+        }
     }
 
     fn sources(hits: &[Hit]) -> Vec<&str> {
-        hits.iter().map(|h| h.record.meta[META_SOURCE].as_str()).collect()
+        hits.iter()
+            .map(|h| h.record.meta[META_SOURCE].as_str())
+            .collect()
     }
 
     fn user(u: &str) -> Filter {
@@ -206,10 +296,20 @@ mod tests {
     #[tokio::test]
     async fn searches_every_linked_scope() {
         let env = Env::new();
-        env.add("goal:1", "a", "protein breakfast plan", NOW, "1").await;
-        env.add("goal:2", "b", "protein dinner plan", NOW, "1").await;
+        env.add("goal:1", "a", "protein breakfast plan", NOW, "1")
+            .await;
+        env.add("goal:2", "b", "protein dinner plan", NOW, "1")
+            .await;
         env.add("goal:3", "c", "protein lunch plan", NOW, "1").await;
-        let hits = env.run("protein plan", &["goal:1", "goal:2"], &Filter::default(), &RetrievalConfig::default()).await.unwrap();
+        let hits = env
+            .run(
+                "protein plan",
+                &["goal:1", "goal:2"],
+                &Filter::default(),
+                &RetrievalConfig::default(),
+            )
+            .await
+            .unwrap();
         let mut got = sources(&hits);
         got.sort();
         assert_eq!(got, vec!["a", "b"]);
@@ -220,7 +320,15 @@ mod tests {
         let env = Env::new();
         env.add("goal:1", "mine", "protein plan", NOW, "1").await;
         env.add("goal:1", "theirs", "protein plan", NOW, "2").await;
-        let hits = env.run("protein plan", &["goal:1"], &user("2"), &RetrievalConfig::default()).await.unwrap();
+        let hits = env
+            .run(
+                "protein plan",
+                &["goal:1"],
+                &user("2"),
+                &RetrievalConfig::default(),
+            )
+            .await
+            .unwrap();
         assert_eq!(sources(&hits), vec!["theirs"]);
     }
 
@@ -233,7 +341,16 @@ mod tests {
         }
 
         async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
-            Ok(texts.iter().map(|t| if t.starts_with("q:") || t.contains("alpha") { vec![1.0, 0.0] } else { vec![0.0, 1.0] }).collect())
+            Ok(texts
+                .iter()
+                .map(|t| {
+                    if t.starts_with("q:") || t.contains("alpha") {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
         }
     }
 
@@ -241,19 +358,49 @@ mod tests {
     async fn keyword_weight_reorders() {
         let store = InMemVectors::new(2);
         let clock = FixedClock::new(NOW);
-        let meta = |source: &str| BTreeMap::from([(META_SCOPE.to_string(), "s".to_string()), (META_SOURCE.to_string(), source.to_string())]);
+        let meta = |source: &str| {
+            BTreeMap::from([
+                (META_SCOPE.to_string(), "s".to_string()),
+                (META_SOURCE.to_string(), source.to_string()),
+            ])
+        };
         store
             .upsert(vec![
-                VectorRecord { id: "1".into(), vector: vec![0.0, 1.0], text: "rare word here".into(), meta: meta("rare") },
-                VectorRecord { id: "2".into(), vector: vec![1.0, 0.0], text: "common alpha".into(), meta: meta("alpha") },
+                VectorRecord {
+                    id: "1".into(),
+                    vector: vec![0.0, 1.0],
+                    text: "rare word here".into(),
+                    meta: meta("rare"),
+                },
+                VectorRecord {
+                    id: "2".into(),
+                    vector: vec![1.0, 0.0],
+                    text: "common alpha".into(),
+                    meta: meta("alpha"),
+                },
             ])
             .await
             .unwrap();
         let run = |cfg: RetrievalConfig| {
             let (store, clock) = (&store, &clock);
-            async move { retrieve(store, &Fixed, clock, "q: rare", &["s"], &Filter::default(), &cfg).await.unwrap() }
+            async move {
+                retrieve(
+                    store,
+                    &Fixed,
+                    clock,
+                    "q: rare",
+                    &["s"],
+                    &Filter::default(),
+                    &cfg,
+                )
+                .await
+                .unwrap()
+            }
         };
-        assert_eq!(sources(&run(only(1.0, 0.0, 0.0)).await), vec!["alpha", "rare"]);
+        assert_eq!(
+            sources(&run(only(1.0, 0.0, 0.0)).await),
+            vec!["alpha", "rare"]
+        );
         let by_keyword = run(only(0.0, 1.0, 0.0)).await;
         assert_eq!(sources(&by_keyword), vec!["rare", "alpha"]);
         assert_eq!(by_keyword[0].keyword, 1.0);
@@ -264,19 +411,38 @@ mod tests {
     async fn recency_weight_reorders() {
         let env = Env::new();
         let day = 86_400_000;
-        env.add("goal:1", "old", "protein plan", NOW - 60 * day, "1").await;
-        env.add("goal:1", "new", "protein plan", NOW - day, "1").await;
-        env.add("goal:1", "future", "protein plan", NOW + day, "1").await;
+        env.add("goal:1", "old", "protein plan", NOW - 60 * day, "1")
+            .await;
+        env.add("goal:1", "new", "protein plan", NOW - day, "1")
+            .await;
+        env.add("goal:1", "future", "protein plan", NOW + day, "1")
+            .await;
         env.store
             .upsert(vec![VectorRecord {
                 id: "undated".into(),
-                vector: env.embedder.embed(&["protein plan".to_string()]).await.unwrap().remove(0),
+                vector: env
+                    .embedder
+                    .embed(&["protein plan".to_string()])
+                    .await
+                    .unwrap()
+                    .remove(0),
                 text: "protein plan".into(),
-                meta: BTreeMap::from([(META_SCOPE.to_string(), "goal:1".to_string()), (META_SOURCE.to_string(), "undated".to_string())]),
+                meta: BTreeMap::from([
+                    (META_SCOPE.to_string(), "goal:1".to_string()),
+                    (META_SOURCE.to_string(), "undated".to_string()),
+                ]),
             }])
             .await
             .unwrap();
-        let hits = env.run("protein plan", &["goal:1"], &Filter::default(), &only(0.0, 0.0, 1.0)).await.unwrap();
+        let hits = env
+            .run(
+                "protein plan",
+                &["goal:1"],
+                &Filter::default(),
+                &only(0.0, 0.0, 1.0),
+            )
+            .await
+            .unwrap();
         assert_eq!(sources(&hits), vec!["future", "new", "old", "undated"]);
         assert_eq!(hits[0].recency, 1.0);
         assert!((hits[2].recency - 0.25).abs() < 1e-4);
@@ -289,7 +455,15 @@ mod tests {
         for s in ["x", "y", "z"] {
             env.add("goal:1", s, "same text", NOW, "1").await;
         }
-        let hits = env.run("same text", &["goal:1"], &Filter::default(), &RetrievalConfig::default()).await.unwrap();
+        let hits = env
+            .run(
+                "same text",
+                &["goal:1"],
+                &Filter::default(),
+                &RetrievalConfig::default(),
+            )
+            .await
+            .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.record.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort();
@@ -302,8 +476,17 @@ mod tests {
         for s in ["a", "b", "c", "d"] {
             env.add("goal:1", s, "protein plan", NOW, "1").await;
         }
-        let cfg = RetrievalConfig { top_k: 2, ..RetrievalConfig::default() };
-        assert_eq!(env.run("protein", &["goal:1"], &Filter::default(), &cfg).await.unwrap().len(), 2);
+        let cfg = RetrievalConfig {
+            top_k: 2,
+            ..RetrievalConfig::default()
+        };
+        assert_eq!(
+            env.run("protein", &["goal:1"], &Filter::default(), &cfg)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -311,20 +494,57 @@ mod tests {
         let env = Env::new();
         let d = RetrievalConfig::default();
         let f = Filter::default();
-        let scoped = Filter(BTreeMap::from([(META_SCOPE.to_string(), "goal:9".to_string())]));
+        let scoped = Filter(BTreeMap::from([(
+            META_SCOPE.to_string(),
+            "goal:9".to_string(),
+        )]));
         let bad_cfgs = [
-            RetrievalConfig { top_k: 0, ..d.clone() },
-            RetrievalConfig { candidates: 3, top_k: 4, ..d.clone() },
-            RetrievalConfig { vector_weight: -1.0, ..d.clone() },
-            RetrievalConfig { keyword_weight: f32::NAN, ..d.clone() },
-            RetrievalConfig { half_life_ms: 0, ..d.clone() },
+            RetrievalConfig {
+                top_k: 0,
+                ..d.clone()
+            },
+            RetrievalConfig {
+                candidates: 3,
+                top_k: 4,
+                ..d.clone()
+            },
+            RetrievalConfig {
+                vector_weight: -1.0,
+                ..d.clone()
+            },
+            RetrievalConfig {
+                keyword_weight: f32::NAN,
+                ..d.clone()
+            },
+            RetrievalConfig {
+                half_life_ms: 0,
+                ..d.clone()
+            },
         ];
         for cfg in &bad_cfgs {
-            assert!(matches!(env.run("q", &["goal:1"], &f, cfg).await, Err(ContextError::Invalid(_))), "{cfg:?}");
+            assert!(
+                matches!(
+                    env.run("q", &["goal:1"], &f, cfg).await,
+                    Err(ContextError::Invalid(_))
+                ),
+                "{cfg:?}"
+            );
         }
-        assert!(matches!(env.run(" ", &["goal:1"], &f, &d).await, Err(ContextError::Invalid(_))));
-        assert!(matches!(env.run("q", &[], &f, &d).await, Err(ContextError::Invalid(_))));
-        assert!(matches!(env.run("q", &[""], &f, &d).await, Err(ContextError::Invalid(_))));
-        assert!(matches!(env.run("q", &["goal:1"], &scoped, &d).await, Err(ContextError::Invalid(_))));
+        assert!(matches!(
+            env.run(" ", &["goal:1"], &f, &d).await,
+            Err(ContextError::Invalid(_))
+        ));
+        assert!(matches!(
+            env.run("q", &[], &f, &d).await,
+            Err(ContextError::Invalid(_))
+        ));
+        assert!(matches!(
+            env.run("q", &[""], &f, &d).await,
+            Err(ContextError::Invalid(_))
+        ));
+        assert!(matches!(
+            env.run("q", &["goal:1"], &scoped, &d).await,
+            Err(ContextError::Invalid(_))
+        ));
     }
 }

@@ -1,0 +1,49 @@
+[package]
+name = "troupekit-store-postgres"
+description = "Postgres storage for Troupekit: checkpoints, memory logs and blobs in your own Postgres or Supabase database."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["postgres", "supabase", "checkpoint", "llm", "agents"]
+categories = ["database"]
+rust-version.workspace = true
+autotests = false
+
+[dependencies]
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.0" }
+troupekit-core.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "=0.14.0", features = ["aws-lc-rs"] }
+deadpool-postgres = { version = "=0.14.2", default-features = false, features = ["rt_tokio_1"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-platform-verifier = "0.7"
+rustls-pki-types = { version = "1", features = ["std"] }
+unicode-normalization = "0.1"
+troupekit-index.workspace = true
+
+[dev-dependencies]
+troupekit-store-conformance = { path = "../troupekit-store-conformance" }
+troupekit-kit = { path = "../troupekit-kit" }
+troupekit-agent = { path = "../troupekit-agent" }
+troupekit-providers = { path = "../troupekit-providers", default-features = false }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true

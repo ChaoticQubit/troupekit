@@ -56,7 +56,7 @@ usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]
 
 ## Spend limits
 
-A run checks the spend limits you set before every model call, on an estimate of that call's cost: the full `max_tokens` of output, input counted as a quarter of the request's JSON bytes, and the fee of every hosted web search the call allows. It pauses or fails instead of making a call the estimate says would cross a limit. The input count is approximate, so a token-dense input can cost more than estimated. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
+A run checks the spend limits you set before every model call, on an estimate of that call's cost: the full `max_tokens` of output, one input token per byte of the request's JSON plus an allowance for the provider's framing and for images sent by URL, and the fee of every hosted web search the call allows. It pauses or fails instead of making a call the estimate says would cross a limit. A call with a hosted web search can still cost more than estimated, because the search results it reads are input the estimate cannot see. `Limits` holds four layers of them. Amounts are in millionths of a US dollar, and `None` means no limit.
 
 | Field | Limits |
 |---|---|
@@ -95,6 +95,6 @@ assert!(
 > [!WARNING]
 > An agent's default ledger lives in memory and is lost on restart. If several agents share a cap, or the cap must hold across restarts, pass them one durable ledger, such as the SQLite store's.
 >
-> Before each call a run holds the call's estimate under the scope and user keys until the call's cost is recorded, and admissions on one ledger take turns, so runs in one process that share a ledger cannot both take the last room under a cap. A call can still cost more than its estimate. Runs in separate processes, or on two ledgers opened over the same store, do not see each other's holds, so the cap is not enforced across them. Use one process per shared cap ([issue #79](https://github.com/ChaoticQubit/troupekit/issues/79)).
+> Before each call a run holds the call's estimate under the scope and user keys until the call's cost is recorded, and admissions on one ledger take turns, so runs that share a ledger cannot both take the last room under a cap. The SQLite store keeps the hold in its file, so this also holds across processes on one file while the hold is live, which is until the call's cost is recorded or `SqliteStoreBuilder::hold_ms` passes, one hour by default. A ledger that keeps no holds, such as the default in-memory one, holds it only inside its own process. The estimate leaves out the results a hosted web search adds, so a call that uses one can cost more.
 
 Limits can also come from other places. A persona's `budget = { call_usd = 0.05, run_usd = 0.5 }` is combined with the limits set in code, and for `call` and `run` the stricter of the two wins. A route policy's `[budget] cloud_usd_per_day` caps remote spend per day: once it is reached, the policy skips the remote targets and stays local. And a hosted graph run that paused on its budget continues once you call `Runner::raise_budget(run_id, limits)`.

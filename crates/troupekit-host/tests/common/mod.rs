@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo};
 use troupekit_core::clock::FixedClock;
@@ -8,7 +8,7 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::Role;
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphRun, SimpleGraphIo, Workflow};
 use troupekit_host::{EventLog, InMemQueue, Runner};
 use troupekit_providers::Price;
@@ -20,6 +20,8 @@ pub const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 pub const LINEAR: &str = r#"
@@ -156,11 +158,45 @@ pub struct Stack {
 /// persona, at clock time 1_000_000.
 /// Returns the stack.
 pub fn stack(model: FnModel, tools: ToolRegistry) -> Stack {
+    stack_on(model, tools, InMemCheckpoints::default())
+}
+
+/// Builds a stack like `stack` over the given checkpoint store, such as
+/// `InMemCheckpoints::with_history()` for branch writes and forks.
+/// Returns the stack.
+pub fn stack_on(model: FnModel, tools: ToolRegistry, checkpoints: InMemCheckpoints) -> Stack {
+    build(
+        model,
+        tools,
+        checkpoints,
+        Arc::new(troupekit_agent::InMemoryLedger::default()),
+    )
+}
+
+/// Builds a stack as `stack` does, recording usage in `ledger`.
+/// Returns the stack.
+pub fn stack_with_ledger(
+    model: FnModel,
+    tools: ToolRegistry,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> Stack {
+    build(model, tools, InMemCheckpoints::default(), ledger)
+}
+
+/// Builds a stack over `checkpoints` that records usage in `ledger`.
+/// Returns the stack.
+fn build(
+    model: FnModel,
+    tools: ToolRegistry,
+    checkpoints: InMemCheckpoints,
+    ledger: Arc<dyn troupekit_core::store::UsageLedger>,
+) -> Stack {
     let model = Arc::new(model);
     let clock = Arc::new(FixedClock::new(1_000_000));
     let events = Arc::new(EventLog::default());
     let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
     agent.events = events.clone();
+    agent.ledger = ledger;
     agent.clock = clock.clone();
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",
@@ -171,7 +207,7 @@ pub fn stack(model: FnModel, tools: ToolRegistry) -> Stack {
     ))]);
     Stack {
         queue: Arc::new(InMemQueue::new(clock.clone())),
-        checkpoints: Arc::new(InMemCheckpoints::default()),
+        checkpoints: Arc::new(checkpoints),
         io: Arc::new(SimpleGraphIo::new(Arc::new(agent), personas)),
         events,
         clock,

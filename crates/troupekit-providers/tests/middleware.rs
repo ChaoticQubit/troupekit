@@ -41,6 +41,7 @@ fn reply() -> CompletionResponse {
             input_tokens: 1000,
             output_tokens: 2000,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     }
@@ -145,6 +146,33 @@ async fn retries_retryable_errors_with_backoff_and_server_delays() {
 }
 
 #[tokio::test]
+async fn extra_calls_cover_every_try_the_retry_bills() {
+    let server = || Step::Fail(err(ProviderErrorKind::Server));
+    let (inner, calls) = fake("a", vec![server(), server(), server()]);
+    let (model, _) = retrying(inner, policy());
+    let request = req();
+    let failed = model.complete_billed(&request).await.unwrap_err();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let extra = model.extra_calls(&request);
+    assert_eq!(extra, 2, "three tries are the first call and two more");
+    let bound = u64::from(request.max_tokens);
+    assert_eq!(failed.usage.output_tokens, 3 * bound);
+    assert!(
+        failed.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the retry billed more calls than it reported"
+    );
+
+    let (inner, _) = fake("a", vec![]);
+    let twice = RetryPolicy {
+        max_attempts: 2,
+        ..policy()
+    };
+    let (once_retried, _) = retrying(inner, twice);
+    let (nested, _) = retrying(Box::new(once_retried), policy());
+    assert_eq!(nested.extra_calls(&request), 5, "three tries of two calls");
+}
+
+#[tokio::test]
 async fn stops_at_max_attempts_and_on_permanent_errors() {
     let server = || Step::Fail(err(ProviderErrorKind::Server));
     let (inner, calls) = fake("a", vec![server(), server(), server(), Step::Reply]);
@@ -186,10 +214,12 @@ async fn stream_retries_only_before_the_first_delta() {
     );
     let (model, _) = retrying(inner, policy());
     let mut seen = 0;
-    assert!(model
-        .stream(&req(), &mut |_: &Delta| seen += 1)
-        .await
-        .is_ok());
+    assert!(
+        model
+            .stream(&req(), &mut |_: &Delta| seen += 1)
+            .await
+            .is_ok()
+    );
     assert_eq!((calls.load(Ordering::SeqCst), seen), (2, 1));
 
     let (inner, calls) = fake(
@@ -308,6 +338,8 @@ async fn meter_fills_in_the_cost() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let (inner, _) = fake("a", vec![Step::Reply, Step::Reply]);
     let model = MeteredModel::new(inner, price);
@@ -356,6 +388,7 @@ fn spent(tokens: u64) -> FailedCall {
             input_tokens: tokens,
             output_tokens: tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         },
     }
 }
@@ -407,7 +440,10 @@ async fn retries_bill_every_failed_try() {
     let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
     assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
     let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
-    let streamed = model.stream_billed(&req(), &mut |_: &Delta| {}).await.unwrap();
+    let streamed = model
+        .stream_billed(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
     assert_eq!(streamed.usage, want);
     let (model, _) = retrying(
         billed(vec![Err(spent(5)), Err(spent(5)), Err(spent(5))]),
@@ -419,12 +455,49 @@ async fn retries_bill_every_failed_try() {
 }
 
 #[tokio::test]
+async fn plain_calls_return_the_replys_own_usage() {
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let (model, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    assert_eq!(model.complete(&req()).await.unwrap(), reply());
+    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed, reply());
+}
+
+#[tokio::test]
+async fn split_keeps_every_nested_failed_try_apart_from_the_reply() {
+    let (plain, _) = retrying(billed(vec![Ok(reply())]), policy());
+    let (got, kept) = plain.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), Usage::default()));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let (outer, _) = retrying(Box::new(inner), policy());
+    let (got, kept) = outer.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), spent(5).usage));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let model = FallbackModel::new(billed(vec![Err(spent(2))]), vec![Box::new(inner)]);
+    let (got, kept) = model
+        .stream_split(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
+    let mut want = spent(2).usage;
+    want += spent(5).usage;
+    assert_eq!((got, kept), (reply(), want));
+}
+
+#[tokio::test]
 async fn fallback_bills_every_failed_model() {
     let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
     let mut want = reply().usage;
     want += spent(5).usage;
     assert_eq!(model.complete_billed(&req()).await.unwrap().usage, want);
-    let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Err(spent(2))])]);
+    let model = FallbackModel::new(
+        billed(vec![Err(spent(5))]),
+        vec![billed(vec![Err(spent(2))])],
+    );
     let failed = model
         .stream_billed(&req(), &mut |_: &Delta| {})
         .await
@@ -435,6 +508,30 @@ async fn fallback_bills_every_failed_model() {
 }
 
 #[tokio::test]
+async fn fallback_extra_calls_cover_every_model_it_bills() {
+    let server = || Step::Fail(err(ProviderErrorKind::Server));
+    let (first, _) = fake("a", vec![server()]);
+    let (second, _) = fake("b", vec![server()]);
+    let model = FallbackModel::new(first, vec![second]);
+    let request = req();
+    let failed = model.complete_billed(&request).await.unwrap_err();
+    let extra = model.extra_calls(&request);
+    assert_eq!(extra, 1, "two models are the first call and one more");
+    let bound = u64::from(request.max_tokens);
+    assert_eq!(failed.usage.output_tokens, 2 * bound);
+    assert!(
+        failed.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the fallback billed more calls than it reported"
+    );
+
+    let (first, _) = fake("a", vec![]);
+    let (inner, _) = fake("b", vec![]);
+    let (retried, _) = retrying(inner, policy());
+    let chained = FallbackModel::new(first, vec![Box::new(retried)]);
+    assert_eq!(chained.extra_calls(&request), 3, "one call and three tries");
+}
+
+#[tokio::test]
 async fn meter_prices_a_failed_call_and_keeps_its_error() {
     let price = Price {
         input_usd_micros_per_mtok: 1_000_000,
@@ -442,11 +539,16 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&req()).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 30, "10 in at 1, 10 out at 2");
-    assert_eq!(model.complete(&req()).await.unwrap_err(), err(ProviderErrorKind::Server));
+    assert_eq!(
+        model.complete(&req()).await.unwrap_err(),
+        err(ProviderErrorKind::Server)
+    );
 }
 
 #[test]
@@ -469,4 +571,138 @@ fn a_meter_price_is_known_only_when_every_try_meters_at_one_price() {
     assert_eq!(split.meter_price(), None);
     let mixed = FallbackModel::new(Box::new(metered(other)), vec![fake("b", vec![]).0]);
     assert_eq!(mixed.meter_price(), None);
+}
+
+/// A request that allows `max_uses` hosted web searches.
+/// Output: the request.
+fn search_req(max_uses: u32) -> CompletionRequest {
+    use troupekit_core::tool::{HostedTool, ToolSpec};
+    let hosted = HostedTool::WebSearch { max_uses };
+    let mut req = req();
+    req.tools = vec![ToolSpec {
+        name: hosted.name().into(),
+        description: "d".into(),
+        schema: serde_json::json!({"type": "object"}),
+        hosted: Some(hosted),
+    }];
+    req
+}
+
+fn bound(req: &CompletionRequest) -> Usage {
+    Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: u64::from(req.max_tokens),
+        cost_usd_micros: 0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_reports_no_usage_bills_a_failure_at_the_request_bound() {
+    let r = req();
+    for kind in [
+        ProviderErrorKind::Server,
+        ProviderErrorKind::Network,
+        ProviderErrorKind::Stalled,
+        ProviderErrorKind::Decode,
+        ProviderErrorKind::Host,
+    ] {
+        let (model, _) = fake("a", vec![Step::Fail(err(kind)), Step::Fail(err(kind))]);
+        let failed = model.complete_billed(&r).await.unwrap_err();
+        assert_eq!(failed.usage, bound(&r), "{kind:?} was billed nothing");
+        let streamed = model
+            .stream_billed(&r, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            streamed.usage,
+            bound(&r),
+            "{kind:?} stream was billed nothing"
+        );
+    }
+    for kind in [
+        ProviderErrorKind::RateLimited,
+        ProviderErrorKind::Auth,
+        ProviderErrorKind::BadRequest,
+    ] {
+        let (model, _) = fake("a", vec![Step::Fail(err(kind))]);
+        let failed = model.complete_billed(&r).await.unwrap_err();
+        assert_eq!(
+            failed.usage,
+            Usage::default(),
+            "a refused {kind:?} is never billed"
+        );
+    }
+    let (inner, _) = fake(
+        "a",
+        vec![
+            Step::Fail(err(ProviderErrorKind::Server)),
+            Step::Fail(err(ProviderErrorKind::Server)),
+            Step::Fail(err(ProviderErrorKind::Server)),
+        ],
+    );
+    let (model, _) = retrying(inner, policy());
+    let failed = model.complete_billed(&r).await.unwrap_err();
+    let mut want = bound(&r);
+    want += bound(&r);
+    want += bound(&r);
+    assert_eq!(failed.usage, want, "each retried try is billed");
+}
+
+#[tokio::test]
+async fn meter_bills_every_allowed_search_on_a_failed_call() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let r = search_req(3);
+    let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
+    let failed = model.complete_billed(&r).await.unwrap_err();
+    assert_eq!(
+        failed.usage.cost_usd_micros,
+        30 + 3 * 10_000,
+        "a failed call that reached the provider dropped its search fees"
+    );
+    let streamed = model
+        .stream_billed(&r, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(streamed.usage.cost_usd_micros, 30 + 3 * 10_000);
+    let refused = MeteredModel::new(
+        billed(vec![Err(FailedCall::from(err(ProviderErrorKind::Auth)))]),
+        price,
+    );
+    let failed = refused.complete_billed(&r).await.unwrap_err();
+    assert_eq!(
+        failed.usage.cost_usd_micros, 0,
+        "a refused call runs no search"
+    );
+}
+
+#[tokio::test]
+async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vendor() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 2_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
+    let model = MeteredModel::new(billed(script), price);
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(
+        failed.usage.cost_usd_micros,
+        30 + 20_000,
+        "tokens plus 2 searches"
+    );
+    let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
+    assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
 }

@@ -44,8 +44,7 @@ pub enum ErrorCode {
     Internal = 99,
 }
 
-/// Turns a neutral error into a raised `TroupekitError`.
-/// Input: the GIL token and the error. Output: the exception, with `code`
+/// Turns a neutral error into a raised `TroupekitError`, with `code`
 /// (int), `message` and `run_id` attributes set on its value.
 pub(crate) fn raise(py: Python<'_>, error: neutral::FfiError) -> PyErr {
     let code = error.code as u32;
@@ -61,8 +60,7 @@ pub(crate) fn raise(py: Python<'_>, error: neutral::FfiError) -> PyErr {
     }
 }
 
-/// Renders a Python exception as the text a neutral `HostError` carries.
-/// Input: the GIL token and the exception. Output: the neutral error with
+/// Renders a Python exception as the text a neutral `HostError` carries:
 /// `Type: message`, as `str()` of the exception shows it.
 pub(crate) fn host_error(py: Python<'_>, error: PyErr) -> neutral::HostError {
     let text = error.value(py).to_string();

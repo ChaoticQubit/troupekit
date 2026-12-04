@@ -2,8 +2,8 @@ use serde_json::json;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_local::{
-    output_grammar, parse_reply, schema_to_gbnf, tool_grammar, tool_prompt, LocalError, ToolMode,
-    REPLY_MAX_BYTES,
+    LocalError, REPLY_MAX_BYTES, ToolMode, output_grammar, parse_reply, schema_to_gbnf,
+    tool_grammar, tool_prompt,
 };
 
 fn tools() -> Vec<ToolSpec> {

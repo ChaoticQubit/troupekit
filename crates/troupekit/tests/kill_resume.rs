@@ -2,7 +2,7 @@
 
 use crate::common;
 
-use common::{graph_io, saved, start, tools, Hook};
+use common::{Hook, graph_io, saved, start, tools};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ const SYNC: &str = "TROUPEKIT_E2E_SYNC";
 const RUN: &str = "TROUPEKIT_E2E_RUN";
 const MARKER: &str = "e2e/marker";
 const DEADLINE: Duration = Duration::from_secs(10);
-const LEASE_MS: i64 = 200;
+const LEASE_MS: i64 = troupekit::MIN_LEASE_MS as i64;
 const RESTARTS_MAX: usize = 5;
 
 fn runs() -> usize {

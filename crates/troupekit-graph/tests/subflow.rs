@@ -1,0 +1,781 @@
+use async_trait::async_trait;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use troupekit_agent::{
+    AgentError, AgentIo, Limits, MemorySource, Persona, PersonaLoader, SimpleIo,
+};
+use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
+use troupekit_graph::{
+    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
+};
+use troupekit_providers::Price;
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const PRICE: Price = Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
+};
+
+const WRITER: &str = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
+
+struct Flows {
+    inner: SimpleGraphIo,
+    flows: BTreeMap<String, String>,
+}
+
+#[async_trait]
+impl GraphIo for Flows {
+    fn agent(&self) -> &dyn AgentIo {
+        self.inner.agent()
+    }
+
+    async fn persona(&self, name: &str) -> Result<Persona, AgentError> {
+        self.inner.persona(name).await
+    }
+
+    fn conditions(&self) -> &Conditions {
+        self.inner.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        let text = self
+            .flows
+            .get(name)
+            .ok_or_else(|| GraphError::Setup(format!("no flow `{name}`")))?;
+        Flow::parse(&format!("test/{name}.toml"), text)
+            .map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+fn io(gates: &GatedTool, model: Arc<FnModel>, flows: &[(&str, String)]) -> Flows {
+    let mut tools = ToolRegistry::new();
+    for name in ["c1", "c2"] {
+        let reply = format!("{name}!");
+        tools
+            .register(gates.tool(name, move |_| ToolOutput::text(reply.clone())))
+            .unwrap();
+    }
+    let agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: flows
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.clone()))
+            .collect(),
+    }
+}
+
+fn model() -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", |_| text_reply("polished", 10)))
+}
+
+fn parent(child: &str) -> String {
+    format!(
+        "name = 'parent'\nstart = 'sub'\n[state]\ntopic = 'string'\ny = 'string?'\n[[nodes]]\nid = 'sub'\nkind = 'flow'\nflow = '{child}'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'sub'\nto = 'e'\n"
+    )
+}
+
+const CHILD: &str = "name = 'polish'\nstart = 'c1'\n[state]\ntopic = 'string'\nc1 = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'c1'\nkind = 'tool'\ntool = 'c1'\nreads = ['topic']\nwrites = 'c1'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nreads = ['c1']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'c1'\nto = 'w'\n[[edges]]\nfrom = 'w'\nto = 'e'\n";
+
+fn nests(name: &str, child: &str) -> String {
+    parent(child)
+        .replace("name = 'parent'", &format!("name = '{name}'"))
+        .replace("y = 'string?'", "y = 'string?'\nsummary = 'string?'")
+}
+
+fn topic() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("topic".into(), json!("rust"));
+    m
+}
+
+async fn drive(run: &mut GraphRun, io: &Flows) -> GraphOutcome {
+    for _ in 0..40 {
+        let out = run.step(io).await;
+        if out != GraphOutcome::Continue {
+            return out;
+        }
+    }
+    panic!("run did not settle in 40 steps");
+}
+
+async fn start(name: &str, io: &Flows) -> Result<GraphRun, GraphError> {
+    let flow = io.flow(name).await.unwrap();
+    GraphRun::start(flow, topic(), Limits::default(), io).await
+}
+
+#[tokio::test]
+async fn subflow_runs_child_and_writes_its_return_key() {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let io = io(
+        &gates,
+        model(),
+        &[("parent", parent("polish")), ("polish", CHILD.into())],
+    );
+    let mut run = start("parent", &io).await.unwrap();
+    let GraphOutcome::Done(state) = drive(&mut run, &io).await else {
+        panic!("the parent finishes");
+    };
+    assert_eq!(state["y"], json!("polished"));
+    assert!(!state.contains_key("c1"), "child state stays in the child");
+    assert_eq!(gates.calls("c1").len(), 1);
+}
+
+#[tokio::test]
+async fn subflow_child_is_durable_inside_parent_checkpoint() {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let model = model();
+    let io = io(
+        &gates,
+        model.clone(),
+        &[("parent", parent("polish")), ("polish", CHILD.into())],
+    );
+    let mut run = start("parent", &io).await.unwrap();
+    for _ in 0..40 {
+        if gates.calls("c1").len() == 1 {
+            break;
+        }
+        assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    }
+    assert_eq!(gates.calls("c1").len(), 1, "the child ran its first node");
+    let cp = run.checkpoint();
+    drop(run);
+    let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+    let GraphOutcome::Done(state) = drive(&mut run, &io).await else {
+        panic!("the restored parent finishes");
+    };
+    assert_eq!(state["y"], json!("polished"));
+    assert_eq!(gates.calls("c1").len(), 1, "the child resumes where it was");
+    assert_eq!(model.calls(), 1);
+}
+
+#[tokio::test]
+async fn subflow_cycle_is_refused_at_start() {
+    let gates = GatedTool::new();
+    let io = io(
+        &gates,
+        model(),
+        &[("a", nests("a", "b")), ("b", nests("b", "a"))],
+    );
+    let err = start("a", &io).await.unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Setup(m) if m.contains("reaches itself") && m.contains("a > b > a")),
+        "{err}"
+    );
+    assert!(gates.calls("c1").is_empty());
+}
+
+/// A child flow that waits at human node `h` for an approval, which no
+/// resume can reach yet, so setup refuses any flow that runs it.
+const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
+
+/// Human nodes in child flows are refused at setup, at any depth, naming
+/// the subflow node and the child's human node; a child flow without one
+/// and a human node in the top-level flow still start.
+#[tokio::test]
+async fn a_human_node_in_a_child_flow_is_refused_at_start() {
+    let gates = GatedTool::new();
+    let io = io(
+        &gates,
+        model(),
+        &[
+            ("parent", parent("asks")),
+            ("asks", ASKS.into()),
+            ("outer", nests("outer", "mid")),
+            ("mid", nests("mid", "asks")),
+            (
+                "plain",
+                parent("polish").replace("name = 'parent'", "name = 'plain'"),
+            ),
+            ("polish", CHILD.into()),
+            ("top", ASKS.replace("name = 'asks'", "name = 'top'")),
+        ],
+    );
+    for (root, flow) in [("parent", "asks"), ("outer", "asks")] {
+        let err = start(root, &io).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Setup(m) if m.contains("node `sub`")
+                && m.contains(&format!("flow `{flow}`"))
+                && m.contains("node `h`")
+                && m.contains("human nodes in child flows are not supported yet")),
+            "{root}: {err}"
+        );
+    }
+    assert!(
+        start("plain", &io).await.is_ok(),
+        "a child without a human node starts"
+    );
+    assert!(
+        start("top", &io).await.is_ok(),
+        "a top-level human node starts"
+    );
+}
+
+#[tokio::test]
+async fn subflow_depth_cap_holds() {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let mut flows: Vec<(&str, String)> = vec![("polish", CHILD.into())];
+    let names = ["f0", "f1", "f2", "f3", "f4", "f5"];
+    for (i, name) in names.iter().enumerate() {
+        let child = names.get(i + 1).copied().unwrap_or("polish");
+        flows.push((name, nests(name, child)));
+    }
+    let io = io(&gates, model(), &flows);
+    let err = start("f0", &io).await.unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Setup(m) if m.contains("deeper than 4")),
+        "{err}"
+    );
+    assert!(
+        start("f3", &io).await.is_ok(),
+        "four levels below the root are allowed"
+    );
+}
+
+#[tokio::test]
+async fn child_usage_counts_against_parent_budget() {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let io = io(
+        &gates,
+        model(),
+        &[("parent", parent("polish")), ("polish", CHILD.into())],
+    );
+    let mut run = start("parent", &io).await.unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        run.usage().input_tokens,
+        10,
+        "the child's model call counts"
+    );
+    let tight = Limits {
+        run: Some(1),
+        ..Limits::default()
+    };
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), tight, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(
+        matches!(&out, GraphOutcome::Waiting(_) | GraphOutcome::Failed(_)),
+        "a child over the parent budget stops: {out:?}"
+    );
+}
+
+struct PrivateFlows(Flows);
+
+#[async_trait]
+impl GraphIo for PrivateFlows {
+    fn agent(&self) -> &dyn AgentIo {
+        self.0.agent()
+    }
+
+    async fn persona(&self, name: &str) -> Result<Persona, AgentError> {
+        self.0.persona(name).await
+    }
+
+    fn conditions(&self) -> &Conditions {
+        self.0.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        self.0.flow(name).await
+    }
+
+    fn allow_model(&self, _node: &str, persona: &Persona, selector: &str) -> Result<(), String> {
+        Err(format!(
+            "persona `{}` is private; `{selector}` is a cloud handle",
+            persona.name
+        ))
+    }
+}
+
+#[tokio::test]
+async fn private_override_inside_a_subflow_is_refused_at_start() {
+    let gates = GatedTool::new();
+    let child = CHILD.replace(
+        "persona = 'writer'\n",
+        "persona = 'writer'\nmodel = 'fake/cloud'\n",
+    );
+    let io = PrivateFlows(io(
+        &gates,
+        model(),
+        &[("parent", parent("polish")), ("polish", child)],
+    ));
+    let flow = io.flow("parent").await.unwrap();
+    let err = GraphRun::start(flow, topic(), Limits::default(), &io)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Setup(m) if m.contains("flow `polish`, node `w`") && m.contains("is private")),
+        "{err}"
+    );
+    assert!(gates.calls("c1").is_empty(), "nothing in the child ran");
+}
+
+#[tokio::test]
+async fn child_retry_at_keeps_the_parent_retrying_not_failed() {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(troupekit_core::error::ProviderError::new(
+                troupekit_core::error::ProviderErrorKind::RateLimited,
+                "wait",
+            ));
+        }
+        text_reply("polished", 10)
+    }));
+    let io = io(
+        &gates,
+        model,
+        &[("parent", parent("polish")), ("polish", CHILD.into())],
+    );
+    let mut run = start("parent", &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(
+        matches!(&out, GraphOutcome::RetryAt { error, .. } if error.contains("RateLimited")),
+        "{out:?}"
+    );
+    let GraphOutcome::Done(state) = drive(&mut run, &io).await else {
+        panic!("the parent finishes after the child's retry");
+    };
+    assert_eq!(state["y"], json!("polished"));
+    assert_eq!(gates.calls("c1").len(), 1, "the child's tool ran once");
+}
+
+#[tokio::test]
+async fn retryable_child_failure_makes_the_parent_retryable() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("c1", move |_, _| {
+            let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    return Err(troupekit_tools::ToolError::Failed(
+                        "database: max clients reached".into(),
+                    ));
+                }
+                Ok(ToolOutput::text("c1!"))
+            }
+        }))
+        .unwrap();
+    let agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    let io = Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: [("parent", parent("polish")), ("polish", CHILD.into())]
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t))
+            .collect(),
+    };
+    let mut run = start("parent", &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(
+        matches!(&out, GraphOutcome::Failed(e) if e.contains("subflow")),
+        "{out:?}"
+    );
+    assert!(run.retryable(), "a child's store failure is retryable");
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert!(run.retryable(), "the class survives a checkpoint");
+    run.retry(None).unwrap();
+    let GraphOutcome::Done(state) = drive(&mut run, &io).await else {
+        panic!("the retried parent finishes");
+    };
+    assert_eq!(state["y"], json!("polished"));
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the child's tool re-ran once"
+    );
+}
+
+#[tokio::test]
+async fn child_with_an_unregistered_tool_is_refused_at_start() {
+    let gates = GatedTool::new();
+    gates.open("c2");
+    let root = "name = 'parent'\nstart = 'r'\n[state]\ntopic = 'string'\nr = 'string?'\ny = 'string?'\n[[nodes]]\nid = 'r'\nkind = 'tool'\ntool = 'c2'\nwrites = 'r'\n[[nodes]]\nid = 'sub'\nkind = 'flow'\nflow = 'polish'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'sub'\n[[edges]]\nfrom = 'sub'\nto = 'e'\n";
+    let child = CHILD.replace("tool = 'c1'", "tool = 'nope'");
+    let io = io(
+        &gates,
+        model(),
+        &[("parent", root.to_string()), ("polish", child)],
+    );
+    let err = start("parent", &io).await.unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Setup(m) if m.contains("flow `polish`, node `c1`") && m.contains("tool `nope` is not registered")),
+        "{err}"
+    );
+    assert!(gates.calls("c2").is_empty(), "no root tool ran");
+}
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+const OWING_CHILD: &str = "name = 'polish'\nstart = 'c1'\n[state]\ntopic = 'string'\nc1 = 'string?'\nbad = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'c1'\nkind = 'tool'\ntool = 'c1'\nreads = ['topic']\nwrites = 'c1'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nreads = ['c1']\nwrites = 'summary'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'bad'\nwrites = 'bad'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'c1'\nto = 'w'\n[[edges]]\nfrom = 'c1'\nto = 'b'\n[[edges]]\nfrom = 'w'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// A child flow's agent whose cost the ledger refuses, next to a sibling
+/// tool that fails the child and so the parent, is still owed by the
+/// parent: a host keeps the job queued, and the next step records the
+/// cost once.
+#[tokio::test]
+async fn a_failed_parent_owes_what_a_child_agent_owes() {
+    use troupekit_core::store::UsageLedger;
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool("c1", |_| ToolOutput::text("c1!")))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("bad", |_, _| async {
+            Err(troupekit_tools::ToolError::InvalidArgs("bad".into()))
+        }))
+        .unwrap();
+    let ledger = Arc::new(Downable::default());
+    let model = model();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    let io = Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: [("parent", parent("polish")), ("polish", OWING_CHILD.into())]
+            .into_iter()
+            .map(|(n, t)| (n.to_string(), t))
+            .collect(),
+    };
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), limits, &io).await.unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Failed(_)), "{out:?}");
+    assert_eq!(model.calls(), 1);
+    assert!(
+        run.owes(),
+        "the child agent's refused cost is owed by the parent"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Failed(_)));
+    assert!(!run.owes());
+    let recorded = ledger.period_total("user-1").await.unwrap();
+    assert!(recorded > 0, "the cost is recorded");
+    assert!(matches!(run.step(&io).await, GraphOutcome::Failed(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        recorded,
+        "only once"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
+const SPENDING_CHILD: &str = "name = 'spender'\nstart = 's'\n[state]\ntopic = 'string'\nsummary = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'spend'\nreads = ['topic']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'e'\n";
+
+/// A child flow that ends `Done` while its tool's spend is owed hands
+/// that debt to the parent when its branch is left, so the parent still
+/// owes it and records it once when the ledger is back.
+#[tokio::test]
+async fn a_done_child_hands_its_owed_tool_spend_to_the_parent() {
+    use troupekit_core::store::UsageLedger;
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(troupekit_graph::testing::FnTool::new(
+            "spend",
+            move |_, _| async move { Ok(ToolOutput::text("spent").with_usage(spend)) },
+        ))
+        .unwrap();
+    let ledger = Arc::new(Downable::default());
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = ledger.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    let io = Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: [
+            ("parent", parent("spender")),
+            ("spender", SPENDING_CHILD.into()),
+        ]
+        .into_iter()
+        .map(|(n, t)| (n.to_string(), t))
+        .collect(),
+    };
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), limits, &io).await.unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert!(
+        run.owes(),
+        "the left child's refused spend is owed by the parent"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert!(run.owes(), "the checkpoint keeps the moved debt");
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "only once"
+    );
+}
+/// Builds a `Flows` io over `flows` whose tools `t` and `spend` answer at
+/// once, `spend` reporting 700 micro-dollars, with `ledger` as the usage
+/// ledger and `model` for the writer persona. Output: the io.
+fn spending_io(ledger: Arc<Downable>, model: Arc<FnModel>, flows: &[(&str, String)]) -> Flows {
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(troupekit_graph::testing::FnTool::new(
+            "spend",
+            move |_, _| async move { Ok(ToolOutput::text("spent").with_usage(spend)) },
+        ))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("fast"))
+        }))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), WRITER.to_string())],
+    ))]);
+    Flows {
+        inner: SimpleGraphIo::new(Arc::new(agent), personas),
+        flows: flows
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.clone()))
+            .collect(),
+    }
+}
+
+fn user_limits() -> Limits {
+    Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+async fn step_until_done(run: &mut GraphRun, io: &Flows) {
+    for _ in 0..20 {
+        if let GraphOutcome::Done(_) = run.step(io).await {
+            return;
+        }
+    }
+    panic!("run did not finish in 20 steps");
+}
+
+const ANY_RACE: &str = "name = 'race'\nstart = 'a'\n[state]\ntopic = 'string'\nseed = 'string?'\nb = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'b'\n[[nodes]]\nid = 'c'\nkind = 'agent'\npersona = 'writer'\nreads = ['topic']\nwrites = 'summary'\n[[nodes]]\nid = 'j'\nkind = 'join'\nmode = 'any'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// An any-join that closes while its losing agent branch still owes a
+/// reply the ledger refused moves that debt, and the reply's in-process
+/// hold, into the run before it drops the branch, so the run owes it,
+/// keeps it held until it records it, and records it once.
+#[tokio::test]
+async fn an_any_join_keeps_what_its_losing_agent_owes() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let model = model();
+    let io = spending_io(ledger.clone(), model.clone(), &[("race", ANY_RACE.into())]);
+    let flow = io.flow("race").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
+        .await
+        .unwrap();
+    let held = || troupekit_agent::budget::reserved_in_process(ledger.as_ref(), "user-1");
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    step_until_done(&mut run, &io).await;
+    assert_eq!(
+        model.calls(),
+        1,
+        "the loser paid one reply before the close"
+    );
+    assert!(
+        run.owes(),
+        "the dropped loser's refused reply is owed by the run"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    assert!(
+        held() > 0,
+        "the dropped loser's reply stays held in this process"
+    );
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(held(), 0, "recording the reply ends its hold");
+    let paid = ledger.period_total("user-1").await.unwrap();
+    assert!(paid > 0, "the loser's reply is recorded");
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        paid,
+        "only once"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
+const TWO_SPENDERS: &str = "name = 'both'\nstart = 'a'\n[state]\ntopic = 'string'\nseed = 'string?'\nb = 'string?'\nc = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'b'\nkind = 'flow'\nflow = 'spender'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'b'\n[[nodes]]\nid = 'c'\nkind = 'flow'\nflow = 'spender'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'c'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'c'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'c'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// Two child flows on a fan-out, each ending `Done` with its tool's spend
+/// refused, hand both debts to the parent before the join closes over
+/// their left branches, so the parent records each once.
+#[tokio::test]
+async fn a_join_over_owing_child_flows_keeps_both_debts() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let io = spending_io(
+        ledger.clone(),
+        model(),
+        &[
+            ("both", TWO_SPENDERS.into()),
+            ("spender", SPENDING_CHILD.into()),
+        ],
+    );
+    let flow = io.flow("both").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
+        .await
+        .unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    step_until_done(&mut run, &io).await;
+    assert!(run.owes(), "both left children's refused spend is owed");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 1_400);
+    assert!(matches!(run.step(&io).await, GraphOutcome::Done(_)));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        1_400,
+        "each once"
+    );
+}
+const SPEND_THEN_TOOL: &str = "name = 'slow-spender'\nstart = 's'\n[state]\ntopic = 'string'\nmid = 'string?'\nsummary = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'spend'\nreads = ['topic']\nwrites = 'mid'\n[[nodes]]\nid = 'm'\nkind = 'tool'\ntool = 't'\nreads = ['mid']\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'm'\n[[edges]]\nfrom = 'm'\nto = 'e'\n";
+
+/// A live child flow holding tool spend the ledger refused makes the
+/// running parent owe it, and the child records it once when the ledger
+/// is back, before the parent ends.
+#[tokio::test]
+async fn a_running_parent_owes_what_its_live_child_flow_owes() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let io = spending_io(
+        ledger.clone(),
+        model(),
+        &[
+            ("parent", parent("slow-spender")),
+            ("slow-spender", SPEND_THEN_TOOL.into()),
+        ],
+    );
+    let flow = io.flow("parent").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), user_limits(), &io)
+        .await
+        .unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut steps = 0;
+    while !run.owes() {
+        assert!(steps < 5, "the child's tool never spent");
+        assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+        steps += 1;
+    }
+    assert!(
+        matches!(run.status(), troupekit_graph::GraphStatus::Checkpointed),
+        "the parent still runs: {:?}",
+        run.status()
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}

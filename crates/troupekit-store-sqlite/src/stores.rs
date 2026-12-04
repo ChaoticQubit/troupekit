@@ -1,38 +1,37 @@
-use crate::{db, SqliteStore};
+use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
-use troupekit_core::store::{BlobStore, Checkpoint, CheckpointStore, MemoryLog, UsageLedger};
-use troupekit_trace::{trace_span, Trace};
+use troupekit_core::store::{
+    BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, Hold, MemoryLog, UsageLedger,
+};
+use troupekit_trace::{Trace, trace, trace_span};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.
-/// Input: the connection. Output: the transaction guard.
 pub(crate) fn immediate(conn: &mut Connection) -> Result<Transaction<'_>, CoreError> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db)
 }
 
-/// Converts a caller's `u64` to a SQLite integer.
-/// Input: the value and its name for the message.
-/// Output: the `i64`, or `CoreError::Store` when it does not fit.
+/// Converts a caller's `u64` named `name` to a SQLite integer, refusing a
+/// value above `i64::MAX` with `CoreError::Store`.
 pub(crate) fn to_sql_int(name: &str, value: u64) -> Result<i64, CoreError> {
     i64::try_from(value).map_err(|_| CoreError::Store(format!("{name} {value} is above i64::MAX")))
 }
 
-/// Converts a stored SQLite integer back to `u64`.
-/// Input: the value and its name. Output: the `u64`, or
-/// `CoreError::Store("corrupt store: ...")` for a negative value.
+/// Converts a stored SQLite integer back to `u64`, refusing a negative
+/// value as a corrupt store.
 pub(crate) fn from_sql_int(name: &str, value: i64) -> Result<u64, CoreError> {
     u64::try_from(value).map_err(|_| corrupt(format!("negative {name} {value}")))
 }
 
-/// Builds the error for a value read from the file that cannot be right.
-/// Input: what was wrong. Output: `CoreError::Store("corrupt store: ...")`.
+/// Builds the `CoreError::Store("corrupt store: ...")` error for a value
+/// read from the file that cannot be right.
 pub(crate) fn corrupt(what: String) -> CoreError {
     CoreError::Store(format!("corrupt store: {what}"))
 }
@@ -40,9 +39,8 @@ pub(crate) fn corrupt(what: String) -> CoreError {
 const STATE_DEPTH_MAX: usize = 127;
 
 /// Tells whether `value` nests arrays and objects at most `levels_left`
-/// deep. Recursion stops one level past the limit, so it is bounded.
-/// Input: the value and the levels it may still use. Output: true when
-/// the value fits, which is what `decode_state` can read back.
+/// deep, which is what `decode_state` can read back. Recursion stops one
+/// level past the limit, so it is bounded.
 fn fits_depth(value: &Value, levels_left: usize) -> bool {
     assert!(
         levels_left <= STATE_DEPTH_MAX,
@@ -61,12 +59,12 @@ fn fits_depth(value: &Value, levels_left: usize) -> bool {
 
 /// Refuses JSON the read path could not decode because it nests too
 /// deep. Input: the value and what it is, for the message. Output: `Ok`
-/// when it fits, `CoreError::Store` naming the limit otherwise.
-fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
+/// when it fits, `CoreError::TooLarge` naming the limit otherwise.
+pub(crate) fn check_depth(value: &Value, what: &str) -> Result<(), CoreError> {
     if fits_depth(value, STATE_DEPTH_MAX) {
         return Ok(());
     }
-    Err(CoreError::Store(format!(
+    Err(CoreError::TooLarge(format!(
         "{what} nests deeper than {STATE_DEPTH_MAX} levels"
     )))
 }
@@ -86,6 +84,38 @@ fn max_step(tx: &Transaction<'_>, run: &str) -> Result<Option<u64>, CoreError> {
     max.map(|m| from_sql_int("step", m)).transpose()
 }
 
+/// Counts the branch writes of `run` below step `below`.
+/// Input: the open transaction, the run and the step. Output: the count;
+/// `drop_branch_writes` asserts it is zero after its delete.
+fn branch_writes_below(tx: &Transaction<'_>, run: &str, below: i64) -> Result<i64, CoreError> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM branch_write WHERE run_id = ?1 AND step < ?2",
+        params![run, below],
+        |row| row.get(0),
+    )
+    .map_err(db)
+}
+
+/// Parses a run id stored as text by this store.
+/// Input: the text and the column it came from, for the message.
+/// Output: the id, or `CoreError::Store("corrupt store: ...")`.
+fn parse_run_id(text: String, column: &str) -> Result<RunId, CoreError> {
+    serde_json::from_value(Value::String(text))
+        .map_err(|_| corrupt(format!("{column} is not a run id")))
+}
+
+/// Refuses a list longer than `max` rows, read with `LIMIT max + 1`.
+/// Input: the rows read, the cap and what they are. Output: `Ok` when
+/// the list fits, `CoreError::TooLarge` naming `max_history_steps` otherwise.
+fn check_rows<T>(rows: &[T], max: u64, what: &str) -> Result<(), CoreError> {
+    if rows.len() as u64 > max {
+        return Err(CoreError::TooLarge(format!(
+            "{what} has more than max_history_steps {max} rows"
+        )));
+    }
+    Ok(())
+}
+
 fn row_checkpoint(run_id: RunId, step: i64, bytes: &[u8]) -> Result<Checkpoint, CoreError> {
     Ok(Checkpoint {
         run_id,
@@ -103,7 +133,7 @@ impl CheckpointStore for SqliteStore {
             .map_err(|e| CoreError::Store(format!("cannot encode checkpoint state: {e}")))?;
         let max = self.limits().state_bytes_max;
         if bytes.len() as u64 > max {
-            return Err(CoreError::Store(format!(
+            return Err(CoreError::TooLarge(format!(
                 "checkpoint state is {} bytes, above max_state_bytes {max}",
                 bytes.len()
             )));
@@ -193,7 +223,7 @@ impl CheckpointStore for SqliteStore {
                 .map_err(db)?;
             let count = from_sql_int("count", count)?;
             if count > max {
-                return Err(CoreError::Store(format!(
+                return Err(CoreError::TooLarge(format!(
                     "run has {count} kept steps, above max_history_steps {max}"
                 )));
             }
@@ -227,6 +257,25 @@ impl CheckpointStore for SqliteStore {
         .await
     }
 
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        let run = run_id.to_string();
+        let step_sql = to_sql_int("step", step)?;
+        self.call(move |conn| {
+            let bytes: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT state_json FROM checkpoint WHERE run_id = ?1 AND step = ?2",
+                    params![run, step_sql],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            bytes
+                .map(|b| row_checkpoint(run_id, step_sql, &b))
+                .transpose()
+        })
+        .await
+    }
+
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
         if keep_last == 0 {
             return Err(CoreError::Store(
@@ -241,10 +290,11 @@ impl CheckpointStore for SqliteStore {
             };
             let cutoff = (max + 1).saturating_sub(keep_last);
             assert!(cutoff <= max, "prune never reaches the latest step");
+            let cutoff = to_sql_int("step", cutoff)?;
             let deleted = tx
                 .execute(
                     "DELETE FROM checkpoint WHERE run_id = ?1 AND step < ?2",
-                    params![run, to_sql_int("step", cutoff)?],
+                    params![run, cutoff],
                 )
                 .map_err(db)?;
             assert_eq!(max_step(&tx, &run)?, Some(max));
@@ -253,12 +303,211 @@ impl CheckpointStore for SqliteStore {
         })
         .await
     }
+
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        let step_sql = to_sql_int("step", step)?;
+        check_depth(write.write(), "branch write")?;
+        let bytes = serde_json::to_vec(write.write())
+            .map_err(|e| CoreError::Store(format!("cannot encode branch write: {e}")))?;
+        let max = self.limits().branch_write_bytes();
+        let size = bytes.len() as u64 + write.node().len() as u64;
+        if size > max {
+            return Err(CoreError::TooLarge(format!(
+                "branch write is {size} bytes, above max_branch_write_bytes {max}"
+            )));
+        }
+        let run = run_id.to_string();
+        let branch = i64::from(write.branch());
+        let node = write.node().to_string();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            if let Some(latest) = max_step(&tx, &run)?
+                && step <= latest
+            {
+                let expected = latest
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("step at u64::MAX".into()))?;
+                return Err(CoreError::Conflict {
+                    expected,
+                    actual: step,
+                });
+            }
+            let kept: Option<(String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT node, write_json FROM branch_write \
+                     WHERE run_id = ?1 AND step = ?2 AND branch = ?3",
+                    params![run, step_sql, branch],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db)?;
+            match kept {
+                Some((kept_node, kept_bytes)) if kept_node == node && kept_bytes == bytes => {
+                    Ok(true)
+                }
+                Some(_) => Err(CoreError::Conflict {
+                    expected: step,
+                    actual: step,
+                }),
+                None => {
+                    let inserted = tx
+                        .execute(
+                            "INSERT INTO branch_write (run_id, step, branch, node, write_json) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![run, step_sql, branch, node, bytes],
+                        )
+                        .map_err(db)?;
+                    assert_eq!(inserted, 1);
+                    tx.commit().map_err(db)?;
+                    Ok(true)
+                }
+            }
+        })
+        .await
+    }
+
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        let step = to_sql_int("step", step)?;
+        let run = run_id.to_string();
+        let max = self.limits().history_steps_max;
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT branch, node, write_json FROM branch_write \
+                     WHERE run_id = ?1 AND step = ?2 ORDER BY branch LIMIT ?3",
+                )
+                .map_err(db)?;
+            let limit = to_sql_int("limit", max.saturating_add(1))?;
+            let rows = stmt
+                .query_map(params![run, step, limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(db)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (branch, node, bytes) = row.map_err(db)?;
+                let branch =
+                    u32::try_from(branch).map_err(|_| corrupt(format!("branch index {branch}")))?;
+                let write: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| corrupt(format!("branch write is not JSON: {e}")))?;
+                out.push(BranchWrite::new(branch, node, write));
+                check_rows(&out, max, "step")?;
+            }
+            assert!(out.windows(2).all(|w| w[0].branch() < w[1].branch()));
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        let below = to_sql_int("step", below)?;
+        let run = run_id.to_string();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM branch_write WHERE run_id = ?1 AND step < ?2",
+                    params![run, below],
+                )
+                .map_err(db)?;
+            assert_eq!(branch_writes_below(&tx, &run, below)?, 0);
+            tx.commit().map_err(db)?;
+            Ok(deleted as u64)
+        })
+        .await
+    }
+
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        if link.child() == link.parent() {
+            return Err(CoreError::Store(
+                "a run cannot be forked from itself".into(),
+            ));
+        }
+        let parent_step = to_sql_int("parent_step", link.parent_step())?;
+        let child = link.child().to_string();
+        let parent = link.parent().to_string();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let kept: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT parent, parent_step FROM run_fork WHERE child = ?1",
+                    [&child],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db)?;
+            match kept {
+                Some((kept_parent, kept_step))
+                    if kept_parent == parent && kept_step == parent_step =>
+                {
+                    Ok(true)
+                }
+                Some((_, kept_step)) => Err(CoreError::Conflict {
+                    expected: from_sql_int("parent_step", kept_step)?,
+                    actual: link.parent_step(),
+                }),
+                None => {
+                    let inserted = tx
+                        .execute(
+                            "INSERT INTO run_fork (child, parent, parent_step) VALUES (?1, ?2, ?3)",
+                            params![child, parent, parent_step],
+                        )
+                        .map_err(db)?;
+                    assert_eq!(inserted, 1);
+                    tx.commit().map_err(db)?;
+                    Ok(true)
+                }
+            }
+        })
+        .await
+    }
+
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        let parent_text = parent.to_string();
+        let max = self.limits().history_steps_max;
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT child, parent_step FROM run_fork WHERE parent = ?1 \
+                     ORDER BY child LIMIT ?2",
+                )
+                .map_err(db)?;
+            let limit = to_sql_int("limit", max.saturating_add(1))?;
+            let rows = stmt
+                .query_map(params![parent_text, limit], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (child, step) = row.map_err(db)?;
+                let child = parse_run_id(child, "run_fork child")?;
+                out.push(ForkLink::new(
+                    child,
+                    parent,
+                    from_sql_int("parent_step", step)?,
+                ));
+                check_rows(&out, max, "fork list")?;
+            }
+            assert!(out.windows(2).all(|w| w[0].child() < w[1].child()));
+            Ok(out)
+        })
+        .await
+    }
 }
 
-/// Returns the length of `log` as its last index plus one, one primary
-/// key seek instead of a count over the whole log. `append` keeps the
-/// indexes gapless and `read` refuses a gap. Input: the transaction and
-/// the log name. Output: the length, 0 for an empty log.
+/// Returns the length of `log` as its last index plus one, 0 for an empty
+/// log, with one primary key seek instead of a count over the whole log.
+/// `append` keeps the indexes gapless and `read` refuses a gap.
 fn log_len(tx: &Transaction<'_>, log: &str) -> Result<u64, CoreError> {
     let last: Option<i64> = tx
         .query_row(
@@ -358,7 +607,7 @@ impl BlobStore for SqliteStore {
     async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
         let max = self.limits().blob_bytes_max;
         if bytes.len() as u64 > max {
-            return Err(CoreError::Store(format!(
+            return Err(CoreError::TooLarge(format!(
                 "blob is {} bytes, above max_blob_bytes {max}",
                 bytes.len()
             )));
@@ -395,6 +644,33 @@ impl BlobStore for SqliteStore {
     }
 }
 
+/// Adds `usage` to the total of `key` inside the open write `tx`, refusing
+/// with `CoreError::Store` a counter that would pass `i64::MAX`.
+fn add_usage(tx: &Transaction<'_>, key: &str, usage: Usage) -> Result<(), CoreError> {
+    let total = read_usage(tx, key)?;
+    let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
+    let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
+    let cost = add_counter(
+        "cost_usd_micros",
+        total.cost_usd_micros,
+        usage.cost_usd_micros,
+    )?;
+    let written = tx
+        .execute(
+            "INSERT INTO usage_total \
+             (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
+             input_tokens = excluded.input_tokens, \
+             output_tokens = excluded.output_tokens, \
+             cost_usd_micros = excluded.cost_usd_micros",
+            params![key, input, output, cost],
+        )
+        .map_err(db)?;
+    assert_eq!(written, 1);
+    assert_eq!(read_usage(tx, key)?, total + usage);
+    Ok(())
+}
+
 fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
     let row: Option<(i64, i64, i64)> = conn
         .query_row(
@@ -412,6 +688,7 @@ fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
         input_tokens: from_sql_int("input_tokens", input)?,
         output_tokens: from_sql_int("output_tokens", output)?,
         cost_usd_micros: from_sql_int("cost_usd_micros", cost)?,
+        ..Default::default()
     })
 }
 
@@ -422,8 +699,72 @@ fn add_counter(name: &str, total: u64, more: u64) -> Result<i64, CoreError> {
     to_sql_int(name, sum)
 }
 
+/// Returns the sum of the holds on `key` that expire after `now_ms`, or
+/// `CoreError::Store` when it does not fit in `u64`.
+fn read_held(conn: &Connection, key: &str, now_ms: i64) -> Result<u64, CoreError> {
+    let sum: i64 = conn
+        .query_row(
+            "SELECT coalesce(sum(h.amount), 0) FROM usage_hold_key k \
+             JOIN usage_hold h ON h.id = k.hold \
+             WHERE k.ledger_key = ?1 AND h.expires_at_ms > ?2",
+            params![key, now_ms],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    from_sql_int("held", sum)
+}
+
+/// How long an expired or released hold row stays before `drop_expired`
+/// deletes it: 30 days. `release` stores the negated release time in
+/// `expires_at_ms`, so `read_held` never counts a released hold whatever
+/// any process's clock reads; the row only tells `record_held` which keys
+/// were already recorded.
+const HOLD_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
+
+/// Deletes every hold that expired, or was released, at or before
+/// `now_ms` minus `HOLD_RETENTION_MS`, with its keys, so a settle retried
+/// after its hold ended still finds the hold and never records a key
+/// twice.
+fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
+    let cutoff = now_ms.saturating_sub(HOLD_RETENTION_MS);
+    assert!(cutoff <= now_ms);
+    tx.execute(
+        "DELETE FROM usage_hold_key WHERE hold IN \
+         (SELECT id FROM usage_hold WHERE expires_at_ms BETWEEN -?1 AND ?1)",
+        [cutoff],
+    )
+    .map_err(db)?;
+    tx.execute(
+        "DELETE FROM usage_hold WHERE expires_at_ms BETWEEN -?1 AND ?1",
+        [cutoff],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Deletes the record-once ops older than `horizon_ms` before `now_ms`, in
+/// the caller's transaction, so a repeated record within the horizon still
+/// finds its op.
+fn drop_old_ops(tx: &Transaction<'_>, now_ms: i64, horizon_ms: i64) -> Result<(), CoreError> {
+    assert!(
+        horizon_ms >= HOLD_RETENTION_MS,
+        "ops outlive the hold retention"
+    );
+    let cutoff = now_ms.saturating_sub(horizon_ms);
+    assert!(cutoff <= now_ms);
+    tx.execute("DELETE FROM usage_op WHERE at_ms < ?1", [cutoff])
+        .map_err(db)?;
+    Ok(())
+}
+
 #[async_trait]
 impl UsageLedger for SqliteStore {
+    /// True: `record_held` counts a key once per hold id, and an ended
+    /// hold's row stays `HOLD_RETENTION_MS`, 30 days, before a sweep.
+    fn records_held_once(&self) -> bool {
+        true
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         let key = key.to_string();
         self.call(move |conn| Ok(read_usage(conn, &key)?.cost_usd_micros))
@@ -434,29 +775,293 @@ impl UsageLedger for SqliteStore {
         let key = key.to_string();
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let total = read_usage(&tx, &key)?;
-            let input = add_counter("input_tokens", total.input_tokens, usage.input_tokens)?;
-            let output = add_counter("output_tokens", total.output_tokens, usage.output_tokens)?;
-            let cost = add_counter(
-                "cost_usd_micros",
-                total.cost_usd_micros,
-                usage.cost_usd_micros,
-            )?;
-            let written = tx
-                .execute(
-                    "INSERT INTO usage_total \
-                     (ledger_key, input_tokens, output_tokens, cost_usd_micros) \
-                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ledger_key) DO UPDATE SET \
-                     input_tokens = excluded.input_tokens, \
-                     output_tokens = excluded.output_tokens, \
-                     cost_usd_micros = excluded.cost_usd_micros",
-                    params![key, input, output, cost],
-                )
-                .map_err(db)?;
-            assert_eq!(written, 1);
-            assert_eq!(read_usage(&tx, &key)?, total + usage);
+            add_usage(&tx, &key, usage)?;
             tx.commit().map_err(db)
         })
         .await
     }
+
+    /// Adds `usage` to `key` and keeps `(op, key)` in one transaction; a
+    /// kept pair adds nothing. Ops older than 30 days and older than the
+    /// store's `hold_ms` are dropped in the same transaction.
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        troupekit_core::store::check_record_op(op)?;
+        let (key, op) = (key.to_string(), op.to_string());
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        let horizon_ms = HOLD_RETENTION_MS.max(self.inner.hold_ms);
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let now_ms = clock.now_ms();
+            drop_old_ops(&tx, now_ms, horizon_ms)?;
+            let new = tx
+                .execute(
+                    "INSERT INTO usage_op (op, ledger_key, at_ms) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (op, ledger_key) DO NOTHING",
+                    params![op, key, now_ms],
+                )
+                .map_err(db)?;
+            assert!(new <= 1, "an op is kept once per key");
+            if new == 1 {
+                add_usage(&tx, &key, usage)?;
+            }
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        let Ok(id) = i64::try_from(hold) else {
+            return self.record(key, usage).await;
+        };
+        let key = key.to_string();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let live: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM usage_hold WHERE id = ?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            let ended = tx
+                .execute(
+                    "DELETE FROM usage_hold_key WHERE hold = ?1 AND ledger_key = ?2",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            assert!(ended <= 1, "a hold holds a key once");
+            if live && ended == 0 {
+                return Ok(());
+            }
+            add_usage(&tx, &key, usage)?;
+            tx.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a hold amount must be above zero".into()));
+        }
+        let held_amount = to_sql_int("hold amount", amount)?;
+        let caps: Vec<(String, u64)> = caps
+            .iter()
+            .map(|(k, max)| ((*k).to_owned(), *max))
+            .collect();
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        let hold_ms = self.inner.hold_ms;
+        let (sent, answer) = tokio::sync::oneshot::channel();
+        let mut answer = Answer {
+            answer,
+            store: self.clone(),
+            scope: troupekit_trace::current(),
+        };
+        let job = self.spawn(move |conn| {
+            let gone = || sent.is_closed();
+            let out = take_hold(
+                conn,
+                clock.as_ref(),
+                hold_ms,
+                &caps,
+                amount,
+                held_amount,
+                &gone,
+            );
+            if let Err(Ok(Hold::Held(id))) = sent.send(out) {
+                end_abandoned(conn, clock.now_ms(), id)?;
+            }
+            Ok(())
+        });
+        match (&mut answer.answer).await {
+            Ok(out) => out,
+            Err(_) => {
+                job.await.unwrap_or_else(crate::join_failed)?;
+                Err(CoreError::Store("the hold ended without an answer".into()))
+            }
+        }
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        let key = key.to_string();
+        let now_ms = self.inner.clock.now_ms();
+        self.call(move |conn| read_held(conn, &key, now_ms)).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        self.call(move |conn| end_hold(conn, clock.now_ms(), id))
+            .await
+    }
+
+    /// Writes the debt as a hold row that expires at `i64::MAX`, so the
+    /// expiry sweep never drops it and every process counts it.
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        if amount == 0 {
+            return Err(CoreError::Store("a debt amount must be above zero".into()));
+        }
+        let held_amount = to_sql_int("debt amount", amount)?;
+        let mut keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            tx.execute(
+                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
+                params![held_amount, i64::MAX],
+            )
+            .map_err(db)?;
+            let id = tx.last_insert_rowid();
+            for key in &keys {
+                tx.execute(
+                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+                    params![id, key],
+                )
+                .map_err(db)?;
+            }
+            let now_ms = clock.now_ms();
+            for key in &keys {
+                assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
+            }
+            tx.commit().map_err(db)?;
+            Ok(Some(from_sql_int("hold id", id)?))
+        })
+        .await
+    }
+}
+
+/// The receiving end of one `hold`. Dropping it before the answer was
+/// read closes the channel, so the store's job rolls back or ends a hold
+/// it takes later, and ends here a hold it already sent, so a caller that
+/// gives up never keeps a hold it cannot release. `scope` is the trace
+/// scope of the `hold` call, where a failed end is reported.
+struct Answer {
+    answer: tokio::sync::oneshot::Receiver<Result<Hold, CoreError>>,
+    store: SqliteStore,
+    scope: Option<troupekit_trace::Ctx>,
+}
+
+impl Drop for Answer {
+    /// Closes the channel and releases an unread `Hold::Held` on the
+    /// blocking pool, in the scope of the `hold` call. Without a tokio
+    /// runtime it is traced and left to expire.
+    fn drop(&mut self) {
+        self.answer.close();
+        let Ok(Ok(Hold::Held(id))) = self.answer.try_recv() else {
+            return;
+        };
+        let end = || {
+            if tokio::runtime::Handle::try_current().is_err() {
+                trace!(
+                    Trace::Store,
+                    "usage.hold.end",
+                    hold = id,
+                    ok = false,
+                    error = "no tokio runtime"
+                );
+                return;
+            }
+            let clock = std::sync::Arc::clone(&self.store.inner.clock);
+            drop(
+                self.store
+                    .spawn(move |conn| end_abandoned(conn, clock.now_ms(), id)),
+            );
+        };
+        match &self.scope {
+            Some(scope) => scope.enter(end),
+            None => end(),
+        }
+    }
+}
+
+/// Ends hold `id`, taken for a caller that stopped waiting, as `end_hold`
+/// does, and traces a failure, since no caller reads the result. The
+/// hold then counts until it expires. Returns `end_hold`'s result.
+fn end_abandoned(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError> {
+    let ended = end_hold(conn, now_ms, id);
+    if let Err(e) = &ended {
+        trace!(
+            Trace::Store,
+            "usage.hold.end",
+            hold = id,
+            ok = false,
+            error = e.to_string()
+        );
+    }
+    ended
+}
+
+/// Checks `amount` against every `(key, max)` cap and, when all fit,
+/// writes one hold expiring `hold_ms` from now under each distinct key,
+/// in one transaction. When `gone` says the caller stopped waiting, just
+/// before the commit, the transaction rolls back and nothing is held.
+/// Returns `Held(id)`, or `Crossed(at)` with `at` the index of the first
+/// cap crossed.
+fn take_hold(
+    conn: &mut Connection,
+    clock: &dyn troupekit_core::clock::Clock,
+    hold_ms: i64,
+    caps: &[(String, u64)],
+    amount: u64,
+    held_amount: i64,
+    gone: &dyn Fn() -> bool,
+) -> Result<Hold, CoreError> {
+    let tx = immediate(conn)?;
+    let now_ms = clock.now_ms();
+    let expires_at_ms = now_ms.saturating_add(hold_ms);
+    assert!(expires_at_ms > now_ms, "a hold outlives its admission");
+    drop_expired(&tx, now_ms)?;
+    for (at, (key, max)) in caps.iter().enumerate() {
+        let spent = read_usage(&tx, key)?.cost_usd_micros;
+        let total = spent
+            .checked_add(read_held(&tx, key, now_ms)?)
+            .and_then(|t| t.checked_add(amount));
+        if total.is_none_or(|t| t > *max) {
+            return Ok(Hold::Crossed(at));
+        }
+    }
+    tx.execute(
+        "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
+        params![held_amount, expires_at_ms],
+    )
+    .map_err(db)?;
+    let id = tx.last_insert_rowid();
+    let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in &keys {
+        tx.execute(
+            "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+            params![id, key],
+        )
+        .map_err(db)?;
+    }
+    for key in &keys {
+        assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
+    }
+    if gone() {
+        return Err(CoreError::Store("the hold's caller stopped waiting".into()));
+    }
+    tx.commit().map_err(db)?;
+    Ok(Hold::Held(from_sql_int("hold id", id)?))
+}
+
+/// Ends hold `id` at `now_ms`: stores the negated time in `expires_at_ms`,
+/// so it no longer counts whatever any process's clock reads. An unknown,
+/// expired or already released id is a no-op.
+fn end_hold(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError> {
+    let Ok(id) = i64::try_from(id) else {
+        return Ok(());
+    };
+    let tx = immediate(conn)?;
+    assert!(now_ms > 0, "a release time is after the epoch");
+    let ended = tx
+        .execute(
+            "UPDATE usage_hold SET expires_at_ms = -min(expires_at_ms, ?2) \
+             WHERE id = ?1 AND expires_at_ms > 0",
+            params![id, now_ms],
+        )
+        .map_err(db)?;
+    assert!(ended <= 1, "a hold id names one hold");
+    tx.commit().map_err(db)
 }

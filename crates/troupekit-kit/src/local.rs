@@ -77,6 +77,18 @@ impl LocalChoice {
             LocalChoice::Model(_) => "local/model".to_string(),
         }
     }
+
+    /// The id a knowledge embedder loaded from this choice carries, so its
+    /// vector index refuses another model: `local/` and the catalog id,
+    /// `file:` and the full path, or none for a model value.
+    #[cfg(feature = "knowledge")]
+    pub(crate) fn embedder_id(&self) -> Option<String> {
+        match self {
+            LocalChoice::Catalog(id) => Some(format!("local/{id}")),
+            LocalChoice::File(path) => Some(format!("file:{}", path.display())),
+            LocalChoice::Model(_) => None,
+        }
+    }
 }
 
 /// Models loaded during one `build`, by catalog id or file path, so two
@@ -94,7 +106,6 @@ pub(crate) struct Fetch<'a> {
 /// Loads `choice` for agent `fetch.owner`, reusing a model in `loads`;
 /// a file or catalog row loads with embeddings on when `embeddings` is
 /// set. A catalog row is downloaded only when `fetch.download` is set.
-/// Output: the model, or `KitError`.
 pub(crate) async fn load(
     choice: &LocalChoice,
     fetch: &Fetch<'_>,
@@ -215,10 +226,20 @@ impl Agent {
         }
     }
 
+    /// Returns true when the agent runs an on-device model: one set with
+    /// `.local(..)`, one already loaded, or a `local/<id>` selector without
+    /// its own model client. Read only.
+    pub(crate) fn wants_local(&self) -> bool {
+        let selector = self.selector().filter(|_| !self.has_client());
+        self.route.local_model.is_some()
+            || self.local.is_some()
+            || selector.is_some_and(|s| s.starts_with("local/"))
+    }
+
     /// Loads the on-device model named by `.local(..)` or a
     /// `local/<id>` selector, from `.model(..)` or a TOML persona, into
     /// the route's on-device slot; without a cloud model the agent becomes
-    /// local only. Output: the agent.
+    /// local only.
     pub(crate) async fn load_local(mut self, loads: &mut Loads) -> Result<Self, KitError> {
         if self.route.local_model.is_some() {
             return Ok(self);
@@ -234,7 +255,7 @@ impl Agent {
                 return Err(KitError::config(
                     self.name(),
                     "name the on-device model once: .model(\"local/<id>\") or .local(..)",
-                ))
+                ));
             }
             (Some(id), None) => LocalChoice::Catalog(id),
             (None, Some(choice)) => choice,
@@ -260,34 +281,104 @@ impl Agent {
         Ok(self)
     }
 
-    /// Loads `choice` and wraps it as an on-device knowledge embedder.
-    /// Output: the embedder, or a `Config` error when the model cannot
-    /// embed.
+    /// Loads `choice` and wraps it as an on-device knowledge embedder, or
+    /// fails with a `Config` error when the model cannot embed.
     #[cfg(feature = "knowledge")]
     pub(crate) async fn local_embedder(
         &self,
         choice: &LocalChoice,
     ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
         let model = load(choice, &self.fetch(), &mut Loads::new(), true).await?;
-        embedder_of(self.name(), &model)
+        embedder_of(self.name(), &model, choice.embedder_id())
     }
 }
 
-/// Wraps `model` as an on-device embedder for agent `owner`.
-/// Output: the embedder, or a `Config` error naming
-/// `Knowledge::local_embedder(..)` when the model cannot embed.
+/// Wraps `model` as an on-device embedder for agent `owner`, named `id`
+/// so its vector index refuses another model. Output: the embedder, or a
+/// `Config` error naming `Knowledge::local_embedder(..)` when the model
+/// cannot embed.
 #[cfg(feature = "knowledge")]
 pub(crate) fn embedder_of(
     owner: &str,
     model: &Arc<dyn LocalModel>,
+    id: Option<String>,
 ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
     match troupekit_local::LocalEmbedder::new(model.clone()) {
-        Ok(embedder) => Ok(Arc::new(embedder)),
+        Ok(embedder) => Ok(Arc::new(match id {
+            Some(id) => embedder.with_id(id),
+            None => embedder,
+        })),
         Err(troupekit_local::LocalError::Unsupported(_)) => Err(KitError::config(
             owner,
             "the local model cannot embed: call Knowledge::dir(..).local_embedder(..) \
              with a model that can, or .on_device_embedder(..)",
         )),
         Err(other) => Err(other.into()),
+    }
+}
+
+#[cfg(all(test, feature = "knowledge"))]
+mod tests {
+    use super::*;
+    use troupekit_local::{ChatMessage, Flow, GenParams, Generation, LocalError, LocalInfo};
+
+    struct Embeds(LocalInfo);
+
+    impl LocalModel for Embeds {
+        fn info(&self) -> &LocalInfo {
+            &self.0
+        }
+
+        fn tokenize(&self, text: &str, _special: bool) -> Result<Vec<u32>, LocalError> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+
+        fn detokenize(&self, tokens: &[u32]) -> Result<String, LocalError> {
+            Ok(tokens.iter().map(|t| char::from(*t as u8)).collect())
+        }
+
+        fn render_chat(&self, msgs: &[ChatMessage], _add: bool) -> Result<String, LocalError> {
+            Ok(msgs.iter().map(|m| m.content().to_string()).collect())
+        }
+
+        fn generate(
+            &self,
+            _prompt: &[u32],
+            _params: &GenParams,
+            _on_token: &mut dyn FnMut(&str) -> Flow,
+        ) -> Result<Generation, LocalError> {
+            Err(LocalError::Unsupported("generation"))
+        }
+
+        fn score(&self, _tokens: &[u32]) -> Result<f64, LocalError> {
+            Ok(0.0)
+        }
+
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LocalError> {
+            Ok(texts.iter().map(|_| vec![1.0; 8]).collect())
+        }
+
+        fn reset(&self) {}
+    }
+
+    async fn file_embedder_id(path: &str) -> Option<String> {
+        let model: Arc<dyn LocalModel> = Arc::new(Embeds(LocalInfo::new(4_096, 256, 8, true)));
+        let mut loads = Loads::new();
+        loads.insert(format!("file:{path}"), model);
+        let agent = Agent::new("solo")
+            .local(PathBuf::from(path))
+            .load_local(&mut loads)
+            .await
+            .unwrap();
+        agent.default_embedder().unwrap().id()
+    }
+
+    #[tokio::test]
+    async fn two_model_files_with_one_stem_embed_under_different_ids() {
+        let a = file_embedder_id("/models/a/embed.gguf").await;
+        let b = file_embedder_id("/models/b/embed.gguf").await;
+        assert_eq!(a.as_deref(), Some("file:/models/a/embed.gguf"));
+        assert_ne!(a, b, "two model files shared one embedder id");
+        assert_eq!(file_embedder_id("/models/a/embed.gguf").await, a);
     }
 }

@@ -24,10 +24,24 @@ import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.Dispatchers
 
 /**
- * Launch options from the activity's extras: scripted mode (debug builds only) and the test budget.
+ * Launch options from the activity's extras: scripted mode (debug builds only), the test budget,
+ * and the scripted model's pause between answer deltas (`scriptedGapMs`, 0 to 10000, default 800).
  * With `resumeForBudgetMs` set, Send starts the run and leaves it to the job window of that length.
  */
-data class LaunchSettings(val scripted: Boolean = false, val resumeForBudgetMs: Long? = null)
+data class LaunchSettings(
+    val scripted: Boolean = false,
+    val resumeForBudgetMs: Long? = null,
+    val scriptedGapMs: Long = DEFAULT_GAP_MS,
+) {
+    init {
+        require(scriptedGapMs in 0..MAX_GAP_MS) { "scriptedGapMs out of range" }
+    }
+
+    companion object {
+        const val DEFAULT_GAP_MS = 800L
+        const val MAX_GAP_MS = 10_000L
+    }
+}
 
 /**
  * Builds the support agent from the persona and articles in the app's assets.
@@ -45,7 +59,7 @@ object SupportAgent {
         val docs = copyDocs(context)
         val database = File(context.filesDir, "troupekit.db").path
         val modelFile = context.filesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".litertlm") }?.minByOrNull { it.name }
-        val model = (if (settings.scripted) ScriptedParts.model() else null)
+        val model = (if (settings.scripted) ScriptedParts.model(settings.scriptedGapMs) else null)
             ?: modelFile?.let { OnDeviceModel(it.path, cacheDir = context.cacheDir.path) }
         return build(persona, docs, database, model, if (model == null) vault.load() else null)
     }

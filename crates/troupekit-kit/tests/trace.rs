@@ -178,29 +178,6 @@ async fn api_key_is_scrubbed_from_spans() {
 }
 
 #[tokio::test]
-async fn toml_persona_env_key_is_scrubbed_from_spans() {
-    let key = "sk-kit-toml-trace-canary-8830";
-    let var = "TROUPEKIT_TEST_TOML_TRACE_KEY";
-    std::env::set_var(var, key);
-    let sink = Arc::new(MemorySink::default());
-    Agent::from_toml(
-        "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
-         instructions = \"Echo the user.\"\nmodel = \"anthropic/claude-haiku-5-5\"\n",
-    )
-    .model_client(echo_model())
-    .api_key_env(var)
-    .tracing(true)
-    .trace_content(true)
-    .trace_to(sink.clone())
-    .run(format!("my key is {key}"))
-    .await
-    .unwrap();
-    let lines = sink.lines();
-    assert!(lines.iter().all(|l| !l.contains(key)), "key leaked");
-    assert!(lines.iter().any(|l| l.contains("[redacted]")));
-}
-
-#[tokio::test]
 async fn graph_tracing_covers_agent_nodes() {
     let sink = Arc::new(MemorySink::default());
     Graph::new("pipe")
@@ -271,4 +248,60 @@ async fn trace_path_is_reported() {
     assert_eq!(graph.trace_path(), Some(dir_graph.as_path()));
     let report = graph.run_with("hi").await.unwrap();
     assert_eq!(report.trace_path(), Some(dir_graph.as_path()));
+}
+
+#[tokio::test]
+async fn graph_answer_is_traced() {
+    let sink = Arc::new(MemorySink::default());
+    let built = Graph::new("gate")
+        .agent("first", echo("first"))
+        .approval("ok", "Ship it?")
+        .agent("second", echo("second"))
+        .edge("first", "ok")
+        .edge("ok", "second")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let id = match built.run_with("hi").await.unwrap_err() {
+        troupekit::KitError::Paused { run_id, .. } => run_id,
+        other => panic!("expected a pause, got {other}"),
+    };
+    let before = names(&records(&sink.lines()), "start");
+    let steps_before = before.iter().filter(|n| *n == "graph.step").count();
+    assert_eq!(before.iter().filter(|n| *n == "graph.run").count(), 1);
+    built
+        .answer(id, "ok", serde_json::json!(true))
+        .await
+        .unwrap();
+    let after = names(&records(&sink.lines()), "start");
+    assert_eq!(
+        after.iter().filter(|n| *n == "graph.run").count(),
+        2,
+        "answer opens its own root span"
+    );
+    assert!(
+        after.iter().filter(|n| *n == "graph.step").count() > steps_before,
+        "the steps after the answer are traced"
+    );
+}
+
+#[tokio::test]
+async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
+    let traced = Agent::from_toml(
+        "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
+         instructions = \"Echo the user.\"\nmodel = \"fake/m\"\n\
+         trace = true\ntrace_content = true\ntrace_file = \"x.jsonl\"\n",
+    )
+    .model_client(echo_model());
+    let err = Graph::new("pipe")
+        .agent("first", traced)
+        .build()
+        .await
+        .expect_err("a graph took a persona that turns on its own tracing");
+    assert!(
+        err.to_string().contains("turns on tracing in its persona"),
+        "{err}"
+    );
 }

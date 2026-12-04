@@ -1,18 +1,18 @@
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use troupekit::__private::spec;
-use troupekit::{tool, IntoToolOutput, Json};
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolOutput, ToolRegistry};
+use troupekit::{IntoToolOutput, Json, tool};
+use troupekit_tools::{Tool, ToolContext, ToolOutput, ToolRegistry, typed_tool};
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct AddArgs {
     a: i64,
     b: i64,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 #[allow(dead_code)]
 struct Oracle {
     count: i64,

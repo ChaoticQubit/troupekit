@@ -1,10 +1,10 @@
-use crate::common::{echo_model, AddArgs};
+use crate::common::{AddArgs, echo_model};
 use serde_json::json;
 use std::sync::Arc;
-use troupekit::{tool, Agent, Graph, KitError, Storage};
+use troupekit::{Agent, Graph, KitError, Storage, tool};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
 
 /// Uppercases the draft.
@@ -82,6 +82,7 @@ fn shouting_model() -> Arc<dyn Model> {
                     input_tokens: 3,
                     output_tokens: 1,
                     cost_usd_micros: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
             }),
@@ -318,6 +319,7 @@ async fn graph_ledger_carries_period_spend_and_agent_ledgers_are_refused() {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd_micros: 1_000,
+                ..Default::default()
             },
         )
         .await
@@ -633,7 +635,10 @@ struct DiesAfter {
 
 #[async_trait::async_trait]
 impl troupekit_core::store::CheckpointStore for DiesAfter {
-    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), troupekit_core::error::CoreError> {
+    async fn save(
+        &self,
+        cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
         *self.run.lock().unwrap() = Some(cp.run_id);
         let left = self.ok.load(std::sync::atomic::Ordering::SeqCst);
         if left == 0 {
@@ -643,7 +648,10 @@ impl troupekit_core::store::CheckpointStore for DiesAfter {
         self.inner.save(cp).await
     }
 
-    async fn latest(&self, run_id: troupekit_core::ids::RunId) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+    async fn latest(
+        &self,
+        run_id: troupekit_core::ids::RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
         self.inner.latest(run_id).await
     }
 }
@@ -662,13 +670,27 @@ async fn graph_resume_applies_the_stricter_current_limits() {
         .run("hi")
         .await;
     assert!(crashed.is_err());
-    let run_id = store.run.lock().unwrap().expect("the run saved a checkpoint");
-    store.ok.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    let run_id = store
+        .run
+        .lock()
+        .unwrap()
+        .expect("the run saved a checkpoint");
+    store
+        .ok
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
     let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
-    let spent = Usage { input_tokens: 0, output_tokens: 0, cost_usd_micros: 1_000 };
+    let spent = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 1_000,
+        ..Default::default()
+    };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
-        user: Some(troupekit_agent::PeriodLimit { key: "user-1".into(), max_usd_micros: 10 }),
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 10,
+        }),
         ..Default::default()
     };
     let strict = Graph::new("g")
@@ -680,5 +702,94 @@ async fn graph_resume_applies_the_stricter_current_limits() {
         .await
         .unwrap();
     let resumed = strict.resume(run_id).await;
-    assert!(matches!(resumed, Err(KitError::Paused { .. })), "{resumed:?}");
+    assert!(
+        matches!(resumed, Err(KitError::Paused { .. })),
+        "{resumed:?}"
+    );
+}
+
+/// Answers with its input and reports 700 micros of spend, as a paid API
+/// tool does.
+#[tool]
+fn paid_lookup(input: String) -> troupekit::ToolOutput {
+    troupekit::ToolOutput::text(input).with_usage(Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+        ..Default::default()
+    })
+}
+
+/// Answers as a member that already recorded its 300 micros under
+/// `user-1` except the part the ledger refused, which it hands over.
+#[tool]
+fn handing_member(input: String) -> troupekit::ToolOutput {
+    let spent = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 300,
+        ..Default::default()
+    };
+    troupekit::ToolOutput::text(input)
+        .with_usage(spent)
+        .with_recorded_keys(vec!["user-1".into()])
+        .with_owed(vec![troupekit_tools::OwedEntry::new(
+            "user-1", spent, None, None,
+        )])
+}
+
+fn user_cap() -> troupekit_agent::Limits {
+    troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A step tool's reported spend reaches the run and the ledger: the step
+/// wrapper keeps the inner output's usage, not only its content.
+#[tokio::test]
+async fn a_step_tools_spend_is_charged_and_recorded() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let report = Graph::new("g")
+        .step("pay", paid_lookup)
+        .limits(user_cap())
+        .ledger(ledger.clone())
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(
+        report.usage().cost_usd_micros,
+        700,
+        "the run did not charge the step's spend"
+    );
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "the step's spend never reached the ledger"
+    );
+}
+
+/// A step tool that recorded its spend itself and hands back the part
+/// the ledger refused: the graph records only the handed part, once.
+#[tokio::test]
+async fn a_step_tools_handed_debt_is_recorded_once() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let report = Graph::new("g")
+        .step("ask", handing_member)
+        .limits(user_cap())
+        .ledger(ledger.clone())
+        .run_with("hi")
+        .await
+        .unwrap();
+    assert_eq!(report.usage().cost_usd_micros, 300);
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        300,
+        "the handed debt was lost or counted twice"
+    );
 }

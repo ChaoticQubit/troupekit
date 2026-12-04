@@ -1,14 +1,14 @@
-use crate::harness::{nonce, Mode, Spend, ANTHROPIC};
+use crate::harness::{ANTHROPIC, Mode, Spend, nonce};
 use crate::row;
 use serde::Deserialize;
 use std::io::BufReader;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::agent::VecSink;
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
-use troupekit::trace::view::{read_jsonl, render_html, render_terminal, TermOptions, ViewLimits};
 use troupekit::trace::MemorySink;
+use troupekit::trace::view::{TermOptions, ViewLimits, read_jsonl, render_html, render_terminal};
 
 static CLOSURE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -17,7 +17,7 @@ static CLOSURE_CALLS: AtomicUsize = AtomicUsize::new(0);
 fn host() {}
 
 /// The arguments of the closure tool row.
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct Station {
     city: String,
 }
@@ -277,9 +277,10 @@ async fn custom_storage_and_catalog_run_the_agent() {
     let store = troupekit::SqliteStore::open(dir.path().join("own.db"))
         .await
         .expect("open my own store");
-    let catalog =
-        troupekit::providers::Catalog::load(include_str!("../../../troupekit-providers/catalog/providers.toml"))
-            .expect("my catalog");
+    let catalog = troupekit::providers::Catalog::load(include_str!(
+        "../../../troupekit-providers/catalog/providers.toml"
+    ))
+    .expect("my catalog");
     let price = catalog.price(ANTHROPIC.model).expect("a priced model");
     let (built, run_id) = spend
         .cap(
@@ -356,5 +357,116 @@ async fn wrong_api_key_is_a_clear_error_without_the_key() {
     assert!(
         text.contains("401") || text.to_lowercase().contains("auth"),
         "the error names the auth failure: {text}"
+    );
+}
+
+static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the shelf a book sits on, counting each call.
+#[tool]
+fn shelf_for(title: String) -> String {
+    LOOKUPS.fetch_add(1, Ordering::SeqCst);
+    format!("{} sits on shelf 7", title.trim())
+}
+
+/// Counts the `start` records of spans named `name` in a sink.
+/// Input: the sink's lines and the span name. Output: the count.
+fn starts(lines: &[String], name: &str) -> usize {
+    lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|r| r["t"] == "start" && r["name"] == name)
+        .count()
+}
+
+#[tokio::test]
+async fn one_setting_traces_every_model_call_and_tool_call_without_content() {
+    let row = row!(
+        "trace.coverage",
+        "features::one_setting_traces_every_model_call_and_tool_call_without_content",
+        Mode::Online
+    );
+    if !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let spend = Spend::open().await;
+    let secret_word = nonce("title");
+    let sink = Arc::new(MemorySink::new(10_000));
+    let agent = Agent::new("librarian")
+        .instructions("Use shelf_for to answer shelf questions. Reply with the shelf number.")
+        .tool(shelf_for);
+    let outcome = ANTHROPIC
+        .agent(agent, &spend)
+        .tracing(true)
+        .trace_to(sink.clone())
+        .run_with(format!("Which shelf holds the book {secret_word}?"))
+        .await
+        .expect("answer");
+    row.spent(outcome.usage().cost_usd_micros);
+    let lines = sink.lines();
+    let lookups = LOOKUPS.load(Ordering::SeqCst);
+    assert!(lookups >= 1, "the model never called the tool");
+    assert_eq!(
+        starts(&lines, "tool.call"),
+        lookups,
+        "one tool.call span per tool call: {lines:?}"
+    );
+    assert_eq!(
+        starts(&lines, "model.call") as u64,
+        u64::from(outcome.model_calls()),
+        "one model.call span per model call: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|l| !l.contains(&secret_word)),
+        "prompt text reached the trace with content off: {lines:?}"
+    );
+}
+
+/// Upper-cases the text.
+#[tool]
+fn uppercase(input: String) -> String {
+    input.to_uppercase()
+}
+
+/// Adds an exclamation mark.
+#[tool]
+fn exclaim(shout: String) -> String {
+    format!("{shout}!")
+}
+
+#[tokio::test]
+async fn one_setting_traces_every_graph_step() {
+    let _row = row!(
+        "trace.graph_steps",
+        "features::one_setting_traces_every_graph_step",
+        Mode::Offline
+    );
+    let secret_word = nonce("word");
+    let sink = Arc::new(MemorySink::new(10_000));
+    let graph = Graph::new("loud")
+        .step("shout", uppercase)
+        .step("exclaim", exclaim)
+        .edge("shout", "exclaim")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .expect("build");
+    let report = graph.run_with(secret_word.clone()).await.expect("run");
+    assert_eq!(
+        report.output().as_str(),
+        Some(format!("{}!", secret_word.to_uppercase()).as_str())
+    );
+    let lines = sink.lines();
+    assert_eq!(
+        starts(&lines, "graph.step") as u64,
+        report.steps(),
+        "one graph.step span per step: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains(&secret_word) && !l.contains(&secret_word.to_uppercase())),
+        "step text reached the trace with content off: {lines:?}"
     );
 }

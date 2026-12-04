@@ -44,13 +44,18 @@ impl From<RuntimeSettings> for neutral::RuntimeSettings {
 
 /// Token counts and cost of a step or a run, mirrored from `FfiUsage`.
 /// Output only. Cost is in millionths of a US dollar.
-/// Exported as `Usage` (freeze open question Q3).
+/// Exported as `Usage` (freeze open question Q3). Cache counts as on
+/// `FfiUsage`; `cache_write_1h_tokens` is part of `cache_write_tokens`.
 #[pyclass(frozen, get_all, module = "troupekit")]
 #[derive(Clone, Copy, Debug)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub local_cache_hits: u64,
 }
 
 impl From<neutral::FfiUsage> for Usage {
@@ -59,6 +64,10 @@ impl From<neutral::FfiUsage> for Usage {
             input_tokens: value.input_tokens,
             output_tokens: value.output_tokens,
             cost_usd_micros: value.cost_usd_micros,
+            cache_read_tokens: value.cache_read_tokens,
+            cache_write_tokens: value.cache_write_tokens,
+            cache_write_1h_tokens: value.cache_write_1h_tokens,
+            local_cache_hits: value.local_cache_hits,
         }
     }
 }
@@ -74,6 +83,7 @@ pub struct RunResult {
     pub usage: Usage,
     pub model_calls: u32,
     pub run_id: String,
+    pub member_runs: Vec<String>,
 }
 
 impl From<neutral::RunResult> for RunResult {
@@ -84,6 +94,123 @@ impl From<neutral::RunResult> for RunResult {
             usage: value.usage.into(),
             model_calls: value.model_calls,
             run_id: value.run_id,
+            member_runs: value.member_runs,
+        }
+    }
+}
+
+/// How a team leader works with its members, mirrored from `FfiTeamMode`.
+/// `Route` picks one member, `Coordinate` delegates, `Collaborate` and
+/// `Broadcast` brief all, `Tasks` works in passes. Input only.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamMode {
+    Route,
+    Coordinate,
+    Collaborate,
+    Broadcast,
+    Tasks,
+}
+
+impl From<TeamMode> for neutral::FfiTeamMode {
+    fn from(value: TeamMode) -> Self {
+        match value {
+            TeamMode::Route => neutral::FfiTeamMode::Route,
+            TeamMode::Coordinate => neutral::FfiTeamMode::Coordinate,
+            TeamMode::Collaborate => neutral::FfiTeamMode::Collaborate,
+            TeamMode::Broadcast => neutral::FfiTeamMode::Broadcast,
+            TeamMode::Tasks => neutral::FfiTeamMode::Tasks,
+        }
+    }
+}
+
+/// How a join combines its branches' writes, mirrored from `FfiReducer`.
+/// Input only.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reducer {
+    Append,
+    Extend,
+    Merge,
+    Sum,
+    Min,
+    Max,
+    Last,
+}
+
+impl From<Reducer> for neutral::FfiReducer {
+    fn from(value: Reducer) -> Self {
+        match value {
+            Reducer::Append => neutral::FfiReducer::Append,
+            Reducer::Extend => neutral::FfiReducer::Extend,
+            Reducer::Merge => neutral::FfiReducer::Merge,
+            Reducer::Sum => neutral::FfiReducer::Sum,
+            Reducer::Min => neutral::FfiReducer::Min,
+            Reducer::Max => neutral::FfiReducer::Max,
+            Reducer::Last => neutral::FfiReducer::Last,
+        }
+    }
+}
+
+/// One route of a question node, mirrored from `FfiQuestionRoute`:
+/// answering `label` continues at node `target`. Input only.
+#[pyclass(frozen, get_all, from_py_object, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct QuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+#[pymethods]
+impl QuestionRoute {
+    #[new]
+    fn new(label: String, target: String) -> Self {
+        QuestionRoute { label, target }
+    }
+}
+
+impl From<QuestionRoute> for neutral::FfiQuestionRoute {
+    fn from(value: QuestionRoute) -> Self {
+        neutral::FfiQuestionRoute::new(value.label, value.target)
+    }
+}
+
+/// One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
+/// The state is JSON text. Output only.
+#[pyclass(frozen, get_all, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub run_id: String,
+    pub step: u64,
+    pub state_json: String,
+}
+
+impl From<neutral::FfiCheckpoint> for Checkpoint {
+    fn from(value: neutral::FfiCheckpoint) -> Self {
+        Checkpoint {
+            run_id: value.run_id,
+            step: value.step,
+            state_json: value.state_json,
+        }
+    }
+}
+
+/// A fork link, mirrored from `FfiForkLink`: run `child` was forked from
+/// step `parent_step` of run `parent`. Output only.
+#[pyclass(frozen, get_all, module = "troupekit")]
+#[derive(Clone, Debug)]
+pub struct ForkLink {
+    pub child: String,
+    pub parent: String,
+    pub parent_step: u64,
+}
+
+impl From<neutral::FfiForkLink> for ForkLink {
+    fn from(value: neutral::FfiForkLink) -> Self {
+        ForkLink {
+            child: value.child,
+            parent: value.parent,
+            parent_step: value.parent_step,
         }
     }
 }
@@ -165,9 +292,8 @@ impl From<neutral::FfiPause> for Pause {
     }
 }
 
-/// The values `Event.kind` takes, one class attribute per neutral kind.
-/// Input: none. Output: string constants, for example `EventKind.TEXT_DELTA`
-/// is `"text_delta"`. Exported as `EventKind` (freeze open question Q3).
+/// The values `Event.kind` takes, one string class attribute per neutral
+/// kind: for example `EventKind.TEXT_DELTA` is `"text_delta"`.
 #[pyclass(frozen, module = "troupekit")]
 pub struct EventKind;
 
@@ -227,9 +353,8 @@ impl From<neutral::FfiEvent> for Event {
     }
 }
 
-/// Fills the kind and the kind's own fields of one flattened event.
-/// Input: the event with its common fields set, and the neutral kind.
-/// Output: the event with `kind` and that kind's fields set.
+/// Fills the kind and the kind's own fields of one flattened event whose
+/// common fields are already set.
 fn flatten(base: Event, kind: neutral::FfiEventKind) -> Event {
     use neutral::FfiEventKind as K;
     match kind {
@@ -443,14 +568,13 @@ impl HostHeader {
         }
     }
 
-    /// The neutral layer's redacting text of this header.
-    /// Input: none. Output: the text; a credential value is `[redacted]`.
+    /// The neutral layer's redacting text of this header; a credential
+    /// value is `[redacted]`.
     fn __repr__(&self) -> String {
         format!("{:?}", neutral::HostHeader::from(self.clone()))
     }
 
     /// Same text as `repr`, so `print(header)` never shows the key.
-    /// Input: none. Output: the redacted text.
     fn __str__(&self) -> String {
         self.__repr__()
     }
@@ -469,7 +593,6 @@ impl From<neutral::HostHeader> for HostHeader {
 impl From<HostHeader> for neutral::HostHeader {
     /// Builds the neutral header; a header the host marked sensitive stays
     /// sensitive, and the neutral layer also flags credential header names.
-    /// Input: the mirror. Output: the neutral header.
     fn from(value: HostHeader) -> Self {
         let mut header = neutral::HostHeader::new(value.name, value.value);
         header.sensitive = header.sensitive || value.sensitive;
@@ -503,9 +626,8 @@ impl From<neutral::HostHttpRequest> for HostHttpRequest {
 
 #[pymethods]
 impl HostHttpRequest {
-    /// The neutral layer's redacting text of this request.
-    /// Input: none. Output: the text; credential header values are
-    /// `[redacted]`.
+    /// The neutral layer's redacting text of this request; credential
+    /// header values are `[redacted]`.
     fn __repr__(&self) -> String {
         let mut request = neutral::HostHttpRequest::default();
         request.method = self.method.clone();
@@ -516,7 +638,6 @@ impl HostHttpRequest {
     }
 
     /// Same text as `repr`, so `print(request)` never shows the key.
-    /// Input: none. Output: the redacted text.
     fn __str__(&self) -> String {
         self.__repr__()
     }
@@ -603,5 +724,70 @@ impl From<MemoryConfig> for neutral::MemoryConfig {
         out.sqlite = value.sqlite;
         out.preamble = value.preamble;
         out
+    }
+}
+
+/// How hard a store commit is pushed to disk, mirrored from
+/// `StoreDurability`. `Full` survives power loss; `Normal` is faster and
+/// can lose the last commits on power loss, never on a process kill.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreDurability {
+    Full,
+    Normal,
+}
+
+/// Settings of a SQLite checkpoint file, mirrored from `SqliteOptions`.
+/// The key is not a field; it comes as a `StoreKey`. Input to
+/// `sqlite_with`. Default durability: `StoreDurability.Full`.
+#[pyclass(frozen, get_all, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug)]
+pub struct SqliteOptions {
+    pub durability: StoreDurability,
+}
+
+#[pymethods]
+impl SqliteOptions {
+    #[new]
+    #[pyo3(signature = (durability=StoreDurability::Full))]
+    fn new(durability: StoreDurability) -> Self {
+        SqliteOptions { durability }
+    }
+}
+
+impl From<SqliteOptions> for neutral::SqliteOptions {
+    fn from(value: SqliteOptions) -> Self {
+        let durability = match value.durability {
+            StoreDurability::Full => neutral::StoreDurability::Full,
+            StoreDurability::Normal => neutral::StoreDurability::Normal,
+        };
+        neutral::SqliteOptions { durability }
+    }
+}
+
+/// The SQLCipher key of a checkpoint file, built from text. No attribute
+/// returns the text; `repr` and `str` print `StoreKey(<redacted>)`.
+/// Input to `sqlite_with`.
+#[pyclass(frozen, module = "troupekit")]
+pub struct StoreKey(pub(crate) std::sync::Arc<neutral::StoreKey>);
+
+#[pymethods]
+impl StoreKey {
+    #[new]
+    fn new(py: Python<'_>, text: String) -> PyResult<Self> {
+        neutral::StoreKey::new(text)
+            .map(StoreKey)
+            .map_err(|e| crate::error::raise(py, e))
+    }
+
+    /// Prints the key without its text. Input: none. Output: the text
+    /// `StoreKey(<redacted>)`.
+    fn __repr__(&self) -> String {
+        "StoreKey(<redacted>)".to_owned()
+    }
+
+    /// Same as `repr`. Input: none. Output: the redacted text.
+    fn __str__(&self) -> String {
+        self.__repr__()
     }
 }

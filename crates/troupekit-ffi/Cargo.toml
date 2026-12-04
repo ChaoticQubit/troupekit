@@ -5,10 +5,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-rust-version = "1.89"
+rust-version.workspace = true
 autotests = false
 
 [lib]
@@ -20,12 +21,13 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [dependencies]
-troupekit-ffi-core = { path = "../troupekit-ffi-core", version = "0.4.0", default-features = false }
+troupekit-ffi-core = { path = "../troupekit-ffi-core", version = "0.4.1", default-features = false }
 uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 
 [features]
 default = ["sqlite", "reqwest", "knowledge"]
 sqlite = ["troupekit-ffi-core/sqlite"]
+sqlcipher = ["troupekit-ffi-core/sqlcipher"]
 reqwest = ["troupekit-ffi-core/reqwest"]
 knowledge = ["troupekit-ffi-core/knowledge"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
@@ -33,3 +35,6 @@ bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[lints]
+workspace = true

@@ -1,10 +1,10 @@
 use crate::common::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::{Agent, BuiltAgent, KitError};
 use troupekit_agent::EvalFn;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
-use troupekit_graph::testing::{text_reply, FnModel};
+use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_tools::ToolError;
 
 #[tokio::test]
@@ -253,4 +253,277 @@ async fn debug_shows_no_dyn_internals() {
     let built = greeter().build().await.unwrap();
     let text = format!("{:?} {:?}", greeter(), built);
     assert!(text.contains("greeter"), "{text}");
+}
+
+#[tokio::test]
+async fn record_builder_writes_every_call_redacted() {
+    use troupekit_core::inmem::InMemInteractions;
+    use troupekit_core::redact::{Kind, RedactConfig};
+    use troupekit_core::store::InteractionStore;
+    let store = Arc::new(InMemInteractions::default());
+    let outcome = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig {
+            kinds: vec![Kind::Email],
+            ..RedactConfig::default()
+        })
+        .interactions(store.clone())
+        .run_with("What is 2 + 40? Mail ada@example.com")
+        .await
+        .unwrap();
+    let calls = store.interactions(outcome.run_id()).await.unwrap();
+    let tools = store.tool_calls(outcome.run_id()).await.unwrap();
+    assert_eq!((calls.len(), tools.len()), (2, 1));
+    let stored = serde_json::to_string(&(calls, tools)).unwrap();
+    assert!(
+        !stored.contains("ada@example.com") && stored.contains("[email]"),
+        "{stored}"
+    );
+}
+
+#[tokio::test]
+async fn record_without_a_store_for_custom_storage_fails_build() {
+    use troupekit_core::inmem::InMemCheckpoints;
+    use troupekit_core::redact::RedactConfig;
+    let err = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .checkpoints(troupekit::Storage::custom(Arc::new(
+            InMemCheckpoints::default(),
+        )))
+        .record(RedactConfig::default())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("interaction store"), "{err}");
+}
+
+#[tokio::test]
+async fn record_is_off_by_default() {
+    let built = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(built.persona().record, None);
+}
+
+#[tokio::test]
+async fn record_file_reads_the_redaction_rules_at_build() {
+    use troupekit_core::redact::Kind;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("redact.toml");
+    std::fs::write(&path, "kinds = [\"email\"]\n").unwrap();
+    let agent = || {
+        Agent::new("calc")
+            .instructions("Use the add tool.")
+            .model("fake/m")
+            .model_client(calc_model())
+            .tool(add_tool())
+    };
+    let built = agent().record_file(&path).build().await.unwrap();
+    assert_eq!(
+        built.persona().record.as_ref().unwrap().kinds,
+        [Kind::Email]
+    );
+    std::fs::write(&path, "kindz = [\"email\"]\n").unwrap();
+    let err = agent().record_file(&path).build().await.unwrap_err();
+    assert!(err.to_string().contains("record file"), "{err}");
+    let on = agent().record_enabled(true).build().await.unwrap();
+    assert!(on.persona().record.as_ref().unwrap().kinds.is_empty());
+}
+
+#[tokio::test]
+async fn local_cache_from_the_builder_answers_a_repeat_run() {
+    use std::time::Duration;
+    use troupekit_core::redact::RedactConfig;
+    use troupekit_providers::CacheMode;
+    let built = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig::default())
+        .cache_mode(CacheMode::Local)
+        .cache_ttl(Duration::from_secs(600))
+        .build()
+        .await
+        .unwrap();
+    let first = built.run_with("What is 2 + 40?").await.unwrap();
+    let second = built.run_with("What is 2 + 40?").await.unwrap();
+    assert_eq!(first.usage().local_cache_hits, 0);
+    assert_eq!(
+        second.usage().local_cache_hits,
+        2,
+        "both model calls answered locally"
+    );
+    assert_eq!(second.usage().cost_usd_micros, 0);
+    assert_eq!(second.text(), "The sum is 42");
+}
+
+#[tokio::test]
+async fn a_streamed_run_records_and_answers_from_the_local_cache() {
+    use std::time::Duration;
+    use troupekit_core::redact::RedactConfig;
+    use troupekit_providers::CacheMode;
+    let built = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig::default())
+        .cache_mode(CacheMode::Local)
+        .cache_ttl(Duration::from_secs(600))
+        .build()
+        .await
+        .unwrap();
+    let first = built
+        .stream("What is 2 + 40?")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    let second = built
+        .stream("What is 2 + 40?")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(first.usage().local_cache_hits, 0);
+    assert_eq!(
+        second.usage().local_cache_hits,
+        2,
+        "both model calls answered locally"
+    );
+    assert_eq!(second.text(), "The sum is 42");
+}
+
+fn similar_calc() -> Agent {
+    use std::time::Duration;
+    use troupekit_core::redact::RedactConfig;
+    use troupekit_providers::CacheMode;
+    Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .tool(add_tool())
+        .record(RedactConfig::default())
+        .cache_mode(CacheMode::Local)
+        .cache_ttl(Duration::from_secs(600))
+        .cache_similar(0.8)
+}
+
+#[tokio::test]
+async fn similar_cache_from_the_builder_answers_a_reworded_run() {
+    use troupekit_context::embed::HashingEmbedder;
+    let built = similar_calc()
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let first = built.run_with("What is 2 + 40?").await.unwrap();
+    let second = built.run_with("What is 2 + 40 please?").await.unwrap();
+    assert_eq!(first.usage().local_cache_hits, 0);
+    assert_eq!(
+        second.usage().local_cache_hits,
+        1,
+        "the tool call goes to the model, the answer comes from the cache"
+    );
+    assert_eq!(second.text(), "The sum is 42");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn similar_cache_on_sqlite_storage_answers_after_a_rebuild() {
+    use troupekit::Storage;
+    use troupekit_context::embed::HashingEmbedder;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.db");
+    let first = similar_calc()
+        .checkpoints(Storage::sqlite(&path))
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let fresh = first.run_with("What is 2 + 40?").await.unwrap();
+    assert_eq!(fresh.usage().local_cache_hits, 0);
+    drop(first);
+    let second = similar_calc()
+        .checkpoints(Storage::sqlite(&path))
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let near = second.run_with("What is 2 + 40 please?").await.unwrap();
+    assert_eq!(
+        near.usage().local_cache_hits,
+        1,
+        "the vectors outlive the first build"
+    );
+    assert_eq!(near.text(), "The sum is 42");
+}
+
+#[tokio::test]
+async fn similar_cache_with_no_user_or_scope_key_builds_with_a_warning() {
+    use troupekit_context::embed::HashingEmbedder;
+    let built = similar_calc()
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .build()
+        .await
+        .unwrap();
+    let warnings = built.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("cache.match") && warnings[0].contains("shared across users"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_user_key_removes_the_shared_cache_warning() {
+    use troupekit_agent::{Limits, PeriodLimit};
+    use troupekit_context::embed::HashingEmbedder;
+    let built = similar_calc()
+        .cache_embedder(Arc::new(HashingEmbedder::new(256)))
+        .limits(Limits {
+            user: Some(PeriodLimit {
+                key: "user:ada".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Limits::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    assert!(built.warnings().is_empty(), "{:?}", built.warnings());
+}
+
+#[tokio::test]
+async fn similar_cache_without_an_embedder_fails_build() {
+    let err = similar_calc().build().await.unwrap_err();
+    assert!(err.to_string().contains("cache.match"), "{err}");
+}
+
+#[tokio::test]
+async fn a_sub_second_cache_ttl_fails_build() {
+    use std::time::Duration;
+    let err = Agent::new("calc")
+        .instructions("Use the add tool.")
+        .model("fake/m")
+        .model_client(calc_model())
+        .cache_ttl(Duration::from_millis(1500))
+        .build()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cache_ttl"), "{err}");
 }

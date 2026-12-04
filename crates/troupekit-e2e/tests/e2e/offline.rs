@@ -1,10 +1,10 @@
 use crate::harness::{
-    child, greedy, is_role, model_turns, ready, Mode, Spend, ANTHROPIC, LOCAL_MAX_TOKENS,
+    ANTHROPIC, LOCAL_MAX_TOKENS, Mode, Spend, child, greedy, is_role, model_turns, ready,
 };
 use crate::row;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit::core::event::EventBody;
 use troupekit::prelude::*;
 use troupekit::providers::route::{DeviceState, NetworkState, RoutePolicy};
@@ -230,7 +230,6 @@ async fn route_falls_back_to_local_when_offline() {
 }
 
 #[tokio::test]
-#[ignore = "backlog 0.3 E2E2: a routed run reports the highest reachable price, not the serving target's"]
 async fn offline_routed_run_reports_no_cost() {
     let row = row!(
         "route.offline.cost",
@@ -448,4 +447,111 @@ async fn catalog_worker() {
         .expect("the catalog model downloads and answers");
     std::fs::write(std::env::var(ANSWER_FILE).expect("answer path"), text)
         .expect("write the answer");
+}
+
+const STRACE_OUT: &str = "E2E_STRACE_ANSWER";
+
+/// Lists the `connect` calls in an strace log that reach an address off
+/// this machine: IPv4 outside 127.0.0.0/8, or IPv6 other than ::1 and
+/// IPv4-mapped loopback. Input: the log. Output: the offending lines.
+fn off_device(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|l| l.contains("connect("))
+        .filter(|l| {
+            let v4 = l.contains("AF_INET,") && !l.contains("inet_addr(\"127.");
+            let v6 =
+                l.contains("AF_INET6") && !l.contains("\"::1\"") && !l.contains("\"::ffff:127.");
+            v4 || v6
+        })
+        .collect()
+}
+
+#[test]
+fn off_device_reads_strace_connect_lines() {
+    let log = "\
+12 connect(3, {sa_family=AF_UNIX, sun_path=\"/run/x\"}, 110) = 0
+12 connect(4, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr(\"127.0.0.53\")}, 16) = 0
+13 connect(5, {sa_family=AF_INET6, sin6_port=htons(80), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, \"::1\", &sin6_addr), sin6_scope_id=0}, 28) = 0
+14 connect(6, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr(\"160.79.104.10\")}, 16) = -1 EINPROGRESS
+15 connect(7, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, \"2607:6bc0::10\", &sin6_addr), sin6_scope_id=0}, 28) = 0";
+    let found = off_device(log);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].starts_with("14 ") && found[1].starts_with("15 "));
+}
+
+#[tokio::test]
+async fn private_agent_with_a_cloud_route_connects_nowhere_off_the_device() {
+    let row = row!(
+        "local.private.egress",
+        "offline::private_agent_with_a_cloud_route_connects_nowhere_off_the_device",
+        Mode::Offline
+    );
+    if gguf(CHAT).is_none() || !ANTHROPIC.ready() {
+        return row.skip();
+    }
+    let traced = std::process::Command::new("strace")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ready("strace", traced, "install strace (Linux only)") {
+        return row.skip();
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("connect.log");
+    let answer = dir.path().join("answer");
+    let status = std::process::Command::new("strace")
+        .args(["-f", "-qq", "-e", "trace=connect", "-o"])
+        .arg(&log)
+        .arg(std::env::current_exe().expect("own path"))
+        .args([
+            "--ignored",
+            "--exact",
+            "offline::private_egress_worker",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(crate::harness::ROLE, "private-egress")
+        .env(STRACE_OUT, &answer)
+        .status()
+        .expect("run the worker under strace");
+    assert!(status.success(), "the private worker failed: {status}");
+    let text = std::fs::read_to_string(&answer).expect("the worker's answer");
+    assert!(!text.trim().is_empty(), "an empty private answer");
+    let traced = std::fs::read_to_string(&log).expect("the strace log");
+    let found = off_device(&traced);
+    assert!(
+        found.is_empty(),
+        "a private agent with a valid key and a cloud target connected off the device: {found:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "worker process of private_agent_with_a_cloud_route_connects_nowhere_off_the_device"]
+async fn private_egress_worker() {
+    if !crate::harness::is_role("private-egress") {
+        return;
+    }
+    let path = gguf(CHAT).expect("the parent checked the model");
+    let policy = RoutePolicy::parse(
+        "route.toml",
+        "name = \"vault\"\ndefault = \"cloud\"\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n",
+    )
+    .expect("policy");
+    let network = NetworkState::new();
+    network.set(Some(true));
+    let text = Agent::new("vault")
+        .instructions("Reply with one short greeting. /no_think")
+        .model(ANTHROPIC.model)
+        .api_key_env(ANTHROPIC.key_env)
+        .max_tokens(LOCAL_MAX_TOKENS)
+        .route(policy)
+        .network(network)
+        .device(DeviceState::new())
+        .local(path)
+        .local_settings(greedy())
+        .private(true)
+        .run("Hello!")
+        .await
+        .expect("a private agent answers on the device");
+    std::fs::write(std::env::var(STRACE_OUT).expect("answer path"), text).expect("answer");
 }

@@ -119,5 +119,8 @@ fn trace_html_takes_trailing_flags_and_only() {
     ]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
     let page = std::fs::read_to_string(tmp.path().join("run.html")).unwrap();
-    assert!(page.contains("\"only\":[\"tools\"]"), "the page opens with only tools selected");
+    assert!(
+        page.contains("\"only\":[\"tools\"]"),
+        "the page opens with only tools selected"
+    );
 }

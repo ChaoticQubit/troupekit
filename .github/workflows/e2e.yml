@@ -2,41 +2,103 @@ name: e2e
 
 on:
   pull_request:
-    branches: [main, "release/**"]
-  schedule:
-    - cron: "17 3 * * *"
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
   group: e2e-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  E2E_SECRET_ENV: ANTHROPIC_API_KEY,OPENAI_API_KEY,GEMINI_API_KEY,GH_TOKEN
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    env:
+      FULL: ${{ github.event_name != 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.FULL != 'true'
+        continue-on-error: true
+        with:
+          fetch-depth: 2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: env.FULL != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-changes-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-changes-
+      - name: scope
+        id: scope
+        shell: bash
+        run: |
+          code=true
+          if [ "$FULL" != "true" ] && out="$(cargo xtask code-changed HEAD^1)" && [ "$out" = "false" ]; then
+            code=false
+          fi
+          echo "code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   e2e:
     name: real end-to-end suite and examples
+    needs: changes
     if: >-
-      github.event_name != 'pull_request' ||
-      ((startsWith(github.head_ref, 'release/') ||
-        startsWith(github.base_ref, 'release/')) &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      !cancelled() && needs.changes.outputs.code != 'false' &&
+      (github.event_name != 'pull_request' ||
+       (startsWith(github.head_ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-latest
     environment: e2e
     timeout-minutes: 120
     env:
-      E2E_REQUIRE: anthropic,gguf
+      E2E_REQUIRE: anthropic,gguf,ollama,strace
       E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+      E2E_RECORD: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: mask every secret before any recording
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          for name in ${E2E_SECRET_ENV//,/ }; do
+            value="${!name:-}"
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
       - name: run files
         run: |
           echo "E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db" >> "$GITHUB_ENV"
           echo "E2E_RESULTS=$RUNNER_TEMP/e2e-results.jsonl" >> "$GITHUB_ENV"
+      - name: strace for the private egress row
+        run: command -v strace || { sudo apt-get update -q && sudo apt-get install -y -q strace; }
+      - name: terminal recorders, pinned
+        if: env.E2E_RECORD == 'true'
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$bin/asciinema" https://github.com/asciinema/asciinema/releases/download/v3.2.1/asciinema-x86_64-unknown-linux-gnu
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$bin/agg" https://github.com/asciinema/agg/releases/download/v1.9.0/agg-x86_64-unknown-linux-gnu
+          echo "1b405bbda565b33c3c4718de67fedc3535580603c0694b1ff3fb04f363430a20  $bin/asciinema" | sha256sum -c -
+          echo "f111e315cd71056b116302342553dd765b7297579ed511f111d0cedb442aeda6  $bin/agg" | sha256sum -c -
+          chmod +x "$bin/asciinema" "$bin/agg"
+          command -v ffmpeg || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg; }
+          ffmpeg -version > /dev/null
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "E2E_RECORD_DIR=$RUNNER_TEMP/recordings" >> "$GITHUB_ENV"
       - name: cpu features
         id: cpu
         run: echo "hash=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
@@ -47,6 +109,12 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-${{ hashFiles('Cargo.lock', 'xtask/src/ci/fetch_llama.rs') }}
+          restore-keys: ${{ runner.os }}-e2e-${{ steps.cpu.outputs.hash }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-e2e-${{ hashFiles('crates/troupekit-py/pyproject.toml') }}
+          restore-keys: ${{ runner.os }}-pip-e2e-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/troupekit/models
@@ -59,6 +127,45 @@ jobs:
         run: |
           echo "TROUPEKIT_TEST_GGUF=$(target/debug/xtask fetch-test-model)" >> "$GITHUB_ENV"
           echo "TROUPEKIT_TEST_EMBED_GGUF=$(target/debug/xtask fetch-test-model embed)" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.ollama/models
+          key: ollama-qwen3-0.6b-7df6b6e09427a769808717c0a93cadc4ae99ed4eb8bf5ca557c90846becea435
+      - name: Ollama server and pinned model
+        env:
+          OLLAMA_VERSION: 0.40.17
+          OLLAMA_SHA256: 1df9d6228bac5a22e420b242708c0d10e5b886db97bab99d446a41760f4e79af
+          OLLAMA_MODEL: qwen3:0.6b
+          OLLAMA_MODEL_DIGEST: 7df6b6e09427a769808717c0a93cadc4ae99ed4eb8bf5ca557c90846becea435
+          OLLAMA_WEIGHTS_SHA256: 7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ollama"
+          mkdir -p "$dir"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$dir/ollama.tar.zst" \
+            "https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/ollama-linux-amd64.tar.zst"
+          echo "${OLLAMA_SHA256}  $dir/ollama.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$dir/ollama.tar.zst" -C "$dir"
+          rm "$dir/ollama.tar.zst"
+          export OLLAMA_MODELS="$HOME/.ollama/models"
+          nohup "$dir/bin/ollama" serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for _ in $(seq 60); do
+            if curl -fsS http://127.0.0.1:11434/api/version > "$dir/version.json" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          test "$(jq -r .version "$dir/version.json")" = "$OLLAMA_VERSION"
+          digest() { curl -fsS http://127.0.0.1:11434/api/tags | jq -r --arg m "$OLLAMA_MODEL" '.models[] | select(.name == $m) | .digest'; }
+          if [ "$(digest)" != "$OLLAMA_MODEL_DIGEST" ]; then
+            "$dir/bin/ollama" pull "$OLLAMA_MODEL"
+          fi
+          got="$(digest)"
+          if [ "$got" != "$OLLAMA_MODEL_DIGEST" ]; then
+            echo "::error::$OLLAMA_MODEL is $got, pinned $OLLAMA_MODEL_DIGEST; the registry tag moved, re-pin it"
+            exit 1
+          fi
+          echo "${OLLAMA_WEIGHTS_SHA256}  $OLLAMA_MODELS/blobs/sha256-${OLLAMA_WEIGHTS_SHA256}" | sha256sum -c -
+          echo "E2E_OLLAMA_MODEL=$OLLAMA_MODEL" >> "$GITHUB_ENV"
       - name: every example is listed
         run: target/debug/xtask run-examples --check
       - name: e2e suite
@@ -67,12 +174,23 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: cargo test -p troupekit-e2e --features llama --locked --test e2e -- --nocapture --test-threads=4
+        run: |
+          if [ "$E2E_RECORD" = true ]; then
+            target/debug/xtask record-each "$E2E_RECORD_DIR/e2e" cargo -- -p troupekit-e2e --features llama --locked --test e2e
+          else
+            cargo test -p troupekit-e2e --features llama --locked --test e2e -- --nocapture --test-threads=4
+          fi
       - name: encrypted store rows
         if: always()
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: "cargo test -p troupekit-e2e --features cipher --locked --test e2e -- --nocapture cipher::"
+        run: |
+          if [ "$E2E_RECORD" = true ]; then
+            target/debug/xtask record "$E2E_RECORD_DIR/e2e" cipher::encrypted_store_keeps_the_run_unreadable_at_rest -- \
+              cargo test -p troupekit-e2e --features cipher --locked --test e2e -- --exact cipher::encrypted_store_keeps_the_run_unreadable_at_rest --nocapture
+          else
+            cargo test -p troupekit-e2e --features cipher --locked --test e2e -- --nocapture cipher::
+          fi
       - name: python binding rows
         if: always()
         env:
@@ -82,8 +200,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
           cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+          if [ "$E2E_RECORD" = true ]; then
+            "$GITHUB_WORKSPACE/target/debug/xtask" record-each "$E2E_RECORD_DIR/python" pytest -- "$RUNNER_TEMP/py/bin/python" "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
+          else
+            "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
+          fi
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         if: always()
         with:
           distribution: temurin
@@ -99,7 +221,16 @@ jobs:
           cargo build -p troupekit-ffi --release --locked
           test -f bindings/kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt
           cd bindings/kotlin
-          ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.contract.RealModelTest
+          if [ "$E2E_RECORD" = true ]; then
+            status=0
+            for t in kotlinAgentAnswersFromTheRealModel kotlinRunBudgetPausesAfterRealSpend kotlinKilledRunResumesInANewProcess; do
+              "$GITHUB_WORKSPACE/target/debug/xtask" record "$E2E_RECORD_DIR/kotlin" "RealModelTest.$t" -- \
+                ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests "dev.troupekit.contract.RealModelTest.$t" || status=1
+            done
+            exit "$status"
+          else
+            ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.contract.RealModelTest
+          fi
       - name: examples
         id: examples
         if: always()
@@ -110,6 +241,20 @@ jobs:
       - name: ledger reader test
         if: always()
         run: cargo test -p xtask --locked --features ledger ci::e2e_ledger
+      - name: release assertions row
+        if: always()
+        run: |
+          started=$(date +%s)
+          status=fail
+          if [ "$E2E_RECORD" = true ]; then
+            target/debug/xtask record "$E2E_RECORD_DIR/checks" "cargo xtask check-asserts" -- target/debug/xtask check-asserts && status=pass
+          else
+            target/debug/xtask check-asserts && status=pass
+          fi
+          jq -nc --arg status "$status" --argjson ms "$(( ($(date +%s) - started) * 1000 ))" \
+            '{feature: "assertions.release", test: "cargo xtask check-asserts", source: "xtask/src/ci/check_asserts.rs", mode: "offline", status: $status, duration_ms: $ms, cost_usd_micros: null}' \
+            >> "$E2E_RESULTS"
+          [ "$status" = pass ]
       - name: results file
         if: always()
         env:
@@ -122,13 +267,179 @@ jobs:
           ledger="$(target/debug/xtask e2e-ledger)"
           jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
-            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, ledger_covers: "the Rust suite rows; the support_agent example (max_turns 8) and the Python and Kotlin rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, examples_bound_usd_micros: (map(.bound_usd_micros // 0) | add // 0), ledger_covers: "the Rust suite rows only; the examples are not counted in this ledger but bounded: run-examples starts an online example only when the suite spend plus the declared worst case of every started example stays under the cap, and examples_bound_usd_micros is that bound; the Python and Kotlin rows (run_usd 0.05 or 0.0013 each) and the Swift job rows spend outside this ledger", results: .}' \
             "$E2E_RESULTS" > e2e-results.json
-          jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
-          echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          {
+            jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json
+            echo "run: $RUN_URL"
+          } > "$RUNNER_TEMP/summary.md"
+      - name: scan results, recordings and summary for secrets
+        id: scan
         if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          paths=(e2e-results.json "$RUNNER_TEMP/summary.md")
+          if [ "$E2E_RECORD" = true ] && [ -d "${E2E_RECORD_DIR:-}" ]; then paths+=("$E2E_RECORD_DIR"); fi
+          target/debug/xtask scan-secrets "${paths[@]}"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan.outcome == 'success'
         with:
           name: e2e-results
           path: e2e-results.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'
+        with:
+          name: recordings-e2e
+          path: ${{ runner.temp }}/recordings
+          retention-days: 30
+          if-no-files-found: error
+  swift:
+    name: swift binding rows on the real model
+    if: >-
+      github.event_name != 'pull_request' ||
+      (startsWith(github.head_ref, 'release/') &&
+       !startsWith(github.base_ref, 'release/') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: macos-latest
+    environment: e2e
+    timeout-minutes: 60
+    env:
+      E2E_REQUIRE: anthropic
+      E2E_RECORD: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: mask every secret before any recording
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          for name in ${E2E_SECRET_ENV//,/ }; do
+            value="${!name:-}"
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+      - name: terminal recorders, pinned
+        if: env.E2E_RECORD == 'true'
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$bin/asciinema" https://github.com/asciinema/asciinema/releases/download/v3.2.1/asciinema-aarch64-apple-darwin
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$bin/agg" https://github.com/asciinema/agg/releases/download/v1.9.0/agg-aarch64-apple-darwin
+          echo "1f0c76da7855601df93e5dccdf69b7c683b81beff1411e38b3802de1f5fc7a1c  $bin/asciinema" | shasum -a 256 -c -
+          echo "742b2b6230529b72f310acb835e9479496000f2eabc97b0993cabe1d7fe70171  $bin/agg" | shasum -a 256 -c -
+          chmod +x "$bin/asciinema" "$bin/agg"
+          command -v ffmpeg || brew install ffmpeg
+          ffmpeg -version > /dev/null
+          echo "$bin" >> "$GITHUB_PATH"
+          cargo build --locked -p xtask
+      - name: build the XCFramework and the Swift bindings
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo xtask build-xcframework
+      - name: swift real-model rows
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          export E2E_RESULTS="$RUNNER_TEMP/e2e-results-swift.jsonl"
+          if [ "$E2E_RECORD" = true ]; then
+            status=0
+            for t in RealModelTests/testSwiftAgentAnswersFromTheRealModel RealModelTests/testSwiftRunBudgetPausesAfterRealSpend KillResumeRealTests/testSwiftKilledRunResumesInANewProcess; do
+              target/debug/xtask record "$RUNNER_TEMP/recordings/swift" "${t%%/*}.${t##*/}" -- \
+                swift test --filter "$t" || status=1
+            done
+            exit "$status"
+          else
+            swift test --filter 'RealModelTests|KillResumeRealTests'
+          fi
+      - name: scan results and recordings for secrets
+        id: scan
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          paths=("$RUNNER_TEMP/e2e-results-swift.jsonl")
+          if [ "$E2E_RECORD" = true ]; then paths+=("$RUNNER_TEMP/recordings/swift"); fi
+          cargo xtask scan-secrets "${paths[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'
+        with:
+          name: recordings-swift
+          path: ${{ runner.temp }}/recordings/swift
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && steps.scan.outcome == 'success'
+        with:
+          name: e2e-results-swift
+          path: ${{ runner.temp }}/e2e-results-swift.jsonl
+          if-no-files-found: error
+  mobile:
+    if: >-
+      github.event_name == 'pull_request' &&
+      startsWith(github.head_ref, 'release/') &&
+      !startsWith(github.base_ref, 'release/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/mobile.yml
+    with:
+      record: true
+  recordings:
+    name: video to test to claim index
+    needs: [e2e, swift, mobile]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      startsWith(github.head_ref, 'release/') &&
+      !startsWith(github.base_ref, 'release/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: recordings-*
+          path: recordings
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: e2e-results*
+          path: results
+          merge-multiple: true
+      - name: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | "\(.id) \(.name)"' > "$RUNNER_TEMP/artifacts.txt" || {
+            echo "::warning::could not list this run's artifacts; the index has no video links"
+            : > "$RUNNER_TEMP/artifacts.txt"
+          }
+          cargo build --locked -p xtask
+          target/debug/xtask recordings-index --run-url "$RUN_URL" --artifacts "$RUNNER_TEMP/artifacts.txt" \
+            crates/troupekit-e2e/claims.toml recordings recordings/index.json \
+            results/e2e-results.json results/e2e-results-swift.jsonl recordings/recordings-*/*/results.jsonl recordings/recordings-*/results.jsonl
+      - name: scan the index, summary and recordings for secrets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          paths=(recordings)
+          if [ -d results ]; then paths+=(results); fi
+          target/debug/xtask scan-secrets "${paths[@]}"
+          cat recordings/index.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: recordings
+          path: recordings
+          retention-days: 30
           if-no-files-found: error

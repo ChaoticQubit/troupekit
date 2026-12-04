@@ -3,6 +3,20 @@ module_name = "Troupekit"
 ffi_module_name = "TroupekitFFI"
 ffi_module_filename = "troupekitFFI"
 
+[bindings.swift.rename]
+"AgentHandle.run" = "run_cancellable"
+"AgentHandle.run_outcome" = "run_outcome_cancellable"
+"AgentHandle.resume" = "resume_cancellable"
+"AgentHandle.resume_for" = "resume_for_cancellable"
+"AgentHandle.continue_from" = "continue_from_cancellable"
+"GraphHandle.run" = "run_cancellable"
+"GraphHandle.run_result" = "run_result_cancellable"
+"GraphHandle.resume" = "resume_cancellable"
+"GraphHandle.resume_for" = "resume_for_cancellable"
+"GraphHandle.answer" = "answer_cancellable"
+"RunStream.next" = "next_cancellable"
+"RunStream.result" = "result_cancellable"
+
 [bindings.kotlin]
 package_name = "dev.troupekit"
 cdylib_name = "troupekit_ffi"

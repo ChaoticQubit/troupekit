@@ -1,6 +1,6 @@
 use crate::middleware::MeteredModel;
-use crate::model::{valid_model_id, Endpoint, HttpModel, Model};
-use crate::request::CompletionResponse;
+use crate::model::{Endpoint, HttpModel, Model, valid_model_id};
+use crate::request::{CompletionRequest, CompletionResponse};
 use crate::transport::Transport;
 use crate::wire::{AuthStyle, Protocol, Quirks};
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,9 @@ use troupekit_core::secret::Secret;
 use troupekit_core::tool::WEB_SEARCH;
 
 /// Why a catalog could not be loaded or a model could not be connected.
-/// Parse and Invalid come from `load`; the rest from selecting and
-/// connecting a `vendor/model`.
+///
+/// `Parse` and `Invalid` come from [`Catalog::load`]; the rest from
+/// selecting and connecting a `vendor/model`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
     #[error("catalog is not valid TOML: {0}")]
@@ -33,19 +34,29 @@ pub enum CatalogError {
 
 /// Higher rates a model charges for a whole call once its input passes
 /// `above_input_tokens`, in millionths of a dollar per million tokens.
-/// Written inline as `long_context = { ... }` on a catalog model.
+/// Written inline as `long_context = { ... }` on a catalog model. The
+/// cache prices replace the model's own above the threshold; unset, they
+/// fall back as on `Price`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LongContextPrice {
     pub above_input_tokens: u64,
     pub input_usd_micros_per_mtok: u64,
     pub output_usd_micros_per_mtok: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
 /// A model's prices in millionths of a US dollar per million tokens.
+///
 /// `verified` is false when nobody checked them against the vendor's
 /// price page: budgets must not read an unverified zero as free.
 /// `search_usd_micros` is the vendor's fee per hosted web search.
+/// Cache reads and writes have their own prices; an unset read price is
+/// the input price and an unset write price twice the input price, the
+/// highest write multiplier our wires can trigger, so neither under-counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Price {
     pub input_usd_micros_per_mtok: u64,
@@ -54,51 +65,145 @@ pub struct Price {
     pub long_context: Option<LongContextPrice>,
     #[serde(default)]
     pub search_usd_micros: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
 impl Price {
     /// A verified zero price, for local models that cost nothing to call.
-    /// Open-model vendors such as Ollama use it for unlisted models.
-    /// Every usage costs 0 under it.
+    ///
+    /// Open-model vendors such as Ollama use it for unlisted models. Every
+    /// usage costs 0 under it.
     pub const FREE: Price = Price {
         input_usd_micros_per_mtok: 0,
         output_usd_micros_per_mtok: 0,
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
 
-    /// Cost of one finished `reply`: its tokens plus the fee of every
-    /// hosted web search it ran. A failed search is counted too, so the
-    /// figure never under-counts. Saturates at `u64::MAX`.
+    /// Returns the cost of one finished `reply`: its tokens plus the fee of
+    /// every hosted web search it ran.
+    ///
+    /// A failed search is counted too, so the figure never under-counts.
+    /// Saturates at `u64::MAX`.
     pub fn reply_cost_usd_micros(&self, reply: &CompletionResponse) -> u64 {
         let searches = reply.message.hosted_calls(WEB_SEARCH);
         self.cost_usd_micros(&reply.usage)
             .saturating_add(searches.saturating_mul(self.search_usd_micros))
     }
 
+    /// Returns the cost of a failed call to `req` that reported `usage`:
+    /// its tokens plus the fee of every hosted web search `req` allows,
+    /// since the vendor may have run them and no reply says how many.
+    ///
+    /// A failed call with no usage costs 0, such as one that got a non-2xx
+    /// status reply or whose request never left.
+    /// Saturates at `u64::MAX`.
+    pub fn failure_cost_usd_micros(&self, req: &CompletionRequest, usage: &Usage) -> u64 {
+        if *usage == Usage::default() {
+            return 0;
+        }
+        let fees = req
+            .max_web_searches()
+            .saturating_mul(self.search_usd_micros);
+        self.cost_usd_micros(usage).saturating_add(fees)
+    }
+
     /// Cost of `usage` in millionths of a dollar, rounded up so budgets
-    /// never under-count. Long-context rates apply to the whole call once
-    /// input passes their threshold; the result saturates at `u64::MAX`.
+    /// never under-count. Uncached input, cache reads and cache writes are
+    /// each charged at their own rate; the 1-hour part of the writes is
+    /// charged at twice the input rate. Long-context rates apply to the
+    /// whole call once input passes their threshold; the result saturates
+    /// at `u64::MAX`.
     pub fn cost_usd_micros(&self, usage: &Usage) -> u64 {
-        let (input, output) = match self.long_context {
-            Some(lc) if usage.input_tokens > lc.above_input_tokens => {
-                (lc.input_usd_micros_per_mtok, lc.output_usd_micros_per_mtok)
-            }
+        let rates = self.rates(usage.input_tokens);
+        let read = usage.cache_read_tokens.min(usage.input_tokens);
+        let write = usage.cache_write_tokens.min(usage.input_tokens - read);
+        let write_1h = usage.cache_write_1h_tokens.min(write);
+        let plain = usage.input_tokens - read - write;
+        assert_eq!(plain + read + write, usage.input_tokens);
+        assert!(write_1h <= write, "1-hour writes are a part of all writes");
+        let total = [
+            (plain, rates.input),
+            (read, rates.cache_read),
+            (write - write_1h, rates.cache_write),
+            (write_1h, rates.input.saturating_mul(2)),
+            (usage.output_tokens, rates.output),
+        ]
+        .into_iter()
+        .map(|(tokens, rate)| u128::from(tokens) * u128::from(rate))
+        .fold(0u128, u128::saturating_add);
+        u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+
+    /// Worst-case cost of `usage` before the call is made: the larger of
+    /// `cost_usd_micros` and the whole prompt written to a cold cache, as
+    /// 5-minute or as 1-hour writes. An unset write price bills writes at
+    /// twice the input, so the bound holds for every model. Pre-flight budget
+    /// checks use it so a cache write never pushes the bill past the estimate.
+    pub fn worst_case_cost_usd_micros(&self, usage: &Usage) -> u64 {
+        let plain = self.cost_usd_micros(usage);
+        let cold = |write_1h_tokens| {
+            self.cost_usd_micros(&Usage {
+                cache_read_tokens: 0,
+                cache_write_tokens: usage.input_tokens,
+                cache_write_1h_tokens: write_1h_tokens,
+                ..*usage
+            })
+        };
+        let worst = plain.max(cold(0)).max(cold(usage.input_tokens));
+        assert!(worst >= plain, "the bound never falls below the plain cost");
+        worst
+    }
+
+    /// The per-million-token rates that apply to a call with
+    /// `input_tokens` of prompt: the long-context ones above their
+    /// threshold, else the base ones, with unset cache rates filled in.
+    /// Output: the rates.
+    pub fn rates(&self, input_tokens: u64) -> Rates {
+        let (input, output, read, write) = match self.long_context {
+            Some(lc) if input_tokens > lc.above_input_tokens => (
+                lc.input_usd_micros_per_mtok,
+                lc.output_usd_micros_per_mtok,
+                lc.cache_read_usd_micros_per_mtok,
+                lc.cache_write_usd_micros_per_mtok,
+            ),
             _ => (
                 self.input_usd_micros_per_mtok,
                 self.output_usd_micros_per_mtok,
+                self.cache_read_usd_micros_per_mtok,
+                self.cache_write_usd_micros_per_mtok,
             ),
         };
-        let total = (u128::from(usage.input_tokens) * u128::from(input))
-            .saturating_add(u128::from(usage.output_tokens) * u128::from(output));
-        u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        Rates {
+            input,
+            output,
+            cache_read: read.unwrap_or(input),
+            cache_write: write.unwrap_or(input.saturating_mul(2)),
+        }
     }
 }
 
+/// Per-million-token rates in millionths of a dollar for one call, cache
+/// rates already resolved. Built by `Price::rates`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rates {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
 /// One model a vendor serves: its wire id, its context window in tokens
-/// and its prices. A `[[vendor.model]]` row in the catalog.
-/// `price` turns the price fields into a `Price`.
+/// and its prices.
+///
+/// A `[[vendor.model]]` row in the catalog. [`price`](ModelSpec::price)
+/// turns the price fields into a [`Price`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
@@ -109,12 +214,17 @@ pub struct ModelSpec {
     pub price_verified: bool,
     #[serde(default)]
     pub long_context: Option<LongContextPrice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
 impl ModelSpec {
-    /// Collects this model's price fields into one value.
-    /// Returns the price, verified or not as the catalog says.
-    /// Used by the cost meter and budget checks.
+    /// Collects this model's price fields into one [`Price`], verified or
+    /// not as the catalog says.
+    ///
+    /// The search fee is 0 here; [`Catalog::price`] adds the vendor's.
     pub fn price(&self) -> Price {
         Price {
             input_usd_micros_per_mtok: self.input_usd_micros_per_mtok,
@@ -122,14 +232,18 @@ impl ModelSpec {
             verified: self.price_verified,
             long_context: self.long_context,
             search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: self.cache_read_usd_micros_per_mtok,
+            cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok,
         }
     }
 }
 
 /// One vendor in the catalog: how to reach it and which models it serves.
-/// `open_models` vendors (local servers) also accept model ids the
-/// catalog does not list, at a verified zero price. `price_source` is the
-/// vendor's price page that verified paid prices were checked against; `search_usd_micros` its fee per hosted web search.
+///
+/// `open_models` vendors (local servers) also accept model ids the catalog
+/// does not list, at a verified zero price. `price_source` is the vendor's
+/// price page that verified paid prices were checked against;
+/// `search_usd_micros` its fee per hosted web search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VendorSpec {
@@ -151,9 +265,10 @@ pub struct VendorSpec {
 }
 
 impl VendorSpec {
-    /// Builds the endpoint that reaches this vendor.
-    /// Returns its protocol, base URL, auth style and quirks.
-    /// Pure; `HttpModel` sends through it.
+    /// Builds the [`Endpoint`] that reaches this vendor: its protocol, base
+    /// URL, auth style and quirks.
+    ///
+    /// Pure; [`HttpModel`] sends through it.
     pub fn endpoint(&self) -> Endpoint {
         Endpoint {
             protocol: self.protocol,
@@ -181,6 +296,7 @@ fn default_embedding_max_batch() -> usize {
 }
 
 /// One embedding model a vendor serves: a top-level `[[embedding]]` row.
+///
 /// `dims` is the vector length the endpoint returns, `max_batch` the
 /// inputs per request, the price is per million input tokens.
 #[non_exhaustive]
@@ -197,13 +313,32 @@ pub struct EmbeddingSpec {
 }
 
 /// The built-in provider catalog that ships inside this crate, as TOML
-/// text. Input: none. Output: text for `Catalog::load`; the kit and the
-/// command line load it when no catalog file is given.
+/// text for [`Catalog::load`].
+///
+/// The kit and the command line load it when no catalog file is given.
 pub const BUILTIN_CATALOG: &str = include_str!("../catalog/providers.toml");
 
-/// The provider catalog: vendors as data, loaded from TOML `[[vendor]]`
-/// tables with `[[vendor.model]]` rows and top-level `[[embedding]]` rows.
-/// `connect` turns a `vendor/model` choice into a ready `Model`.
+/// The provider catalog: vendors as data.
+///
+/// Loaded from TOML `[[vendor]]` tables with `[[vendor.model]]` rows and
+/// top-level `[[embedding]]` rows. `connect` turns a
+/// `vendor/model` choice into a ready [`Model`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use troupekit_core::secret::Secret;
+/// use troupekit_providers::{BUILTIN_CATALOG, Catalog, CompletionRequest, Model};
+///
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// let catalog = Catalog::load(BUILTIN_CATALOG)?;
+/// let key = Secret::new(std::env::var("ANTHROPIC_API_KEY")?)?;
+/// let model = catalog.connect("anthropic/claude-sonnet-5-5", Some(key))?;
+/// let reply = model.complete(&CompletionRequest::user("Say hello.", 256)).await?;
+/// println!("{}", reply.message.text_content());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -215,9 +350,13 @@ pub struct Catalog {
 
 impl Catalog {
     /// Parses and checks a catalog from TOML `text`.
-    /// Returns `Parse` for bad TOML or unknown fields, `UnknownVendor` for
-    /// an embedding row naming no vendor, and `Invalid` for a bad id, URL,
-    /// bound, repeated entry, or verified price without a price source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Parse`] for bad TOML or unknown fields,
+    /// [`CatalogError::UnknownVendor`] for an embedding row naming no
+    /// vendor, and [`CatalogError::Invalid`] for a bad id, URL, bound,
+    /// repeated entry, or verified price without a price source.
     pub fn load(text: &str) -> Result<Self, CatalogError> {
         let catalog: Catalog =
             toml::from_str(text).map_err(|e| CatalogError::Parse(e.to_string()))?;
@@ -226,36 +365,54 @@ impl Catalog {
     }
 
     /// Lists every vendor in catalog order, for a provider dropdown.
-    /// Returns the vendors as a slice.
+    ///
     /// Each carries its models and prices.
     pub fn vendors(&self) -> &[VendorSpec] {
         &self.vendors
     }
 
-    /// Lists every embedding model in catalog order.
-    /// Returns the rows as a slice; empty for a catalog without any.
+    /// Lists every embedding model in catalog order; empty for a catalog
+    /// without any.
+    ///
     /// Each names its vendor, dimension, batch size and price.
     pub fn embedding_specs(&self) -> &[EmbeddingSpec] {
         &self.embeddings
     }
 
-    /// Looks up the vendor with `id`.
-    /// Returns it, or `None` when the catalog has no such vendor.
+    /// Returns the vendor with `id`, or `None` when the catalog has no such
+    /// vendor.
+    ///
     /// Ids match exactly.
     pub fn vendor(&self, id: &str) -> Option<&VendorSpec> {
         self.vendors.iter().find(|v| v.id == id)
     }
 
     /// Prices `selector`, written `vendor/model`, for budgets and the
-    /// cost meter. Returns `BadSelector`, `UnknownVendor` or
-    /// `UnknownModel` when the selector names nothing in the catalog.
+    /// cost meter.
+    ///
+    /// The price carries the vendor's search fee. A model an `open_models`
+    /// vendor does not list is [`Price::FREE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::BadSelector`] when `selector` is not
+    /// `vendor/model` or an open vendor's model id fails
+    /// [`valid_model_id`], [`CatalogError::UnknownVendor`] for an unknown
+    /// vendor, and [`CatalogError::UnknownModel`] for a model the vendor
+    /// does not list.
     pub fn price(&self, selector: &str) -> Result<Price, CatalogError> {
         self.resolve(selector).map(|(_, _, price)| price)
     }
 
-    /// Connects `selector` (`vendor/model`) through `transport`, using
-    /// `key` unless the vendor takes none. Returns a metered `Model`, or
-    /// a selector error, or `MissingKey` when a needed key is absent.
+    /// Connects `selector` (`vendor/model`) through `transport` and returns
+    /// a [`MeteredModel`] priced from the catalog, using `key` unless the
+    /// vendor takes none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selector errors of [`price`](Catalog::price), and
+    /// [`CatalogError::MissingKey`] when the vendor needs a key and `key`
+    /// is `None`.
     pub fn connect_with(
         &self,
         selector: &str,
@@ -268,13 +425,34 @@ impl Catalog {
             _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
         };
         let http = HttpModel::new(selector, model, vendor.endpoint(), key, transport)
-            .map_err(|e| CatalogError::BadSelector(e.message))?;
+            .map_err(|e| CatalogError::BadSelector(e.message))?
+            .with_price(price);
         Ok(Box::new(MeteredModel::new(Box::new(http), price)))
     }
 
-    /// Connects `selector` like `connect_with`, over a new default
-    /// `ReqwestTransport`. Returns `Transport` when the HTTP client
-    /// cannot start, else what `connect_with` returns.
+    /// Connects `selector` like [`connect_with`](Catalog::connect_with),
+    /// over a new default `ReqwestTransport`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Transport`] when the HTTP client cannot
+    /// start, else the errors of `connect_with`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use troupekit_core::secret::Secret;
+    /// use troupekit_providers::{BUILTIN_CATALOG, Catalog, CompletionRequest, Model};
+    ///
+    /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+    /// let catalog = Catalog::load(BUILTIN_CATALOG)?;
+    /// let key = Secret::new(std::env::var("ANTHROPIC_API_KEY")?)?;
+    /// let model = catalog.connect("anthropic/claude-sonnet-5-5", Some(key))?;
+    /// let reply = model.complete(&CompletionRequest::user("Say hello.", 256)).await?;
+    /// println!("{}", reply.message.text_content());
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "reqwest")]
     pub fn connect(
         &self,
@@ -288,7 +466,15 @@ impl Catalog {
 
     /// Builds an embedder for `selector` (`vendor/model`, an embedding
     /// row) through `transport`, using `key` unless the vendor takes none.
-    /// Returns a selector error, or `MissingKey` when a needed key is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::BadSelector`] when `selector` is not
+    /// `vendor/model` or the vendor speaks the Anthropic protocol, which
+    /// has no embeddings endpoint, [`CatalogError::UnknownVendor`] for an
+    /// unknown vendor, [`CatalogError::UnknownModel`] for a selector with no
+    /// embedding row, and [`CatalogError::MissingKey`] when the vendor
+    /// needs a key and `key` is `None`.
     #[cfg(feature = "embeddings")]
     pub fn embedder_with(
         &self,
@@ -325,7 +511,31 @@ impl Catalog {
             transport,
             spec.dims,
             spec.max_batch,
+            self.embedding_price(spec),
+            spec.price_verified,
         ))
+    }
+
+    /// Returns the price an embedder of `spec` bills per million input
+    /// tokens: its own when confirmed, else the larger of its own and the
+    /// highest confirmed embedding price in the catalog, so an unconfirmed
+    /// price never bills less than any known one. The row stays
+    /// unconfirmed, so a spend cap still refuses it.
+    #[cfg(feature = "embeddings")]
+    fn embedding_price(&self, spec: &EmbeddingSpec) -> u64 {
+        if spec.price_verified {
+            return spec.input_usd_micros_per_mtok;
+        }
+        let highest = self
+            .embeddings
+            .iter()
+            .filter(|e| e.price_verified)
+            .map(|e| e.input_usd_micros_per_mtok)
+            .max()
+            .unwrap_or(0);
+        let price = spec.input_usd_micros_per_mtok.max(highest);
+        assert!(price >= spec.input_usd_micros_per_mtok && price >= highest);
+        price
     }
 
     /// Builds an embedder like `embedder_with`, over a new default

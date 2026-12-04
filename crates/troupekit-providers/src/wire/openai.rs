@@ -1,16 +1,20 @@
 use super::{
-    error_object, index_at, position, str_at, text_delta, u64_at, MaxTokensField, Quirks,
-    SchemaMode,
+    MaxTokensField, Quirks, SchemaMode, error_object, index_at, position, str_at, text_delta,
+    u64_at,
 };
 use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::{bad_request, decode_error};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use troupekit_core::error::ProviderError;
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 
 /// Encodes `req` as an OpenAI Chat Completions body for `model`, shaped
-/// by the vendor `quirks`. Returns `BadRequest` for parts this wire
+/// by the vendor `quirks`.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `BadRequest` for parts this wire
 /// cannot carry, such as text in a tool turn or images from the assistant.
 pub fn encode(
     quirks: &Quirks,
@@ -38,7 +42,7 @@ pub fn encode(
                         _ => {
                             return Err(bad_request(
                                 "a tool turn may only hold tool results on this wire",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -70,6 +74,13 @@ pub fn encode(
             SchemaMode::Unsupported => {}
         }
     }
+    if let (true, true, Some(scope)) = (
+        quirks.prompt_cache_key,
+        req.cache.unwrap_or_default().uses_provider(),
+        req.cache_scope.as_deref(),
+    ) {
+        body["prompt_cache_key"] = json!(prompt_cache_key(scope, model));
+    }
     if stream {
         body["stream"] = json!(true);
         if quirks.stream_usage {
@@ -81,7 +92,11 @@ pub fn encode(
 
 /// Turns a whole Chat Completions reply into the deltas its stream would
 /// yield, reading the first choice only.
-/// Returns `Decode` without choices, or the error an error body carries.
+///
+/// # Errors
+///
+/// Returns a [`ProviderError`] of kind `Decode` for a body without
+/// choices, or the error an error body carries.
 pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
         return Err(error_object(err));
@@ -114,18 +129,25 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     Ok(out)
 }
 
-/// Decodes one Chat Completions stream. Tool calls are keyed by their
-/// wire index and start once, even when a server repeats the id in every
-/// fragment. Make one per streamed reply.
+/// Decodes one Chat Completions stream.
+///
+/// Tool calls are keyed by their wire index and start once, even when a
+/// server repeats the id in every fragment. Make one per streamed reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
 }
 
 impl StreamDecoder {
-    /// Decodes one chunk's parsed `data`, reading the first choice only.
-    /// Returns its deltas, or the error an error chunk carries.
+    /// Decodes one chunk's parsed `data`, reading the first choice only,
+    /// and returns its deltas.
+    ///
     /// Usage arrives in a final chunk when the vendor sends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error an error chunk carries, or a [`ProviderError`] of
+    /// kind `Decode` for a malformed chunk.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
@@ -141,14 +163,14 @@ impl StreamDecoder {
                     } else {
                         position(i)?
                     };
-                    if let Some(id) = str_at(c, "/id").filter(|id| !id.is_empty()) {
-                        if self.started.insert(index) {
-                            out.push(Delta::ToolCallStarted {
-                                index,
-                                id: id.to_owned(),
-                                name: str_at(c, "/function/name").unwrap_or_default().to_owned(),
-                            });
-                        }
+                    if let Some(id) = str_at(c, "/id").filter(|id| !id.is_empty())
+                        && self.started.insert(index)
+                    {
+                        out.push(Delta::ToolCallStarted {
+                            index,
+                            id: id.to_owned(),
+                            name: str_at(c, "/function/name").unwrap_or_default().to_owned(),
+                        });
                     }
                     let json = arguments(&c["function"]["arguments"]);
                     if !json.is_empty() {
@@ -190,7 +212,7 @@ fn user_content(m: &Message) -> Result<Value, ProviderError> {
             _ => {
                 return Err(bad_request(
                     "a user turn may only hold text and images on this wire",
-                ))
+                ));
             }
         });
     }
@@ -214,7 +236,7 @@ fn assistant(m: &Message) -> Result<Value, ProviderError> {
             _ => {
                 return Err(bad_request(
                     "an assistant turn may only hold text and tool calls on this wire",
-                ))
+                ));
             }
         }
     }
@@ -234,10 +256,37 @@ fn arguments(raw: &Value) -> String {
     }
 }
 
+/// The OpenAI `prompt_cache_key` for one agent and model: the 64-bit
+/// FNV-1a hash of the cache scope, a zero byte and the model id, as 16 hex
+/// digits. It holds no user text and no run id, so every run of the agent
+/// shares one cache routing key. Input: the scope and model. Output: the key.
+pub(crate) fn prompt_cache_key(scope: &str, model: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in scope.bytes().chain([0]).chain(model.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// The usage a whole reply `body` reports, read even when the body is an
+/// error, so a declared error is billed what it reported. The usage delta
+/// is empty when the body reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    usage(&body["usage"])
+}
+
+/// Maps a Chat Completions `usage` object to a usage delta. The prompt
+/// count already includes cached tokens; `prompt_tokens_details` says how
+/// many were read from or written to the cache. Input: the `usage` JSON.
+/// Output: the delta, with `None` for counts the object does not carry.
 fn usage(u: &Value) -> Delta {
     Delta::Usage {
         input_tokens: u64_at(u, "/prompt_tokens"),
         output_tokens: u64_at(u, "/completion_tokens"),
+        cache_read_tokens: u64_at(u, "/prompt_tokens_details/cached_tokens"),
+        cache_write_tokens: u64_at(u, "/prompt_tokens_details/cache_write_tokens"),
+        cache_write_1h_tokens: None,
     }
 }
 

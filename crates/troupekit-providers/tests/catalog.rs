@@ -9,11 +9,14 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
         input_tokens,
         output_tokens,
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
 fn vendor(extra: &str) -> String {
-    format!("[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\n{extra}\n")
+    format!(
+        "[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\n{extra}\n"
+    )
 }
 
 #[test]
@@ -89,6 +92,11 @@ fn shipped_catalog_loads_with_every_required_vendor() {
         c.vendor("openai").unwrap().quirks.max_tokens_field,
         MaxTokensField::MaxCompletionTokens
     );
+    assert!(c.vendor("openai").unwrap().quirks.prompt_cache_key);
+    assert!(
+        !c.vendor("deepseek").unwrap().quirks.prompt_cache_key,
+        "only OpenAI gets the key"
+    );
     assert_eq!(c.vendor("google").unwrap().protocol, Protocol::Gemini);
     assert_eq!(
         c.vendor("deepseek").unwrap().quirks.output_schema,
@@ -134,6 +142,8 @@ fn prices_round_up_and_switch_to_long_context_rates() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     assert_eq!(max.cost_usd_micros(&usage(u64::MAX, u64::MAX)), u64::MAX);
 }
@@ -197,10 +207,12 @@ fn rejects_bad_catalogs() {
             "output_usd_micros_per_mtok = 5",
         )
         .replace("price_verified = false", "price_verified = true");
-    assert!(Catalog::load(&vendor(&format!(
-        "price_source = \"https://v.test/prices\"\n{paid}"
-    )))
-    .is_ok());
+    assert!(
+        Catalog::load(&vendor(&format!(
+            "price_source = \"https://v.test/prices\"\n{paid}"
+        )))
+        .is_ok()
+    );
     let parse = [
         "vendor = = 1".to_string(),
         vendor("color = \"red\""),
@@ -221,7 +233,9 @@ fn rejects_bad_catalogs() {
         vendor("").replace("https://v.test/v1", "ftp://v.test"),
         vendor(&model.replace("id = \"m\"", "id = \"a b\"")),
         vendor(&format!("{model}{model}")),
-        vendor(&format!("{model}long_context = {{ above_input_tokens = 0, input_usd_micros_per_mtok = 1, output_usd_micros_per_mtok = 1 }}\n")),
+        vendor(&format!(
+            "{model}long_context = {{ above_input_tokens = 0, input_usd_micros_per_mtok = 1, output_usd_micros_per_mtok = 1 }}\n"
+        )),
         vendor(&paid),
         vendor(&format!("price_source = \"http://v.test/prices\"\n{paid}")),
     ];
@@ -238,7 +252,9 @@ fn rejects_bad_catalogs() {
 }
 
 fn embedding(vendor_id: &str, extra: &str) -> String {
-    format!("[[embedding]]\nvendor = \"{vendor_id}\"\nid = \"e\"\ndims = 8\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n{extra}\n")
+    format!(
+        "[[embedding]]\nvendor = \"{vendor_id}\"\nid = \"e\"\ndims = 8\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n{extra}\n"
+    )
 }
 
 #[test]
@@ -357,5 +373,94 @@ fn shipped_catalog_embeddings_name_known_vendors() {
             small.price_verified
         ),
         (1536, 20_000, true)
+    );
+}
+
+#[test]
+fn vendors_that_bill_cache_writes_price_them_on_every_model() {
+    let c = Catalog::load(CATALOG).unwrap();
+    for vendor in ["anthropic", "openai"] {
+        for m in &c.vendor(vendor).unwrap().models {
+            assert!(m.cache_read_usd_micros_per_mtok.is_some(), "{} read", m.id);
+            assert!(
+                m.cache_write_usd_micros_per_mtok.is_some(),
+                "{} write",
+                m.id
+            );
+            if let Some(lc) = m.long_context {
+                assert!(
+                    lc.cache_read_usd_micros_per_mtok.is_some(),
+                    "{} long read",
+                    m.id
+                );
+                assert!(
+                    lc.cache_write_usd_micros_per_mtok.is_some(),
+                    "{} long write",
+                    m.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cache_tokens_are_charged_at_the_catalog_cache_prices() {
+    let c = Catalog::load(CATALOG).unwrap();
+    let opus = c
+        .vendor("anthropic")
+        .unwrap()
+        .models
+        .iter()
+        .find(|m| m.id == "claude-opus-5-5")
+        .unwrap()
+        .price();
+    let call = Usage {
+        input_tokens: 3_000_000,
+        cache_read_tokens: 1_000_000,
+        cache_write_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(opus.cost_usd_micros(&call), 4_000_000 + 200_000 + 5_000_000);
+    let haiku = c
+        .vendor("anthropic")
+        .unwrap()
+        .models
+        .iter()
+        .find(|m| m.id == "claude-haiku-5-5")
+        .unwrap()
+        .price();
+    let long = Usage {
+        input_tokens: 300_000,
+        cache_read_tokens: 100_000,
+        cache_write_tokens: 100_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        haiku.cost_usd_micros(&long),
+        50_000 + 5_000 + 62_500,
+        "long-context cache rates above 100K"
+    );
+}
+
+#[test]
+fn cache_counts_above_the_input_never_charge_twice() {
+    let p = Price {
+        cache_read_usd_micros_per_mtok: Some(0),
+        cache_write_usd_micros_per_mtok: Some(0),
+        ..Price {
+            input_usd_micros_per_mtok: 1_000_000,
+            ..Price::FREE
+        }
+    };
+    let odd = Usage {
+        input_tokens: 10,
+        cache_read_tokens: 40,
+        cache_write_tokens: 40,
+        ..Default::default()
+    };
+    assert_eq!(
+        p.cost_usd_micros(&odd),
+        0,
+        "all 10 input tokens were cache reads"
     );
 }

@@ -1,12 +1,11 @@
 use crate::output::IntoToolOutput;
-use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
-use troupekit_tools::{typed_tool, Tool, ToolContext, ToolSpec};
+use troupekit_tools::JsonSchema;
+use troupekit_tools::{Tool, ToolContext, ToolSpec, typed_tool};
 
 /// Anything an agent or graph accepts as a tool: every `Tool + 'static`.
 /// A `#[tool]` fn and the `tool(..)` function form both qualify; an
@@ -45,10 +44,27 @@ impl<T: Tool + 'static> AsTool for T {
 }
 
 /// Builds a tool from argument type `A` and async fn `f`, without a macro.
-/// `f` takes the parsed arguments and returns any `IntoToolOutput` value;
-/// `name` and `description` are what the model sees. The schema is the
-/// same one `typed_tool` derives from `A`.
-pub fn tool<A, F, Fut>(name: &str, description: &str, f: F) -> impl Tool + 'static
+///
+/// `f` takes the parsed arguments and returns any [`IntoToolOutput`]
+/// value; `name` and `description` are what the model sees. The schema is
+/// the same one [`typed_tool`] derives from `A`.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_kit::{Agent, tool};
+///
+/// #[derive(serde::Deserialize, troupekit_kit::JsonSchema)]
+/// #[schema(crate = "::troupekit_kit::tools")]
+/// struct AddArgs {
+///     a: i64,
+///     b: i64,
+/// }
+///
+/// let add = tool("add", "Adds a and b.", |x: AddArgs| async move { x.a + x.b });
+/// let agent = Agent::new("calc").tool(add);
+/// ```
+pub fn tool<A, F, Fut>(name: &str, description: &str, f: F) -> impl Tool + 'static + use<A, F, Fut>
 where
     A: DeserializeOwned + JsonSchema + Send + 'static,
     F: Fn(A) -> Fut + Send + Sync + 'static,
@@ -62,16 +78,12 @@ where
 }
 
 /// Returns the `ToolSpec` for argument type `A` named `name`.
-/// The schema is `schema_for!(A)` without `$schema` and `title`, exactly
-/// what `typed_tool` produces, so both paths give the model one schema.
+/// The schema is `A::json_schema()`, exactly what `typed_tool` produces,
+/// so both paths give the model one schema.
 /// Used by the `#[tool]` expansion.
 pub fn spec<A: JsonSchema>(name: &str, description: &str) -> ToolSpec {
-    let mut schema = schemars::schema_for!(A).to_value();
+    let schema = A::json_schema();
     assert!(schema.is_object(), "a derived schema is a JSON object");
-    if let Value::Object(map) = &mut schema {
-        map.remove("$schema");
-        map.remove("title");
-    }
     ToolSpec {
         name: name.into(),
         description: description.into(),

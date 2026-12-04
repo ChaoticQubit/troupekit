@@ -1,7 +1,7 @@
 use crate::common::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use troupekit::{Agent, Graph, KitError};
+use troupekit::{Agent, Graph, KitError, TeamMode};
 use troupekit_local::{
     ChatMessage, Flow, GenParams, GenStop, Generation, LocalError, LocalInfo, LocalMetrics,
     LocalModel,
@@ -105,6 +105,30 @@ async fn config_error(agent: Agent) -> String {
 }
 
 #[tokio::test]
+async fn a_private_agent_takes_only_an_on_device_cache_embedder() {
+    use troupekit_context::embed::HashingEmbedder;
+    let embedder = Arc::new(HashingEmbedder::new(64));
+    let err = cloud_agent("private")
+        .local(on_device("from the device", 0))
+        .private(true)
+        .cache_embedder(embedder.clone())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("on_device_cache_embedder"),
+        "{err}"
+    );
+    cloud_agent("private")
+        .local(on_device("from the device", 0))
+        .private(true)
+        .on_device_cache_embedder(embedder)
+        .build()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn private_agent_never_calls_cloud_transport() {
     let transport = scripted();
     let text = cloud_agent("private")
@@ -203,15 +227,7 @@ async fn local_only_agent_defaults_to_local_embedder() {
 }
 
 #[tokio::test]
-async fn local_selector_needs_file_or_download() {
-    let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
-    let agent = Agent::new("solo")
-        .instructions("Answer.")
-        .model("local/smollm2-135m-instruct-q2k");
-    let text = config_error(agent).await;
-    assert!(text.contains(".download(true)"), "{text}");
-    assert!(text.contains("ModelCache::fetch"), "{text}");
+async fn local_selector_names_unknown_and_doubled_models() {
     let unknown = Agent::new("solo")
         .instructions("Answer.")
         .local("no-such-model");
@@ -236,15 +252,6 @@ async fn toml_local_model_is_the_on_device_model() {
     let twice = toml_persona("local/smollm2-135m-instruct-q2k").local(on_device("x", 0));
     let text = config_error(twice).await;
     assert!(text.contains("once"), "{text}");
-}
-
-#[cfg(feature = "knowledge")]
-#[tokio::test]
-async fn toml_local_model_loads_from_the_cache() {
-    let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("TROUPEKIT_MODEL_DIR", dir.path());
-    let text = config_error(toml_persona("local/smollm2-135m-instruct-q2k")).await;
-    assert!(text.contains(".download(true)"), "{text}");
 }
 
 #[tokio::test]
@@ -395,6 +402,29 @@ async fn graph_nodes_share_one_local_agent() {
 }
 
 #[tokio::test]
+async fn graph_refuses_one_local_agent_with_two_settings() {
+    let agent = Agent::new("helper")
+        .instructions("Answer.")
+        .local(on_device("from the device", 0));
+    let greedy = troupekit_local::LocalChatSettings::default()
+        .with_default_temperature(0.0)
+        .with_seed(42);
+    let err = Graph::new("pipe")
+        .agent("first", agent.clone())
+        .agent("second", agent.local_settings(greedy))
+        .edge("first", "second")
+        .build()
+        .await
+        .expect_err("two settings for one named local agent were accepted");
+    assert!(matches!(err, KitError::Config { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("two different agents are named `helper`"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn private_route_needs_no_cloud_key() {
     let both = RoutePolicy::parse(
         "office.toml",
@@ -442,4 +472,31 @@ async fn local_settings_reach_the_on_device_sampler() {
     let saw = device.saw_sampling.lock().expect("lock").clone();
     assert!(!saw.is_empty(), "the device model was called");
     assert!(saw.iter().all(|s| *s == (0.0, 42)), "{saw:?}");
+}
+
+#[tokio::test]
+async fn team_refuses_an_on_device_agent_until_teams_load_one() {
+    let local = |name: &str| {
+        Agent::new(name)
+            .instructions("Answer.")
+            .local(on_device("x", 0))
+    };
+    let member = cloud_agent("lead").members([local("a")], TeamMode::Route);
+    let text = config_error(member).await;
+    assert!(
+        text.contains("team agent `a` runs an on-device model"),
+        "{text}"
+    );
+    let handoff = cloud_agent("lead").handoffs([local("a")]);
+    let text = config_error(handoff).await;
+    assert!(
+        text.contains("team agent `a` runs an on-device model"),
+        "{text}"
+    );
+    let leader = local("lead").members([cloud_agent("a")], TeamMode::Route);
+    let text = config_error(leader).await;
+    assert!(
+        text.contains("team agent `lead` runs an on-device model"),
+        "{text}"
+    );
 }

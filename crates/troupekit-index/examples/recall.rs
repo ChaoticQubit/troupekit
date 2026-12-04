@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Instant;
 
-use troupekit_index::{new_index, HnswParams, IndexKind, Quantization};
+use troupekit_index::{HnswParams, IndexKind, Quantization, new_index};
 
 const DIMS: usize = 384;
 const QUERIES: usize = 1_000;
@@ -19,11 +19,22 @@ fn main() {
     let data = common::clustered(0x5245_4341, n + QUERIES, DIMS, CLUSTERS, SPREAD);
     let (items, queries) = data.split_at(n);
 
-    let mut oracle = new_index(&IndexKind::BruteForce, DIMS, Quantization::F32).expect("brute force index");
+    let mut oracle =
+        new_index(&IndexKind::BruteForce, DIMS, Quantization::F32).expect("brute force index");
     for (i, v) in items.iter().enumerate() {
         oracle.insert(i as u64, v).expect("insert into brute force");
     }
-    let truth: Vec<Vec<u64>> = queries.iter().map(|q| oracle.search(q, 10, None).expect("brute force search").iter().map(|h| h.id).collect()).collect();
+    let truth: Vec<Vec<u64>> = queries
+        .iter()
+        .map(|q| {
+            oracle
+                .search(q, 10, None)
+                .expect("brute force search")
+                .iter()
+                .map(|h| h.id)
+                .collect()
+        })
+        .collect();
     drop(oracle);
 
     let default_ef = HnswParams::default().ef_search();
@@ -32,7 +43,8 @@ fn main() {
     for ef in EF {
         let params = HnswParams::default().with_ef_search(ef);
         let started = Instant::now();
-        let mut index = new_index(&IndexKind::Hnsw(params), DIMS, Quantization::F32).expect("hnsw index");
+        let mut index =
+            new_index(&IndexKind::Hnsw(params), DIMS, Quantization::F32).expect("hnsw index");
         for (i, v) in items.iter().enumerate() {
             index.insert(i as u64, v).expect("insert into hnsw");
         }
@@ -45,12 +57,19 @@ fn main() {
         }
         let query_ms = started.elapsed().as_secs_f64() * 1_000.0 / QUERIES as f64;
         let recall = found as f64 / (QUERIES * 10) as f64;
-        println!("ef_search={ef:<4} recall@10={recall:.4} build_s={build_s:.1} mean_query_ms={query_ms:.3}");
+        println!(
+            "ef_search={ef:<4} recall@10={recall:.4} build_s={build_s:.1} mean_query_ms={query_ms:.3}"
+        );
         if ef == default_ef {
             default_recall = Some(recall);
         }
     }
     let recall = default_recall.expect("default ef_search is one of the measured values");
-    assert!(recall >= 0.95, "recall_at_10_is_at_least_0_95_on_100k: default ef_search {default_ef} gave {recall:.4}");
-    println!("recall_at_10_is_at_least_0_95_on_100k: ok, default ef_search {default_ef} gave {recall:.4}");
+    assert!(
+        recall >= 0.95,
+        "recall_at_10_is_at_least_0_95_on_100k: default ef_search {default_ef} gave {recall:.4}"
+    );
+    println!(
+        "recall_at_10_is_at_least_0_95_on_100k: ok, default ef_search {default_ef} gave {recall:.4}"
+    );
 }

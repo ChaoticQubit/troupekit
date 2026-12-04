@@ -7,10 +7,19 @@ use troupekit_core::ids::RunId;
 
 pub use troupekit_core::store::{JobQueue, JobState, Lease};
 
+/// One run's job. `private` marks a lease `claim` took on a run no
+/// worker queued, and that lease's failure: `claim_due` never takes it,
+/// completing it removes the job, and only an enqueue, reschedule or
+/// retry makes it a job a worker takes, so a dead process's run is not
+/// stepped by a worker. Private jobs are leases with no enqueue or failed.
+/// `failure` is the error of the failed private job a private lease took
+/// over, so a claim after that lease expired still reports the failure.
 #[derive(Debug)]
 struct Job {
     state: JobState,
     attempts: u32,
+    private: bool,
+    failure: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -19,9 +28,15 @@ struct Jobs {
     next_token: u64,
 }
 
-/// In-memory `JobQueue` for tests, examples and single-process hosts.
-/// Times come from the injected clock, so tests move leases forward
-/// with a `FixedClock`.
+/// In-memory [`JobQueue`] for tests, examples and single-process hosts.
+///
+/// Times come from the injected clock, so tests move leases forward with a
+/// [`FixedClock`](troupekit_core::clock::FixedClock).
+///
+/// # Panics
+///
+/// [`claim_due`](JobQueue::claim_due) panics when `lease_ms` is not
+/// positive.
 pub struct InMemQueue {
     clock: Arc<dyn Clock>,
     jobs: Mutex<Jobs>,
@@ -29,8 +44,8 @@ pub struct InMemQueue {
 
 impl InMemQueue {
     /// Builds an empty queue reading time from `clock`.
+    ///
     /// Share the clock with the runner's io.
-    /// Returns the queue.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
@@ -38,8 +53,9 @@ impl InMemQueue {
         }
     }
 
-    /// Returns the state of `run_id`'s job.
-    /// `None` when the run was never enqueued.
+    /// Returns the state of `run_id`'s job, or `None` when the run was
+    /// never enqueued.
+    ///
     /// Tests read it to check what the runner did.
     pub fn job(&self, run_id: RunId) -> Option<JobState> {
         self.lock().map.get(&run_id).map(|j| j.state.clone())
@@ -52,6 +68,7 @@ impl InMemQueue {
     fn end_lease(
         &self,
         lease: &Lease,
+        keep_attempts: bool,
         f: impl FnOnce(Option<i64>) -> JobState,
     ) -> Result<(), CoreError> {
         let mut jobs = self.lock();
@@ -74,8 +91,18 @@ impl InMemQueue {
                 actual: lease.token,
             });
         }
-        job.state = f(next_due_ms);
-        job.attempts = 0;
+        let state = f(next_due_ms);
+        if job.private && state == JobState::Done {
+            assert!(next_due_ms.is_none(), "a private lease has no enqueue");
+            jobs.map.remove(&lease.run_id);
+            return Ok(());
+        }
+        job.private = job.private && matches!(state, JobState::Failed { .. });
+        job.failure = None;
+        job.state = state;
+        if !keep_attempts {
+            job.attempts = 0;
+        }
         Ok(())
     }
 }
@@ -91,7 +118,11 @@ impl JobQueue for InMemQueue {
         let job = jobs.map.entry(run_id).or_insert(Job {
             state: JobState::Done,
             attempts: 0,
+            private: false,
+            failure: None,
         });
+        job.private = false;
+        job.failure = None;
         job.state = match job.state.clone() {
             JobState::Pending { due_ms: d } => JobState::Pending {
                 due_ms: d.min(due_ms),
@@ -119,7 +150,9 @@ impl JobQueue for InMemQueue {
             .iter()
             .filter_map(|(id, j)| match j.state {
                 JobState::Pending { due_ms } if due_ms <= now => Some((due_ms, *id)),
-                JobState::Leased { until_ms, .. } if until_ms <= now => Some((until_ms, *id)),
+                JobState::Leased { until_ms, .. } if until_ms <= now && !j.private => {
+                    Some((until_ms, *id))
+                }
                 _ => None,
             })
             .collect();
@@ -150,22 +183,127 @@ impl JobQueue for InMemQueue {
     }
 
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| match next {
+        self.end_lease(lease, false, |next| match next {
             Some(due_ms) => JobState::Pending { due_ms },
             None => JobState::Done,
         })
     }
 
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
-        self.end_lease(lease, |_| JobState::Failed {
+        self.end_lease(lease, false, |_| JobState::Failed {
             error: error.to_string(),
         })
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| JobState::Pending {
+        self.end_lease(lease, false, |next| JobState::Pending {
             due_ms: earlier(next, due_ms),
         })
+    }
+
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.end_lease(lease, true, |next| JobState::Pending {
+            due_ms: earlier(next, due_ms),
+        })
+    }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let now = self.clock.now_ms();
+        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
+            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+        })?;
+        let mut jobs = self.lock();
+        let found = jobs
+            .map
+            .get(&run_id)
+            .map(|j| (j.state.clone(), j.private, j.failure.clone()));
+        let next_due_ms = match &found {
+            Some((JobState::Leased { until_ms: held, .. }, ..)) if *held > now => {
+                return Ok(None);
+            }
+            Some((JobState::Leased { next_due_ms, .. }, ..)) => *next_due_ms,
+            _ => None,
+        };
+        let private = found.as_ref().is_none_or(|(_, p, _)| *p);
+        let prior = found.and_then(|(state, p, failure)| match state {
+            JobState::Leased { .. } if p => failure.map(|error| JobState::Failed { error }),
+            state => Some(state),
+        });
+        let failure = match &prior {
+            Some(JobState::Failed { error }) if private => Some(error.clone()),
+            _ => None,
+        };
+        jobs.next_token += 1;
+        let token = jobs.next_token;
+        let job = jobs.map.entry(run_id).or_insert(Job {
+            state: JobState::Done,
+            attempts: 0,
+            private,
+            failure: None,
+        });
+        assert!(
+            !private || next_due_ms.is_none(),
+            "a private lease has no enqueue"
+        );
+        job.private = private;
+        job.failure = failure;
+        job.state = JobState::Leased {
+            token,
+            until_ms,
+            next_due_ms,
+        };
+        let lease = Lease {
+            run_id,
+            token,
+            attempts: job.attempts,
+        };
+        Ok(Some((lease, prior)))
+    }
+
+    fn renews(&self) -> bool {
+        true
+    }
+
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let now = self.clock.now_ms();
+        Ok(match self.job(run_id) {
+            Some(JobState::Leased { until_ms, .. }) if until_ms > now => Some(until_ms - now),
+            _ => None,
+        })
+    }
+
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let now = self.clock.now_ms();
+        let until = now.checked_add(lease_ms).ok_or_else(|| {
+            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
+        })?;
+        let mut jobs = self.lock();
+        let job = jobs
+            .map
+            .get_mut(&lease.run_id)
+            .ok_or_else(|| CoreError::NotFound(format!("job for run {}", lease.run_id)))?;
+        match &mut job.state {
+            JobState::Leased {
+                token, until_ms, ..
+            } if *token == lease.token => {
+                *until_ms = until;
+                Ok(())
+            }
+            JobState::Leased { token, .. } => Err(CoreError::Conflict {
+                expected: *token,
+                actual: lease.token,
+            }),
+            _ => Err(CoreError::Conflict {
+                expected: 0,
+                actual: lease.token,
+            }),
+        }
     }
 }
 
@@ -177,6 +315,54 @@ mod tests {
     fn queue() -> (Arc<FixedClock>, InMemQueue) {
         let clock = Arc::new(FixedClock::new(1_000));
         (clock.clone(), InMemQueue::new(clock))
+    }
+
+    #[tokio::test]
+    async fn claim_holds_a_run_unless_a_live_lease_does() {
+        let (clock, q) = queue();
+        let run = RunId::new();
+        q.enqueue(run, 2_000).await.unwrap();
+        let (held, prior) = q.claim(run, 500).await.unwrap().unwrap();
+        assert_eq!(prior, Some(JobState::Pending { due_ms: 2_000 }));
+        assert!(q.claim(run, 500).await.unwrap().is_none());
+        q.reschedule(&held, 1_000).await.unwrap();
+        let worker = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert!(
+            q.claim(run, 500).await.unwrap().is_none(),
+            "a live worker lease wins"
+        );
+        clock.advance(500);
+        let (taken, prior) = q.claim(run, 500).await.unwrap().unwrap();
+        assert!(matches!(prior, Some(JobState::Leased { .. })));
+        assert!(matches!(
+            q.complete(&worker).await,
+            Err(CoreError::Conflict { .. })
+        ));
+        q.complete(&taken).await.unwrap();
+        assert_eq!(q.job(run), Some(JobState::Done));
+        let fresh = RunId::new();
+        let (lease, prior) = q.claim(fresh, 500).await.unwrap().unwrap();
+        assert_eq!(prior, None);
+        q.complete(&lease).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_the_attempt_count_and_reschedule_resets_it() {
+        let (_, q) = queue();
+        let run = RunId::new();
+        q.enqueue(run, 1_000).await.unwrap();
+        let first = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert_eq!(first.attempts, 1);
+        q.retry(&first, 1_000).await.unwrap();
+        let second = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert_eq!(second.attempts, 2, "a retry counts the try");
+        q.reschedule(&second, 1_000).await.unwrap();
+        let third = q.claim_due(10, 500).await.unwrap().pop().unwrap();
+        assert_eq!(third.attempts, 1, "a reschedule starts the count again");
+        assert!(matches!(
+            q.retry(&second, 1_000).await,
+            Err(CoreError::Conflict { .. })
+        ));
     }
 
     #[tokio::test]

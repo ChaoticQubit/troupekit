@@ -10,6 +10,7 @@ final class KillResumeTests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @MainActor
     private func launch(reset: Bool, extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["TROUPEKIT_SCRIPTED"] = "1"
@@ -18,6 +19,7 @@ final class KillResumeTests: XCTestCase {
         return app
     }
 
+    @MainActor
     private func ask(_ app: XCUIApplication, _ question: String) {
         let field = app.textFields["question"].exists ? app.textFields["question"] : app.textViews["question"]
         XCTAssertTrue(field.waitForExistence(timeout: timeout))
@@ -26,11 +28,29 @@ final class KillResumeTests: XCTestCase {
         app.buttons["send"].tap()
     }
 
+    @MainActor
     private func waitFor(_ element: XCUIElement, label predicate: String) {
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: predicate), object: element)
         XCTAssertEqual(XCTWaiter().wait(for: [expectation], timeout: timeout), .completed, "\(element) never matched \(predicate)")
     }
 
+    /// Polls the element's label until it contains `text` and returns that same read, so a later
+    /// snapshot cannot replace the value that matched. Input: the element and the text. Output: the label.
+    @MainActor
+    private func label(of element: XCUIElement, containing text: String) -> String {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let label = element.label
+            if label.contains(text) {
+                return label
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTFail("\(element) never contained \(text)")
+        return ""
+    }
+
+    @MainActor
     func test_ios_kill_mid_run_resumes() {
         var app = launch(reset: true)
         ask(app, "How do I reset my password?")
@@ -48,6 +68,7 @@ final class KillResumeTests: XCTestCase {
         XCTAssertEqual(answers.count, 1)
     }
 
+    @MainActor
     func test_ios_key_changed_mid_run_rebuilds_next_call() {
         let app = launch(reset: true, extra: ["-scriptedHoldSeconds", "20"])
         ask(app, "How do I reset my password?")
@@ -70,19 +91,20 @@ final class KillResumeTests: XCTestCase {
         XCTAssertEqual(builds.label, "builds 2")
     }
 
+    @MainActor
     func test_ios_stream_shows_deltas() {
-        let app = launch(reset: true)
+        let app = launch(reset: true, extra: ["-scriptedDeltaGapSeconds", "5"])
         ask(app, "How do I reset my password?")
         let streaming = app.staticTexts["streaming"]
         XCTAssertTrue(streaming.waitForExistence(timeout: timeout))
-        waitFor(streaming, label: "label CONTAINS 'Open Settings'")
-        let partial = streaming.label
+        let partial = label(of: streaming, containing: "Open Settings")
         let answers = app.staticTexts.matching(identifier: "answer")
         waitFor(answers.firstMatch, label: "label CONTAINS 'account-password-reset.md'")
         XCTAssertTrue(answers.firstMatch.label.hasPrefix(partial), "\(partial) is not a prefix of the answer")
         XCTAssertLessThan(partial.count, answers.firstMatch.label.count)
     }
 
+    @MainActor
     func test_ios_resume_for_returns_pending_on_zero_budget() {
         let app = launch(reset: true, extra: ["-resumeForBudgetMs", "0"])
         ask(app, "How do I reset my password?")

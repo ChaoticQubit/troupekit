@@ -1,5 +1,5 @@
 //! `cargo xtask pdf-check [root]`: checks the built book PDF for its cover,
-//! linked contents page and bookmarks. Reads website/build/html/print.html for
+//! linked contents pages and bookmarks. Reads website/build/html/print.html for
 //! the expected chapters and website/build/html/troupekit.pdf. Prints one line
 //! per failed rule and exits 1, or "pdf ok" with the counts. Parses objects,
 //! object streams, Flate streams, the outline tree, link annotations and
@@ -19,6 +19,25 @@ use super::pdf_front::{self, Chapter};
 const MAX_DEPTH: usize = 64;
 const MAX_BOOKMARKS: usize = 100_000;
 const MAX_RANGE: u64 = 0x1_0000;
+
+/// The most pages the contents may take. More fails the check, so a book
+/// that keeps growing shows before its contents crowd the front of the PDF.
+const MAX_CONTENTS_PAGES: usize = 4;
+
+/// Counts the contents pages: the first page after the cover and each page
+/// after it up to the first that opens with `first`, the first chapter's
+/// title, reading at most `MAX_CONTENTS_PAGES` pages past the first. Input:
+/// the squashed text of the pages after the cover. Output: the count.
+fn contents_len(texts: &[String], first: &str) -> usize {
+    let more = texts
+        .iter()
+        .skip(1)
+        .take(MAX_CONTENTS_PAGES)
+        .take_while(|t| !t.starts_with(first))
+        .count();
+    assert!(more <= MAX_CONTENTS_PAGES);
+    1 + more
+}
 
 /// Compiles a byte pattern. Input: the pattern. Output: the regex.
 fn re(pattern: &str) -> Regex {
@@ -85,7 +104,7 @@ fn from_hex(digits: &[u8]) -> Result<Vec<u8>, String> {
         .copied()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Err(format!(
             "odd hex string {}",
             String::from_utf8_lossy(digits)
@@ -106,8 +125,10 @@ fn from_hex(digits: &[u8]) -> Result<Vec<u8>, String> {
 /// Input: the bytes. Output: the text.
 fn utf16_lossy(raw: &[u8]) -> String {
     let units = raw
-        .chunks_exact(2)
-        .map(|p| u16::from_be_bytes([p[0], p[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&p| u16::from_be_bytes(p));
     let mut out: String = char::decode_utf16(units)
         .map(|c| c.unwrap_or('\u{fffd}'))
         .collect();
@@ -164,8 +185,10 @@ fn pdf_string(token: &[u8]) -> Result<String, String> {
             return Err("odd UTF-16 string".into());
         }
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| u16::from_be_bytes(p))
             .collect();
         return String::from_utf16(&units).map_err(|e| e.to_string());
     }
@@ -300,10 +323,10 @@ impl Pdf {
         let mut keys: Vec<&u64> = objs.keys().collect();
         keys.sort();
         for k in keys {
-            if let (head, Some(data)) = &objs[k] {
-                if head.windows(7).any(|w| w == b"/ObjStm") {
-                    packed.extend(Self::unpack(head, data)?);
-                }
+            if let (head, Some(data)) = &objs[k]
+                && head.windows(7).any(|w| w == b"/ObjStm")
+            {
+                packed.extend(Self::unpack(head, data)?);
             }
         }
         for (n, body) in packed {
@@ -610,7 +633,19 @@ fn rules(pdf: &Pdf, found: &[Chapter], version: &str) -> Result<Vec<(bool, Strin
         cover.contains(&squash(&format!("Version {version}"))),
         format!("page 1 shows Version {version}"),
     ));
-    let toc = squash(&pdf.text(pages[1])?);
+    let texts = pages
+        .iter()
+        .skip(1)
+        .take(MAX_CONTENTS_PAGES + 1)
+        .map(|p| pdf.text(*p).map(|t| squash(&t)))
+        .collect::<Result<Vec<String>, String>>()?;
+    let first = found.first().map_or(String::new(), |(_, t)| squash(t));
+    let n = contents_len(&texts, &first);
+    out.push((
+        n <= MAX_CONTENTS_PAGES,
+        format!("the contents take more than MAX_CONTENTS_PAGES = {MAX_CONTENTS_PAGES} pages"),
+    ));
+    let toc = texts[..n].concat();
     out.push((
         toc.starts_with("Contents"),
         "page 2 is the contents page".into(),
@@ -623,21 +658,26 @@ fn rules(pdf: &Pdf, found: &[Chapter], version: &str) -> Result<Vec<(bool, Strin
     out.push((
         missing.is_empty(),
         format!(
-            "page 2 lists every chapter; missing {}",
+            "the contents pages list every chapter; missing {}",
             repr_list(&missing)
         ),
     ));
-    let (internal, external) = pdf.links(pages[1])?;
+    let (mut internal, mut external) = (0, 0);
+    for page in &pages[1..1 + n] {
+        let (i, e) = pdf.links(*page)?;
+        internal += i;
+        external += e;
+    }
     out.push((
         internal == found.len(),
         format!(
-            "page 2 has {internal} chapter links for {} chapters",
+            "the contents pages have {internal} chapter links for {} chapters",
             found.len()
         ),
     ));
     out.push((
         external == 0,
-        format!("page 2 has {external} external links"),
+        format!("the contents pages have {external} external links"),
     ));
     let marks: Vec<String> = pdf.outline()?.iter().map(|t| squash(t)).collect();
     out.push((
@@ -768,6 +808,28 @@ mod tests {
                 .collect();
         assert_eq!(rows, want);
         assert!(cmap(b"beginbfrange\n<0000> <FFFFFF> <0041>\nendbfrange").is_err());
+    }
+
+    #[test]
+    fn contents_run_until_the_first_chapter_page_within_the_bound() {
+        let page = |t: &str| t.to_string();
+        let first = "Introduction";
+        let two = [
+            page("Contents Start Introduction"),
+            page("Contributing"),
+            page("Introduction Hello"),
+        ];
+        assert_eq!(contents_len(&two, first), 2);
+        assert_eq!(contents_len(&two[..1], first), 1);
+        assert_eq!(
+            contents_len(&[page("Contents"), page("Introduction")], first),
+            1
+        );
+        let long: Vec<String> = std::iter::once(page("Contents"))
+            .chain(std::iter::repeat_n(page("more"), MAX_CONTENTS_PAGES + 3))
+            .collect();
+        assert_eq!(contents_len(&long, first), MAX_CONTENTS_PAGES + 1);
+        assert_eq!(contents_len(&long, ""), 1);
     }
 
     #[test]

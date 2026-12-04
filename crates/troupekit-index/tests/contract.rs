@@ -1,4 +1,7 @@
-use troupekit_index::{new_index, HnswParams, IndexError, IndexKind, Neighbor, Quantization, VectorIndex, MAX_DIMS, MAX_K};
+use troupekit_index::{
+    HnswParams, IndexError, IndexKind, MAX_DIMS, MAX_K, Neighbor, Quantization, VectorIndex,
+    new_index,
+};
 
 pub type Factory = fn(usize) -> Box<dyn VectorIndex>;
 
@@ -45,7 +48,9 @@ pub fn normalize(v: Vec<f32>) -> Vec<f32> {
 
 pub fn clustered(seed: u64, n: usize, dims: usize, clusters: usize, spread: f32) -> Vec<Vec<f32>> {
     let mut rng = Rng::new(seed);
-    let centres: Vec<Vec<f32>> = (0..clusters).map(|_| normalize((0..dims).map(|_| gaussian(&mut rng)).collect())).collect();
+    let centres: Vec<Vec<f32>> = (0..clusters)
+        .map(|_| normalize((0..dims).map(|_| gaussian(&mut rng)).collect()))
+        .collect();
     (0..n)
         .map(|_| {
             let c = &centres[(rng.next_u64() % clusters as u64) as usize];
@@ -54,7 +59,11 @@ pub fn clustered(seed: u64, n: usize, dims: usize, clusters: usize, spread: f32)
         .collect()
 }
 
-pub fn recall_at_10(index: &dyn VectorIndex, oracle: &dyn VectorIndex, queries: &[Vec<f32>]) -> f64 {
+pub fn recall_at_10(
+    index: &dyn VectorIndex,
+    oracle: &dyn VectorIndex,
+    queries: &[Vec<f32>],
+) -> f64 {
     let mut found = 0usize;
     let mut total = 0usize;
     for q in queries {
@@ -67,17 +76,38 @@ pub fn recall_at_10(index: &dyn VectorIndex, oracle: &dyn VectorIndex, queries: 
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
-    let na = a.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
-    let nb = b.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    let dot: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum();
+    let na = a
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
+    let nb = b
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
     if na == 0.0 || nb == 0.0 {
         return 0.0;
     }
     (dot / (na * nb)) as f32
 }
 
-pub fn exact(items: &[(u64, Vec<f32>)], query: &[f32], k: usize, allow: &dyn Fn(u64) -> bool) -> Vec<Neighbor> {
-    let mut all: Vec<Neighbor> = items.iter().filter(|(id, _)| allow(*id)).map(|(id, v)| Neighbor::new(*id, cosine(query, v))).collect();
+pub fn exact(
+    items: &[(u64, Vec<f32>)],
+    query: &[f32],
+    k: usize,
+    allow: &dyn Fn(u64) -> bool,
+) -> Vec<Neighbor> {
+    let mut all: Vec<Neighbor> = items
+        .iter()
+        .filter(|(id, _)| allow(*id))
+        .map(|(id, v)| Neighbor::new(*id, cosine(query, v)))
+        .collect();
     all.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     all.truncate(k);
     all
@@ -95,7 +125,11 @@ pub fn case_min_k_and_n_sorted(new: Factory) {
         index.insert(*id, v).unwrap();
     }
     index.insert(1000, &items[0].1).unwrap();
-    let all_items: Vec<(u64, Vec<f32>)> = items.iter().cloned().chain([(1000, items[0].1.clone())]).collect();
+    let all_items: Vec<(u64, Vec<f32>)> = items
+        .iter()
+        .cloned()
+        .chain([(1000, items[0].1.clone())])
+        .collect();
     assert_eq!(index.len(), 41);
     for k in [0, 1, 5, 41, 100] {
         let q = rng.vector(16);
@@ -115,7 +149,7 @@ pub fn case_allow_excludes(new: Factory) {
     for (id, v) in &items {
         index.insert(*id, v).unwrap();
     }
-    let even = |id: u64| id % 2 == 0;
+    let even = |id: u64| id.is_multiple_of(2);
     let q = rng.vector(8);
     let got = index.search(&q, 10, Some(&even)).unwrap();
     assert_eq!(ids(&got), ids(&exact(&items, &q, 10, &even)));
@@ -158,19 +192,43 @@ pub fn case_remove_never_returned(new: Factory) {
 pub fn case_dimension_mismatch(new: Factory) {
     let mut index = new(4);
     assert_eq!(index.dims(), 4);
-    assert_eq!(index.insert(1, &[1.0, 2.0]), Err(IndexError::DimensionMismatch { expected: 4, actual: 2 }));
-    assert_eq!(index.search(&[1.0; 5], 1, None), Err(IndexError::DimensionMismatch { expected: 4, actual: 5 }));
+    assert_eq!(
+        index.insert(1, &[1.0, 2.0]),
+        Err(IndexError::DimensionMismatch {
+            expected: 4,
+            actual: 2
+        })
+    );
+    assert_eq!(
+        index.search(&[1.0; 5], 1, None),
+        Err(IndexError::DimensionMismatch {
+            expected: 4,
+            actual: 5
+        })
+    );
     assert_eq!(index.len(), 0);
 }
 
 pub fn case_rejects_nan_and_big_k(new: Factory) {
     let mut index = new(2);
-    assert!(matches!(index.insert(1, &[f32::NAN, 0.0]), Err(IndexError::Invalid(_))));
-    assert!(matches!(index.insert(1, &[f32::INFINITY, 0.0]), Err(IndexError::Invalid(_))));
+    assert!(matches!(
+        index.insert(1, &[f32::NAN, 0.0]),
+        Err(IndexError::Invalid(_))
+    ));
+    assert!(matches!(
+        index.insert(1, &[f32::INFINITY, 0.0]),
+        Err(IndexError::Invalid(_))
+    ));
     assert_eq!(index.len(), 0);
     index.insert(1, &[1.0, 0.0]).unwrap();
-    assert!(matches!(index.search(&[f32::NAN, 0.0], 1, None), Err(IndexError::Invalid(_))));
-    assert!(matches!(index.search(&[1.0, 0.0], MAX_K + 1, None), Err(IndexError::Invalid(_))));
+    assert!(matches!(
+        index.search(&[f32::NAN, 0.0], 1, None),
+        Err(IndexError::Invalid(_))
+    ));
+    assert!(matches!(
+        index.search(&[1.0, 0.0], MAX_K + 1, None),
+        Err(IndexError::Invalid(_))
+    ));
     assert_eq!(index.search(&[1.0, 0.0], MAX_K, None).unwrap().len(), 1);
 }
 
@@ -205,7 +263,9 @@ pub fn case_stateful_allow_is_called_safely(new: Factory) {
     }
     let seen = std::cell::RefCell::new(std::collections::HashSet::new());
     let first_call_only = |id: u64| seen.borrow_mut().insert(id);
-    let got = index.search(&rng.vector(8), 10, Some(&first_call_only)).unwrap();
+    let got = index
+        .search(&rng.vector(8), 10, Some(&first_call_only))
+        .unwrap();
     assert!(got.len() <= 10);
     assert!(!got.is_empty());
 }
@@ -224,10 +284,17 @@ pub fn contract(new: Factory) {
 
 #[test]
 fn new_index_rejects_zero_and_oversized_dims() {
-    for kind in [IndexKind::BruteForce, IndexKind::Hnsw(HnswParams::default())] {
+    for kind in [
+        IndexKind::BruteForce,
+        IndexKind::Hnsw(HnswParams::default()),
+    ] {
         for dims in [0, MAX_DIMS + 1] {
-            let err = new_index(&kind, dims, Quantization::F32).expect_err("dims out of range must fail");
-            assert!(matches!(err, IndexError::Invalid(_)), "dims {dims}: {err:?}");
+            let err =
+                new_index(&kind, dims, Quantization::F32).expect_err("dims out of range must fail");
+            assert!(
+                matches!(err, IndexError::Invalid(_)),
+                "dims {dims}: {err:?}"
+            );
         }
     }
 }
@@ -290,11 +357,15 @@ fn brute_force_restore_takes_vectors_and_refuses_pages() {
     let mut index = brute(2);
     assert!(index.take_changes().is_empty());
     let mut vectors = vec![(1u64, vec![1.0, 0.0]), (2, vec![0.0, 1.0])].into_iter();
-    index.restore(&mut vectors, &mut std::iter::empty()).unwrap();
+    index
+        .restore(&mut vectors, &mut std::iter::empty())
+        .unwrap();
     assert_eq!(index.len(), 2);
     let mut fresh = brute(2);
     let mut pages = vec![(troupekit_index::PageKey::Header, vec![1u8])].into_iter();
-    let err = fresh.restore(&mut std::iter::empty(), &mut pages).unwrap_err();
+    let err = fresh
+        .restore(&mut std::iter::empty(), &mut pages)
+        .unwrap_err();
     assert!(matches!(err, IndexError::CorruptPage(_)));
     assert_eq!(fresh.len(), 0);
 }
@@ -311,7 +382,11 @@ fn large_finite_components_do_not_overflow() {
 
 #[test]
 fn constructors_never_panic_on_caller_input() {
-    let kinds = [IndexKind::BruteForce, IndexKind::Hnsw(HnswParams::default()), IndexKind::Hnsw(HnswParams::default().with_m(0).with_ef_search(0))];
+    let kinds = [
+        IndexKind::BruteForce,
+        IndexKind::Hnsw(HnswParams::default()),
+        IndexKind::Hnsw(HnswParams::default().with_m(0).with_ef_search(0)),
+    ];
     for kind in &kinds {
         for quant in [Quantization::F32, Quantization::F16, Quantization::I8] {
             for dims in [0, 1, MAX_DIMS, MAX_DIMS + 1, usize::MAX] {
@@ -344,22 +419,46 @@ fn stateful_allow_filter_never_panics() {
 fn index_search_emits_knowledge_span() {
     use std::sync::Arc;
     use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer};
-    for (kind, label) in [(IndexKind::BruteForce, "brute"), (IndexKind::Hnsw(HnswParams::default()), "hnsw")] {
+    for (kind, label) in [
+        (IndexKind::BruteForce, "brute"),
+        (IndexKind::Hnsw(HnswParams::default()), "hnsw"),
+    ] {
         let mut index = new_index(&kind, 4, Quantization::F32).unwrap();
         for id in 0..5u64 {
             index.insert(id, &[1.0, id as f32, 0.5, 0.25]).unwrap();
         }
         let sink = Arc::new(MemorySink::default());
-        let tracer = Tracer::builder().categories(TraceSet::none().with(Trace::Knowledge)).sink(sink.clone()).build().unwrap();
+        let tracer = Tracer::builder()
+            .categories(TraceSet::none().with(Trace::Knowledge))
+            .sink(sink.clone())
+            .build()
+            .unwrap();
         index.search(&[1.0, 0.0, 0.0, 0.0], 3, None).unwrap();
         tracer.enter(|| index.search(&[1.0, 0.0, 0.0, 0.0], 3, None).unwrap());
         drop(tracer);
         let lines = sink.lines();
-        let starts: Vec<&String> = lines.iter().filter(|l| l.contains("\"t\":\"start\"")).collect();
-        assert_eq!(starts.len(), 1, "{label}: only the traced search records: {lines:?}");
-        assert!(starts[0].contains("\"cat\":\"knowledge\"") && starts[0].contains("\"name\":\"index.search\""));
-        assert!(starts[0].contains(&format!("\"kind\":\"{label}\"")) && starts[0].contains("\"k\":3"), "{}", starts[0]);
+        let starts: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("\"t\":\"start\""))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "{label}: only the traced search records: {lines:?}"
+        );
+        assert!(
+            starts[0].contains("\"cat\":\"knowledge\"")
+                && starts[0].contains("\"name\":\"index.search\"")
+        );
+        assert!(
+            starts[0].contains(&format!("\"kind\":\"{label}\"")) && starts[0].contains("\"k\":3"),
+            "{}",
+            starts[0]
+        );
         let end = lines.iter().find(|l| l.contains("\"t\":\"end\"")).unwrap();
-        assert!(end.contains("\"hits\":3") && end.contains("\"candidates\":"), "{end}");
+        assert!(
+            end.contains("\"hits\":3") && end.contains("\"candidates\":"),
+            "{end}"
+        );
     }
 }

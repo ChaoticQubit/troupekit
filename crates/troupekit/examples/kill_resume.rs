@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode};
 use std::sync::Arc;
@@ -129,7 +129,7 @@ async fn start(troupe: &Troupe) -> RunId {
 
 async fn work(path: &Path, id: RunId, gate: bool) {
     let troupe = Troupe::builder().sqlite(path).build().await.expect("open");
-    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(200);
+    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(1_000);
     let store = SqliteStore::open(path).await.expect("open");
     let start = Instant::now();
     while store.job(id).await.expect("job") != Some(JobState::Done) {

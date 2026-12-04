@@ -2,13 +2,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use troupekit_context::embed::Embedder;
+use serde_json::{Value, json};
 use troupekit_context::ContextError;
+use troupekit_context::embed::{EmbedFailure, Embedded, Embedder};
+use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
 
 use crate::model::{Endpoint, MAX_REPLY_BYTES};
-use crate::transport::{read_body, HttpRequest, Transport};
+use crate::transport::{HttpRequest, Transport, read_body};
 use crate::wire::{AuthStyle, Protocol};
 
 const ERROR_SNIPPET_CHARS: usize = 200;
@@ -17,8 +18,10 @@ const JSON_BYTES_PER_ITEM: usize = 256;
 const JSON_BYTES_FIXED: usize = 4_096;
 
 /// An `Embedder` backed by a vendor's embeddings endpoint.
+///
 /// OpenAI and OpenAI-compatible vendors use `POST /embeddings`, Gemini
-/// `batchEmbedContents`. Build one with `Catalog::embedder_with`.
+/// `batchEmbedContents`. Build one with
+/// [`Catalog::embedder_with`](crate::Catalog::embedder_with).
 pub struct HttpEmbedder {
     selector: String,
     model: String,
@@ -27,6 +30,8 @@ pub struct HttpEmbedder {
     transport: Arc<dyn Transport>,
     dims: usize,
     max_batch: usize,
+    price_usd_micros_per_mtok: u64,
+    price_verified: bool,
 }
 
 impl fmt::Debug for HttpEmbedder {
@@ -41,8 +46,10 @@ impl fmt::Debug for HttpEmbedder {
 
 impl HttpEmbedder {
     /// Builds an embedder from a resolved catalog row.
-    /// Input: selector, wire model id, endpoint, key, transport, dims and
-    /// batch size, all checked by the catalog. Output: the embedder.
+    /// Input: selector, wire model id, endpoint, key, transport, dims,
+    /// batch size, the price per million input tokens and whether it is
+    /// confirmed, all checked by the catalog. Output: the embedder.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         selector: String,
         model: String,
@@ -51,6 +58,8 @@ impl HttpEmbedder {
         transport: Arc<dyn Transport>,
         dims: usize,
         max_batch: usize,
+        price_usd_micros_per_mtok: u64,
+        price_verified: bool,
     ) -> Self {
         assert!(
             endpoint.protocol != Protocol::Anthropic,
@@ -72,6 +81,27 @@ impl HttpEmbedder {
             transport,
             dims,
             max_batch,
+            price_usd_micros_per_mtok,
+            price_verified,
+        }
+    }
+
+    /// What one request for `batch` cost: the input tokens the reply's
+    /// `usage` names, or one token per byte when it names none, so a
+    /// vendor that reports nothing is never under-charged; priced at the
+    /// catalog rate, rounded up. Output: the usage.
+    fn batch_usage(&self, value: &Value, batch: &[String]) -> Usage {
+        let reported = value
+            .pointer("/usage/prompt_tokens")
+            .or_else(|| value.pointer("/usage/total_tokens"))
+            .and_then(Value::as_u64);
+        let tokens = reported.unwrap_or_else(|| batch.iter().map(|t| t.len() as u64).sum());
+        let cost =
+            (u128::from(tokens) * u128::from(self.price_usd_micros_per_mtok)).div_ceil(1_000_000);
+        Usage {
+            input_tokens: tokens,
+            cost_usd_micros: u64::try_from(cost).unwrap_or(u64::MAX),
+            ..Usage::default()
         }
     }
 
@@ -194,7 +224,7 @@ impl HttpEmbedder {
         Ok(out)
     }
 
-    async fn embed_batch(&self, batch: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+    async fn embed_batch(&self, batch: &[String]) -> Result<Embedded, EmbedFailure> {
         assert!(
             !batch.is_empty() && batch.len() <= self.max_batch,
             "batch size out of range"
@@ -204,20 +234,32 @@ impl HttpEmbedder {
             .send(self.request(batch))
             .await
             .map_err(|e| self.fail(format!("transport: {:?}", e.kind)))?;
+        let paid = (200..300).contains(&reply.status);
+        let charged = |error: ContextError| EmbedFailure {
+            error,
+            usage: self.batch_usage(&Value::Null, batch),
+        };
         let body = read_body(reply.body.as_mut(), self.reply_limit(batch.len()))
             .await
-            .map_err(|e| self.fail(e.message))?;
-        if !(200..300).contains(&reply.status) {
+            .map_err(|e| {
+                let error = self.fail(e.message);
+                if paid { charged(error) } else { error.into() }
+            })?;
+        if !paid {
             let text: String = self
                 .redact(&String::from_utf8_lossy(&body))
                 .chars()
                 .take(ERROR_SNIPPET_CHARS)
                 .collect();
-            return Err(self.fail(format!("HTTP {}: {text}", reply.status)));
+            return Err(self.fail(format!("HTTP {}: {text}", reply.status)).into());
         }
         let value: Value =
-            serde_json::from_slice(&body).map_err(|_| self.fail("reply is not JSON"))?;
-        self.decode(&value, batch.len())
+            serde_json::from_slice(&body).map_err(|_| charged(self.fail("reply is not JSON")))?;
+        let usage = self.batch_usage(&value, batch);
+        let vectors = self
+            .decode(&value, batch.len())
+            .map_err(|error| EmbedFailure { error, usage })?;
+        Ok(Embedded { vectors, usage })
     }
 }
 
@@ -227,15 +269,50 @@ impl Embedder for HttpEmbedder {
         self.dims
     }
 
+    /// Names the embedder by its catalog selector, `vendor/model`.
+    fn id(&self) -> Option<String> {
+        Some(self.selector.clone())
+    }
+
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        match self.embed_metered(texts).await {
+            Ok(out) => Ok(out.vectors),
+            Err(failure) => Err(failure.error),
+        }
+    }
+
+    /// Embeds in requests of at most `max_batch` texts and adds up what
+    /// each reply says it used, priced at the catalog rate. A failure
+    /// carries what the earlier batches and a paid failing reply cost.
+    async fn embed_metered(&self, texts: &[String]) -> Result<Embedded, EmbedFailure> {
         if texts.iter().any(|t| t.trim().is_empty()) {
-            return Err(ContextError::Invalid("cannot embed a blank text".into()));
+            return Err(ContextError::Invalid("cannot embed a blank text".into()).into());
         }
-        let mut out = Vec::with_capacity(texts.len());
+        let mut out = Embedded::default();
         for batch in texts.chunks(self.max_batch) {
-            out.extend(self.embed_batch(batch).await?);
+            let one = self
+                .embed_batch(batch)
+                .await
+                .map_err(|failure| EmbedFailure {
+                    error: failure.error,
+                    usage: out.usage + failure.usage,
+                })?;
+            out.vectors.extend(one.vectors);
+            out.usage += one.usage;
         }
-        assert_eq!(out.len(), texts.len(), "one vector per input text");
+        assert_eq!(out.vectors.len(), texts.len(), "one vector per input text");
         Ok(out)
+    }
+
+    fn price_usd_micros_per_mtok(&self) -> u64 {
+        self.price_usd_micros_per_mtok
+    }
+
+    fn max_batch(&self) -> Option<usize> {
+        Some(self.max_batch)
+    }
+
+    fn price_verified(&self) -> bool {
+        self.price_verified
     }
 }

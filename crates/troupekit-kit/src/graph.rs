@@ -1,13 +1,16 @@
 use crate::agent::Agent;
-use crate::built::{detached, Cancel, Discard};
+use crate::built::{
+    Cancel, Claim, Discard, Held, detached, kept_store, lease, leased, settle_if_lost, try_lease,
+};
 use crate::error::KitError;
+use crate::flow::{InputTool, ItemsTool, Part, Sub, Topology, lists_of};
 use crate::laws::Laws;
 use crate::storage::Storage;
 use crate::tool::AsTool;
 use crate::trace::root_span;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -15,43 +18,53 @@ use std::sync::Arc;
 use std::time::Duration;
 use toml::Value as Toml;
 use troupekit_agent::{
-    AgentIo, EvalFn, InMemoryLedger, Limits, MemorySource, PersonaLoader, SimpleIo, UsageLedger,
+    AgentError, AgentIo, EvalFn, InMemoryLedger, Limits, MemorySource, Persona, PersonaLoader,
+    SimpleIo, UsageLedger,
 };
 use troupekit_core::clock::Clock;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
-use troupekit_core::store::CheckpointStore;
-use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow};
+use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper, check_lease_ms};
+use troupekit_graph::{
+    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
+};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
-use troupekit_trace::Trace;
+use troupekit_trace::{Trace, TraceSpec};
 
 mod run_api;
 
-const MAX_NODES: usize = 64;
+pub(crate) const MAX_NODES: usize = 64;
 const MAX_GRAPH_RETRIES: u32 = 50;
 const DEFAULT_GRAPH_RETRIES: u32 = 3;
+
+/// How long a kit graph's or agent's lease on a run's job lasts by
+/// default, in ms; a host worker's lasts 300_000.
+pub(crate) const DEFAULT_LEASE_MS: i64 = 30_000;
 const RETRY_WAIT_CHUNK_MS: i64 = 300_000;
-const INPUT: &str = "input";
-const END: &str = "end";
+pub(crate) const INPUT: &str = "input";
+pub(crate) const END: &str = "end";
 
 #[derive(Clone)]
-enum Node {
+pub(crate) enum Node {
     Agent(Box<Agent>),
     Step(Arc<dyn Tool>),
+    Sub(Box<Sub>),
 }
 
-/// Builds a pipeline of agents and tool fns that run one after another.
-/// Each node reads the output of the node before it, the first reads the
-/// input; the last node's output is the answer. Fan-out, routers and
-/// human nodes stay in workflow TOML.
+/// Builds a pipeline of agents and tool fns that run one after another,
+/// or a flow once `parallel` and `join` add branches. Each node reads the
+/// output of the nodes that feed it, the first reads the input; the last
+/// node's output is the answer. Routers stay in workflow TOML.
 #[derive(Clone)]
 pub struct Graph {
-    name: String,
-    nodes: Vec<(String, Node)>,
-    edges: Vec<(String, String)>,
+    pub(crate) name: String,
+    pub(crate) nodes: Vec<(String, Node)>,
+    pub(crate) edges: Vec<(String, String)>,
+    pub(crate) parts: Vec<Part>,
     storage: Storage,
+    lease_ms: i64,
     limits: Limits,
     ledger: Option<Arc<dyn UsageLedger>>,
     max_steps: Option<u32>,
@@ -62,18 +75,23 @@ pub struct Graph {
     events: Option<Arc<dyn troupekit_agent::EventSink>>,
     pub(crate) trace: crate::trace::TraceConfig,
     pub(crate) private: bool,
+    pub(crate) path: String,
+    pub(crate) pattern: Option<Box<crate::patterns::Pattern>>,
 }
 
 impl Graph {
     /// Starts a graph builder called `name`, 1 to 64 of `[a-z0-9-]`.
-    /// `build` checks the name with the workflow rules.
+    ///
+    /// [`build`](Self::build) checks the name with the workflow rules.
     /// Every setting starts at its documented default.
     pub fn new(name: impl Into<String>) -> Self {
         Graph {
             name: name.into(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            parts: Vec::new(),
             storage: Storage::memory(),
+            lease_ms: DEFAULT_LEASE_MS,
             limits: Limits::default(),
             ledger: None,
             max_steps: None,
@@ -84,22 +102,27 @@ impl Graph {
             events: None,
             trace: crate::trace::TraceConfig::default(),
             private: false,
+            path: String::new(),
+            pattern: None,
         }
     }
 
     /// Adds agent node `id` running `agent` on the previous node's output.
+    ///
     /// The agent keeps its own model binding; its tools and evals join the
     /// graph, and its storage, retries and events are the graph's. An agent
-    /// with its own limits, laws or ledger fails `build`: set them on the
-    /// graph, so no spend cap or counter is dropped.
+    /// with its own limits, laws or ledger fails [`build`](Self::build): set
+    /// them on the graph, so no spend cap or counter is dropped.
     pub fn agent(mut self, id: impl Into<String>, agent: Agent) -> Self {
         self.nodes.push((id.into(), Node::Agent(Box::new(agent))));
         self
     }
 
-    /// Adds fn node `id` calling `step`, a `#[tool]` fn or `tool(..)`.
+    /// Adds fn node `id` calling `step`, a `#[tool]` fn or a
+    /// [`tool`](crate::tool()) value.
+    ///
     /// Its argument names must equal the ids of the nodes that feed it
-    /// (`input` for the first node); `build` checks this.
+    /// (`input` for the first node); [`build`](Self::build) checks this.
     pub fn step(mut self, id: impl Into<String>, step: impl AsTool) -> Self {
         self.nodes.push((id.into(), Node::Step(step.into_arc())));
         self
@@ -113,66 +136,71 @@ impl Graph {
         self
     }
 
-    /// Sets where graph checkpoints live.
-    /// Defaults to `Storage::memory()`, fresh per run.
+    /// Sets where graph checkpoints live. Defaults to `Storage::memory()`:
+    /// one in-memory store per built graph, kept until it is dropped.
     /// Returns the builder.
     pub fn checkpoints(mut self, storage: Storage) -> Self {
         self.storage = storage;
         self
     }
 
+    /// Sets this graph's lease on a run's job, in ms, on storage with a job
+    /// queue, renewed every third of it while it holds the run; default
+    /// 30_000, at least `MIN_LEASE_MS` (1_000) or `build` refuses it. A
+    /// process killed holding a run holds it until the lease ends and other
+    /// calls are refused until then; faster takeover is not in this release.
+    pub fn lease_ms(mut self, lease_ms: i64) -> Self {
+        self.lease_ms = lease_ms;
+        self
+    }
+
     /// Sets the spend limits for the whole graph run.
-    /// Defaults to `Limits::default()`, no limit.
-    /// Returns the builder.
+    /// Defaults to [`Limits::default`](troupekit_agent::Limits), no limit.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
     }
 
     /// Sets the usage ledger that period limits (`scope`, `user`) and the
-    /// agent nodes' route daily cloud spend count in. Default: limits count
-    /// in memory per build; route spend goes to the `Storage::sqlite` file,
-    /// else in memory per build.
+    /// agent nodes' route daily cloud spend count in.
+    ///
+    /// By default limits count in memory per build, and route spend goes to
+    /// the `Storage::sqlite` file, else in memory per build.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
-    /// Caps graph steps per run; 1 to 10000, checked at `build`.
-    /// Defaults to the workflow default.
-    /// Returns the builder.
+    /// Caps graph steps per run; 1 to 10000, checked at
+    /// [`build`](Self::build). Defaults to the workflow default.
     pub fn max_steps(mut self, steps: u32) -> Self {
         self.max_steps = Some(steps);
         self
     }
 
     /// Sets how often a transient failure is retried per run.
-    /// At most 50, checked at `build`; defaults to 3.
-    /// Returns the builder.
+    /// At most 50, checked at [`build`](Self::build); defaults to 3.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
     }
 
-    /// Adds a `.bend` law file, checked at `build`.
-    /// 0.2 stores laws; no run proves them yet.
-    /// Returns the builder.
+    /// Adds a `.bend` law file, checked at [`build`](Self::build).
+    /// Laws are stored and validated; no run proves them yet.
     pub fn laws(mut self, path: impl AsRef<Path>) -> Self {
         self.law_paths.push(path.as_ref().to_path_buf());
         self
     }
 
-    /// Adds one inline law, checked at `build`.
-    /// 0.2 stores laws; no run proves them yet.
-    /// Returns the builder.
+    /// Adds one inline law, checked at [`build`](Self::build).
+    /// Laws are stored and validated; no run proves them yet.
     pub fn law(mut self, law: impl Into<String>) -> Self {
         self.inline_laws.push(law.into());
         self
     }
 
     /// Asks for laws derived from the code as well. Defaults to `true`.
-    /// 0.2 records the choice only.
-    /// Returns the builder.
+    /// Only the choice is recorded; nothing derives laws yet.
     pub fn auto_laws(mut self, on: bool) -> Self {
         self.auto_laws = on;
         self
@@ -180,16 +208,30 @@ impl Graph {
 
     /// Checks the nodes, edges, workflow, every agent and tool, and the
     /// storage, then returns a ready graph. Makes no model call.
-    /// Fails with the first problem found.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem found, including:
+    ///
+    /// - [`KitError::Config`] for a bad graph: no nodes or too many, a
+    ///   reserved or duplicate node id, edges that do not form one chain,
+    ///   more than 50 retries, an agent node with its own limits, laws,
+    ///   ledger, tracing, memory or knowledge, two different agents under
+    ///   one name, a step whose arguments do not match the nodes that feed
+    ///   it, or an invalid law.
+    /// - [`KitError::Workflow`] when the generated workflow is invalid,
+    ///   such as a bad graph name or step cap.
+    /// - Any error [`Agent::build`](crate::Agent::build) returns for an
+    ///   agent node, such as [`KitError::Persona`], [`KitError::Catalog`] or
+    ///   [`KitError::MissingKey`].
+    /// - [`KitError::Store`] when the checkpoint store cannot be opened.
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
+        check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
         let secrets: Vec<Secret> = self
-            .nodes
+            .agents()
             .iter()
-            .filter_map(|(_, node)| match node {
-                Node::Agent(agent) => agent.trace_secret(),
-                Node::Step(_) => None,
-            })
+            .filter_map(|agent| agent.trace_secret())
             .collect();
         let traced = self.trace.open(&owner, &self.name, &secrets)?;
         match traced {
@@ -206,21 +248,13 @@ impl Graph {
         owner: String,
         traced: Option<crate::trace::Traced>,
     ) -> Result<BuiltGraph, KitError> {
-        if self.private {
-            for (_, node) in &mut self.nodes {
-                if let Node::Agent(agent) = node {
-                    agent.route.private = true;
-                }
-            }
-        }
+        self.apply_private(false);
         #[cfg(feature = "local")]
         {
             let mut loads = crate::local::Loads::new();
-            for (_, node) in &mut self.nodes {
-                if let Node::Agent(agent) = node {
-                    let loaded = agent.as_ref().clone().load_local(&mut loads).await?;
-                    **agent = loaded;
-                }
+            for agent in self.agents_mut() {
+                let loaded = agent.clone().load_local(&mut loads).await?;
+                *agent = loaded;
             }
         }
         let fail = |m: String| KitError::config(&owner, m);
@@ -230,16 +264,51 @@ impl Graph {
                 self.retries
             )));
         }
-        let order = self.chain().map_err(fail)?;
+        let pattern = self.pattern.take();
+        if let Some(m) = pattern
+            .as_ref()
+            .and_then(|_| crate::patterns::mixed_privacy(&self))
+        {
+            return Err(fail(m));
+        }
+        let (order, reads, lasts, topo) = if let Some(p) = &pattern {
+            let order: Vec<String> = self.nodes.iter().map(|(id, _)| id.clone()).collect();
+            let reads = order.iter().map(|id| (id.clone(), Vec::new())).collect();
+            (order, reads, vec![p.answer.to_string()], None)
+        } else if self.parts.is_empty() && !self.has_sub() {
+            let order = self.chain().map_err(fail)?;
+            let reads: BTreeMap<String, Vec<String>> = (0..order.len())
+                .map(|i| (order[i].clone(), vec![feeder(&order, i).to_string()]))
+                .collect();
+            let last = order.last().expect("chain has a node").clone();
+            (order, reads, vec![last], None)
+        } else {
+            self.link_chain();
+            let topo = self.topology().map_err(fail)?;
+            let order = topo.steps.clone();
+            (order, topo.reads.clone(), topo.lasts.clone(), Some(topo))
+        };
+        let mut flows = BTreeMap::new();
+        if let Some(topo) = &topo {
+            self.embed_subs(&owner, topo, &mut flows)?;
+        }
         let laws = Laws::check(&owner, &self.law_paths, &self.inline_laws, self.auto_laws)?;
         let (names, outputs) = self.persona_names(&order)?;
-        let workflow = self.workflow(&order, &names, &outputs)?;
-        let mut registry = ToolRegistry::new();
-        let mut agent_io = SimpleIo::new(ToolRegistry::new());
-        let mut files: HashMap<String, String> = HashMap::new();
-        let mut keys: HashMap<String, (String, &Agent)> = HashMap::new();
-        let mut evals: HashMap<String, EvalFn> = HashMap::new();
-        let (store, durable) = self.storage.open().await?;
+        let flow = match (&pattern, &topo) {
+            (Some(p), _) => {
+                let table = p.flow_table(&owner, &self.name, self.retries)?;
+                let text = toml::to_string(&table)
+                    .map_err(|e| fail(format!("pattern flow does not serialize: {e}")))?;
+                Some(Flow::parse(&owner, &text)?)
+            }
+            (None, Some(topo)) => Some(self.flow(topo)?),
+            (None, None) => None,
+        };
+        let workflow = match &flow {
+            Some(flow) => flow.workflow().clone(),
+            None => self.workflow(&order, &names, &outputs)?,
+        };
+        let (opened, durable_ledger, _, _, queue) = self.storage.open().await?;
         let ledger: Arc<dyn UsageLedger> = self
             .ledger
             .clone()
@@ -247,137 +316,87 @@ impl Graph {
         let route_ledger = self
             .ledger
             .clone()
-            .or(durable)
+            .or(durable_ledger)
             .unwrap_or_else(|| ledger.clone());
-        for (i, id) in order.iter().enumerate() {
-            let feeder = feeder(&order, i);
-            match self.node(id) {
-                Node::Agent(agent) => {
-                    if let Some(what) = agent.graph_conflict() {
-                        return Err(fail(format!("agent node `{id}` sets its own {what}")));
-                    }
-                    let name = &names[id];
-                    let key = match keys.get(name) {
-                        Some((key, first)) if first.same_model(agent) => key.clone(),
-                        Some(_) => {
-                            return Err(fail(format!("two different agents are named `{name}`")));
-                        }
-                        None => {
-                            let key = format!("agent-{}", keys.len());
-                            keys.insert(name.clone(), (key.clone(), agent));
-                            key
-                        }
-                    };
-                    let prepared = agent.prepare(Some(&key), &route_ledger)?;
-                    if prepared.persona.name != *name {
-                        return Err(fail(format!(
-                            "agent node `{id}` persona name changed from `{name}` to `{}` during build",
-                            prepared.persona.name
-                        )));
-                    }
-                    for tool in &prepared.tools {
-                        share(&mut registry, tool.clone()).map_err(fail)?;
-                    }
-                    agent_io.models.entry(key).or_insert(prepared.handle);
-                    for (eval, f) in prepared.eval_fns {
-                        match evals.get(&eval) {
-                            Some(first) if Arc::ptr_eq(first, &f) => {}
-                            Some(_) => {
-                                return Err(fail(format!(
-                                    "eval `{eval}` has two different callbacks; pass one shared EvalFn"
-                                )));
-                            }
-                            None => {
-                                agent_io.evals.register(&eval, f.clone())?;
-                                evals.insert(eval, f);
-                            }
-                        }
-                    }
-                    let file = format!("{}.toml", prepared.persona.name);
-                    match files.get(&file) {
-                        Some(text) if *text != prepared.persona_text => {
-                            return Err(fail(format!(
-                                "two different agents are named `{}`",
-                                prepared.persona.name
-                            )));
-                        }
-                        Some(_) => {}
-                        None => {
-                            files.insert(file, prepared.persona_text);
-                        }
-                    }
-                }
-                Node::Step(tool) => {
-                    if outputs.contains_key(feeder) {
-                        return Err(fail(format!(
-                            "step `{id}` is fed by agent node `{feeder}`, which has typed \
-                             output; steps take text, so feed it from an agent without [output]"
-                        )));
-                    }
-                    let args = arg_names(tool.spec());
-                    if args != [feeder] {
-                        return Err(fail(format!(
-                            "step `{id}` takes ({}) but is fed by ({feeder}); name its arguments after the nodes that feed it",
-                            args.join(", ")
-                        )));
-                    }
-                    if !takes_text(&tool.spec().schema["properties"][feeder]) {
-                        return Err(fail(format!(
-                            "step `{id}` argument `{feeder}` must accept a string; every graph node is fed text"
-                        )));
-                    }
-                    registry.register(Arc::new(StepTool::new(id, tool.clone())))?;
-                }
-            }
-        }
+        let mut reg = Reg {
+            owner: &owner,
+            registry: ToolRegistry::new(),
+            agent_io: SimpleIo::new(ToolRegistry::new()),
+            files: HashMap::new(),
+            keys: HashMap::new(),
+            evals: HashMap::new(),
+            route_ledger,
+        };
+        self.register(&mut reg, &order, &reads, topo.as_ref())?;
+        let Reg {
+            registry,
+            mut agent_io,
+            files,
+            ..
+        } = reg;
         agent_io.tools = registry;
         agent_io.events = self.events.clone().unwrap_or_else(|| Arc::new(Discard));
         agent_io.ledger = ledger;
         let agent_io: Arc<dyn AgentIo> = Arc::new(agent_io);
         let loader = PersonaLoader::new(vec![Arc::new(MemorySource::new("graph", files))]);
-        let io = SimpleGraphIo::new(agent_io, loader);
-        GraphRun::new(
-            workflow.clone(),
+        let io = KitIo::new(SimpleGraphIo::new(agent_io, loader), flows, opened.clone());
+        start(
+            &workflow,
+            flow.as_ref(),
             input_state("build check"),
             self.limits.clone(),
             &io,
         )
         .await?;
-        let last = order.last().expect("chain has a node").clone();
+        let durable = opened.is_some();
+        let store = opened.unwrap_or_else(|| Arc::new(InMemCheckpoints::with_history()));
         Ok(BuiltGraph {
             inner: Arc::new(Inner {
                 owner,
                 workflow,
+                flow,
                 io,
                 limits: self.limits,
                 store,
-                last,
+                durable,
+                lasts,
                 laws,
+                tasks: pattern.is_some_and(|p| p.tasks),
                 trace: traced,
+                busy: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+                queue,
+                lease_ms: self.lease_ms,
             }),
         })
     }
 
-    /// Builds the graph and runs it once on `input`.
-    /// Returns the last node's output.
-    /// Fails like `build`, then like `BuiltGraph::run`.
+    /// Builds the graph and runs it once on `input`, returning the last
+    /// node's output.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as [`BuiltGraph::run`].
     pub async fn run(self, input: impl Into<String>) -> Result<Value, KitError> {
         self.build().await?.run(input).await
     }
 
-    /// Builds the graph and runs it once on `input`.
-    /// Returns the full report.
-    /// Fails like `build`, then like `BuiltGraph::run_with`.
+    /// Builds the graph and runs it once on `input`, returning the full
+    /// report.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`build`](Self::build) does, then as
+    /// [`BuiltGraph::run_with`].
     pub async fn run_with(self, input: impl Into<String>) -> Result<GraphReport, KitError> {
         self.build().await?.run_with(input).await
     }
 
-    fn node(&self, id: &str) -> &Node {
+    pub(crate) fn node(&self, id: &str) -> &Node {
         let found = self.nodes.iter().find(|(n, _)| n == id);
         &found.expect("chain ids come from the nodes").1
     }
 
-    fn chain(&self) -> Result<Vec<String>, String> {
+    pub(crate) fn ids(&self) -> Result<Vec<&str>, String> {
         if self.nodes.is_empty() {
             return Err("needs at least one node".into());
         }
@@ -397,6 +416,11 @@ impl Graph {
             }
             ids.push(id);
         }
+        Ok(ids)
+    }
+
+    fn chain(&self) -> Result<Vec<String>, String> {
+        let ids = self.ids()?;
         if self.edges.is_empty() {
             return Ok(ids.iter().map(|s| s.to_string()).collect());
         }
@@ -441,7 +465,7 @@ impl Graph {
         Ok(order)
     }
 
-    fn persona_names(&self, order: &[String]) -> Result<(Names, Outputs), KitError> {
+    pub(crate) fn persona_names(&self, order: &[String]) -> Result<(Names, Outputs), KitError> {
         let mut names = HashMap::with_capacity(order.len());
         let mut outputs = HashMap::new();
         for id in order {
@@ -482,6 +506,7 @@ impl Graph {
                     node.insert("kind".into(), Toml::String("tool".into()));
                     node.insert("tool".into(), Toml::String(step_name(id)));
                 }
+                Node::Sub(_) => unreachable!("a graph with a subgraph builds a flow"),
             }
             let reads = vec![Toml::String(feeder(order, i).to_string())];
             node.insert("reads".into(), Toml::Array(reads));
@@ -500,16 +525,7 @@ impl Graph {
             edge.insert("to".into(), Toml::String(to.to_string()));
             edges.push(Toml::Table(edge));
         }
-        let mut table = toml::Table::new();
-        table.insert("name".into(), Toml::String(self.name.clone()));
-        table.insert("start".into(), Toml::String(order[0].clone()));
-        if let Some(steps) = self.max_steps {
-            table.insert("max_steps".into(), Toml::Integer(i64::from(steps)));
-        }
-        table.insert("max_retries".into(), Toml::Integer(i64::from(self.retries)));
-        table.insert("state".into(), Toml::Table(state));
-        table.insert("nodes".into(), Toml::Array(nodes));
-        table.insert("edges".into(), Toml::Array(edges));
+        let table = self.file_table(&order[0], state, nodes, edges);
         let text = toml::to_string(&table).map_err(|e| {
             KitError::config(
                 &format!("graph:{}", self.name),
@@ -517,6 +533,418 @@ impl Graph {
             )
         })?;
         Ok(Workflow::parse(&format!("graph:{}", self.name), &text)?)
+    }
+}
+
+impl Graph {
+    /// Builds the top-level TOML table of the graph file: name, `start`,
+    /// step and retry caps, and the given state, nodes and edges.
+    /// Shared by the chain workflow and the flow. Returns the table.
+    pub(crate) fn file_table(
+        &self,
+        start: &str,
+        state: toml::Table,
+        nodes: Vec<Toml>,
+        edges: Vec<Toml>,
+    ) -> toml::Table {
+        let mut table = toml::Table::new();
+        table.insert("name".into(), Toml::String(self.name.clone()));
+        table.insert("start".into(), Toml::String(start.to_string()));
+        if let Some(steps) = self.max_steps {
+            table.insert("max_steps".into(), Toml::Integer(i64::from(steps)));
+        }
+        table.insert("max_retries".into(), Toml::Integer(i64::from(self.retries)));
+        table.insert("state".into(), Toml::Table(state));
+        table.insert("nodes".into(), Toml::Array(nodes));
+        table.insert("edges".into(), Toml::Array(edges));
+        table
+    }
+}
+
+/// Starts a run of `flow` when the graph has parts, else of `workflow`
+/// exactly as 0.2 did, so a chain run keeps its checkpoint format.
+/// Returns the new run or the setup error.
+async fn start(
+    workflow: &Workflow,
+    flow: Option<&Flow>,
+    input: Map<String, Value>,
+    limits: Limits,
+    io: &dyn GraphIo,
+) -> Result<GraphRun, troupekit_graph::GraphError> {
+    match flow {
+        Some(flow) => GraphRun::start(flow.clone(), input, limits, io).await,
+        None => GraphRun::new(workflow.clone(), input, limits, io).await,
+    }
+}
+
+/// What `register` fills while it walks a graph and its subgraphs: the
+/// shared tool registry and agent io, persona files, agent keys by name
+/// and evals by name, all checked for clashes. Built once per `build`.
+struct Reg<'a> {
+    owner: &'a str,
+    registry: ToolRegistry,
+    agent_io: SimpleIo,
+    files: HashMap<String, String>,
+    keys: HashMap<String, (String, &'a Agent)>,
+    evals: HashMap<String, EvalFn>,
+    route_ledger: Arc<dyn UsageLedger>,
+}
+
+impl Graph {
+    /// Registers every node of this graph in `reg` in `order`: agents with
+    /// their tools, evals and persona files, steps under this graph's tool
+    /// prefix checked against what feeds them (`reads`), map items steps
+    /// and each subgraph's nodes in turn. Returns the first clash found.
+    fn register<'a>(
+        &'a self,
+        reg: &mut Reg<'a>,
+        order: &[String],
+        reads: &BTreeMap<String, Vec<String>>,
+        topo: Option<&Topology>,
+    ) -> Result<(), KitError> {
+        let owner = reg.owner;
+        let fail = |m: String| KitError::config(owner, m);
+        let (names, outputs) = self.persona_names(order)?;
+        let lists: Vec<String> = topo.map(lists_of).unwrap_or_default();
+        let body_of: HashMap<&str, &str> = topo
+            .iter()
+            .flat_map(|t| t.maps.iter().map(|(m, b)| (b.body.as_str(), m.as_str())))
+            .collect();
+        if let Some(topo) = topo {
+            for (map, m) in &topo.maps {
+                let name = format!("{}{}", self.tool_prefix(), crate::flow::items_tool(map));
+                reg.registry
+                    .register(Arc::new(ItemsTool::new(name, map, &m.feeder)))?;
+            }
+        }
+        for id in order {
+            let feeds = &reads[id];
+            let lists: &[String] = if body_of.contains_key(id.as_str()) {
+                &[]
+            } else {
+                &lists
+            };
+            match self.node(id) {
+                Node::Agent(agent) => {
+                    if let Some(what) = agent.graph_conflict() {
+                        return Err(fail(format!("agent node `{id}` sets its own {what}")));
+                    }
+                    let name = &names[id];
+                    let key = match reg.keys.get(name) {
+                        Some((key, first)) if first.same_model(agent) => key.clone(),
+                        Some(_) => {
+                            return Err(fail(format!("two different agents are named `{name}`")));
+                        }
+                        None => {
+                            let key = format!("agent-{}", reg.keys.len());
+                            reg.keys.insert(name.clone(), (key.clone(), agent));
+                            key
+                        }
+                    };
+                    let prepared = agent.prepare(Some(&key), &reg.route_ledger)?;
+                    if prepared.persona.name != *name {
+                        return Err(fail(format!(
+                            "agent node `{id}` persona name changed from `{name}` to `{}` during build",
+                            prepared.persona.name
+                        )));
+                    }
+                    let shown = format!("{}.toml", prepared.persona.name);
+                    if troupekit_agent::persona::trace_spec(&shown, &prepared.persona_text)
+                        .map_err(|e| fail(e.to_string()))?
+                        .is_some()
+                    {
+                        return Err(fail(format!(
+                            "agent node `{id}` turns on tracing in its persona; drop its trace keys and set tracing on the graph"
+                        )));
+                    }
+                    for tool in &prepared.tools {
+                        share(&mut reg.registry, tool.clone()).map_err(fail)?;
+                    }
+                    reg.agent_io.models.entry(key).or_insert(prepared.handle);
+                    for (eval, f) in prepared.eval_fns {
+                        match reg.evals.get(&eval) {
+                            Some(first) if Arc::ptr_eq(first, &f) => {}
+                            Some(_) => {
+                                return Err(fail(format!(
+                                    "eval `{eval}` has two different callbacks; pass one shared EvalFn"
+                                )));
+                            }
+                            None => {
+                                reg.agent_io.evals.register(&eval, f.clone())?;
+                                reg.evals.insert(eval, f);
+                            }
+                        }
+                    }
+                    let file = format!("{}.toml", prepared.persona.name);
+                    match reg.files.get(&file) {
+                        Some(text) if *text != prepared.persona_text => {
+                            return Err(fail(format!(
+                                "two different agents are named `{}`",
+                                prepared.persona.name
+                            )));
+                        }
+                        Some(_) => {}
+                        None => {
+                            reg.files.insert(file, prepared.persona_text);
+                        }
+                    }
+                }
+                Node::Step(tool) => {
+                    if let Some(feeder) = feeds.iter().find(|f| outputs.contains_key(f.as_str())) {
+                        return Err(fail(format!(
+                            "step `{id}` is fed by agent node `{feeder}`, which has typed \
+                             output; steps take text, so feed it from an agent without [output]"
+                        )));
+                    }
+                    let args = arg_names(tool.spec());
+                    let (mut got, mut want) = (args.clone(), feeds.clone());
+                    got.sort();
+                    want.sort();
+                    if got != want {
+                        return Err(fail(format!(
+                            "step `{id}` takes ({}) but is fed by ({}); name its arguments after the nodes that feed it",
+                            args.join(", "),
+                            feeds.join(", ")
+                        )));
+                    }
+                    let schema = |f: &str| &tool.spec().schema["properties"][f];
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| lists.contains(f) && !takes_list(schema(f)))
+                    {
+                        return Err(fail(format!(
+                            "step `{id}` argument `{feeder}` must accept a list; an append join passes a list"
+                        )));
+                    }
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| !lists.contains(f) && !takes_text(schema(f)))
+                    {
+                        return Err(fail(format!(
+                            "step `{id}` argument `{feeder}` must accept a string; every graph node is fed text"
+                        )));
+                    }
+                    let dropped = |f: &String| topo.is_some_and(|t| t.nullable.contains(f));
+                    if let Some(feeder) = feeds
+                        .iter()
+                        .find(|f| dropped(f) && !takes_type(schema(f), "null"))
+                    {
+                        return Err(fail(format!(
+                            "step `{id}` argument `{feeder}` must take an Option; an any-join may drop it, and an untracked node is null after resume"
+                        )));
+                    }
+                    let name = format!("{}{}", self.tool_prefix(), step_name(id));
+                    let step = match body_of.get(id.as_str()) {
+                        Some(map) => {
+                            StepTool::renamed(name, tool.clone(), map, &format!("{map}__item"))
+                        }
+                        None => StepTool::new(name, tool.clone()),
+                    };
+                    reg.registry.register(Arc::new(step))?;
+                }
+                Node::Sub(sub) => {
+                    let topo = sub
+                        .topo
+                        .as_ref()
+                        .expect("build embeds every subgraph first");
+                    if sub.feed != INPUT {
+                        let name = format!("{}{}", sub.graph.tool_prefix(), INPUT);
+                        reg.registry
+                            .register(Arc::new(InputTool::new(name, &sub.feed)))?;
+                    }
+                    sub.graph
+                        .register(reg, &topo.steps, &topo.reads, Some(topo))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the prefix of every tool this graph registers: empty for
+    /// the built graph, `<path>__` for a subgraph, so a child's steps never
+    /// clash with the parent's. Read only.
+    pub(crate) fn tool_prefix(&self) -> String {
+        if self.path.is_empty() {
+            String::new()
+        } else {
+            format!("{}__", self.path)
+        }
+    }
+
+    /// Names the first setting a subgraph would drop: its own storage,
+    /// limits, ledger, laws or tracing, which only the outer graph applies.
+    /// Returns `None` when the child sets none of them.
+    pub(crate) fn dropped(&self) -> Option<&'static str> {
+        if !self.storage.is_memory() {
+            Some("storage")
+        } else if self.limits != Limits::default() {
+            Some("limits")
+        } else if self.ledger.is_some() {
+            Some("ledger")
+        } else if !self.law_paths.is_empty() || !self.inline_laws.is_empty() {
+            Some("laws")
+        } else if self.trace.is_on() {
+            Some("tracing")
+        } else {
+            None
+        }
+    }
+
+    /// Returns how often a transient failure is retried per run.
+    /// Set by `retries`; 3 by default.
+    /// Read only.
+    pub(crate) fn retry_budget(&self) -> u32 {
+        self.retries
+    }
+
+    pub(crate) fn has_sub(&self) -> bool {
+        self.nodes.iter().any(|(_, n)| matches!(n, Node::Sub(_)))
+    }
+
+    /// Chains the nodes of a graph with no parts and no edges in the order
+    /// they were added, so a chain holding a subgraph builds as a flow.
+    /// Other graphs are left as they are.
+    pub(crate) fn link_chain(&mut self) {
+        if self.parts.is_empty() && self.edges.is_empty() {
+            let ids: Vec<String> = self.nodes.iter().map(|(id, _)| id.clone()).collect();
+            self.edges = ids
+                .windows(2)
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect();
+        }
+    }
+
+    /// Marks every agent of this graph and its subgraphs private when this
+    /// graph, a graph around it (`outer`) or its own subgraph says so.
+    /// Changes the agents' routes only.
+    fn apply_private(&mut self, outer: bool) {
+        let on = outer || self.private;
+        for (_, node) in &mut self.nodes {
+            match node {
+                Node::Agent(agent) if on => agent.route.private = true,
+                Node::Sub(sub) => sub.graph.apply_private(on),
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns every agent of this graph and its subgraphs, in node order.
+    /// Read only.
+    fn agents(&self) -> Vec<&Agent> {
+        let mut out = Vec::new();
+        for (_, node) in &self.nodes {
+            match node {
+                Node::Agent(agent) => out.push(agent.as_ref()),
+                Node::Sub(sub) => out.extend(sub.graph.agents()),
+                Node::Step(_) => {}
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "local")]
+    fn agents_mut(&mut self) -> Vec<&mut Agent> {
+        let mut out = Vec::new();
+        for (_, node) in &mut self.nodes {
+            match node {
+                Node::Agent(agent) => out.push(agent.as_mut()),
+                Node::Sub(sub) => out.extend(sub.graph.agents_mut()),
+                Node::Step(_) => {}
+            }
+        }
+        out
+    }
+}
+
+/// The graph io of a built graph: the simple io its nodes run on, the
+/// flows of its subgraphs by name, which the engine loads for subflow
+/// nodes, and the durable store delegated members checkpoint to, so a
+/// member resumes after a restart instead of paying again. Every other
+/// call goes to the simple io unchanged.
+#[derive(Clone)]
+pub(crate) struct KitIo {
+    pub(crate) base: Arc<SimpleGraphIo>,
+    flows: Arc<BTreeMap<String, Flow>>,
+    store: Option<Arc<dyn CheckpointStore>>,
+}
+
+impl KitIo {
+    /// Builds the io over `base`, the subflows `flows` and the durable
+    /// `store`, `None` when the graph or team keeps no durable runs.
+    /// Output: the io.
+    pub(crate) fn new(
+        base: SimpleGraphIo,
+        flows: BTreeMap<String, Flow>,
+        store: Option<Arc<dyn CheckpointStore>>,
+    ) -> KitIo {
+        KitIo {
+            base: Arc::new(base),
+            flows: Arc::new(flows),
+            store,
+        }
+    }
+
+    /// Returns this io with its members' store behind `keeper`, the lease
+    /// of the run they step under, so a member never saves after that run
+    /// was lost. Output: the io for one held run.
+    pub(crate) fn kept(&self, keeper: Option<LeaseKeeper>) -> KitIo {
+        let store = self.store.clone().map(|store| kept_store(store, keeper));
+        KitIo {
+            store,
+            ..self.clone()
+        }
+    }
+}
+
+/// Saves `run`'s checkpoint to `store`, then drops the branch writes
+/// below the lowest step the saved run still reads, and the writes of the
+/// child runs it settles. Input: a run between steps. Output: the error.
+pub(crate) async fn keep_run(store: &dyn CheckpointStore, run: &GraphRun) -> Result<(), KitError> {
+    store.save(run.checkpoint()).await?;
+    let _dropped = store
+        .drop_branch_writes(run.run_id(), run.kept_writes_from())
+        .await?;
+    for (child, below) in run.child_writes() {
+        let _dropped = store.drop_branch_writes(child, below).await?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl GraphIo for KitIo {
+    fn agent(&self) -> &dyn AgentIo {
+        self.base.agent()
+    }
+
+    async fn persona(&self, name: &str) -> Result<Persona, AgentError> {
+        self.base.persona(name).await
+    }
+
+    fn conditions(&self) -> &Conditions {
+        self.base.conditions()
+    }
+
+    fn agent_arc(&self) -> Option<Arc<dyn AgentIo>> {
+        self.base.agent_arc()
+    }
+
+    fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
+        self.store.clone().or_else(|| self.base.checkpoints())
+    }
+
+    fn allow_model(&self, node: &str, persona: &Persona, selector: &str) -> Result<(), String> {
+        self.base.allow_model(node, persona, selector)
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        match self.flows.get(name) {
+            Some(flow) => Ok(flow.clone()),
+            None => self.base.flow(name).await,
+        }
+    }
+
+    async fn persona_trace(&self, name: &str) -> Option<TraceSpec> {
+        self.base.persona_trace(name).await
     }
 }
 
@@ -594,8 +1022,8 @@ impl GraphReport {
 }
 
 /// A graph that passed every `build` check, ready to run many times.
-/// Cheap to clone and safe to share across tasks; in-memory checkpoints
-/// are dropped after each run.
+/// Cheap to clone and safe to share across tasks; with memory storage
+/// every run's checkpoints stay until the last clone is dropped.
 #[derive(Clone)]
 pub struct BuiltGraph {
     inner: Arc<Inner>,
@@ -604,15 +1032,70 @@ pub struct BuiltGraph {
 struct Inner {
     owner: String,
     workflow: Workflow,
-    io: SimpleGraphIo,
+    flow: Option<Flow>,
+    io: KitIo,
     limits: Limits,
-    store: Option<Arc<dyn CheckpointStore>>,
-    last: String,
+    store: Arc<dyn CheckpointStore>,
+    durable: bool,
+    lasts: Vec<String>,
     laws: Laws,
+    tasks: bool,
     trace: Option<crate::trace::Traced>,
+    busy: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
+    queue: Option<Arc<dyn JobQueue>>,
+    lease_ms: i64,
+}
+
+/// Holds run `run_id` as stepped or edited by one call of this graph in
+/// this process; dropping it lets the next call take the run.
+pub(crate) struct Busy {
+    inner: Arc<Inner>,
+    run_id: RunId,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
+        let held = busy.remove(&self.run_id);
+        assert!(held, "a busy run is in the set until its guard drops");
+    }
 }
 
 impl BuiltGraph {
+    /// Takes run `run_id` for one step loop or edit in this process, so an
+    /// edit never saves over a step in flight and drops its kept branch
+    /// writes. Output: the guard, or `Config` while another call holds it.
+    pub(crate) fn busy(&self, run_id: RunId) -> Result<Busy, KitError> {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|p| p.into_inner());
+        if !busy.insert(run_id) {
+            return Err(self.in_flight(run_id));
+        }
+        Ok(Busy {
+            inner: self.inner.clone(),
+            run_id,
+        })
+    }
+
+    /// Takes run `run_id` for one edit: the process-wide claim the step
+    /// loops hold, so no build of any graph in this process steps it
+    /// meanwhile, then this graph's busy set. Output: the guards, which
+    /// drop busy first, or `Config` while any caller steps or edits it.
+    pub(crate) fn hold_for_edit(&self, run_id: RunId) -> Result<(Busy, Claim), KitError> {
+        let Some(claim) = Claim::try_take(run_id) else {
+            return Err(self.in_flight(run_id));
+        };
+        let busy = self.busy(run_id)?;
+        Ok((busy, claim))
+    }
+
+    /// The error for run `run_id` taken by another call in this process.
+    fn in_flight(&self, run_id: RunId) -> KitError {
+        KitError::config(
+            &self.inner.owner,
+            format!("run {run_id} is in flight in this process; wait for it or cancel it first"),
+        )
+    }
+
     /// Returns the trace file this graph writes, one root span per run.
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
@@ -641,15 +1124,29 @@ impl BuiltGraph {
     }
 
     /// Runs the graph once on `input` and returns the last node's output.
-    /// Fails with `Failed` or `Paused` when the run ends without one.
-    /// Transient failures are retried by the graph engine.
+    ///
+    /// Transient failures are retried by the graph engine. Dropping the
+    /// future stops the run after the node in flight.
+    ///
+    /// # Errors
+    ///
+    /// - [`KitError::Graph`] when the run cannot start.
+    /// - [`KitError::Failed`] or [`KitError::HostFailed`] when the run
+    ///   failed or did not finish within its step cap, and
+    ///   [`KitError::Paused`] when it waits on something.
+    /// - [`KitError::InRun`] when a checkpoint save failed; it names the
+    ///   run so it can be resumed.
     pub async fn run(&self, input: impl Into<String>) -> Result<Value, KitError> {
         Ok(self.run_with(input).await?.output)
     }
 
     /// Runs the graph once on `input` and returns the full report.
-    /// Same failures as `run`.
-    /// The run id in the report works with `resume`.
+    ///
+    /// The run id in the report works with [`resume`](Self::resume).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run`](Self::run).
     pub async fn run_with(&self, input: impl Into<String>) -> Result<GraphReport, KitError> {
         let input = input.into();
         self.traced(None, self.run_untraced(input), GraphReport::run_id)
@@ -658,49 +1155,111 @@ impl BuiltGraph {
 
     async fn run_untraced(&self, input: String) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
-        let run = GraphRun::new(
-            inner.workflow.clone(),
+        let run = start(
+            &inner.workflow,
+            inner.flow.as_ref(),
             input_state(&input),
             inner.limits.clone(),
             &inner.io,
         )
         .await?;
-        let store: Arc<dyn CheckpointStore> = match &inner.store {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
-        };
+        let claim = Claim::wait(run.run_id()).await;
+        let busy = self.busy(run.run_id())?;
         let graph = self.clone();
-        detached(run.run_id(), move |stop| async move {
-            let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
+        detached(claim, move |stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run.run_id(), move |keeper| async move {
+                    let mut run = run;
+                    let io = graph.inner.io.kept(keeper.clone());
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
+                })
+                .await
         })
         .await
     }
 
-    /// Continues graph run `run_id` from its latest checkpoint and returns
-    /// the last node's output; a finished run returns it again. Needs
-    /// durable storage and a run this same workflow started. Limits become
-    /// the stricter of the run's and this graph's.
+    /// Continues graph run `run_id` from its latest checkpoint and its kept
+    /// branch writes, and returns the last node's output; a finished run
+    /// returns it again. Needs a run this graph's storage kept and this
+    /// same workflow started; memory storage keeps runs of this graph only.
+    /// Limits become the stricter of the run's and this graph's. Waits while
+    /// another call in this process steps the run.
     pub async fn resume(&self, run_id: RunId) -> Result<Value, KitError> {
         self.traced(Some(run_id), self.resume_untraced(run_id), |_| run_id)
             .await
     }
 
     async fn resume_untraced(&self, run_id: RunId) -> Result<Value, KitError> {
+        let claim = Claim::wait(run_id).await;
+        let busy = self.busy(run_id)?;
+        let graph = self.clone();
+        let report = detached(claim, move |stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    let mut run = graph.load(run_id).await?;
+                    let io = graph.inner.io.kept(keeper.clone());
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
+                })
+                .await
+        })
+        .await?;
+        Ok(report.output)
+    }
+
+    /// Answers human node `node` of paused run `run_id` with `value` (a
+    /// bool for an approval, a route label for a question), keeps it and
+    /// continues the run. Returns the output like `resume`; an answer that
+    /// does not fit returns the graph error. Needs a run `resume` can load.
+    pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
+        self.traced(
+            Some(run_id),
+            self.answer_untraced(run_id, node, value),
+            |_| run_id,
+        )
+        .await
+    }
+
+    async fn answer_untraced(
+        &self,
+        run_id: RunId,
+        node: &str,
+        value: Value,
+    ) -> Result<Value, KitError> {
+        let claim = Claim::wait(run_id).await;
+        let busy = self.busy(run_id)?;
+        let node = node.to_string();
+        let graph = self.clone();
+        let report = detached(claim, move |stop| async move {
+            let lessor = graph.clone();
+            lessor
+                .with_lease(run_id, move |keeper| async move {
+                    let mut run = graph.load(run_id).await?;
+                    run.resume(&node, value)?;
+                    graph.keep_held(&run, keeper.as_ref()).await?;
+                    let io = graph.inner.io.kept(keeper.clone());
+                    graph.finish(&io, &mut run, &stop, busy, keeper).await
+                })
+                .await
+        })
+        .await?;
+        Ok(report.output)
+    }
+
+    /// Loads run `run_id` from this graph's store with `GraphRun::restore`,
+    /// so its kept branch writes apply on the next step, and tightens its
+    /// limits to the stricter of the run's and this graph's. Returns
+    /// `Config` for an unknown run or one another workflow started.
+    pub(crate) async fn load(&self, run_id: RunId) -> Result<GraphRun, KitError> {
         let inner = &self.inner;
-        let Some(store) = &inner.store else {
-            return Err(KitError::config(
-                &inner.owner,
-                "resume needs Storage::sqlite(..) or Storage::custom(..) checkpoints",
-            ));
-        };
-        let Some(checkpoint) = store.latest(run_id).await? else {
+        if inner.store.latest(run_id).await?.is_none() {
             return Err(KitError::config(
                 &inner.owner,
                 format!("no checkpoint for run {run_id}"),
             ));
-        };
-        let mut run = GraphRun::from_checkpoint(&checkpoint)?;
+        }
+        let mut run = GraphRun::restore(inner.store.as_ref(), run_id).await?;
         if run.workflow() != &inner.workflow {
             return Err(KitError::config(
                 &inner.owner,
@@ -710,42 +1269,128 @@ impl BuiltGraph {
             ));
         }
         run.tighten(&inner.limits);
-        let graph = self.clone();
-        let store = store.clone();
-        let report = detached(run_id, move |stop| async move {
-            let mut run = run;
-            graph.finish(&graph.inner.io, &mut run, store.as_ref(), &stop).await
-        })
-        .await?;
-        Ok(report.output)
+        assert_eq!(run.run_id(), run_id);
+        Ok(run)
     }
 
-    /// Returns the validated workflow this graph runs.
-    /// Built from the builder by `Workflow::parse`.
+    /// Returns the checkpoint store this graph keeps its runs in, and the
+    /// owner name its `Config` errors carry. Used by the time-travel calls.
+    /// Read only.
+    pub(crate) fn kept_in(&self) -> (&dyn CheckpointStore, &str) {
+        (self.inner.store.as_ref(), &self.inner.owner)
+    }
+
+    /// Saves `run`'s checkpoint, then drops the branch writes below the
+    /// lowest step the saved run still reads, so a step bump never loses
+    /// a kept branch result, and the writes of its child runs the saved
+    /// state settles. Returns the store error.
+    pub(crate) async fn keep(&self, run: &GraphRun) -> Result<(), KitError> {
+        keep_run(self.inner.store.as_ref(), run).await
+    }
+
+    /// Keeps `run` as `keep` does once `keeper`, its job lease if any, is
+    /// renewed, so a step is never saved after the lease was lost. Output:
+    /// the store error, or `Conflict` for a lost lease.
+    pub(crate) async fn keep_held(
+        &self,
+        run: &GraphRun,
+        keeper: Option<&LeaseKeeper>,
+    ) -> Result<(), KitError> {
+        if let Some(keeper) = keeper {
+            keeper.check().await?;
+        }
+        self.keep(run).await
+    }
+
+    /// Leases run `run_id`'s job when this graph's storage has a job queue.
+    /// Output: the lease, `None` without a queue, or `Config` while another
+    /// process or host worker holds it or for a queue that cannot renew.
+    pub(crate) async fn hold(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
+        let inner = &self.inner;
+        let io = inner.io.base.agent.clone();
+        lease(
+            &inner.owner,
+            inner.queue.as_ref(),
+            run_id,
+            inner.lease_ms,
+            io,
+        )
+        .await
+    }
+
+    /// Leases run `run_id` as `hold` does and runs `work`, given the
+    /// lease's keeper, under `leased`. Called inside `detached`, so the
+    /// lease is taken and ended on the detached task even after the caller
+    /// drops. Output: `work`'s result, or the lease error.
+    pub(crate) async fn with_lease<T, F>(
+        &self,
+        run_id: RunId,
+        work: impl FnOnce(Option<LeaseKeeper>) -> F,
+    ) -> Result<T, KitError>
+    where
+        F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let held = self.hold(run_id).await?;
+        let keeper = held.as_ref().map(Held::keeper);
+        leased(run_id, held, work(keeper)).await
+    }
+
+    /// Leases run `run_id`'s job as `hold` does. Output: `Some` lease, or
+    /// `Some(None)` without a queue, or `None` while another holder's lease
+    /// is live.
+    pub(crate) async fn try_hold(&self, run_id: RunId) -> Result<Option<Option<Held>>, KitError> {
+        let inner = &self.inner;
+        let io = inner.io.base.agent.clone();
+        try_lease(
+            &inner.owner,
+            inner.queue.as_ref(),
+            run_id,
+            inner.lease_ms,
+            io,
+        )
+        .await
+    }
+
+    /// Returns the validated workflow this graph runs: for a chain, built
+    /// by `Workflow::parse`; with parts, the outline of its flow.
     /// Read only.
     pub fn workflow(&self) -> &Workflow {
         &self.inner.workflow
     }
 
-    /// Returns the laws checked at `build`.
-    /// 0.2 stores them; runs do not prove them yet.
-    /// Read only.
+    /// Returns the laws checked at [`Graph::build`].
+    /// Runs do not prove them yet.
     pub fn laws(&self) -> &Laws {
         &self.inner.laws
     }
 
-    async fn finish(
+    /// Steps `run` until it ends, saving after each step, under `busy`:
+    /// the guard its caller took before loading or starting the run, so no
+    /// edit saves a step between that load and these steps, and `keeper`,
+    /// its job lease, checked before each save. Output: the report, or the
+    /// run's pause, failure, cancel or lost-lease error.
+    pub(crate) async fn finish(
         &self,
         io: &dyn GraphIo,
         run: &mut GraphRun,
-        store: &dyn CheckpointStore,
         cancel: &Cancel,
+        busy: Busy,
+        keeper: Option<LeaseKeeper>,
     ) -> Result<GraphReport, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
-        let in_run = |e: troupekit_core::error::CoreError| KitError::in_run(run_id, e.into());
-        if store.latest(run_id).await.map_err(in_run)?.is_none() {
-            store.save(run.checkpoint()).await.map_err(in_run)?;
+        let in_run = |e: KitError| KitError::in_run(run_id, e);
+        let keeper = keeper.as_ref();
+        assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
+        if inner
+            .store
+            .latest(run_id)
+            .await
+            .map_err(|e| in_run(e.into()))?
+            .is_none()
+        {
+            self.keep_held(run, keeper).await.map_err(in_run)?;
         }
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
@@ -754,17 +1399,33 @@ impl BuiltGraph {
                 return Err(KitError::Cancelled { run_id });
             }
             let before = run.steps();
-            let outcome = run.step(io).await;
-            if run.steps() != before {
-                store.save(run.checkpoint()).await.map_err(in_run)?;
-            }
+            let stepped = match run.step_durable(io, inner.store.as_ref()).await {
+                Ok(outcome) if run.steps() == before => Ok(outcome),
+                Ok(outcome) => self.keep_held(run, keeper).await.map(|()| outcome),
+                Err(e) => Err(e.into()),
+            };
+            let outcome = match stepped {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let owed = run.owed_entries();
+                    let e = settle_if_lost(run_id, io.agent().ledger(), owed, e).await;
+                    return Err(in_run(e));
+                }
+            };
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
+            }
+            let clock = io.agent().clock();
+            if let Some(at_ms) = owed_retry_at(run, &outcome, inner.workflow.max_retries, clock)? {
+                if wait_until(clock, at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                    return Err(KitError::Cancelled { run_id });
+                }
+                continue;
             }
             match outcome {
                 GraphOutcome::Continue => {}
                 GraphOutcome::RetryAt { at_ms, .. } => {
-                    if wait_until(io.agent().clock(), at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
+                    if wait_until(clock, at_ms, RETRY_WAIT_CHUNK_MS, cancel).await {
                         return Err(KitError::Cancelled { run_id });
                     }
                 }
@@ -772,16 +1433,30 @@ impl BuiltGraph {
                     return Err(KitError::Paused {
                         run_id: run.run_id(),
                         reason,
-                    })
+                    });
                 }
                 GraphOutcome::Failed(reason) => {
-                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()))
+                    return Err(KitError::failed(run.run_id(), reason, run.host_failed()));
                 }
                 GraphOutcome::Done(state) => {
-                    let output = state
-                        .get(&inner.last)
-                        .cloned()
-                        .expect("a finished chain run wrote its last node");
+                    if inner.tasks && state.get("done") != Some(&Value::Bool(true)) {
+                        return Err(KitError::Failed {
+                            run_id: run.run_id(),
+                            reason: "the tasks leader was not done after its last pass".into(),
+                        });
+                    }
+                    let found = inner.lasts.iter().find_map(|l| state.get(l));
+                    let Some(output) = found.cloned() else {
+                        assert!(
+                            inner.flow.is_some(),
+                            "a finished chain run wrote its last node"
+                        );
+                        return Err(KitError::Failed {
+                            run_id: run.run_id(),
+                            reason: "the run ended before its last node: an approval was declined"
+                                .into(),
+                        });
+                    };
                     return Ok(GraphReport {
                         output,
                         state,
@@ -793,10 +1468,7 @@ impl BuiltGraph {
                 }
             }
         }
-        Err(KitError::Failed {
-            run_id: run.run_id(),
-            reason: format!("did not finish within {cap} steps"),
-        })
+        Err(cap_failed(run, cap))
     }
 }
 
@@ -806,7 +1478,7 @@ impl fmt::Debug for BuiltGraph {
         f.debug_struct("BuiltGraph")
             .field("name", &inner.workflow.name)
             .field("nodes", &inner.workflow.nodes.len())
-            .field("durable", &inner.store.is_some())
+            .field("durable", &inner.durable)
             .field("laws", &inner.laws)
             .finish_non_exhaustive()
     }
@@ -815,15 +1487,40 @@ impl fmt::Debug for BuiltGraph {
 struct StepTool {
     spec: ToolSpec,
     inner: Arc<dyn Tool>,
+    rename: Option<(String, String)>,
 }
 
 impl StepTool {
-    fn new(id: &str, inner: Arc<dyn Tool>) -> Self {
+    fn new(name: String, inner: Arc<dyn Tool>) -> Self {
         let spec = ToolSpec {
-            name: step_name(id),
+            name,
             ..inner.spec().clone()
         };
-        StepTool { spec, inner }
+        StepTool {
+            spec,
+            inner,
+            rename: None,
+        }
+    }
+
+    /// Wraps a step as map body tool `name`: the engine passes the item as
+    /// argument `outer`, the step names it `inner` (the map id), so the
+    /// schema shows `outer` and each call renames it back. Returns the tool.
+    fn renamed(name: String, inner: Arc<dyn Tool>, arg: &str, outer: &str) -> Self {
+        let mut step = StepTool::new(name, inner);
+        let schema = &mut step.spec.schema;
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+            && let Some(p) = props.remove(arg)
+        {
+            props.insert(outer.to_string(), p);
+        }
+        if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+            for r in required.iter_mut().filter(|r| r.as_str() == Some(arg)) {
+                *r = Value::String(outer.to_string());
+            }
+        }
+        step.rename = Some((outer.to_string(), arg.to_string()));
+        step
     }
 }
 
@@ -833,13 +1530,78 @@ impl Tool for StepTool {
         &self.spec
     }
 
-    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let out = self.inner.call(args, ctx).await?;
+    async fn call(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if let (Some((outer, inner)), Some(map)) = (&self.rename, args.as_object_mut())
+            && let Some(v) = map.remove(outer)
+        {
+            map.insert(inner.clone(), v);
+        }
+        let mut out = self.inner.call(args, ctx).await?;
         if out.is_error {
             return Ok(out);
         }
-        Ok(ToolOutput::text(Value::String(out.content).to_string()))
+        out.content = Value::String(std::mem::take(&mut out.content)).to_string();
+        Ok(out)
     }
+
+    fn needs_held_room(&self) -> bool {
+        self.inner.needs_held_room()
+    }
+}
+
+/// The error of `run` stopped after `cap` steps without finishing:
+/// `Failed` naming the cap and, while the run owes, the debt text that
+/// `Retries` carries. The cap is above what an owing run can reach while
+/// every retry moves its step, so the debt is named if that ever changes.
+/// Output: the error.
+pub(crate) fn cap_failed(run: &GraphRun, cap: u64) -> KitError {
+    let mut reason = format!("did not finish within {cap} steps");
+    if run.owes() {
+        reason.push_str("; usage ledger: ");
+        reason.push_str(&run.debt_text(run.owed_tries()));
+    }
+    assert!(
+        !run.owes() || reason.contains("micro-USD"),
+        "an owing cap error names its debt"
+    );
+    KitError::Failed {
+        run_id: run.run_id(),
+        reason,
+    }
+}
+
+/// Returns when to step `run` again because `outcome` ended it while it
+/// still owes a cost the ledger refused: the next step records it first.
+/// `None` when the run goes on or owes nothing, so no call reports an
+/// ended run while its cost is outside the ledger. Fails with `Retries`
+/// once the run has owed for more than `max_retries` steps in a row,
+/// naming the run and each key and amount it owes; the checkpoint keeps
+/// the debt for a later resume.
+pub(crate) fn owed_retry_at(
+    run: &GraphRun,
+    outcome: &GraphOutcome,
+    max_retries: u32,
+    clock: &dyn Clock,
+) -> Result<Option<i64>, KitError> {
+    let ended = !matches!(
+        outcome,
+        GraphOutcome::Continue | GraphOutcome::RetryAt { .. }
+    );
+    if !ended || !run.owes() {
+        return Ok(None);
+    }
+    let tries = run.owed_tries();
+    assert!(tries > 0, "an ended run that owes counted its ending step");
+    if tries > max_retries {
+        return Err(KitError::Retries {
+            run_id: run.run_id(),
+            attempts: tries,
+            last_error: format!("usage ledger: {}", run.debt_text(tries)),
+        });
+    }
+    let wait = crate::built::retry_delay(tries - 1, None);
+    let wait_ms = i64::try_from(wait.as_millis()).expect("a retry wait is capped");
+    Ok(Some(clock.now_ms().saturating_add(wait_ms)))
 }
 
 async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cancel) -> bool {
@@ -859,16 +1621,12 @@ async fn wait_until(clock: &dyn Clock, at_ms: i64, chunk_ms: i64, cancel: &Cance
     false
 }
 
-fn step_name(id: &str) -> String {
+pub(crate) fn step_name(id: &str) -> String {
     format!("step__{id}")
 }
 
 fn feeder(order: &[String], i: usize) -> &str {
-    if i == 0 {
-        INPUT
-    } else {
-        &order[i - 1]
-    }
+    if i == 0 { INPUT } else { &order[i - 1] }
 }
 
 fn input_state(text: &str) -> Map<String, Value> {
@@ -877,8 +1635,8 @@ fn input_state(text: &str) -> Map<String, Value> {
     state
 }
 
-type Names = HashMap<String, String>;
-type Outputs = HashMap<String, String>;
+pub(crate) type Names = HashMap<String, String>;
+pub(crate) type Outputs = HashMap<String, String>;
 
 /// Writes a persona `[output]` table as one workflow state type, the
 /// object form `{field: type, ..}`. Returns `None` when a field type is
@@ -892,12 +1650,20 @@ fn object_type(output: &toml::Table) -> Option<String> {
     Some(format!("{{{}}}", fields.join(", ")))
 }
 
+fn takes_list(schema: &Value) -> bool {
+    takes_type(schema, "array")
+}
+
 fn takes_text(schema: &Value) -> bool {
+    takes_type(schema, "string")
+}
+
+fn takes_type(schema: &Value, want: &str) -> bool {
     match schema {
         Value::Bool(any) => *any,
         Value::Object(map) => match map.get("type") {
-            Some(Value::String(t)) => t == "string",
-            Some(Value::Array(types)) => types.iter().any(|t| t == "string"),
+            Some(Value::String(t)) => t == want,
+            Some(Value::Array(types)) => types.iter().any(|t| t == want),
             Some(_) => false,
             None => !["$ref", "anyOf", "oneOf", "allOf", "enum", "const", "not"]
                 .iter()

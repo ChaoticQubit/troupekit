@@ -1,8 +1,9 @@
-use crate::agent::{parse_run_id, refuse_law, AgentBuilder};
+use crate::agent::{AgentBuilder, parse_run_id, refuse_law};
 use crate::error::{ErrorCode, FfiError};
-use crate::host::{guarded, host_tool, trace_categories, trace_sink, HostTool, TraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::host::{HostTool, TraceListener, guarded, host_tool, trace_categories, trace_sink};
+use crate::records::{FfiQuestionRoute, FfiReducer, GraphResult, Progress};
 use crate::runtime::{check_input, spawn};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -24,9 +25,8 @@ enum State {
 }
 
 impl GraphBuilder {
-    /// Starts a builder for a graph named `name`.
-    /// Input: the name, shown in events and errors.
-    /// Output: a new builder.
+    /// Starts a builder for a graph named `name`, shown in events and
+    /// errors.
     pub fn new(name: String) -> Arc<Self> {
         let state = match check_input("name", &name) {
             Ok(()) => State::Open(Box::new(Graph::new(name))),
@@ -39,7 +39,7 @@ impl GraphBuilder {
 
     /// Reports whether the builder still takes nodes, so host code runs
     /// only for a builder that is neither built nor broken. The lock is
-    /// released before the caller runs host code. Output: the flag.
+    /// released before the caller runs host code.
     fn is_open(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(*state, State::Open(_))
@@ -63,7 +63,7 @@ impl GraphBuilder {
 
     /// Adds node `id` that runs `agent` on the text its feeder wrote.
     /// The agent builder's settings are taken now, so it cannot be built
-    /// on its own afterwards. Output: the same builder, for chaining.
+    /// on its own afterwards.
     pub fn agent(self: &Arc<Self>, id: String, agent: Arc<AgentBuilder>) -> Arc<Self> {
         let taken = agent.take();
         self.update(|graph| {
@@ -74,7 +74,6 @@ impl GraphBuilder {
 
     /// Adds node `id` that calls host tool `tool`; its argument names
     /// must be the ids of the nodes that feed it (`input` for the first).
-    /// Output: the same builder, for chaining.
     pub fn step(self: &Arc<Self>, id: String, tool: Arc<dyn HostTool>) -> Arc<Self> {
         if !self.is_open() {
             return self.clone();
@@ -86,9 +85,82 @@ impl GraphBuilder {
         })
     }
 
+    /// Fans node `from` out into the parallel branches `to`, which run in
+    /// the same step; each branch is a chain of nodes that ends at one
+    /// `join`. Output: the same builder, for chaining.
+    pub fn parallel(self: &Arc<Self>, from: String, to: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &from)?;
+            check_ids(&to)?;
+            Ok(graph.parallel(from, to))
+        })
+    }
+
+    /// Adds join `id`, which waits for every branch in `from` and then
+    /// continues on its one edge; the next node reads each branch's
+    /// output by node id. Output: the same builder, for chaining.
+    pub fn join(self: &Arc<Self>, id: String, from: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_ids(&from)?;
+            Ok(graph.join(id, from))
+        })
+    }
+
+    /// Adds any-join `id`: the first branch in `from` to arrive goes on
+    /// and the others are dropped. Output: the same builder, for chaining.
+    pub fn join_any(self: &Arc<Self>, id: String, from: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_ids(&from)?;
+            Ok(graph.join_any(id, from))
+        })
+    }
+
+    /// Adds approval node `id`: the run pauses with `prompt` and fails
+    /// with `Paused` and its run id; `GraphHandle.answer` with `true`
+    /// continues on its one edge, `false` ends the run as declined. The
+    /// node after it reads what fed the approval. Output: the same builder.
+    pub fn approval(self: &Arc<Self>, id: String, prompt: String) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_input("prompt", &prompt)?;
+            Ok(graph.approval(id, prompt))
+        })
+    }
+
+    /// Adds question node `id`: the run pauses with `prompt`, and
+    /// `GraphHandle.answer` with a route's label continues at its target.
+    /// A question has no edge; each target reads what fed the question.
+    /// Output: the same builder, for chaining.
+    pub fn question(
+        self: &Arc<Self>,
+        id: String,
+        prompt: String,
+        routes: Vec<FfiQuestionRoute>,
+    ) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_input("prompt", &prompt)?;
+            for route in &routes {
+                check_input("route label", &route.label)?;
+                check_input("node id", &route.target)?;
+            }
+            Ok(graph.question(id, prompt, routes.into_iter().map(|r| (r.label, r.target))))
+        })
+    }
+
+    /// Sets how join `join` combines what its branches wrote.
+    /// Output: the same builder, for chaining.
+    pub fn reducer(self: &Arc<Self>, join: String, reducer: FfiReducer) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &join)?;
+            Ok(graph.reducer(join, reducer.into()))
+        })
+    }
+
     /// Connects node `from` to node `to`. Without edges the nodes run in
     /// the order they were added.
-    /// Output: the same builder, for chaining.
     pub fn edge(self: &Arc<Self>, from: String, to: String) -> Arc<Self> {
         self.update(|graph| {
             check_input("edge from", &from)?;
@@ -99,7 +171,6 @@ impl GraphBuilder {
 
     /// Keeps graph checkpoints in the SQLite file at `path`, so runs
     /// survive a restart. Needed by `start` and `resume_for`.
-    /// Output: the same builder, for chaining.
     pub fn sqlite(self: &Arc<Self>, path: String) -> Arc<Self> {
         self.update(|graph| {
             check_input("sqlite", &path)?;
@@ -107,16 +178,39 @@ impl GraphBuilder {
         })
     }
 
+    /// Sets how long this graph's lease on a run lasts, in ms, on storage
+    /// with a job queue, such as `sqlite`. A killed process holds its run
+    /// until the lease ends. `MIN_LEASE_MS` (1_000) to `i64::MAX`; another
+    /// value fails `build` with `Config`. Default: the kit's. Output: the builder.
+    pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
+        self.update(|graph| Ok(graph.lease_ms(crate::runtime::lease_ms(lease_ms)?)))
+    }
+
+    /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
+    /// `options`, and encrypted under `key` when one is given. A key on a
+    /// build without the `sqlcipher` feature fails `build` with
+    /// `Unsupported`; knowledge or memory on their own files stay plain.
+    /// Output: the same builder, for chaining.
+    pub fn sqlite_with(
+        self: &Arc<Self>,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("sqlite", &path)?;
+            crate::store::storage(&path, options, key.as_deref()).map(|s| graph.checkpoints(s))
+        })
+    }
+
     /// Caps the steps of one graph run.
     /// Zero is refused at build.
-    /// Output: the same builder, for chaining.
     pub fn max_steps(self: &Arc<Self>, steps: u32) -> Arc<Self> {
         self.update(|graph| Ok(graph.max_steps(steps)))
     }
 
     /// Sets how often a failed node is retried.
     /// Bounded by the graph engine; checked at build.
-    /// Output: the same builder, for chaining.
     pub fn retries(self: &Arc<Self>, retries: u32) -> Arc<Self> {
         self.update(|graph| Ok(graph.retries(retries)))
     }
@@ -124,7 +218,6 @@ impl GraphBuilder {
     /// Refuses a law file: no run enforces explicit laws yet, so `build`
     /// returns `Unsupported`. An over-cap path is `InvalidArgument` and a
     /// path with `..` is `Config`, both checked first.
-    /// Output: the same builder, for chaining.
     pub fn laws(self: &Arc<Self>, path: String) -> Arc<Self> {
         self.update(|_| Err(refuse_law("laws", &path, true)))
     }
@@ -132,42 +225,37 @@ impl GraphBuilder {
     /// Refuses a law given as text: no run enforces explicit laws yet,
     /// so `build` returns `Unsupported`. Over-cap text is
     /// `InvalidArgument`, checked first.
-    /// Output: the same builder, for chaining.
     pub fn law(self: &Arc<Self>, text: String) -> Arc<Self> {
         self.update(|_| Err(refuse_law("law", &text, false)))
     }
 
     /// Turns the built-in laws on or off.
     /// On by default.
-    /// Output: the same builder, for chaining.
     pub fn auto_laws(self: &Arc<Self>, on: bool) -> Arc<Self> {
         self.update(|graph| Ok(graph.auto_laws(on)))
     }
 
     /// Turns tracing on with every category, or off. Default off.
     /// Spans go to `trace_listener`, `trace_jsonl` or the default file.
-    /// Output: the same builder, for chaining.
     pub fn tracing(self: &Arc<Self>, on: bool) -> Arc<Self> {
         self.update(|graph| Ok(graph.tracing(on)))
     }
 
     /// Turns tracing on for the named categories only, such as `tools`
     /// or `models`; an empty list turns it off. An unknown name fails
-    /// the build with `InvalidArgument`. Output: the same builder.
+    /// the build with `InvalidArgument`.
     pub fn trace(self: &Arc<Self>, categories: Vec<String>) -> Arc<Self> {
         self.update(|graph| Ok(graph.trace(trace_categories(&categories)?)))
     }
 
     /// Keeps prompt, reply and tool text in spans. Default off: spans
     /// then hold byte counts only. Keys are scrubbed either way.
-    /// Output: the same builder, for chaining.
     pub fn trace_content(self: &Arc<Self>, on: bool) -> Arc<Self> {
         self.update(|graph| Ok(graph.trace_content(on)))
     }
 
     /// Writes trace records to the new JSON Lines file `path`; an
     /// existing file is refused at build. Replaces `trace_listener`.
-    /// Output: the same builder, for chaining.
     pub fn trace_jsonl(self: &Arc<Self>, path: String) -> Arc<Self> {
         self.update(|graph| {
             check_input("trace_jsonl", &path)?;
@@ -177,14 +265,21 @@ impl GraphBuilder {
 
     /// Sends each trace record to `listener` instead of a file.
     /// Replaces `trace_jsonl`; takes effect only with tracing on.
-    /// Output: the same builder, for chaining.
     pub fn trace_listener(self: &Arc<Self>, listener: Arc<dyn TraceListener>) -> Arc<Self> {
         self.update(|graph| Ok(graph.trace_to(trace_sink(listener))))
     }
 
     /// Checks the nodes, edges, agents, tools and storage and returns a
-    /// ready graph. Makes no model call. Output: the graph handle, or
-    /// the first problem found with its code.
+    /// ready graph. Makes no model call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem found, with its [`ErrorCode`]:
+    /// `InvalidArgument` when the builder was already built, any error a
+    /// setter recorded, `Config`, `Workflow`, `Persona`, `Tool`, `Catalog`,
+    /// `MissingKey` or `Store` as
+    /// [`Graph::build`](troupekit_kit::Graph::build) reports them, and
+    /// `Panic` when the build task panicked.
     pub async fn build(self: &Arc<Self>) -> Result<Arc<GraphHandle>, FfiError> {
         let graph = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -195,13 +290,19 @@ impl GraphBuilder {
                     return Err(FfiError::new(
                         ErrorCode::InvalidArgument,
                         "builder already built",
-                    ))
+                    ));
                 }
             }
         };
         let built = spawn(async move { graph.build().await.map_err(FfiError::from) }).await?;
         Ok(Arc::new(GraphHandle { graph: built }))
     }
+}
+
+/// Checks every node id in `ids` like any caller string.
+/// Output: the first failed check, or `Ok`.
+fn check_ids(ids: &[String]) -> Result<(), FfiError> {
+    ids.iter().try_for_each(|id| check_input("node id", id))
 }
 
 #[cfg(feature = "sqlite")]
@@ -222,13 +323,19 @@ fn sqlite_storage(_graph: Graph, _path: String) -> Result<Graph, FfiError> {
 /// Agent nodes report events under their own run ids.
 #[derive(Debug)]
 pub struct GraphHandle {
-    graph: BuiltGraph,
+    pub(crate) graph: BuiltGraph,
 }
 
 impl GraphHandle {
-    /// Runs the graph on `input` to the end.
-    /// Output: the last node's output as JSON text, or the error with
-    /// its code and run id.
+    /// Runs the graph on `input` to the end and returns the last node's
+    /// output as JSON text.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `input` is over the `max_input_bytes` cap.
+    /// Otherwise the run's error with its [`ErrorCode`] and, for a run
+    /// outcome, its run id: `Failed`, `HostCallback`, `Paused`, `Graph` or
+    /// `Store`. `Panic` when the run's task panicked.
     pub async fn run(&self, input: String) -> Result<String, FfiError> {
         check_input("input", &input)?;
         let graph = self.graph.clone();
@@ -236,9 +343,12 @@ impl GraphHandle {
         Ok(output.to_string())
     }
 
-    /// Runs the graph on `input` to the end.
-    /// Output: the whole result: output and state as JSON text, usage,
-    /// steps and run id.
+    /// Runs the graph on `input` to the end and returns the whole result:
+    /// output and state as JSON text, usage, steps and run id.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`run`](Self::run).
     pub async fn run_result(&self, input: String) -> Result<GraphResult, FfiError> {
         check_input("input", &input)?;
         let graph = self.graph.clone();
@@ -248,8 +358,14 @@ impl GraphHandle {
     }
 
     /// Starts a graph run on `input` with no node run yet and saves its
-    /// first checkpoint. Needs `sqlite`.
-    /// Output: the run id text, to continue with `resume` or `resume_for`.
+    /// first checkpoint, and returns the run id text, to continue with
+    /// [`resume`](Self::resume) or [`resume_for`](Self::resume_for).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `input` is over the cap, `Config` when the
+    /// graph has no `sqlite` checkpoints, `Graph` when the run cannot
+    /// start, and `Store` when the checkpoint cannot be saved.
     pub async fn start(&self, input: String) -> Result<String, FfiError> {
         check_input("input", &input)?;
         let graph = self.graph.clone();
@@ -257,9 +373,16 @@ impl GraphHandle {
         Ok(run_id.to_string())
     }
 
-    /// Continues graph run `run_id` from its last checkpoint to the end.
-    /// Output: the last node's output as JSON text, or the error.
-    /// The run must have been started by the same workflow.
+    /// Continues graph run `run_id` from its last checkpoint to the end and
+    /// returns the last node's output as JSON text. The run must have been
+    /// started by the same workflow.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `run_id` is not a run id a handle returned.
+    /// `Config` without `sqlite` checkpoints, for a run with no checkpoint
+    /// or one a different workflow started. Otherwise as
+    /// [`run`](Self::run).
     pub async fn resume(&self, run_id: String) -> Result<String, FfiError> {
         let run_id = parse_run_id(&run_id)?;
         let graph = self.graph.clone();
@@ -269,8 +392,14 @@ impl GraphHandle {
     }
 
     /// Continues graph run `run_id` for about `budget_ms` milliseconds,
-    /// saving after every step. Output: `Done` with the last output as
-    /// text, or `Pending` when time ran out.
+    /// saving after every step.
+    ///
+    /// Returns [`Progress::Done`] with the last output as text, or
+    /// [`Progress::Pending`] when time ran out.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`resume`](Self::resume).
     pub async fn resume_for(&self, run_id: String, budget_ms: u64) -> Result<Progress, FfiError> {
         let run_id = parse_run_id(&run_id)?;
         let graph = self.graph.clone();
@@ -288,6 +417,13 @@ impl GraphHandle {
     /// Starts a graph run on `input` and returns its event stream once the
     /// run id is known. Its `result` holds the last output as text (a
     /// string as is, else JSON) and as JSON; `model_calls` is 0.
+    ///
+    /// # Errors
+    ///
+    /// The setup error with its code: `InvalidArgument` when `input` is
+    /// over the cap, `Graph` when the run cannot start, and `Store` when
+    /// the first checkpoint cannot be saved. Errors of the run itself come
+    /// from [`RunStream::result`].
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, FfiError> {
         check_input("input", &input)?;
         let graph = self.graph.clone();

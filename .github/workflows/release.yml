@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Dry-run version, such as 0.5.0-dryrun.1. Stages Maven Central as USER_MANAGED and drops it, and pushes the Swift package to troupekit-swift-dryrun.
+        required: true
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,7 +20,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   verify:
@@ -27,13 +34,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+      - name: dry-run input
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          test "$GITHUB_REF" = refs/heads/main || { echo "::error::dry runs start from main"; exit 1; }
+          [[ "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dryrun\.[0-9]+$ ]] || { echo "::error::version must look like 0.5.0-dryrun.1"; exit 1; }
       - name: tag object
+        if: github.event_name == 'push'
         run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           echo "COMMIT=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_ENV"
       - name: tag is on main
+        if: github.event_name == 'push'
         run: git merge-base --is-ancestor "$COMMIT" origin/main
       - name: tag matches every published crate
+        if: github.event_name == 'push'
         shell: bash
         run: |
           want="${TAG#v}"
@@ -47,6 +63,7 @@ jobs:
             exit 1
           fi
       - name: homepage is live
+        if: github.event_name == 'push'
         shell: bash
         run: |
           url="$(cargo metadata --no-deps --format-version 1 --locked \
@@ -57,11 +74,12 @@ jobs:
             exit 1
           fi
           if [ -z "$url" ]; then
-            echo "no homepage set; nothing to check"
-            exit 0
+            echo "no published crate sets homepage"
+            exit 1
           fi
           curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null "$url"
       - name: release PR checks passed
+        if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,22 +109,23 @@ jobs:
             exit 1
           fi
       - name: signed tag
-        if: ${{ hashFiles('.github/allowed_signers') != '' }}
+        if: ${{ github.event_name == 'push' && hashFiles('.github/allowed_signers') != '' }}
         run: git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAG"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: deny-cache
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-cargo-deny-0.22.1
+          key: ${{ runner.os }}-cargo-deny-0.22.2
       - name: install cargo-deny
         if: steps.deny-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-deny --version 0.22.1 --locked
+        run: cargo install cargo-deny --version 0.22.2 --locked
       - name: cargo deny
         run: cargo deny check
 
   cli:
     name: cli ${{ matrix.target }}
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -120,7 +139,7 @@ jobs:
             runner: ubuntu-latest
             archive: tgz
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             archive: tgz
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
@@ -166,6 +185,7 @@ jobs:
 
   sbom:
     needs: verify
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -200,38 +220,264 @@ jobs:
           path: ${{ steps.sbom.outputs.path }}
           if-no-files-found: error
 
-  crates:
-    needs: [verify, cli, sbom]
+  wheels:
+    name: wheel ${{ matrix.name }}
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64
+          - name: macos-arm64
+            runner: macos-latest
+            target: aarch64
+          - name: windows-x64
+            runner: windows-latest
+            target: x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: '2_28'
+          args: --release --locked -m crates/troupekit-py/Cargo.toml --out dist
+      - name: one wheel
+        shell: bash
+        run: test "$(find dist -name '*.whl' | wc -l)" -eq 1
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: py-wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    needs: verify
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
+        with:
+          command: sdist
+          args: -m crates/troupekit-py/Cargo.toml --out dist
+      - name: one sdist
+        run: test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: py-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  aar:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+      - name: build the AAR for device and emulator ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo xtask build-aar --check --emulator
+      - name: stage the Maven repository
+        shell: bash
+        working-directory: bindings/kotlin
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon -PtroupekitVersion="${TAG#v}" \
+            :troupekit:publishReleasePublicationToStagingRepository \
+            :troupekit-android:publishReleasePublicationToStagingRepository
+          cd build/staging
+          test -d org/troupekit
+          files="$(find . -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' ! -name 'maven-metadata*')"
+          test -n "$files"
+          for f in $files; do
+            test -f "$f.md5" && test -f "$f.sha1" || { echo "::error::$f has no md5 or sha1"; exit 1; }
+          done
+          for a in troupekit troupekit-android; do
+            test "$(find . -path "*/$a/${TAG#v}/$a-${TAG#v}.aar" | wc -l)" -eq 1 \
+              || { echo "::error::no $a ${TAG#v} AAR staged"; exit 1; }
+          done
+          find . -name 'maven-metadata*' -delete
+          zip -qr "$RUNNER_TEMP/maven-staging.zip" .
+      - name: release AARs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find bindings/kotlin/build/staging -name "*-${TAG#v}.aar" -exec cp {} dist/ \;
+          test "$(find dist -name '*.aar' | wc -l)" -eq 2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*.aar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: aar
+          path: dist/*.aar
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: maven-staging
+          path: ${{ runner.temp }}/maven-staging.zip
+          if-no-files-found: error
+
+  xcframework:
+    needs: verify
+    runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: build and zip the XCFramework
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo xtask build-xcframework --check
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent bindings/swift/TroupekitFFI.xcframework dist/TroupekitFFI.xcframework.zip
+          sum="$(swift package compute-checksum dist/TroupekitFFI.xcframework.zip)"
+          test "$sum" = "$(shasum -a 256 dist/TroupekitFFI.xcframework.zip | cut -d' ' -f1)"
+          printf '%s\n' "$sum" > dist/TroupekitFFI.xcframework.zip.checksum
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/TroupekitFFI.xcframework.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xcframework
+          path: dist/
+          if-no-files-found: error
+
+  preflight-pypi:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: the pypi environment exists with a deployment policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          code="$(curl --proto '=https' --tlsv1.2 -sS -o "$RUNNER_TEMP/pypi-env.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/environments/pypi")"
+          if [ "$code" != 200 ] || [ "$(jq -r '.deployment_branch_policy != null' "$RUNNER_TEMP/pypi-env.json")" != true ]; then
+            echo "::error::environment pypi is missing or allows every branch (HTTP $code); see docs/tasks/0.5/owner-setup.md B2"
+            exit 1
+          fi
+          audience="$(curl --proto '=https' --tlsv1.2 -fsS https://pypi.org/_/oidc/audience | jq -r .audience)"
+          if [ "$audience" != pypi ]; then
+            echo "::error::pypi.org answers OIDC audience '$audience', not pypi"
+            exit 1
+          fi
+
+  preflight-maven:
+    runs-on: ubuntu-latest
+    environment: maven
+    permissions:
+      contents: read
+    steps:
+      - name: the maven environment holds every secret
+        shell: bash
+        env:
+          CENTRAL_TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          missing=""
+          for name in CENTRAL_TOKEN_USER CENTRAL_TOKEN_PASSWORD MAVEN_GPG_KEY MAVEN_GPG_PASSPHRASE; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::environment maven lacks secrets:$missing; see docs/tasks/0.5/owner-setup.md C4"
+            exit 1
+          fi
+
+  preflight-swift:
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'swift-dryrun' || 'swift' }}
+    permissions:
+      contents: read
+    steps:
+      - name: the swift environment holds its deploy key
+        shell: bash
+        env:
+          SWIFT_DEPLOY_KEY: ${{ secrets.SWIFT_DEPLOY_KEY }}
+          ENVIRONMENT: ${{ github.event_name == 'workflow_dispatch' && 'swift-dryrun' || 'swift' }}
+        run: |
+          if [ -z "$SWIFT_DEPLOY_KEY" ]; then
+            echo "::error::environment $ENVIRONMENT lacks secret SWIFT_DEPLOY_KEY; see docs/tasks/0.5/owner-setup.md D3 and D5"
+            exit 1
+          fi
+
+  crates:
+    needs: [verify, cli, sbom, wheels, sdist, aar, xcframework, preflight-pypi, preflight-maven, preflight-swift]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
     environment: release
     permissions:
       contents: read
       id-token: write
-    env:
-      HAS_TOKEN: ${{ secrets.CRATES_IO_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
-      - name: first publish with a token
-        if: ${{ env.HAS_TOKEN == 'true' }}
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
-        with:
-          command: release
-          version: 0.4.3
-          token: ${{ secrets.CRATES_IO_TOKEN }}
+      - name: build xtask
+        run: cargo build --locked --release -p xtask
+      - name: install release-plz
+        run: cargo install release-plz --version 0.4.3 --locked
+      - name: publish within the crates.io new-crate limit
         env:
+          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
-      - name: publish with trusted publishing
-        if: ${{ env.HAS_TOKEN != 'true' }}
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b
-        with:
-          command: release
-          version: 0.4.3
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          target/release/xtask publish-crates "${TAG#v}"
       - name: every crate is on crates.io
         shell: bash
         run: |
@@ -252,6 +498,102 @@ jobs:
             exit 1
           fi
 
+  pypi:
+    needs: [crates, preflight-pypi]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/troupekit/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: py-*
+          path: dist
+          merge-multiple: true
+      - name: four wheels and one sdist at the tag version
+        shell: bash
+        run: |
+          want="${TAG#v}"
+          test "$(find dist -name '*.whl' | wc -l)" -eq 4
+          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
+          for file in dist/*; do
+            case "$(basename "$file")" in
+              "troupekit-$want-"*.whl | "troupekit-$want.tar.gz") ;;
+              *) echo "unexpected file or version: $file"; exit 1 ;;
+            esac
+          done
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+
+  maven:
+    needs: [crates, aar, preflight-maven]
+    if: ${{ !cancelled() && needs.preflight-maven.result == 'success' && needs.aar.result == 'success' && (needs.crates.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    environment: maven
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: maven-staging
+          path: staging-zip
+      - name: sign every file
+        shell: bash
+        env:
+          GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s' "$GPG_KEY" | gpg --batch --import
+          mkdir bundle
+          unzip -q staging-zip/maven-staging.zip -d bundle
+          cd bundle
+          find . -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' -print0 \
+            | while IFS= read -r -d '' f; do
+                printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+                  --passphrase-fd 0 --armor --detach-sign "$f"
+                gpg --batch --verify "$f.asc" "$f"
+              done
+          zip -qr ../central-bundle.zip .
+          rm -rf "$GNUPGHOME"
+      - name: upload to the Central Portal and wait
+        shell: bash
+        env:
+          TOKEN_USER: ${{ secrets.CENTRAL_TOKEN_USER }}
+          TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          api=https://central.sonatype.com/api/v1/publisher
+          auth="Authorization: Bearer $(printf '%s:%s' "$TOKEN_USER" "$TOKEN_PASSWORD" | base64 -w0)"
+          if [ "$DRY_RUN" = true ]; then kind=USER_MANAGED; done_state=VALIDATED; else kind=AUTOMATIC; done_state=PUBLISHED; fi
+          id="$(curl --proto '=https' --tlsv1.2 -sS --fail-with-body -X POST \
+            -H "$auth" --form "bundle=@central-bundle.zip" \
+            "$api/upload?publishingType=$kind&name=troupekit-${TAG#v}")"
+          echo "deployment $id ($kind)"
+          deadline=$((SECONDS + 3600))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            state="$(curl --proto '=https' --tlsv1.2 -sS --fail-with-body -X POST -H "$auth" \
+              "$api/status?id=$id" | jq -r .deploymentState)"
+            echo "state $state"
+            if [ "$state" = "$done_state" ]; then
+              if [ "$DRY_RUN" = true ]; then
+                curl --proto '=https' --tlsv1.2 -sS --fail-with-body -X DELETE -H "$auth" "$api/deployment/$id"
+                echo "dry run validated and dropped deployment $id"
+              fi
+              exit 0
+            fi
+            if [ "$state" = FAILED ]; then
+              echo "::error::deployment $id failed; see the Portal, do not drop it"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "::error::deployment $id did not reach $done_state within an hour"
+          exit 1
+
   github-release:
     needs: crates
     runs-on: ubuntu-latest
@@ -263,6 +605,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: drop staging-only files
+        run: rm -f dist/maven-staging.zip
       - name: checksums
         working-directory: dist
         run: |
@@ -290,6 +634,63 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes dist/*
           fi
+
+  swift:
+    needs: [github-release, xcframework, preflight-swift]
+    runs-on: macos-latest
+    if: ${{ !cancelled() && needs.preflight-swift.result == 'success' && needs.xcframework.result == 'success' && (needs.github-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'swift-dryrun' || 'swift' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.event_name == 'workflow_dispatch' && 'ChaoticQubit/troupekit-swift-dryrun' || 'ChaoticQubit/troupekit-swift' }}
+          ssh-key: ${{ secrets.SWIFT_DEPLOY_KEY }}
+          path: swift
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xcframework
+          path: xcf
+      - name: the release asset is the built zip
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TroupekitFFI.xcframework.zip -D asset
+          test "$(swift package compute-checksum asset/TroupekitFFI.xcframework.zip)" = "$(cat xcf/TroupekitFFI.xcframework.zip.checksum)"
+      - name: write the manifest, commit and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          sum="$(cat xcf/TroupekitFFI.xcframework.zip.checksum)"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/TroupekitFFI.xcframework.zip"
+          cd swift
+          if git rev-parse -q --verify "refs/tags/$ver" > /dev/null; then
+            echo "::error::troupekit-swift already has tag $ver"
+            exit 1
+          fi
+          rm -rf Sources
+          mkdir -p Sources
+          cp -R ../main/bindings/swift/Sources/Troupekit ../main/bindings/swift/Sources/TroupekitApple Sources/
+          cp ../main/LICENSE-MIT ../main/LICENSE-APACHE .
+          sed -e "s|@URL@|$url|" -e "s|@CHECKSUM@|$sum|" ../main/bindings/swift/Package.remote.swift > Package.swift
+          grep -q "$sum" Package.swift
+          if grep -q -e '@URL@' -e '@CHECKSUM@' Package.swift; then echo '::error::template placeholder left'; exit 1; fi
+          swift package dump-package > /dev/null
+          git config user.name "troupekit-release"
+          git config user.email "troupekit-release@users.noreply.github.com"
+          git add -A
+          git commit -m "release $ver from ChaoticQubit/troupekit@$GITHUB_SHA"
+          git tag -a "$ver" -m "troupekit $ver ($TAG of ChaoticQubit/troupekit)"
+          git push origin HEAD:main "refs/tags/$ver"
 
   docs:
     needs: crates

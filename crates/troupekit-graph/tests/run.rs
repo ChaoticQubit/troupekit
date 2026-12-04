@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::{EventBody, PauseReason};
 use troupekit_core::message::{Message, Role};
-use troupekit_graph::testing::{text_reply, FnModel, FnTool};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
 };
@@ -21,6 +21,8 @@ const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 fn last_user(req: &CompletionRequest) -> String {
@@ -35,7 +37,9 @@ fn last_user(req: &CompletionRequest) -> String {
 fn persona(name: &str, extra: &str) -> (String, String) {
     (
         format!("{name}.toml"),
-        format!("name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"),
+        format!(
+            "name = '{name}'\ndisplay_name = 'P'\nrole = 'Works.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n{extra}"
+        ),
     )
 }
 
@@ -168,6 +172,42 @@ fn linear() -> (Fixture, SaveLog) {
         fixture(planner_model(), saving_tool(log.clone()), Conditions::new()),
         log,
     )
+}
+
+const SKIPPABLE_LAST: &str = "name = 'report'\n[crew]\nprocess = 'sequential'\n\
+    [crew.state]\ngo = 'bool'\n\
+    [[crew.tasks]]\nid = 'research'\nagent = 'writer'\ndescription = 'Collect facts.'\n\
+    [[crew.tasks]]\nid = 'write'\nagent = 'writer'\ndescription = 'Write the report.'\n\
+    context = ['research']\nwhen = 'go'\n";
+
+#[tokio::test]
+async fn crew_whose_last_task_is_skipped_answers_with_the_task_before() {
+    let model = FnModel::new("fake/m", |req| {
+        let asked = req
+            .messages
+            .iter()
+            .map(Message::text_content)
+            .collect::<String>();
+        let reply = if asked.contains("Collect facts.") {
+            "facts"
+        } else {
+            "report"
+        };
+        text_reply(reply, 10)
+    });
+    let f = fixture(model, ToolRegistry::new(), Conditions::new());
+    for (go, answer, calls) in [(false, "facts", 1), (true, "report", 2)] {
+        let flow = troupekit_graph::patterns::load("test/crew.toml", SKIPPABLE_LAST).unwrap();
+        let start = input(&[("input", json!("rust")), ("go", json!(go))]);
+        let mut run = GraphRun::start(flow, start, Limits::default(), &f.io)
+            .await
+            .unwrap();
+        let GraphOutcome::Done(state) = drive(&mut run, &f.io).await else {
+            panic!("the crew finishes with go = {go}");
+        };
+        assert_eq!(state.get("output"), Some(&json!(answer)), "go = {go}");
+        assert_eq!(run.usage().input_tokens, 10 * calls, "go = {go}");
+    }
 }
 
 #[tokio::test]
@@ -327,6 +367,40 @@ async fn bad_output_type_fails_the_run() {
 }
 
 #[tokio::test]
+async fn absent_nullable_read_is_null_for_tools_and_agents() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |args, _| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(args);
+                Ok(ToolOutput::text("done"))
+            }
+        }))
+        .unwrap();
+    let model = FnModel::new("fake/m", |req| text_reply(&last_user(req), 10));
+    let f = fixture(model, tools, Conditions::new());
+    let text = "name = 'w'\nstart = 'a'\n[state]\nmaybe = 'string?'\nnote = 'string'\nreply = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['maybe']\nwrites = 'note'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nreads = ['maybe']\nwrites = 'reply'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'w'\n[[edges]]\nfrom = 'w'\nto = 'e'\n";
+    let mut run = GraphRun::new(wf(text), Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    let GraphOutcome::Done(state) = drive(&mut run, &f.io).await else {
+        panic!("an absent nullable read does not fail the run");
+    };
+    assert_eq!(log.lock().unwrap().as_slice(), &[json!({"maybe": null})]);
+    assert!(
+        state["reply"]
+            .as_str()
+            .unwrap()
+            .contains(r#"{"maybe":null}"#),
+        "{state:?}"
+    );
+    assert!(!state.contains_key("maybe"));
+}
+
+#[tokio::test]
 async fn unset_read_fails_the_run() {
     let (f, _) = linear();
     let mut run = GraphRun::new(wf(LINEAR), Map::new(), Limits::default(), &f.io)
@@ -352,7 +426,9 @@ async fn new_checks_personas_tools_conditions_and_input() {
     let missing_tool = wf(&LINEAR.replace("tool = \"save_plan\"", "tool = \"nope\""));
     let m = setup(GraphRun::new(missing_tool, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("tool `nope`"), "{m}");
-    let routed = wf("name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n");
+    let routed = wf(
+        "name = 'w'\nstart = 'r'\n[state]\nok = 'bool'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'custom(ok)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'go'\n",
+    );
     let m = setup(GraphRun::new(routed, Map::new(), Limits::default(), &f.io).await);
     assert!(m.contains("condition `custom`"), "{m}");
     let m = setup(
@@ -1017,7 +1093,7 @@ async fn paused_run_survives_checkpoint() {
     let run = approval_run(&f).await;
     let cp = run.checkpoint();
     let mut back = GraphRun::from_checkpoint(&cp).unwrap();
-    assert_eq!(back, run);
+    assert_eq!(back.checkpoint(), cp);
     assert_eq!(back.pending_human(), run.pending_human());
     assert!(matches!(back.step(&f.io).await, GraphOutcome::Waiting(_)));
     back.resume("approve", json!(true)).unwrap();
@@ -1252,12 +1328,13 @@ async fn a_failed_checkpoint_from_before_the_class_is_classified_from_its_error(
     let (f, run, log) =
         failed_in_save(ToolError::Failed("database: max clients reached".into())).await;
     let mut cp = run.checkpoint();
-    assert!(cp
-        .state
-        .as_object_mut()
-        .unwrap()
-        .remove("failure")
-        .is_some());
+    assert!(
+        cp.state
+            .as_object_mut()
+            .unwrap()
+            .remove("failure")
+            .is_some()
+    );
     let mut old = GraphRun::from_checkpoint(&cp).unwrap();
     assert!(old.retryable(), "a store failure saved without its class");
     old.retry(None).unwrap();
@@ -1318,7 +1395,9 @@ const THREE_TOOLS: &str = "name = 'three'\nstart = 'a'\n[[nodes]]\nid = 'a'\nkin
 fn ok_tool() -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools
-        .register(FnTool::new("t", |_, _| async { Ok(ToolOutput::text("ok")) }))
+        .register(FnTool::new("t", |_, _| async {
+            Ok(ToolOutput::text("ok"))
+        }))
         .unwrap();
     tools
 }
@@ -1335,14 +1414,24 @@ async fn graph_step_and_edge_emit_spans() {
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
     let records = trace_records(&sink);
     let steps = named(&records, "graph.step");
-    let nodes: Vec<&str> = steps.iter().map(|r| r["fields"]["node"].as_str().unwrap()).collect();
+    let nodes: Vec<&str> = steps
+        .iter()
+        .map(|r| r["fields"]["node"].as_str().unwrap())
+        .collect();
     assert_eq!(nodes, ["a", "b", "c"]);
-    assert!(steps.iter().all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool"));
+    assert!(
+        steps
+            .iter()
+            .all(|r| r["cat"] == "graphs" && r["fields"]["kind"] == "tool")
+    );
     let edges: Vec<(&str, &str)> = named(&records, "graph.edge")
         .iter()
         .map(|r| {
             assert_eq!(r["t"], "event");
-            (r["fields"]["from"].as_str().unwrap(), r["fields"]["to"].as_str().unwrap())
+            (
+                r["fields"]["from"].as_str().unwrap(),
+                r["fields"]["to"].as_str().unwrap(),
+            )
         })
         .collect();
     assert_eq!(edges, [("a", "b"), ("b", "c"), ("c", "e")]);
@@ -1410,12 +1499,22 @@ async fn max_steps_law_event_is_emitted() {
     drop(tracer);
     let records = trace_records(&sink);
     let laws = named(&records, "law.check");
-    assert!(laws.iter().all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps"));
-    assert_eq!(laws.iter().filter(|r| r["fields"]["held"] == false).count(), 1);
+    assert!(
+        laws.iter()
+            .all(|r| r["cat"] == "laws" && r["fields"]["law"] == "step_stays_within_max_steps")
+    );
+    assert_eq!(
+        laws.iter().filter(|r| r["fields"]["held"] == false).count(),
+        1
+    );
     assert_eq!(laws.last().unwrap()["fields"]["held"], false);
     assert_eq!(laws.last().unwrap()["fields"]["max_steps"], 5);
     let edges = named(&records, "graph.edge");
-    assert!(edges.iter().any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true"));
+    assert!(
+        edges
+            .iter()
+            .any(|r| r["fields"]["from"] == "r" && r["fields"]["label"] == "true")
+    );
 }
 
 #[tokio::test]
@@ -1423,11 +1522,19 @@ async fn agent_node_applies_persona_trace_keys() {
     let (mut f, _) = linear();
     f.io.personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",
-        [persona("planner", "trace = ['models']\n[output]\nsteps = 'list'")],
+        [persona(
+            "planner",
+            "trace = ['models']\n[output]\nsteps = 'list'",
+        )],
     ))]);
-    let mut run = GraphRun::new(wf(LINEAR), input(&[("goal", json!("run 5k"))]), Limits::default(), &f.io)
-        .await
-        .unwrap();
+    let mut run = GraphRun::new(
+        wf(LINEAR),
+        input(&[("goal", json!("run 5k"))]),
+        Limits::default(),
+        &f.io,
+    )
+    .await
+    .unwrap();
     let sink = Arc::new(troupekit_trace::MemorySink::default());
     let tracer = troupekit_trace::Tracer::builder()
         .categories(troupekit_trace::TraceSet::none())
@@ -1438,8 +1545,15 @@ async fn agent_node_applies_persona_trace_keys() {
     drop(tracer);
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
     let records = trace_records(&sink);
-    assert_eq!(named(&records, "model.call").len(), 1, "the persona's keys add models");
-    assert!(named(&records, "graph.step").is_empty(), "the host scope keeps graphs off");
+    assert_eq!(
+        named(&records, "model.call").len(),
+        1,
+        "the persona's keys add models"
+    );
+    assert!(
+        named(&records, "graph.step").is_empty(),
+        "the host scope keeps graphs off"
+    );
     assert!(named(&records, "tool.call").is_empty());
 }
 
@@ -1451,7 +1565,10 @@ async fn only_a_host_kind_marks_the_graph_host_failed() {
         (ProviderErrorKind::Auth, false),
     ] {
         let model = FnModel::new("fake/m", move |_| {
-            Err(ProviderError::new(kind, "host model callback failed: offline"))
+            Err(ProviderError::new(
+                kind,
+                "host model callback failed: offline",
+            ))
         });
         let tools = saving_tool(Arc::new(Mutex::new(Vec::new())));
         let f = fixture(model, tools, Conditions::new());
@@ -1472,4 +1589,294 @@ async fn only_a_host_kind_marks_the_graph_host_failed() {
         let back = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
         assert_eq!(back.host_failed(), host, "{kind:?}");
     }
+}
+
+fn spending_tool(reply: ToolOutput, caps: Arc<Mutex<Vec<Option<u64>>>>) -> (Fixture, Workflow) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            caps.lock().unwrap().push(ctx.max_usd_micros);
+            let reply = reply.clone();
+            async move { Ok(reply) }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    (fixture(planner_model(), tools, Conditions::new()), wf(text))
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_capped_and_charged_to_the_run() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let limits = Limits {
+        run: Some(1_000),
+        ..Limits::default()
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(*caps.lock().unwrap(), [Some(1_000)]);
+    assert_eq!(run.usage().cost_usd_micros, 700);
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::error("member paused").with_usage(spend), caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(run.step(&f.io).await, GraphOutcome::Failed(_)));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "a failed call still charges its spend"
+    );
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_recorded_once_per_ledger_key() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let limits = Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let total = |f: &Fixture| {
+        let agent = f.io.agent.clone();
+        async move { agent.ledger().period_total("goal:1").await.unwrap() }
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(total(&f).await, 700);
+    let recorded = ToolOutput::text("ok")
+        .with_usage(spend)
+        .with_recorded_keys(vec!["goal:1".into()]);
+    let (f, w) = spending_tool(recorded, caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(
+        total(&f).await,
+        0,
+        "the tool already recorded it in this ledger"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}
+
+#[tokio::test]
+async fn two_graph_runs_of_one_user_never_both_spend_the_room_in_tool_nodes() {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            let gate = gate.clone();
+            async move {
+                let _ = tokio::time::timeout(Duration::from_millis(300), gate.wait()).await;
+                let spent = troupekit_core::event::Usage {
+                    cost_usd_micros: ctx.max_usd_micros.unwrap_or(0),
+                    ..Default::default()
+                };
+                Ok(ToolOutput::text("spent").with_usage(spent))
+            }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut a = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    let mut b = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    let _ = tokio::join!(drive(&mut a, &f.io), drive(&mut b, &f.io));
+    let total = f.io.agent.ledger().period_total("user:u").await.unwrap();
+    assert!(total > 0, "the tool nodes spent nothing");
+    assert!(
+        total <= 1_000_000,
+        "two graph runs of one user spent {total} under a cap of 1000000"
+    );
+    let room = troupekit_agent::budget::period_room(&limits, f.io.agent.ledger())
+        .await
+        .unwrap();
+    assert_eq!(
+        room,
+        Some(1_000_000 - total),
+        "a tool node hold outlived its step"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_fan_out_still_charges_every_tool_branch() {
+    let spend = |cost_usd_micros| troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("seed", |_, _| async {
+            Ok(ToolOutput::text("{}"))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("left", move |_, _| async move {
+            Ok(ToolOutput::error("left broke").with_usage(spend(300)))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("right", move |_, _| async move {
+            Ok(ToolOutput::error("right broke").with_usage(spend(400)))
+        }))
+        .unwrap();
+    let text = FAN_OUT
+        .replacen("tool = \"meet\"", "tool = \"left\"", 1)
+        .replacen("tool = \"meet\"", "tool = \"right\"", 1);
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let mut run = GraphRun::new(wf(&text), Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "every branch that ran charges its spend"
+    );
+}
+
+/// A ledger that refuses every record while `down` is set.
+#[derive(Default)]
+struct Downable {
+    inner: troupekit_agent::InMemoryLedger,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for Downable {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store(
+                "database is locked".into(),
+            ));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// An agent node whose first judge's cost the ledger refuses and whose
+/// second judge then pauses on budget still owes that cost: the graph
+/// keeps stepping the node until the cost is recorded, and only then
+/// waits on the budget.
+#[tokio::test]
+async fn a_budget_paused_node_that_owes_is_charged_before_the_graph_waits() {
+    use troupekit_core::store::UsageLedger;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            return text_reply("ok", 10);
+        }
+        text_reply("{\"score\": 9, \"reason\": \"fine\"}", 10)
+    }));
+    let pricey = Price {
+        output_usd_micros_per_mtok: 1_000_000_000_000,
+        ..PRICE
+    };
+    let ledger = Arc::new(Downable::default());
+    let mut agent = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", model.clone(), PRICE)
+        .with_model("pricey/m", model, pricey);
+    agent.ledger = ledger.clone();
+    agent.clock = Arc::new(FixedClock::new(1_000_000));
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [persona(
+            "judged",
+            "evals = [\"judge('Short', 5)\", \"judge('Clear', 5, 'pricey/m')\"]",
+        )],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let text = "name = 'one'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'judged'\nprompt = 'One.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let limits = Limits {
+        run: Some(1_000_000),
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = GraphRun::new(wf(text), Map::new(), limits, &io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    let answered = ledger.period_total("user-1").await.unwrap();
+    assert!(answered > 0);
+    ledger.down.store(true, Ordering::SeqCst);
+    assert!(matches!(run.step(&io).await, GraphOutcome::RetryAt { .. }));
+    assert!(run.owes(), "the first judge's cost is refused");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the second judge never runs"
+    );
+    let out = run.step(&io).await;
+    assert!(
+        matches!(out, GraphOutcome::RetryAt { .. }),
+        "a node that owes is stepped again, not left waiting: {out:?}"
+    );
+    assert!(run.owes());
+    ledger.down.store(false, Ordering::SeqCst);
+    let out = run.step(&io).await;
+    assert_eq!(
+        out,
+        GraphOutcome::Waiting(PauseReason::Budget {
+            limit: "run".into()
+        })
+    );
+    assert!(!run.owes());
+    assert!(ledger.period_total("user-1").await.unwrap() > answered);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "no paid call is made again"
+    );
 }

@@ -13,18 +13,20 @@ MODEL_ID = "stub-model"
 class StubState:
     """Shared state of one stub server: the script and the requests seen.
 
-    Input: the answer chunks, and the tool calls `(name, args_json)` that the
-    first requests get, one per request, before the answer. Output: a
-    thread-safe record of every request body the server received.
+    Input: the answer chunks, the tool calls `(name, args_json)` that the
+    first requests get, one per request, before the answer, and an optional
+    `prompt_tokens_details` dict every usage reports. Output: a thread-safe
+    record of every request body the server received.
     """
 
-    def __init__(self, chunks, tool_calls=()):
+    def __init__(self, chunks, tool_calls=(), cache=None):
         if not chunks:
             raise ValueError("the stub needs at least one answer chunk")
         if len(tool_calls) >= REQUESTS_MAX:
             raise ValueError("the stub script is longer than REQUESTS_MAX")
         self.chunks = list(chunks)
         self.tool_calls = list(tool_calls)
+        self.cache = dict(cache) if cache else None
         self.lock = threading.Lock()
         self.bodies = []
 
@@ -116,7 +118,7 @@ def make_handler(state):
                 finish = "tool_calls"
             payload = {
                 "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-                "usage": {"prompt_tokens": 3, "completion_tokens": len(state.chunks)},
+                "usage": usage_of(state),
             }
             data = json.dumps(payload).encode()
             self.send_response(200)
@@ -144,8 +146,7 @@ def make_handler(state):
                 self.send_event({"choices": [{"index": 0, "delta": delta}]})
                 finish = "tool_calls"
             self.send_event({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
-            usage = {"prompt_tokens": 3, "completion_tokens": len(state.chunks)}
-            self.send_event({"choices": [], "usage": usage})
+            self.send_event({"choices": [], "usage": usage_of(state)})
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 
@@ -193,14 +194,26 @@ price_verified = true
 """
 
 
-def start(chunks, tool_calls=()):
+def usage_of(state):
+    """Builds the usage object of one reply.
+
+    Input: the stub state. Output: 3 prompt tokens, one completion token per
+    chunk, and the state's `prompt_tokens_details` when it has one.
+    """
+    usage = {"prompt_tokens": 3, "completion_tokens": len(state.chunks)}
+    if state.cache:
+        usage["prompt_tokens_details"] = state.cache
+    return usage
+
+
+def start(chunks, tool_calls=(), cache=None):
     """Starts a stub on an ephemeral 127.0.0.1 port in a daemon thread.
 
-    Input: the answer chunks and the tool calls served first. Output:
-    (server, state, base_url), where base_url ends in `/v1`; call
-    `server.shutdown()` to stop it.
+    Input: the answer chunks, the tool calls served first and an optional
+    `prompt_tokens_details` dict. Output: (server, state, base_url), where
+    base_url ends in `/v1`; call `server.shutdown()` to stop it.
     """
-    state = StubState(chunks, tool_calls)
+    state = StubState(chunks, tool_calls, cache)
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

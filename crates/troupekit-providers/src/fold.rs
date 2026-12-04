@@ -6,30 +6,53 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 
-/// Builds one `CompletionResponse` from the deltas of one reply.
+/// Builds one [`CompletionResponse`] from the deltas of one reply.
+///
 /// Unary and streamed replies both go through it, so they cannot drift.
-/// Feed deltas in order with `push`, then call `finish` once.
+/// Feed deltas in order with [`push`](Fold::push), then call
+/// [`finish`](Fold::finish) once.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_providers::fold::Fold;
+/// use troupekit_providers::{Delta, StopReason};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut fold = Fold::new();
+/// fold.push(&Delta::TextDelta { text: "Hel".into() })?;
+/// fold.push(&Delta::TextDelta { text: "lo".into() })?;
+/// fold.push(&Delta::Stop { reason: StopReason::EndTurn })?;
+/// assert_eq!(fold.finish()?.message.text_content(), "Hello");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct Fold {
     parts: Vec<ContentPart>,
     calls: BTreeMap<u32, (usize, String)>,
     hosted: BTreeMap<u32, (usize, String)>,
-    input_tokens: u64,
-    output_tokens: u64,
+    reasoning: BTreeMap<u32, usize>,
+    usage: Usage,
     stop: Option<StopReason>,
 }
 
 impl Fold {
     /// Starts an empty fold for one reply.
-    /// Returns the fold.
-    /// Push every delta of the reply, then call `finish`.
+    ///
+    /// Push every delta of the reply, then call [`finish`](Fold::finish).
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Adds one `delta`: text joins the previous text part, argument
     /// fragments join their call, usage overwrites the totals so far.
-    /// Returns `Decode` for a call started twice or arguments for no call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `Decode` for a tool call without
+    /// an id or a name, a call or hosted block started twice, or arguments
+    /// for no call.
     pub fn push(&mut self, delta: &Delta) -> Result<(), ProviderError> {
         match delta {
             Delta::TextDelta { text } => {
@@ -66,6 +89,26 @@ impl Fold {
                     block: block.clone(),
                 });
             }
+            Delta::ReasoningStarted { index, block } => {
+                if self.reasoning.contains_key(index) {
+                    return Err(decode_error(format!("reasoning {index} started twice")));
+                }
+                self.reasoning.insert(*index, self.parts.len());
+                self.parts.push(ContentPart::Reasoning {
+                    text: reasoning_text(block),
+                    block: block.clone(),
+                });
+            }
+            Delta::ReasoningDelta { index, text } => {
+                let (part, block) = self.reasoning_part(*index)?;
+                part.push_str(text);
+                let joined = Value::String(part.clone());
+                block[REASONING_TEXT_KEY] = joined;
+            }
+            Delta::ReasoningSignature { index, signature } => {
+                let (_, block) = self.reasoning_part(*index)?;
+                block["signature"] = Value::String(signature.clone());
+            }
             Delta::ToolCallArgs { index, json } => match self
                 .calls
                 .get_mut(index)
@@ -75,18 +118,27 @@ impl Fold {
                 None => {
                     return Err(decode_error(format!(
                         "arguments for unknown tool call {index}"
-                    )))
+                    )));
                 }
             },
             Delta::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cache_write_1h_tokens,
             } => {
-                if let Some(n) = input_tokens {
-                    self.input_tokens = *n;
-                }
-                if let Some(n) = output_tokens {
-                    self.output_tokens = *n;
+                let u = &mut self.usage;
+                for (slot, value) in [
+                    (&mut u.input_tokens, input_tokens),
+                    (&mut u.output_tokens, output_tokens),
+                    (&mut u.cache_read_tokens, cache_read_tokens),
+                    (&mut u.cache_write_tokens, cache_write_tokens),
+                    (&mut u.cache_write_1h_tokens, cache_write_1h_tokens),
+                ] {
+                    if let Some(n) = value {
+                        *slot = *n;
+                    }
                 }
             }
             Delta::Stop { reason } => self.stop = Some(reason.clone()),
@@ -94,27 +146,52 @@ impl Fold {
         Ok(())
     }
 
+    /// The text and block of the reasoning part started at `index`.
+    /// Returns `Decode` when no reasoning block started there.
+    fn reasoning_part(&mut self, index: u32) -> Result<(&mut String, &mut Value), ProviderError> {
+        let pos = *self
+            .reasoning
+            .get(&index)
+            .ok_or_else(|| decode_error(format!("reasoning for unknown block {index}")))?;
+        match &mut self.parts[pos] {
+            ContentPart::Reasoning { text, block } => Ok((text, block)),
+            _ => unreachable!("a reasoning slot always points at its reasoning part"),
+        }
+    }
+
     /// The usage the deltas so far report, at zero cost, so a reply that
     /// fails after its usage arrived can still be billed. Output: the
     /// totals the last usage delta set, zero before any.
     pub fn usage(&self) -> Usage {
         Usage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
             cost_usd_micros: 0,
+            ..self.usage
         }
     }
 
-    /// Ends the reply and builds the response. Tool arguments are parsed
-    /// as JSON (empty means `{}`), and an end-turn stop with tool calls
-    /// becomes `ToolUse`. Returns `Network` when no stop reason arrived.
+    /// Reports whether a stop delta was pushed, which a reply sends at its
+    /// end, so a stream read to its end without one was cut off.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    /// Ends the reply and builds the response.
+    ///
+    /// Tool arguments are parsed as JSON (empty means `{}`), and an end-turn
+    /// stop with tool calls becomes `ToolUse`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] of kind `Network` when no stop reason
+    /// arrived, and of kind `Decode` when tool arguments or a hosted tool's
+    /// input are not JSON.
     pub fn finish(self) -> Result<CompletionResponse, ProviderError> {
         let Fold {
             mut parts,
             calls,
             hosted,
-            input_tokens,
-            output_tokens,
+            reasoning: _,
+            usage,
             stop,
         } = self;
         let Some(mut stop) = stop else {
@@ -156,11 +233,24 @@ impl Fold {
         Ok(CompletionResponse {
             message,
             usage: Usage {
-                input_tokens,
-                output_tokens,
                 cost_usd_micros: 0,
+                ..usage
             },
             stop,
         })
     }
+}
+
+/// The key of a reasoning block that holds its readable text: Anthropic
+/// `thinking` blocks carry it there, and Gemini thought parts are
+/// rebuilt with it so both fold the same way.
+const REASONING_TEXT_KEY: &str = "thinking";
+
+/// The readable text a reasoning `block` starts with: its `thinking`
+/// field, or empty for a redacted block. Output: the text.
+fn reasoning_text(block: &Value) -> String {
+    block[REASONING_TEXT_KEY]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }

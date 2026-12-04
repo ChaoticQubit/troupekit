@@ -1,6 +1,7 @@
-use crate::block::wait;
+use crate::block::{Cancel, flag, wait, wait_or_cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
-use crate::records::{Progress, RunResult};
+use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
+use crate::records::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -55,7 +56,7 @@ impl AgentBuilder {
     }
 
     fn tool(&self, py: Python<'_>, tool: Py<PyAny>) -> PyResult<Self> {
-        let tool = Arc::new(PyTool::new(py, tool)?);
+        let tool = PyTool::shared(py, tool)?;
         Ok(AgentBuilder(self.0.tool(tool)))
     }
 
@@ -77,6 +78,24 @@ impl AgentBuilder {
 
     fn sqlite(&self, path: String) -> Self {
         AgentBuilder(self.0.sqlite(path))
+    }
+
+    fn lease_ms(&self, lease_ms: u64) -> Self {
+        AgentBuilder(self.0.lease_ms(lease_ms))
+    }
+
+    #[pyo3(signature = (path, options=None, key=None))]
+    fn sqlite_with(
+        &self,
+        path: String,
+        options: Option<SqliteOptions>,
+        key: Option<PyRef<'_, StoreKey>>,
+    ) -> Self {
+        let options = options.map_or_else(Default::default, Into::into);
+        AgentBuilder(
+            self.0
+                .sqlite_with(path, options, key.map(|key| key.0.clone())),
+        )
     }
 
     fn api_key(&self, key: String) -> Self {
@@ -170,9 +189,35 @@ impl AgentBuilder {
         AgentBuilder(self.0.memory(config.into()))
     }
 
+    fn agent_tool(&self, member: PyRef<'_, AgentBuilder>) -> Self {
+        AgentBuilder(self.0.agent_tool(member.0.clone()))
+    }
+
+    fn delegates(&self, coworkers: Vec<PyRef<'_, AgentBuilder>>) -> Self {
+        AgentBuilder(self.0.delegates(inner(&coworkers)))
+    }
+
+    fn members(&self, members: Vec<PyRef<'_, AgentBuilder>>, mode: TeamMode) -> Self {
+        AgentBuilder(self.0.members(inner(&members), mode.into()))
+    }
+
+    fn manages(&self, members: Vec<PyRef<'_, AgentBuilder>>) -> Self {
+        AgentBuilder(self.0.manages(inner(&members)))
+    }
+
+    fn handoffs(&self, agents: Vec<PyRef<'_, AgentBuilder>>) -> Self {
+        AgentBuilder(self.0.handoffs(inner(&agents)))
+    }
+
     fn build(&self, py: Python<'_>) -> PyResult<AgentHandle> {
         wait(py, self.0.build()).map(AgentHandle)
     }
+}
+
+/// The neutral builders behind `builders`, in order, so a member list
+/// forwards unchanged. Output: the neutral builders.
+fn inner(builders: &[PyRef<'_, AgentBuilder>]) -> Vec<Arc<neutral::AgentBuilder>> {
+    builders.iter().map(|b| b.0.clone()).collect()
 }
 
 /// A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
@@ -195,12 +240,50 @@ impl AgentHandle {
         wait(py, self.0.start(input))
     }
 
-    fn resume(&self, py: Python<'_>, run_id: String) -> PyResult<String> {
-        wait(py, self.0.resume(run_id))
+    #[pyo3(signature = (run_id, *, _cancel=None))]
+    fn resume(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.resume(run_id), flag(_cancel))
     }
 
-    fn resume_for(&self, py: Python<'_>, run_id: String, budget_ms: u64) -> PyResult<Progress> {
-        wait(py, self.0.resume_for(run_id, budget_ms)).map(Into::into)
+    #[pyo3(signature = (run_id, budget_ms, *, _cancel=None))]
+    fn resume_for(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        budget_ms: u64,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<Progress> {
+        wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(_cancel)).map(Into::into)
+    }
+
+    fn history(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<Checkpoint>> {
+        wait(py, self.0.history(run_id)).map(|h| h.into_iter().map(Into::into).collect())
+    }
+
+    fn fork(&self, py: Python<'_>, run_id: String, step: u64) -> PyResult<String> {
+        wait(py, self.0.fork(run_id, step))
+    }
+
+    #[pyo3(signature = (run_id, message_index, input, *, _cancel=None))]
+    fn continue_from(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        message_index: u64,
+        input: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<RunResult> {
+        wait_or_cancel(
+            py,
+            self.0.continue_from(run_id, message_index, input),
+            flag(_cancel),
+        )
+        .map(Into::into)
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

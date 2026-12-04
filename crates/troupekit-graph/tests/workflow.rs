@@ -1,7 +1,7 @@
-use serde_json::{json, Map, Value};
-use troupekit_graph::{Ask, Conditions, NodeKind, Workflow, WorkflowError};
+use serde_json::{Map, Value, json};
+use troupekit_graph::{Ask, Conditions, Flow, NodeKind, Workflow, WorkflowError};
 
-const FULL: &str = r#"
+pub(crate) const FULL: &str = r#"
 name = "plan-week"
 start = "plan"
 max_steps = 50
@@ -72,7 +72,14 @@ const HEAD: &str =
     "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\nok = 'bool'\nn = 'int'\n";
 
 fn parse(text: &str) -> Result<Workflow, WorkflowError> {
-    Workflow::parse("test/w.toml", text)
+    let wf = Workflow::parse("test/w.toml", text);
+    let flow = Flow::parse("test/w.toml", text);
+    match (&wf, &flow) {
+        (Ok(w), Ok(f)) => assert_eq!(&Flow::from(w.clone()), f, "{text}"),
+        (Err(a), Err(b)) => assert_eq!(a, b),
+        _ => panic!("parsers disagree on:\n{text}\nworkflow: {wf:?}\nflow: {flow:?}"),
+    }
+    wf
 }
 
 fn nodes(list: &[&str]) -> String {
@@ -236,10 +243,12 @@ fn rejects_missing_join() {
             ("k", "e")
         ])
     );
-    assert!(parse(&two_joins)
-        .unwrap_err()
-        .message
-        .contains("different joins"));
+    assert!(
+        parse(&two_joins)
+            .unwrap_err()
+            .message
+            .contains("different joins")
+    );
     let r = "id = 'r'\nkind = 'router'\ncondition = 'flag(ok)'";
     let outside = format!(
         "{}{}{}{}{}",
@@ -259,10 +268,12 @@ fn rejects_missing_join() {
         routed("r", "b", "false"),
         routed("r", "e", "true")
     );
-    assert!(parse(&loop_in)
-        .unwrap_err()
-        .message
-        .contains("before a join"));
+    assert!(
+        parse(&loop_in)
+            .unwrap_err()
+            .message
+            .contains("before a join")
+    );
     let no_fan_out = format!(
         "{HEAD}{}{}",
         nodes(&[TOOL_A, j, END]),
@@ -457,16 +468,36 @@ fn flag_condition_routes_on_bool() {
 #[test]
 fn workflow_trace_keys_parse() {
     use troupekit_trace::{Trace, TraceSet};
-    let body = format!("{}\n[[edges]]\nfrom = 'a'\nto = 'e'\n", nodes(&[TOOL_A, END]));
-    let with = |keys: &str| format!("{}{body}", HEAD.replacen("start = 'a'\n", &format!("start = 'a'\n{keys}"), 1));
+    let body = format!(
+        "{}\n[[edges]]\nfrom = 'a'\nto = 'e'\n",
+        nodes(&[TOOL_A, END])
+    );
+    let with = |keys: &str| {
+        format!(
+            "{}{body}",
+            HEAD.replacen("start = 'a'\n", &format!("start = 'a'\n{keys}"), 1)
+        )
+    };
     let plain = with("");
-    assert_eq!(troupekit_graph::workflow::trace_spec("w.toml", &plain).unwrap(), None);
-    let keyed = with("trace = ['graphs', 'tools']\ntrace_content = true\ntrace_file = 'traces/w.jsonl'\n");
+    assert_eq!(
+        troupekit_graph::workflow::trace_spec("w.toml", &plain).unwrap(),
+        None
+    );
+    let keyed =
+        with("trace = ['graphs', 'tools']\ntrace_content = true\ntrace_file = 'traces/w.jsonl'\n");
     assert_eq!(parse(&keyed).unwrap(), parse(&plain).unwrap());
-    let spec = troupekit_graph::workflow::trace_spec("w.toml", &keyed).unwrap().unwrap();
-    assert_eq!(spec.categories(), TraceSet::none().with(Trace::Graphs).with(Trace::Tools));
+    let spec = troupekit_graph::workflow::trace_spec("w.toml", &keyed)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spec.categories(),
+        TraceSet::none().with(Trace::Graphs).with(Trace::Tools)
+    );
     assert!(spec.content());
     assert_eq!(spec.file(), Some("traces/w.jsonl"));
-    assert_eq!(field_of(&with("trace = true\ntrace_file = '../w.jsonl'\n")), "trace_file");
+    assert_eq!(
+        field_of(&with("trace = true\ntrace_file = '../w.jsonl'\n")),
+        "trace_file"
+    );
     assert_eq!(field_of(&with("trace_content = true\n")), "trace_content");
 }

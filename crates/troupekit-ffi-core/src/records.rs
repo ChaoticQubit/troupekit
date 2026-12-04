@@ -1,17 +1,23 @@
-/// Token counts and cost of a run or step, as plain numbers.
-/// `cost_usd_micros` is millionths of a US dollar from the model price;
-/// host models are free unless priced with `host_model_priced`.
+/// Token counts and cost of a run or step; cost is millionths of a US dollar
+/// (host models are free unless `host_model_priced`). Cache token counts are
+/// parts of `input_tokens`. `cache_write_1h_tokens` is the write Anthropic keeps
+/// an hour: all of it on an Anthropic reply with no TTL split, 0 from other
+/// providers. `local_cache_hits` counts replies the local cache served.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FfiUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub local_cache_hits: u64,
 }
 
 /// Result of one finished agent run: the answer `text`, the typed
 /// output as JSON text (`output_json`), `usage`, the number of model
-/// calls and the run id text.
+/// calls, the run id text and the run ids of the members it called.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunResult {
@@ -20,12 +26,12 @@ pub struct RunResult {
     pub usage: FfiUsage,
     pub model_calls: u32,
     pub run_id: String,
+    pub member_runs: Vec<String>,
 }
 
 impl RunResult {
     /// Copies a kit run outcome into a plain record: the typed output
     /// becomes JSON text and the run id its text form.
-    /// Output: the record.
     pub(crate) fn from_outcome(outcome: &troupekit_kit::RunOutcome) -> RunResult {
         RunResult {
             text: outcome.text().to_string(),
@@ -33,6 +39,131 @@ impl RunResult {
             usage: crate::stream::usage_of(outcome.usage()),
             model_calls: outcome.model_calls(),
             run_id: outcome.run_id().to_string(),
+            member_runs: outcome
+                .member_runs()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        }
+    }
+}
+
+/// How a team leader works with its members, as the kit's `TeamMode`:
+/// `Route` picks one member, `Coordinate` delegates, `Collaborate` briefs
+/// all and combines, `Broadcast` briefs all and keeps every answer,
+/// `Tasks` delegates in passes until the leader is done.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FfiTeamMode {
+    Route,
+    #[default]
+    Coordinate,
+    Collaborate,
+    Broadcast,
+    Tasks,
+}
+
+impl From<FfiTeamMode> for troupekit_kit::TeamMode {
+    /// Maps each mode to the kit mode of the same name. Output: the mode.
+    fn from(value: FfiTeamMode) -> Self {
+        match value {
+            FfiTeamMode::Route => troupekit_kit::TeamMode::Route,
+            FfiTeamMode::Coordinate => troupekit_kit::TeamMode::Coordinate,
+            FfiTeamMode::Collaborate => troupekit_kit::TeamMode::Collaborate,
+            FfiTeamMode::Broadcast => troupekit_kit::TeamMode::Broadcast,
+            FfiTeamMode::Tasks => troupekit_kit::TeamMode::Tasks,
+        }
+    }
+}
+
+/// How a join combines what its parallel branches wrote to one key, as
+/// the kit's `Reducer`: a list (`Append`, `Extend`), an object (`Merge`),
+/// a number (`Sum`, `Min`, `Max`) or the last write (`Last`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiReducer {
+    Append,
+    Extend,
+    Merge,
+    Sum,
+    Min,
+    Max,
+    Last,
+}
+
+impl From<FfiReducer> for troupekit_kit::Reducer {
+    /// Maps each reducer to the kit reducer of the same name.
+    /// Output: the reducer.
+    fn from(value: FfiReducer) -> Self {
+        match value {
+            FfiReducer::Append => troupekit_kit::Reducer::Append,
+            FfiReducer::Extend => troupekit_kit::Reducer::Extend,
+            FfiReducer::Merge => troupekit_kit::Reducer::Merge,
+            FfiReducer::Sum => troupekit_kit::Reducer::Sum,
+            FfiReducer::Min => troupekit_kit::Reducer::Min,
+            FfiReducer::Max => troupekit_kit::Reducer::Max,
+            FfiReducer::Last => troupekit_kit::Reducer::Last,
+        }
+    }
+}
+
+/// One route of a question node: answering `label` continues the run at
+/// node `target`.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfiQuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+impl FfiQuestionRoute {
+    /// Builds a route from its answer label and target node id.
+    /// Output: the route.
+    pub fn new(label: String, target: String) -> FfiQuestionRoute {
+        FfiQuestionRoute { label, target }
+    }
+}
+
+/// One kept checkpoint of a run: its run id text, its step (0 is the run
+/// as started) and the saved state as JSON text.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfiCheckpoint {
+    pub run_id: String,
+    pub step: u64,
+    pub state_json: String,
+}
+
+impl FfiCheckpoint {
+    /// Copies a stored checkpoint into a plain record.
+    /// Output: the record.
+    pub(crate) fn from_core(cp: &troupekit_core::store::Checkpoint) -> FfiCheckpoint {
+        FfiCheckpoint {
+            run_id: cp.run_id.to_string(),
+            step: cp.step,
+            state_json: cp.state.to_string(),
+        }
+    }
+}
+
+/// A fork link: run `child` was forked from step `parent_step` of run
+/// `parent`. Run ids are text.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfiForkLink {
+    pub child: String,
+    pub parent: String,
+    pub parent_step: u64,
+}
+
+impl FfiForkLink {
+    /// Copies a stored fork link into a plain record.
+    /// Output: the record.
+    pub(crate) fn from_core(link: &troupekit_core::store::ForkLink) -> FfiForkLink {
+        FfiForkLink {
+            child: link.child().to_string(),
+            parent: link.parent().to_string(),
+            parent_step: link.parent_step(),
         }
     }
 }
@@ -61,9 +192,8 @@ pub enum Progress {
 }
 
 impl Progress {
-    /// Copies a kit `Progress` into the neutral one.
-    /// Output: `Done` or `Pending`, or `Internal` for a kit state added
-    /// later that has no neutral form yet.
+    /// Copies a kit `Progress` into the neutral one, or fails with
+    /// `Internal` for a kit state added later that has no neutral form yet.
     pub(crate) fn from_kit(progress: troupekit_kit::Progress) -> Result<Progress, crate::FfiError> {
         match progress {
             troupekit_kit::Progress::Done(text) => Ok(Progress::Done { text }),
@@ -226,7 +356,7 @@ pub struct HostHeader {
 impl HostHeader {
     /// Builds a header from `name` and `value`. `sensitive` is set for
     /// the credential headers `authorization`, `proxy-authorization`,
-    /// `x-api-key` and `x-goog-api-key`, in any case. Output: the header.
+    /// `x-api-key` and `x-goog-api-key`, in any case.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> HostHeader {
         let name = name.into();
         let sensitive = is_secret_name(&name);
@@ -290,9 +420,8 @@ pub struct HostError {
 }
 
 impl HostError {
-    /// Builds a host error from `message`.
-    /// Input: any text; it is shown to the developer and may reach the
-    /// model for a tool error. Output: the error.
+    /// Builds a host error from `message`, any text. It is shown to the
+    /// developer and may reach the model for a tool error.
     pub fn new(message: impl Into<String>) -> HostError {
         HostError {
             message: message.into(),

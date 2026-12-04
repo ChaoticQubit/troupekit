@@ -3,12 +3,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_ffi_core::{
-    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, GraphBuilder, HostError,
-    HostHeader, HostHttpRequest, HostModel, HostModelCaps, HostReply, HostRequest, HostTool,
-    HostTransport, HttpSink, TokenSink,
+    AgentBuilder, ErrorCode, EventListener, FfiEvent, FfiEventKind, FfiQuestionRoute, FfiReducer,
+    FfiTeamMode, GraphBuilder, HostError, HostHeader, HostHttpRequest, HostModel, HostModelCaps,
+    HostReply, HostRequest, HostTool, HostTransport, HttpSink, TokenSink,
 };
 
-const CASES: [&str; 26] = [
+const CASES: [&str; 44] = [
     "version_matches_core",
     "missing_model_is_config_error",
     "missing_key_names_env_not_value",
@@ -35,6 +35,24 @@ const CASES: [&str; 26] = [
     "callback_from_worker_thread_no_deadlock",
     "concurrent_runs_on_one_handle",
     "host_request_debug_hides_key",
+    "team_route_picks_one_member",
+    "crew_manager_delegates_to_member",
+    "handoff_answers_from_target",
+    "agent_tool_member_answers",
+    "member_cannot_be_its_leader",
+    "parallel_join_runs_both_branches",
+    "agent_fork_resumes_from_step",
+    "graph_fork_is_listed_in_forks",
+    "delegates_coworker_answers",
+    "join_any_takes_first_branch",
+    "reducer_appends_branch_outputs",
+    "continue_from_runs_from_message",
+    "replay_from_reruns_node",
+    "update_state_refuses_finished_run",
+    "approval_pauses_then_answer_continues",
+    "question_routes_on_answer",
+    "update_state_edits_paused_run",
+    "store_key_needs_sqlcipher",
 ];
 
 #[test]
@@ -563,7 +581,11 @@ async fn cancel_keeps_checkpoint_and_resumes() {
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(err.run_id.as_deref(), Some(run_id.as_str()));
     assert_eq!(handle.resume(run_id).await.unwrap(), "late");
-    assert_eq!(*gated.calls.lock().unwrap(), 1, "the call in flight is never sent again");
+    assert_eq!(
+        *gated.calls.lock().unwrap(),
+        1,
+        "the call in flight is never sent again"
+    );
 }
 
 const PERSONA: &str = r#"
@@ -802,9 +824,10 @@ async fn host_transport_refuses_other_origin() {
     let err = handle.run("hi".into()).await.unwrap_err();
     assert!(err.message.contains("origin"), "{err}");
     let seen = transport.seen.lock().unwrap().clone();
-    assert!(seen
-        .iter()
-        .all(|r| r.url.starts_with("https://api.stub.test/v1/")));
+    assert!(
+        seen.iter()
+            .all(|r| r.url.starts_with("https://api.stub.test/v1/"))
+    );
 }
 
 #[tokio::test]
@@ -837,12 +860,16 @@ async fn full_buffer_drops_deltas_not_lifecycle() {
     let events = pull(&stream).await;
     assert!(stream.dropped_deltas() > 0);
     assert!(deltas(&events).len() < 10_000);
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, FfiEventKind::RunStarted { .. })));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, FfiEventKind::RunFinished { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, FfiEventKind::RunStarted { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, FfiEventKind::RunFinished { .. }))
+    );
 }
 
 struct CallsBack {
@@ -911,4 +938,637 @@ fn host_request_debug_hides_key() {
     let text = format!("{request:?}");
     assert!(!text.contains("sk-contract-secret"), "{text}");
     assert!(text.contains("application/json"), "{text}");
+}
+
+fn named(name: &str, model: Arc<Scripted>) -> Arc<AgentBuilder> {
+    AgentBuilder::new(name.into())
+        .instructions("Do the work.".into())
+        .host_model(model)
+}
+
+#[tokio::test]
+async fn team_route_picks_one_member() {
+    let (billing, tech) = (says("Billing here."), says("Replace the screen."));
+    let handle = named("desk", says(r#"{"next":"tech","reason":"broken device"}"#))
+        .members(
+            vec![
+                named("billing", billing.clone()),
+                named("tech", tech.clone()),
+            ],
+            FfiTeamMode::Route,
+        )
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.run("My laptop broke".into()).await.unwrap(),
+        "Replace the screen."
+    );
+    assert!(
+        billing.seen.lock().unwrap().is_empty(),
+        "route runs one member"
+    );
+    assert!(texts_of(&tech).contains("My laptop broke"));
+}
+
+#[tokio::test]
+async fn crew_manager_delegates_to_member() {
+    let tech = says("The cable is loose.");
+    let manager = model(
+        vec![call(
+            "delegate_work",
+            r#"{"coworker": "tech", "task": "check the cable"}"#,
+        )],
+        r#"{"answer": "Fixed: the cable was loose."}"#,
+    );
+    let handle = named("manager", manager)
+        .manages(vec![named("tech", tech.clone())])
+        .build()
+        .await
+        .unwrap();
+    let text = handle.run("Fix my network".into()).await.unwrap();
+    assert_eq!(text, "Fixed: the cable was loose.");
+    assert!(texts_of(&tech).contains("check the cable"));
+}
+
+#[tokio::test]
+async fn handoff_answers_from_target() {
+    let billing = says(r#"{"next":"end","reason":"done","answer":"Refunded."}"#);
+    let tech = says(r#"{"next":"end","reason":"done","answer":"Replace the screen."}"#);
+    let handle = named(
+        "desk",
+        says(r#"{"next":"tech","reason":"hardware","answer":""}"#),
+    )
+    .handoffs(vec![
+        named("billing", billing.clone()),
+        named("tech", tech.clone()),
+    ])
+    .build()
+    .await
+    .unwrap();
+    assert_eq!(
+        handle.run("My laptop broke".into()).await.unwrap(),
+        "Replace the screen."
+    );
+    assert!(
+        billing.seen.lock().unwrap().is_empty(),
+        "only the target answers"
+    );
+}
+
+#[tokio::test]
+async fn agent_tool_member_answers() {
+    let researcher = says("Rust 1.0 shipped in 2015.");
+    let lead = model(
+        vec![call(
+            "researcher",
+            r#"{"task": "find when Rust 1.0 shipped"}"#,
+        )],
+        r#"{"answer": "It shipped in 2015."}"#,
+    );
+    let handle = named("lead", lead)
+        .agent_tool(named("researcher", researcher.clone()))
+        .build()
+        .await
+        .unwrap();
+    let result = handle
+        .run_outcome("When did Rust 1.0 ship?".into())
+        .await
+        .unwrap();
+    assert_eq!(result.text, "It shipped in 2015.");
+    assert_eq!(result.member_runs.len(), 1, "{:?}", result.member_runs);
+    assert_eq!(result.member_runs[0].len(), 36);
+    assert!(texts_of(&researcher).contains("find when Rust 1.0 shipped"));
+}
+
+#[tokio::test]
+async fn member_cannot_be_its_leader() {
+    let lead = named("lead", says("hi"));
+    let err = lead
+        .members(vec![lead.clone()], FfiTeamMode::Route)
+        .build()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(err.message.contains("own member"), "{}", err.message);
+}
+
+/// A step tool named after its node: it reads the outputs of the nodes
+/// in `feeds` and combines them with `combine`.
+struct Combine {
+    name: &'static str,
+    feeds: &'static [&'static str],
+    combine: fn(&[String]) -> String,
+}
+
+impl HostTool for Combine {
+    fn name(&self) -> String {
+        self.name.into()
+    }
+
+    fn description(&self) -> String {
+        "Combines the outputs it is fed.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        let properties: serde_json::Map<String, serde_json::Value> = self
+            .feeds
+            .iter()
+            .map(|f| ((*f).to_string(), serde_json::json!({"type": "string"})))
+            .collect();
+        serde_json::json!({"type": "object", "properties": properties, "required": self.feeds})
+            .to_string()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let fed: Vec<String> = self
+            .feeds
+            .iter()
+            .map(|f| args[*f].as_str().unwrap().to_string())
+            .collect();
+        Ok((self.combine)(&fed))
+    }
+}
+
+fn parallel_graph() -> Arc<GraphBuilder> {
+    let writer = named("writer", says("draft"));
+    GraphBuilder::new("fan".into())
+        .agent("writer".into(), writer)
+        .step(
+            "upper".into(),
+            Arc::new(Combine {
+                name: "upper",
+                feeds: &["writer"],
+                combine: |v| v[0].to_uppercase(),
+            }),
+        )
+        .step(
+            "count".into(),
+            Arc::new(Combine {
+                name: "count",
+                feeds: &["writer"],
+                combine: |v| format!("n{}", v[0].chars().count()),
+            }),
+        )
+        .step(
+            "report".into(),
+            Arc::new(Combine {
+                name: "report",
+                feeds: &["upper", "count"],
+                combine: |v| format!("{}:{}", v[0], v[1]),
+            }),
+        )
+        .parallel("writer".into(), vec!["upper".into(), "count".into()])
+        .join("both".into(), vec!["upper".into(), "count".into()])
+        .edge("both".into(), "report".into())
+}
+
+#[tokio::test]
+async fn parallel_join_runs_both_branches() {
+    let handle = parallel_graph().build().await.unwrap();
+    let output = handle.run("go".into()).await.unwrap();
+    assert!(output.contains("DRAFT:n5"), "{output}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn agent_fork_resumes_from_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = agent(says("hello"))
+        .sqlite(sqlite_path(&dir, "runs.db"))
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_outcome("hi".into()).await.unwrap();
+    let history = handle.history(result.run_id.clone()).await.unwrap();
+    assert!(history.len() >= 2, "{}", history.len());
+    assert!(history.iter().all(|cp| cp.run_id == result.run_id));
+    assert!(history.windows(2).all(|w| w[0].step < w[1].step));
+    let child = handle
+        .fork(result.run_id.clone(), history[0].step)
+        .await
+        .unwrap();
+    assert_ne!(child, result.run_id);
+    assert_eq!(handle.resume(child).await.unwrap(), "hello");
+    let missing = handle.fork(result.run_id, 10_000).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::Config);
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn agent_fork_resumes_from_step() {
+    let handle = agent(says("hello")).build().await.unwrap();
+    let result = handle.run_outcome("hi".into()).await.unwrap();
+    let err = handle.fork(result.run_id, 0).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Config);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn graph_fork_is_listed_in_forks() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = parallel_graph()
+        .sqlite(sqlite_path(&dir, "graph.db"))
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let history = handle.history(result.run_id.clone()).await.unwrap();
+    assert!(history.len() >= 2, "{}", history.len());
+    let step = history[0].step;
+    let child = handle.fork(result.run_id.clone(), step).await.unwrap();
+    let links = handle.forks(result.run_id.clone()).await.unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].child, child);
+    assert_eq!(links[0].parent, result.run_id);
+    assert_eq!(links[0].parent_step, step);
+    let replayed = handle.resume(child).await.unwrap();
+    assert!(replayed.contains("DRAFT:n5"), "{replayed}");
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn graph_fork_is_listed_in_forks() {
+    let handle = parallel_graph().build().await.unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let links = handle.forks(result.run_id).await.unwrap();
+    assert!(links.is_empty());
+}
+
+#[tokio::test]
+async fn delegates_coworker_answers() {
+    let (researcher, checker) = (says("Found it."), says("Facts hold."));
+    let lead = model(
+        vec![
+            call(
+                "delegate_work",
+                r#"{"coworker": "checker", "task": "check facts"}"#,
+            ),
+            answer("Checked."),
+        ],
+        "",
+    );
+    let handle = named("lead", lead)
+        .delegates(vec![
+            named("researcher", researcher.clone()),
+            named("checker", checker.clone()),
+        ])
+        .build()
+        .await
+        .unwrap();
+    let result = handle.run_outcome("Go".into()).await.unwrap();
+    assert_eq!(result.text, "Checked.");
+    assert_eq!(result.member_runs.len(), 1, "{:?}", result.member_runs);
+    assert!(texts_of(&checker).contains("check facts"));
+    assert!(researcher.seen.lock().unwrap().is_empty());
+}
+
+/// A step tool that reads `upper` and `count`, either of which may be
+/// null when an any-join dropped its branch, and joins them with `|`.
+struct Pick;
+
+impl HostTool for Pick {
+    fn name(&self) -> String {
+        "pick".into()
+    }
+
+    fn description(&self) -> String {
+        "Joins the branches that arrived.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        let either = serde_json::json!({"type": ["string", "null"]});
+        serde_json::json!({
+            "type": "object",
+            "properties": {"upper": either, "count": either},
+            "required": ["upper", "count"],
+        })
+        .to_string()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let text = |key: &str| args[key].as_str().unwrap_or("").to_string();
+        Ok(format!("{}|{}", text("upper"), text("count")))
+    }
+}
+
+/// A step tool that reads the list a reducing join `both` wrote and
+/// joins it with `+`.
+struct Glue;
+
+impl HostTool for Glue {
+    fn name(&self) -> String {
+        "glue".into()
+    }
+
+    fn description(&self) -> String {
+        "Joins the reduced list.".into()
+    }
+
+    fn schema_json(&self) -> String {
+        r#"{"type":"object","properties":{"both":{"type":"array","items":{"type":"string"}}},"required":["both"]}"#.into()
+    }
+
+    fn call(&self, args_json: String) -> Result<String, HostError> {
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        let parts: Vec<&str> = args["both"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        Ok(parts.join("+"))
+    }
+}
+
+fn branches(to: [&'static str; 2]) -> Arc<GraphBuilder> {
+    GraphBuilder::new("fan".into())
+        .agent("writer".into(), named("writer", says("draft")))
+        .step(
+            "upper".into(),
+            Arc::new(Combine {
+                name: "upper",
+                feeds: &["writer"],
+                combine: |v| v[0].to_uppercase(),
+            }),
+        )
+        .step(
+            to[1].into(),
+            Arc::new(Combine {
+                name: to[1],
+                feeds: &["writer"],
+                combine: |v| v[0].to_lowercase(),
+            }),
+        )
+        .parallel("writer".into(), vec![to[0].into(), to[1].into()])
+}
+
+#[tokio::test]
+async fn join_any_takes_first_branch() {
+    let handle = branches(["upper", "count"])
+        .step("pick".into(), Arc::new(Pick))
+        .join_any("first".into(), vec!["upper".into(), "count".into()])
+        .edge("first".into(), "pick".into())
+        .build()
+        .await
+        .unwrap();
+    let output = handle.run("go".into()).await.unwrap();
+    assert!(output.contains("DRAFT|"), "{output}");
+}
+
+#[tokio::test]
+async fn reducer_appends_branch_outputs() {
+    let handle = branches(["upper", "lower"])
+        .step("glue".into(), Arc::new(Glue))
+        .join("both".into(), vec!["upper".into(), "lower".into()])
+        .reducer("both".into(), FfiReducer::Append)
+        .edge("both".into(), "glue".into())
+        .build()
+        .await
+        .unwrap();
+    let output = handle.run("go".into()).await.unwrap();
+    assert!(output.contains("DRAFT+draft"), "{output}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn continue_from_runs_from_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let scripted = model(
+        vec![(Vec::new(), "hello".into()), (Vec::new(), "second".into())],
+        "third",
+    );
+    let handle = agent(scripted.clone())
+        .sqlite(sqlite_path(&dir, "runs.db"))
+        .build()
+        .await
+        .unwrap();
+    let first = handle.run_outcome("hi".into()).await.unwrap();
+    let again = handle
+        .continue_from(first.run_id.clone(), 1, String::new())
+        .await
+        .unwrap();
+    assert_ne!(again.run_id, first.run_id);
+    assert_eq!(again.text, "second");
+    let asked = handle
+        .continue_from(first.run_id.clone(), 1, "and again".into())
+        .await
+        .unwrap();
+    assert_eq!(asked.text, "third");
+    assert!(texts_of(&scripted).contains("and again"));
+    let cut = handle
+        .continue_from(first.run_id, 2, "x".into())
+        .await
+        .unwrap_err();
+    assert!(
+        cut.message.contains("user or tool message"),
+        "{}",
+        cut.message
+    );
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn continue_from_runs_from_message() {
+    let handle = agent(says("hello")).build().await.unwrap();
+    let first = handle.run_outcome("hi".into()).await.unwrap();
+    let err = handle
+        .continue_from(first.run_id, 1, String::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Config);
+}
+
+#[tokio::test]
+async fn replay_from_reruns_node() {
+    let handle = parallel_graph().build().await.unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let child = handle
+        .replay_from(result.run_id.clone(), "report".into())
+        .await
+        .unwrap();
+    assert_ne!(child, result.run_id);
+    let replayed = handle.resume(child.clone()).await.unwrap();
+    assert!(replayed.contains("DRAFT:n5"), "{replayed}");
+    let first = handle
+        .replay_from(result.run_id, "writer".into())
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, ErrorCode::Config);
+}
+
+#[tokio::test]
+async fn update_state_refuses_finished_run() {
+    let handle = parallel_graph().build().await.unwrap();
+    let result = handle.run_result("go".into()).await.unwrap();
+    let finished = handle
+        .update_state(result.run_id.clone(), "upper".into(), r#""EDITED""#.into())
+        .await
+        .unwrap_err();
+    assert_eq!(finished.code, ErrorCode::Graph);
+    let secret = "{not json sk-update-state-0001";
+    let bad = handle
+        .update_state(result.run_id, "upper".into(), secret.into())
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidArgument);
+    assert!(!bad.message.contains("sk-update-state-0001"));
+}
+
+fn case_step(name: &'static str, combine: fn(&[String]) -> String) -> Arc<Combine> {
+    Arc::new(Combine {
+        name,
+        feeds: &["writer"],
+        combine,
+    })
+}
+
+fn approval_graph() -> Arc<GraphBuilder> {
+    GraphBuilder::new("gate".into())
+        .agent("writer".into(), named("writer", says("draft")))
+        .approval("ok".into(), "Ship it?".into())
+        .step("upper".into(), case_step("upper", |v| v[0].to_uppercase()))
+        .edge("writer".into(), "ok".into())
+        .edge("ok".into(), "upper".into())
+}
+
+async fn paused_run(handle: &troupekit_ffi_core::GraphHandle) -> String {
+    let paused = handle.run("go".into()).await.unwrap_err();
+    assert_eq!(paused.code, ErrorCode::Paused, "{}", paused.message);
+    paused.run_id.expect("a paused run names its run id")
+}
+
+#[tokio::test]
+async fn approval_pauses_then_answer_continues() {
+    let handle = approval_graph().build().await.unwrap();
+    let run_id = paused_run(&handle).await;
+    let output = handle
+        .answer(run_id, "ok".into(), "true".into())
+        .await
+        .unwrap();
+    assert!(output.contains("DRAFT"), "{output}");
+    let declined = paused_run(&handle).await;
+    assert!(
+        handle
+            .answer(declined, "ok".into(), "false".into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn question_routes_on_answer() {
+    let handle = GraphBuilder::new("ask".into())
+        .agent("writer".into(), named("writer", says("Draft")))
+        .question(
+            "pick".into(),
+            "Loud or quiet?".into(),
+            vec![
+                FfiQuestionRoute::new("loud".into(), "upper".into()),
+                FfiQuestionRoute::new("quiet".into(), "lower".into()),
+            ],
+        )
+        .step("upper".into(), case_step("upper", |v| v[0].to_uppercase()))
+        .step("lower".into(), case_step("lower", |v| v[0].to_lowercase()))
+        .edge("writer".into(), "pick".into())
+        .build()
+        .await
+        .unwrap();
+    let run_id = paused_run(&handle).await;
+    let output = handle
+        .answer(run_id, "pick".into(), r#""quiet""#.into())
+        .await
+        .unwrap();
+    assert!(output.contains("draft"), "{output}");
+    assert!(!output.contains("DRAFT"), "{output}");
+}
+
+#[tokio::test]
+async fn update_state_edits_paused_run() {
+    let handle = approval_graph().build().await.unwrap();
+    let run_id = paused_run(&handle).await;
+    handle
+        .update_state(run_id.clone(), "writer".into(), r#""edited""#.into())
+        .await
+        .unwrap();
+    let output = handle
+        .answer(run_id, "ok".into(), "true".into())
+        .await
+        .unwrap();
+    assert!(output.contains("EDITED"), "{output}");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn store_key_needs_sqlcipher() {
+    use troupekit_ffi_core::{SqliteOptions, StoreDurability, StoreKey};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.db").display().to_string();
+    let key = StoreKey::new("s3cret-store-key".into()).unwrap();
+    let options = SqliteOptions {
+        durability: StoreDurability::Normal,
+    };
+    let built = agent(says("hello"))
+        .sqlite_with(path.clone(), options, Some(key))
+        .build()
+        .await;
+    if cfg!(feature = "sqlcipher") {
+        built.unwrap();
+        return;
+    }
+    let err = built.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported, "{err}");
+    assert!(err.message.contains("#239"), "{err}");
+    assert!(!err.message.contains("s3cret"), "{err}");
+    assert!(
+        !std::path::Path::new(&path).exists(),
+        "no plain file is made"
+    );
+}
+
+const CACHED: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":9}}}"#;
+
+const CACHED_SSE: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":7,\"cache_write_tokens\":9}}}\n\n\
+data: [DONE]\n\n";
+
+struct CachedReply;
+
+impl HostTransport for CachedReply {
+    fn send(&self, request: HostHttpRequest, sink: Arc<HttpSink>) -> Result<(), HostError> {
+        let streamed = String::from_utf8_lossy(&request.body)
+            .replace(' ', "")
+            .contains("\"stream\":true");
+        let (kind, body) = if streamed {
+            ("text/event-stream", CACHED_SSE)
+        } else {
+            ("application/json", CACHED)
+        };
+        sink.head(
+            200,
+            request.url,
+            vec![HostHeader::new("content-type", kind)],
+        );
+        sink.chunk(body.as_bytes().to_vec());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn usage_reports_provider_cache_tokens() {
+    let handle = AgentBuilder::new("cloud".into())
+        .instructions("Say hello.".into())
+        .catalog_toml(stub_catalog("https://api.stub.test/v1"))
+        .model("stub/m".into())
+        .retries(0)
+        .host_transport(Arc::new(CachedReply))
+        .build()
+        .await
+        .unwrap();
+    let usage = handle.run_outcome("hi".into()).await.unwrap().usage;
+    assert_eq!(usage.input_tokens, 20, "{usage:?}");
+    assert_eq!(usage.cache_read_tokens, 7, "{usage:?}");
+    assert_eq!(usage.cache_write_tokens, 9, "{usage:?}");
 }

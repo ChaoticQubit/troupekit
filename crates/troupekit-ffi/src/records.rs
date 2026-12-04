@@ -3,9 +3,9 @@ use troupekit_ffi_core as neutral;
 
 const UNMIRRORED: &str = "troupekit-ffi has no mirror for a new neutral variant";
 
-/// Process-wide settings for `initialize`, mirrored from `RuntimeSettings`.
-/// The neutral layer checks the bounds of plan section 8 (S1 to S3).
-/// Input: worker threads, max caller string bytes, event buffer size.
+/// Process-wide settings for `initialize`, mirrored from `RuntimeSettings`:
+/// worker threads, the largest caller string in bytes and the stream
+/// event buffer. The neutral layer checks the bounds.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct RuntimeSettings {
     pub worker_threads: u32,
@@ -25,12 +25,21 @@ impl From<RuntimeSettings> for neutral::RuntimeSettings {
 
 /// Token counts and cost of a step or a run, mirrored from `FfiUsage`.
 /// Output only: built from the neutral value, never read back.
-/// Cost is in millionths of a US dollar.
+/// Cost is in millionths of a US dollar. The cache counts mean what
+/// they mean on `FfiUsage`; `cache_write_1h_tokens` is part of `cache_write_tokens`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: u64,
+    #[uniffi(default = 0)]
+    pub cache_read_tokens: u64,
+    #[uniffi(default = 0)]
+    pub cache_write_tokens: u64,
+    #[uniffi(default = 0)]
+    pub cache_write_1h_tokens: u64,
+    #[uniffi(default = 0)]
+    pub local_cache_hits: u64,
 }
 
 impl From<neutral::FfiUsage> for Usage {
@@ -39,6 +48,10 @@ impl From<neutral::FfiUsage> for Usage {
             input_tokens: value.input_tokens,
             output_tokens: value.output_tokens,
             cost_usd_micros: value.cost_usd_micros,
+            cache_read_tokens: value.cache_read_tokens,
+            cache_write_tokens: value.cache_write_tokens,
+            cache_write_1h_tokens: value.cache_write_1h_tokens,
+            local_cache_hits: value.local_cache_hits,
         }
     }
 }
@@ -53,6 +66,7 @@ pub struct RunResult {
     pub usage: Usage,
     pub model_calls: u32,
     pub run_id: String,
+    pub member_runs: Vec<String>,
 }
 
 impl From<neutral::RunResult> for RunResult {
@@ -63,6 +77,110 @@ impl From<neutral::RunResult> for RunResult {
             usage: value.usage.into(),
             model_calls: value.model_calls,
             run_id: value.run_id,
+            member_runs: value.member_runs,
+        }
+    }
+}
+
+/// How a team leader works with its members, mirrored from `FfiTeamMode`.
+/// Input only: `Route` picks one member, `Coordinate` delegates,
+/// `Collaborate` and `Broadcast` brief all, `Tasks` works in passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum TeamMode {
+    Route,
+    Coordinate,
+    Collaborate,
+    Broadcast,
+    Tasks,
+}
+
+impl From<TeamMode> for neutral::FfiTeamMode {
+    fn from(value: TeamMode) -> Self {
+        match value {
+            TeamMode::Route => neutral::FfiTeamMode::Route,
+            TeamMode::Coordinate => neutral::FfiTeamMode::Coordinate,
+            TeamMode::Collaborate => neutral::FfiTeamMode::Collaborate,
+            TeamMode::Broadcast => neutral::FfiTeamMode::Broadcast,
+            TeamMode::Tasks => neutral::FfiTeamMode::Tasks,
+        }
+    }
+}
+
+/// How a join combines its branches' writes, mirrored from `FfiReducer`.
+/// Input only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Reducer {
+    Append,
+    Extend,
+    Merge,
+    Sum,
+    Min,
+    Max,
+    Last,
+}
+
+impl From<Reducer> for neutral::FfiReducer {
+    fn from(value: Reducer) -> Self {
+        match value {
+            Reducer::Append => neutral::FfiReducer::Append,
+            Reducer::Extend => neutral::FfiReducer::Extend,
+            Reducer::Merge => neutral::FfiReducer::Merge,
+            Reducer::Sum => neutral::FfiReducer::Sum,
+            Reducer::Min => neutral::FfiReducer::Min,
+            Reducer::Max => neutral::FfiReducer::Max,
+            Reducer::Last => neutral::FfiReducer::Last,
+        }
+    }
+}
+
+/// One route of a question node, mirrored from `FfiQuestionRoute`:
+/// answering `label` continues at node `target`. Input only.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct QuestionRoute {
+    pub label: String,
+    pub target: String,
+}
+
+impl From<QuestionRoute> for neutral::FfiQuestionRoute {
+    fn from(value: QuestionRoute) -> Self {
+        neutral::FfiQuestionRoute::new(value.label, value.target)
+    }
+}
+
+/// One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
+/// The state is JSON text. Output only.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Checkpoint {
+    pub run_id: String,
+    pub step: u64,
+    pub state_json: String,
+}
+
+impl From<neutral::FfiCheckpoint> for Checkpoint {
+    fn from(value: neutral::FfiCheckpoint) -> Self {
+        Checkpoint {
+            run_id: value.run_id,
+            step: value.step,
+            state_json: value.state_json,
+        }
+    }
+}
+
+/// A fork link, mirrored from `FfiForkLink`: run `child` was forked
+/// from step `parent_step` of run `parent`. Output only.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ForkLink {
+    pub child: String,
+    pub parent: String,
+    pub parent_step: u64,
+}
+
+impl From<neutral::FfiForkLink> for ForkLink {
+    fn from(value: neutral::FfiForkLink) -> Self {
+        ForkLink {
+            child: value.child,
+            parent: value.parent,
+            parent_step: value.parent_step,
         }
     }
 }
@@ -334,7 +452,6 @@ impl From<neutral::HostHeader> for HostHeader {
 impl From<HostHeader> for neutral::HostHeader {
     /// Builds the neutral header; a header the host marked sensitive stays
     /// sensitive, and the neutral layer also flags credential header names.
-    /// Input: the mirror. Output: the neutral header.
     fn from(value: HostHeader) -> Self {
         let mut header = neutral::HostHeader::new(value.name, value.value);
         header.sensitive = header.sensitive || value.sensitive;
@@ -345,7 +462,6 @@ impl From<HostHeader> for neutral::HostHeader {
 impl fmt::Debug for HostHeader {
     /// Writes the neutral layer's redacting form, so Kotlin `toString` and
     /// Swift `debugDescription` never show a credential value.
-    /// Input: the formatter. Output: the neutral `Debug` text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&neutral::HostHeader::from(self.clone()), f)
     }
@@ -353,7 +469,7 @@ impl fmt::Debug for HostHeader {
 
 impl fmt::Display for HostHeader {
     /// Same text as `Debug`; Swift `description` and Kotlin `toString`
-    /// read this one. Input: the formatter. Output: the redacted text.
+    /// read this one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
     }
@@ -384,8 +500,7 @@ impl From<neutral::HostHttpRequest> for HostHttpRequest {
 
 impl From<HostHttpRequest> for neutral::HostHttpRequest {
     /// Builds the neutral request, keeping every header's `sensitive` flag.
-    /// Input: the mirror. Output: the neutral request, used for its
-    /// redacting `Debug`.
+    /// The neutral request is used for its redacting `Debug`.
     fn from(value: HostHttpRequest) -> Self {
         let mut request = neutral::HostHttpRequest::default();
         request.method = value.method;
@@ -398,7 +513,6 @@ impl From<HostHttpRequest> for neutral::HostHttpRequest {
 
 impl fmt::Debug for HostHttpRequest {
     /// Writes the neutral layer's form, with credential headers redacted.
-    /// Input: the formatter. Output: the neutral `Debug` text.
     /// Swift and Kotlin print this for the request.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&neutral::HostHttpRequest::from(self.clone()), f)
@@ -407,7 +521,6 @@ impl fmt::Debug for HostHttpRequest {
 
 impl fmt::Display for HostHttpRequest {
     /// Same text as `Debug`, for Swift `description` and Kotlin `toString`.
-    /// Input: the formatter. Output: the redacted text.
     /// Never shows a credential header value.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)

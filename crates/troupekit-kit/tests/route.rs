@@ -73,6 +73,31 @@ async fn route_file_reads_and_bounds_the_policy() {
     assert!(err.to_string().contains("colour"), "{err}");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_named_pipe_route_file_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("route.toml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tx.send(runtime.block_on(config_error(echo().route_file(&fifo))))
+            .unwrap();
+    });
+    let text = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("build blocked on a named pipe route file");
+    assert!(text.contains("is not a regular file"), "{text}");
+}
+
 #[cfg(feature = "knowledge")]
 #[tokio::test]
 async fn private_agent_refuses_cloud_embedder() {
@@ -210,6 +235,36 @@ async fn route_cap_is_shared_through_the_agent_ledger() {
     assert_eq!(fresh.run("hi").await.unwrap(), "Hello! You said: hi");
 }
 
+#[tokio::test]
+async fn a_spent_daily_cap_fails_the_run_without_retries() {
+    use std::sync::Arc;
+    use troupekit_core::store::UsageLedger;
+    let capped = policy(
+        "name = \"office\"\n[budget]\ncloud_usd_per_day = 0.0001\n[[target]]\nid = \"cloud\"\n",
+    );
+    let paid = troupekit_providers::Price {
+        input_usd_micros_per_mtok: 100_000_000,
+        ..troupekit_providers::Price::FREE
+    };
+    let ledger: Arc<dyn UsageLedger> = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let agent = || {
+        echo()
+            .price(paid)
+            .retries(3)
+            .route(capped.clone())
+            .ledger(ledger.clone())
+    };
+    let first = agent().build().await.unwrap();
+    assert_eq!(first.run("hi").await.unwrap(), "Hello! You said: hi");
+    let second = agent().build().await.unwrap();
+    let err = second.run("hi").await.unwrap_err();
+    assert!(
+        matches!(err, troupekit::KitError::Failed { .. }),
+        "a spent daily cap stops the run instead of retrying: {err:?}"
+    );
+    assert!(err.to_string().contains("budget"), "{err}");
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn route_cap_survives_rebuild_in_sqlite_storage() {
@@ -239,14 +294,14 @@ async fn route_cap_survives_rebuild_in_sqlite_storage() {
     );
 }
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(serde::Deserialize, troupekit::JsonSchema)]
 struct Query {
     q: String,
 }
 
 #[tokio::test]
 async fn private_agent_refuses_network_tools() {
-    use troupekit_tools::{hosted, typed_tool, HostedTool, ToolContext, ToolOutput};
+    use troupekit_tools::{HostedTool, ToolContext, ToolOutput, hosted, typed_tool};
     let search = typed_tool(
         "web_search",
         "Search.",

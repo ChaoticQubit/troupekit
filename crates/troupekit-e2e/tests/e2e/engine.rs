@@ -1,6 +1,6 @@
 use crate::harness::Mode;
 use crate::row;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use troupekit::agent::{PersonaLoader, SimpleIo};
@@ -9,7 +9,7 @@ use troupekit::core::ids::RunId;
 use troupekit::graph::{GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit::host::{EventLog, TickOptions, WorkOptions};
 use troupekit::tools::ToolRegistry;
-use troupekit::{tool, AsTool, Json, Troupe};
+use troupekit::{AsTool, Json, Troupe, tool};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -222,10 +222,15 @@ async fn triage(answer: &str) -> String {
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_eq!(done.state()["answer"], json!(answer));
     let events = log.events(id);
+    let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "one event per seq, in order, across the pause: {seqs:?}"
+    );
     assert_eq!(
-        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        (0..events.len() as u64).collect::<Vec<_>>(),
-        "one event per seq, in order, across the pause"
+        seqs.windows(2).filter(|w| w[1] - w[0] > 1).count(),
+        1,
+        "only the resume lifts the seq to a fresh range: {seqs:?}"
     );
     assert!(
         events

@@ -1,21 +1,27 @@
 use super::{BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
 use async_trait::async_trait;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use troupekit_agent::{
-    AgentError, AgentIo, AgentRun, EvalRegistry, EventSink, ModelHandle, UsageLedger,
+    AgentError, AgentIo, AgentRun, Embedder, EvalRegistry, EventSink, ModelHandle, UsageLedger,
 };
 use troupekit_core::clock::Clock;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::{Event, EventBody};
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::CheckpointStore;
-use troupekit_tools::ToolRegistry;
+use troupekit_core::store::{
+    BranchWrite, Checkpoint, CheckpointStore, ForkLink, InteractionStore, JobQueue, JobState,
+    LeaseKeeper, ResponseCache, VectorStore,
+};
+use troupekit_graph::GraphError;
+use troupekit_graph::settle::settle_lost;
+use troupekit_tools::{OwedEntry, ToolRegistry};
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
 /// `MIN_CAPACITY` to `MAX_CAPACITY`) bounds queued events: when full a new
@@ -77,14 +83,13 @@ struct CancelState {
 
 impl Cancel {
     /// Asks the run to stop at its next step boundary and wakes a retry
-    /// wait. Input: none. Output: none. Never blocks.
+    /// wait. Never blocks.
     pub(crate) fn set(&self) {
         self.0.set.store(true, Ordering::SeqCst);
         self.0.changed.notify_waiters();
     }
 
-    /// Whether a stop was asked for. Input: none.
-    /// Output: true once `set` was called.
+    /// Reports whether a stop was asked for: true once `set` was called.
     pub(crate) fn is_set(&self) -> bool {
         self.0.set.load(Ordering::SeqCst)
     }
@@ -101,31 +106,424 @@ impl Cancel {
         }
     }
 
-    /// Sleeps for `duration` unless a stop is asked for first.
-    /// Input: the wait. Output: true when a stop cut the wait short.
+    /// Sleeps for `duration` unless a stop is asked for first, and
+    /// returns true when a stop cut the wait short.
     pub(crate) async fn sleep(&self, duration: Duration) -> bool {
         tokio::time::timeout(duration, self.wait()).await.is_ok()
+    }
+}
+
+static CLAIMS: Mutex<BTreeMap<RunId, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// The right to step one run in this process. Every path that steps a
+/// run holds its claim from before it loads the checkpoint until its
+/// work task ends, so two callers never make the same step's model and
+/// tool calls. Other processes on one store are not covered. Dropping it,
+/// also while still waiting, removes the run's entry once unused.
+pub(crate) struct Claim {
+    run_id: RunId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Claim {
+    fn entry(run_id: RunId) -> Claim {
+        let lock = CLAIMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(run_id)
+            .or_default()
+            .clone();
+        Claim {
+            run_id,
+            lock,
+            guard: None,
+        }
+    }
+
+    /// Waits until no other caller steps `run_id`, then claims it.
+    pub(crate) async fn wait(run_id: RunId) -> Claim {
+        let mut claim = Claim::entry(run_id);
+        claim.guard = Some(Arc::clone(&claim.lock).lock_owned().await);
+        claim
+    }
+
+    /// Claims `run_id` when no other caller steps it; `None` while another
+    /// caller holds it.
+    pub(crate) fn try_take(run_id: RunId) -> Option<Claim> {
+        let mut claim = Claim::entry(run_id);
+        claim.guard = Some(Arc::clone(&claim.lock).try_lock_owned().ok()?);
+        Some(claim)
+    }
+}
+
+impl Drop for Claim {
+    /// Releases the claim and drops the table entry when this was its last
+    /// user.
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            Arc::strong_count(&self.lock) >= 2,
+            "the table and this claim hold the lock"
+        );
+        if Arc::strong_count(&self.lock) == 2 {
+            claims.remove(&self.run_id);
+        }
+    }
+}
+
+/// A run's job lease, held while a kit graph steps or edits the run so
+/// host workers and other processes on the queue never step it meanwhile.
+/// `release` ends it as `prior` left the job. A private lease, on a run no
+/// worker queued, reports `prior` as `None` or a failure, so it ends only
+/// with `complete` or `fail`, never `reschedule`, and never becomes a job.
+pub(crate) struct Held {
+    queue: Arc<dyn JobQueue>,
+    keeper: LeaseKeeper,
+    prior: Option<JobState>,
+    io: Arc<dyn AgentIo>,
+}
+
+impl Held {
+    /// Leases `run_id`'s job on `queue` for `lease_ms` and keeps renewing
+    /// it. Output: the held lease, `None` while another holder's lease is
+    /// live, or the queue's error, the lease ended, for a queue that
+    /// cannot renew it.
+    pub(crate) async fn take(
+        queue: Arc<dyn JobQueue>,
+        run_id: RunId,
+        lease_ms: i64,
+        io: Arc<dyn AgentIo>,
+    ) -> Result<Option<Held>, CoreError> {
+        let Some((lease, prior)) = queue.claim(run_id, lease_ms).await? else {
+            return Ok(None);
+        };
+        assert_eq!(lease.run_id, run_id, "a claim leases the run asked for");
+        let kept = match queue.renews() {
+            true => LeaseKeeper::start(queue.clone(), lease.clone(), lease_ms).await,
+            false => Err(match queue.renew(&lease, lease_ms).await {
+                Err(e) => e,
+                Ok(()) => CoreError::Store("the job queue does not renew leases".into()),
+            }),
+        };
+        match kept {
+            Ok(keeper) => Ok(Some(Held {
+                queue,
+                keeper,
+                prior,
+                io,
+            })),
+            Err(e) => {
+                let now_ms = io.clock().now_ms();
+                let _ended = end_lease(queue.as_ref(), &lease, prior, now_ms).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns the keeper the holder checks before each save. Read only.
+    pub(crate) fn keeper(&self) -> LeaseKeeper {
+        self.keeper.clone()
+    }
+
+    /// Stops renewing and ends the lease as `prior` left the job. Output:
+    /// `Ok`, also for a lease already lost, or the queue error.
+    pub(crate) async fn release(self) -> Result<(), CoreError> {
+        self.keeper.stop();
+        let lease = self.keeper.lease();
+        let now_ms = self.io.clock().now_ms();
+        match end_lease(self.queue.as_ref(), lease, self.prior, now_ms).await {
+            Err(CoreError::Conflict { .. } | CoreError::NotFound(_)) => Ok(()),
+            ended => ended,
+        }
+    }
+}
+
+/// Leases run `run_id`'s job on `queue`, if any, for `lease_ms`, with
+/// `io`'s clock ending it as `Held` does. Output: `Some` lease, `Some(None)`
+/// without a queue, `None` while another holder's lease is live, or
+/// `Config` naming `owner` for a queue that cannot lease it.
+pub(crate) async fn try_lease(
+    owner: &str,
+    queue: Option<&Arc<dyn JobQueue>>,
+    run_id: RunId,
+    lease_ms: i64,
+    io: Arc<dyn AgentIo>,
+) -> Result<Option<Option<Held>>, KitError> {
+    let Some(queue) = queue else {
+        return Ok(Some(None));
+    };
+    match Held::take(queue.clone(), run_id, lease_ms, io).await {
+        Ok(held) => Ok(held.map(Some)),
+        Err(e) => Err(KitError::config(
+            owner,
+            format!("run {run_id} cannot be leased: {e}"),
+        )),
+    }
+}
+
+/// Leases run `run_id` as `try_lease` does. Output: the lease, `None`
+/// without a queue, or `Config` while another holder's lease is live,
+/// naming about how long it has left.
+pub(crate) async fn lease(
+    owner: &str,
+    queue: Option<&Arc<dyn JobQueue>>,
+    run_id: RunId,
+    lease_ms: i64,
+    io: Arc<dyn AgentIo>,
+) -> Result<Option<Held>, KitError> {
+    if let Some(held) = try_lease(owner, queue, run_id, lease_ms, io).await? {
+        return Ok(held);
+    }
+    let queue = queue.expect("only a job queue refuses a lease");
+    Err(held_elsewhere(owner, queue.as_ref(), run_id).await)
+}
+
+/// Records once what run `run_id` owed, `owed`, on `ledger` when `e` says
+/// another holder took the run before its step was saved, as
+/// `settle_lost` does. Output: `LeaseLost` naming what the ledger
+/// refused, or `e` unchanged otherwise.
+pub(crate) async fn settle_if_lost(
+    run_id: RunId,
+    ledger: &dyn UsageLedger,
+    owed: Vec<OwedEntry>,
+    e: KitError,
+) -> KitError {
+    match lost_conflict(e) {
+        Ok(source) => KitError::LeaseLost {
+            run_id,
+            unsettled: settle_lost(run_id, ledger, owed).await,
+            source,
+        },
+        Err(e) => e,
+    }
+}
+
+/// Splits the store conflict out of `e`, at any wrapping depth. Output:
+/// the conflict, or `e` unchanged when it is not one.
+fn lost_conflict(e: KitError) -> Result<CoreError, KitError> {
+    match e {
+        KitError::Store(c @ CoreError::Conflict { .. })
+        | KitError::Graph(GraphError::Store(c @ CoreError::Conflict { .. }))
+        | KitError::Agent(AgentError::Store(c @ CoreError::Conflict { .. })) => Ok(c),
+        KitError::InRun { run_id, source } => {
+            lost_conflict(*source).map_err(|source| KitError::InRun {
+                run_id,
+                source: Box::new(source),
+            })
+        }
+        other => Err(other),
+    }
+}
+
+tokio::task_local! {
+    /// The lease of the run whose `leased` task is running, for member
+    /// stores built before the run, which cannot be handed its keeper.
+    static HELD: LeaseKeeper;
+}
+
+/// A checkpoint store that renews a run's lease, `keeper` or else that of
+/// the run whose task calls it, before a save, which a lost lease refuses,
+/// and before a prune or branch-write drop, which a lost lease skips: a
+/// lost holder never saves or deletes what the next holder reads. Branch
+/// writes and reads pass through, kept for the next holder.
+pub(crate) struct LeasedStore {
+    inner: Arc<dyn CheckpointStore>,
+    keeper: Option<LeaseKeeper>,
+}
+
+impl LeasedStore {
+    /// Renews the lease this store checks, if any. Output: `Ok` while it
+    /// is held or there is none, or `Conflict` once it was lost.
+    async fn check(&self) -> Result<(), CoreError> {
+        let keeper = match &self.keeper {
+            Some(keeper) => Some(keeper.clone()),
+            None => HELD.try_with(LeaseKeeper::clone).ok(),
+        };
+        match keeper {
+            Some(keeper) => keeper.check().await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Returns `store` behind the lease of whichever run's task saves to it,
+/// for a member's store, which is built once and saved to by every run
+/// that calls the member. Output: the member's store.
+pub(crate) fn held_store(store: Arc<dyn CheckpointStore>) -> Arc<dyn CheckpointStore> {
+    Arc::new(LeasedStore {
+        inner: store,
+        keeper: None,
+    })
+}
+
+/// Returns `store` behind `keeper`'s lease when there is one. Output: the
+/// store a held run saves to.
+pub(crate) fn kept_store(
+    store: Arc<dyn CheckpointStore>,
+    keeper: Option<LeaseKeeper>,
+) -> Arc<dyn CheckpointStore> {
+    match keeper {
+        Some(keeper) => Arc::new(LeasedStore {
+            inner: store,
+            keeper: Some(keeper),
+        }),
+        None => store,
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for LeasedStore {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.check().await?;
+        self.inner.save(cp).await
+    }
+
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.latest(run_id).await
+    }
+
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.inner.history(run_id).await
+    }
+
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        self.inner.at(run_id, step).await
+    }
+
+    async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
+        if self.check().await.is_err() {
+            return Ok(0);
+        }
+        self.inner.prune(run_id, keep_last).await
+    }
+
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.inner.save_branch(run_id, step, write).await
+    }
+
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.inner.branch_writes(run_id, step).await
+    }
+
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        if self.check().await.is_err() {
+            return Ok(0);
+        }
+        self.inner.drop_branch_writes(run_id, below).await
+    }
+
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        self.inner.link_fork(link).await
+    }
+
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        self.inner.forks(parent).await
+    }
+}
+
+/// Refuses `owner` run `run_id`, which another worker leases on `queue`,
+/// naming about how long that lease has left on the queue's clock, or
+/// the default length when the queue cannot tell, since a killed process
+/// holds the run until then. Output: the `Config` error.
+pub(crate) async fn held_elsewhere(owner: &str, queue: &dyn JobQueue, run_id: RunId) -> KitError {
+    let message = match queue.lease_left_ms(run_id).await {
+        Ok(Some(left_ms)) => {
+            let secs = left_ms.max(0).saturating_add(999) / 1_000;
+            format!(
+                "run {run_id} is held by another worker; its lease ends in about {secs} s, \
+                 and a killed process holds the run until then; wait and retry"
+            )
+        }
+        Ok(None) => format!(
+            "run {run_id} is held by another worker until its holder's lease ends \
+             ({} s by default, 300 s for a host worker); wait and retry",
+            crate::graph::DEFAULT_LEASE_MS / 1_000
+        ),
+        Err(e) => return KitError::in_run(run_id, e.into()),
+    };
+    KitError::config(owner, message)
+}
+
+/// Ends `lease` with its job as `prior` left it: ended or failed as it
+/// was, due when it was, due at `now_ms` for an expired lease it took
+/// over. Output: the queue error.
+async fn end_lease(
+    queue: &dyn JobQueue,
+    lease: &troupekit_core::store::Lease,
+    prior: Option<JobState>,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    match prior {
+        None | Some(JobState::Done) => queue.complete(lease).await,
+        Some(JobState::Failed { error }) => queue.fail(lease, &error).await,
+        Some(JobState::Pending { due_ms }) => queue.reschedule(lease, due_ms).await,
+        Some(JobState::Leased { .. }) => queue.reschedule(lease, now_ms).await,
+    }
+}
+
+/// Spawns `work` in the current trace scope. Output: its handle.
+fn spawn_scoped<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> JoinHandle<T> {
+    match troupekit_trace::current() {
+        Some(scope) => tokio::spawn(scope.in_scope(work)),
+        None => tokio::spawn(work),
+    }
+}
+
+/// Runs `work` while `held`, run `run_id`'s lease if any, is kept: on a
+/// task of its own that is never aborted, then ends the lease once `work`
+/// ended, a panic included. Called inside `detached`, so the lease ends
+/// also after the caller drops. Output: `work`'s result, or the lease's
+/// end error after a `work` that succeeded.
+pub(crate) async fn leased<T: Send + 'static>(
+    run_id: RunId,
+    held: Option<Held>,
+    work: impl std::future::Future<Output = Result<T, KitError>> + Send + 'static,
+) -> Result<T, KitError> {
+    let Some(held) = held else {
+        return work.await;
+    };
+    let ran = spawn_scoped(HELD.scope(held.keeper(), work)).await;
+    let released = held.release().await;
+    let result = match ran {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => Err(KitError::Cancelled { run_id }),
+    };
+    match (result, released) {
+        (Ok(_), Err(e)) => Err(KitError::in_run(run_id, e.into())),
+        (result, _) => result,
     }
 }
 
 /// Runs `work` on its own task and waits for it. Dropping the returned
 /// future sets `work`'s stop flag instead of dropping `work`, so a model
 /// call in flight finishes and is billed before the run ends Cancelled.
-/// Input: the run id and the work given its flag. Output: its result.
+/// The task holds `claim` until `work` ends, also after the caller drops.
+/// Returns the result of `work`.
 pub(crate) async fn detached<T, F>(
-    run_id: RunId,
+    claim: Claim,
     work: impl FnOnce(Cancel) -> F,
 ) -> Result<T, KitError>
 where
     F: std::future::Future<Output = Result<T, KitError>> + Send + 'static,
     T: Send + 'static,
 {
+    let run_id = claim.run_id;
     let cancel = Cancel::default();
     let work = work(cancel.clone());
-    let task = match troupekit_trace::current() {
-        Some(scope) => tokio::spawn(scope.in_scope(work)),
-        None => tokio::spawn(work),
-    };
+    let task = spawn_scoped(async move {
+        let _claim = claim;
+        work.await
+    });
     let _cancel = CancelOnDrop(&cancel);
     match task.await {
         Ok(result) => result,
@@ -169,22 +567,21 @@ impl<T> RunStream<T> {
     }
 
     /// Waits for the next event of the run.
-    /// Output: the event, or `None` once the run is over and every
-    /// queued event has been read. Safe to call from several tasks.
+    ///
+    /// Returns `None` once the run is over and every queued event has been
+    /// read. Safe to call from several tasks.
     pub async fn next(&self) -> Option<Event> {
         self.queue.pop().await
     }
 
     /// Returns the run id, known before the first event.
     /// Store it to resume the run after a cancel or a restart.
-    /// Output: the id.
     pub fn run_id(&self) -> RunId {
         self.run_id
     }
 
     /// Returns how many text deltas were dropped because the buffer was
-    /// full. The answer in `finish` is complete either way.
-    /// Output: the count.
+    /// full. The answer in [`finish`](Self::finish) is complete either way.
     pub fn dropped_deltas(&self) -> u64 {
         self.queue.dropped()
     }
@@ -197,10 +594,20 @@ impl<T> RunStream<T> {
         self.cancel.set();
     }
 
-    /// Waits for the run to end and returns its result, once. Dropping
-    /// this future before the run ends cancels the run, like `cancel`.
-    /// Output: the outcome, the run's error, `Cancelled` after a cancel,
-    /// or `Config` on a second call. A panic in the run resumes here.
+    /// Waits for the run to end and returns its result, once.
+    ///
+    /// Dropping this future before the run ends cancels the run, like
+    /// [`cancel`](Self::cancel).
+    ///
+    /// # Errors
+    ///
+    /// Returns the run's own error (as from [`BuiltAgent::run`]),
+    /// [`KitError::Cancelled`] after a cancel, or [`KitError::Config`] on a
+    /// second call.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the panic when the run's task panicked.
     pub async fn finish(&self) -> Result<T, KitError> {
         let mut slot = self.task.lock().await;
         let Some(task) = slot.as_mut() else {
@@ -228,7 +635,7 @@ impl<T> RunStream<T> {
 struct CancelOnDrop<'a>(&'a Cancel);
 
 impl Drop for CancelOnDrop<'_> {
-    /// Asks the run to stop at its next step boundary. Output: none.
+    /// Asks the run to stop at its next step boundary.
     /// Safe on a run that has already ended.
     /// Never blocks.
     fn drop(&mut self) {
@@ -248,7 +655,6 @@ impl<T> Drop for RunStream<T> {
 impl<T> std::fmt::Debug for RunStream<T> {
     /// Writes the run id and the dropped delta count.
     /// The queued events are not shown.
-    /// Output: the debug text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunStream")
             .field("run_id", &self.run_id)
@@ -259,21 +665,32 @@ impl<T> std::fmt::Debug for RunStream<T> {
 
 impl BuiltAgent {
     /// Starts a run on `input` and returns its event stream once the run
-    /// id is known, with the default buffer. Fails at the call on a bad
-    /// input or setup, as `start` does. Needs no durable storage.
+    /// id is known, with the default buffer. Needs no durable storage.
+    ///
+    /// # Errors
+    ///
+    /// [`KitError::Agent`] when the input cannot start a run, such as an
+    /// empty conversation, and [`KitError::Store`] when the first
+    /// checkpoint cannot be saved. Errors of the run itself come from
+    /// [`RunStream::finish`].
     pub async fn stream(&self, input: impl Into<Input>) -> Result<RunStream, KitError> {
         self.stream_with(input, StreamSettings::default()).await
     }
 
     /// Starts a streamed run on `input` with `settings`. Events also reach
     /// the agent's own `.events(..)` sink. Fails with `Config` when the
-    /// capacity is out of range, else as `stream`.
+    /// capacity is out of range or the agent leads a team, whose runs are
+    /// graph runs and would otherwise run the leader alone, else as `stream`.
     pub async fn stream_with(
         &self,
         input: impl Into<Input>,
         settings: StreamSettings,
     ) -> Result<RunStream, KitError> {
         let inner = &self.inner;
+        if self.is_team() {
+            let m = "stream is not built yet for a team agent; use run";
+            return Err(KitError::config(&inner.persona.name, m));
+        }
         settings.check(&inner.persona.name)?;
         let messages = self.messages(input.into()).await?;
         let queue = Arc::new(Queue::new(settings.capacity));
@@ -283,6 +700,7 @@ impl BuiltAgent {
         };
         let mut run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &io).await?;
         let run_id = run.run_id();
+        let claim = Claim::wait(run_id).await;
         let store: Arc<dyn CheckpointStore> = match &inner.store {
             Some(store) => store.clone(),
             None => Arc::new(InMemCheckpoints::default()),
@@ -291,7 +709,15 @@ impl BuiltAgent {
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move { agent.finish(&io, &mut run, store.as_ref(), &stop).await };
+        let task = async move {
+            let _claim = claim;
+            let lessor = agent.clone();
+            lessor
+                .with_lease(run_id, store, move |store, _| async move {
+                    agent.finish(&io, &mut run, store.as_ref(), &stop).await
+                })
+                .await
+        };
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
@@ -396,7 +822,7 @@ pub(crate) trait BaseIo: Send + Sync + 'static {
 
 impl BaseIo for BuiltAgent {
     fn io(&self) -> &dyn AgentIo {
-        &self.inner.io
+        self.inner.io.as_ref()
     }
 }
 
@@ -445,5 +871,83 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
 
     fn clock(&self) -> &dyn Clock {
         self.base.io().clock()
+    }
+
+    fn interactions(&self) -> Option<&dyn InteractionStore> {
+        self.base.io().interactions()
+    }
+
+    fn response_cache(&self) -> Option<&dyn ResponseCache> {
+        self.base.io().response_cache()
+    }
+
+    fn cache_embedder(&self) -> Option<&dyn Embedder> {
+        self.base.io().cache_embedder()
+    }
+
+    fn cache_vectors(&self) -> Option<&dyn VectorStore> {
+        self.base.io().cache_vectors()
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use troupekit_store_sqlite::SqliteStore;
+
+    /// A store that counts the prunes and branch-write drops it was asked
+    /// for and keeps nothing.
+    #[derive(Default)]
+    struct Cleanups(AtomicUsize);
+
+    #[async_trait]
+    impl CheckpointStore for Cleanups {
+        async fn save(&self, _cp: Checkpoint) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn latest(&self, _run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+            Ok(None)
+        }
+
+        async fn prune(&self, _run_id: RunId, _keep_last: u64) -> Result<u64, CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+
+        async fn drop_branch_writes(&self, _run_id: RunId, _below: u64) -> Result<u64, CoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+    }
+
+    /// A leased store prunes and drops branch writes while its lease is
+    /// held, and once another holder ended the lease skips both, deleting
+    /// nothing, so a step already saved is not reported lost.
+    #[tokio::test]
+    async fn a_leased_store_that_lost_its_lease_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(SqliteStore::open(dir.path().join("runs.db")).await.unwrap());
+        let run_id = RunId::new();
+        let (lease, prior) = db.claim(run_id, 60_000).await.unwrap().unwrap();
+        assert_eq!(prior, None);
+        let queue: Arc<dyn JobQueue> = db.clone();
+        let keeper = LeaseKeeper::start(queue, lease.clone(), 60_000)
+            .await
+            .unwrap();
+        let cleanups = Arc::new(Cleanups::default());
+        let store = kept_store(cleanups.clone(), Some(keeper));
+        assert_eq!(store.prune(run_id, 1).await.unwrap(), 1);
+        assert_eq!(store.drop_branch_writes(run_id, 1).await.unwrap(), 1);
+        assert_eq!(cleanups.0.load(Ordering::SeqCst), 2);
+        db.complete(&lease).await.unwrap();
+        assert_eq!(store.prune(run_id, 1).await.unwrap(), 0);
+        assert_eq!(store.drop_branch_writes(run_id, 1).await.unwrap(), 0);
+        assert_eq!(
+            cleanups.0.load(Ordering::SeqCst),
+            2,
+            "a lost holder deleted data"
+        );
     }
 }

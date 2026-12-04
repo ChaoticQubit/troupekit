@@ -1,15 +1,17 @@
 use crate::error::KitError;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use troupekit_trace::{trace, Trace};
+use troupekit_trace::{Trace, trace};
 
 const MAX_LAW_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INLINE_LAW_BYTES: usize = 64 * 1024;
 const MAX_LAWS: usize = 64;
 
 /// The laws attached to an agent or graph, checked at `build`.
-/// 0.2 stores and validates them; no run proves them yet. `auto` asks
-/// the verifier to also derive laws from the code, and defaults to `true`.
+///
+/// Laws are stored and validated; no run proves them yet.
+/// [`auto`](Self::auto) asks the verifier to also derive laws from the
+/// code, and defaults to `true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Laws {
     paths: Vec<PathBuf>,
@@ -33,8 +35,8 @@ impl Laws {
     }
 
     /// Reports whether laws derived from the code are wanted.
-    /// Set with `.auto_laws(..)`; `true` unless turned off.
-    /// 0.2 records the choice only.
+    /// Set with [`Agent::auto_laws`](crate::Agent::auto_laws); `true`
+    /// unless turned off. Only the choice is recorded.
     pub fn auto(&self) -> bool {
         self.auto
     }
@@ -166,10 +168,10 @@ const O_NONBLOCK: i32 = 0o4000;
 ))]
 const O_NONBLOCK: i32 = 0;
 
-/// Opens a law file for reading without waiting on a FIFO, as the context
-/// loader does; the caller then checks the handle is a regular file.
-/// Input: the absolute path. Output: the file or the I/O error.
-fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+/// Opens a user-named file for reading without waiting on a FIFO, as the
+/// context loader does; the caller then checks the handle is a regular
+/// file.
+pub(crate) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -198,13 +200,18 @@ pub(crate) fn read_checked(
         return Err(format!("must be a .{extension} file"));
     }
     let absolute = std::path::absolute(path).map_err(|e| format!("cannot be resolved: {e}"))?;
-    assert!(absolute.is_absolute(), "std::path::absolute returns an absolute path");
+    assert!(
+        absolute.is_absolute(),
+        "std::path::absolute returns an absolute path"
+    );
     let file = match open_nonblocking(&absolute) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("does not exist".into()),
         Err(e) => return Err(format!("cannot be read: {e}")),
     };
-    let meta = file.metadata().map_err(|e| format!("cannot be read: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot be read: {e}"))?;
     if !meta.is_file() {
         return Err("is not a regular file".into());
     }
@@ -217,9 +224,8 @@ pub(crate) fn read_checked(
 }
 
 /// Reads at most `max_bytes` plus one byte, so a file that grew after its
-/// size check is refused without reading it all. Input: the opened file
-/// and the cap. Output: the bytes, `Err(None)` past the cap, or the I/O
-/// failure as text.
+/// size check is refused without reading it all. Returns the bytes,
+/// `Err(None)` past the cap, or the I/O failure as text.
 fn read_bounded(file: impl Read, max_bytes: u64) -> Result<Vec<u8>, Option<String>> {
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
@@ -237,9 +243,17 @@ mod tests {
 
     #[test]
     fn read_stops_one_byte_past_the_cap() {
-        assert_eq!(read_bounded(std::io::repeat(b'a'), MAX_LAW_FILE_BYTES).unwrap_err(), None);
+        assert_eq!(
+            read_bounded(std::io::repeat(b'a'), MAX_LAW_FILE_BYTES).unwrap_err(),
+            None
+        );
         let exact = vec![b'a'; MAX_LAW_FILE_BYTES as usize];
-        assert_eq!(read_bounded(exact.as_slice(), MAX_LAW_FILE_BYTES).unwrap().len(), exact.len());
+        assert_eq!(
+            read_bounded(exact.as_slice(), MAX_LAW_FILE_BYTES)
+                .unwrap()
+                .len(),
+            exact.len()
+        );
     }
 
     #[cfg(any(
@@ -268,10 +282,16 @@ mod tests {
     fn a_named_pipe_law_file_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("rules.bend");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
         assert!(made.success());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(read_checked(&fifo, "bend", MAX_LAW_FILE_BYTES).map(|(p, _)| p)).unwrap());
+        std::thread::spawn(move || {
+            tx.send(read_checked(&fifo, "bend", MAX_LAW_FILE_BYTES).map(|(p, _)| p))
+                .unwrap()
+        });
         let result = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("read_checked blocked on a named pipe");
@@ -284,10 +304,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::env::set_current_dir(dir.path()).unwrap();
         std::fs::write(dir.path().join("rules.bend"), "law").unwrap();
-        let drive = dir.path().components().next().unwrap().as_os_str().to_owned();
+        let drive = dir
+            .path()
+            .components()
+            .next()
+            .unwrap()
+            .as_os_str()
+            .to_owned();
         let mut relative = std::ffi::OsString::from(drive);
         relative.push("rules.bend");
-        let (resolved, _) = read_checked(&PathBuf::from(relative), "bend", MAX_LAW_FILE_BYTES).unwrap();
+        let (resolved, _) =
+            read_checked(&PathBuf::from(relative), "bend", MAX_LAW_FILE_BYTES).unwrap();
         assert!(resolved.is_absolute(), "{}", resolved.display());
         assert!(resolved.ends_with("rules.bend"), "{}", resolved.display());
     }
