@@ -6,13 +6,15 @@ use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{JobQueue, JobState, Lease};
 
-const JOB_COLUMNS: &str = "state, claim_at_ms, token, next_due_ms, error, attempts, private";
+const JOB_COLUMNS: &str =
+    "state, claim_at_ms, token, next_due_ms, error, attempts, private, held_error";
 
-/// Decodes the seven `JOB_COLUMNS` of `row`, starting at column `at`, into
-/// the job's state, its attempts and whether it is private: a lease
-/// `claim` took on a run no worker queued, or that lease's failure. Output:
-/// all three, or `CoreError::Store("corrupt store: ...")` for a bad row.
-fn to_state(row: &Row, at: usize) -> Result<(JobState, u32, bool), CoreError> {
+/// Decodes the eight `JOB_COLUMNS` of `row`, starting at column `at`, into
+/// the job's state, its attempts, whether it is private (a lease `claim`
+/// took on a run no worker queued, or that lease's failure) and, on a
+/// private lease, the error of the failed job it took over. Output: all
+/// four, or `CoreError::Store("corrupt store: ...")` for a bad row.
+fn to_state(row: &Row, at: usize) -> Result<(JobState, u32, bool, Option<String>), CoreError> {
     let state: String = row.try_get(at).map_err(pg)?;
     let claim_at_ms: Option<i64> = row.try_get(at + 1).map_err(pg)?;
     let token: Option<i64> = row.try_get(at + 2).map_err(pg)?;
@@ -20,6 +22,7 @@ fn to_state(row: &Row, at: usize) -> Result<(JobState, u32, bool), CoreError> {
     let error: Option<String> = row.try_get(at + 4).map_err(pg)?;
     let attempts: i64 = row.try_get(at + 5).map_err(pg)?;
     let private: bool = row.try_get(at + 6).map_err(pg)?;
+    let held_error: Option<String> = row.try_get(at + 7).map_err(pg)?;
     let attempts =
         u32::try_from(attempts).map_err(|_| corrupt(format!("job attempts {attempts}")))?;
     let token = token
@@ -42,12 +45,12 @@ fn to_state(row: &Row, at: usize) -> Result<(JobState, u32, bool), CoreError> {
             )));
         }
     };
-    Ok((job, attempts, private))
+    Ok((job, attempts, private, held_error))
 }
 
-/// Writes `state`, `attempts` and the private flag over the locked job
-/// row of `run`. Input: the transaction holding the row lock. Output:
-/// `Ok` or the error.
+/// Writes `state`, `attempts`, the private flag and the held error of a
+/// private lease over the locked job row of `run`. Input: the transaction
+/// holding the row lock. Output: `Ok` or the error.
 async fn write_job(
     tx: &Transaction<'_>,
     s: &str,
@@ -55,6 +58,7 @@ async fn write_job(
     state: &JobState,
     attempts: u32,
     private: bool,
+    held_error: Option<&str>,
 ) -> Result<(), CoreError> {
     assert!(
         !private
@@ -66,6 +70,10 @@ async fn write_job(
                 } | JobState::Failed { .. }
             ),
         "only a lease with no enqueue or a failure is private"
+    );
+    assert!(
+        held_error.is_none() || (private && matches!(state, JobState::Leased { .. })),
+        "only a private lease holds a failure"
     );
     let (name, claim_at_ms, token, next_due_ms, error): (
         &str,
@@ -94,7 +102,7 @@ async fn write_job(
         .execute_typed(
             &format!(
                 "UPDATE {s}.job SET state = $2, claim_at_ms = $3, token = $4, next_due_ms = $5, \
-                 error = $6, attempts = $7, private = $8 WHERE run_id = $1"
+                 error = $6, attempts = $7, private = $8, held_error = $9 WHERE run_id = $1"
             ),
             &[
                 (&run, TEXT),
@@ -105,6 +113,7 @@ async fn write_job(
                 (&error, TEXT),
                 (&attempts, INT8),
                 (&private, BOOL),
+                (&held_error, TEXT),
             ],
         )
         .await
@@ -119,7 +128,7 @@ async fn lock_job(
     tx: &Transaction<'_>,
     s: &str,
     run: &str,
-) -> Result<Option<(JobState, u32, bool)>, CoreError> {
+) -> Result<Option<(JobState, u32, bool, Option<String>)>, CoreError> {
     let row = tx
         .query_typed_opt(
             &format!("SELECT {JOB_COLUMNS} FROM {s}.job WHERE run_id = $1 FOR UPDATE"),
@@ -210,7 +219,7 @@ impl PgStore {
         let tx = self
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
-        let (state, attempts, private) = lock_job(&tx, s, &run)
+        let (state, attempts, private, _) = lock_job(&tx, s, &run)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("job for run {}", lease.run_id)))?;
         let next_due_ms = held_by(&state, actual)?;
@@ -231,7 +240,7 @@ impl PgStore {
         }
         let attempts = if keep_attempts { attempts } else { 0 };
         let private = private && matches!(next, JobState::Failed { .. });
-        write_job(&tx, s, &run, &next, attempts, private).await?;
+        write_job(&tx, s, &run, &next, attempts, private, None).await?;
         tx.commit().await.map_err(pg)
     }
 }
@@ -256,10 +265,19 @@ impl JobQueue for PgStore {
             .await
             .map_err(pg)?;
         if inserted == 0 {
-            let (state, attempts, _) = lock_job(&tx, s, &run)
+            let (state, attempts, ..) = lock_job(&tx, s, &run)
                 .await?
                 .ok_or_else(|| corrupt(format!("job {run} vanished under its insert")))?;
-            write_job(&tx, s, &run, &enqueued(state, due_ms), attempts, false).await?;
+            write_job(
+                &tx,
+                s,
+                &run,
+                &enqueued(state, due_ms),
+                attempts,
+                false,
+                None,
+            )
+            .await?;
         }
         tx.commit().await.map_err(pg)
     }
@@ -294,7 +312,7 @@ impl JobQueue for PgStore {
         let mut leases = Vec::with_capacity(rows.len());
         for row in &rows {
             let run: String = row.try_get(0).map_err(pg)?;
-            let (state, attempts, private) = to_state(row, 1)?;
+            let (state, attempts, private, _) = to_state(row, 1)?;
             assert!(!private, "claim_due takes no private job");
             let next_due_ms = match state {
                 JobState::Leased {
@@ -336,6 +354,7 @@ impl JobQueue for PgStore {
                 },
                 attempts,
                 false,
+                None,
             )
             .await?;
             leases.push(Lease {
@@ -389,7 +408,7 @@ impl JobQueue for PgStore {
             )
             .await
             .map_err(pg)?;
-        let (state, attempts, private) = lock_job(&tx, s, &run)
+        let (state, attempts, private, held_error) = lock_job(&tx, s, &run)
             .await?
             .ok_or_else(|| corrupt(format!("job {run} vanished under its insert")))?;
         let next_due_ms = match &state {
@@ -400,8 +419,17 @@ impl JobQueue for PgStore {
             _ => None,
         };
         let private = inserted == 1 || private;
-        let prior = (inserted == 0 && !(private && matches!(state, JobState::Leased { .. })))
-            .then_some(state);
+        let prior = match state {
+            _ if inserted == 1 => None,
+            JobState::Leased { .. } if private => {
+                held_error.map(|error| JobState::Failed { error })
+            }
+            state => Some(state),
+        };
+        let held_error = match &prior {
+            Some(JobState::Failed { error }) if private => Some(error.as_str()),
+            _ => None,
+        };
         let token: i64 = tx
             .query_typed_one(&format!("SELECT nextval('{s}.lease_token')"), &[])
             .await
@@ -415,7 +443,7 @@ impl JobQueue for PgStore {
             until_ms,
             next_due_ms,
         };
-        write_job(&tx, s, &run, &leased, attempts, private).await?;
+        write_job(&tx, s, &run, &leased, attempts, private, held_error).await?;
         tx.commit().await.map_err(pg)?;
         let lease = Lease {
             run_id,
@@ -442,7 +470,7 @@ impl JobQueue for PgStore {
         let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
             CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
         })?;
-        let (state, attempts, private) = lock_job(&tx, s, &run)
+        let (state, attempts, private, held_error) = lock_job(&tx, s, &run)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("job for run {}", lease.run_id)))?;
         let next_due_ms = held_by(&state, actual)?;
@@ -451,7 +479,16 @@ impl JobQueue for PgStore {
             until_ms,
             next_due_ms,
         };
-        write_job(&tx, s, &run, &renewed, attempts, private).await?;
+        write_job(
+            &tx,
+            s,
+            &run,
+            &renewed,
+            attempts,
+            private,
+            held_error.as_deref(),
+        )
+        .await?;
         tx.commit().await.map_err(pg)
     }
 
@@ -464,9 +501,7 @@ impl JobQueue for PgStore {
             .await?;
         let now = self.now_in(&tx).await?;
         let ends = match lock_job(&tx, s, &run).await? {
-            Some((JobState::Leased { until_ms, .. }, _, _)) if until_ms > now => {
-                Some(until_ms - now)
-            }
+            Some((JobState::Leased { until_ms, .. }, ..)) if until_ms > now => Some(until_ms - now),
             _ => None,
         };
         tx.commit().await.map_err(pg)?;

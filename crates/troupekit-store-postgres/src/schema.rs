@@ -123,6 +123,8 @@ CREATE INDEX usage_op_at ON {s}.usage_op (at_ms);
 const STEP_5: &str = "
 ALTER TABLE {s}.job ADD COLUMN private boolean NOT NULL DEFAULT false
     CHECK (NOT private OR state = 'failed' OR (state = 'leased' AND next_due_ms IS NULL));
+ALTER TABLE {s}.job ADD COLUMN held_error text
+    CHECK (held_error IS NULL OR (private AND state = 'leased'));
 ";
 
 const APPLICATION: &str = "troupekit";

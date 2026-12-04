@@ -12,11 +12,14 @@ pub use troupekit_core::store::{JobQueue, JobState, Lease};
 /// completing it removes the job, and only an enqueue, reschedule or
 /// retry makes it a job a worker takes, so a dead process's run is not
 /// stepped by a worker. Private jobs are leases with no enqueue or failed.
+/// `failure` is the error of the failed private job a private lease took
+/// over, so a claim after that lease expired still reports the failure.
 #[derive(Debug)]
 struct Job {
     state: JobState,
     attempts: u32,
     private: bool,
+    failure: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +98,7 @@ impl InMemQueue {
             return Ok(());
         }
         job.private = job.private && matches!(state, JobState::Failed { .. });
+        job.failure = None;
         job.state = state;
         if !keep_attempts {
             job.attempts = 0;
@@ -115,8 +119,10 @@ impl JobQueue for InMemQueue {
             state: JobState::Done,
             attempts: 0,
             private: false,
+            failure: None,
         });
         job.private = false;
+        job.failure = None;
         job.state = match job.state.clone() {
             JobState::Pending { due_ms: d } => JobState::Pending {
                 due_ms: d.min(due_ms),
@@ -212,28 +218,40 @@ impl JobQueue for InMemQueue {
             CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
         })?;
         let mut jobs = self.lock();
-        let found = jobs.map.get(&run_id).map(|j| (j.state.clone(), j.private));
+        let found = jobs
+            .map
+            .get(&run_id)
+            .map(|j| (j.state.clone(), j.private, j.failure.clone()));
         let next_due_ms = match &found {
-            Some((JobState::Leased { until_ms: held, .. }, _)) if *held > now => return Ok(None),
-            Some((JobState::Leased { next_due_ms, .. }, _)) => *next_due_ms,
+            Some((JobState::Leased { until_ms: held, .. }, ..)) if *held > now => {
+                return Ok(None);
+            }
+            Some((JobState::Leased { next_due_ms, .. }, ..)) => *next_due_ms,
             _ => None,
         };
-        let private = found.as_ref().is_none_or(|(_, p)| *p);
-        let prior = found
-            .filter(|(state, p)| !p || !matches!(state, JobState::Leased { .. }))
-            .map(|(state, _)| state);
+        let private = found.as_ref().is_none_or(|(_, p, _)| *p);
+        let prior = found.and_then(|(state, p, failure)| match state {
+            JobState::Leased { .. } if p => failure.map(|error| JobState::Failed { error }),
+            state => Some(state),
+        });
+        let failure = match &prior {
+            Some(JobState::Failed { error }) if private => Some(error.clone()),
+            _ => None,
+        };
         jobs.next_token += 1;
         let token = jobs.next_token;
         let job = jobs.map.entry(run_id).or_insert(Job {
             state: JobState::Done,
             attempts: 0,
             private,
+            failure: None,
         });
         assert!(
             !private || next_due_ms.is_none(),
             "a private lease has no enqueue"
         );
         job.private = private;
+        job.failure = failure;
         job.state = JobState::Leased {
             token,
             until_ms,
