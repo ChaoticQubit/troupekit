@@ -1282,6 +1282,132 @@ async fn a_graph_tool_step_counts_a_landed_member_write_once() {
     );
 }
 
+/// A ledger whose `lose_at`-th write, counted from 1, lands and then
+/// returns a store error, as a commit whose reply was lost does, and whose
+/// `refuse_at`-th write is refused without landing; `record_once` keeps
+/// the inner dedupe per op and key.
+struct LosesThenRefuses {
+    inner: InMemoryLedger,
+    lose_at: usize,
+    refuse_at: usize,
+    seen: AtomicUsize,
+}
+
+impl LosesThenRefuses {
+    /// Counts one write. Output: whether it lands, and its reply.
+    fn next(&self) -> (bool, Result<(), CoreError>) {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        let lost = || Err(CoreError::Store("connection reset".into()));
+        match n {
+            n if n == self.lose_at => (true, lost()),
+            n if n == self.refuse_at => (false, lost()),
+            _ => (true, Ok(())),
+        }
+    }
+}
+
+#[async_trait]
+impl UsageLedger for LosesThenRefuses {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        let (lands, reply) = self.next();
+        if lands {
+            self.inner.record(key, usage).await?;
+        }
+        reply
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        let (lands, reply) = self.next();
+        if lands {
+            self.inner.record_once(key, usage, op).await?;
+        }
+        reply
+    }
+}
+
+/// A member that finishes Done in the step whose judge call's record
+/// lands but loses its reply, so it returns owing that call, hands the
+/// debt to the graph's tool node and answers with its own Done, not a
+/// transient error. The graph's record of the debt is refused, it settles
+/// it when the run ends, and the ledger counts every call exactly once.
+#[tokio::test]
+async fn a_graph_tool_node_gets_the_answer_of_a_member_that_handed_its_debt_over() {
+    let ledger = Arc::new(LosesThenRefuses {
+        inner: InMemoryLedger::default(),
+        lose_at: 2,
+        refuse_at: 3,
+        seen: AtomicUsize::new(0),
+    });
+    let model = Arc::new(FnModel::new("fake/m", |req| {
+        let judging = req
+            .messages
+            .iter()
+            .any(|m| m.text_content().contains("Criteria:\nAnswer is short"));
+        if judging {
+            return text_reply(r#"{"score": 8, "reason": "short"}"#, 10);
+        }
+        text_reply("member answer", 10)
+    }));
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let persona = troupekit_agent::Persona::parse(
+        "test/helper.toml",
+        "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\n\
+         instructions = 'Answer it.'\nmodel = 'fake/m'\nevals = [\"judge('Answer is short', 7)\"]\n",
+    )
+    .unwrap();
+    let member = Arc::new(
+        troupekit_agent::AgentTool::new(
+            "inner",
+            "Asks the helper.",
+            persona,
+            Arc::new(member_io),
+            troupekit_agent::DelegateSettings::default(),
+        )
+        .unwrap(),
+    );
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            let member = member.clone();
+            async move { ask(&member, &ctx).await }
+        }))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = Limits {
+        scope: period("goal:1"),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", MEMBER_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert!(
+        run.state()["x"]["answer"]
+            .as_str()
+            .is_some_and(|x| x.contains("member answer")),
+        "the node did not get the member's answer: {:?}",
+        run.state()
+    );
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.seen.load(Ordering::SeqCst),
+        4,
+        "the answer and judge records, the refused hand-over record and its settle"
+    );
+    let total = ledger.inner.usage("goal:1").cost_usd_micros;
+    assert!(total > 0, "the member's calls cost something");
+    assert_eq!(
+        total,
+        run.usage().cost_usd_micros,
+        "the member's spend was not recorded exactly once"
+    );
+}
+
 /// A tool hands the graph a hold-less debt under its call op and the
 /// ledger refuses the graph's record of it: the debt stays owed under
 /// that same op, not a fresh one, and is recorded once when the ledger
