@@ -275,3 +275,61 @@ fn pause_turn_keeps_the_hosted_call() {
     assert_eq!(reply.stop, StopReason::PauseTurn);
     assert_eq!(reply.message.hosted_calls("web_search"), 1);
 }
+
+/// Decodes a one-block reply whose `usage` is `usage`.
+/// Returns the input token count the wire reports for it.
+fn input_tokens_of(usage: serde_json::Value) -> Option<u64> {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn", "usage": usage});
+    decode_body(Protocol::Anthropic, &body)
+        .unwrap()
+        .into_iter()
+        .find_map(|d| match d {
+            Delta::Usage { input_tokens, .. } => input_tokens,
+            _ => None,
+        })
+}
+
+#[test]
+fn cache_write_without_a_ttl_breakdown_counts_at_the_one_hour_rate() {
+    let usage = json!({"input_tokens": 10, "cache_creation_input_tokens": 100, "output_tokens": 5});
+    assert_eq!(input_tokens_of(usage), Some(210));
+}
+
+#[test]
+fn cache_writes_count_at_their_ttl_rates_and_reads_at_one() {
+    let usage = json!({
+        "input_tokens": 10,
+        "cache_read_input_tokens": 7,
+        "cache_creation_input_tokens": 100,
+        "cache_creation": {"ephemeral_5m_input_tokens": 61, "ephemeral_1h_input_tokens": 39},
+        "output_tokens": 5
+    });
+    assert_eq!(input_tokens_of(usage), Some(10 + 7 + 77 + 78));
+}
+
+#[test]
+fn streamed_cache_write_counts_like_the_reply() {
+    let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [],
+        "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "output_tokens": 1}}});
+    let deltas = Decoder::new(Protocol::Anthropic).event(&start).unwrap();
+    assert!(deltas.contains(&Delta::Usage {
+        input_tokens: Some(210),
+        output_tokens: Some(1)
+    }));
+}
+
+#[test]
+fn cache_write_is_never_charged_below_the_vendor_write_price() {
+    let price = troupekit_providers::catalog::Price {
+        input_usd_micros_per_mtok: 4_000_000,
+        output_usd_micros_per_mtok: 20_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+    };
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": 1_000_000,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000}, "output_tokens": 0}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(price.reply_cost_usd_micros(&reply), 5_000_000);
+}
