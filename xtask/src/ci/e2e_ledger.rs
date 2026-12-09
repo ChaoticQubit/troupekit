@@ -50,8 +50,8 @@ fn reserve_amount(args: &[String]) -> Option<Result<u64, String>> {
 
 /// The ledger total for one run: the `usage_total` cost plus the live holds
 /// on the key, with the store's `read_held` query. Input: the database and
-/// ledger key. Output: micro-dollars, 0 for no row; the holds count only when
-/// the store's hold tables exist.
+/// ledger key. Output: micro-dollars, 0 for no row; the holds count when both
+/// of the store's hold tables exist, and exactly one of them is an error.
 #[cfg(feature = "ledger")]
 pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -74,6 +74,15 @@ pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
             |r| r.get(0),
         )
         .map_err(|e| fail(1, &format!("e2e-ledger: read {}: {e}", path.display())))?;
+    if tables == 1 {
+        return Err(fail(
+            1,
+            &format!(
+                "e2e-ledger: {} has only one of usage_hold and usage_hold_key",
+                path.display()
+            ),
+        ));
+    }
     let held: i64 = if tables == 2 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -343,6 +352,40 @@ mod tests {
             .unwrap();
         drop(db);
         assert_eq!(total(&path, "run-1"), Ok(90));
+    }
+
+    #[test]
+    fn a_half_present_hold_schema_is_an_error_not_zero() {
+        for only in [
+            "create table usage_hold (id integer primary key autoincrement, amount integer not null, expires_at_ms integer not null);",
+            "create table usage_hold_key (hold integer not null, ledger_key text not null, primary key (ledger_key, hold));",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spend.db");
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "create table usage_total (ledger_key text not null primary key, input_tokens integer not null, output_tokens integer not null, cost_usd_micros integer not null);
+                 insert into usage_total values ('run-1', 0, 0, 1000);",
+            )
+            .unwrap();
+            db.execute_batch(only).unwrap();
+            drop(db);
+            assert!(total(&path, "run-1").is_err(), "{only}");
+        }
+    }
+
+    #[test]
+    fn no_hold_tables_at_all_counts_the_spend_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "create table usage_total (ledger_key text not null primary key, input_tokens integer not null, output_tokens integer not null, cost_usd_micros integer not null);
+             insert into usage_total values ('run-1', 0, 0, 1000);",
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(total(&path, "run-1"), Ok(1_000));
     }
 
     #[test]

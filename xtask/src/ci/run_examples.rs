@@ -646,63 +646,37 @@ mod tests {
         Kotlin,
     }
 
-    const PAID: [&str; 2] = [".run(", ".stream("];
-
-    const REFUSED: [&str; 8] = [
-        "run_outcome",
-        "runoutcome",
-        ".start(",
+    const REFUSED: &[&str] = &[
+        "params=",
         "parametrize",
         "parameterized",
+        "repeatedtest",
+        "flaky",
+        "reruns",
+        "retry",
+        "repeat(",
+        "foreach",
+        "map(",
+        "lambda",
+        "getattr",
+        "eval(",
+        "exec(",
+        "partial",
+        "invoke",
+        "callby",
+        "runwith",
+        "methodcaller",
+        "__getattribute__",
+        "importlib",
+        ".start(",
         "graph",
-        "stream{",
-        ".run{",
     ];
-
-    fn strip(source: &str, lang: Lang) -> String {
-        let mut text = String::new();
-        let mut rest = source;
-        while let Some(i) = rest.find("\"\"\"") {
-            text.push_str(&rest[..i]);
-            let tail = &rest[i + 3..];
-            match tail.find("\"\"\"") {
-                Some(j) => rest = &tail[j + 3..],
-                None => {
-                    rest = "";
-                    text.push_str(" unterminated_triple_quote ");
-                }
-            }
-        }
-        text.push_str(rest);
-        if matches!(lang, Lang::Kotlin) {
-            while let Some(i) = text.find("/*") {
-                let end = text[i + 2..]
-                    .find("*/")
-                    .map_or(text.len(), |j| i + 2 + j + 2);
-                text.replace_range(i..end, " ");
-            }
-        }
-        let marker = if matches!(lang, Lang::Python) {
-            "#"
-        } else {
-            "//"
-        };
-        text.lines()
-            .map(|l| l.find(marker).map_or(l, |i| &l[..i]))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 
     fn compact(text: &str) -> String {
         text.chars()
             .filter(|c| !c.is_whitespace())
             .collect::<String>()
             .to_lowercase()
-    }
-
-    fn paid(text: &str) -> u64 {
-        let c = compact(text);
-        PAID.iter().map(|p| c.matches(p).count() as u64).sum()
     }
 
     fn words(text: &str, word: &str) -> Vec<usize> {
@@ -716,107 +690,390 @@ mod tests {
             .collect()
     }
 
-    fn block_after(text: &str, from: usize) -> &str {
-        let Some(open) = text[from..].find('{').map(|i| from + i) else {
-            return &text[from..];
-        };
-        let mut depth = 0usize;
-        for (i, c) in text[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &text[from..open + i + 1];
+    fn line_of(text: &str, at: usize) -> usize {
+        text[..at].matches('\n').count() + 1
+    }
+
+    fn blank(out: &mut [u8], from: usize, to: usize) {
+        for byte in &mut out[from..to] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+
+    /// Returns the source with comments blanked and string interiors blanked
+    /// to spaces, keeping every byte offset, newline and quote delimiter.
+    /// Fails on an unterminated string or block comment.
+    fn mask(source: &str, lang: Lang) -> Result<String, String> {
+        let b = source.as_bytes();
+        let python = matches!(lang, Lang::Python);
+        let mut out = b.to_vec();
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &b[i..];
+            if (python && b[i] == b'#') || (!python && rest.starts_with(b"//")) {
+                let end = rest
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(b.len(), |p| i + p);
+                blank(&mut out, i, end);
+                i = end;
+            } else if !python && rest.starts_with(b"/*") {
+                let (mut depth, mut j) = (0usize, i);
+                loop {
+                    if j + 1 >= b.len() {
+                        return Err(format!(
+                            "unterminated comment at line {}",
+                            line_of(source, i)
+                        ));
                     }
+                    if &b[j..j + 2] == b"/*" {
+                        depth += 1;
+                        j += 2;
+                    } else if &b[j..j + 2] == b"*/" {
+                        depth -= 1;
+                        j += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(&mut out, i, j);
+                i = j;
+            } else if rest.starts_with(b"\"\"\"") || (python && rest.starts_with(b"'''")) {
+                let quote = &rest[..3];
+                let mut j = i + 3;
+                loop {
+                    if j + 3 > b.len() {
+                        return Err(format!(
+                            "unterminated string at line {}",
+                            line_of(source, i)
+                        ));
+                    }
+                    if python && b[j] == b'\\' {
+                        j += 2;
+                    } else if &b[j..j + 3] == quote {
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(&mut out, i + 3, j);
+                i = j + 3;
+            } else if b[i] == b'"' || b[i] == b'\'' {
+                let quote = b[i];
+                let mut j = i + 1;
+                while j < b.len() && b[j] != quote {
+                    if b[j] == b'\n' {
+                        return Err(format!(
+                            "unterminated string at line {}",
+                            line_of(source, i)
+                        ));
+                    }
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                if j >= b.len() {
+                    return Err(format!(
+                        "unterminated string at line {}",
+                        line_of(source, i)
+                    ));
+                }
+                blank(&mut out, i + 1, j);
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+        String::from_utf8(out).map_err(|e| e.to_string())
+    }
+
+    fn bracket(c: char, lang: Lang) -> i64 {
+        let python = matches!(lang, Lang::Python);
+        match c {
+            '(' | '[' => 1,
+            ')' | ']' => -1,
+            '{' if python => 1,
+            '}' if python => -1,
+            _ => 0,
+        }
+    }
+
+    fn nesting(code: &str, lang: Lang) -> i64 {
+        code.chars().map(|c| bracket(c, lang)).sum()
+    }
+
+    fn balanced(code: &str, lang: Lang) -> Result<(), String> {
+        let (mut depth, mut braces) = (0i64, 0i64);
+        for c in code.chars() {
+            depth += bracket(c, lang);
+            braces += i64::from(c == '{' && matches!(lang, Lang::Kotlin));
+            braces -= i64::from(c == '}' && matches!(lang, Lang::Kotlin));
+            if depth < 0 || braces < 0 {
+                return Err("closing bracket without an opening one".into());
+            }
+        }
+        if depth != 0 || braces != 0 {
+            return Err("unbalanced brackets".into());
+        }
+        Ok(())
+    }
+
+    fn statement_end(code: &str, from: usize, lang: Lang) -> usize {
+        let mut depth = 0;
+        for (i, c) in code[from..].char_indices() {
+            depth += bracket(c, lang);
+            if c == '\n' && depth <= 0 && !code[..from + i].ends_with('\\') {
+                return from + i;
+            }
+        }
+        code.len()
+    }
+
+    fn simple_prefix(prefix: &str) -> bool {
+        let mut p = prefix.trim();
+        for kw in ["val ", "var "] {
+            if let Some(rest) = p.strip_prefix(kw) {
+                p = rest.trim_start();
+                break;
+            }
+        }
+        if let Some((lhs, rhs)) = p.split_once('=') {
+            let name = lhs.split(':').next().unwrap_or("").trim();
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            p = rhs.trim();
+        }
+        let p = p.strip_prefix("await ").map_or(p, str::trim_start);
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '(' | ')' | '.' | '!' | '?'))
+    }
+
+    fn python_context(code: &str, line_start: usize) -> Result<(), String> {
+        let lines: Vec<&str> = code.lines().collect();
+        let at = code[..line_start].matches('\n').count();
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let mut min = indent(lines[at]);
+        let mut tests = 0;
+        for j in (0..at).rev() {
+            let l = lines[j];
+            if l.trim().is_empty() || indent(l) >= min {
+                continue;
+            }
+            min = indent(l);
+            let t = l.trim();
+            let def = t
+                .strip_prefix("async def ")
+                .or_else(|| t.strip_prefix("def "));
+            if let Some(name) = def {
+                if !name.starts_with("test_") {
+                    return Err(format!("paid call in a helper: {name}"));
+                }
+                let above = lines[..j].iter().rev().find(|l| !l.trim().is_empty());
+                if above.is_some_and(|l| l.trim_start().starts_with('@')) {
+                    return Err(format!("decorated test: {name}"));
+                }
+                tests += 1;
+            } else if !(t.starts_with("class ")
+                || t == "try:"
+                || t.starts_with("if ")
+                || t.starts_with("elif ")
+                || t == "else:"
+                || t.starts_with("except")
+                || t == "finally:"
+                || t.starts_with("with "))
+            {
+                return Err(format!("paid call under `{t}`"));
+            }
+        }
+        if tests == 1 {
+            Ok(())
+        } else {
+            Err("paid call outside one test function".into())
+        }
+    }
+
+    fn kotlin_context(code: &str, at: usize) -> Result<(), String> {
+        let mut open = Vec::new();
+        for (i, c) in code[..at].char_indices() {
+            match c {
+                '{' => open.push(i),
+                '}' => {
+                    open.pop();
                 }
                 _ => {}
             }
         }
-        &text[from..]
+        let mut tests = 0;
+        for o in open {
+            let line_start = code[..o].rfind('\n').map_or(0, |p| p + 1);
+            let mut header = &code[line_start..o];
+            if let Some(k) = header.rfind(['}', ';']) {
+                header = &header[k + 1..];
+            }
+            let mut h = header.trim();
+            while let Some(rest) = ["private ", "internal ", "public ", "suspend ", "open "]
+                .iter()
+                .find_map(|m| h.strip_prefix(m))
+            {
+                h = rest;
+            }
+            if h.starts_with("class ") || h.starts_with("object ") {
+                continue;
+            }
+            if let Some(sig) = h.strip_prefix("fun ") {
+                let sig = sig.trim_end().trim_end_matches("= runBlocking").trim_end();
+                let above = code[..line_start]
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty());
+                if sig.contains('=') || above.map(str::trim) != Some("@Test") {
+                    return Err(format!(
+                        "paid call in a function that is not a lone @Test: {h}"
+                    ));
+                }
+                tests += 1;
+                continue;
+            }
+            let plain = h == "try"
+                || h == "else"
+                || h == "finally"
+                || h.starts_with("if ")
+                || h.starts_with("if(")
+                || h.starts_with("else if")
+                || h.starts_with("catch");
+            if !plain {
+                return Err(format!("paid call under `{h}`"));
+            }
+        }
+        if tests == 1 {
+            Ok(())
+        } else {
+            Err("paid call outside one @Test function".into())
+        }
     }
 
-    fn indented_body(lines: &[&str], at: usize) -> String {
-        let indent = |l: &str| l.len() - l.trim_start().len();
-        let base = indent(lines[at]);
-        lines[at + 1..]
-            .iter()
-            .take_while(|l| l.trim().is_empty() || indent(l) > base)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn check_call(code: &str, dot: usize, lang: Lang) -> Result<(), String> {
+        let line_start = code[..dot].rfind('\n').map_or(0, |p| p + 1);
+        if nesting(&code[..line_start], lang) != 0 {
+            return Err("paid call inside an open bracket".into());
+        }
+        if code[..line_start].trim_end().ends_with('\\') {
+            return Err("paid call on a continued line".into());
+        }
+        if !simple_prefix(&code[line_start..dot]) {
+            return Err("paid call is not a plain statement".into());
+        }
+        let span = &code[line_start..statement_end(code, line_start, lang)];
+        let banned: &[&str] = match lang {
+            Lang::Python => &["for", "while", "lambda"],
+            Lang::Kotlin => &["for", "while"],
+        };
+        if banned.iter().any(|w| !words(span, w).is_empty())
+            || (matches!(lang, Lang::Kotlin) && (span.contains("->") || span.contains('{')))
+        {
+            return Err("paid call shares a statement with a loop or lambda".into());
+        }
+        match lang {
+            Lang::Python => python_context(code, line_start),
+            Lang::Kotlin => kotlin_context(code, dot),
+        }
     }
 
-    /// Counts the paid agent calls (`.run(`, `.stream(`) of a binding
-    /// real-model test file, ignoring comments and docstrings. Fails when
-    /// the file has a shape the count cannot bound: a loop, comprehension or
-    /// helper around a paid call, a parametrized test, `.start(`, a stream
-    /// block, `run_outcome` or a graph.
+    fn member_names(code: &str) -> Result<(), String> {
+        for (i, _) in code.match_indices('.') {
+            let name: String = code[i + 1..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .to_lowercase();
+            let paid = name.starts_with("run") || name.starts_with("stream");
+            if paid && !["run", "stream", "runblocking"].contains(&name.as_str()) {
+                return Err(format!(
+                    "unknown paid method `.{name}` at line {}",
+                    line_of(code, i)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the paid agent calls (`run`, `stream`) of a binding real-model
+    /// test file by allowlist. Every word `run` or `stream`, in code, strings
+    /// and comments alike, must be a counted call, a stream read, or prose,
+    /// and a counted call must be a plain statement inside one `@Test` or
+    /// `test_` function with no loop, lambda, decorator or open bracket
+    /// around it. Anything else is an error naming the line.
     fn scan_calls(source: &str, lang: Lang) -> Result<u64, String> {
-        let code = strip(source, lang);
-        let flat = compact(&code);
+        let flat = compact(source);
         for token in REFUSED {
             if flat.contains(token) {
                 return Err(format!("uncountable call shape `{token}`"));
             }
         }
-        if flat.contains("lambda") || flat.contains(".map(") {
-            return Err("uncountable call shape `lambda` or `map`".into());
-        }
-        match lang {
-            Lang::Python => {
-                let lines: Vec<&str> = code.lines().collect();
-                for (i, line) in lines.iter().enumerate() {
-                    let t = line.trim_start();
-                    let loops = t.starts_with("for ") || t.starts_with("while ");
-                    let inline_for = !loops && !words(t, "for").is_empty();
-                    if (loops || inline_for) && paid(line) > 0 {
-                        return Err(format!("paid call in a loop header: {t}"));
-                    }
-                    if loops && paid(&indented_body(&lines, i)) > 0 {
-                        return Err(format!("paid call in a loop: {t}"));
-                    }
-                    let def = t
-                        .strip_prefix("async def ")
-                        .or_else(|| t.strip_prefix("def "));
-                    if let Some(name) = def {
-                        let body = format!("{line}\n{}", indented_body(&lines, i));
-                        if !name.starts_with("test_") && paid(&body) > 0 {
-                            return Err(format!("paid call in a helper: {name}"));
-                        }
-                    }
-                }
-            }
-            Lang::Kotlin => {
-                for kw in [
-                    "for",
-                    "while",
-                    "repeat",
-                    "forEach",
-                    "forEachIndexed",
-                    "map",
-                    "flatMap",
-                    "onEach",
-                ] {
-                    for at in words(&code, kw) {
-                        if paid(block_after(&code, at)) > 0 {
-                            return Err(format!("paid call in a `{kw}` block"));
-                        }
-                    }
-                }
-                for at in words(&code, "fun") {
-                    let tested = code[..at]
-                        .trim_end()
-                        .trim_end_matches("suspend")
-                        .trim_end()
-                        .ends_with("@Test");
-                    if !tested && paid(block_after(&code, at)) > 0 {
-                        return Err("paid call in a function that is not a @Test".into());
-                    }
+        let code = mask(source, lang)?;
+        balanced(&code, lang)?;
+        member_names(&code)?;
+        if matches!(lang, Lang::Kotlin) {
+            for kw in ["for", "while", "do"] {
+                if !words(&code, kw).is_empty() {
+                    return Err(format!("loop keyword `{kw}` in code"));
                 }
             }
         }
-        Ok(paid(&code))
+        let mut calls = 0;
+        for word in ["run", "stream"] {
+            for at in words(source, word) {
+                let end = at + word.len();
+                let here = |why: &str| format!("line {}: `{word}` {why}", line_of(source, at));
+                let before = source[..at].trim_end();
+                let after = source[end..].trim_start();
+                let in_code = code[at..end] == *word;
+                if before.ends_with("::") {
+                    return Err(here("taken by reference"));
+                }
+                if before.ends_with('.') {
+                    if !in_code {
+                        return Err(here("is called inside a string or comment"));
+                    }
+                    if !after.starts_with('(') {
+                        return Err(here("is used without a plain call"));
+                    }
+                    let dot = code[..at].trim_end().len() - 1;
+                    check_call(&code, dot, lang).map_err(|why| here(&why))?;
+                    calls += 1;
+                } else if in_code {
+                    let line_end = code[at..].find('\n').map_or(code.len(), |p| at + p);
+                    let line = &code[at..line_end];
+                    let read = word == "stream" && after.starts_with(".next(");
+                    let bound = word == "stream"
+                        && after.starts_with('=')
+                        && !after.starts_with("==")
+                        && (line.contains(".stream(") || line.contains(".run("));
+                    if !read && !bound {
+                        return Err(here("is used outside a counted call"));
+                    }
+                } else {
+                    let tail = &source[end..];
+                    let prose = tail.starts_with("'s ")
+                        || (tail.starts_with(' ')
+                            && tail
+                                .trim_start()
+                                .chars()
+                                .next()
+                                .is_some_and(char::is_alphabetic));
+                    if !prose {
+                        return Err(here("appears in a string or comment, not as prose"));
+                    }
+                }
+            }
+        }
+        Ok(calls)
     }
 
     /// The largest `run_usd` over every persona in a test file, in
@@ -873,12 +1130,16 @@ mod tests {
     }
 
     #[test]
-    fn the_scanner_counts_real_calls_and_ignores_comments_and_docstrings() {
+    fn the_scanner_counts_real_calls_and_allows_prose_that_names_a_run() {
         let py = "PERSONA = \"\"\"\nmodel = \"m\"\nrun_usd = 0.05\n\"\"\"\n\
-                  def test_a():\n    \"\"\"Calls agent.run(x) and .stream(y).\"\"\"\n    # agent.run(z) run_outcome\n    agent.run(\"hi\")\n";
+                  def test_a():\n    \"\"\"Ends when the run ends.\"\"\"\n    # a run of the stream ends\n    agent.run(\"hi\")\n";
         assert_eq!(scan_calls(py, Lang::Python), Ok(1));
-        let kt = "/** agent.run(x) parametrize */\nclass T {\n    @Test\n    fun a() {\n        // agent.stream(q)\n        agent.run(\"hi\")\n        /* agent.run(1) */\n    }\n}\n";
+        let kt = "/** The run ends */\nclass T {\n    @Test\n    fun a() {\n        // the stream ends\n        agent.run(\"hi\")\n        /* a run ends */\n    }\n}\n";
         assert_eq!(scan_calls(kt, Lang::Kotlin), Ok(1));
+        let py_named = "def test_a():\n    # agent.run(z)\n    agent.run(\"hi\")\n";
+        assert!(scan_calls(py_named, Lang::Python).is_err());
+        let kt_named = "class T {\n    @Test\n    fun a() {\n        /* agent.stream(q) */\n        agent.run(\"hi\")\n    }\n}\n";
+        assert!(scan_calls(kt_named, Lang::Kotlin).is_err());
     }
 
     #[test]
@@ -927,6 +1188,127 @@ mod tests {
             scan_calls(kt_helper, Lang::Kotlin).is_err(),
             "kotlin helper"
         );
+    }
+
+    #[test]
+    fn the_scanner_fails_closed_on_every_reviewed_undercount() {
+        let py = |body: &str| format!("def test_a():\n{body}\n");
+        let cases_py = [
+            (
+                "black split comprehension",
+                py("    xs = [\n        agent.run(q)\n        for q in qs\n    ]"),
+            ),
+            ("map by reference", py("    xs = list(map(agent.run, qs))")),
+            ("bare reference", py("    f = agent.run\n    f(\"a\")")),
+            (
+                "fixture params",
+                "@pytest.fixture(params=[1, 2])\ndef q(request):\n    return request.param\n\ndef test_a(q):\n    agent.run(q)\n".to_string(),
+            ),
+            (
+                "flaky",
+                "@pytest.mark.flaky(reruns=3)\ndef test_a():\n    agent.run(\"hi\")\n".to_string(),
+            ),
+            (
+                "hash in a string hides a call",
+                py("    s = \"#\"; agent.run(\"a\")"),
+            ),
+            (
+                "call in a comment",
+                py("    # agent.run(\"a\")\n    agent.run(\"b\")"),
+            ),
+            (
+                "call in a string",
+                py("    s = \"agent.run(1)\"\n    agent.run(\"b\")"),
+            ),
+            (
+                "decorated test",
+                "@retrying\ndef test_a():\n    agent.run(\"hi\")\n".to_string(),
+            ),
+            (
+                "call at module level",
+                "agent.run(\"hi\")\n".to_string(),
+            ),
+            (
+                "unknown paid method",
+                py("    agent.run_with_tools(\"a\")"),
+            ),
+            (
+                "dynamic lookup",
+                py("    getattr(agent, \"run\")(\"a\")"),
+            ),
+            (
+                "backslash continuation",
+                py("    xs = [1] \\\n        if 1 else agent.run(\"a\")"),
+            ),
+            (
+                "unterminated string",
+                py("    s = \"abc\n    agent.run(\"a\")"),
+            ),
+        ];
+        let mut missed = Vec::new();
+        for (name, src) in cases_py {
+            if scan_calls(&src, Lang::Python).is_ok() {
+                missed.push(format!("python {name}"));
+            }
+        }
+        let kt =
+            |body: &str| format!("class T {{\n    @Test\n    fun a() {{\n{body}\n    }}\n}}\n");
+        let cases_kt = [
+            ("forEach reference", kt("qs.forEach(agent::run)")),
+            ("map reference", kt("qs.map(agent::run)")),
+            (
+                "star in a string erases code",
+                kt("val p = \"src/*\"\n for (i in 1..3) {\n agent.run(\"x\")\n }\n // done */"),
+            ),
+            (
+                "slashes in a string hide a call",
+                kt("val u = \"http://x\"; agent.run(\"a\")"),
+            ),
+            ("lambda call", kt("val f = { agent.run(\"a\") }\nf()")),
+            ("scope function", kt("agent.run { }")),
+            (
+                "unbraced loop",
+                kt("for (i in 1..3)\n    agent.run(\"a\")"),
+            ),
+            (
+                "repeated annotation",
+                "class T {\n    @RepeatedTest(3)\n    @Test\n    fun a() {\n        agent.run(\"hi\")\n    }\n}\n".to_string(),
+            ),
+            (
+                "extra annotation",
+                "class T {\n    @Test\n    @Retry\n    fun a() {\n        agent.run(\"hi\")\n    }\n}\n".to_string(),
+            ),
+            (
+                "run outside a function",
+                "val x = agent.run(\"hi\")\n".to_string(),
+            ),
+            (
+                "lambda block header",
+                kt("agent.also {\n agent.run(\"a\")\n }"),
+            ),
+        ];
+        for (name, src) in cases_kt {
+            if scan_calls(&src, Lang::Kotlin).is_ok() {
+                missed.push(format!("kotlin {name}"));
+            }
+        }
+        assert!(missed.is_empty(), "accepted: {missed:#?}");
+    }
+
+    #[test]
+    fn the_scanner_counts_what_it_can_prove() {
+        let triple_in_single =
+            "def test_a():\n    q = '\"\"\"'\n    agent.run(\"a\")\n    agent.run(\"b\")\n";
+        assert_eq!(scan_calls(triple_in_single, Lang::Python), Ok(2));
+        let hash_in_string =
+            "def test_a():\n    s = \"#\"\n    agent.run(\"a\")\n    agent.run(\"b\")\n";
+        assert_eq!(scan_calls(hash_in_string, Lang::Python), Ok(2));
+        let multi_line_args = "def test_a():\n    x = agent.run(\n        \"a\",\n    )\n    y = greeter().stream(\"b\")\n    stream.next()\n";
+        assert_eq!(scan_calls(multi_line_args, Lang::Python), Ok(2));
+        let prose = "def test_a():\n    \"\"\"The run's end, a stream did not end.\"\"\"\n    agent.run(\"a\")\n";
+        assert_eq!(scan_calls(prose, Lang::Python), Ok(1));
+        let kt = "import kotlinx.coroutines.runBlocking\nclass T {\n    @Test\n    fun a() = runBlocking {\n        val p = \"src/*\"\n        val u = \"http://x\"\n        try {\n            val answer = agent.run(\"hi\")\n        } catch (e: Throwable) {\n            throw e\n        }\n    }\n}\n";
+        assert_eq!(scan_calls(kt, Lang::Kotlin), Ok(1));
     }
 
     #[test]
