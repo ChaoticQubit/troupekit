@@ -418,7 +418,8 @@ impl JobQueue for PgStore {
             JobState::Leased { next_due_ms, .. } => *next_due_ms,
             _ => None,
         };
-        let private = inserted == 1 || private;
+        let private =
+            inserted == 1 || private || matches!(state, JobState::Failed { .. } | JobState::Done);
         let prior = match state {
             _ if inserted == 1 => None,
             JobState::Leased { .. } if private => {

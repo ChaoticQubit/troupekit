@@ -229,7 +229,9 @@ impl JobQueue for InMemQueue {
             Some((JobState::Leased { next_due_ms, .. }, ..)) => *next_due_ms,
             _ => None,
         };
-        let private = found.as_ref().is_none_or(|(_, p, _)| *p);
+        let private = found.as_ref().is_none_or(|(state, p, _)| {
+            *p || matches!(state, JobState::Failed { .. } | JobState::Done)
+        });
         let prior = found.and_then(|(state, p, failure)| match state {
             JobState::Leased { .. } if p => failure.map(|error| JobState::Failed { error }),
             state => Some(state),

@@ -467,7 +467,9 @@ impl JobQueue for SqliteStore {
                 _ => None,
             };
             let attempts = current.as_ref().map_or(0, |h| h.attempts);
-            let private = current.as_ref().is_none_or(|h| h.private);
+            let private = current.as_ref().is_none_or(|h| {
+                h.private || matches!(h.state, JobState::Failed { .. } | JobState::Done)
+            });
             let prior = current.and_then(|h| match h.state {
                 JobState::Leased { .. } if h.private => {
                     h.held_error.map(|error| JobState::Failed { error })
