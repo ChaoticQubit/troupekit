@@ -6,9 +6,11 @@
 
 use super::{code, fail};
 
-/// Runs the command. Input: no arguments. Output: the exit code; the
-/// total goes to stdout.
-pub fn main(_args: &[String]) -> Result<u8, String> {
+/// Runs the command. Input: no arguments to print the total, or `reserve
+/// <micro-dollars>` to add that worst case to the run row, refusing (exit 1)
+/// when it would pass the e2e cap. Output: the exit code; the total goes to
+/// stdout.
+pub fn main(args: &[String]) -> Result<u8, String> {
     let (Some(path), Some(key)) = (
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
@@ -16,11 +18,35 @@ pub fn main(_args: &[String]) -> Result<u8, String> {
         return code(Err(fail(1, "e2e-ledger: set E2E_SPEND_DB and E2E_RUN_KEY")));
     };
     let path = std::path::PathBuf::from(path);
+    if let Some(micros) = reserve_amount(args) {
+        let key = key.to_string_lossy();
+        return code(match micros {
+            Err(why) => Err(fail(1, &format!("e2e-ledger: {why}"))),
+            Ok(m) => super::run_examples::reserve_for_binding(&path, &key, m)
+                .map(|total| println!("{total}"))
+                .map_err(|why| fail(1, &format!("e2e-ledger: {why}"))),
+        });
+    }
     if !path.exists() {
         println!("0");
         return Ok(0);
     }
     code(total(&path, &key.to_string_lossy()).map(|micros| println!("{micros}")))
+}
+
+/// The amount of a `reserve <micro-dollars>` call. Input: the arguments.
+/// Output: None when the call is not a reserve, else the parsed amount or why
+/// it is invalid.
+fn reserve_amount(args: &[String]) -> Option<Result<u64, String>> {
+    if args.first().map(String::as_str) != Some("reserve") {
+        return None;
+    }
+    Some(match (args.get(1), args.len()) {
+        (Some(v), 2) => v.parse::<u64>().ok().filter(|m| *m > 0).ok_or_else(|| {
+            format!("reserve needs a positive whole number of micro-dollars, got {v}")
+        }),
+        _ => Err("usage: e2e-ledger reserve <micro-dollars>".to_string()),
+    })
 }
 
 /// The ledger total for one run. Input: the database and ledger key.
@@ -72,6 +98,43 @@ pub(crate) fn add(path: &std::path::Path, key: &str, micros: u64) -> Result<i64,
     total(path, key)
 }
 
+/// Reserves a worst-case spend in the run's ledger row before the spend
+/// can happen. Input: the database, ledger key, micro-dollars and the cap.
+/// Output: the new total, or why it was refused: the ledger is unreadable
+/// (treated as fully spent), the bound does not fit under the cap, or the
+/// write failed. A missing file reads as 0.
+pub(crate) fn reserve(
+    path: &std::path::Path,
+    key: &str,
+    micros: u64,
+    cap: u64,
+) -> Result<u64, String> {
+    let spent = if path.exists() {
+        match total(path, key) {
+            Ok(t) => {
+                u64::try_from(t).map_err(|_| "e2e ledger holds a negative total".to_string())?
+            }
+            Err(_) => {
+                return Err(format!(
+                    "e2e ledger {} cannot be read, so its budget counts as used",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        0
+    };
+    if cap.saturating_sub(spent) < micros {
+        return Err(format!(
+            "its worst case of {micros} micro-dollars does not fit under the e2e cap of {cap} after {spent} already in the e2e ledger"
+        ));
+    }
+    match add(path, key, micros) {
+        Ok(t) => Ok(u64::try_from(t).unwrap_or(u64::MAX)),
+        Err(_) => Err("its spend was not recorded in the e2e ledger".to_string()),
+    }
+}
+
 /// Without the ledger feature there is no SQLite writer. Output: exit 2.
 #[cfg(not(feature = "ledger"))]
 pub(crate) fn add(_path: &std::path::Path, _key: &str, _micros: u64) -> Result<i64, u8> {
@@ -93,6 +156,44 @@ pub(crate) fn total(_path: &std::path::Path, _key: &str) -> Result<i64, u8> {
 #[cfg(all(test, feature = "ledger"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_arguments_parse_strictly() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(reserve_amount(&a(&[])), None);
+        assert_eq!(reserve_amount(&a(&["other"])), None);
+        assert_eq!(
+            reserve_amount(&a(&["reserve", "200000"])),
+            Some(Ok(200_000))
+        );
+        for bad in [
+            &["reserve"][..],
+            &["reserve", "0"],
+            &["reserve", "-1"],
+            &["reserve", "x"],
+            &["reserve", "1", "2"],
+        ] {
+            assert!(matches!(reserve_amount(&a(bad)), Some(Err(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn reserve_records_under_the_cap_and_refuses_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        assert_eq!(reserve(&path, "run-1", 200_000, 500_000), Ok(200_000));
+        assert_eq!(reserve(&path, "run-1", 300_000, 500_000), Ok(500_000));
+        assert!(reserve(&path, "run-1", 1, 500_000).is_err());
+        assert_eq!(total(&path, "run-1"), Ok(500_000));
+    }
+
+    #[test]
+    fn reserve_refuses_an_unreadable_ledger_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        std::fs::write(&path, b"not a database, not a database, not a database").unwrap();
+        assert!(reserve(&path, "run-1", 1, 500_000).is_err());
+    }
 
     #[test]
     fn reads_the_run_row_and_zero_for_another_run() {

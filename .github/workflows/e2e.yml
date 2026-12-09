@@ -78,6 +78,7 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
+          target/debug/xtask e2e-ledger reserve 200000
           target/debug/xtask build-wheel "$RUNNER_TEMP/dist"
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
@@ -96,6 +97,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -eu
+          target/debug/xtask e2e-ledger reserve 200000
           cargo build -p troupekit-ffi --release --locked
           test -f bindings/kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt
           cd bindings/kotlin
@@ -122,7 +124,7 @@ jobs:
           ledger="$(target/debug/xtask e2e-ledger)"
           jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
-            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, examples_bound_usd_micros: (map(.bound_usd_micros // 0) | add // 0), ledger_covers: "the Rust suite rows plus the declared worst case of every started online example: run-examples adds that bound to this ledger after each example and starts an online example only when the cap less the ledger total covers its bound, and examples_bound_usd_micros is the sum of those bounds; the Python and Kotlin rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, examples_bound_usd_micros: (map(.bound_usd_micros // 0) | add // 0), ledger_covers: "the Rust suite rows plus the declared worst case of every started online example and of the Python and Kotlin rows: run-examples and the binding steps add that bound to this ledger before the spend can happen and refuse to start when the cap less the ledger total does not cover it, and examples_bound_usd_micros is the sum of the example bounds", results: .}' \
             "$E2E_RESULTS" > e2e-results.json
           jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
           echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
