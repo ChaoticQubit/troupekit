@@ -8,7 +8,6 @@ use crate::io::{AgentIo, ModelHandle};
 use crate::persona::{CacheMatch, CacheSettings, Persona, SavedTrace, open_trace};
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
-use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -17,6 +16,7 @@ use troupekit_context::embed::{Embedder, Meter, embed_checked, worst_cost_usd_mi
 use troupekit_core::error::{CoreError, ProviderErrorKind};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
+use troupekit_core::join::join_all;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::redact::{RedactConfig, Redactor};
 use troupekit_core::store::{

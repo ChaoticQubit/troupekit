@@ -7,6 +7,13 @@ on:
       - 'xtask/**'
       - '.cargo/config.toml'
       - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - 'xtask/**'
+      - '.cargo/config.toml'
+      - '.github/workflows/docs.yml'
   workflow_run:
     workflows: [release]
     types: [completed]
@@ -28,6 +35,8 @@ jobs:
     name: build site and PDF
     if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.published.outputs.published }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -46,10 +55,19 @@ jobs:
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
 
+      - name: Check the version on this commit is published on crates.io
+        id: published
+        shell: bash
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "troupekit") | .version')"
+          test -n "$version"
+          cargo xtask publish-crates --check "$version" >> "$GITHUB_OUTPUT"
+
       - name: Test the site tooling
         run: cargo test -p xtask --locked
 
-      - name: Check the docs workflow deploys only after a release
+      - name: Check the docs workflow deploys only released docs
         run: cargo xtask workflow-test .
 
       - name: Check code samples against their sources
@@ -128,7 +146,7 @@ jobs:
 
   deploy:
     name: deploy to GitHub Pages
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.build.outputs.published == 'true') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && needs.build.outputs.published == 'true'))
     needs: build
     runs-on: ubuntu-latest
     permissions:

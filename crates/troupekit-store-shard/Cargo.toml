@@ -24,9 +24,9 @@ sqlite = ["dep:troupekit-store-sqlite"]
 [dev-dependencies]
 troupekit-store-shard = { path = ".", features = ["sqlite"] }
 tempfile = "3"
-troupekit-store-sqlite = { path = "../troupekit-store-sqlite" }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.1" }
 troupekit-store-conformance = { path = "../troupekit-store-conformance" }
-troupekit-host = { path = "../troupekit-host", default-features = false }
+troupekit-host = { path = "../troupekit-host", default-features = false, version = "0.4.1" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 serde_json.workspace = true
 

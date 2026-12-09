@@ -295,6 +295,8 @@ jobs:
           restore-keys: ${{ runner.os }}-test-
       - name: boundary
         run: cargo xtask check-boundary
+      - name: dependency budget
+        run: cargo xtask dep-budget
       - name: release-build assertions
         run: cargo xtask check-asserts
       - name: test changed crates
@@ -548,6 +550,7 @@ jobs:
         shell: bash
         run: |
           cargo xtask no-warnings cargo test -p troupekit-kit --features postgres --locked --lib storage
+          cargo xtask no-warnings cargo test -p troupekit-kit --features postgres --locked --test postgres_pools
           cargo xtask no-warnings cargo test -p troupekit --features postgres --locked --test main builder::
       - name: postgres log
         if: ${{ failure() && steps.gate.outputs.run == 'true' }}

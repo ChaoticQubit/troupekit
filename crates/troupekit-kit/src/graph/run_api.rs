@@ -4,6 +4,7 @@ use crate::built::{
     StreamSettings, detached, kept_store, leased, settle_if_lost,
 };
 use crate::error::KitError;
+use crate::trace::{close_root, in_trace, open_root};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::store::{CheckpointStore, LeaseKeeper};
 use troupekit_graph::{Conditions, Flow, GraphError, GraphIo};
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
-use troupekit_trace::TraceSpec;
+use troupekit_trace::{Trace, TraceSpec};
 
 impl Graph {
     /// Sends every event of the graph and of its agent nodes to `sink`.
@@ -250,33 +251,50 @@ impl BuiltGraph {
             },
             store: inner.io.checkpoints(),
         };
+        let traced = inner.trace.clone();
+        let mut span = open_root(
+            traced.as_ref(),
+            Trace::Graphs,
+            "graph.run",
+            inner.workflow.name.as_str(),
+        );
         let state = input_state(&input.into());
-        let mut run = start(
-            &inner.workflow,
-            inner.flow.as_ref(),
-            state,
-            inner.limits.clone(),
-            &io,
-        )
-        .await?;
+        let setup = async {
+            let run = start(
+                &inner.workflow,
+                inner.flow.as_ref(),
+                state,
+                inner.limits.clone(),
+                &io,
+            )
+            .await?;
+            let claim = Claim::wait(run.run_id()).await;
+            let busy = self.busy(run.run_id())?;
+            self.keep(&run).await?;
+            Ok::<_, KitError>((run, busy, claim))
+        };
+        let (mut run, busy, claim) = match in_trace(traced.clone(), span.instrument(setup)).await {
+            Ok(ready) => ready,
+            Err(err) => {
+                span.fail("run did not start");
+                return Err(err);
+            }
+        };
         let run_id = run.run_id();
-        let claim = Claim::wait(run_id).await;
-        let busy = self.busy(run_id)?;
-        self.keep(&run).await?;
+        span.record("run_id", run_id.to_string());
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move {
+        let task = in_trace(traced, async move {
             let _claim = claim;
             let lessor = graph.clone();
-            lessor
-                .with_lease(run_id, move |keeper| async move {
-                    let mut io = io;
-                    io.store = io.store.map(|store| kept_store(store, keeper.clone()));
-                    graph.finish(&io, &mut run, &stop, busy, keeper).await
-                })
-                .await
-        };
+            let work = lessor.with_lease(run_id, move |keeper| async move {
+                let mut io = io;
+                io.store = io.store.map(|store| kept_store(store, keeper.clone()));
+                graph.finish(&io, &mut run, &stop, busy, keeper).await
+            });
+            close_root(span, work).await
+        });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

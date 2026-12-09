@@ -41,8 +41,8 @@ llama = ["local", "troupekit-local/llama"]
 reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest", "troupekit-providers/reqwest"]
 
 [dev-dependencies]
-troupekit-local = { path = "../troupekit-local", default-features = false }
-troupekit-context = { path = "../troupekit-context" }
+troupekit-local = { path = "../troupekit-local", version = "0.4.1", default-features = false }
+troupekit-context = { path = "../troupekit-context", version = "0.4.1" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tempfile = "3"
 
@@ -64,6 +64,11 @@ required-features = ["local"]
 name = "local_toml_cache"
 path = "tests/local_toml_cache.rs"
 required-features = ["local", "knowledge"]
+
+[[test]]
+name = "postgres_pools"
+path = "tests/postgres_pools.rs"
+required-features = ["postgres"]
 
 [[test]]
 name = "trace_env_key"

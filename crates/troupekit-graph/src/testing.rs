@@ -1,7 +1,6 @@
 //! A closure model and a closure tool for tests and examples.
 
 use async_trait::async_trait;
-use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -10,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
+use troupekit_core::join::BoxFuture;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, StopReason};
@@ -380,12 +380,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_cancelled_while_it_waits_leaves_the_gate() {
-        use futures_util::FutureExt;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
         let gates = GatedTool::new();
         let a = gates.tool("a", |_| ToolOutput::text("A"));
         let ctx = ToolContext::default();
         assert!(
-            a.call(json!({}), &ctx).now_or_never().is_none(),
+            pin!(a.call(json!({}), &ctx)).poll(&mut Context::from_waker(Waker::noop()))
+                == Poll::Pending,
             "the gate is closed"
         );
         assert_eq!(gates.in_flight("a"), 0, "a dropped call is not in flight");
