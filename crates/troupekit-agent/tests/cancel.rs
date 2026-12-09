@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use troupekit_agent::budget::estimate_calls;
+use troupekit_agent::budget::{estimate_calls, reserved_in_process};
 use troupekit_agent::io::SimpleIo;
-use troupekit_agent::run::AgentRun;
+use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
@@ -149,10 +149,14 @@ impl UsageLedger for Ledger {
 }
 
 fn limits() -> Limits {
+    capped(1_000_000)
+}
+
+fn capped(max_usd_micros: u64) -> Limits {
     Limits {
         scope: Some(PeriodLimit {
             key: KEY.into(),
-            max_usd_micros: 1_000_000,
+            max_usd_micros,
         }),
         ..Limits::default()
     }
@@ -264,4 +268,101 @@ async fn a_step_dropped_after_the_model_returned_but_before_the_bill_landed_bill
 #[tokio::test]
 async fn a_step_dropped_after_the_model_returned_on_a_store_hold_bills_once() {
     dropped_after_return_bills_once(Ledger::holding()).await;
+}
+
+#[tokio::test]
+async fn a_dropped_step_is_owed_and_settled_by_owes_then_settle() {
+    let ledger = Ledger::plain();
+    let model = HangsFirst::new();
+    let io = io_with(model.clone(), ledger.clone());
+    let mut run = new_run(&io).await;
+    drop_step(&mut run, &io).await;
+    let estimate = estimate_calls(&model.request(), &PRICE, 0);
+    assert!(run.owes(), "the dropped call is owed");
+    let owed = run.owed();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(owed[0].1.cost_usd_micros, estimate);
+    let entries = run.owed_entries();
+    assert_eq!(entries.len(), 1);
+    assert!(run.owes(), "reading the debt leaves it owed");
+    assert_eq!(ledger.cost(), 0);
+    if run.owes() {
+        run.settle_owed(&io).await.unwrap();
+    }
+    assert_eq!(ledger.cost(), estimate);
+    assert!(!run.owes());
+    assert_eq!(reserved_in_process(&*ledger, KEY), 0);
+}
+
+#[tokio::test]
+async fn taking_the_debt_of_a_dropped_step_hands_on_the_estimate() {
+    for with_holds in [false, true] {
+        let ledger = Ledger::plain();
+        let model = HangsFirst::new();
+        let io = io_with(model.clone(), ledger.clone());
+        let mut run = new_run(&io).await;
+        drop_step(&mut run, &io).await;
+        let estimate = estimate_calls(&model.request(), &PRICE, 0);
+        let taken = if with_holds {
+            let (owed, holds) = run.take_owed_with_holds();
+            assert_eq!(
+                reserved_in_process(&*ledger, KEY),
+                estimate,
+                "the taken debt stays held"
+            );
+            drop(holds);
+            owed
+        } else {
+            run.take_owed()
+        };
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0].1.cost_usd_micros, estimate);
+        assert!(!run.owes());
+    }
+    let ledger = Ledger::plain();
+    let model = HangsFirst::new();
+    let io = io_with(model.clone(), ledger.clone());
+    let mut run = new_run(&io).await;
+    drop_step(&mut run, &io).await;
+    let estimate = estimate_calls(&model.request(), &PRICE, 0);
+    let (entries, _holds) = run.take_owed_entries_with_holds();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].usage.cost_usd_micros, estimate);
+    assert!(!run.owes());
+}
+
+#[tokio::test]
+async fn a_dropped_steps_reservation_still_counts_against_a_shared_cap() {
+    let ledger = Ledger::plain();
+    let model_a = HangsFirst::new();
+    let io_a = io_with(model_a.clone(), ledger.clone());
+    let mut probe = new_run(&io_a).await;
+    drop_step(&mut probe, &io_a).await;
+    let estimate = estimate_calls(&model_a.request(), &PRICE, 0);
+    assert!(estimate > 0);
+    drop(probe);
+    let ledger = Ledger::plain();
+    let model_a = HangsFirst::new();
+    let io_a = io_with(model_a.clone(), ledger.clone());
+    let cap = estimate + estimate / 2;
+    let mut a = AgentRun::new(&persona(""), ask(), capped(cap), &io_a)
+        .await
+        .unwrap();
+    drop_step(&mut a, &io_a).await;
+    assert_eq!(
+        reserved_in_process(&*ledger, KEY),
+        estimate,
+        "the dropped call is still held"
+    );
+    let io_b = io_with(HangsFirst::new(), ledger.clone());
+    let mut b = AgentRun::new(&persona(""), ask(), capped(cap), &io_b)
+        .await
+        .unwrap();
+    assert!(
+        matches!(b.step(&io_b).await, StepOutcome::Paused(_)),
+        "the second run sees the first run's estimate as held"
+    );
+    a.settle_owed(&io_a).await.unwrap();
+    assert_eq!(reserved_in_process(&*ledger, KEY), 0);
+    assert_eq!(ledger.cost(), estimate);
 }
