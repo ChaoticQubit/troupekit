@@ -229,7 +229,7 @@ async fn stream_maps_statuses_and_truncation() {
 
 #[tokio::test]
 async fn a_cut_off_stream_keeps_the_cache_write_it_reported() {
-    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_1h_input_tokens\":1000}}}}\n\n";
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}}}\n\n";
     let (model, _) = scripted_model(Protocol::Anthropic, vec![Scripted::chunked(start, 4)]);
     let req = CompletionRequest::user("hi", 10);
     let failed = model
@@ -601,6 +601,17 @@ async fn a_request_that_never_left_bills_nothing() {
             "{kind:?} was billed"
         );
     }
+}
+
+/// A connection that was refused never carried a byte, so it bills nothing
+/// on either path.
+#[tokio::test]
+async fn a_refused_connection_bills_nothing_on_either_path() {
+    let req = CompletionRequest::user("hi", 10);
+    assert_eq!(
+        billed_send_failure(HttpErrorKind::Connect, &req).await,
+        (Usage::default(), Usage::default())
+    );
 }
 
 #[tokio::test]

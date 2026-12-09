@@ -70,6 +70,16 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Reports whether a failed call can carry billable usage, as an HTTP
+    /// call cut after the provider started work does.
+    ///
+    /// A route reserves a try for a free target that reports true, since a
+    /// re-pricing parent can bill that usage. A model that runs on the
+    /// device returns false. Default true.
+    fn failures_carry_usage(&self) -> bool {
+        true
+    }
+
     /// Returns the price that meters each try when every reply is priced
     /// at one price, as a metered model and a retry over one are.
     ///
@@ -631,16 +641,19 @@ fn declared(error: &ProviderError) -> bool {
 
 impl HttpModel {
     /// The failed call of a request whose transport `send` failed with
-    /// `error`: zero usage when it never left or the head that came back is
-    /// no model reply (Invalid, Blocked, Rejected), else `cut_off(req, 0)`,
-    /// the bound. A refused connection is billed too: Network and Timeout
-    /// cannot tell it from a request that left and then got no head.
+    /// `error`: zero usage when it never left (Invalid, Blocked, Connect) or
+    /// the head that came back is no model reply (Rejected), else
+    /// `cut_off(req, 0)`, the bound. Network and Timeout cannot tell a
+    /// request that left from one that did not, and an unknown kind is billed
+    /// the bound, never zero.
     fn unsent(&self, req: &CompletionRequest, error: HttpError) -> FailedCall {
         let usage = match error.kind {
-            HttpErrorKind::Invalid | HttpErrorKind::Blocked | HttpErrorKind::Rejected => {
-                Usage::default()
-            }
+            HttpErrorKind::Invalid
+            | HttpErrorKind::Blocked
+            | HttpErrorKind::Rejected
+            | HttpErrorKind::Connect => Usage::default(),
             HttpErrorKind::Network | HttpErrorKind::Timeout => self.cut_off(req, Usage::default()),
+            _ => self.cut_off(req, Usage::default()),
         };
         FailedCall {
             error: error.into(),

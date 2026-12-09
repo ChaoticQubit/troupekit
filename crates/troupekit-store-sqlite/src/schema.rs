@@ -206,6 +206,9 @@ ALTER TABLE job ADD COLUMN private INTEGER NOT NULL DEFAULT 0
     OR (state = 'leased' AND next_due_ms IS NULL)));
 ALTER TABLE job ADD COLUMN held_error TEXT
   CHECK (held_error IS NULL OR (private = 1 AND state = 'leased'));
+ALTER TABLE job ADD COLUMN held_done INTEGER NOT NULL DEFAULT 0
+  CHECK (held_done IN (0, 1) AND (held_done = 0 OR
+    (private = 1 AND state = 'leased' AND held_error IS NULL)));
 ";
 
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
@@ -526,6 +529,18 @@ CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
         .is_err(), "a failed job held a failure");
         insert(
             "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private, held_error) VALUES ('h', 'leased', 9, 7, 0, 1, 'x')",
+        )
+        .unwrap();
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, held_done) VALUES ('d', 'leased', 9, 8, 0, 1)"
+        )
+        .is_err(), "a worker lease held a done job");
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private, held_error, held_done) VALUES ('e', 'leased', 9, 9, 0, 1, 'x', 1)"
+        )
+        .is_err(), "a lease held a failure and a done job");
+        insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private, held_done) VALUES ('i', 'leased', 9, 10, 0, 1, 1)",
         )
         .unwrap();
     }

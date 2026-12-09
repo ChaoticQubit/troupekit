@@ -220,6 +220,25 @@ struct Owed {
     slot: Option<(u64, usize)>,
 }
 
+/// The model call a step has admitted and is awaiting: the estimate the
+/// call was admitted at, `extra_calls` included, the id of the store hold
+/// that covers it, the record-once `op` a hold-less call is billed under
+/// and the clock time in ms it started. A step dropped in the call leaves
+/// it set; the next `step` or `settle_owed` bills the estimate, and a
+/// checkpoint saves it as the owed entries that bill makes, so no saved
+/// field is new. A normal reply or failure takes it back and bills under
+/// the same op. It keeps the period keys it was admitted under, so a
+/// change to the run's limits before the debt is billed does not move it to
+/// keys its hold does not cover.
+#[derive(Debug, Clone, PartialEq)]
+struct InFlight {
+    estimate: u64,
+    keys: Vec<String>,
+    hold: Option<u64>,
+    op: Option<String>,
+    at_ms: i64,
+}
+
 /// How many entries of the owed list saved at step `.0` this run has
 /// recorded since, in memory only: a step cut inside its settle leaves
 /// the run at that step, and the entries left keep their index in the
@@ -471,6 +490,10 @@ pub struct AgentRun {
     taken: Taken,
     #[serde(skip)]
     last_embed: EmbedMemo,
+    #[serde(skip)]
+    in_flight: Option<InFlight>,
+    #[serde(skip)]
+    parked: ParkedHold,
 }
 
 /// The last text this run embedded for a lookup by meaning, keyed by the
@@ -496,6 +519,25 @@ struct KeptHolds(Vec<budget::Reservation>);
 impl Clone for KeptHolds {
     fn clone(&self) -> Self {
         KeptHolds::default()
+    }
+}
+
+/// The reservation of the model call in flight, parked on the run so a
+/// step dropped in the call does not release it. `absorb_in_flight` moves
+/// it to the kept holds. A clone starts empty, and two runs compare equal
+/// whatever they hold.
+#[derive(Debug, Default)]
+struct ParkedHold(Option<budget::Reservation>);
+
+impl Clone for ParkedHold {
+    fn clone(&self) -> Self {
+        ParkedHold::default()
+    }
+}
+
+impl PartialEq for ParkedHold {
+    fn eq(&self, _: &Self) -> bool {
+        true
     }
 }
 
@@ -722,6 +764,8 @@ impl AgentRun {
             kept: KeptHolds::default(),
             taken: Taken::default(),
             last_embed: EmbedMemo::default(),
+            in_flight: None,
+            parked: ParkedHold::default(),
         })
     }
 
@@ -738,7 +782,9 @@ impl AgentRun {
     /// Copies this run under a new run id: steps and the event sequence
     /// restart at 0; messages, state, counters and usage are kept; the
     /// parent is this run at its current step. Spend the parent still owes
-    /// the ledger stays with the parent, so it is recorded once. Tool calls
+    /// the ledger stays with the parent, so it is recorded once; a model call
+    /// the parent's dropped step left in flight counts in the copy's usage at
+    /// its estimate, as a checkpoint of the parent would. Tool calls
     /// of the copy get new idempotency keys, which contain the run id.
     /// Returns the copy.
     pub fn fork(&self) -> AgentRun {
@@ -748,6 +794,14 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
+        if let Some(flight) = self.in_flight.as_ref() {
+            child.usage += Usage {
+                cost_usd_micros: flight.estimate,
+                ..Usage::default()
+            };
+        }
+        child.in_flight = None;
+        child.parked = ParkedHold::default();
         child.unrecorded_rows.clear();
         child.taken = Taken::default();
         child.replies = 0;
@@ -875,11 +929,21 @@ impl AgentRun {
 
     /// Snapshots the run for a [`CheckpointStore`]: step 0 before the first
     /// step, then one more after each step, whatever its outcome.
+    ///
+    /// A model call whose step was dropped is saved as owed at its
+    /// estimate, so a restored run bills it as the live run would.
     pub fn checkpoint(&self) -> Checkpoint {
+        let state = if self.in_flight.is_some() {
+            let mut billed = self.clone();
+            billed.absorb_in_flight();
+            serde_json::to_value(&billed)
+        } else {
+            serde_json::to_value(self)
+        };
         Checkpoint {
             run_id: self.run_id,
             step: self.steps,
-            state: serde_json::to_value(self).expect("run state serializes"),
+            state: state.expect("run state serializes"),
         }
     }
 
@@ -916,9 +980,10 @@ impl AgentRun {
     /// next `step` records it before anything else, even on a run that is
     /// done, failed or paused. A restored checkpoint keeps it.
     /// A call's debt is durable once its step is saved: a lost save loses it;
-    /// the rerun records its own.
+    /// the rerun records its own. A model call whose step was dropped counts
+    /// as owed at its estimate.
     pub fn owes(&self) -> bool {
-        !self.unrecorded.is_empty()
+        !self.unrecorded.is_empty() || self.in_flight.as_ref().is_some_and(|f| f.estimate > 0)
     }
 
     /// Returns true while an interaction record row the store refused
@@ -931,6 +996,11 @@ impl AgentRun {
     /// covers it, in the order owed, for a caller that reads a saved run's
     /// debt without taking it. Returns an owned copy: the run is unchanged.
     pub fn owed(&self) -> Vec<(String, Usage, Option<u64>)> {
+        if self.in_flight.is_some() {
+            let mut billed = self.clone();
+            billed.absorb_in_flight();
+            return billed.owed();
+        }
         self.unrecorded.iter().map(Owed::tuple).collect()
     }
 
@@ -942,6 +1012,7 @@ impl AgentRun {
     /// unchanged, so the next stamp keeps the entries' slots.
     /// Output: the first ledger failure, with the rest still owed.
     pub async fn settle_owed(&mut self, io: &dyn AgentIo) -> Result<(), CoreError> {
+        self.absorb_in_flight();
         if !self.owes() {
             return Ok(());
         }
@@ -949,6 +1020,37 @@ impl AgentRun {
         let settled = self.settle(io).await;
         self.steps += 1;
         settled
+    }
+
+    /// Turns the in-flight model call a dropped step left into owed entries
+    /// billed at its estimate, one per period key, under the hold or op it
+    /// was admitted with, and adds the estimate to the run's usage. Does
+    /// nothing when no call is in flight or its estimate is 0.
+    /// Output: none.
+    fn absorb_in_flight(&mut self) {
+        let Some(flight) = self.in_flight.take() else {
+            return;
+        };
+        let parked = self.parked.0.take();
+        if flight.estimate == 0 {
+            return;
+        }
+        self.kept.0.extend(parked);
+        let usage = Usage {
+            cost_usd_micros: flight.estimate,
+            ..Usage::default()
+        };
+        self.usage += usage;
+        self.unrecorded
+            .extend(flight.keys.into_iter().map(|key| Owed {
+                key,
+                usage,
+                hold: flight.hold,
+                at_ms: Some(flight.at_ms),
+                op: flight.op.clone(),
+                slot: None,
+            }));
+        assert!(self.in_flight.is_none());
     }
 
     /// Gives each entry owed at this step start its slot: the steps and
@@ -982,6 +1084,11 @@ impl AgentRun {
     /// A call's debt is durable once its step is saved: a lost save loses it;
     /// the rerun records its own. Returns an owned copy: the run is unchanged.
     pub fn owed_entries(&self) -> Vec<OwedEntry> {
+        if self.in_flight.is_some() {
+            let mut billed = self.clone();
+            billed.absorb_in_flight();
+            return billed.owed_entries();
+        }
         let entries: Vec<OwedEntry> = self
             .unrecorded
             .iter()
@@ -1007,6 +1114,7 @@ impl AgentRun {
     /// `owed_entries` gives, with the in-process holds behind them.
     /// Output: the entries in the order owed, and the holds.
     pub fn take_owed_entries_with_holds(&mut self) -> (Vec<OwedEntry>, OwedHolds) {
+        self.absorb_in_flight();
         let entries = self.owed_entries();
         let (taken, holds) = self.take_owed_with_holds();
         assert_eq!(taken.len(), entries.len(), "every owed entry is taken once");
@@ -1018,6 +1126,7 @@ impl AgentRun {
     /// takes the debt over, such as a graph leaving a node. The run then
     /// owes nothing. Output: the entries in the order owed.
     pub fn take_owed(&mut self) -> Vec<(String, Usage, Option<u64>)> {
+        self.absorb_in_flight();
         let taken = std::mem::take(&mut self.unrecorded);
         self.handed.clear();
         self.handed_out.clear();
@@ -1030,6 +1139,7 @@ impl AgentRun {
     /// caller that drops the run keeps the spend held until it records it.
     /// Output: the entries in the order owed, and the holds.
     pub fn take_owed_with_holds(&mut self) -> (Vec<(String, Usage, Option<u64>)>, OwedHolds) {
+        self.absorb_in_flight();
         let holds = OwedHolds {
             _held: std::mem::take(&mut self.kept.0),
         };
@@ -1054,6 +1164,7 @@ impl AgentRun {
         keys: &[String],
         kept_at: Option<i64>,
     ) -> Vec<OwedEntry> {
+        self.absorb_in_flight();
         let before = self.unrecorded.len();
         let (taken, left): (Vec<Owed>, Vec<Owed>) = std::mem::take(&mut self.unrecorded)
             .into_iter()
@@ -1431,14 +1542,19 @@ impl AgentRun {
     ///
     /// # Cancel safety
     ///
-    /// Dropping this future during a model, tool, embed or judge call loses
-    /// that call's spend from the run cap. Dropping it while it settles can
-    /// record an owed entry again on a ledger that does not override
-    /// `record_once`. The kit builders and the bindings run each step on a
-    /// task the kit never aborts, so dropping their futures only stops the
-    /// run after the step in flight. The host's `Runner::process`,
-    /// `Runner::tick` and `Runner::work` step inline: dropping their
-    /// futures is the same as dropping this one.
+    /// Dropping this future during a model call is safe: the run keeps the
+    /// call as in flight, and the next `step` or `settle_owed` bills its
+    /// estimate once, as reserved, `extra_calls` included. A dropped call is
+    /// billed only once the run is stepped, settled, checkpointed or its
+    /// debt taken; until then `owes` is true and the run keeps its
+    /// reservation held. A checkpoint taken after the drop saves that
+    /// estimate as owed. Dropping it during
+    /// a tool, embed or judge call still loses that call's spend from the
+    /// run cap. Dropping it while it settles can record an owed entry again
+    /// on a ledger that does not override `record_once`. The kit builders,
+    /// the bindings and the host's `Runner` step on a task they never
+    /// abort, so dropping their futures only stops the run after the step
+    /// in flight.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
         let working = !matches!(
             self.state,
@@ -1460,6 +1576,7 @@ impl AgentRun {
     }
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
+        self.absorb_in_flight();
         self.stamp_ops();
         if self.owes() || !self.unrecorded_rows.is_empty() {
             if let Err(e) = self.settle(io).await {
@@ -1805,11 +1922,24 @@ impl AgentRun {
             }
             Ok(Ok(reservation)) => reservation,
         };
-        let mut held = Some(reservation);
+        assert!(
+            self.in_flight.is_none(),
+            "at most one model call is in flight per run"
+        );
+        let hold = reservation.stored();
+        self.in_flight = Some(InFlight {
+            estimate,
+            keys: budget::period_keys(&self.limits),
+            hold,
+            op: hold.is_none().then(|| call_op(self.run_id)),
+            at_ms: io.clock().now_ms(),
+        });
+        self.parked.0 = Some(reservation);
         let result = self
-            .call_admitted(io, handle, req, stream, used, local, started_ms, &mut held)
+            .call_admitted(io, handle, req, stream, used, local, started_ms)
             .await;
-        if let Some(unbilled) = held {
+        self.in_flight = None;
+        if let Some(unbilled) = self.parked.0.take() {
             self.end_hold(io, unbilled).await;
         }
         result
@@ -1883,9 +2013,9 @@ impl AgentRun {
     }
 
     /// Makes one admitted model call and bills it, on success and on a
-    /// failed call that reported usage, moving `held` into the run's kept
-    /// holds with the bill; `held` is left for the caller when nothing was
-    /// billed. A fresh reply is stored under the missed `local` key.
+    /// failed call that reported usage, moving the parked reservation into
+    /// the run's kept holds with the bill; it stays parked for the caller
+    /// when nothing was billed. A fresh reply is stored under the missed `local` key.
     /// Output: the reply, or the step outcome.
     #[allow(clippy::too_many_arguments)]
     async fn call_admitted(
@@ -1897,7 +2027,6 @@ impl AgentRun {
         used: &mut Usage,
         local: Option<LocalKey>,
         started_ms: i64,
-        held: &mut Option<budget::Reservation>,
     ) -> Result<CompletionResponse, StepOutcome> {
         let mut span = trace_span!(
             Trace::Models,
@@ -1948,7 +2077,8 @@ impl AgentRun {
                 drop(span);
                 if usage != Usage::default() {
                     let billed = priced_failure(handle, req, usage);
-                    self.bill(io, billed, used, held.take()).await;
+                    let held = self.parked.0.take();
+                    self.bill(io, billed, used, held).await;
                     let error = e.to_string();
                     self.record_call(
                         io,
@@ -1980,7 +2110,8 @@ impl AgentRun {
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
-        self.bill(io, reply.usage, used, held.take()).await;
+        let held = self.parked.0.take();
+        self.bill(io, reply.usage, used, held).await;
         self.record_call(
             io,
             handle,
@@ -2359,19 +2490,24 @@ impl AgentRun {
         *used += usage;
         let at_ms = Some(io.clock().now_ms());
         let hold = held.as_ref().and_then(budget::Reservation::stored);
-        let op = hold.is_none().then(|| call_op(self.run_id));
-        self.unrecorded.extend(
-            budget::period_keys(&self.limits)
-                .into_iter()
-                .map(|key| Owed {
-                    key,
-                    usage,
-                    hold,
-                    at_ms,
-                    op: op.clone(),
-                    slot: None,
-                }),
-        );
+        let (op, keys) = match self.in_flight.take() {
+            Some(flight) => {
+                assert_eq!(flight.hold, hold, "the call is billed under its own hold");
+                (flight.op, flight.keys)
+            }
+            None => (
+                hold.is_none().then(|| call_op(self.run_id)),
+                budget::period_keys(&self.limits),
+            ),
+        };
+        self.unrecorded.extend(keys.into_iter().map(|key| Owed {
+            key,
+            usage,
+            hold,
+            at_ms,
+            op: op.clone(),
+            slot: None,
+        }));
         self.kept.0.extend(held);
         if let Err(e) = self.settle(io).await {
             trace!(

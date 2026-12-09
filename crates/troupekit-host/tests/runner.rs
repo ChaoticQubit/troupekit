@@ -9,7 +9,7 @@ use troupekit_agent::EventSink;
 use troupekit_core::event::{Event, EventBody, PauseReason};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, GraphOutcome, GraphStatus};
-use troupekit_host::{EventLog, HostError, JobState, TickOptions, WorkOptions};
+use troupekit_host::{EventLog, HostError, JobQueue, JobState, TickOptions, WorkOptions};
 
 #[tokio::test]
 async fn tick_runs_a_workflow_to_done() {
@@ -817,4 +817,153 @@ async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
         "each owing step doubles the wait, the ending step counted as the first"
     );
     assert!(s.saved(id).await.owes());
+}
+
+/// A caller that drops `process` while the step's call is in flight does
+/// not cancel the step: once the call ends the checkpoint holds the step
+/// and the ledger its spend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_process_future_still_saves_the_step_and_its_spend() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let caller = tokio::spawn(async move { runner.process(&lease).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    caller.abort();
+    let _ = caller.await;
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished after its caller dropped");
+    let saved = s.saved(id).await;
+    assert_eq!(saved.steps(), 1);
+    assert_eq!(saved.usage().cost_usd_micros, COST);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A step still running after its caller dropped keeps its lease: a
+/// second worker's claim finds nothing, so no second paid call starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_step_outliving_its_caller_is_not_leased_again() {
+    use crate::lease::{Gate, LEASE_MS, gated};
+    use std::sync::atomic::Ordering;
+    let gate = Arc::new(Gate::default());
+    let (s, _ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner().with_lease_ms(LEASE_MS);
+    let lease = s.queue.claim_due(1, LEASE_MS).await.unwrap().remove(0);
+    let caller = tokio::spawn(async move { runner.process(&lease).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    caller.abort();
+    let _ = caller.await;
+    for _ in 0..3 {
+        s.clock.advance(LEASE_MS - 1);
+        tokio::time::sleep(Duration::from_millis(u64::try_from(LEASE_MS).unwrap())).await;
+    }
+    assert!(
+        s.queue.claim_due(10, LEASE_MS).await.unwrap().is_empty(),
+        "a second worker leased a job whose step still runs"
+    );
+    assert!(s.queue.claim(id, LEASE_MS).await.unwrap().is_none());
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A caller that times out `process`, then calls it again with the same
+/// lease or a clone while the first step's paid call still runs, starts no
+/// second call: both get `Lost`, one call is paid and the ledger holds it
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_process_on_a_lease_whose_step_still_runs_makes_no_second_call() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_host::Processed;
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let first = tokio::time::timeout(Duration::from_millis(50), runner.process(&lease)).await;
+    assert!(first.is_err(), "the gated step is still running");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    let again = tokio::time::timeout(Duration::from_secs(5), runner.process(&lease))
+        .await
+        .expect("a second process on a running run returns at once");
+    assert_eq!(again.unwrap(), Processed::Lost);
+    let cloned = lease.clone();
+    let third = tokio::time::timeout(Duration::from_secs(5), runner.clone().process(&cloned))
+        .await
+        .expect("a clone's process on a running run returns at once");
+    assert_eq!(third.unwrap(), Processed::Lost);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(s.saved(id).await.usage().cost_usd_micros, COST);
+}
+
+/// Two runners built apart over the same io, given the same lease while
+/// the first's paid call runs, start no second call: the second gets
+/// `Lost`, one call is paid and the ledger holds it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_runners_given_the_same_lease_make_one_paid_call() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_host::{Processed, Runner};
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let first = s.runner();
+    let second = Runner::new(s.queue.clone(), s.checkpoints.clone(), s.io.clone());
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let running = tokio::time::timeout(Duration::from_millis(50), first.process(&lease)).await;
+    assert!(running.is_err(), "the gated step is still running");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    let other = tokio::time::timeout(Duration::from_secs(5), second.process(&lease))
+        .await
+        .expect("a second runner on a running lease returns at once");
+    assert_eq!(other.unwrap(), Processed::Lost);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }

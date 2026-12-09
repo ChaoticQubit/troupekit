@@ -1645,7 +1645,7 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
     });
     let (local, _) = scripted("local", vec![]);
     let model = RoutedModel::builder(pair_policy(""))
-        .on_device("local", local, Price::FREE)
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
         .remote("cloud", gate, price(1, 2))
         .build()
         .unwrap();
@@ -1667,6 +1667,64 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
             ("r:small".to_owned(), 0),
             ("r:large".to_owned(), 1),
         ]
+    );
+}
+
+#[test]
+fn a_metered_route_reserves_a_try_for_a_free_http_target() {
+    let (free, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .remote("local", free, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    assert_eq!(
+        model.extra_calls(&req()),
+        1,
+        "a free target's failure can carry billable usage, so its try is reserved"
+    );
+}
+
+struct ZeroFailures(Arc<dyn Model>);
+
+#[async_trait]
+impl Model for ZeroFailures {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        false
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.0.stream(req, on_delta).await
+    }
+}
+
+#[test]
+fn a_route_with_a_free_local_target_reserves_no_extra_try() {
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    assert!(model.failures_carry_usage(), "the cloud target's can");
+    assert_eq!(
+        model.extra_calls(&req()),
+        0,
+        "a device failure bills nothing, so only the cloud try is reserved"
     );
 }
 

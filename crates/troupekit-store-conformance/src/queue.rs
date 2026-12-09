@@ -102,6 +102,21 @@ pub(crate) fn cases() -> Vec<Case> {
             needs: &[Cap::Queue],
             body: private_complete_removes,
         },
+        Case {
+            name: "a_failed_job_whose_holder_died_is_not_stepped_again",
+            needs: &[Cap::Queue],
+            body: failed_holder_died,
+        },
+        Case {
+            name: "an_explicit_held_resume_can_still_claim_a_failed_job_after_its_holder_died",
+            needs: &[Cap::Queue],
+            body: failed_holder_died_resume,
+        },
+        Case {
+            name: "a_done_job_whose_holder_died_is_not_stepped_again_or_lost",
+            needs: &[Cap::Queue],
+            body: done_holder_died,
+        },
     ]
 }
 
@@ -639,6 +654,118 @@ fn private_complete_removes(opened: &dyn Opened) -> CaseFuture<'_> {
                 .is_some_and(|(_, prior)| prior.is_none()),
             "a completed private lease on a failed job left a job"
         );
+        Ok(())
+    })
+}
+
+async fn failed_job(opened: &dyn Opened, q: &dyn JobQueue) -> Result<RunId, String> {
+    let run = RunId::new();
+    ok(q.enqueue(run, opened.now_ms() - 10).await, "enqueue")?;
+    let worker = claim(q).await?.pop().ok_or("a due job was not claimed")?;
+    ok(q.fail(&worker, "kept").await, "fail")?;
+    Ok(run)
+}
+
+fn failed_holder_died(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = failed_job(opened, q.as_ref()).await?;
+        let (_held, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a failed job was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Failed { .. })),
+            "a held claim did not report the failed job: {prior:?}"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker stepped a failed job again after its holder died"
+        );
+        Ok(())
+    })
+}
+
+fn failed_holder_died_resume(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = failed_job(opened, q.as_ref()).await?;
+        let (held, _) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a failed job was not claimed")?;
+        opened.advance(LEASE_MS);
+        let (resumed, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a failed job was stuck after its holder died")?;
+        ensure!(
+            matches!(&prior, Some(JobState::Failed { error }) if error == "kept"),
+            "the failed job lost its error: {prior:?}"
+        );
+        ensure!(resumed.token > held.token, "the new token does not rise");
+        ensure!(
+            is_conflict(&q.complete(&held).await),
+            "the dead holder still ended the job"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker stepped a failed job again after a second holder died"
+        );
+        Ok(())
+    })
+}
+
+fn done_holder_died(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let q = queue(opened).await?;
+        let run = RunId::new();
+        ok(q.enqueue(run, opened.now_ms() - 10).await, "enqueue")?;
+        let worker = claim(q.as_ref())
+            .await?
+            .pop()
+            .ok_or("a due job was not claimed")?;
+        ok(q.complete(&worker).await, "complete")?;
+        let (held, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a done job was not claimed")?;
+        ensure!(
+            matches!(prior, Some(JobState::Done)),
+            "a held claim did not report the done job: {prior:?}"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker stepped a done job again after its holder died"
+        );
+        let (resumed, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a done job was stuck after its holder died")?;
+        ensure!(
+            matches!(prior, Some(JobState::Done)),
+            "a done job lost its state after its holder died: {prior:?}"
+        );
+        ensure!(resumed.token > held.token, "the new token does not rise");
+        ok(q.complete(&resumed).await, "complete")?;
+        let (last, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a done job was not claimed after a held complete")?;
+        ensure!(
+            matches!(prior, Some(JobState::Done)),
+            "a held complete on a done job changed it: {prior:?}"
+        );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker stepped a done job again after a third holder died"
+        );
+        let (third, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a done job was stuck after a third holder died")?;
+        ensure!(
+            matches!(prior, Some(JobState::Done)),
+            "a done job lost its state after a third holder died: {prior:?}"
+        );
+        ensure!(third.token > last.token, "the new token does not rise");
         Ok(())
     })
 }

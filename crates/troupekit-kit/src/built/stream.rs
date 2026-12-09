@@ -178,8 +178,9 @@ impl Drop for Claim {
 /// A run's job lease, held while a kit graph steps or edits the run so
 /// host workers and other processes on the queue never step it meanwhile.
 /// `release` ends it as `prior` left the job. A private lease, on a run no
-/// worker queued, reports `prior` as `None` or a failure, so it ends only
-/// with `complete` or `fail`, never `reschedule`, and never becomes a job.
+/// worker queued or on a failed or done job, reports `prior` as `None`, a
+/// failure or `Done`, so it ends only with `complete` or `fail`, never
+/// `reschedule`, and never becomes a job; a failed or done job stays so.
 pub(crate) struct Held {
     queue: Arc<dyn JobQueue>,
     keeper: LeaseKeeper,

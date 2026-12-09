@@ -868,6 +868,111 @@ async fn no_run_pauses_while_another_run_records_its_cost() {
     assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 2 * cost);
 }
 
+/// A hold-less ledger whose first bill, by `record_once` or `record`,
+/// lands in `inner`, signals `recorded` and then never returns, as a
+/// write cut by a dropped step does. With `dedupe` it keeps each op once
+/// as the stores do; without it `record_once` is the trait default.
+struct CutBill {
+    inner: InMemoryLedger,
+    dedupe: bool,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+}
+
+impl CutBill {
+    fn new(dedupe: bool) -> Arc<CutBill> {
+        Arc::new(CutBill {
+            inner: InMemoryLedger::default(),
+            dedupe,
+            parked: std::sync::atomic::AtomicBool::new(false),
+            recorded: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn park(&self) {
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[async_trait]
+impl UsageLedger for CutBill {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        self.park().await;
+        Ok(())
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: Usage,
+        op: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if !self.dedupe {
+            return self.record(key, usage).await;
+        }
+        self.inner.record_once(key, usage, op).await?;
+        self.park().await;
+        Ok(())
+    }
+}
+
+/// Steps one call's run, cuts the step inside its bill after the ledger
+/// took it, steps the same run on without a restore, and returns the
+/// ledger's total under the cap key next to the run's own usage. The cut
+/// step's reply is lost, so the next step pays for a second call.
+async fn cut_in_the_bill_then_step_on(ledger: Arc<CutBill>) -> (u64, u64) {
+    let mut s = setup(vec![text("hi"), text("hi")], PRICE);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:cut".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    tokio::select! {
+        out = run.step(&s.io) => panic!("the step ended inside its bill: {out:?}"),
+        () = ledger.recorded.notified() => {}
+    }
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert!(!run.owes());
+    (
+        ledger.inner.usage("goal:cut").cost_usd_micros,
+        run.usage().cost_usd_micros,
+    )
+}
+
+#[tokio::test]
+async fn a_step_cut_inside_its_bill_and_stepped_again_records_the_bill_once() {
+    let (ledger, run) = cut_in_the_bill_then_step_on(CutBill::new(true)).await;
+    assert_eq!(run, 2 * PRICE.cost_usd_micros(&usage(10, 5)));
+    assert_eq!(ledger, run, "the cut bill was counted again");
+}
+
+#[tokio::test]
+async fn a_ledger_without_record_once_counts_a_cut_bill_twice() {
+    let (ledger, run) = cut_in_the_bill_then_step_on(CutBill::new(false)).await;
+    assert_eq!(ledger, run + PRICE.cost_usd_micros(&usage(10, 5)));
+}
+
 #[tokio::test]
 async fn budget_pauses_and_resumes() {
     let s = setup(vec![text("hi")], PRICE);

@@ -138,11 +138,59 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 
 /// Decodes one Anthropic Messages stream. Wire block indexes key tool
 /// calls and thinking blocks; ping and stop events yield nothing.
-/// Remembers whether the stream reported the cache-write TTL split, so a
-/// later usage update without it keeps that split. Make one per reply.
+///
+/// Usage arrives in `message_start` and again in `message_delta`, and the
+/// counts are cumulative. The decoder keeps the per-field maximum of the
+/// input, output, cache read, cache write total, 5-minute and 1-hour
+/// counts, so a later event never lowers a count and a field it omits keeps
+/// its earlier value. The emitted write split follows the billing rule of
+/// [`write_split`] applied to those maxima, so once a split is known an
+/// earlier all-1-hour guess no longer applies and the 5-minute and 1-hour
+/// parts may move between each other while the write total never drops.
+/// Make one per reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     split_seen: bool,
+    plain: Option<u64>,
+    output: Option<u64>,
+    read: Option<u64>,
+    write: Option<u64>,
+    write_5m: Option<u64>,
+    write_1h: Option<u64>,
+}
+
+fn raise(slot: &mut Option<u64>, value: Option<u64>) {
+    if let Some(v) = value {
+        *slot = Some(slot.map_or(v, |old| old.max(v)));
+    }
+}
+
+/// Splits the cache writes of a reply into the billed total and its 1-hour
+/// part from the aggregate `write`, the 5-minute count `w5` and the 1-hour
+/// count `w1`.
+///
+/// With a split seen, the total is the larger of the aggregate and
+/// `w5 + w1`, the 1-hour part is `max(w1, total - min(w5, total))`, so every
+/// write token not labelled 5-minute is billed at the 1-hour rate, and the
+/// rest is billed as 5-minute. With no split ever seen the whole aggregate
+/// is a 1-hour write. The 1-hour part never exceeds the total.
+fn write_split(
+    write: Option<u64>,
+    w5: Option<u64>,
+    w1: Option<u64>,
+    split_seen: bool,
+) -> (Option<u64>, Option<u64>) {
+    if !split_seen {
+        return (write, write);
+    }
+    if write.is_none() && w5.is_none() && w1.is_none() {
+        return (None, None);
+    }
+    let (five, hour) = (w5.unwrap_or(0), w1.unwrap_or(0));
+    let total = write.unwrap_or(0).max(five.saturating_add(hour));
+    let billed_1h = hour.max(total - five.min(total));
+    assert!(billed_1h <= total, "1-hour writes are a part of all writes");
+    (Some(total), Some(billed_1h))
 }
 
 impl StreamDecoder {
@@ -159,22 +207,32 @@ impl StreamDecoder {
         self.decode(data)
     }
 
-    /// Maps one usage object, keeping a TTL split seen earlier in the
-    /// stream when this object has none. Output: the usage delta.
+    /// Merges one usage object into the stream's running maxima and returns
+    /// the usage delta of the merged counts, with the write split decided
+    /// by [`write_split`].
     fn usage(&mut self, u: &Value) -> Delta {
-        let has_split = u.get("cache_creation").is_some_and(Value::is_object);
-        let mut delta = usage(u);
-        if has_split {
-            self.split_seen = true;
-        } else if self.split_seen
-            && let Delta::Usage {
-                cache_write_1h_tokens,
-                ..
-            } = &mut delta
-        {
-            *cache_write_1h_tokens = None;
+        let split = u.get("cache_creation").filter(|c| c.is_object());
+        self.split_seen |= split.is_some();
+        raise(&mut self.plain, u64_at(u, "/input_tokens"));
+        raise(&mut self.output, u64_at(u, "/output_tokens"));
+        raise(&mut self.read, u64_at(u, "/cache_read_input_tokens"));
+        raise(&mut self.write, u64_at(u, "/cache_creation_input_tokens"));
+        if let Some(c) = split {
+            raise(&mut self.write_5m, u64_at(c, "/ephemeral_5m_input_tokens"));
+            raise(&mut self.write_1h, u64_at(c, "/ephemeral_1h_input_tokens"));
         }
-        delta
+        let (write, write_1h) =
+            write_split(self.write, self.write_5m, self.write_1h, self.split_seen);
+        Delta::Usage {
+            input_tokens: [self.plain, self.read, write]
+                .into_iter()
+                .flatten()
+                .reduce(u64::saturating_add),
+            output_tokens: self.output,
+            cache_read_tokens: self.read,
+            cache_write_tokens: write,
+            cache_write_1h_tokens: write_1h,
+        }
     }
 
     fn decode(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
@@ -308,15 +366,19 @@ pub(crate) fn body_usage(body: &Value) -> Delta {
 /// Maps an Anthropic `usage` object to a usage delta. Anthropic reports
 /// the uncached prompt, cache reads and cache writes apart; the delta's
 /// input is their sum and the two cache counts say how much of it each
-/// cache part was. Input: the `usage` JSON. Output: the delta, with
-/// `None` for counts the object does not carry.
+/// cache part was. The write split follows [`write_split`]: with a
+/// `cache_creation` object, every write token not labelled 5-minute is a
+/// 1-hour write; without one, all writes are 1-hour. Counts the object does
+/// not carry are `None`.
 fn usage(u: &Value) -> Delta {
     let read = u64_at(u, "/cache_read_input_tokens");
-    let write = u64_at(u, "/cache_creation_input_tokens");
-    let write_1h = match u.get("cache_creation").filter(|c| c.is_object()) {
-        Some(c) => u64_at(c, "/ephemeral_1h_input_tokens").or(write.map(|_| 0)),
-        None => write,
-    };
+    let split = u.get("cache_creation").filter(|c| c.is_object());
+    let (write, write_1h) = write_split(
+        u64_at(u, "/cache_creation_input_tokens"),
+        split.and_then(|c| u64_at(c, "/ephemeral_5m_input_tokens")),
+        split.and_then(|c| u64_at(c, "/ephemeral_1h_input_tokens")),
+        split.is_some(),
+    );
     let input = [u64_at(u, "/input_tokens"), read, write]
         .into_iter()
         .flatten()

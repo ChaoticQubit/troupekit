@@ -593,6 +593,10 @@ impl Model for LocalChat {
         &self.id
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        false
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
         self.run(req, &mut |_| {}).await
     }

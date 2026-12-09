@@ -459,8 +459,10 @@ pub trait JobQueue: Send + Sync {
     /// the lease and the state it replaced (`None` for a run never
     /// enqueued), or `None` while an unexpired lease holds the job. An
     /// expired lease `claim` took on a run no worker queued reports what
-    /// that lease replaced: the failure of a failed job, which the new
-    /// lease keeps, else `None`, so a holder that died never erases it.
+    /// that lease replaced: the failure of a failed job or `Done` for a
+    /// done job, which the new lease keeps, else `None`, so a holder that
+    /// died never erases it. Ending a lease on a done job with `complete`
+    /// leaves the job done.
     async fn claim(
         &self,
         run_id: RunId,
@@ -764,7 +766,9 @@ pub trait UsageLedger: Send + Sync {
     /// `(op, key)`, keeping the op 30 days and at least its longest hold.
     /// The default falls back to `record`, so a repeat adds again: a ledger
     /// shared by several processes must override it, or an op settled by
-    /// two of them counts twice and a run stops early, never late.
+    /// two of them counts twice and a run stops early, never late. A ledger
+    /// whose `record` can commit and then return an error must override it
+    /// too, or the retry of a write that landed counts it twice.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
         check_record_op(op)?;
         self.record(key, usage).await
