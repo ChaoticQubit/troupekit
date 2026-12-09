@@ -147,11 +147,13 @@ async fn a_member_hands_over_only_what_it_owes_on_a_shared_key() {
 
 /// A ledger whose `fail_at`-th write of either kind, counted from 1, lands
 /// and then returns a store error, as a commit whose reply was lost does;
-/// `record_once` keeps the inner dedupe per op and key.
+/// `record_once` keeps the inner dedupe per op and key, or with `dedupe`
+/// off is the trait default, which records again.
 struct LandsThenFails {
     inner: InMemoryLedger,
     fail_at: usize,
     seen: AtomicUsize,
+    dedupe: bool,
 }
 
 impl LandsThenFails {
@@ -175,6 +177,9 @@ impl UsageLedger for LandsThenFails {
     }
 
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        if !self.dedupe {
+            return self.record(key, usage).await;
+        }
         self.inner.record_once(key, usage, op).await?;
         self.lost()
     }
@@ -189,6 +194,7 @@ async fn a_handed_debt_whose_record_landed_counts_once() {
         inner: InMemoryLedger::default(),
         fail_at: 3,
         seen: AtomicUsize::new(0),
+        dedupe: true,
     });
     let mut leader = setup(vec![ask_member("c1", "helper"), text("done")], PRICE);
     leader.io.ledger = ledger.clone();
@@ -2244,4 +2250,49 @@ async fn a_saved_op_out_of_bounds_is_refused_at_load() {
         };
         assert!(message.contains(&run.run_id().to_string()), "{message}");
     }
+}
+
+/// Runs one call whose first bill lands and then errs, steps the same run
+/// on, and returns the ledger's total under the cap key next to the run's.
+async fn lost_bill_then_step_on(dedupe: bool) -> (u64, u64) {
+    let ledger = Arc::new(LandsThenFails {
+        inner: InMemoryLedger::default(),
+        fail_at: 1,
+        seen: AtomicUsize::new(0),
+        dedupe,
+    });
+    let mut s = setup(vec![text("done")], PRICE);
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(&persona(""), crate::run::ask(), goal(), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        troupekit_agent::StepOutcome::Done(json!("done"))
+    );
+    assert!(!run.owes());
+    assert!(
+        ledger.seen.load(Ordering::SeqCst) > 1,
+        "the lost write was retried"
+    );
+    (
+        ledger.inner.usage("goal:1").cost_usd_micros,
+        run.usage().cost_usd_micros,
+    )
+}
+
+/// The only bill lands and its reply is lost, so the run keeps it owed
+/// under its call op and settles it on the next step; a ledger that
+/// overrides `record_once` counts it once.
+#[tokio::test]
+async fn a_bill_whose_record_lands_then_errs_counts_once() {
+    let (ledger, run) = lost_bill_then_step_on(true).await;
+    assert!(run > 0);
+    assert_eq!(ledger, run, "the landed bill was recorded again");
+}
+
+#[tokio::test]
+async fn a_ledger_without_record_once_counts_a_landed_bill_twice() {
+    let (ledger, run) = lost_bill_then_step_on(false).await;
+    assert_eq!(ledger, 2 * run);
 }
