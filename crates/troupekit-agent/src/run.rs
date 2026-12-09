@@ -782,7 +782,9 @@ impl AgentRun {
     /// Copies this run under a new run id: steps and the event sequence
     /// restart at 0; messages, state, counters and usage are kept; the
     /// parent is this run at its current step. Spend the parent still owes
-    /// the ledger stays with the parent, so it is recorded once. Tool calls
+    /// the ledger stays with the parent, so it is recorded once; a model call
+    /// the parent's dropped step left in flight counts in the copy's usage at
+    /// its estimate, as a checkpoint of the parent would. Tool calls
     /// of the copy get new idempotency keys, which contain the run id.
     /// Returns the copy.
     pub fn fork(&self) -> AgentRun {
@@ -792,6 +794,12 @@ impl AgentRun {
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
         child.unrecorded.clear();
+        if let Some(flight) = self.in_flight.as_ref() {
+            child.usage += Usage {
+                cost_usd_micros: flight.estimate,
+                ..Usage::default()
+            };
+        }
         child.in_flight = None;
         child.parked = ParkedHold::default();
         child.unrecorded_rows.clear();

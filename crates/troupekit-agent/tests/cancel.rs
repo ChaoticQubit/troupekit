@@ -421,3 +421,51 @@ async fn a_dropped_call_is_billed_under_the_keys_it_was_admitted_with() {
 async fn a_dropped_call_is_billed_under_its_admission_keys_on_a_store_hold() {
     dropped_call_billed_under_admission_keys(Ledger::holding()).await;
 }
+
+#[tokio::test]
+async fn a_fork_of_a_run_with_a_dropped_call_keeps_its_cost_in_the_child_usage() {
+    for ledger in [Ledger::plain(), Ledger::holding()] {
+        let model = HangsFirst::new();
+        let io = io_with(model.clone(), ledger.clone());
+        let mut run = new_run(&io).await;
+        drop_step(&mut run, &io).await;
+        let estimate = estimate_calls(&model.request(), &PRICE, 0);
+        assert!(estimate > 0);
+        let child = run.fork();
+        let from_checkpoint = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(child.usage().cost_usd_micros, estimate);
+        assert_eq!(child.usage(), from_checkpoint.usage());
+        assert!(!child.owes(), "the child owes nothing");
+        assert!(run.owes(), "the parent still owes the call");
+        run.settle_owed(&io).await.unwrap();
+        assert!(!run.owes());
+        assert_eq!(run.usage().cost_usd_micros, estimate);
+        assert_eq!(ledger.cost(), estimate, "the ledger took one estimate");
+        ledger.assert_each_hold_released_once();
+    }
+}
+
+#[tokio::test]
+async fn a_fork_of_a_run_with_a_dropped_call_is_refused_past_the_run_cap() {
+    let model = HangsFirst::new();
+    let io = io_with(model.clone(), Ledger::plain());
+    let mut probe = new_run(&io).await;
+    drop_step(&mut probe, &io).await;
+    let estimate = estimate_calls(&model.request(), &PRICE, 0);
+    drop(probe);
+    let model = HangsFirst::new();
+    let io = io_with(model.clone(), Ledger::plain());
+    let limits = Limits {
+        run: Some(estimate + estimate / 2),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    drop_step(&mut run, &io).await;
+    let mut child = run.fork();
+    assert!(
+        matches!(child.step(&io).await, StepOutcome::Paused(_)),
+        "the dropped call's estimate counts against the child's run cap"
+    );
+}
