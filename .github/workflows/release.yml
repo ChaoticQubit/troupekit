@@ -114,8 +114,8 @@ jobs:
             exit 1
           fi
       - name: signed tag
-        if: github.event_name == 'push'
-        run: git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAG"
+        run: |
+          [ "$DRY_RUN" = true ] || git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAG"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: deny-cache
         with:
