@@ -1027,4 +1027,45 @@ mod tests {
             "the step runs once xtask is built: {step}"
         );
     }
+
+    fn job_block<'a>(workflow: &'a str, name: &str) -> &'a str {
+        let head = format!("\n  {name}:\n");
+        let start = workflow.find(&head).expect("job present") + 1;
+        let rest = &workflow[start..];
+        let mut len = rest.len();
+        let mut at = 0;
+        for line in rest.split_inclusive('\n') {
+            if at > 0
+                && line.starts_with("  ")
+                && !line.starts_with("   ")
+                && !line.trim().is_empty()
+            {
+                len = at;
+                break;
+            }
+            at += line.len();
+        }
+        &rest[..len]
+    }
+
+    #[test]
+    fn the_paid_e2e_job_waits_for_the_binding_pins_job() {
+        let pins = job_block(E2E_WORKFLOW, "pins");
+        assert!(
+            pins.contains("cargo test -p xtask --locked ci::run_examples"),
+            "the pins job runs the run_examples tests: {pins}"
+        );
+        let e2e = job_block(E2E_WORKFLOW, "e2e");
+        let needs = e2e
+            .lines()
+            .find(|l| l.trim_start().starts_with("needs:"))
+            .expect("the e2e job declares needs");
+        assert!(needs.contains("pins"), "e2e needs pins: {needs}");
+        assert!(
+            !e2e.lines()
+                .take_while(|l| !l.contains("steps:"))
+                .any(|l| l.contains("always()")),
+            "the e2e job itself never runs under always()"
+        );
+    }
 }
