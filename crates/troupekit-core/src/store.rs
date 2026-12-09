@@ -764,7 +764,9 @@ pub trait UsageLedger: Send + Sync {
     /// `(op, key)`, keeping the op 30 days and at least its longest hold.
     /// The default falls back to `record`, so a repeat adds again: a ledger
     /// shared by several processes must override it, or an op settled by
-    /// two of them counts twice and a run stops early, never late.
+    /// two of them counts twice and a run stops early, never late. A ledger
+    /// whose `record` can commit and then return an error must override it
+    /// too, or the retry of a write that landed counts it twice.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
         check_record_op(op)?;
         self.record(key, usage).await
