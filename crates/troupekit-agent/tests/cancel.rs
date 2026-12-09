@@ -73,6 +73,7 @@ struct Ledger {
     hang_after_commit: AtomicBool,
     next: AtomicU64,
     open: Mutex<HashMap<u64, Vec<String>>>,
+    released: Mutex<Vec<u64>>,
 }
 
 impl Ledger {
@@ -89,6 +90,19 @@ impl Ledger {
 
     fn cost(&self) -> u64 {
         self.inner.usage(KEY).cost_usd_micros
+    }
+
+    fn assert_each_hold_released_once(&self) {
+        let made = self.next.load(Ordering::SeqCst);
+        if self.store_holds {
+            assert!(made > 0, "a store-hold run takes at least one hold");
+        }
+        let released = self.released.lock().unwrap().clone();
+        for id in 1..=made {
+            let count = released.iter().filter(|r| **r == id).count();
+            assert_eq!(count, 1, "hold {id} released {count} times: {released:?}");
+        }
+        assert_eq!(released.len() as u64, made, "{released:?}");
     }
 
     async fn maybe_hang(&self) {
@@ -130,7 +144,8 @@ impl UsageLedger for Ledger {
         Ok(Hold::Held(id))
     }
 
-    async fn release(&self, _id: u64) -> Result<(), CoreError> {
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.released.lock().unwrap().push(id);
         Ok(())
     }
 
@@ -204,6 +219,7 @@ async fn dropped_in_model_call_bills_estimate_once(ledger: Arc<Ledger>) {
     assert_eq!(ledger.cost(), estimate);
     assert_eq!(run.usage().cost_usd_micros, estimate);
     assert!(!run.owes());
+    ledger.assert_each_hold_released_once();
 }
 
 #[tokio::test]
@@ -232,6 +248,7 @@ async fn checkpoint_saves_the_estimate(ledger: Arc<Ledger>, entry_len: usize) {
     assert_eq!(restored.usage().cost_usd_micros, estimate);
     restored.settle_owed(&io).await.unwrap();
     assert_eq!(ledger.cost(), estimate);
+    ledger.assert_each_hold_released_once();
     let _ = run.step(&io).await;
     let _ = run.step(&io).await;
     assert_eq!(ledger.cost(), estimate, "the original adds nothing more");
@@ -258,6 +275,7 @@ async fn dropped_after_return_bills_once(ledger: Arc<Ledger>) {
     let _ = run.step(&io).await;
     assert_eq!(ledger.cost(), 20, "the estimate is not billed on top");
     assert_eq!(run.usage().cost_usd_micros, 20);
+    ledger.assert_each_hold_released_once();
 }
 
 #[tokio::test]
@@ -391,6 +409,7 @@ async fn dropped_call_billed_under_admission_keys(ledger: Arc<Ledger>) {
     assert_eq!(ledger.inner.usage(OTHER_KEY).cost_usd_micros, 0);
     assert_eq!(reserved_in_process(&*ledger, KEY), 0);
     assert_eq!(reserved_in_process(&*ledger, OTHER_KEY), 0);
+    ledger.assert_each_hold_released_once();
 }
 
 #[tokio::test]
