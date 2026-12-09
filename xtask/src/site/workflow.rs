@@ -103,6 +103,10 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
             "a push deploys only once its version is published on crates.io",
         ),
         (
+            cond.contains("github.event.workflow_run.event == 'push' && needs.build.outputs.published == 'true')"),
+            "a release run deploys only once main's version is published on crates.io",
+        ),
+        (
             build.contains("published: ${{ steps.published.outputs.published }}")
                 && build.contains("id: published")
                 && steps.contains(
@@ -248,6 +252,15 @@ mod tests {
         assert_eq!(
             failures(&unpublished),
             vec!["a push deploys only once its version is published on crates.io"]
+        );
+        let run_unpublished = DOCS_YML.replacen(
+            "github.event.workflow_run.event == 'push' && needs.build.outputs.published == 'true')",
+            "github.event.workflow_run.event == 'push')",
+            1,
+        );
+        assert_eq!(
+            failures(&run_unpublished),
+            vec!["a release run deploys only once main's version is published on crates.io"]
         );
         let tagged = DOCS_YML.replacen(
             "needs.build.outputs.published == 'true'",
