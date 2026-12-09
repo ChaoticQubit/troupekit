@@ -15,9 +15,9 @@ use troupekit_graph::{GraphRun, Workflow};
 use troupekit_host::{InMemQueue, JobQueue, JobState, Lease, Runner, TickOptions, TickReport};
 use troupekit_tools::{ToolOutput, ToolRegistry};
 
-const LEASE_MS: i64 = MIN_LEASE_MS as i64;
+pub(crate) const LEASE_MS: i64 = MIN_LEASE_MS as i64;
 
-const COST: u64 = 700;
+pub(crate) const COST: u64 = 700;
 
 const ONE_TOOL: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
 
@@ -25,16 +25,18 @@ const ONE_TOOL: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]
 /// while the step runs. `entered` is notified when the tool starts and
 /// `calls` counts its calls; each call costs `COST`.
 #[derive(Default)]
-struct Gate {
-    entered: Notify,
-    open: Notify,
-    calls: AtomicUsize,
+pub(crate) struct Gate {
+    pub(crate) entered: Notify,
+    pub(crate) open: Notify,
+    pub(crate) calls: AtomicUsize,
 }
 
 /// Builds a stack whose one-tool graph waits on `gate`, recording spend
 /// under key `user-1`, starts a run and enqueues it. Output: the stack,
 /// the ledger and the run id.
-async fn gated(gate: Arc<Gate>) -> (common::Stack, Arc<troupekit_agent::InMemoryLedger>, RunId) {
+pub(crate) async fn gated(
+    gate: Arc<Gate>,
+) -> (common::Stack, Arc<troupekit_agent::InMemoryLedger>, RunId) {
     let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
     let (s, id) = gated_on(gate, ledger.clone()).await;
     (s, ledger, id)

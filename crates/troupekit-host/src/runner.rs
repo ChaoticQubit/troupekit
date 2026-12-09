@@ -2,7 +2,8 @@ use crate::error::HostError;
 use crate::queue::{JobQueue, JobState, Lease};
 use futures_util::future::join_all;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::Limits;
@@ -15,6 +16,36 @@ use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
+
+static STEPPING: Mutex<BTreeSet<(RunId, u64)>> = Mutex::new(BTreeSet::new());
+
+/// The right to step one run under one lease in this process, through any
+/// runner. It is taken before a step task spawns and dropped when the task
+/// ends, also on a panic, so a dropped `process` future or a second
+/// runner given the same lease never makes the same paid calls twice. A
+/// worker that takes the run over holds a new lease with a new token, so
+/// it is not blocked; other processes are covered by the lease.
+struct StepClaim {
+    key: (RunId, u64),
+}
+
+impl StepClaim {
+    fn try_take(lease: &Lease) -> Option<StepClaim> {
+        let key = (lease.run_id, lease.token);
+        let fresh = STEPPING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+        fresh.then(|| StepClaim { key })
+    }
+}
+
+impl Drop for StepClaim {
+    fn drop(&mut self) {
+        let mut held = STEPPING.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(held.remove(&self.key), "a step claim is held once");
+    }
+}
 
 /// The longest wait before a done, failed or waiting run that still owes
 /// a cost is picked up again to record it, in milliseconds.
@@ -56,7 +87,8 @@ const PAID_STORE_FAILURES_MAX: u32 = 5;
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
-/// another worker advanced the run first; the job was left alone.
+/// another worker advanced the run first, or a step for this run and lease
+/// is already running in this process; the job was left alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Processed {
     Stepped(GraphOutcome),
@@ -119,6 +151,7 @@ impl Default for WorkOptions {
 /// Claims due jobs, loads each run's latest checkpoint, steps it once,
 /// saves it and reschedules, completes or fails the job. Time comes from
 /// the io's clock.
+#[derive(Clone)]
 pub struct Runner {
     queue: Arc<dyn JobQueue>,
     checkpoints: Arc<dyn CheckpointStore>,
@@ -231,11 +264,45 @@ impl Runner {
     /// `Lost`; backend store errors reschedule after one second,
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
-    /// Steps inline on the caller's task: dropping this future mid-step
-    /// loses the in-flight call's spend, as the "Cancel safety" section of
-    /// `troupekit_agent::AgentRun::step` says.
+    ///
+    /// Runs the step on its own task, inside the caller's trace scope:
+    /// dropping this future no longer cancels it, so the in-flight call's
+    /// spend is still saved and recorded and the lease stays renewed until
+    /// the step ends. While that task runs, another `process` on the same
+    /// run and lease through any runner in this process steps
+    /// nothing and returns `Lost`; `tick` counts it as lost and the job
+    /// stays with the running step. A panic in the step panics here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Store`] when the step task is cancelled by a
+    /// runtime shutdown; that error reschedules nothing, so the job is
+    /// claimed again once its lease expires. Otherwise the errors named
+    /// above.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
+        let Some(claim) = StepClaim::try_take(lease) else {
+            return Ok(Processed::Lost);
+        };
+        let runner = self.clone();
+        let lease = lease.clone();
+        let scope = troupekit_trace::current();
+        let task = async move {
+            let _claim = claim;
+            runner.process_traced(&lease).await
+        };
+        let handle = match scope {
+            Some(scope) => tokio::spawn(scope.in_scope(task)),
+            None => tokio::spawn(task),
+        };
+        match handle.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
+        }
+    }
+
+    async fn process_traced(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
         match &result {
@@ -436,9 +503,8 @@ impl Runner {
     /// Step mode: claims due jobs and processes each batch concurrently,
     /// until nothing is due, `max_jobs` were processed or `budget_ms` has
     /// passed (checked before each claim). Returns the report or the claim error.
-    /// Steps inline on the caller's task: dropping this future mid-step
-    /// loses the in-flight call's spend, as the "Cancel safety" section of
-    /// `troupekit_agent::AgentRun::step` says.
+    /// Each step runs on its own task, so dropping this future does not
+    /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         self.check_lease()?;
         let start = self.now();
@@ -467,9 +533,8 @@ impl Runner {
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
     /// processed nothing or failed to claim. Returns once `shutdown` is
     /// true (or its sender is gone), after the tick in progress.
-    /// Steps inline on the caller's task: dropping this future mid-step
-    /// loses the in-flight call's spend, as the "Cancel safety" section of
-    /// `troupekit_agent::AgentRun::step` says.
+    /// Each step runs on its own task, so dropping this future does not
+    /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         while !*shutdown.borrow() {
             let idle = self
@@ -660,5 +725,38 @@ impl Runner {
             Some(JobState::Pending { due_ms }) => self.queue.reschedule(lease, due_ms).await,
             Some(JobState::Leased { .. }) => self.queue.reschedule(lease, self.now()).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lease(run_id: RunId, token: u64) -> Lease {
+        Lease {
+            run_id,
+            token,
+            attempts: 1,
+        }
+    }
+
+    #[test]
+    fn a_claim_is_exclusive_per_run_and_token_and_released_on_drop_and_on_panic() {
+        let id = RunId::new();
+        let claim = StepClaim::try_take(&lease(id, 1)).expect("free");
+        assert!(StepClaim::try_take(&lease(id, 1)).is_none());
+        assert!(StepClaim::try_take(&lease(id, 2)).is_some());
+        assert!(StepClaim::try_take(&lease(RunId::new(), 1)).is_some());
+        drop(claim);
+        let again = StepClaim::try_take(&lease(id, 1)).expect("released on drop");
+        let panicked = std::panic::catch_unwind(move || {
+            let _held = again;
+            panic!("step panics");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            StepClaim::try_take(&lease(id, 1)).is_some(),
+            "released on panic"
+        );
     }
 }
