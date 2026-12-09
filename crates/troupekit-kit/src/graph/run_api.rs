@@ -4,6 +4,7 @@ use crate::built::{
     detached,
 };
 use crate::error::KitError;
+use crate::trace::{close_root, in_trace, open_root};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::store::CheckpointStore;
 use troupekit_graph::{Conditions, GraphIo};
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
+use troupekit_trace::Trace;
 
 impl Graph {
     /// Sends every event of the graph and of its agent nodes to `sink`.
@@ -204,23 +206,42 @@ impl BuiltGraph {
                 queue: queue.clone(),
             },
         };
+        let traced = inner.trace.clone();
+        let mut span = open_root(
+            traced.as_ref(),
+            Trace::Graphs,
+            "graph.run",
+            inner.workflow.name.as_str(),
+        );
         let state = input_state(&input.into());
-        let mut run =
-            GraphRun::new(inner.workflow.clone(), state, inner.limits.clone(), &io).await?;
-        let run_id = run.run_id();
-        let claim = Claim::wait(run_id).await;
-        let store: Arc<dyn CheckpointStore> = match &inner.store {
-            Some(store) => store.clone(),
-            None => Arc::new(InMemCheckpoints::default()),
+        let setup = async {
+            let run =
+                GraphRun::new(inner.workflow.clone(), state, inner.limits.clone(), &io).await?;
+            let claim = Claim::wait(run.run_id()).await;
+            let store: Arc<dyn CheckpointStore> = match &inner.store {
+                Some(store) => store.clone(),
+                None => Arc::new(InMemCheckpoints::default()),
+            };
+            store.save(run.checkpoint()).await?;
+            Ok::<_, KitError>((run, store, claim))
         };
-        store.save(run.checkpoint()).await?;
+        let (mut run, store, claim) = match in_trace(traced.clone(), span.instrument(setup)).await {
+            Ok(ready) => ready,
+            Err(err) => {
+                span.fail("run did not start");
+                return Err(err);
+            }
+        };
+        let run_id = run.run_id();
+        span.record("run_id", run_id.to_string());
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = async move {
+        let task = in_trace(traced, async move {
             let _claim = claim;
-            graph.finish(&io, &mut run, store.as_ref(), &stop).await
-        };
+            let work = graph.finish(&io, &mut run, store.as_ref(), &stop);
+            close_root(span, work).await
+        });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }

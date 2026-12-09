@@ -12,7 +12,7 @@ categories = ["web-programming::http-client"]
 rust-version.workspace = true
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.4" }
 troupekit-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,7 +21,6 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
 reqwest = { workspace = true, optional = true }
 url = "2"
-percent-encoding = "2"
 toml = "1"
 schemars = "1"
 jsonschema = { version = "0.60", default-features = false }

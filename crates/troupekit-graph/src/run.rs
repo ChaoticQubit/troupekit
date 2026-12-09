@@ -3,7 +3,6 @@
 use crate::error::GraphError;
 use crate::io::{Emitter, GraphIo, NodeIo};
 use crate::workflow::{Ask, Node, NodeKind, Workflow};
-use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +10,7 @@ use troupekit_agent::persona::{SavedTrace, open_trace};
 use troupekit_agent::{AgentRun, Budget, Limits, RunState, StepOutcome};
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
+use troupekit_core::join::join_all;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::Checkpoint;
 use troupekit_tools::{ToolContext, ToolError, fence_untrusted};

@@ -1032,7 +1032,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_admission_sees_a_settling_cost_both_recorded_and_held() {
-        use futures_util::FutureExt;
         let ledger = ParkingLedger::default();
         let limits = capped("goal:settle", 150);
         let first = admit(&limits, &PRICE, 0, 100, &ledger)
@@ -1046,7 +1045,13 @@ mod tests {
         let probe = async {
             ledger.recorded.notified().await;
             let mut next = std::pin::pin!(admit(&limits, &PRICE, 0, 100, &ledger));
-            let early = next.as_mut().now_or_never();
+            let early = match next
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(ran) => Some(ran),
+                std::task::Poll::Pending => None,
+            };
             ledger.resume.notify_one();
             match early {
                 Some(ran) => Err(ran.unwrap().err()),

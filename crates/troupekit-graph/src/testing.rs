@@ -1,13 +1,13 @@
 //! A closure model and a closure tool for tests and examples.
 
 use async_trait::async_trait;
-use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
+use troupekit_core::join::BoxFuture;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::tool::ToolSpec;
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, StopReason};

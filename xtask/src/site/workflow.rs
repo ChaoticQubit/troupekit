@@ -1,6 +1,8 @@
 //! `cargo xtask workflow-test [root]`: checks that .github/workflows/docs.yml
-//! deploys the site only after a successful release and runs the site steps in
-//! order. Prints one line per failed rule and exits 1, or "docs workflow ok".
+//! deploys the site after a successful release, and on a push to main only
+//! once the version on that commit is published on crates.io, so a release
+//! merge never shows docs before the publish; and that it runs the site steps in order. Prints
+//! one line per failed rule and exits 1, or "docs workflow ok".
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -51,6 +53,14 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
         .collect();
     let count = |k: &str| keys.iter().filter(|x| **x == k).count();
     let run = block(&on, "workflow_run", 2);
+    let push = block(&on, "push", 2);
+    let pull = block(&on, "pull_request", 2);
+    let paths = |b: &str| -> Vec<String> {
+        splitlines(b)
+            .iter()
+            .filter_map(|l| strip(l).strip_prefix("- ").map(String::from))
+            .collect()
+    };
     let jobs = block(text, "jobs", 0);
     let deploy = block(&jobs, "deploy", 2);
     let cond = DEPLOY_IF
@@ -80,8 +90,33 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
     let conc = block(text, "concurrency", 0);
     vec![
         (
-            !keys.contains(&"push"),
-            "no push trigger: a push to main runs before the tag and the publish",
+            count("push") == 1 && push.contains("    branches: [main]"),
+            "push trigger on main redeploys merged docs",
+        ),
+        (
+            paths(&push) == paths(&pull) && paths(&push).contains(&"'website/**'".to_string()),
+            "push watches the pull_request paths, website/** among them",
+        ),
+        (
+            cond.contains("github.event_name == 'push' && needs.build.outputs.published == 'true'")
+                && !cond.contains("tagged"),
+            "a push deploys only once its version is published on crates.io",
+        ),
+        (
+            cond.contains("github.event.workflow_run.event == 'push' && needs.build.outputs.published == 'true')"),
+            "a release run deploys only once main's version is published on crates.io",
+        ),
+        (
+            build.contains("published: ${{ steps.published.outputs.published }}")
+                && build.contains("id: published")
+                && steps.contains(
+                    "cargo xtask publish-crates --check \"$version\" >> \"$GITHUB_OUTPUT\"",
+                ),
+            "build reports whether the version on its commit is published on crates.io",
+        ),
+        (
+            !text.contains("git ls-remote"),
+            "no tag lookup stands in for the publish",
         ),
         (
             count("pull_request") == 1,
@@ -209,11 +244,54 @@ mod tests {
 
     #[test]
     fn each_broken_rule_is_reported() {
-        let push = DOCS_YML.replacen("on:\n", "on:\n  push:\n", 1);
-        assert_eq!(
-            failures(&push),
-            vec!["no push trigger: a push to main runs before the tag and the publish"]
+        let unpublished = DOCS_YML.replacen(
+            "(github.event_name == 'push' && needs.build.outputs.published == 'true')",
+            "github.event_name == 'push'",
+            1,
         );
+        assert_eq!(
+            failures(&unpublished),
+            vec!["a push deploys only once its version is published on crates.io"]
+        );
+        let run_unpublished = DOCS_YML.replacen(
+            "github.event.workflow_run.event == 'push' && needs.build.outputs.published == 'true')",
+            "github.event.workflow_run.event == 'push')",
+            1,
+        );
+        assert_eq!(
+            failures(&run_unpublished),
+            vec!["a release run deploys only once main's version is published on crates.io"]
+        );
+        let tagged = DOCS_YML.replacen(
+            "needs.build.outputs.published == 'true'",
+            "needs.build.outputs.tagged == 'true'",
+            1,
+        );
+        assert_eq!(
+            failures(&tagged),
+            vec!["a push deploys only once its version is published on crates.io"]
+        );
+        let no_output = DOCS_YML.replacen("      published: ${{", "      other: ${{", 1);
+        assert_eq!(
+            failures(&no_output),
+            vec!["build reports whether the version on its commit is published on crates.io"]
+        );
+        let no_check = DOCS_YML.replacen("publish-crates --check", "publish-crates", 1);
+        assert_eq!(
+            failures(&no_check),
+            vec!["build reports whether the version on its commit is published on crates.io"]
+        );
+        let ls_remote = DOCS_YML.replacen(
+            "      - name: Test the site tooling",
+            "      - run: git ls-remote --tags origin\n      - name: Test the site tooling",
+            1,
+        );
+        assert_eq!(
+            failures(&ls_remote),
+            vec!["no tag lookup stands in for the publish"]
+        );
+        let no_push = DOCS_YML.replacen("  push:\n    branches: [main]\n", "  later:\n", 1);
+        assert!(failures(&no_push).contains(&"push trigger on main redeploys merged docs"));
         let python = DOCS_YML.replacen("cargo xtask samples", "python3 check_samples.py", 1);
         assert_eq!(failures(&python), vec!["the docs workflow runs no Python"]);
         let unordered = DOCS_YML.replacen("cargo xtask pdf-front .", "true", 1);

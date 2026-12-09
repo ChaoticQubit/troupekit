@@ -13,17 +13,16 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.3" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.4" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.3", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.3", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.3", default-features = false }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.4", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.4", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.4", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 toml.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [features]
 default = ["reqwest"]

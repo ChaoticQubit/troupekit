@@ -753,7 +753,6 @@ impl UsageLedger for ParkingLedger {
 
 #[tokio::test]
 async fn no_run_pauses_while_another_run_records_its_cost() {
-    use futures_util::FutureExt;
     let probe = Arc::new(Resends {
         extra: 0,
         seen: Mutex::new(Vec::new()),
@@ -788,7 +787,13 @@ async fn no_run_pauses_while_another_run_records_its_cost() {
     let (done, next) = tokio::join!(step_to_end(&mut first, &io), async {
         ledger.recorded.notified().await;
         let mut next = std::pin::pin!(step_to_end(&mut second, &io));
-        let early = next.as_mut().now_or_never();
+        let early = match next
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(ran) => Some(ran),
+            std::task::Poll::Pending => None,
+        };
         ledger.resume.notify_one();
         match early {
             Some(out) => Err(out),
