@@ -1013,4 +1013,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_leaks_job_checks_the_binding_pins_on_every_pull_request() {
+        let yml = include_str!("../../../.github/workflows/repo.yml");
+        let jobs = yml.split("\n  commits:").next().expect("leaks job");
+        let step = jobs
+            .split("\n      - ")
+            .find(|s| s.contains("cargo test -p xtask --locked ci::run_examples"))
+            .expect("the leaks job runs the run_examples tests");
+        assert!(
+            step.contains("steps.build.outcome == 'success'"),
+            "the step runs once xtask is built: {step}"
+        );
+    }
 }
