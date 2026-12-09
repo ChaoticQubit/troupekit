@@ -1067,5 +1067,34 @@ mod tests {
                 .any(|l| l.contains("always()")),
             "the e2e job itself never runs under always()"
         );
+        let condition = e2e
+            .lines()
+            .take_while(|l| !l.contains("steps:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for status in ["always()", "cancelled()", "failure()"] {
+            assert!(
+                !condition.contains(status),
+                "the e2e job condition uses {status}, so a failed pins job would not skip it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_paid_e2e_job_runs_only_for_release_pull_requests_into_main() {
+        assert!(
+            !E2E_WORKFLOW.contains("schedule:"),
+            "the e2e workflow has a schedule trigger"
+        );
+        let on = E2E_WORKFLOW
+            .split("\npermissions:")
+            .next()
+            .expect("workflow has triggers");
+        let branches = on
+            .lines()
+            .find(|l| l.trim_start().starts_with("branches:"))
+            .expect("pull_request lists branches");
+        assert_eq!(branches.trim(), "branches: [main]");
+        assert!(on.contains("workflow_dispatch:"), "manual runs stay");
     }
 }
