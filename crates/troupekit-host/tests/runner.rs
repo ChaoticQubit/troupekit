@@ -904,6 +904,9 @@ async fn a_second_process_on_a_lease_whose_step_still_runs_makes_no_second_call(
     let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
     let first = tokio::time::timeout(Duration::from_millis(50), runner.process(&lease)).await;
     assert!(first.is_err(), "the gated step is still running");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     let again = tokio::time::timeout(Duration::from_secs(5), runner.process(&lease))
         .await
@@ -944,6 +947,9 @@ async fn two_runners_given_the_same_lease_make_one_paid_call() {
     let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
     let running = tokio::time::timeout(Duration::from_millis(50), first.process(&lease)).await;
     assert!(running.is_err(), "the gated step is still running");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     let other = tokio::time::timeout(Duration::from_secs(5), second.process(&lease))
         .await
