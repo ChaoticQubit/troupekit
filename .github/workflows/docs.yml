@@ -36,7 +36,7 @@ jobs:
     if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     outputs:
-      tagged: ${{ steps.tagged.outputs.tagged }}
+      published: ${{ steps.published.outputs.published }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -54,19 +54,14 @@ jobs:
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
 
-      - name: Check the version on this commit is tagged
-        id: tagged
+      - name: Check the version on this commit is published on crates.io
+        id: published
         shell: bash
         run: |
           version="$(cargo metadata --no-deps --format-version 1 --locked \
             | jq -r '.packages[] | select(.name == "troupekit") | .version')"
           test -n "$version"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
-            echo "tagged=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "v$version is not tagged yet; the release run deploys it"
-            echo "tagged=false" >> "$GITHUB_OUTPUT"
-          fi
+          cargo xtask publish-crates --check "$version" >> "$GITHUB_OUTPUT"
 
       - name: Test the site tooling
         run: cargo test -p xtask --locked
@@ -142,7 +137,7 @@ jobs:
 
   deploy:
     name: deploy to GitHub Pages
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.build.outputs.tagged == 'true') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.build.outputs.published == 'true') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     needs: build
     runs-on: ubuntu-latest
     permissions:
