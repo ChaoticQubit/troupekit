@@ -640,31 +640,229 @@ mod tests {
         "../../../bindings/kotlin/troupekit/src/test/kotlin/dev/troupekit/contract/RealModelTest.kt"
     );
 
-    fn agent_runs(source: &str) -> u64 {
-        [".run(", ".stream("]
-            .iter()
-            .map(|call| source.matches(call).count() as u64)
-            .sum()
+    #[derive(Clone, Copy)]
+    enum Lang {
+        Python,
+        Kotlin,
     }
 
-    fn run_usd_micros(source: &str) -> u64 {
-        let line = source
-            .lines()
-            .find(|l| l.trim_start().starts_with("run_usd"))
-            .expect("the test persona sets run_usd");
-        let usd = line.split('=').nth(1).unwrap().trim();
-        let (whole, frac) = usd.split_once('.').unwrap_or((usd, ""));
-        assert!(frac.len() <= 6, "{usd}");
-        let frac = format!("{frac:0<6}");
-        whole.parse::<u64>().unwrap() * 1_000_000 + frac.parse::<u64>().unwrap()
+    const PAID: [&str; 2] = [".run(", ".stream("];
+
+    const REFUSED: [&str; 8] = [
+        "run_outcome",
+        "runoutcome",
+        ".start(",
+        "parametrize",
+        "parameterized",
+        "graph",
+        "stream{",
+        ".run{",
+    ];
+
+    fn strip(source: &str, lang: Lang) -> String {
+        let mut text = String::new();
+        let mut rest = source;
+        while let Some(i) = rest.find("\"\"\"") {
+            text.push_str(&rest[..i]);
+            let tail = &rest[i + 3..];
+            match tail.find("\"\"\"") {
+                Some(j) => rest = &tail[j + 3..],
+                None => {
+                    rest = "";
+                    text.push_str(" unterminated_triple_quote ");
+                }
+            }
+        }
+        text.push_str(rest);
+        if matches!(lang, Lang::Kotlin) {
+            while let Some(i) = text.find("/*") {
+                let end = text[i + 2..]
+                    .find("*/")
+                    .map_or(text.len(), |j| i + 2 + j + 2);
+                text.replace_range(i..end, " ");
+            }
+        }
+        let marker = if matches!(lang, Lang::Python) {
+            "#"
+        } else {
+            "//"
+        };
+        text.lines()
+            .map(|l| l.find(marker).map_or(l, |i| &l[..i]))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn compact(text: &str) -> String {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+    }
+
+    fn paid(text: &str) -> u64 {
+        let c = compact(text);
+        PAID.iter().map(|p| c.matches(p).count() as u64).sum()
+    }
+
+    fn words(text: &str, word: &str) -> Vec<usize> {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        text.match_indices(word)
+            .map(|(i, _)| i)
+            .filter(|&i| {
+                !text[..i].chars().next_back().is_some_and(ident)
+                    && !text[i + word.len()..].chars().next().is_some_and(ident)
+            })
+            .collect()
+    }
+
+    fn block_after(text: &str, from: usize) -> &str {
+        let Some(open) = text[from..].find('{').map(|i| from + i) else {
+            return &text[from..];
+        };
+        let mut depth = 0usize;
+        for (i, c) in text[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[from..open + i + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        &text[from..]
+    }
+
+    fn indented_body(lines: &[&str], at: usize) -> String {
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let base = indent(lines[at]);
+        lines[at + 1..]
+            .iter()
+            .take_while(|l| l.trim().is_empty() || indent(l) > base)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Counts the paid agent calls (`.run(`, `.stream(`) of a binding
+    /// real-model test file, ignoring comments and docstrings. Fails when
+    /// the file has a shape the count cannot bound: a loop, comprehension or
+    /// helper around a paid call, a parametrized test, `.start(`, a stream
+    /// block, `run_outcome` or a graph.
+    fn scan_calls(source: &str, lang: Lang) -> Result<u64, String> {
+        let code = strip(source, lang);
+        let flat = compact(&code);
+        for token in REFUSED {
+            if flat.contains(token) {
+                return Err(format!("uncountable call shape `{token}`"));
+            }
+        }
+        if flat.contains("lambda") || flat.contains(".map(") {
+            return Err("uncountable call shape `lambda` or `map`".into());
+        }
+        match lang {
+            Lang::Python => {
+                let lines: Vec<&str> = code.lines().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    let t = line.trim_start();
+                    let loops = t.starts_with("for ") || t.starts_with("while ");
+                    let inline_for = !loops && !words(t, "for").is_empty();
+                    if (loops || inline_for) && paid(line) > 0 {
+                        return Err(format!("paid call in a loop header: {t}"));
+                    }
+                    if loops && paid(&indented_body(&lines, i)) > 0 {
+                        return Err(format!("paid call in a loop: {t}"));
+                    }
+                    let def = t
+                        .strip_prefix("async def ")
+                        .or_else(|| t.strip_prefix("def "));
+                    if let Some(name) = def {
+                        let body = format!("{line}\n{}", indented_body(&lines, i));
+                        if !name.starts_with("test_") && paid(&body) > 0 {
+                            return Err(format!("paid call in a helper: {name}"));
+                        }
+                    }
+                }
+            }
+            Lang::Kotlin => {
+                for kw in [
+                    "for",
+                    "while",
+                    "repeat",
+                    "forEach",
+                    "forEachIndexed",
+                    "map",
+                    "flatMap",
+                    "onEach",
+                ] {
+                    for at in words(&code, kw) {
+                        if paid(block_after(&code, at)) > 0 {
+                            return Err(format!("paid call in a `{kw}` block"));
+                        }
+                    }
+                }
+                for at in words(&code, "fun") {
+                    let tested = code[..at]
+                        .trim_end()
+                        .trim_end_matches("suspend")
+                        .trim_end()
+                        .ends_with("@Test");
+                    if !tested && paid(block_after(&code, at)) > 0 {
+                        return Err("paid call in a function that is not a @Test".into());
+                    }
+                }
+            }
+        }
+        Ok(paid(&code))
+    }
+
+    /// The largest `run_usd` over every persona in a test file, in
+    /// micro-dollars. Fails when a persona has no `run_usd`, or a value does
+    /// not parse.
+    fn max_run_usd_micros(source: &str) -> Result<u64, String> {
+        let mut caps = Vec::new();
+        let mut personas = 0;
+        for line in source.lines().map(str::trim_start) {
+            if line.starts_with("model = ") {
+                personas += 1;
+            }
+            let Some(rest) = line.strip_prefix("run_usd") else {
+                continue;
+            };
+            let usd = rest
+                .trim_start()
+                .strip_prefix('=')
+                .ok_or_else(|| format!("unreadable run_usd line: {line}"))?
+                .trim();
+            let (whole, frac) = usd.split_once('.').unwrap_or((usd, ""));
+            if frac.len() > 6 {
+                return Err(format!("run_usd {usd} has more than 6 decimals"));
+            }
+            let frac = format!("{frac:0<6}");
+            let parse = |t: &str| t.parse::<u64>().map_err(|_| format!("run_usd {usd}"));
+            caps.push(parse(whole)? * 1_000_000 + parse(&frac)?);
+        }
+        if caps.is_empty() || caps.len() != personas {
+            return Err(format!(
+                "{personas} personas but {} run_usd lines",
+                caps.len()
+            ));
+        }
+        Ok(caps.into_iter().max().unwrap())
     }
 
     #[test]
     fn binding_bounds_cover_the_runs_their_tests_make() {
-        for (name, source) in [("python", PYTHON_TEST), ("kotlin", KOTLIN_TEST)] {
-            let runs = agent_runs(source);
+        for (name, source, lang) in [
+            ("python", PYTHON_TEST, Lang::Python),
+            ("kotlin", KOTLIN_TEST, Lang::Kotlin),
+        ] {
+            let runs = scan_calls(source, lang).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(runs > 0, "{name} test starts no agent run");
-            let need = capped(runs, run_usd_micros(source));
+            let need = capped(runs, max_run_usd_micros(source).unwrap());
             let bound = binding_bound(name).unwrap();
             assert!(
                 bound >= need,
@@ -672,6 +870,83 @@ mod tests {
             );
         }
         assert_eq!(binding_bound("other"), None);
+    }
+
+    #[test]
+    fn the_scanner_counts_real_calls_and_ignores_comments_and_docstrings() {
+        let py = "PERSONA = \"\"\"\nmodel = \"m\"\nrun_usd = 0.05\n\"\"\"\n\
+                  def test_a():\n    \"\"\"Calls agent.run(x) and .stream(y).\"\"\"\n    # agent.run(z) run_outcome\n    agent.run(\"hi\")\n";
+        assert_eq!(scan_calls(py, Lang::Python), Ok(1));
+        let kt = "/** agent.run(x) parametrize */\nclass T {\n    @Test\n    fun a() {\n        // agent.stream(q)\n        agent.run(\"hi\")\n        /* agent.run(1) */\n    }\n}\n";
+        assert_eq!(scan_calls(kt, Lang::Kotlin), Ok(1));
+    }
+
+    #[test]
+    fn the_scanner_fails_closed_on_shapes_it_cannot_count() {
+        let py_loop = "def test_a():\n    for _ in range(3):\n        agent.run(\"hi\")\n";
+        let py_comp = "def test_a():\n    xs = [agent.run(q) for q in qs]\n";
+        let py_helper = "def helper():\n    return agent.run(\"hi\")\n\ndef test_a():\n    helper()\n    helper()\n";
+        let py_while = "def test_a():\n    while go:\n        agent.stream(\"hi\")\n";
+        let py_param =
+            "@pytest.mark.parametrize(\"q\", [1, 2])\ndef test_a(q):\n    agent.run(q)\n";
+        let py_outcome = "def test_a():\n    agent.run_outcome(\"hi\")\n";
+        let py_start = "def test_a():\n    agent.start(\"hi\")\n    agent.run(\"hi\")\n";
+        let py_graph = "def test_a():\n    wf = Graph()\n    agent.run(\"hi\")\n";
+        for (name, src) in [
+            ("loop", py_loop),
+            ("comprehension", py_comp),
+            ("helper", py_helper),
+            ("while", py_while),
+            ("parametrize", py_param),
+            ("run_outcome", py_outcome),
+            ("start", py_start),
+            ("graph", py_graph),
+        ] {
+            assert!(scan_calls(src, Lang::Python).is_err(), "python {name}");
+        }
+        let kt =
+            |body: &str| format!("class T {{\n    @Test\n    fun a() {{\n{body}\n    }}\n}}\n");
+        for (name, body) in [
+            ("repeat", "repeat(3) {\n agent.run(\"hi\")\n}"),
+            ("for", "for (i in 1..3) {\n agent.run(\"hi\")\n}"),
+            ("while", "while (go) {\n agent.run(\"hi\")\n}"),
+            ("forEach", "qs.forEach {\n agent.run(it)\n}"),
+            ("stream block", "agent.stream {\n }\n agent.run(\"x\")"),
+            ("start", "agent.start(\"hi\")\n agent.run(\"x\")"),
+            ("run_outcome", "agent.runOutcome(\"hi\")"),
+            ("graph", "val g = GraphBuilder()\n agent.run(\"x\")"),
+            ("parametrized", "@ParameterizedTest\n agent.run(\"x\")"),
+        ] {
+            assert!(
+                scan_calls(&kt(body), Lang::Kotlin).is_err(),
+                "kotlin {name}"
+            );
+        }
+        let kt_helper = "class T {\n    private suspend fun ask() = agent.run(\"hi\")\n\n    @Test\n    fun a() {\n        ask()\n        ask()\n    }\n}\n";
+        assert!(
+            scan_calls(kt_helper, Lang::Kotlin).is_err(),
+            "kotlin helper"
+        );
+    }
+
+    #[test]
+    fn a_loop_without_paid_calls_is_allowed() {
+        let py =
+            "def test_a():\n    agent.run(\"hi\")\n    for _ in range(3):\n        stream.next()\n";
+        assert_eq!(scan_calls(py, Lang::Python), Ok(1));
+    }
+
+    #[test]
+    fn the_run_cap_is_the_maximum_over_every_persona() {
+        let two = "run_usd = 0.05\nmodel = \"a\"\nrun_usd = 0.20\nmodel = \"b\"\n";
+        assert_eq!(max_run_usd_micros(two), Ok(200_000));
+        let swapped = "run_usd = 0.20\nmodel = \"a\"\nrun_usd = 0.05\nmodel = \"b\"\n";
+        assert_eq!(max_run_usd_micros(swapped), Ok(200_000));
+        let capless = "run_usd = 0.05\nmodel = \"a\"\nmodel = \"b\"\n";
+        assert!(max_run_usd_micros(capless).is_err());
+        assert!(max_run_usd_micros("model = \"a\"\n").is_err());
+        assert_eq!(max_run_usd_micros(PYTHON_TEST), Ok(BINDING_RUN_USD_MICROS));
+        assert_eq!(max_run_usd_micros(KOTLIN_TEST), Ok(BINDING_RUN_USD_MICROS));
     }
 
     #[test]

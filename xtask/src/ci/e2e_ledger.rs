@@ -48,8 +48,10 @@ fn reserve_amount(args: &[String]) -> Option<Result<u64, String>> {
     })
 }
 
-/// The ledger total for one run. Input: the database and ledger key.
-/// Output: the cost in micro-dollars, 0 for no row.
+/// The ledger total for one run: the `usage_total` cost plus the live holds
+/// on the key, with the store's `read_held` query. Input: the database and
+/// ledger key. Output: micro-dollars, 0 for no row; the holds count only when
+/// the store's hold tables exist.
 #[cfg(feature = "ledger")]
 pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -63,9 +65,42 @@ pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
         )
         .optional()
         .map_err(|e| fail(1, &format!("e2e-ledger: read {}: {e}", path.display())))?;
-    let micros = row.flatten().unwrap_or(0);
-    assert!(micros >= 0, "spend is never negative");
-    Ok(micros)
+    let spent = row.flatten().unwrap_or(0);
+    assert!(spent >= 0, "spend is never negative");
+    let tables: i64 = db
+        .query_row(
+            "select count(*) from sqlite_master where type = 'table' and name in ('usage_hold', 'usage_hold_key')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| fail(1, &format!("e2e-ledger: read {}: {e}", path.display())))?;
+    let held: i64 = if tables == 2 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| fail(1, &format!("e2e-ledger: clock: {e}")))
+            .and_then(|d| {
+                i64::try_from(d.as_millis()).map_err(|_| fail(1, "e2e-ledger: clock overflow"))
+            })?;
+        db.query_row(
+            "SELECT coalesce(sum(h.amount), 0) FROM usage_hold_key k \
+             JOIN usage_hold h ON h.id = k.hold \
+             WHERE k.ledger_key = ?1 AND h.expires_at_ms > ?2",
+            rusqlite::params![key, now_ms],
+            |r| r.get(0),
+        )
+        .map_err(|e| {
+            fail(
+                1,
+                &format!("e2e-ledger: read holds {}: {e}", path.display()),
+            )
+        })?
+    } else {
+        0
+    };
+    assert!(held >= 0, "a hold is never negative");
+    spent
+        .checked_add(held)
+        .ok_or_else(|| fail(1, "e2e-ledger: spend and holds overflow"))
 }
 
 /// Adds one example's spend to the run's ledger row, creating the table and
@@ -245,5 +280,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tokens, (5, 6));
+    }
+
+    const HOLD_SCHEMA: &str = "create table usage_total (ledger_key text not null primary key, input_tokens integer not null, output_tokens integer not null, cost_usd_micros integer not null);
+         create table usage_hold (id integer primary key autoincrement, amount integer not null, expires_at_ms integer not null);
+         create table usage_hold_key (hold integer not null, ledger_key text not null, primary key (ledger_key, hold));";
+
+    fn now_ms() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn total_counts_live_holds_and_ignores_expired_and_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute("insert into usage_total values ('run-1', 0, 0, 1000)", [])
+            .unwrap();
+        let now = now_ms();
+        for (id, amount, expires, key) in [
+            (1, 300, now + 3_600_000, "run-1"),
+            (2, 70, now - 1_000, "run-1"),
+            (3, 5_000, now + 3_600_000, "run-2"),
+            (4, 20, now + 3_600_000, "run-1"),
+        ] {
+            db.execute(
+                "insert into usage_hold (id, amount, expires_at_ms) values (?1, ?2, ?3)",
+                rusqlite::params![id, amount, expires],
+            )
+            .unwrap();
+            db.execute(
+                "insert into usage_hold_key (hold, ledger_key) values (?1, ?2)",
+                rusqlite::params![id, key],
+            )
+            .unwrap();
+        }
+        drop(db);
+        assert_eq!(total(&path, "run-1"), Ok(1_320));
+        assert_eq!(total(&path, "run-2"), Ok(5_000));
+        assert_eq!(total(&path, "none"), Ok(0));
+    }
+
+    #[test]
+    fn a_live_hold_alone_counts_without_a_total_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute(
+            "insert into usage_hold (id, amount, expires_at_ms) values (1, 90, ?1)",
+            [now_ms() + 3_600_000],
+        )
+        .unwrap();
+        db.execute("insert into usage_hold_key values (1, 'run-1')", [])
+            .unwrap();
+        drop(db);
+        assert_eq!(total(&path, "run-1"), Ok(90));
+    }
+
+    #[test]
+    fn reserve_counts_a_live_hold_against_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute(
+            "insert into usage_hold (id, amount, expires_at_ms) values (1, 400000, ?1)",
+            [now_ms() + 3_600_000],
+        )
+        .unwrap();
+        db.execute("insert into usage_hold_key values (1, 'run-1')", [])
+            .unwrap();
+        drop(db);
+        assert!(reserve(&path, "run-1", 200_000, 500_000).is_err());
+        assert_eq!(reserve(&path, "run-1", 100_000, 500_000), Ok(500_000));
     }
 }
