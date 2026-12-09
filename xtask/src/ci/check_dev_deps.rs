@@ -75,8 +75,8 @@ fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
 }
 
 /// Path dependencies without a version, of any kind, from published
-/// packages on published crates; cargo strips them from the published
-/// manifest. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
+/// packages on other published crates; cargo strips them from the published
+/// manifest. A dependency on the package itself is never missing. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
 fn bare_path(meta: &Value) -> Vec<String> {
     let packages = published(meta);
     let names: Vec<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
@@ -88,7 +88,11 @@ fn bare_path(meta: &Value) -> Vec<String> {
             .map_or(&[][..], Vec::as_slice);
         for dep in deps {
             let target = dep["name"].as_str().unwrap_or("");
-            if !dep["path"].is_null() && dep["req"] == "*" && names.contains(&target) {
+            if !dep["path"].is_null()
+                && dep["req"] == "*"
+                && target != name
+                && names.contains(&target)
+            {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 bad.push(format!("{name} -> {target} ({kind})"));
             }
@@ -184,6 +188,37 @@ mod tests {
         assert_eq!(check(&private), Ok(vec![]), "unpublished crate rejected");
         let bare = ws(w, "bare", "", r#"a = { path = "../a" }"#);
         assert_eq!(check(&bare), Ok(vec!["b -> a (dev)".to_string()]));
+    }
+
+    #[test]
+    fn a_versionless_self_dev_dependency_is_accepted() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = ws(
+            work.path(),
+            "selfdev",
+            "[features]\nextra = []",
+            r#"b = { path = ".", features = ["extra"] }"#,
+        );
+        assert_eq!(check(&dir), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_real_cycle_is_reported_beside_a_self_dev_dependency() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = ws(
+            work.path(),
+            "cycle",
+            "[features]\nextra = []",
+            "a = { path = \"../a\", version = \"0.1.0\" }\nb = { path = \".\", features = [\"extra\"] }",
+        );
+        std::fs::write(
+            dir.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nb = { path = \"../b\", version = \"0.1.0\" }\n",
+        )
+        .unwrap();
+        let bad = check(&dir).unwrap();
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("cycle"), "{bad:?}");
     }
 
     fn meta(packages: &[(&str, &[(&str, &str)])]) -> Value {
