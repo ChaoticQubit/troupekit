@@ -5,7 +5,6 @@ use crate::flow::{BudgetSplit, Flow, FlowKind, GRAPH_FORMAT_FLOW, JoinMode};
 use crate::io::{Emitter, GraphIo, NodeIo, ToolsIo};
 use crate::settle::record_owed;
 use crate::workflow::{Ask, Node, NodeKind, Workflow};
-use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +19,7 @@ use troupekit_agent::{
 use troupekit_core::error::CoreError;
 use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::ids::RunId;
+use troupekit_core::join::join_all;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId, check_record_op};
 use troupekit_tools::{HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry, fence_untrusted};

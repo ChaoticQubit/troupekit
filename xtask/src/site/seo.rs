@@ -8,7 +8,8 @@
 //! and the ARD manifest is valid and served unchanged.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::fs::{self, FileType};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -85,9 +86,10 @@ fn built_pages(html: &Path) -> Result<Vec<String>, String> {
 /// root .well-known folder; nothing inside .well-known may be hidden.
 fn stray_hidden(html: &Path) -> Result<Vec<String>, String> {
     let mut bad = Vec::new();
-    for entry in walkdir::WalkDir::new(html).min_depth(1) {
-        let entry = entry.map_err(|e| format!("{}: {e}", html.display()))?;
-        let rel = posix(entry.path(), html)?;
+    let mut found = Vec::new();
+    entries(html, &mut found)?;
+    for (path, kind) in found {
+        let rel = posix(&path, html)?;
         let parts: Vec<&str> = rel.split('/').collect();
         let hidden: Vec<usize> = (0..parts.len())
             .filter(|&i| parts[i].starts_with('.'))
@@ -95,9 +97,8 @@ fn stray_hidden(html: &Path) -> Result<Vec<String>, String> {
         let allowed = match hidden.as_slice() {
             [] => true,
             [0] => {
-                (parts[0] == ".nojekyll" && parts.len() == 1 && entry.file_type().is_file())
-                    || (parts[0] == ".well-known"
-                        && (parts.len() > 1 || entry.file_type().is_dir()))
+                (parts[0] == ".nojekyll" && parts.len() == 1 && kind.is_file())
+                    || (parts[0] == ".well-known" && (parts.len() > 1 || kind.is_dir()))
             }
             _ => false,
         };
@@ -107,6 +108,26 @@ fn stray_hidden(html: &Path) -> Result<Vec<String>, String> {
     }
     bad.sort();
     Ok(bad)
+}
+
+/// Every file, folder and symbolic link under `dir`, depth first, without
+/// following symbolic links. Input: the folder and the list so far.
+/// Output: each path with its file type, or the first entry that could not
+/// be read.
+fn entries(dir: &Path, out: &mut Vec<(PathBuf, FileType)>) -> Result<(), String> {
+    let read = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        out.push((path.clone(), kind));
+        if kind.is_dir() {
+            entries(&path, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// The head tags for one page. Input: its URL. Output: HTML text.

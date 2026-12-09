@@ -459,6 +459,19 @@ fn one_hour_cache_writes_are_charged_at_twice_the_input_price() {
 }
 
 #[test]
+fn huge_cache_counts_saturate_without_panicking() {
+    for huge in [u64::MAX, 10_000_000_000_000_000_000] {
+        let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+            "usage": {"input_tokens": huge, "cache_read_input_tokens": huge,
+                "cache_creation_input_tokens": huge, "output_tokens": 1,
+                "cache_creation": {"ephemeral_5m_input_tokens": huge}}});
+        let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+        assert!(reply.usage.input_tokens >= huge);
+        assert!(opus_5_5().reply_cost_usd_micros(&reply) > 0);
+    }
+}
+
+#[test]
 fn cache_writes_without_a_ttl_breakdown_are_charged_as_one_hour_writes() {
     let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
         "usage": {"input_tokens": 0, "cache_creation_input_tokens": 1_000_000, "output_tokens": 0}});

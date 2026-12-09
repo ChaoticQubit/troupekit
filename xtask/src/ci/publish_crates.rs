@@ -1,14 +1,25 @@
-//! `cargo xtask publish-crates <version>`: the crates job of the release
-//! workflow. Runs `release-plz release` (or $RELEASE_PLZ) until every
+//! `cargo xtask publish-crates [--check] <version>`: the crates job of the
+//! release workflow. With `--check` it publishes nothing: it looks every
+//! publishable crate up on crates.io and prints `published=true` when all
+//! are there at the version, `published=false` otherwise, for the docs
+//! workflow to read.
+//!
+//! Without `--check` it runs `release-plz release` (or $RELEASE_PLZ) until every
 //! publishable crate is on crates.io at the version. crates.io lets an
 //! account publish five new crates in a burst, then one every ten minutes,
 //! so a failed round waits WAIT and runs again; a re-run skips the crates
 //! already published. A round after a full wait that publishes nothing
-//! fails the job, as does running out of rounds.
+//! fails the job, as does running out of rounds. Each round first runs
+//! release-plz once per publish phase of `check_dev_deps::levels`, with
+//! the crates of later phases set to `release = false`, so a crate goes
+//! up only after the crates its versioned dev-dependencies name.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use super::check_dev_deps::{levels, metadata};
 use super::{cargo, code, fail, status_code};
 
 /// One crates.io new-crate token refills in ten minutes; the extra thirty
@@ -16,7 +27,8 @@ use super::{cargo, code, fail, status_code};
 const WAIT: Duration = Duration::from_secs(630);
 
 /// Rounds at most: 24 waits take 4 h 12 min, inside the crates job's
-/// 330-minute timeout with room for the release-plz rounds themselves.
+/// 330-minute timeout with about 78 minutes left for the release-plz runs,
+/// one per publish phase each round, that skip crates already published.
 const ROUNDS_MAX: usize = 25;
 
 /// Tries per crates.io lookup, so one transient answer does not end a
@@ -25,23 +37,68 @@ const LOOKUP_TRIES: usize = 3;
 
 const USER_AGENT: &str = "troupekit-release (https://github.com/ChaoticQubit/troupekit)";
 
-/// Runs the command. Input: the version, without the leading v. Output:
-/// the exit code. Reads CRATES_IO_TOKEN (empty means trusted publishing)
-/// and GITHUB_TOKEN from the environment.
+/// What the command was asked to do with a version.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Publish(String),
+    Check(String),
+}
+
+/// Reads the command line. Input: the arguments after the command name.
+/// Output: the mode, or None for anything but `<version>` or
+/// `--check <version>`.
+fn parse_args(args: &[String]) -> Option<Mode> {
+    match args {
+        [version] if version != "--check" => Some(Mode::Publish(version.clone())),
+        [flag, version] if flag == "--check" => Some(Mode::Check(version.clone())),
+        _ => None,
+    }
+}
+
+/// The one line `--check` prints. Input: the count of crates missing from
+/// crates.io. Output: `published=true` for none, else `published=false`.
+fn published_line(missing: usize) -> String {
+    format!("published={}", missing == 0)
+}
+
+/// Runs the command. Input: the version, without the leading v, after an
+/// optional `--check`. Output: the exit code. Reads CRATES_IO_TOKEN (empty
+/// means trusted publishing) and GITHUB_TOKEN from the environment.
 pub fn main(args: &[String]) -> Result<u8, String> {
-    let [version] = args else {
-        return code(Err(fail(2, "usage: cargo xtask publish-crates <version>")));
+    let Some(mode) = parse_args(args) else {
+        return code(Err(fail(
+            2,
+            "usage: cargo xtask publish-crates [--check] <version>",
+        )));
     };
     let names = match publishable() {
         Ok(names) => names,
         Err(failed) => return code(Err(failed)),
     };
+    let version = match mode {
+        Mode::Check(version) => {
+            return code(missing(&names, &version).map(|n| println!("{}", published_line(n))));
+        }
+        Mode::Publish(version) => version,
+    };
+    let version = version.as_str();
     let release_plz = std::env::var("RELEASE_PLZ").unwrap_or_else(|_| "release-plz".into());
     let token = std::env::var("CRATES_IO_TOKEN").unwrap_or_default();
     let git_token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    let phases = match phase_files() {
+        Ok(phases) => phases,
+        Err(failed) => return code(Err(failed)),
+    };
     let rounds = (names.len() + 1).min(ROUNDS_MAX);
     code(publish(
-        &mut || release(&release_plz, &token, &git_token),
+        &mut || {
+            phases
+                .1
+                .iter()
+                .map(|config| Some(config.as_path()))
+                .chain([None])
+                .all(|config| release(&release_plz, config, &token, &git_token))
+        },
         &mut || missing(&names, version),
         &mut || std::thread::sleep(WAIT),
         rounds,
@@ -90,11 +147,15 @@ pub(crate) fn publish(
 }
 
 /// Runs one `release-plz release`, its output shown in the job log. Input:
-/// the binary, the crates.io token (empty for trusted publishing) and the
-/// GitHub token. Output: true when it exits 0.
-fn release(release_plz: &str, token: &str, git_token: &str) -> bool {
+/// the binary, a phase config (None for release-plz.toml), the crates.io
+/// token (empty for trusted publishing) and the GitHub token. Output: true
+/// when it exits 0.
+fn release(release_plz: &str, config: Option<&Path>, token: &str, git_token: &str) -> bool {
     let mut cmd = Command::new(release_plz);
     cmd.args(["release", "--git-token", git_token]);
+    if let Some(config) = config {
+        cmd.arg("--config").arg(config);
+    }
     if !token.is_empty() {
         cmd.args(["--token", token]);
     }
@@ -109,6 +170,66 @@ fn release(release_plz: &str, token: &str, git_token: &str) -> bool {
             false
         }
     }
+}
+
+/// Writes the phase configs of this workspace to a temporary folder.
+/// Output: the folder, kept alive while the paths are used, and one
+/// config path per phase before the last, or the exit code.
+fn phase_files() -> Result<(tempfile::TempDir, Vec<PathBuf>), u8> {
+    let level = levels(&metadata(Path::new("."))?).map_err(|e| fail(1, &e))?;
+    let config = std::fs::read_to_string("release-plz.toml")
+        .map_err(|e| fail(1, &format!("release-plz.toml: {e}")))?;
+    let texts = phase_configs(&config, &level).map_err(|e| fail(1, &e))?;
+    let dir = tempfile::tempdir().map_err(|e| fail(1, &format!("temp folder: {e}")))?;
+    let mut paths = Vec::with_capacity(texts.len());
+    for (phase, text) in texts.iter().enumerate() {
+        let path = dir.path().join(format!("release-plz-phase-{phase}.toml"));
+        std::fs::write(&path, text).map_err(|e| fail(1, &format!("{}: {e}", path.display())))?;
+        paths.push(path);
+    }
+    Ok((dir, paths))
+}
+
+/// The release-plz config of each publish phase before the last: phase k
+/// sets `release = false` on every crate above level k, in its existing
+/// `[[package]]` table or a new one. Input: release-plz.toml text and the
+/// crate levels. Output: one TOML text per phase, or the parse error.
+pub(crate) fn phase_configs(
+    config: &str,
+    level: &BTreeMap<String, usize>,
+) -> Result<Vec<String>, String> {
+    let top = level.values().copied().max().unwrap_or(0);
+    let mut texts = Vec::with_capacity(top);
+    for phase in 0..top {
+        let mut table: toml::Table = config
+            .parse()
+            .map_err(|e| format!("release-plz.toml: {e}"))?;
+        let packages = table
+            .entry("package")
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or("release-plz.toml: package is not an array of tables")?;
+        for name in level.iter().filter(|(_, l)| **l > phase).map(|(n, _)| n) {
+            let found = packages
+                .iter_mut()
+                .filter_map(toml::Value::as_table_mut)
+                .find(|p| p.get("name").and_then(toml::Value::as_str) == Some(name.as_str()));
+            match found {
+                Some(package) => {
+                    package.insert("release".into(), toml::Value::Boolean(false));
+                }
+                None => {
+                    let mut package = toml::Table::new();
+                    package.insert("name".into(), toml::Value::String(name.clone()));
+                    package.insert("release".into(), toml::Value::Boolean(false));
+                    packages.push(toml::Value::Table(package));
+                }
+            }
+        }
+        texts.push(table.to_string());
+    }
+    assert_eq!(texts.len(), top);
+    Ok(texts)
 }
 
 /// The workspace crates cargo may publish. Output: their names, or the
@@ -217,6 +338,46 @@ mod tests {
         (result, waits.get())
     }
 
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn one_version_publishes() {
+        assert_eq!(
+            parse_args(&strings(&["0.4.3"])),
+            Some(Mode::Publish("0.4.3".into()))
+        );
+    }
+
+    #[test]
+    fn check_flag_with_a_version_only_looks() {
+        assert_eq!(
+            parse_args(&strings(&["--check", "0.4.3"])),
+            Some(Mode::Check("0.4.3".into()))
+        );
+    }
+
+    #[test]
+    fn bad_usage_is_refused() {
+        for args in [
+            &[][..],
+            &["--check"],
+            &["0.4.3", "--check"],
+            &["--check", "0.4.3", "x"],
+            &["a", "b"],
+        ] {
+            assert_eq!(parse_args(&strings(args)), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_line_is_published_only_with_nothing_missing() {
+        assert_eq!(published_line(0), "published=true");
+        assert_eq!(published_line(1), "published=false");
+        assert_eq!(published_line(17), "published=false");
+    }
+
     #[test]
     fn eight_new_crates_finish_after_three_waits() {
         let (result, waits) = against_limit(8, 9, false);
@@ -241,6 +402,52 @@ mod tests {
         let (result, waits) = against_limit(8, 3, false);
         assert!(result.is_err());
         assert_eq!(waits, 2);
+    }
+
+    fn unpublished(text: &str) -> Vec<String> {
+        let table: toml::Table = text.parse().unwrap();
+        let mut names: Vec<String> = table["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p.get("release").and_then(toml::Value::as_bool) == Some(false))
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn each_phase_holds_back_the_crates_of_later_phases() {
+        let level: BTreeMap<String, usize> =
+            [("core", 0), ("store", 0), ("context", 1), ("host", 2)]
+                .into_iter()
+                .map(|(n, l)| (n.to_string(), l))
+                .collect();
+        let config = "[workspace]\nsemver_check = false\n\n[[package]]\nname = \"host\"\nchangelog_update = true\n";
+        let phases = phase_configs(config, &level).unwrap();
+        assert_eq!(phases.len(), 2);
+        assert_eq!(unpublished(&phases[0]), ["context", "host"]);
+        assert_eq!(unpublished(&phases[1]), ["host"]);
+        let first: toml::Table = phases[0].parse().unwrap();
+        let hosts = first["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"].as_str() == Some("host"))
+            .count();
+        assert_eq!(hosts, 1, "the existing host table is reused");
+        assert_eq!(first["workspace"]["semver_check"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn this_workspace_publishes_store_sqlite_before_context() {
+        let level = levels(&metadata(&repo_root()).unwrap()).unwrap();
+        let config = std::fs::read_to_string(repo_root().join("release-plz.toml")).unwrap();
+        let phases = phase_configs(&config, &level).unwrap();
+        let held = unpublished(&phases[0]);
+        assert!(held.contains(&"troupekit-context".to_string()));
+        assert!(!held.contains(&"troupekit-store-sqlite".to_string()));
     }
 
     #[test]

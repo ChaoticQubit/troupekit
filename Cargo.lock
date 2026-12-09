@@ -2328,7 +2328,6 @@ name = "troupekit-agent"
 version = "0.4.1"
 dependencies = [
  "async-trait",
- "futures-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -2429,7 +2428,6 @@ name = "troupekit-graph"
 version = "0.4.1"
 dependencies = [
  "async-trait",
- "futures-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -2449,7 +2447,6 @@ name = "troupekit-host"
 version = "0.4.1"
 dependencies = [
  "async-trait",
- "futures-util",
  "serde_json",
  "thiserror",
  "tokio",
@@ -2565,10 +2562,8 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
- "troupekit-agent",
  "troupekit-core",
  "troupekit-index",
- "troupekit-kit",
  "troupekit-providers",
  "troupekit-store-conformance",
  "troupekit-trace",
@@ -2610,7 +2605,6 @@ name = "troupekit-tools"
 version = "0.4.1"
 dependencies = [
  "async-trait",
- "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

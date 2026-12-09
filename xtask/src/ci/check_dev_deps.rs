@@ -1,8 +1,14 @@
 //! `cargo xtask check-dev-deps [dir]`: fails when a published crate in the
-//! workspace at `dir` (default ".") has a path dev-dependency with a version.
-//! crates.io resolves it at upload, and release-plz orders crates by normal
-//! dependencies only, so the upload can fail. A path-only one is dropped.
+//! workspace at `dir` (default ".") has a path dependency on another
+//! published crate without a version, since cargo strips it from the
+//! published manifest and a dev one leaves the crates.io package unable
+//! to build its tests, or when the workspace
+//! crates cannot be put in publish phases. crates.io resolves a versioned
+//! dev-dependency at upload, and release-plz orders crates by normal
+//! dependencies only, so `publish-crates` publishes in the phases of
+//! `phases`: each phase only after the crates its dev-dependencies name.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::Value;
@@ -10,7 +16,7 @@ use serde_json::Value;
 use super::{capture, cargo, code, fail};
 
 /// Runs the command. Input: the optional workspace folder. Output: 0, 1
-/// naming each bad dependency, or cargo's exit code.
+/// naming each bad dependency or the cycle, or cargo's exit code.
 pub fn main(args: &[String]) -> Result<u8, String> {
     let dir = Path::new(args.first().map_or(".", String::as_str));
     code(check(dir).and_then(|bad| {
@@ -18,13 +24,13 @@ pub fn main(args: &[String]) -> Result<u8, String> {
             println!("dev-deps ok");
             return Ok(());
         }
-        Err(fail(1, &format!("a published crate has a path dev-dependency with a version; crates.io needs it published first:\n{}", bad.join("\n"))))
+        Err(fail(1, &format!("published crates need a version on each path dev-dependency, and an order that publishes it first:\n{}", bad.join("\n"))))
     }))
 }
 
-/// The bad dependencies. Input: the workspace folder. Output: rows
-/// "crate -> dep (kind)", or cargo's exit code.
-fn check(dir: &Path) -> Result<Vec<String>, u8> {
+/// The workspace metadata. Input: the workspace folder. Output: cargo
+/// metadata JSON without dependencies, or cargo's exit code.
+pub(crate) fn metadata(dir: &Path) -> Result<Value, u8> {
     let meta = capture(cargo().current_dir(dir).args([
         "metadata",
         "--no-deps",
@@ -32,32 +38,104 @@ fn check(dir: &Path) -> Result<Vec<String>, u8> {
         "--format-version",
         "1",
     ]))?;
-    let meta: Value = serde_json::from_str(&meta)
-        .map_err(|e| fail(1, &format!("cargo metadata is not JSON: {e}")))?;
-    Ok(versioned_dev(&meta))
+    serde_json::from_str(&meta).map_err(|e| fail(1, &format!("cargo metadata is not JSON: {e}")))
 }
 
-/// Path dev-dependencies with a version in published packages. Input:
-/// cargo metadata JSON. Output: "crate -> dep (kind)" rows.
-fn versioned_dev(meta: &Value) -> Vec<String> {
-    let mut bad = Vec::new();
+/// The problems. Input: the workspace folder. Output: rows "crate -> dep
+/// (kind)" for each bare dependency, a cycle row, or cargo's exit code.
+fn check(dir: &Path) -> Result<Vec<String>, u8> {
+    let meta = metadata(dir)?;
+    let mut bad = bare_path(&meta);
+    if let Err(cycle) = levels(&meta) {
+        bad.push(cycle);
+    }
+    Ok(bad)
+}
+
+/// The published packages of the workspace. Input: cargo metadata JSON.
+/// Output: the packages whose `publish` is null.
+fn published(meta: &Value) -> Vec<&Value> {
     let packages = meta["packages"].as_array().map_or(&[][..], Vec::as_slice);
-    for package in packages.iter().filter(|p| p["publish"].is_null()) {
+    packages.iter().filter(|p| p["publish"].is_null()).collect()
+}
+
+/// Path dependencies of `package` on other published crates. A crate's
+/// dev-dependency on itself, which turns on its own features for its
+/// tests, is left out: cargo drops it from the published manifest.
+/// Input: the package and the published names. Output: (name, is dev) pairs.
+fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
+    let own = package["name"].as_str().unwrap_or("");
+    let deps = package["dependencies"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    deps.iter()
+        .filter(|d| !d["path"].is_null())
+        .filter_map(|d| d["name"].as_str().map(|n| (n, d["kind"] == "dev")))
+        .filter(|(n, _)| *n != own && names.contains(n))
+        .collect()
+}
+
+/// Path dependencies without a version, of any kind, from published
+/// packages on published crates; cargo strips them from the published
+/// manifest. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
+fn bare_path(meta: &Value) -> Vec<String> {
+    let packages = published(meta);
+    let names: Vec<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
+    let mut bad = Vec::new();
+    for package in packages {
         let name = package["name"].as_str().unwrap_or("");
         let deps = package["dependencies"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         for dep in deps {
-            if !dep["path"].is_null() && dep["kind"] == "dev" && dep["req"] != "*" {
+            let target = dep["name"].as_str().unwrap_or("");
+            let own = target == name;
+            if !own && !dep["path"].is_null() && dep["req"] == "*" && names.contains(&target) {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
-                bad.push(format!(
-                    "{name} -> {} ({kind})",
-                    dep["name"].as_str().unwrap_or("")
-                ));
+                bad.push(format!("{name} -> {target} ({kind})"));
             }
         }
     }
     bad
+}
+
+/// The publish level of each published crate: at least the level of each
+/// normal or build dependency, and one above each dev-dependency, so a
+/// phase holding every crate up to a level needs only earlier phases for
+/// its dev-dependencies. Input: cargo metadata JSON. Output: name to
+/// level, or a message naming a crate on a cycle.
+pub(crate) fn levels(meta: &Value) -> Result<BTreeMap<String, usize>, String> {
+    let packages = published(meta);
+    let names: Vec<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
+    let mut level: BTreeMap<String, usize> = BTreeMap::new();
+    while level.len() < packages.len() {
+        let before = level.len();
+        for package in &packages {
+            let name = package["name"].as_str().unwrap_or("");
+            if level.contains_key(name) {
+                continue;
+            }
+            let deps = path_deps(package, &names);
+            let known: Option<Vec<usize>> = deps
+                .iter()
+                .map(|(dep, dev)| level.get(*dep).map(|l| l + usize::from(*dev)))
+                .collect();
+            if let Some(known) = known {
+                level.insert(name.to_string(), known.into_iter().max().unwrap_or(0));
+            }
+        }
+        if level.len() == before {
+            let stuck = names
+                .iter()
+                .find(|n| !level.contains_key(**n))
+                .unwrap_or(&"");
+            return Err(format!(
+                "{stuck} is on a dependency cycle that counts dev-dependencies"
+            ));
+        }
+    }
+    assert_eq!(level.len(), packages.len());
+    Ok(level)
 }
 
 #[cfg(test)]
@@ -90,34 +168,76 @@ mod tests {
     }
 
     #[test]
-    fn versioned_path_dev_dependency_of_a_published_crate_fails() {
+    fn bare_path_dev_dependency_of_a_published_crate_fails() {
         let work = tempfile::tempdir().unwrap();
         let w = work.path();
-        let bare = ws(w, "bare", "", r#"a = { path = "../a" }"#);
-        assert_eq!(
-            check(&bare),
-            Ok(vec![]),
-            "path-only dev-dependency rejected"
-        );
-        let private = ws(
-            w,
-            "private",
-            "publish = false",
-            r#"a = { path = "../a", version = "0.1.0" }"#,
-        );
-        assert_eq!(check(&private), Ok(vec![]), "unpublished crate rejected");
         let versioned = ws(
             w,
             "versioned",
             "",
             r#"a = { path = "../a", version = "0.1.0" }"#,
         );
-        assert_eq!(check(&versioned), Ok(vec!["b -> a (dev)".to_string()]));
+        assert_eq!(
+            check(&versioned),
+            Ok(vec![]),
+            "versioned dev-dependency rejected"
+        );
+        let private = ws(w, "private", "publish = false", r#"a = { path = "../a" }"#);
+        assert_eq!(check(&private), Ok(vec![]), "unpublished crate rejected");
+        let bare = ws(w, "bare", "", r#"a = { path = "../a" }"#);
+        assert_eq!(check(&bare), Ok(vec!["b -> a (dev)".to_string()]));
+    }
+
+    fn meta(packages: &[(&str, &[(&str, &str)])]) -> Value {
+        let packages: Vec<Value> =
+            packages
+                .iter()
+                .map(|(name, deps)| {
+                    let deps: Vec<Value> = deps
+                    .iter()
+                    .map(|(dep, kind)| {
+                        let kind = if kind.is_empty() { Value::Null } else { Value::from(*kind) };
+                        serde_json::json!({"name": dep, "path": "x", "kind": kind, "req": "^0.1"})
+                    })
+                    .collect();
+                    serde_json::json!({"name": name, "publish": null, "dependencies": deps})
+                })
+                .collect();
+        serde_json::json!({ "packages": packages })
     }
 
     #[test]
-    fn this_workspace_leaves_path_dev_dependencies_unversioned() {
+    fn a_dev_dependency_puts_its_crate_one_phase_later() {
+        let graph = meta(&[
+            ("context", &[("core", ""), ("store", "dev")]),
+            ("core", &[]),
+            ("store", &[("core", "")]),
+            ("providers", &[("context", "")]),
+        ]);
+        let level = levels(&graph).unwrap();
+        assert_eq!(level["core"], 0);
+        assert_eq!(level["store"], 0);
+        assert_eq!(level["context"], 1);
+        assert_eq!(level["providers"], 1);
+    }
+
+    #[test]
+    fn a_dev_dependency_on_itself_is_not_a_cycle() {
+        let graph = meta(&[("a", &[("a", "dev")])]);
+        assert_eq!(levels(&graph).unwrap()["a"], 0);
+    }
+
+    #[test]
+    fn a_cycle_through_a_dev_dependency_fails() {
+        let graph = meta(&[("a", &[("b", "dev")]), ("b", &[("a", "")])]);
+        assert!(levels(&graph).unwrap_err().contains("cycle"));
+    }
+
+    #[test]
+    fn this_workspace_versions_its_dev_dependencies_and_orders_them() {
         assert_eq!(check(&repo_root()), Ok(vec![]));
+        let level = levels(&metadata(&repo_root()).unwrap()).unwrap();
+        assert!(level["troupekit-store-sqlite"] < level["troupekit-context"]);
     }
 
     #[test]

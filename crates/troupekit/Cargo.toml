@@ -144,9 +144,9 @@ async-trait.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
-troupekit-tools = { path = "../troupekit-tools", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", features = ["embeddings"] }
-troupekit-store-shard = { path = "../troupekit-store-shard" }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.1", features = ["embeddings"] }
+troupekit-store-shard = { path = "../troupekit-store-shard", version = "0.4.1" }
 
 [package.metadata.docs.rs]
 features = ["knowledge", "local", "llama"]

@@ -1,6 +1,5 @@
 use crate::error::HostError;
 use crate::queue::{JobQueue, JobState, Lease};
-use futures_util::future::join_all;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,6 +8,7 @@ use tokio::sync::watch;
 use troupekit_agent::Limits;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
+use troupekit_core::join::join_all;
 use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper, check_lease_ms};
 use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};

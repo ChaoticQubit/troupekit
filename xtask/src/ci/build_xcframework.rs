@@ -6,8 +6,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use walkdir::WalkDir;
-
 use super::{cargo, code, fail, need_file, repo_root, run};
 
 const TARGETS: [&str; 3] = [
@@ -136,10 +134,10 @@ fn build(root: &Path, check: bool) -> Result<(), u8> {
         xcode.arg("-headers").arg("target/xcframework/headers");
     }
     run(xcode.args(["-output", OUT]))?;
-    let count = WalkDir::new(root.join(OUT))
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name() == LIB)
+    let count = crate::walk::files(&root.join(OUT), &|_| false)
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == LIB))
         .count();
     if count != TARGETS.len() {
         return Err(fail(

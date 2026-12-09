@@ -46,6 +46,7 @@ pub mod event;
 pub mod http;
 pub mod ids;
 pub mod inmem;
+pub mod join;
 pub mod message;
 pub mod redact;
 pub mod secret;

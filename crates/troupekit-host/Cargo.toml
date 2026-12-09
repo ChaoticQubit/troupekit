@@ -21,7 +21,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "macros"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [features]
 default = ["reqwest"]
@@ -29,8 +28,8 @@ reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
-troupekit-tools = { path = "../troupekit-tools" }
-troupekit-providers = { path = "../troupekit-providers", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1" }
+troupekit-providers = { path = "../troupekit-providers", default-features = false, version = "0.4.1" }
 
 [[test]]
 name = "main"

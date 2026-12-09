@@ -1131,54 +1131,6 @@ impl troupekit_providers::model::Model for Slow {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agent_runs_on_two_pools_never_pass_the_user_cap_together() {
-    let Some(url) = url("agent_runs_on_two_pools_never_pass_the_user_cap_together") else {
-        return;
-    };
-    let stores = hosts(&url, 2, None).await;
-    let model = Arc::new(Slow(Default::default(), "fake/m"));
-    let mut agents = Vec::new();
-    for store in &stores {
-        let agent = troupekit_kit::Agent::new("payer")
-            .instructions("Answer.")
-            .model("fake/m")
-            .model_client(model.clone())
-            .price(troupekit_providers::catalog::Price {
-                output_usd_micros_per_mtok: 1_000_000,
-                ..troupekit_providers::catalog::Price::FREE
-            })
-            .max_tokens(1_000)
-            .limits(troupekit_agent::Limits {
-                user: Some(troupekit_agent::PeriodLimit {
-                    key: "user-1".into(),
-                    max_usd_micros: 1_500,
-                }),
-                ..Default::default()
-            })
-            .ledger(Arc::new(store.clone()))
-            .retries(0)
-            .build()
-            .await
-            .unwrap();
-        agents.push(agent);
-    }
-    let (a, b) = tokio::join!(agents[0].run_with("Pay"), agents[1].run_with("Pay"));
-    assert_eq!(
-        model.0.load(Ordering::SeqCst),
-        1,
-        "a 1000 worst case fits a 1500 cap once; the other pool sees the hold: {:?} {:?}",
-        a.as_ref().err(),
-        b.as_ref().err()
-    );
-    assert!(stores[0].period_total("user-1").await.unwrap() <= 1_500);
-    assert_eq!(
-        stores[1].held_total("user-1").await.unwrap(),
-        0,
-        "the settled hold is gone"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routes_on_two_pools_never_pass_the_daily_cloud_cap_together() {
     let Some(url) = url("routes_on_two_pools_never_pass_the_daily_cloud_cap_together") else {
         return;
