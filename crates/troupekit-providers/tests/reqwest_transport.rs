@@ -142,15 +142,22 @@ async fn a_caller_supplied_client_bills_a_connect_error_as_network() {
 }
 
 #[tokio::test]
+#[ignore = "needs a network that drops SYN to 10.255.255.1"]
 async fn a_connect_timeout_is_a_connect_error() {
     let t = ReqwestTransport::with_timeouts(Duration::from_millis(200), Duration::from_secs(5))
         .unwrap();
-    let err = t
-        .send(post("http://10.255.255.1:81/x"))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err.kind, HttpErrorKind::Connect, "{}", err.message);
+    let started = std::time::Instant::now();
+    match t.send(post("http://10.255.255.1:81/x")).await {
+        Ok(reply) => panic!("a blackhole address answered {}", reply.status),
+        Err(err) => {
+            assert_eq!(err.kind, HttpErrorKind::Connect, "{}", err.message);
+            assert!(
+                started.elapsed() >= Duration::from_millis(150),
+                "refused before the connect timeout: {}",
+                err.message
+            );
+        }
+    }
 }
 
 #[tokio::test]
