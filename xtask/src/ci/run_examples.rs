@@ -249,7 +249,8 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         return Ok(failed);
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
-    let spent = suite_spend().unwrap_or(SPEND_CAP_USD_MICROS);
+    let ledger = ledger_target();
+    let mut spent = read_spend(ledger.as_ref());
     let mut committed = 0u64;
     for &(krate, name, features, need, rest, bound) in TABLE {
         let mode = if matches!(need, "anthropic" | "openai") {
@@ -262,10 +263,11 @@ pub fn main(args: &[String]) -> Result<u8, String> {
             record(&results, krate, name, mode, "skip", 0, 0);
             continue;
         }
-        if !fits(spent, committed, bound) {
+        spent = read_spend(ledger.as_ref()).max(spent);
+        if !fits(spent, bound) {
             failed = 1;
             eprintln!(
-                "FAIL example {krate}/{name}: its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} spent by the suite and {committed} bounded for earlier examples"
+                "FAIL example {krate}/{name}: its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} already in the e2e ledger"
             );
             record(&results, krate, name, mode, "fail", 0, 0);
             continue;
@@ -273,6 +275,18 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         committed += bound;
         let start = Instant::now();
         let passed = state == Ready::Yes && run_one(&root, krate, name, features, need, rest);
+        spent = charged(spent, bound);
+        if let (Some((path, key)), true) = (&ledger, bound > 0) {
+            match super::e2e_ledger::add(path, key, bound) {
+                Ok(total) => spent = spent.max(u64::try_from(total).unwrap_or(u64::MAX)),
+                Err(_) => {
+                    failed = 1;
+                    eprintln!(
+                        "FAIL example {krate}/{name}: its spend was not recorded in the e2e ledger"
+                    );
+                }
+            }
+        }
         let status = if passed { "pass" } else { "fail" };
         if !passed {
             failed = 1;
@@ -289,42 +303,55 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         );
         println!("{status} example {krate}/{name}");
     }
-    println!("examples bounded at {committed} micro-dollars, suite spent {spent}");
+    println!("examples bounded at {committed} micro-dollars, e2e ledger total {spent}");
     Ok(failed)
 }
 
-/// What the e2e suite already spent, read from the ledger at
-/// `E2E_SPEND_DB` under `E2E_RUN_KEY`. Output: micro-dollars, 0 when
-/// either variable is unset or the file does not exist yet, or the exit
-/// code when the ledger cannot be read, which the caller treats as no
-/// room left.
-fn suite_spend() -> Result<u64, u8> {
+/// The e2e ledger to read and write. Output: its path and `E2E_RUN_KEY`, or
+/// None when either `E2E_SPEND_DB` or `E2E_RUN_KEY` is unset.
+fn ledger_target() -> Option<(std::path::PathBuf, String)> {
     let (Some(path), Some(key)) = (
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
     ) else {
-        println!("no E2E_SPEND_DB and E2E_RUN_KEY: the suite spend counts as 0");
-        return Ok(0);
+        println!("no E2E_SPEND_DB and E2E_RUN_KEY: the e2e ledger starts at 0 and is not written");
+        return None;
     };
-    let path = std::path::PathBuf::from(path);
-    if !path.exists() {
-        return Ok(0);
-    }
-    let micros = super::e2e_ledger::total(&path, &key.to_string_lossy())?;
-    Ok(u64::try_from(micros).expect("spend is never negative"))
+    Some((
+        std::path::PathBuf::from(path),
+        key.to_string_lossy().into_owned(),
+    ))
 }
 
-/// Whether one more example fits under the e2e cap. Input: the suite's
-/// spend, the worst cases of the examples already started and this
-/// example's worst case, all in micro-dollars. Output: true for an
-/// example that calls no paid model (bound 0), else true when the sum
-/// stays at or under `SPEND_CAP_USD_MICROS`.
-fn fits(spent: u64, committed: u64, bound: u64) -> bool {
-    bound == 0
-        || spent
-            .checked_add(committed)
-            .and_then(|sum| sum.checked_add(bound))
-            .is_some_and(|total| total <= SPEND_CAP_USD_MICROS)
+/// What the e2e ledger holds for this run. Input: the ledger, if any.
+/// Output: micro-dollars, 0 when there is no ledger or its file does not
+/// exist yet, `SPEND_CAP_USD_MICROS` when it cannot be read, so no paid
+/// example starts.
+fn read_spend(ledger: Option<&(std::path::PathBuf, String)>) -> u64 {
+    let Some((path, key)) = ledger else {
+        return 0;
+    };
+    if !path.exists() {
+        return 0;
+    }
+    match super::e2e_ledger::total(path, key) {
+        Ok(micros) => u64::try_from(micros).expect("spend is never negative"),
+        Err(_) => SPEND_CAP_USD_MICROS,
+    }
+}
+
+/// The ledger total after one started example. Input: the total before and
+/// the example's worst case in micro-dollars. Output: their sum, saturating.
+fn charged(spent: u64, bound: u64) -> u64 {
+    spent.saturating_add(bound)
+}
+
+/// Whether one more example fits under the e2e cap. Input: the e2e ledger
+/// total and this example's worst case, in micro-dollars. Output: true for
+/// an example that calls no paid model (bound 0), else true when the
+/// remaining budget, `SPEND_CAP_USD_MICROS` less the total, covers the bound.
+fn fits(spent: u64, bound: u64) -> bool {
+    bound == 0 || SPEND_CAP_USD_MICROS.saturating_sub(spent) >= bound
 }
 
 /// Every example on disk as "crate|name". Input: the repository root.
@@ -570,20 +597,30 @@ mod tests {
 
     #[test]
     fn an_example_runs_only_when_its_worst_case_fits_under_the_cap() {
-        assert!(fits(0, 0, SPEND_CAP_USD_MICROS));
-        assert!(!fits(1, 0, SPEND_CAP_USD_MICROS));
-        assert!(!fits(0, 1, SPEND_CAP_USD_MICROS));
-        assert!(fits(4_000_000, 500_000, 500_000));
-        assert!(!fits(4_000_000, 500_000, 500_001));
-        assert!(!fits(u64::MAX, 1, 1));
+        assert!(fits(0, SPEND_CAP_USD_MICROS));
+        assert!(!fits(1, SPEND_CAP_USD_MICROS));
+        assert!(fits(4_500_000, 500_000));
+        assert!(!fits(4_500_000, 500_001));
+        assert!(!fits(u64::MAX, 1));
     }
 
     #[test]
     fn a_free_example_still_runs_after_the_suite_crossed_the_cap() {
-        assert!(fits(SPEND_CAP_USD_MICROS + 1, 0, 0));
-        assert!(fits(u64::MAX, u64::MAX, 0));
-        assert!(!fits(SPEND_CAP_USD_MICROS + 1, 0, 1));
-        assert!(!fits(SPEND_CAP_USD_MICROS, 0, 1));
+        assert!(fits(SPEND_CAP_USD_MICROS + 1, 0));
+        assert!(fits(u64::MAX, 0));
+        assert!(!fits(SPEND_CAP_USD_MICROS + 1, 1));
+        assert!(!fits(SPEND_CAP_USD_MICROS, 1));
+    }
+
+    #[test]
+    fn charging_an_example_raises_the_total_and_can_refuse_the_next() {
+        let first = charged(1_000_000, 2_000_000);
+        assert_eq!(first, 3_000_000);
+        assert!(fits(first, 2_000_000));
+        let second = charged(first, 2_000_000);
+        assert_eq!(second, 5_000_000);
+        assert!(!fits(second, 1));
+        assert_eq!(charged(u64::MAX, 1), u64::MAX);
     }
 
     #[test]
@@ -605,7 +642,7 @@ mod tests {
             }
         }
         assert!(
-            fits(0, 0, online),
+            fits(0, online),
             "all online examples together must fit under the cap: {online}"
         );
     }

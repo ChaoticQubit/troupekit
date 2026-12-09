@@ -122,7 +122,7 @@ jobs:
           ledger="$(target/debug/xtask e2e-ledger)"
           jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
             --arg cap_usd_micros 5000000 \
-            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, examples_bound_usd_micros: (map(.bound_usd_micros // 0) | add // 0), ledger_covers: "the Rust suite rows only; the examples are not counted in this ledger but bounded: run-examples starts an online example only when the suite spend plus the declared worst case of every started example stays under the cap, and examples_bound_usd_micros is that bound; the Python and Kotlin rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, examples_bound_usd_micros: (map(.bound_usd_micros // 0) | add // 0), ledger_covers: "the Rust suite rows plus the declared worst case of every started online example: run-examples adds that bound to this ledger after each example and starts an online example only when the cap less the ledger total covers its bound, and examples_bound_usd_micros is the sum of those bounds; the Python and Kotlin rows (run_usd 0.05 each) spend outside this ledger", results: .}' \
             "$E2E_RESULTS" > e2e-results.json
           jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json >> "$GITHUB_STEP_SUMMARY"
           echo "run: $RUN_URL" >> "$GITHUB_STEP_SUMMARY"
