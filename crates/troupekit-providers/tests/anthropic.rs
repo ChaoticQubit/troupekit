@@ -574,3 +574,219 @@ fn reasoning_for_an_unknown_block_is_a_decode_error() {
         .unwrap_err();
     assert_eq!(err.kind, ProviderErrorKind::Decode);
 }
+
+/// A `message_start` event whose usage is `usage`.
+fn start_with(usage: serde_json::Value) -> serde_json::Value {
+    json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+        "content": [], "usage": usage}})
+}
+
+/// A `message_delta` event whose usage is `usage`.
+fn delta_with(usage: serde_json::Value) -> serde_json::Value {
+    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage})
+}
+
+/// Folds the usage of a whole stream made of `events`, in order.
+fn stream_usage(events: &[serde_json::Value]) -> troupekit_core::event::Usage {
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut deltas = Vec::new();
+    for e in events {
+        deltas.extend(decoder.event(e).unwrap());
+    }
+    fold_all(&deltas).usage
+}
+
+#[test]
+fn a_message_delta_without_cache_fields_keeps_the_write_charge() {
+    let start = start_with(json!({"input_tokens": 10, "cache_read_input_tokens": 7,
+        "cache_creation_input_tokens": 100, "output_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 0}}));
+    let delta = delta_with(json!({"input_tokens": 10, "output_tokens": 5}));
+    let usage = stream_usage(&[start, delta]);
+    assert_eq!(usage.input_tokens, 117, "the prompt total is not lowered");
+    assert_eq!(usage.cache_read_tokens, 7);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_write_1h_tokens, 0);
+    assert_eq!(usage.output_tokens, 5);
+}
+
+#[test]
+fn a_message_delta_with_an_aggregate_write_count_keeps_the_ttl_split() {
+    let start = start_with(
+        json!({"input_tokens": 0, "cache_creation_input_tokens": 100,
+        "output_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 40}}),
+    );
+    let same = delta_with(json!({"cache_creation_input_tokens": 100, "output_tokens": 2}));
+    let usage = stream_usage(&[start.clone(), same]);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_write_1h_tokens, 40);
+
+    let larger = delta_with(json!({"cache_creation_input_tokens": 150, "output_tokens": 2}));
+    let usage = stream_usage(&[start, larger]);
+    assert_eq!(usage.cache_write_tokens, 150);
+    assert_eq!(
+        usage.cache_write_1h_tokens, 90,
+        "the 50 extra tokens are charged at the 1-hour rate"
+    );
+}
+
+#[test]
+fn an_aggregate_write_count_with_no_split_ever_seen_is_all_one_hour() {
+    let start = start_with(json!({"input_tokens": 0, "output_tokens": 1}));
+    let delta = delta_with(json!({"cache_creation_input_tokens": 100, "output_tokens": 2}));
+    let usage = stream_usage(&[start, delta]);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_write_1h_tokens, 100);
+}
+
+#[test]
+fn a_message_delta_never_lowers_a_count() {
+    let start = start_with(json!({"input_tokens": 10, "cache_read_input_tokens": 7,
+        "cache_creation_input_tokens": 100, "output_tokens": 20,
+        "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 40}}));
+    let lower = delta_with(json!({"input_tokens": 3, "cache_read_input_tokens": 2,
+        "cache_creation_input_tokens": 50, "output_tokens": 5,
+        "cache_creation": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}));
+    let usage = stream_usage(&[start, lower]);
+    assert_eq!(usage.input_tokens, 117);
+    assert_eq!(usage.cache_read_tokens, 7);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_write_1h_tokens, 40);
+    assert_eq!(usage.output_tokens, 20);
+}
+
+#[test]
+fn a_stream_with_cache_writes_keeps_them_across_every_message_delta_shape() {
+    let (_, reply) = stream_deltas(
+        Protocol::Anthropic,
+        &golden_text("anthropic_cache_stream.sse"),
+    );
+    assert_eq!(reply.usage.input_tokens, 147);
+    assert_eq!(reply.usage.cache_read_tokens, 7);
+    assert_eq!(reply.usage.cache_write_tokens, 130);
+    assert_eq!(reply.usage.cache_write_1h_tokens, 70);
+    assert_eq!(reply.usage.output_tokens, 5);
+    assert_eq!(
+        opus_5_5().reply_cost_usd_micros(&reply),
+        1002,
+        "10 plain, 7 read, 60 five-minute and 70 one-hour writes, 5 out, rounded up"
+    );
+}
+
+#[test]
+fn a_write_split_without_the_one_hour_key_bills_the_rest_at_one_hour() {
+    let usage = json!({"input_tokens": 0, "cache_creation_input_tokens": 1000, "output_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": 0}});
+    let Delta::Usage {
+        cache_write_tokens,
+        cache_write_1h_tokens,
+        ..
+    } = usage_delta_of(usage.clone())
+    else {
+        unreachable!()
+    };
+    assert_eq!(cache_write_tokens, Some(1000));
+    assert_eq!(cache_write_1h_tokens, Some(1000), "JSON path");
+    let streamed = stream_usage(&[start_with(usage), delta_with(json!({}))]);
+    assert_eq!(streamed.cache_write_tokens, 1000);
+    assert_eq!(streamed.cache_write_1h_tokens, 1000, "stream path");
+}
+
+#[test]
+fn an_aggregate_above_its_split_bills_the_extra_at_one_hour() {
+    let usage = json!({"input_tokens": 0, "cache_creation_input_tokens": 150, "output_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 40}});
+    let Delta::Usage {
+        cache_write_tokens,
+        cache_write_1h_tokens,
+        ..
+    } = usage_delta_of(usage.clone())
+    else {
+        unreachable!()
+    };
+    assert_eq!(cache_write_tokens, Some(150));
+    assert_eq!(cache_write_1h_tokens, Some(90), "JSON path");
+    let streamed = stream_usage(&[start_with(usage), delta_with(json!({}))]);
+    assert_eq!(streamed.cache_write_tokens, 150);
+    assert_eq!(streamed.cache_write_1h_tokens, 90, "stream path");
+}
+
+#[test]
+fn a_later_split_replaces_the_all_one_hour_guess() {
+    let aggregate =
+        json!({"input_tokens": 0, "cache_creation_input_tokens": 100, "output_tokens": 1});
+    let split = json!({"cache_creation_input_tokens": 100, "output_tokens": 2,
+        "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 40}});
+    let usage = stream_usage(&[start_with(aggregate.clone()), delta_with(split.clone())]);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_write_1h_tokens, 40);
+    let usage = stream_usage(&[start_with(split.clone()), delta_with(aggregate)]);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_write_1h_tokens, 40);
+}
+
+#[test]
+fn a_stream_never_emits_a_lower_input_read_write_or_output_count() {
+    let events = [
+        start_with(
+            json!({"input_tokens": 10, "cache_read_input_tokens": 7, "output_tokens": 1,
+            "cache_creation_input_tokens": 100}),
+        ),
+        delta_with(json!({"output_tokens": 3,
+            "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 40}})),
+        delta_with(
+            json!({"input_tokens": 2, "cache_creation_input_tokens": 90, "output_tokens": 2}),
+        ),
+    ];
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut last = (0, 0, 0, 0);
+    for e in &events {
+        for d in decoder.event(e).unwrap() {
+            if let Delta::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                ..
+            } = d
+            {
+                let now = (
+                    input_tokens.unwrap_or(0),
+                    output_tokens.unwrap_or(0),
+                    cache_read_tokens.unwrap_or(0),
+                    cache_write_tokens.unwrap_or(0),
+                );
+                assert!(
+                    now.0 >= last.0 && now.1 >= last.1 && now.2 >= last.2 && now.3 >= last.3,
+                    "{now:?} fell below {last:?}"
+                );
+                last = now;
+            }
+        }
+    }
+    assert_eq!(last, (117, 3, 7, 100));
+}
+
+#[test]
+fn streamed_huge_cache_write_saturates_without_panicking() {
+    for huge in [u64::MAX, 10_000_000_000_000_000_000] {
+        let usage = stream_usage(&[
+            start_with(json!({"input_tokens": 0,
+            "cache_creation_input_tokens": huge, "output_tokens": 1,
+            "cache_creation": {"ephemeral_5m_input_tokens": huge}})),
+            delta_with(json!({})),
+        ]);
+        assert!(usage.input_tokens >= huge);
+        assert_eq!(usage.cache_write_tokens, huge);
+    }
+}
+
+#[test]
+fn a_write_only_reply_with_a_huge_five_minute_write_costs_u64_max() {
+    let body = json!({"type": "message", "content": [], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 0, "cache_creation_input_tokens": u64::MAX, "output_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": u64::MAX}}});
+    let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
+    assert_eq!(opus_5_5().reply_cost_usd_micros(&reply), u64::MAX);
+}

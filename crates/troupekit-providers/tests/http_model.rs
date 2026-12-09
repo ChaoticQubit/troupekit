@@ -229,7 +229,7 @@ async fn stream_maps_statuses_and_truncation() {
 
 #[tokio::test]
 async fn a_cut_off_stream_keeps_the_cache_write_it_reported() {
-    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_1h_input_tokens\":1000}}}}\n\n";
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3000,\"ephemeral_1h_input_tokens\":1000}}}}\n\n";
     let (model, _) = scripted_model(Protocol::Anthropic, vec![Scripted::chunked(start, 4)]);
     let req = CompletionRequest::user("hi", 10);
     let failed = model
