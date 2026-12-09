@@ -2,7 +2,7 @@
 //! than `<tag>` is an ancestor of `<tag>`'s commit, so a release never
 //! skips a version that stores already hold. Exits 1 naming each lower tag
 //! that is not an ancestor, each `v*` tag that is not `vMAJOR.MINOR.PATCH`,
-//! and a malformed `<tag>`.
+//! a malformed `<tag>` and a `<tag>` that does not resolve to a commit.
 
 use std::path::Path;
 
@@ -81,6 +81,23 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     }))
 }
 
+/// Resolves the tag to its commit. Input: the repository and the tag.
+/// Output: the commit id, or one message naming a tag that does not resolve.
+fn resolve_target(dir: &Path, tag: &str) -> Result<String, String> {
+    let spec = format!("{tag}^{{commit}}");
+    let out = git(dir, &["rev-parse", "--verify", "--quiet", &spec])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && !id.is_empty() {
+        Ok(id)
+    } else {
+        Err(format!("tag {tag} does not resolve to a commit"))
+    }
+}
+
 /// Compares a tag with every lower tag. Input: the repository and the tag.
 /// Output: the lower tags that are not its ancestors, or the exit code.
 fn check(dir: &Path, tag: &str) -> Result<Vec<String>, u8> {
@@ -91,7 +108,7 @@ fn check(dir: &Path, tag: &str) -> Result<Vec<String>, u8> {
         .map(str::to_string)
         .collect();
     let lower = lower_tags(tag, &all).map_err(|m| fail(1, &m))?;
-    let target = format!("{tag}^{{commit}}");
+    let target = resolve_target(dir, tag).map_err(|m| fail(1, &m))?;
     let mut missing = Vec::new();
     for earlier in lower {
         println!("comparing {earlier}");
@@ -202,6 +219,63 @@ mod tests {
     }
 
     #[test]
+    fn unknown_target_tag_fails_once_naming_it() {
+        let dir = repo();
+        commit_tagged(dir.path(), "a", "v0.4.0");
+        commit_tagged(dir.path(), "b", "v0.4.1");
+        commit_tagged(dir.path(), "c", "v0.4.2");
+        let msg = resolve_target(dir.path(), "v9.9.9").unwrap_err();
+        assert!(msg.contains("v9.9.9"), "{msg}");
+        assert!(!msg.contains("ancestor"), "{msg}");
+        assert_eq!(check(dir.path(), "v9.9.9"), Err(1));
+    }
+
+    #[test]
+    fn known_target_tag_resolves_to_its_commit() {
+        let dir = repo();
+        commit_tagged(dir.path(), "a", "v0.4.0");
+        let head = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(resolve_target(dir.path(), "v0.4.0").unwrap(), head.trim());
+    }
+
+    #[test]
+    fn release_workflow_binds_tag_object_to_commit() {
+        let yml = include_str!("../../../.github/workflows/release.yml");
+        let start = yml.find("- name: tag object").expect("tag object step");
+        let step = yml[start..].split("\n      - ").next().expect("step body");
+        let save = step
+            .find("TAGOBJ=$(git rev-parse \"$TAG\")")
+            .expect("tag object saved");
+        assert!(step.contains(">> \"$GITHUB_ENV\""), "{step}");
+        let sha = step
+            .find("git rev-parse \"$TAG^{commit}\"")
+            .expect("peeled commit read");
+        assert!(step.contains("\"$GITHUB_SHA\""), "{step}");
+        assert!(step.contains("exit 1"), "{step}");
+        let name = step
+            .find("git cat-file tag \"$TAGOBJ\"")
+            .expect("tag body read");
+        assert!(step.contains("tag $TAG"), "{step}");
+        assert!(save < sha && sha < name, "{step}");
+    }
+
+    #[test]
+    fn release_workflow_rechecks_tag_object_after_fetch() {
+        let yml = include_str!("../../../.github/workflows/release.yml");
+        let start = yml
+            .find("- name: earlier version tags are ancestors")
+            .expect("ancestor step");
+        let step = yml[start..].split("\n      - ").next().expect("step body");
+        let fetch = step.find("git fetch --force --tags origin").expect("fetch");
+        let recheck = step.find("\"$TAGOBJ\"").expect("tag object recheck");
+        let check = step
+            .find("cargo xtask check-tag-order \"$TAG\"")
+            .expect("order check");
+        assert!(step.contains("git rev-parse \"$TAG\""), "{step}");
+        assert!(fetch < recheck && recheck < check, "{step}");
+    }
+
+    #[test]
     fn release_workflow_checks_order_after_main_check() {
         let yml = include_str!("../../../.github/workflows/release.yml");
         let main_at = yml
@@ -232,7 +306,7 @@ mod tests {
         assert!(!step.contains("if:"), "{step}");
         assert!(
             step.contains(
-                "git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag \"$TAG\""
+                "git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag \"$TAGOBJ\""
             ),
             "{step}"
         );
