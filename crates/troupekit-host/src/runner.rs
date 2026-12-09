@@ -17,35 +17,33 @@ use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
 
-type Stepping = Arc<Mutex<BTreeSet<RunId>>>;
+static STEPPING: Mutex<BTreeSet<(RunId, u64)>> = Mutex::new(BTreeSet::new());
 
-/// The right to step one run through one runner and its clones. It is
-/// taken before a step task spawns and dropped when the task ends, also on
-/// a panic, so a dropped `process` future never leaves two tasks making
-/// the same paid calls. Other runners and processes are covered by the
-/// lease.
+/// The right to step one run under one lease in this process, through any
+/// runner. It is taken before a step task spawns and dropped when the task
+/// ends, also on a panic, so a dropped `process` future or a second
+/// runner given the same lease never makes the same paid calls twice. A
+/// worker that takes the run over holds a new lease with a new token, so
+/// it is not blocked; other processes are covered by the lease.
 struct StepClaim {
-    held: Stepping,
-    run_id: RunId,
+    key: (RunId, u64),
 }
 
 impl StepClaim {
-    fn try_take(held: &Stepping, run_id: RunId) -> Option<StepClaim> {
-        let fresh = held
+    fn try_take(lease: &Lease) -> Option<StepClaim> {
+        let key = (lease.run_id, lease.token);
+        let fresh = STEPPING
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_id);
-        fresh.then(|| StepClaim {
-            held: held.clone(),
-            run_id,
-        })
+            .insert(key);
+        fresh.then(|| StepClaim { key })
     }
 }
 
 impl Drop for StepClaim {
     fn drop(&mut self) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(held.remove(&self.run_id), "a step claim is held once");
+        let mut held = STEPPING.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(held.remove(&self.key), "a step claim is held once");
     }
 }
 
@@ -89,7 +87,8 @@ const PAID_STORE_FAILURES_MAX: u32 = 5;
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
-/// another worker advanced the run first; the job was left alone.
+/// another worker advanced the run first, or a step for this run and lease
+/// is already running in this process; the job was left alone.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Processed {
     Stepped(GraphOutcome),
@@ -160,7 +159,6 @@ pub struct Runner {
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
     trace_content: bool,
-    stepping: Stepping,
 }
 
 impl Runner {
@@ -180,7 +178,6 @@ impl Runner {
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
             trace_content: false,
-            stepping: Stepping::default(),
         }
     }
 
@@ -272,7 +269,7 @@ impl Runner {
     /// dropping this future no longer cancels it, so the in-flight call's
     /// spend is still saved and recorded and the lease stays renewed until
     /// the step ends. While that task runs, another `process` on the same
-    /// run through this runner or a clone steps
+    /// run and lease through any runner in this process steps
     /// nothing and returns `Lost`; `tick` counts it as lost and the job
     /// stays with the running step. A panic in the step panics here.
     ///
@@ -284,7 +281,7 @@ impl Runner {
     /// above.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
-        let Some(claim) = StepClaim::try_take(&self.stepping, lease.run_id) else {
+        let Some(claim) = StepClaim::try_take(lease) else {
             return Ok(Processed::Lost);
         };
         let runner = self.clone();
@@ -735,22 +732,30 @@ impl Runner {
 mod tests {
     use super::*;
 
+    fn lease(run_id: RunId, token: u64) -> Lease {
+        Lease {
+            run_id,
+            token,
+            attempts: 1,
+        }
+    }
+
     #[test]
-    fn a_claim_is_exclusive_and_released_on_drop_and_on_panic() {
-        let held = Stepping::default();
+    fn a_claim_is_exclusive_per_run_and_token_and_released_on_drop_and_on_panic() {
         let id = RunId::new();
-        let claim = StepClaim::try_take(&held, id).expect("free");
-        assert!(StepClaim::try_take(&held, id).is_none());
-        assert!(StepClaim::try_take(&held, RunId::new()).is_some());
+        let claim = StepClaim::try_take(&lease(id, 1)).expect("free");
+        assert!(StepClaim::try_take(&lease(id, 1)).is_none());
+        assert!(StepClaim::try_take(&lease(id, 2)).is_some());
+        assert!(StepClaim::try_take(&lease(RunId::new(), 1)).is_some());
         drop(claim);
-        let again = StepClaim::try_take(&held, id).expect("released on drop");
+        let again = StepClaim::try_take(&lease(id, 1)).expect("released on drop");
         let panicked = std::panic::catch_unwind(move || {
             let _held = again;
             panic!("step panics");
         });
         assert!(panicked.is_err());
         assert!(
-            StepClaim::try_take(&held, id).is_some(),
+            StepClaim::try_take(&lease(id, 1)).is_some(),
             "released on panic"
         );
     }

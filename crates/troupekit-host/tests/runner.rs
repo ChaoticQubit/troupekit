@@ -927,3 +927,37 @@ async fn a_second_process_on_a_lease_whose_step_still_runs_makes_no_second_call(
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
     assert_eq!(s.saved(id).await.usage().cost_usd_micros, COST);
 }
+
+/// Two runners built apart over the same io, given the same lease while
+/// the first's paid call runs, start no second call: the second gets
+/// `Lost`, one call is paid and the ledger holds it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_runners_given_the_same_lease_make_one_paid_call() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_host::{Processed, Runner};
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let first = s.runner();
+    let second = Runner::new(s.queue.clone(), s.checkpoints.clone(), s.io.clone());
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let running = tokio::time::timeout(Duration::from_millis(50), first.process(&lease)).await;
+    assert!(running.is_err(), "the gated step is still running");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    let other = tokio::time::timeout(Duration::from_secs(5), second.process(&lease))
+        .await
+        .expect("a second runner on a running lease returns at once");
+    assert_eq!(other.unwrap(), Processed::Lost);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+}
