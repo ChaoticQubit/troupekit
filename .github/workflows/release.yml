@@ -33,6 +33,10 @@ jobs:
           echo "COMMIT=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_ENV"
       - name: tag is on main
         run: git merge-base --is-ancestor "$COMMIT" origin/main
+      - name: earlier version tags are ancestors
+        run: |
+          git fetch --force --tags origin
+          cargo xtask check-tag-order "$TAG"
       - name: tag matches every published crate
         shell: bash
         run: |
