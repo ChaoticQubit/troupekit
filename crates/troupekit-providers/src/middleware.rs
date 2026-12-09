@@ -255,6 +255,10 @@ impl Model for RetryModel {
         self.inner.prices_replies()
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        self.inner.failures_carry_usage()
+    }
+
     fn meter_price(&self) -> Option<Price> {
         self.inner.meter_price()
     }
@@ -443,6 +447,10 @@ impl Model for FallbackModel {
         self.models.iter().all(|m| m.prices_replies())
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        self.models.iter().any(|m| m.failures_carry_usage())
+    }
+
     fn meter_price(&self) -> Option<Price> {
         let first = self.models.first()?.meter_price()?;
         let same = self.models.iter().all(|m| m.meter_price() == Some(first));
@@ -559,6 +567,10 @@ impl Model for MeteredModel {
 
     fn prices_replies(&self) -> bool {
         true
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        self.inner.failures_carry_usage()
     }
 
     fn meter_price(&self) -> Option<Price> {

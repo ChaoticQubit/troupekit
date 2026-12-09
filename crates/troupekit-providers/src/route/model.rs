@@ -1231,6 +1231,10 @@ impl Model for RoutedModel {
         true
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        self.reachable().any(|b| b.model.failures_carry_usage())
+    }
+
     fn extra_calls(&self, req: &CompletionRequest) -> u32 {
         let extra = |b: &Bound| b.model.extra_calls(req);
         let most = self.reachable().map(extra).max().unwrap_or(0);
@@ -1239,7 +1243,9 @@ impl Model for RoutedModel {
         }
         let calls = self
             .reachable()
-            .filter(|b| b.price != Price::FREE || b.model.prices_replies())
+            .filter(|b| {
+                b.price != Price::FREE || b.model.prices_replies() || b.model.failures_carry_usage()
+            })
             .fold(0u32, |sum, b| {
                 sum.saturating_add(extra(b).saturating_add(1))
             });
