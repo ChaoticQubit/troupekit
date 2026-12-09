@@ -669,7 +669,7 @@ fn a_stream_with_cache_writes_keeps_them_across_every_message_delta_shape() {
     assert_eq!(reply.usage.output_tokens, 5);
     assert_eq!(
         opus_5_5().reply_cost_usd_micros(&reply),
-        10 * 4 + 7 * 200_000 / 1_000_000 + 60 * 5 + 70 * 8 + 5 * 20,
-        "10 plain, 7 read, 60 five-minute and 70 one-hour writes, 5 out"
+        1002,
+        "10 plain, 7 read, 60 five-minute and 70 one-hour writes, 5 out, rounded up"
     );
 }

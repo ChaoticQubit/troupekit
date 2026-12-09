@@ -138,11 +138,26 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 
 /// Decodes one Anthropic Messages stream. Wire block indexes key tool
 /// calls and thinking blocks; ping and stop events yield nothing.
-/// Remembers whether the stream reported the cache-write TTL split, so a
-/// later usage update without it keeps that split. Make one per reply.
+///
+/// Usage arrives in `message_start` and again in `message_delta`. The
+/// decoder merges the events of one reply field by field: a later event
+/// never lowers a count an earlier one reported, and a field a later event
+/// omits keeps its earlier value, so the totals are the per-field maximum
+/// and never a sum of events. Make one per reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     split_seen: bool,
+    plain: Option<u64>,
+    output: Option<u64>,
+    read: Option<u64>,
+    write: Option<u64>,
+    write_1h: Option<u64>,
+}
+
+fn raise(slot: &mut Option<u64>, value: Option<u64>) {
+    if let Some(v) = value {
+        *slot = Some(slot.map_or(v, |old| old.max(v)));
+    }
 }
 
 impl StreamDecoder {
@@ -159,22 +174,63 @@ impl StreamDecoder {
         self.decode(data)
     }
 
-    /// Maps one usage object, keeping a TTL split seen earlier in the
-    /// stream when this object has none. Output: the usage delta.
+    /// Merges one usage object into the stream's running counts and returns
+    /// the merged usage delta.
+    ///
+    /// An object with a `cache_creation` split sets the 5-minute and
+    /// 1-hour parts. An object with only the aggregate write count keeps
+    /// the split seen earlier; when the aggregate exceeds what the earlier
+    /// writes covered, the extra tokens are counted as 1-hour writes, the
+    /// higher rate, so spend is never under-counted. With no split ever
+    /// seen in the stream the whole aggregate is a 1-hour write.
     fn usage(&mut self, u: &Value) -> Delta {
         let has_split = u.get("cache_creation").is_some_and(Value::is_object);
-        let mut delta = usage(u);
+        let Delta::Usage {
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cache_write_1h_tokens,
+            ..
+        } = usage(u)
+        else {
+            unreachable!("usage always maps to a usage delta")
+        };
+        let mut write = cache_write_tokens;
+        let mut write_1h = cache_write_1h_tokens;
         if has_split {
+            let five = u64_at(&u["cache_creation"], "/ephemeral_5m_input_tokens");
+            let covered = write_1h.unwrap_or(0).saturating_add(five.unwrap_or(0));
+            write = Some(write.unwrap_or(0).max(covered));
+            write_1h = write_1h.or(Some(0));
             self.split_seen = true;
-        } else if self.split_seen
-            && let Delta::Usage {
-                cache_write_1h_tokens,
-                ..
-            } = &mut delta
-        {
-            *cache_write_1h_tokens = None;
+        } else if self.split_seen {
+            write_1h = cache_write_tokens.map(|w| {
+                let known = self.write.unwrap_or(0);
+                self.write_1h
+                    .unwrap_or(0)
+                    .saturating_add(w.saturating_sub(known))
+            });
         }
-        delta
+        raise(&mut self.plain, u64_at(u, "/input_tokens"));
+        raise(&mut self.output, output_tokens);
+        raise(&mut self.read, cache_read_tokens);
+        raise(&mut self.write, write);
+        raise(&mut self.write_1h, write_1h);
+        if let (Some(w), Some(h)) = (self.write, self.write_1h)
+            && h > w
+        {
+            self.write = Some(h);
+        }
+        Delta::Usage {
+            input_tokens: [self.plain, self.read, self.write]
+                .into_iter()
+                .flatten()
+                .reduce(u64::saturating_add),
+            output_tokens: self.output,
+            cache_read_tokens: self.read,
+            cache_write_tokens: self.write,
+            cache_write_1h_tokens: self.write_1h,
+        }
     }
 
     fn decode(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
