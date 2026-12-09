@@ -256,8 +256,7 @@ fn usage(u: &Value) -> Delta {
     let longer = written.unwrap_or(0) - five_min;
     let write_charge = written.map(|_| {
         five_min
-            .saturating_mul(5)
-            .div_ceil(4)
+            .saturating_add(five_min.div_ceil(4))
             .saturating_add(longer.saturating_mul(2))
     });
     let input = [

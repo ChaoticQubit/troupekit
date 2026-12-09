@@ -319,6 +319,34 @@ fn streamed_cache_write_counts_like_the_reply() {
 }
 
 #[test]
+fn huge_five_minute_cache_write_saturates_without_panicking() {
+    for huge in [u64::MAX, 10_000_000_000_000_000_000] {
+        let usage = json!({"input_tokens": 0, "cache_creation_input_tokens": huge,
+            "cache_creation": {"ephemeral_5m_input_tokens": huge}, "output_tokens": 1});
+        let charged = input_tokens_of(usage).unwrap();
+        assert!(charged >= huge);
+    }
+    let usage = json!({"cache_creation_input_tokens": u64::MAX,
+        "cache_creation": {"ephemeral_5m_input_tokens": u64::MAX}});
+    assert_eq!(input_tokens_of(usage), Some(u64::MAX));
+}
+
+#[test]
+fn streamed_huge_cache_write_saturates_without_panicking() {
+    for huge in [u64::MAX, 10_000_000_000_000_000_000] {
+        let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [],
+            "usage": {"input_tokens": 0, "cache_creation_input_tokens": huge,
+                "cache_creation": {"ephemeral_5m_input_tokens": huge}, "output_tokens": 1}}});
+        let deltas = Decoder::new(Protocol::Anthropic).event(&start).unwrap();
+        let charged = deltas.iter().find_map(|d| match d {
+            Delta::Usage { input_tokens, .. } => *input_tokens,
+            _ => None,
+        });
+        assert!(charged.unwrap() >= huge);
+    }
+}
+
+#[test]
 fn cache_write_is_never_charged_below_the_vendor_write_price() {
     let price = troupekit_providers::catalog::Price {
         input_usd_micros_per_mtok: 4_000_000,
