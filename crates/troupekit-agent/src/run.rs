@@ -227,10 +227,13 @@ struct Owed {
 /// it set; the next `step` or `settle_owed` bills the estimate, and a
 /// checkpoint saves it as the owed entries that bill makes, so no saved
 /// field is new. A normal reply or failure takes it back and bills under
-/// the same op.
+/// the same op. It keeps the period keys it was admitted under, so a
+/// change to the run's limits before the debt is billed does not move it to
+/// keys its hold does not cover.
 #[derive(Debug, Clone, PartialEq)]
 struct InFlight {
     estimate: u64,
+    keys: Vec<String>,
     hold: Option<u64>,
     op: Option<String>,
     at_ms: i64,
@@ -1030,18 +1033,15 @@ impl AgentRun {
             ..Usage::default()
         };
         self.usage += usage;
-        self.unrecorded.extend(
-            budget::period_keys(&self.limits)
-                .into_iter()
-                .map(|key| Owed {
-                    key,
-                    usage,
-                    hold: flight.hold,
-                    at_ms: Some(flight.at_ms),
-                    op: flight.op.clone(),
-                    slot: None,
-                }),
-        );
+        self.unrecorded
+            .extend(flight.keys.into_iter().map(|key| Owed {
+                key,
+                usage,
+                hold: flight.hold,
+                at_ms: Some(flight.at_ms),
+                op: flight.op.clone(),
+                slot: None,
+            }));
         assert!(self.in_flight.is_none());
     }
 
@@ -1921,6 +1921,7 @@ impl AgentRun {
         let hold = reservation.stored();
         self.in_flight = Some(InFlight {
             estimate,
+            keys: budget::period_keys(&self.limits),
             hold,
             op: hold.is_none().then(|| call_op(self.run_id)),
             at_ms: io.clock().now_ms(),
@@ -2481,25 +2482,24 @@ impl AgentRun {
         *used += usage;
         let at_ms = Some(io.clock().now_ms());
         let hold = held.as_ref().and_then(budget::Reservation::stored);
-        let op = match self.in_flight.take() {
+        let (op, keys) = match self.in_flight.take() {
             Some(flight) => {
                 assert_eq!(flight.hold, hold, "the call is billed under its own hold");
-                flight.op
+                (flight.op, flight.keys)
             }
-            None => hold.is_none().then(|| call_op(self.run_id)),
+            None => (
+                hold.is_none().then(|| call_op(self.run_id)),
+                budget::period_keys(&self.limits),
+            ),
         };
-        self.unrecorded.extend(
-            budget::period_keys(&self.limits)
-                .into_iter()
-                .map(|key| Owed {
-                    key,
-                    usage,
-                    hold,
-                    at_ms,
-                    op: op.clone(),
-                    slot: None,
-                }),
-        );
+        self.unrecorded.extend(keys.into_iter().map(|key| Owed {
+            key,
+            usage,
+            hold,
+            at_ms,
+            op: op.clone(),
+            slot: None,
+        }));
         self.kept.0.extend(held);
         if let Err(e) = self.settle(io).await {
             trace!(

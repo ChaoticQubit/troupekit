@@ -366,3 +366,39 @@ async fn a_dropped_steps_reservation_still_counts_against_a_shared_cap() {
     assert_eq!(reserved_in_process(&*ledger, KEY), 0);
     assert_eq!(ledger.cost(), estimate);
 }
+
+const OTHER_KEY: &str = "goal:2";
+
+async fn dropped_call_billed_under_admission_keys(ledger: Arc<Ledger>) {
+    let model = HangsFirst::new();
+    let io = io_with(model.clone(), ledger.clone());
+    let mut run = new_run(&io).await;
+    drop_step(&mut run, &io).await;
+    let estimate = estimate_calls(&model.request(), &PRICE, 0);
+    assert!(estimate > 0);
+    run.tighten(&Limits {
+        scope: Some(PeriodLimit {
+            key: OTHER_KEY.into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    });
+    let owed = run.owed();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(owed[0].0, KEY, "the debt names the admission key");
+    run.settle_owed(&io).await.unwrap();
+    assert_eq!(ledger.inner.usage(KEY).cost_usd_micros, estimate);
+    assert_eq!(ledger.inner.usage(OTHER_KEY).cost_usd_micros, 0);
+    assert_eq!(reserved_in_process(&*ledger, KEY), 0);
+    assert_eq!(reserved_in_process(&*ledger, OTHER_KEY), 0);
+}
+
+#[tokio::test]
+async fn a_dropped_call_is_billed_under_the_keys_it_was_admitted_with() {
+    dropped_call_billed_under_admission_keys(Ledger::plain()).await;
+}
+
+#[tokio::test]
+async fn a_dropped_call_is_billed_under_its_admission_keys_on_a_store_hold() {
+    dropped_call_billed_under_admission_keys(Ledger::holding()).await;
+}
