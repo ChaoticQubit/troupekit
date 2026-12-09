@@ -119,6 +119,7 @@ impl Default for WorkOptions {
 /// Claims due jobs, loads each run's latest checkpoint, steps it once,
 /// saves it and reschedules, completes or fails the job. Time comes from
 /// the io's clock.
+#[derive(Clone)]
 pub struct Runner {
     queue: Arc<dyn JobQueue>,
     checkpoints: Arc<dyn CheckpointStore>,
@@ -231,11 +232,34 @@ impl Runner {
     /// `Lost`; backend store errors reschedule after one second,
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
-    /// Steps inline on the caller's task: dropping this future mid-step
-    /// loses the in-flight call's spend, as the "Cancel safety" section of
-    /// `troupekit_agent::AgentRun::step` says.
+    ///
+    /// Runs the step on its own task, inside the caller's trace scope:
+    /// dropping this future no longer cancels it, so the in-flight call's
+    /// spend is still saved and recorded and the lease stays renewed until
+    /// the step ends. A panic in the step panics here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Store`] when the step task is cancelled by a
+    /// runtime shutdown, and otherwise the errors named above.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
+        let runner = self.clone();
+        let lease = lease.clone();
+        let scope = troupekit_trace::current();
+        let task = async move { runner.process_traced(&lease).await };
+        let handle = match scope {
+            Some(scope) => tokio::spawn(scope.in_scope(task)),
+            None => tokio::spawn(task),
+        };
+        match handle.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
+        }
+    }
+
+    async fn process_traced(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
         let result = span.instrument(self.process_leased(lease)).await;
         match &result {
@@ -436,9 +460,8 @@ impl Runner {
     /// Step mode: claims due jobs and processes each batch concurrently,
     /// until nothing is due, `max_jobs` were processed or `budget_ms` has
     /// passed (checked before each claim). Returns the report or the claim error.
-    /// Steps inline on the caller's task: dropping this future mid-step
-    /// loses the in-flight call's spend, as the "Cancel safety" section of
-    /// `troupekit_agent::AgentRun::step` says.
+    /// Each step runs on its own task, so dropping this future does not
+    /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         self.check_lease()?;
         let start = self.now();
@@ -467,9 +490,8 @@ impl Runner {
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
     /// processed nothing or failed to claim. Returns once `shutdown` is
     /// true (or its sender is gone), after the tick in progress.
-    /// Steps inline on the caller's task: dropping this future mid-step
-    /// loses the in-flight call's spend, as the "Cancel safety" section of
-    /// `troupekit_agent::AgentRun::step` says.
+    /// Each step runs on its own task, so dropping this future does not
+    /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         while !*shutdown.borrow() {
             let idle = self
