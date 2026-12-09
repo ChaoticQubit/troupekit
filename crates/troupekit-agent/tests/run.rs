@@ -1885,7 +1885,10 @@ async fn judge_model_error_text_is_content() {
     let s = setup(vec![text("a short plan")], PRICE);
     let (tracer, sink) = traced(false);
     let p = persona("evals = [\"judge('Plan is short', 7, 'nope/m')\"]");
-    let mut run = AgentRun::new(&p, ask(), Limits::default(), &s.io)
+    let setup_io = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", s.model.clone(), PRICE)
+        .with_model("nope/m", s.model.clone(), PRICE);
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &setup_io)
         .await
         .unwrap();
     let out = tracer.in_scope(run_to_end(&mut run, &s.io)).await;
