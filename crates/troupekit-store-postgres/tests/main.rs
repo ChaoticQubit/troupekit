@@ -397,7 +397,8 @@ async fn a_schema_before_private_jobs_keeps_its_jobs_for_workers() {
     raw(
         &url,
         &format!(
-            "ALTER TABLE {schema}.job DROP COLUMN held_error; \
+            "ALTER TABLE {schema}.job DROP COLUMN held_done; \
+             ALTER TABLE {schema}.job DROP COLUMN held_error; \
              ALTER TABLE {schema}.job DROP COLUMN private; \
              UPDATE {schema}.job SET state = 'leased', claim_at_ms = 1, token = 1 \
              WHERE run_id = '{leased}'; \

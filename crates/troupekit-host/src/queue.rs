@@ -8,18 +8,22 @@ use troupekit_core::ids::RunId;
 pub use troupekit_core::store::{JobQueue, JobState, Lease};
 
 /// One run's job. `private` marks a lease `claim` took on a run no
-/// worker queued, and that lease's failure: `claim_due` never takes it,
-/// completing it removes the job, and only an enqueue, reschedule or
+/// worker queued, on a failed job or on a done job, and that lease's
+/// failure: `claim_due` never takes it, and only an enqueue, reschedule or
 /// retry makes it a job a worker takes, so a dead process's run is not
-/// stepped by a worker. Private jobs are leases with no enqueue or failed.
-/// `failure` is the error of the failed private job a private lease took
-/// over, so a claim after that lease expired still reports the failure.
+/// stepped by a worker. Completing a private lease removes a job `claim`
+/// created and a failed job, but a done job stays done. Private jobs are
+/// leases with no enqueue or failed. `failure` is the error of the failed
+/// private job a private lease took over and `was_done` marks a private
+/// lease over a done job, so a claim after that lease expired still
+/// reports the failed or done job.
 #[derive(Debug)]
 struct Job {
     state: JobState,
     attempts: u32,
     private: bool,
     failure: Option<String>,
+    was_done: bool,
 }
 
 #[derive(Debug, Default)]
@@ -92,13 +96,14 @@ impl InMemQueue {
             });
         }
         let state = f(next_due_ms);
-        if job.private && state == JobState::Done {
+        if job.private && !job.was_done && state == JobState::Done {
             assert!(next_due_ms.is_none(), "a private lease has no enqueue");
             jobs.map.remove(&lease.run_id);
             return Ok(());
         }
         job.private = job.private && matches!(state, JobState::Failed { .. });
         job.failure = None;
+        job.was_done = false;
         job.state = state;
         if !keep_attempts {
             job.attempts = 0;
@@ -120,9 +125,11 @@ impl JobQueue for InMemQueue {
             attempts: 0,
             private: false,
             failure: None,
+            was_done: false,
         });
         job.private = false;
         job.failure = None;
+        job.was_done = false;
         job.state = match job.state.clone() {
             JobState::Pending { due_ms: d } => JobState::Pending {
                 due_ms: d.min(due_ms),
@@ -221,7 +228,7 @@ impl JobQueue for InMemQueue {
         let found = jobs
             .map
             .get(&run_id)
-            .map(|j| (j.state.clone(), j.private, j.failure.clone()));
+            .map(|j| (j.state.clone(), j.private, j.failure.clone(), j.was_done));
         let next_due_ms = match &found {
             Some((JobState::Leased { until_ms: held, .. }, ..)) if *held > now => {
                 return Ok(None);
@@ -229,10 +236,11 @@ impl JobQueue for InMemQueue {
             Some((JobState::Leased { next_due_ms, .. }, ..)) => *next_due_ms,
             _ => None,
         };
-        let private = found.as_ref().is_none_or(|(state, p, _)| {
+        let private = found.as_ref().is_none_or(|(state, p, ..)| {
             *p || matches!(state, JobState::Failed { .. } | JobState::Done)
         });
-        let prior = found.and_then(|(state, p, failure)| match state {
+        let prior = found.and_then(|(state, p, failure, was_done)| match state {
+            JobState::Leased { .. } if p && was_done => Some(JobState::Done),
             JobState::Leased { .. } if p => failure.map(|error| JobState::Failed { error }),
             state => Some(state),
         });
@@ -247,6 +255,7 @@ impl JobQueue for InMemQueue {
             attempts: 0,
             private,
             failure: None,
+            was_done: false,
         });
         assert!(
             !private || next_due_ms.is_none(),
@@ -254,6 +263,7 @@ impl JobQueue for InMemQueue {
         );
         job.private = private;
         job.failure = failure;
+        job.was_done = private && prior == Some(JobState::Done);
         job.state = JobState::Leased {
             token,
             until_ms,

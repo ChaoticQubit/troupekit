@@ -737,17 +737,35 @@ fn done_holder_died(opened: &dyn Opened) -> CaseFuture<'_> {
             claim(q.as_ref()).await?.is_empty(),
             "a worker stepped a done job again after its holder died"
         );
-        let (resumed, _) = claim_run(q.as_ref(), run)
+        let (resumed, prior) = claim_run(q.as_ref(), run)
             .await?
             .ok_or("a done job was stuck after its holder died")?;
+        ensure!(
+            matches!(prior, Some(JobState::Done)),
+            "a done job lost its state after its holder died: {prior:?}"
+        );
         ensure!(resumed.token > held.token, "the new token does not rise");
         ok(q.complete(&resumed).await, "complete")?;
+        let (last, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a done job was not claimed after a held complete")?;
         ensure!(
-            claim_run(q.as_ref(), run)
-                .await?
-                .is_some_and(|(_, prior)| prior.is_none()),
-            "completing a held lease on a done job left a job"
+            matches!(prior, Some(JobState::Done)),
+            "a held complete on a done job changed it: {prior:?}"
         );
+        opened.advance(LEASE_MS);
+        ensure!(
+            claim(q.as_ref()).await?.is_empty(),
+            "a worker stepped a done job again after a third holder died"
+        );
+        let (third, prior) = claim_run(q.as_ref(), run)
+            .await?
+            .ok_or("a done job was stuck after a third holder died")?;
+        ensure!(
+            matches!(prior, Some(JobState::Done)),
+            "a done job lost its state after a third holder died: {prior:?}"
+        );
+        ensure!(third.token > last.token, "the new token does not rise");
         Ok(())
     })
 }

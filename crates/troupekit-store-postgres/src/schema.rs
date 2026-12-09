@@ -125,6 +125,8 @@ ALTER TABLE {s}.job ADD COLUMN private boolean NOT NULL DEFAULT false
     CHECK (NOT private OR state = 'failed' OR (state = 'leased' AND next_due_ms IS NULL));
 ALTER TABLE {s}.job ADD COLUMN held_error text
     CHECK (held_error IS NULL OR (private AND state = 'leased'));
+ALTER TABLE {s}.job ADD COLUMN held_done boolean NOT NULL DEFAULT false
+    CHECK (NOT held_done OR (private AND state = 'leased' AND held_error IS NULL));
 ";
 
 const APPLICATION: &str = "troupekit";

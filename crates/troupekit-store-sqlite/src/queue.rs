@@ -99,15 +99,17 @@ fn read_job(conn: &Connection, run: &str) -> Result<Option<(JobState, u32)>, Cor
 }
 
 /// One run's job row: its state, attempts, whether it is private (a
-/// lease `claim` took on a run no worker queued, or that lease's failure,
-/// which `claim_due` never takes) and, on a private lease, the error of
-/// the failed job it took over.
+/// lease `claim` took on a run no worker queued, on a failed job or on a
+/// done job, or that lease's failure, which `claim_due` never takes) and,
+/// on a private lease, the error of the failed job it took over or
+/// whether it took over a done job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Held {
     state: JobState,
     attempts: u32,
     private: bool,
     held_error: Option<String>,
+    held_done: bool,
 }
 
 /// Reads `run`'s job. Output: the row, or `None` for a run with no job.
@@ -115,7 +117,7 @@ fn read_held(conn: &Connection, run: &str) -> Result<Option<Held>, CoreError> {
     let row = conn
         .query_row(
             "SELECT state, claim_at_ms, token, next_due_ms, error, attempts, private, \
-             held_error FROM job WHERE run_id = ?1",
+             held_error, held_done FROM job WHERE run_id = ?1",
             [run],
             |r| {
                 let row = Row {
@@ -130,17 +132,19 @@ fn read_held(conn: &Connection, run: &str) -> Result<Option<Held>, CoreError> {
                     r.get::<_, i64>(5)?,
                     r.get::<_, bool>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, bool>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(db)?;
-    row.map(|(row, attempts, private, held_error)| {
+    row.map(|(row, attempts, private, held_error, held_done)| {
         Ok(Held {
             state: to_state(row)?,
             attempts: to_attempts(attempts)?,
             private,
             held_error,
+            held_done,
         })
     })
     .transpose()
@@ -160,13 +164,14 @@ fn write_job(
             attempts,
             private: false,
             held_error: None,
+            held_done: false,
         },
     )
 }
 
 /// Writes `run`'s job as `held`: private only for a lease with no
-/// enqueue or a failure, a held error only on a private lease. Output:
-/// the store error.
+/// enqueue or a failure, a held error or held done job only on a private
+/// lease, never both. Output: the store error.
 fn write_held(tx: &Transaction<'_>, run: &str, held: &Held) -> Result<(), CoreError> {
     let private_lease = matches!(
         held.state,
@@ -183,16 +188,20 @@ fn write_held(tx: &Transaction<'_>, run: &str, held: &Held) -> Result<(), CoreEr
         held.held_error.is_none() || (held.private && private_lease),
         "only a private lease holds a failure"
     );
+    assert!(
+        !held.held_done || (held.private && private_lease && held.held_error.is_none()),
+        "only a private lease holds a done job, and not with a failure"
+    );
     let row = to_row(&held.state)?;
     let written = tx
         .execute(
             "INSERT INTO job (run_id, state, claim_at_ms, token, next_due_ms, error, attempts, \
-             private, held_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             private, held_error, held_done) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT (run_id) DO UPDATE SET \
              state = excluded.state, claim_at_ms = excluded.claim_at_ms, \
              token = excluded.token, next_due_ms = excluded.next_due_ms, \
              error = excluded.error, attempts = excluded.attempts, private = excluded.private, \
-             held_error = excluded.held_error",
+             held_error = excluded.held_error, held_done = excluded.held_done",
             params![
                 run,
                 row.state,
@@ -202,7 +211,8 @@ fn write_held(tx: &Transaction<'_>, run: &str, held: &Held) -> Result<(), CoreEr
                 row.error,
                 held.attempts,
                 held.private,
-                held.held_error
+                held.held_error,
+                held.held_done
             ],
         )
         .map_err(db)?;
@@ -352,12 +362,13 @@ impl SqliteStore {
                 state,
                 attempts,
                 private,
+                held_done,
                 ..
             } = read_held(&tx, &run)?
                 .ok_or_else(|| CoreError::NotFound(format!("job for run {run_id}")))?;
             let next_due_ms = held_by(&state, actual)?;
             let next = f(next_due_ms);
-            if private && next == JobState::Done {
+            if private && !held_done && next == JobState::Done {
                 let removed = tx
                     .execute("DELETE FROM job WHERE run_id = ?1", [&run])
                     .map_err(db)?;
@@ -370,6 +381,7 @@ impl SqliteStore {
                 state: next,
                 attempts,
                 held_error: None,
+                held_done: false,
             };
             write_held(&tx, &run, &ended)?;
             tx.commit().map_err(db)
@@ -471,6 +483,7 @@ impl JobQueue for SqliteStore {
                 h.private || matches!(h.state, JobState::Failed { .. } | JobState::Done)
             });
             let prior = current.and_then(|h| match h.state {
+                JobState::Leased { .. } if h.private && h.held_done => Some(JobState::Done),
                 JobState::Leased { .. } if h.private => {
                     h.held_error.map(|error| JobState::Failed { error })
                 }
@@ -480,6 +493,7 @@ impl JobQueue for SqliteStore {
                 Some(JobState::Failed { error }) if private => Some(error.clone()),
                 _ => None,
             };
+            let held_done = private && prior == Some(JobState::Done);
             let token = next_token(&tx)?;
             let held = Held {
                 state: JobState::Leased {
@@ -490,6 +504,7 @@ impl JobQueue for SqliteStore {
                 attempts,
                 private,
                 held_error,
+                held_done,
             };
             write_held(&tx, &run, &held)?;
             tx.commit().map_err(db)?;

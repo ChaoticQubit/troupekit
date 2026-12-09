@@ -459,8 +459,10 @@ pub trait JobQueue: Send + Sync {
     /// the lease and the state it replaced (`None` for a run never
     /// enqueued), or `None` while an unexpired lease holds the job. An
     /// expired lease `claim` took on a run no worker queued reports what
-    /// that lease replaced: the failure of a failed job, which the new
-    /// lease keeps, else `None`, so a holder that died never erases it.
+    /// that lease replaced: the failure of a failed job or `Done` for a
+    /// done job, which the new lease keeps, else `None`, so a holder that
+    /// died never erases it. Ending a lease on a done job with `complete`
+    /// leaves the job done.
     async fn claim(
         &self,
         run_id: RunId,
