@@ -1881,6 +1881,31 @@ async fn eval_emits_span() {
 }
 
 #[tokio::test]
+async fn judge_model_error_text_is_content() {
+    let s = setup(vec![text("a short plan")], PRICE);
+    let (tracer, sink) = traced(false);
+    let p = persona("evals = [\"judge('Plan is short', 7, 'nope/m')\"]");
+    let setup_io = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", s.model.clone(), PRICE)
+        .with_model("nope/m", s.model.clone(), PRICE);
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &setup_io)
+        .await
+        .unwrap();
+    let out = tracer.in_scope(run_to_end(&mut run, &s.io)).await;
+    drop(tracer);
+    assert!(matches!(out, StepOutcome::Failed(_)), "{out:?}");
+    let records = trace_records(&sink);
+    let judge = starts(&records, "eval.judge")[0];
+    let end = end_of(&records, judge);
+    assert_eq!(end["err"], "judge model unavailable");
+    assert!(end["fields"]["error"]["bytes"].as_u64().unwrap() > 0);
+    assert!(
+        sink.lines().iter().all(|l| !l.contains("no model for")),
+        "the judge error text reached a trace with content off"
+    );
+}
+
+#[tokio::test]
 async fn failed_step_error_is_content() {
     let s = setup(
         vec![
