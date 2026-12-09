@@ -288,11 +288,11 @@ impl BuiltGraph {
         let task = in_trace(traced, async move {
             let _claim = claim;
             let lessor = graph.clone();
-            let work = lessor.with_lease(run_id, move |keeper| async move {
+            let work = Box::pin(lessor.with_lease(run_id, move |keeper| async move {
                 let mut io = io;
                 io.store = io.store.map(|store| kept_store(store, keeper.clone()));
                 graph.finish(&io, &mut run, &stop, busy, keeper).await
-            });
+            }));
             close_root(span, work).await
         });
         assert_eq!(queue.dropped(), 0);

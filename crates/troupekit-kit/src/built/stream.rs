@@ -736,9 +736,11 @@ impl BuiltAgent {
         let task = in_trace(traced, async move {
             let _claim = claim;
             let lessor = agent.clone();
-            let work = lessor.with_lease(run_id, store, move |store, _| async move {
-                agent.finish(&io, &mut run, store.as_ref(), &stop).await
-            });
+            let work = Box::pin(
+                lessor.with_lease(run_id, store, move |store, _| async move {
+                    agent.finish(&io, &mut run, store.as_ref(), &stop).await
+                }),
+            );
             close_root(span, work).await
         });
         assert_eq!(queue.dropped(), 0);
