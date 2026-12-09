@@ -126,6 +126,60 @@ async fn reqwest_maps_a_refused_connect_to_connect() {
 }
 
 #[tokio::test]
+async fn a_caller_supplied_client_bills_a_connect_error_as_network() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let t = ReqwestTransport::from_client(reqwest::Client::new());
+    let err = t
+        .send(post(&format!("http://127.0.0.1:{port}/x")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Network);
+}
+
+#[tokio::test]
+async fn a_connect_timeout_is_a_connect_error() {
+    let t = ReqwestTransport::with_timeouts(Duration::from_millis(200), Duration::from_secs(5))
+        .unwrap();
+    let err = t
+        .send(post("http://10.255.255.1:81/x"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Connect, "{}", err.message);
+}
+
+#[tokio::test]
+async fn a_close_after_the_request_was_read_is_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request_complete(&seen) {
+            let n = socket.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&buf[..n]);
+        }
+    });
+    let err = ReqwestTransport::new()
+        .unwrap()
+        .send(post(&url))
+        .await
+        .err()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Network, "{}", err.message);
+}
+
+#[tokio::test]
 async fn honours_the_request_method() {
     let (url, server) = serve_once(
         "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",

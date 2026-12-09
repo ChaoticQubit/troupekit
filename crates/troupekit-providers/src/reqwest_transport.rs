@@ -10,9 +10,14 @@ use troupekit_core::error::ProviderError;
 /// are never followed, so a key header never reaches another host; a 3xx
 /// comes back as the reply. It does not guard addresses: give tools a
 /// guarded transport instead.
+///
+/// A connect failure is `Connect` (no byte left, so nothing is billed) only
+/// on a client this type built itself, which has retries and redirects off.
+/// On a client from [`ReqwestTransport::from_client`] it is `Network`.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    connect_is_unsent: bool,
 }
 
 impl ReqwestTransport {
@@ -28,7 +33,7 @@ impl ReqwestTransport {
     }
 
     /// Builds a transport with the given `connect` timeout and per-read
-    /// `read` timeout, with redirect following off.
+    /// `read` timeout, with redirect following and retries off.
     ///
     /// # Errors
     ///
@@ -39,16 +44,24 @@ impl ReqwestTransport {
             .connect_timeout(connect)
             .read_timeout(read)
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
-            .map_err(map_error)?;
-        Ok(Self { client })
+            .map_err(|e| map_error(e, false))?;
+        Ok(Self {
+            client,
+            connect_is_unsent: true,
+        })
     }
 
     /// Wraps an existing `client`, keeping its own settings.
     ///
-    /// Timeouts are whatever the client was built with.
+    /// Timeouts, retries and redirects are whatever the client was built
+    /// with, so a connect failure is reported as `Network` (billed).
     pub fn from_client(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            connect_is_unsent: false,
+        }
     }
 }
 
@@ -64,7 +77,10 @@ impl Transport for ReqwestTransport {
         if let Some(body) = request.body {
             builder = builder.body(body);
         }
-        let reply = builder.send().await.map_err(map_error)?;
+        let reply = builder
+            .send()
+            .await
+            .map_err(|e| map_error(e, self.connect_is_unsent))?;
         let status = reply.status().as_u16();
         let url = reply.url().to_string();
         let headers = reply
@@ -95,13 +111,13 @@ impl Body for ReqwestBody {
             .0
             .chunk()
             .await
-            .map_err(map_error)?
+            .map_err(|e| map_error(e, false))?
             .map(|bytes| bytes.to_vec()))
     }
 }
 
-fn map_error(err: reqwest::Error) -> HttpError {
-    let kind = if err.is_connect() {
+fn map_error(err: reqwest::Error, connect_is_unsent: bool) -> HttpError {
+    let kind = if err.is_connect() && connect_is_unsent {
         HttpErrorKind::Connect
     } else if err.is_timeout() {
         HttpErrorKind::Timeout
