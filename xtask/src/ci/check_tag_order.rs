@@ -227,7 +227,7 @@ mod tests {
         assert!(anc_at < step_at, "signed tag runs after the ancestor step");
         let step = yml[step_at..]
             .split("\n      - ")
-            .nth(0)
+            .next()
             .expect("step body");
         assert!(!step.contains("if:"), "{step}");
         assert!(
