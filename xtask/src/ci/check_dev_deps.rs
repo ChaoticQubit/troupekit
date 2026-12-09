@@ -59,16 +59,18 @@ fn published(meta: &Value) -> Vec<&Value> {
     packages.iter().filter(|p| p["publish"].is_null()).collect()
 }
 
-/// Path dependencies of `package` on other published crates. Input: the
-/// package and the published names. Output: (name, is dev) pairs.
+/// Path dependencies of `package` on other published crates, leaving out a
+/// dependency on the package itself. Input: the package and the published
+/// names. Output: (name, is dev) pairs.
 fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
     let deps = package["dependencies"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let own = package["name"].as_str().unwrap_or("");
     deps.iter()
         .filter(|d| !d["path"].is_null())
         .filter_map(|d| d["name"].as_str().map(|n| (n, d["kind"] == "dev")))
-        .filter(|(n, _)| names.contains(n))
+        .filter(|(n, _)| *n != own && names.contains(n))
         .collect()
 }
 
@@ -215,6 +217,14 @@ mod tests {
         assert_eq!(level["store"], 0);
         assert_eq!(level["context"], 1);
         assert_eq!(level["providers"], 1);
+    }
+
+    #[test]
+    fn a_crate_that_dev_depends_on_itself_gets_a_level() {
+        let graph = meta(&[("core", &[]), ("a", &[("core", ""), ("a", "dev")])]);
+        let level = levels(&graph).unwrap();
+        assert_eq!(level["core"], 0);
+        assert_eq!(level["a"], 0);
     }
 
     #[test]
