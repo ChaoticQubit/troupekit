@@ -55,6 +55,9 @@ jobs:
       - name: warnings check test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::no_warnings
+      - name: binding spend pins test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p xtask --locked ci::run_examples
 
   commits:
     name: commits
