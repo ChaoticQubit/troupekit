@@ -1,7 +1,7 @@
 //! `cargo xtask workflow-test [root]`: checks that .github/workflows/docs.yml
 //! deploys the site after a successful release, and on a push to main only
-//! once the version on that commit is tagged, so a release merge never shows
-//! docs before the publish; and that it runs the site steps in order. Prints
+//! once the version on that commit is published on crates.io, so a release
+//! merge never shows docs before the publish; and that it runs the site steps in order. Prints
 //! one line per failed rule and exits 1, or "docs workflow ok".
 
 use std::path::Path;
@@ -98,14 +98,21 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
             "push watches the pull_request paths, website/** among them",
         ),
         (
-            cond.contains("github.event_name == 'push' && needs.build.outputs.tagged == 'true'"),
-            "a push deploys only once its version is tagged, never before the publish",
+            cond.contains("github.event_name == 'push' && needs.build.outputs.published == 'true'")
+                && !cond.contains("tagged"),
+            "a push deploys only once its version is published on crates.io",
         ),
         (
-            build.contains("tagged: ${{ steps.tagged.outputs.tagged }}")
-                && build
-                    .contains("git ls-remote --exit-code --tags origin \"refs/tags/v$version\""),
-            "build reports whether the version on its commit is tagged",
+            build.contains("published: ${{ steps.published.outputs.published }}")
+                && build.contains("id: published")
+                && steps.contains(
+                    "cargo xtask publish-crates --check \"$version\" >> \"$GITHUB_OUTPUT\"",
+                ),
+            "build reports whether the version on its commit is published on crates.io",
+        ),
+        (
+            !text.contains("git ls-remote"),
+            "no tag lookup stands in for the publish",
         ),
         (
             count("pull_request") == 1,
@@ -233,14 +240,42 @@ mod tests {
 
     #[test]
     fn each_broken_rule_is_reported() {
-        let untagged = DOCS_YML.replacen(
-            "(github.event_name == 'push' && needs.build.outputs.tagged == 'true')",
+        let unpublished = DOCS_YML.replacen(
+            "(github.event_name == 'push' && needs.build.outputs.published == 'true')",
             "github.event_name == 'push'",
             1,
         );
         assert_eq!(
-            failures(&untagged),
-            vec!["a push deploys only once its version is tagged, never before the publish"]
+            failures(&unpublished),
+            vec!["a push deploys only once its version is published on crates.io"]
+        );
+        let tagged = DOCS_YML.replacen(
+            "needs.build.outputs.published == 'true'",
+            "needs.build.outputs.tagged == 'true'",
+            1,
+        );
+        assert_eq!(
+            failures(&tagged),
+            vec!["a push deploys only once its version is published on crates.io"]
+        );
+        let no_output = DOCS_YML.replacen("      published: ${{", "      other: ${{", 1);
+        assert_eq!(
+            failures(&no_output),
+            vec!["build reports whether the version on its commit is published on crates.io"]
+        );
+        let no_check = DOCS_YML.replacen("publish-crates --check", "publish-crates", 1);
+        assert_eq!(
+            failures(&no_check),
+            vec!["build reports whether the version on its commit is published on crates.io"]
+        );
+        let ls_remote = DOCS_YML.replacen(
+            "      - name: Test the site tooling",
+            "      - run: git ls-remote --tags origin\n      - name: Test the site tooling",
+            1,
+        );
+        assert_eq!(
+            failures(&ls_remote),
+            vec!["no tag lookup stands in for the publish"]
         );
         let no_push = DOCS_YML.replacen("  push:\n    branches: [main]\n", "  later:\n", 1);
         assert!(failures(&no_push).contains(&"push trigger on main redeploys merged docs"));
