@@ -2,9 +2,7 @@ name: e2e
 
 on:
   pull_request:
-    branches: [main, "release/**"]
-  schedule:
-    - cron: "17 3 * * *"
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -40,9 +38,10 @@ jobs:
     needs: pins
     name: real end-to-end suite and examples
     if: >-
-      github.event_name != 'pull_request' ||
-      ((startsWith(github.head_ref, 'release/') ||
-        startsWith(github.base_ref, 'release/')) &&
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.base_ref == 'main' &&
+       startsWith(github.head_ref, 'release/') &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     environment: e2e
