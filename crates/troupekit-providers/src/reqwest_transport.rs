@@ -40,11 +40,7 @@ impl ReqwestTransport {
     /// Returns a [`ProviderError`] of kind `Network` when the HTTP client
     /// cannot start.
     pub fn with_timeouts(connect: Duration, read: Duration) -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(connect)
-            .read_timeout(read)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        let client = builder(connect, read)
             .build()
             .map_err(|e| map_error(e, false))?;
         Ok(Self {
@@ -63,6 +59,16 @@ impl ReqwestTransport {
             connect_is_unsent: false,
         }
     }
+}
+
+/// The client builder behind [`ReqwestTransport::with_timeouts`]: timeouts
+/// set, redirects and retries off.
+fn builder(connect: Duration, read: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(read)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
 }
 
 #[async_trait]
@@ -133,4 +139,109 @@ fn map_error(err: reqwest::Error, connect_is_unsent: bool) -> HttpError {
         source = cause.source();
     }
     HttpError::new(kind, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const PREFACE_LEN: usize = 24;
+    const TYPE_HEADERS: u8 = 0x1;
+    const TYPE_RST_STREAM: u8 = 0x3;
+    const TYPE_SETTINGS: u8 = 0x4;
+    const FLAG_ACK: u8 = 0x1;
+    const REFUSED_STREAM: u32 = 0x7;
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() as u32;
+        assert!(len < 1 << 24);
+        assert!(stream < 1 << 31);
+        let mut out = Vec::with_capacity(9 + payload.len());
+        out.extend_from_slice(&len.to_be_bytes()[1..]);
+        out.push(kind);
+        out.push(flags);
+        out.extend_from_slice(&stream.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    async fn refuse_every_stream(mut socket: TcpStream, headers_seen: Arc<AtomicUsize>) {
+        let mut preface = [0u8; PREFACE_LEN];
+        socket.read_exact(&mut preface).await.unwrap();
+        socket
+            .write_all(&frame(TYPE_SETTINGS, 0, 0, &[]))
+            .await
+            .unwrap();
+        loop {
+            let mut head = [0u8; 9];
+            if socket.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            let kind = head[3];
+            let flags = head[4];
+            let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; len];
+            if socket.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let reply = match kind {
+                TYPE_SETTINGS if flags & FLAG_ACK == 0 => {
+                    Some(frame(TYPE_SETTINGS, FLAG_ACK, 0, &[]))
+                }
+                TYPE_HEADERS => {
+                    headers_seen.fetch_add(1, Ordering::SeqCst);
+                    Some(frame(
+                        TYPE_RST_STREAM,
+                        0,
+                        stream,
+                        &REFUSED_STREAM.to_be_bytes(),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(reply) = reply
+                && socket.write_all(&reply).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_stream_is_not_resent_nor_reported_as_unsent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let headers_seen = Arc::new(AtomicUsize::new(0));
+        let counter = headers_seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(refuse_every_stream(socket, counter.clone()));
+            }
+        });
+
+        let client = builder(Duration::from_secs(5), Duration::from_secs(5))
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let transport = ReqwestTransport {
+            client,
+            connect_is_unsent: true,
+        };
+        let request = HttpRequest::get(&format!("http://{addr}/"));
+        let outcome = tokio::time::timeout(Duration::from_secs(10), transport.send(request))
+            .await
+            .expect("the request must finish");
+        server.abort();
+
+        let error = outcome.err().expect("a refused stream is an error");
+        assert_eq!(headers_seen.load(Ordering::SeqCst), 1);
+        assert_ne!(error.kind, HttpErrorKind::Connect);
+        assert_eq!(error.kind, HttpErrorKind::Network);
+    }
 }
