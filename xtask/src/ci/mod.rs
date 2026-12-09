@@ -43,7 +43,7 @@ pub const USAGE: &str = "repository and CI commands:
   release-push <bundle> <branch> <base-sha>   pushes a checked bundle
   publish-crates <version>          release-plz release within the crates.io limit
   run-examples [--check]            runs every example in the table
-  e2e-ledger [reserve <micros>]     e2e spend ledger total, or reserve spend (feature ledger)
+  e2e-ledger [reserve-binding python|kotlin]   e2e spend ledger total, or reserve a binding row (feature ledger)
   kiri <command> [args...]          runs a command in the test container
   build-aar [--check] [--emulator]  Android AAR
   build-xcframework [--check]       Swift XCFramework

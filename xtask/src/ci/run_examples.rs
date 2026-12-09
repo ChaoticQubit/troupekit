@@ -314,6 +314,28 @@ fn ledger_target() -> Option<Ledger> {
     ))
 }
 
+/// Per-run cap in micro-dollars of the persona in both binding real-model
+/// tests (`run_usd = 0.05`).
+const BINDING_RUN_USD_MICROS: u64 = 50_000;
+
+/// Worst case of the Python binding row: its two agent runs, `run` and
+/// `stream`, in crates/troupekit-py/tests/test_real_model.py.
+const PYTHON_BINDING_BOUND: u64 = capped(2, BINDING_RUN_USD_MICROS);
+
+/// Worst case of the Kotlin binding row: its one agent run in
+/// bindings/kotlin/.../RealModelTest.kt.
+const KOTLIN_BINDING_BOUND: u64 = capped(1, BINDING_RUN_USD_MICROS);
+
+/// The reserved worst case of a binding row. Input: `python` or `kotlin`.
+/// Output: micro-dollars, None for another name.
+pub(crate) fn binding_bound(name: &str) -> Option<u64> {
+    match name {
+        "python" => Some(PYTHON_BINDING_BOUND),
+        "kotlin" => Some(KOTLIN_BINDING_BOUND),
+        _ => None,
+    }
+}
+
 /// Reserves a binding test row's worst case under the e2e cap. Input: the
 /// ledger file, key and the bound in micro-dollars. Output: the new total,
 /// or why the reservation was refused.
@@ -611,6 +633,45 @@ mod tests {
     #[cfg(feature = "ledger")]
     fn read_spend(path: &Path, key: &str) -> u64 {
         u64::try_from(super::super::e2e_ledger::total(path, key).unwrap_or(0)).unwrap()
+    }
+
+    const PYTHON_TEST: &str = include_str!("../../../crates/troupekit-py/tests/test_real_model.py");
+    const KOTLIN_TEST: &str = include_str!(
+        "../../../bindings/kotlin/troupekit/src/test/kotlin/dev/troupekit/contract/RealModelTest.kt"
+    );
+
+    fn agent_runs(source: &str) -> u64 {
+        [".run(", ".stream("]
+            .iter()
+            .map(|call| source.matches(call).count() as u64)
+            .sum()
+    }
+
+    fn run_usd_micros(source: &str) -> u64 {
+        let line = source
+            .lines()
+            .find(|l| l.trim_start().starts_with("run_usd"))
+            .expect("the test persona sets run_usd");
+        let usd = line.split('=').nth(1).unwrap().trim();
+        let (whole, frac) = usd.split_once('.').unwrap_or((usd, ""));
+        assert!(frac.len() <= 6, "{usd}");
+        let frac = format!("{frac:0<6}");
+        whole.parse::<u64>().unwrap() * 1_000_000 + frac.parse::<u64>().unwrap()
+    }
+
+    #[test]
+    fn binding_bounds_cover_the_runs_their_tests_make() {
+        for (name, source) in [("python", PYTHON_TEST), ("kotlin", KOTLIN_TEST)] {
+            let runs = agent_runs(source);
+            assert!(runs > 0, "{name} test starts no agent run");
+            let need = capped(runs, run_usd_micros(source));
+            let bound = binding_bound(name).unwrap();
+            assert!(
+                bound >= need,
+                "{name}: bound {bound} < {runs} runs = {need}"
+            );
+        }
+        assert_eq!(binding_bound("other"), None);
     }
 
     #[test]

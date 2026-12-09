@@ -6,8 +6,8 @@
 
 use super::{code, fail};
 
-/// Runs the command. Input: no arguments to print the total, or `reserve
-/// <micro-dollars>` to add that worst case to the run row, refusing (exit 1)
+/// Runs the command. Input: no arguments to print the total, or `reserve-binding
+/// python|kotlin` to add that binding row's worst case to the run row, refusing (exit 1)
 /// when it would pass the e2e cap. Output: the exit code; the total goes to
 /// stdout.
 pub fn main(args: &[String]) -> Result<u8, String> {
@@ -34,18 +34,17 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     code(total(&path, &key.to_string_lossy()).map(|micros| println!("{micros}")))
 }
 
-/// The amount of a `reserve <micro-dollars>` call. Input: the arguments.
-/// Output: None when the call is not a reserve, else the parsed amount or why
-/// it is invalid.
+/// The amount of a `reserve-binding <name>` call. Input: the arguments.
+/// Output: None when the call is not a reserve, else the binding's bound in
+/// micro-dollars or why the call is invalid.
 fn reserve_amount(args: &[String]) -> Option<Result<u64, String>> {
-    if args.first().map(String::as_str) != Some("reserve") {
+    if args.first().map(String::as_str) != Some("reserve-binding") {
         return None;
     }
     Some(match (args.get(1), args.len()) {
-        (Some(v), 2) => v.parse::<u64>().ok().filter(|m| *m > 0).ok_or_else(|| {
-            format!("reserve needs a positive whole number of micro-dollars, got {v}")
-        }),
-        _ => Err("usage: e2e-ledger reserve <micro-dollars>".to_string()),
+        (Some(name), 2) => super::run_examples::binding_bound(name)
+            .ok_or_else(|| format!("unknown binding {name}, use python or kotlin")),
+        _ => Err("usage: e2e-ledger reserve-binding python|kotlin".to_string()),
     })
 }
 
@@ -162,16 +161,19 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(reserve_amount(&a(&[])), None);
         assert_eq!(reserve_amount(&a(&["other"])), None);
+        assert_eq!(reserve_amount(&a(&["reserve", "200000"])), None);
         assert_eq!(
-            reserve_amount(&a(&["reserve", "200000"])),
+            reserve_amount(&a(&["reserve-binding", "python"])),
+            Some(Ok(400_000))
+        );
+        assert_eq!(
+            reserve_amount(&a(&["reserve-binding", "kotlin"])),
             Some(Ok(200_000))
         );
         for bad in [
-            &["reserve"][..],
-            &["reserve", "0"],
-            &["reserve", "-1"],
-            &["reserve", "x"],
-            &["reserve", "1", "2"],
+            &["reserve-binding"][..],
+            &["reserve-binding", "x"],
+            &["reserve-binding", "python", "kotlin"],
         ] {
             assert!(matches!(reserve_amount(&a(bad)), Some(Err(_))), "{bad:?}");
         }
