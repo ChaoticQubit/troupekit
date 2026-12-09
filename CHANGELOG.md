@@ -3,6 +3,20 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.4.4](https://github.com/ChaoticQubit/troupekit/compare/v0.4.3...v0.4.4) - 2026-12-09
+
+### Changed
+
+- Encode a declarative path segment without percent-encoding
+- Replace futures-util with an own join_all and BoxFuture
+
+### Fixed
+
+- Charge Anthropic cache writes at the write rate
+- Price huge Anthropic cache writes without wrapping below the count
+- Write the trace spans of streamed agent and graph runs
+- Open the root span of a streamed run before its setup
+- Restore versioned dev-dependencies and publish them in phases
 ## [0.4.3](https://github.com/ChaoticQubit/troupekit/compare/v0.4.2...v0.4.3) - 2026-12-02
 
 ### Changed
