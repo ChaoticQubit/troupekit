@@ -2,7 +2,8 @@ use crate::error::HostError;
 use crate::queue::{JobQueue, JobState, Lease};
 use futures_util::future::join_all;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::Limits;
@@ -15,6 +16,38 @@ use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
+
+type Stepping = Arc<Mutex<BTreeSet<RunId>>>;
+
+/// The right to step one run through one runner and its clones. It is
+/// taken before a step task spawns and dropped when the task ends, also on
+/// a panic, so a dropped `process` future never leaves two tasks making
+/// the same paid calls. Other runners and processes are covered by the
+/// lease.
+struct StepClaim {
+    held: Stepping,
+    run_id: RunId,
+}
+
+impl StepClaim {
+    fn try_take(held: &Stepping, run_id: RunId) -> Option<StepClaim> {
+        let fresh = held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(run_id);
+        fresh.then(|| StepClaim {
+            held: held.clone(),
+            run_id,
+        })
+    }
+}
+
+impl Drop for StepClaim {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(held.remove(&self.run_id), "a step claim is held once");
+    }
+}
 
 /// The longest wait before a done, failed or waiting run that still owes
 /// a cost is picked up again to record it, in milliseconds.
@@ -127,6 +160,7 @@ pub struct Runner {
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
     trace_content: bool,
+    stepping: Stepping,
 }
 
 impl Runner {
@@ -146,6 +180,7 @@ impl Runner {
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
             trace_content: false,
+            stepping: Stepping::default(),
         }
     }
 
@@ -236,18 +271,29 @@ impl Runner {
     /// Runs the step on its own task, inside the caller's trace scope:
     /// dropping this future no longer cancels it, so the in-flight call's
     /// spend is still saved and recorded and the lease stays renewed until
-    /// the step ends. A panic in the step panics here.
+    /// the step ends. While that task runs, another `process` on the same
+    /// run through this runner or a clone steps
+    /// nothing and returns `Lost`; `tick` counts it as lost and the job
+    /// stays with the running step. A panic in the step panics here.
     ///
     /// # Errors
     ///
     /// Returns [`HostError::Store`] when the step task is cancelled by a
-    /// runtime shutdown, and otherwise the errors named above.
+    /// runtime shutdown; that error reschedules nothing, so the job is
+    /// claimed again once its lease expires. Otherwise the errors named
+    /// above.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
+        let Some(claim) = StepClaim::try_take(&self.stepping, lease.run_id) else {
+            return Ok(Processed::Lost);
+        };
         let runner = self.clone();
         let lease = lease.clone();
         let scope = troupekit_trace::current();
-        let task = async move { runner.process_traced(&lease).await };
+        let task = async move {
+            let _claim = claim;
+            runner.process_traced(&lease).await
+        };
         let handle = match scope {
             Some(scope) => tokio::spawn(scope.in_scope(task)),
             None => tokio::spawn(task),
@@ -682,5 +728,30 @@ impl Runner {
             Some(JobState::Pending { due_ms }) => self.queue.reschedule(lease, due_ms).await,
             Some(JobState::Leased { .. }) => self.queue.reschedule(lease, self.now()).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_is_exclusive_and_released_on_drop_and_on_panic() {
+        let held = Stepping::default();
+        let id = RunId::new();
+        let claim = StepClaim::try_take(&held, id).expect("free");
+        assert!(StepClaim::try_take(&held, id).is_none());
+        assert!(StepClaim::try_take(&held, RunId::new()).is_some());
+        drop(claim);
+        let again = StepClaim::try_take(&held, id).expect("released on drop");
+        let panicked = std::panic::catch_unwind(move || {
+            let _held = again;
+            panic!("step panics");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            StepClaim::try_take(&held, id).is_some(),
+            "released on panic"
+        );
     }
 }

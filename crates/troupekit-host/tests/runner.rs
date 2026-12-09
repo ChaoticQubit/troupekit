@@ -887,3 +887,43 @@ async fn a_detached_step_outliving_its_caller_is_not_leased_again() {
     .expect("the step finished");
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 }
+
+/// A caller that times out `process`, then calls it again with the same
+/// lease or a clone while the first step's paid call still runs, starts no
+/// second call: both get `Lost`, one call is paid and the ledger holds it
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_process_on_a_lease_whose_step_still_runs_makes_no_second_call() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_host::Processed;
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let first = tokio::time::timeout(Duration::from_millis(50), runner.process(&lease)).await;
+    assert!(first.is_err(), "the gated step is still running");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    let again = tokio::time::timeout(Duration::from_secs(5), runner.process(&lease))
+        .await
+        .expect("a second process on a running run returns at once");
+    assert_eq!(again.unwrap(), Processed::Lost);
+    let cloned = lease.clone();
+    let third = tokio::time::timeout(Duration::from_secs(5), runner.clone().process(&cloned))
+        .await
+        .expect("a clone's process on a running run returns at once");
+    assert_eq!(third.unwrap(), Processed::Lost);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(s.saved(id).await.usage().cost_usd_micros, COST);
+}
