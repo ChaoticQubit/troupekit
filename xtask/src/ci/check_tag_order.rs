@@ -216,4 +216,46 @@ mod tests {
         assert!(main_at < fetch_at, "fetch runs after the main check");
         assert!(fetch_at < check_at, "check runs after the fetch");
     }
+
+    #[test]
+    fn release_workflow_requires_signed_tag_unconditionally() {
+        let yml = include_str!("../../../.github/workflows/release.yml");
+        let anc_at = yml
+            .find("earlier version tags are ancestors")
+            .expect("ancestor step");
+        let step_at = yml.find("- name: signed tag").expect("signed tag step");
+        assert!(anc_at < step_at, "signed tag runs after the ancestor step");
+        let step = yml[step_at..]
+            .split("\n      - ")
+            .nth(0)
+            .expect("step body");
+        assert!(!step.contains("if:"), "{step}");
+        assert!(
+            step.contains(
+                "git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag \"$TAG\""
+            ),
+            "{step}"
+        );
+    }
+
+    #[test]
+    fn allowed_signers_lists_ssh_ed25519_keys() {
+        let signers = include_str!("../../../.github/allowed_signers");
+        let lines: Vec<&str> = signers.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let f: Vec<&str> = line.split(' ').collect();
+            assert_eq!(f.len(), 4, "{line}");
+            assert!(!f[0].is_empty(), "{line}");
+            assert_eq!(f[1], "namespaces=\"git\"", "{line}");
+            assert_eq!(f[2], "ssh-ed25519", "{line}");
+            assert!(
+                !f[3].is_empty()
+                    && f[3]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='),
+                "{line}"
+            );
+        }
+    }
 }
