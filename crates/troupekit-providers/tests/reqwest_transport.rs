@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
+use troupekit_core::http::HttpErrorKind;
 use troupekit_providers::reqwest_transport::ReqwestTransport;
 use troupekit_providers::transport::{HttpRequest, Method, Transport, read_body};
 
@@ -106,6 +107,22 @@ async fn a_refused_connection_is_a_network_error() {
         .err()
         .unwrap();
     assert_eq!(ProviderError::from(err).kind, ProviderErrorKind::Network);
+}
+
+#[tokio::test]
+async fn reqwest_maps_a_refused_connect_to_connect() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let t = ReqwestTransport::new().unwrap();
+    let err = t
+        .send(post(&format!("http://127.0.0.1:{port}/x")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Connect);
 }
 
 #[tokio::test]

@@ -631,16 +631,19 @@ fn declared(error: &ProviderError) -> bool {
 
 impl HttpModel {
     /// The failed call of a request whose transport `send` failed with
-    /// `error`: zero usage when it never left or the head that came back is
-    /// no model reply (Invalid, Blocked, Rejected), else `cut_off(req, 0)`,
-    /// the bound. A refused connection is billed too: Network and Timeout
-    /// cannot tell it from a request that left and then got no head.
+    /// `error`: zero usage when it never left (Invalid, Blocked, Connect) or
+    /// the head that came back is no model reply (Rejected), else
+    /// `cut_off(req, 0)`, the bound. Network and Timeout cannot tell a
+    /// request that left from one that did not, and an unknown kind is billed
+    /// the bound, never zero.
     fn unsent(&self, req: &CompletionRequest, error: HttpError) -> FailedCall {
         let usage = match error.kind {
-            HttpErrorKind::Invalid | HttpErrorKind::Blocked | HttpErrorKind::Rejected => {
-                Usage::default()
-            }
+            HttpErrorKind::Invalid
+            | HttpErrorKind::Blocked
+            | HttpErrorKind::Rejected
+            | HttpErrorKind::Connect => Usage::default(),
             HttpErrorKind::Network | HttpErrorKind::Timeout => self.cut_off(req, Usage::default()),
+            _ => self.cut_off(req, Usage::default()),
         };
         FailedCall {
             error: error.into(),

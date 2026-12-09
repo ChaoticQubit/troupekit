@@ -603,6 +603,17 @@ async fn a_request_that_never_left_bills_nothing() {
     }
 }
 
+/// A connection that was refused never carried a byte, so it bills nothing
+/// on either path.
+#[tokio::test]
+async fn a_refused_connection_bills_nothing_on_either_path() {
+    let req = CompletionRequest::user("hi", 10);
+    assert_eq!(
+        billed_send_failure(HttpErrorKind::Connect, &req).await,
+        (Usage::default(), Usage::default())
+    );
+}
+
 #[tokio::test]
 async fn a_transport_error_on_an_accepted_stream_bills_the_cut_off_bound() {
     let started = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";

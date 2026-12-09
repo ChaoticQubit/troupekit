@@ -101,7 +101,9 @@ impl Body for ReqwestBody {
 }
 
 fn map_error(err: reqwest::Error) -> HttpError {
-    let kind = if err.is_timeout() {
+    let kind = if err.is_connect() {
+        HttpErrorKind::Connect
+    } else if err.is_timeout() {
         HttpErrorKind::Timeout
     } else {
         HttpErrorKind::Network
