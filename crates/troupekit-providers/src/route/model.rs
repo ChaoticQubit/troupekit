@@ -325,9 +325,11 @@ impl RoutedModelBuilder {
 /// the reply's own usage, priced at its target; `complete_billed` and the
 /// ledger keep the sum with every failed try and target before it, and
 /// `complete_split` returns both. With `[fallback] on_error`,
-/// `extra_calls` counts a call to every reachable target that is priced or
-/// prices its own replies, each with its own extra calls, so a run reserves
-/// every target a failure can move the call to.
+/// `extra_calls` counts a call to every reachable target, each with its own
+/// extra calls, when any reachable target is priced, prices its own replies
+/// or can fail with billable usage, so a run reserves every target a
+/// failure can move the call to, free local ones included: their reply's
+/// usage joins the spend of the failed tries before it.
 ///
 /// # Examples
 ///
@@ -1241,11 +1243,13 @@ impl Model for RoutedModel {
         if !self.shared.policy.fallback().on_error() {
             return most;
         }
+        let bills = |b: &Bound| {
+            b.price != Price::FREE || b.model.prices_replies() || b.model.failures_carry_usage()
+        };
+        let reaches_billing = self.reachable().any(bills);
         let calls = self
             .reachable()
-            .filter(|b| {
-                b.price != Price::FREE || b.model.prices_replies() || b.model.failures_carry_usage()
-            })
+            .filter(|b| reaches_billing || bills(b))
             .fold(0u32, |sum, b| {
                 sum.saturating_add(extra(b).saturating_add(1))
             });
