@@ -9,7 +9,7 @@ use troupekit_agent::EventSink;
 use troupekit_core::event::{Event, EventBody, PauseReason};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, GraphOutcome, GraphStatus};
-use troupekit_host::{EventLog, HostError, JobState, TickOptions, WorkOptions};
+use troupekit_host::{EventLog, HostError, JobQueue, JobState, TickOptions, WorkOptions};
 
 #[tokio::test]
 async fn tick_runs_a_workflow_to_done() {
@@ -268,6 +268,31 @@ async fn runner_process_emits_job_span() {
         .filter(|r| r["t"] == "end" && job_ids.contains(&&r["span"]))
         .collect();
     assert!(ends.iter().all(|r| r["fields"]["outcome"] == "stepped"));
+}
+
+#[tokio::test]
+async fn failed_job_span_records_the_error_kind_with_content_off() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    s.queue.enqueue(RunId::new(), 0).await.unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let report = tracer
+        .in_scope(s.runner().tick(TickOptions::default()))
+        .await
+        .unwrap();
+    drop(tracer);
+    assert_eq!(report.errors.len(), 1);
+    let lines = sink.lines();
+    let end = lines
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["t"] == "end" && r["ok"] == false)
+        .expect("failed job end record");
+    assert_eq!(end["fields"]["error_kind"], "no_checkpoint", "{end}");
 }
 
 #[tokio::test]

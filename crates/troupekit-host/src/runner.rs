@@ -220,6 +220,7 @@ impl Runner {
             Ok(Processed::Lost) => span.record("outcome", "lost"),
             Err(e) => {
                 span.fail("job failed");
+                span.record("error_kind", e.kind());
                 span.record("error", troupekit_trace::content(e.to_string()));
             }
         }
