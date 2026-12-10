@@ -444,14 +444,22 @@ fn usage(u: &Value) -> Delta {
         };
     };
     let write = u64_at(u, "/input_tokens_details/cache_write_tokens");
-    let long_write = u64_at(
-        u,
-        "/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
-    );
-    let short_write = u64_at(
-        u,
-        "/input_tokens_details/cache_write_tokens_details/ttl_30m_tokens",
-    );
+    let breakdown = u
+        .pointer("/input_tokens_details/cache_write_tokens_details")
+        .and_then(Value::as_object);
+    let mut short_write = None::<u64>;
+    let mut long_write = None::<u64>;
+    for (key, value) in breakdown.into_iter().flatten() {
+        let Some(tokens) = value.as_u64() else {
+            continue;
+        };
+        let slot = if key == "ttl_30m_tokens" {
+            &mut short_write
+        } else {
+            &mut long_write
+        };
+        *slot = Some(slot.unwrap_or(0).saturating_add(tokens));
+    }
     let write = if long_write.is_some() || short_write.is_some() {
         Some(
             write.unwrap_or(0).max(
