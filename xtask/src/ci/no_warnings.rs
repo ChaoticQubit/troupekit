@@ -171,4 +171,21 @@ mod tests {
         assert!(fmt.is_some(), "the clippy job does not check formatting");
         assert!(fmt < clippy, "formatting is checked after clippy");
     }
+
+    #[test]
+    fn the_test_job_skips_a_release_head_only_into_main() {
+        let text = std::fs::read_to_string(crate::ci::repo_root().join(".github/workflows/ci.yml"))
+            .unwrap();
+        let mut lines = text.lines().skip_while(|l| *l != "  test:");
+        assert_eq!(lines.next(), Some("  test:"), "no test job");
+        let cond = lines
+            .find(|l| l.starts_with("    if:"))
+            .expect("the test job has no condition");
+        assert!(
+            cond.contains(
+                "!(startsWith(github.head_ref, 'release/') && github.base_ref == 'main')"
+            ),
+            "the test job skips a release head into a release branch: {cond}"
+        );
+    }
 }
