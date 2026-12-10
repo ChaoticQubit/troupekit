@@ -249,7 +249,13 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         return Ok(failed);
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
-    let ledger = ledger_target();
+    let ledger = match ledger_target() {
+        Ok(ledger) => ledger,
+        Err(why) => {
+            eprintln!("FAIL {why}");
+            return Ok(1);
+        }
+    };
     let mut spent = 0u64;
     let mut committed = 0u64;
     for &(krate, name, features, need, rest, bound) in TABLE {
@@ -302,19 +308,20 @@ pub fn main(args: &[String]) -> Result<u8, String> {
 }
 
 /// The e2e ledger to read and write. Output: its path and `E2E_RUN_KEY`, or
-/// None when either `E2E_SPEND_DB` or `E2E_RUN_KEY` is unset.
-fn ledger_target() -> Option<Ledger> {
+/// None when either `E2E_SPEND_DB` or `E2E_RUN_KEY` is unset, or why a set
+/// `E2E_RUN_KEY` is refused (non-UTF-8 or empty).
+fn ledger_target() -> Result<Option<Ledger>, String> {
     let (Some(path), Some(key)) = (
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
     ) else {
         println!("no E2E_SPEND_DB and E2E_RUN_KEY: the e2e ledger starts at 0 and is not written");
-        return None;
+        return Ok(None);
     };
-    Some((
+    Ok(Some((
         std::path::PathBuf::from(path),
-        key.to_string_lossy().into_owned(),
-    ))
+        super::e2e_ledger::run_key(key)?,
+    )))
 }
 
 const NONE_RAN: &str = "no paid example ran, the e2e ledger was not written";
@@ -324,7 +331,9 @@ const NONE_RAN: &str = "no paid example ran, the e2e ledger was not written";
 /// that no paid example was reserved, or that the ledger is unreadable.
 fn ledger_total_line(ledger: Option<&Ledger>, spent: u64) -> String {
     match ledger {
-        Some((path, _)) if !path.exists() && spent == 0 => NONE_RAN.to_string(),
+        Some((path, _)) if matches!(path.try_exists(), Ok(false)) && spent == 0 => {
+            NONE_RAN.to_string()
+        }
         Some((path, key)) => match super::e2e_ledger::total(path, key) {
             Ok(total) => format!("e2e ledger total {total}"),
             Err(_) => "e2e ledger total unreadable".to_string(),
@@ -903,6 +912,17 @@ mod tests {
         let line = ledger_total_line(Some(&ledger), 0);
         assert!(line.contains("450000"), "{line}");
         assert!(!line.contains("total 0"), "{line}");
+    }
+
+    #[test]
+    fn an_unreadable_ledger_path_is_reported_unreadable_not_as_none_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        let blocked = (file.join("spend.db"), "run-1".to_string());
+        let line = ledger_total_line(Some(&blocked), 0);
+        assert!(line.contains("unreadable"), "{line}");
+        assert!(!line.contains("no paid example"), "{line}");
     }
 
     #[test]
