@@ -1881,10 +1881,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() and 0xFFFF) != 27225) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 56054) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 53417) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 25445) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 1703) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_run_id() and 0xFFFF) != 23067) {
@@ -8084,7 +8084,8 @@ public interface RunStreamInterface {
      * Waits for the next event of the run; `None` once the run is over.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
      * `dev.troupekit.next` (import it).
@@ -8100,7 +8101,8 @@ public interface RunStreamInterface {
      * Waits for the run to end and returns its result, once.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
      * `dev.troupekit.result` (import it).
@@ -8282,7 +8284,8 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
      * Waits for the next event of the run; `None` once the run is over.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
      * `dev.troupekit.next` (import it).
@@ -8317,7 +8320,8 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
      * Waits for the run to end and returns its result, once.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
      * `dev.troupekit.result` (import it).

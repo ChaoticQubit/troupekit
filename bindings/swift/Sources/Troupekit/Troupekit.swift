@@ -4492,7 +4492,8 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
      * Waits for the next event of the run; `None` once the run is over.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
      * `dev.troupekit.next` (import it).
@@ -4508,7 +4509,8 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
      * Waits for the run to end and returns its result, once.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
      * `dev.troupekit.result` (import it).
@@ -4626,7 +4628,8 @@ open func droppedDeltas() -> UInt64  {
      * Waits for the next event of the run; `None` once the run is over.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
      * `dev.troupekit.next` (import it).
@@ -4656,7 +4659,8 @@ open func nextIgnoringCancel()async throws  -> Event?  {
      * Waits for the run to end and returns its result, once.
      *
      * This raw export ignores task and coroutine cancellation: a cancelled
-     * caller stops waiting but the run keeps going and keeps billing. It is
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends only when the stream is dropped or `cancel()` is called. It is
      * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
      * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
      * `dev.troupekit.result` (import it).
@@ -8085,10 +8089,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() != 27225) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 56054) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 53417) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 25445) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 1703) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_runstream_run_id() != 23067) {
