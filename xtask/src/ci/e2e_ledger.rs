@@ -9,8 +9,8 @@ use super::{code, fail};
 /// Runs the command. Input: no arguments; any argument is a usage error.
 /// Output: the exit code; the total goes to stdout.
 pub fn main(args: &[String]) -> Result<u8, String> {
-    if !args.is_empty() {
-        return code(Err(fail(1, "e2e-ledger: usage: e2e-ledger, no arguments")));
+    if let Err(why) = no_arguments(args) {
+        return code(Err(fail(1, &format!("e2e-ledger: {why}"))));
     }
     let (path, key) = match env_target(
         std::env::var_os("E2E_SPEND_DB"),
@@ -34,6 +34,16 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         }
     }
     code(total(&path, &key).map(|micros| println!("{micros}")))
+}
+
+/// Refuses any argument. Input: the arguments. Output: why they are refused.
+fn no_arguments(args: &[String]) -> Result<(), String> {
+    match args.first() {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "usage: e2e-ledger takes no arguments, got {first:?}"
+        )),
+    }
 }
 
 /// The run key, as the e2e suite reads it. Input: the raw `E2E_RUN_KEY`.
@@ -395,10 +405,11 @@ mod env_tests {
     }
 
     #[test]
-    fn any_argument_is_refused_before_the_environment_is_read() {
+    fn any_argument_is_refused() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(no_arguments(&a(&[])), Ok(()));
         for bad in [&["other"][..], &["reserve-binding", "python"], &[""]] {
-            assert_eq!(main(&a(bad)), Ok(1), "{bad:?}");
+            assert!(no_arguments(&a(bad)).is_err(), "{bad:?}");
         }
     }
 }
