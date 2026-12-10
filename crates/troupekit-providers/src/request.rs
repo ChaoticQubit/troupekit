@@ -211,6 +211,17 @@ impl CompletionRequest {
     /// dropped, and a blank tool result reads `(no output)` so it still
     /// answers its call. Returns `BadRequest` when no message is left.
     pub fn sendable(&self, keep_hosted: bool) -> Result<CompletionRequest, ProviderError> {
+        self.sendable_with(keep_hosted, false)
+    }
+
+    /// Like [`sendable`](CompletionRequest::sendable), and with
+    /// `keep_openai_reasoning` also keeps the reasoning blocks whose type is
+    /// `reasoning`, the OpenAI Responses items a reply is replayed with.
+    pub(crate) fn sendable_with(
+        &self,
+        keep_hosted: bool,
+        keep_openai_reasoning: bool,
+    ) -> Result<CompletionRequest, ProviderError> {
         let mut out = self.clone();
         out.messages = self
             .messages
@@ -222,13 +233,11 @@ impl CompletionRequest {
                     .filter(|p| !matches!(p, ContentPart::Text { text } if text.trim().is_empty()))
                     .filter(|p| keep_hosted || !matches!(p, ContentPart::Hosted { .. }))
                     .filter(|p| match p {
-                        ContentPart::Reasoning { block, .. } => {
-                            keep_hosted
-                                && matches!(
-                                    block["type"].as_str(),
-                                    Some("thinking") | Some("redacted_thinking")
-                                )
-                        }
+                        ContentPart::Reasoning { block, .. } => match block["type"].as_str() {
+                            Some("thinking" | "redacted_thinking") => keep_hosted,
+                            Some("reasoning") => keep_openai_reasoning,
+                            _ => false,
+                        },
                         _ => true,
                     })
                     .cloned()

@@ -262,6 +262,7 @@ impl Endpoint {
             (Protocol::OpenAi | Protocol::OpenAiCompatible, _) => {
                 format!("{base}/chat/completions")
             }
+            (Protocol::OpenAiResponses, _) => format!("{base}/responses"),
             (Protocol::Gemini, false) => format!("{base}/models/{model}:generateContent"),
             (Protocol::Gemini, true) => {
                 format!("{base}/models/{model}:streamGenerateContent?alt=sse")
