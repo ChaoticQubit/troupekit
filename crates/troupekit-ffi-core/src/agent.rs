@@ -703,11 +703,17 @@ fn spend_ledger(
     use troupekit_agent::{Limits, PeriodLimit};
     let runtime = crate::runtime::handle()?;
     let target = path.to_owned();
-    let opened = std::thread::spawn(move || {
-        runtime.block_on(troupekit_store_sqlite::SqliteStore::open(target))
-    })
-    .join()
-    .map_err(|_| FfiError::new(ErrorCode::Panic, "spend_ledger open panicked"))?;
+    let opened = std::thread::Builder::new()
+        .name("troupekit-spend-ledger-open".to_owned())
+        .spawn(move || runtime.block_on(troupekit_store_sqlite::SqliteStore::open(target)))
+        .map_err(|e| {
+            FfiError::new(
+                ErrorCode::Internal,
+                format!("spend_ledger open thread not started: {e}"),
+            )
+        })?
+        .join()
+        .map_err(|_| FfiError::new(ErrorCode::Panic, "spend_ledger open panicked"))?;
     let store =
         opened.map_err(|e| FfiError::new(ErrorCode::Store, format!("spend_ledger {path}: {e}")))?;
     let limits = Limits {

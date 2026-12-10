@@ -60,27 +60,40 @@ def stub():
     server.shutdown()
 
 
-def test_two_agents_share_one_period_cap(stub, tmp_path):
-    """Two agents on one ledger file and key stop at the period cap.
+def drain(agents):
+    """Runs agents in turn until a run pauses.
 
-    Input: two built agents over one SQLite file and one key. Output: passes
-    when later runs pause on the budget and the recorded total is within the
-    cap.
+    Input: the agents to alternate. Output: (recorded micros, the pause error).
+    """
+    recorded = 0
+    for turn in range(RUNS_MAX):
+        try:
+            recorded += agents[turn % len(agents)].run_outcome("hi").usage.cost_usd_micros
+        except troupekit.TroupekitError as error:
+            return recorded, error
+    raise AssertionError("the period cap never refused a run")
+
+
+def test_two_agents_share_one_period_cap(stub, tmp_path):
+    """Two agents on one ledger file and key share one period total.
+
+    Input: a solo agent on one key, then two agents and a third on another key
+    of the same SQLite file. Output: passes when the pair records no more than
+    the solo agent, and the third agent pauses on its first run.
     """
     _, base_url = stub
     db = tmp_path / "spend.db"
-    agents = [capped(base_url, db, "period-1"), capped(base_url, db, "period-1")]
-    recorded = 0
-    paused = None
-    for turn in range(RUNS_MAX):
-        try:
-            recorded += agents[turn % 2].run_outcome("hi").usage.cost_usd_micros
-        except troupekit.TroupekitError as error:
-            paused = error
-            break
-    assert paused is not None, "the period cap never refused a run"
+    solo, solo_pause = drain([capped(base_url, db, "solo")])
+    assert solo_pause.code == PAUSED
+    assert 0 < solo <= CAP_MICROS
+    recorded, paused = drain([capped(base_url, db, "period-1"), capped(base_url, db, "period-1")])
     assert paused.code == PAUSED
-    assert 0 < recorded <= CAP_MICROS
+    assert 0 < recorded <= solo
+    third = capped(base_url, db, "period-1")
+    with pytest.raises(troupekit.TroupekitError) as again:
+        third.run_outcome("hi")
+    assert again.value.code == PAUSED
+
 
 
 def test_zero_cap_is_refused_at_build(stub, tmp_path):
