@@ -17,9 +17,9 @@ name = "troupekit"
 path = "src/main.rs"
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.4" }
-troupekit = { path = "../troupekit", version = "0.4.4", features = ["knowledge"] }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.4", features = ["embeddings", "reqwest"] }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.6" }
+troupekit = { path = "../troupekit", version = "0.4.6", features = ["knowledge"] }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.6", features = ["embeddings", "reqwest"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
