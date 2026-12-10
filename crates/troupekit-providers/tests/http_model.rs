@@ -491,6 +491,29 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     assert_eq!(unary.usage, Usage::default());
 }
 
+#[tokio::test]
+async fn a_chat_error_after_output_with_no_usage_is_billed_the_bound() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n",
+        "data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n",
+    );
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(body, 16)]);
+    let req = CompletionRequest::user("hi", 10);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::RateLimited);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
+            ..Default::default()
+        }
+    );
+}
+
 /// A transport whose accepted stream sends `first` and then fails its
 /// next chunk with `kind`, as the bindings' host sink does at its reply
 /// cap.
