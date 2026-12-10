@@ -340,23 +340,40 @@ mod tests {
         assert!(!clean.contains("pas"), "a secret across the cut was kept");
     }
 
+    fn edge_clean(start: usize, out_before: usize, secret: &str) -> String {
+        let long = "k".repeat(200);
+        let per = long.len() - REDACTED.len();
+        let saved = start - out_before;
+        let copies = (saved - 1) / per;
+        let short = "q".repeat(REDACTED.len() + saved - copies * per);
+        let prefix = format!("{short}-{}", format!("{long}-").repeat(copies));
+        let text = format!(
+            "{prefix}{}{secret}{}",
+            "x".repeat(start - prefix.len()),
+            "y".repeat(FIELD_BYTES_MAX)
+        );
+        clean_text(&text, &[short, long, secret.to_owned()])
+    }
+
     #[test]
-    fn a_secret_at_the_edge_of_the_trusted_window_leaves_no_fragment() {
-        let secret = "pass-word-1".to_owned();
-        let tail = "y".repeat(FIELD_BYTES_MAX);
-        for before in 0..=4 {
-            let start = FIELD_BYTES_MAX - before;
-            let text = format!("{}{secret}{tail}", "x".repeat(start));
-            assert!(text.len() > FIELD_BYTES_MAX + secret.len());
-            let clean = clean_text(&text, std::slice::from_ref(&secret));
-            assert!(!clean.contains("pas"), "fragment kept at -{before}");
-            assert!(!clean.contains("word"), "fragment kept at -{before}");
-            assert!(clean.contains("...[cut"), "not cut at -{before}");
+    fn a_secret_across_the_edge_of_the_trusted_window_leaves_no_fragment() {
+        let secret = "pass-word-1";
+        let longest = 200;
+        let window_end = 2 * (FIELD_BYTES_MAX + longest);
+        for inside in 1..=3 {
+            let clean = edge_clean(window_end - inside, FIELD_BYTES_MAX - inside, secret);
+            assert!(
+                !clean.contains(&secret[..inside]),
+                "fragment kept {inside} bytes inside the window end"
+            );
+            assert!(clean.contains("...[cut"), "not cut at -{inside}");
         }
-        let shrunk = format!("{}-", "k".repeat(200)).repeat(300);
-        let text = format!("{shrunk}{}{secret}{tail}", "x".repeat(FIELD_BYTES_MAX - 2));
-        let clean = clean_text(&text, &["k".repeat(200), secret]);
-        assert!(!clean.contains("kk") && !clean.contains("pas"));
+        let trust = window_end - longest;
+        for before in 1..=3 {
+            let clean = edge_clean(trust - before, FIELD_BYTES_MAX - 3, secret);
+            assert!(!clean.contains("pas"), "fragment kept at trust -{before}");
+            assert!(!clean.contains("word"), "fragment kept at trust -{before}");
+        }
     }
 
     #[test]
