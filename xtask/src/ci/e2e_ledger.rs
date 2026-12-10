@@ -311,6 +311,47 @@ mod tests {
     }
 
     #[test]
+    fn total_reads_spend_and_holds_in_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "journal_mode", "wal").unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute_batch(
+            "insert into usage_total values ('run-1', 0, 0, 1000);
+             insert into usage_hold (id, amount, expires_at_ms) values (1, 100, 9223372036854775807);
+             insert into usage_hold_key values (1, 'run-1');",
+        )
+        .unwrap();
+        drop(db);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut db = rusqlite::Connection::open(&path).unwrap();
+                db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                db.pragma_update(None, "synchronous", "OFF").unwrap();
+                let mut to_hold = true;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tx = db.transaction().unwrap();
+                    let (cost, hold) = if to_hold { (900, 200) } else { (1000, 100) };
+                    tx.execute("update usage_total set cost_usd_micros = ?1", [cost])
+                        .unwrap();
+                    tx.execute("update usage_hold set amount = ?1", [hold])
+                        .unwrap();
+                    tx.commit().unwrap();
+                    to_hold = !to_hold;
+                }
+            })
+        };
+        for _ in 0..500 {
+            assert_eq!(total(&path, "run-1"), Ok(1_100));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    #[test]
     fn errors_carry_one_prefix_and_one_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
