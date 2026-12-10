@@ -212,13 +212,37 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
     }
 }
 
-/// Reports whether a whole reply `body` of `protocol` carries output
-/// content, so a declared error with no usage cannot be read as free.
-pub(crate) fn body_has_output(protocol: Protocol, body: &Value) -> bool {
-    match protocol {
+/// Reports whether a whole reply `body` of `protocol` may have been billed
+/// though it reports no readable usage: it carries output content, or its
+/// usage object is present but yields no count (partial or malformed). A
+/// declared error with no usage and neither of these is free; any other is
+/// billed the bound.
+pub(crate) fn body_may_be_billed(protocol: Protocol, body: &Value) -> bool {
+    let key = match protocol {
+        Protocol::Gemini => "usageMetadata",
+        _ => "usage",
+    };
+    let present = body.get(key).is_some_and(|u| !u.is_null());
+    let unreadable = present && !has_counts(&body_usage(protocol, body));
+    let output = match protocol {
         Protocol::OpenAiResponses => openai_responses::body_has_output(body),
         _ => false,
-    }
+    };
+    output || unreadable
+}
+
+/// Reports whether a usage `delta` carries at least one count.
+pub(crate) fn has_counts(delta: &Delta) -> bool {
+    !matches!(
+        delta,
+        Delta::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+        }
+    )
 }
 
 /// The streaming decoder for one reply, chosen by protocol.
@@ -283,12 +307,12 @@ impl Decoder {
         }
     }
 
-    /// Reports whether the stream has begun output that a fold holds no
-    /// part for yet, such as reasoning whose item is complete only at its
-    /// end.
-    pub(crate) fn output_started(&self) -> bool {
+    /// Reports whether the stream may be billed though a fold holds no
+    /// part for it: output begun, such as reasoning whose item is complete
+    /// only at its end, or error usage that was present but unreadable.
+    pub(crate) fn may_be_billed(&self) -> bool {
         match self {
-            Decoder::OpenAiResponses(d) => d.reasoning_started(),
+            Decoder::OpenAiResponses(d) => d.may_be_billed(),
             _ => false,
         }
     }

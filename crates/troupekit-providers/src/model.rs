@@ -530,8 +530,8 @@ impl HttpModel {
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
             let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
-            let unbilled =
-                usage == Usage::default() && wire::body_has_output(self.endpoint.protocol, &value);
+            let unbilled = usage == Usage::default()
+                && wire::body_may_be_billed(self.endpoint.protocol, &value);
             if declared(&error) && !unbilled {
                 FailedCall { error, usage }
             } else {
@@ -603,7 +603,7 @@ impl HttpModel {
                 fold.usage()
             }
             Err(StreamError { declared: true, .. })
-                if !fold.has_content() && !decoder.output_started() =>
+                if !fold.has_content() && !decoder.may_be_billed() =>
             {
                 fold.usage()
             }

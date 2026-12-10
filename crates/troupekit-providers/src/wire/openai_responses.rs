@@ -259,6 +259,7 @@ pub struct StreamDecoder {
     args_seen: BTreeSet<u32>,
     text_seen: BTreeSet<u32>,
     error_usage: Option<Delta>,
+    error_usage_unreadable: bool,
     reasoning_started: bool,
 }
 
@@ -340,7 +341,10 @@ impl StreamDecoder {
                 });
             }
             "response.failed" => {
-                self.error_usage = Some(usage(&data["response"]["usage"]));
+                let reported = usage(&data["response"]["usage"]);
+                self.error_usage_unreadable =
+                    !data["response"]["usage"].is_null() && !super::has_counts(&reported);
+                self.error_usage = Some(reported);
                 return Err(provider_error(&data["response"]["error"]));
             }
             "error" => return Err(provider_error(data)),
@@ -353,10 +357,12 @@ impl StreamDecoder {
         Ok(out)
     }
 
-    /// Reports whether a reasoning item or reasoning delta has arrived,
-    /// output a provider bills even before the item is complete.
-    pub(crate) fn reasoning_started(&self) -> bool {
-        self.reasoning_started
+    /// Reports whether the stream may be billed though no fold part shows
+    /// it: a reasoning item or delta has arrived, output a provider bills
+    /// even before the item is complete, or a `response.failed` carried a
+    /// usage object that is present but partial or malformed.
+    pub(crate) fn may_be_billed(&self) -> bool {
+        self.reasoning_started || self.error_usage_unreadable
     }
 
     /// Takes the usage a `response.failed` event reported, once. The event
