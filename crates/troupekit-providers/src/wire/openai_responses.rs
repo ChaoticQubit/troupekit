@@ -378,7 +378,8 @@ impl StreamDecoder {
 
 /// The few events that carry no generated tokens: the response lifecycle
 /// (created, queued, in progress, completed, incomplete, failed, error), a
-/// message item start and an empty content part start. Any other event,
+/// message item start and an empty content part start. A lifecycle event that
+/// carries output items in its `response` is not tokenless. Any other event,
 /// known or not, may carry output.
 fn tokenless(data: &Value, kind: &str) -> bool {
     match kind {
@@ -388,7 +389,7 @@ fn tokenless(data: &Value, kind: &str) -> bool {
         | "response.completed"
         | "response.incomplete"
         | "response.failed"
-        | "error" => true,
+        | "error" => !body_has_output(&data["response"]),
         "response.output_item.added" => {
             str_at(&data["item"], "/type") == Some("message")
                 && data["item"].get("content").is_none_or(super::blank)
