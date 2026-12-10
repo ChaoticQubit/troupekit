@@ -108,6 +108,9 @@ impl ReasoningEffort {
 
 /// Per-vendor differences inside one protocol, read from the catalog.
 ///
+/// `developer_role` sends system text on the Responses API as a `developer`
+/// message; false sends a `system` one, for servers that only know that role.
+///
 /// `store` asks OpenAI to keep the response server-side; it applies to the
 /// Responses API only and defaults to false.
 ///
@@ -123,6 +126,7 @@ pub struct Quirks {
     pub prompt_cache_key: bool,
     pub store: bool,
     pub tools_reasoning_effort: Option<ReasoningEffort>,
+    pub developer_role: bool,
 }
 
 impl Default for Quirks {
@@ -135,6 +139,7 @@ impl Default for Quirks {
             prompt_cache_key: false,
             store: false,
             tools_reasoning_effort: None,
+            developer_role: true,
         }
     }
 }

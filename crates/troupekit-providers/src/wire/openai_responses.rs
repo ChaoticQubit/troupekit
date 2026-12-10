@@ -11,7 +11,8 @@ use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 /// Encodes `req` as an OpenAI Responses API body for `model`, shaped by
 /// the vendor `quirks`.
 ///
-/// System text leads `input` as one `developer` message. Reasoning blocks
+/// System text leads `input` as one `developer` message, or a `system` one
+/// when [`Quirks::developer_role`] is false. Reasoning blocks
 /// of type `reasoning` are replayed unchanged, blocks of other vendors are
 /// skipped, and the body always sets `store` and asks for
 /// `reasoning.encrypted_content`, so a stateless replay keeps working.
@@ -31,7 +32,12 @@ pub fn encode(
 ) -> Result<Value, ProviderError> {
     let mut input = Vec::new();
     if let Some(system) = req.system_text() {
-        input.push(json!({"role": "developer", "content": system}));
+        let role = if quirks.developer_role {
+            "developer"
+        } else {
+            "system"
+        };
+        input.push(json!({"role": role, "content": system}));
     }
     for m in &req.messages {
         match m.role {

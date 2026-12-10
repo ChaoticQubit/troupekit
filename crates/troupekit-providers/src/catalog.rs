@@ -320,6 +320,7 @@ impl VendorSpec {
                 Protocol::OpenAi | Protocol::OpenAiCompatible
             )
         {
+            endpoint.quirks.developer_role = endpoint.protocol == Protocol::OpenAi;
             endpoint.protocol = Protocol::OpenAiResponses;
         }
         endpoint
