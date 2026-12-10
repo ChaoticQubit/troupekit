@@ -7,11 +7,34 @@ use std::path::{Path, PathBuf};
 
 const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
+const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
 const PYTHON_PIN: u64 = 0x63dd8f847463dfdf;
 const KOTLIN_PIN: u64 = 0x675ca3918216a045;
 
+const SWIFT_PIN: u64 = 0xc929374766213f66;
+
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
+
+const SWIFT_RESERVE_STEP: &str = r####"      - name: swift binding rows reserve
+        id: swift_reserve
+        if: always()
+        run: |
+          target/debug/xtask e2e-ledger reserve-binding swift && echo "run_key=$E2E_RUN_KEY" >> "$GITHUB_OUTPUT"
+"####;
+
+const SWIFT_FIRST_STEP: &str = r####"      - name: the swift spend was reserved in this run attempt
+        env:
+          RESERVED: ${{ needs.e2e.outputs.swift_reserved }}
+          EXPECTED: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          test -n "$RESERVED"
+          test "$RESERVED" = "$EXPECTED"
+"####;
+
+const E2E_OUTPUT: &str =
+    "    outputs:\n      swift_reserved: ${{ steps.swift_reserve.outputs.run_key }}\n";
 
 const HARNESS: &str = include_str!("../../../crates/troupekit-e2e/tests/e2e/harness.rs");
 
@@ -293,6 +316,62 @@ fn with_replaced(files: &Files, path: &str, from: &str, to: &str) -> Files {
         .collect()
 }
 
+fn swift_helper(files: &Files) -> Result<(), String> {
+    let text = file(files, "RealSupport.swift");
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("let swiftSpendCapMicros: UInt64 = "))
+        .ok_or("no swiftSpendCapMicros")?;
+    let cap: u64 = line
+        .rsplit('=')
+        .next()
+        .expect("a value")
+        .trim()
+        .replace('_', "")
+        .parse()
+        .map_err(|_| "swiftSpendCapMicros is not a number".to_string())?;
+    let bound = super::e2e_ledger::SWIFT_BOUND_USD_MICROS;
+    if cap != bound {
+        return Err(format!(
+            "swift caps its ledger at {cap} but the e2e job reserves {bound}"
+        ));
+    }
+    let body = &text[text.find("func capped(").ok_or("no `capped` helper")?..];
+    in_order(
+        body,
+        &[
+            "env[realKeyEnv]",
+            "try swiftRunIdentity(env)",
+            "guard env[\"E2E_SWIFT_RESERVED\"] == want else",
+            "throw SpendLedgerRefused(",
+            "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros)",
+        ],
+    )?;
+    let identity = &text[text
+        .find("func swiftRunIdentity(")
+        .ok_or("no run identity")?..];
+    in_order(
+        identity,
+        &[
+            "env[\"GITHUB_RUN_ID\"]",
+            "env[\"GITHUB_RUN_ATTEMPT\"]",
+            "throw SpendLedgerRefused(",
+            "return \"\\(run)-\\(attempt)\"",
+        ],
+    )?;
+    let all = text_of(files);
+    if all.matches("try needRealKey(").count() != 3 {
+        return Err("the swift rows are not the three paid tests the bound counts".to_string());
+    }
+    every_builder_is_wrapped(
+        "swift",
+        &all,
+        "AgentBuilder.fromToml(",
+        &["capped(AgentBuilder.fromToml("],
+        &["AgentBuilder(", "fromTomlFile("],
+    )
+}
+
 fn job_block<'a>(workflow: &'a str, name: &str, next: &str) -> &'a str {
     let start = workflow
         .find(&format!("\n  {name}:\n"))
@@ -303,8 +382,70 @@ fn job_block<'a>(workflow: &'a str, name: &str, next: &str) -> &'a str {
     &rest[..end]
 }
 
+fn steps_of(job: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = job
+        .match_indices("\n      - ")
+        .map(|(i, _)| i + 1)
+        .collect();
+    starts.push(job.len());
+    starts.windows(2).map(|w| &job[w[0]..w[1]]).collect()
+}
+
+fn step_name(step: &str) -> &str {
+    step.lines()
+        .next()
+        .and_then(|l| l.trim().strip_prefix("- name: "))
+        .unwrap_or("")
+}
+
 fn header(job: &str) -> &str {
     job.split("\n    steps:\n").next().expect("a job header")
+}
+
+fn swift_workflow(workflow: &str) -> Result<(), String> {
+    let e2e = job_block(workflow, "e2e", "swift");
+    let swift = job_block(workflow, "swift", "mobile");
+    let e2e_steps = steps_of(e2e);
+    let at = |name: &str| e2e_steps.iter().position(|s| step_name(s) == name);
+    let reserve = at("swift binding rows reserve").ok_or("the e2e job has no swift reserve")?;
+    if e2e_steps[reserve] != SWIFT_RESERVE_STEP {
+        return Err("the swift reserve step changed: it must run, chained, `reserve-binding swift && echo run_key`".into());
+    }
+    if e2e_steps
+        .iter()
+        .filter(|s| s.contains("reserve-binding"))
+        .count()
+        != 1
+    {
+        return Err("exactly one step reserves the swift spend".into());
+    }
+    let suite = at("e2e suite").ok_or("no e2e suite step")?;
+    let python = at("python binding rows").ok_or("no python step")?;
+    if !(suite < reserve && reserve < python) {
+        return Err("the swift reserve must follow the suite, which makes the ledger file, and precede the python and kotlin rows".into());
+    }
+    if !header(e2e).contains(E2E_OUTPUT) {
+        return Err("the e2e job must expose the swift reserve's run key".into());
+    }
+    let head = header(swift);
+    if !head.contains("\n    needs: e2e\n") {
+        return Err("the swift job must need exactly the e2e job".into());
+    }
+    let condition = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    for status in ["always()", "failure()", "cancelled()", "swift_reserved"] {
+        if condition.contains(status) {
+            return Err(format!("the swift job condition must not use {status}"));
+        }
+    }
+    let swift_steps = steps_of(swift);
+    if swift_steps.first().copied() != Some(SWIFT_FIRST_STEP) {
+        return Err("the swift job's first step must be the run-key check, unchanged".into());
+    }
+    let secrets_at = swift.find("secrets.").ok_or("the swift job uses the key")?;
+    if secrets_at < swift.find(SWIFT_FIRST_STEP).unwrap() + SWIFT_FIRST_STEP.len() {
+        return Err("a secret is used before the run-key check".into());
+    }
+    Ok(())
 }
 
 const RUN_KEY_LINE: &str = "      E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}\n";
@@ -546,6 +687,136 @@ fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
 fn the_ledger_cap_is_the_rust_harness_cap() {
     assert_eq!(harness_cap(), 5_000_000);
     assert_eq!(group(5_000_000, '_'), "5_000_000");
+}
+
+#[test]
+fn the_swift_tree_is_the_one_the_ledger_guard_was_written_for() {
+    tree_check("swift", &read_tree(SWIFT_DIR), SWIFT_PIN).unwrap();
+}
+
+#[test]
+fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
+    let tree = read_tree(SWIFT_DIR);
+    swift_helper(&tree).unwrap();
+    let model = "RealModelTests.swift";
+    for (what, path, from, to) in [
+        (
+            "a cap off the bound",
+            "RealSupport.swift",
+            "= 405_200",
+            "= 405_201",
+        ),
+        (
+            "no ledger call",
+            "RealSupport.swift",
+            "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros)",
+            "builder",
+        ),
+        (
+            "no reserve check",
+            "RealSupport.swift",
+            "guard env[\"E2E_SWIFT_RESERVED\"] == want else",
+            "guard true else",
+        ),
+        (
+            "a reserve check that only wants some value",
+            "RealSupport.swift",
+            "guard env[\"E2E_SWIFT_RESERVED\"] == want else",
+            "guard env[\"E2E_SWIFT_RESERVED\"] != nil else",
+        ),
+        (
+            "a run identity without the attempt",
+            "RealSupport.swift",
+            "return \"\\(run)-\\(attempt)\"",
+            "return run",
+        ),
+        (
+            "an unwrapped greeter",
+            model,
+            "capped(AgentBuilder.fromToml(text: greeterPersona)",
+            "(AgentBuilder.fromToml(text: greeterPersona)",
+        ),
+        (
+            "an unwrapped keeper",
+            "KillResumeRealTests.swift",
+            "capped(AgentBuilder.fromToml(text: keeperPersona)",
+            "(AgentBuilder.fromToml(text: keeperPersona)",
+        ),
+        (
+            "a fourth paid test",
+            model,
+            "func testSwiftAgentAnswersFromTheRealModel",
+            "func testSwiftAgentAnswersFromTheRealModel2",
+        ),
+    ] {
+        let edited = if what == "a fourth paid test" {
+            let mut t = tree.clone();
+            t.push(("Extra.swift".into(), b"try needRealKey(a, b, c)".to_vec()));
+            t
+        } else {
+            with_replaced(&tree, path, from, to)
+        };
+        assert!(swift_helper(&edited).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn the_workflow_reserves_the_swift_spend_and_gates_the_swift_job_as_pinned() {
+    swift_workflow(WORKFLOW).unwrap();
+    for (what, from, to) in [
+        (
+            "an unchained reserve",
+            "reserve-binding swift && echo",
+            "reserve-binding swift; echo",
+        ),
+        (
+            "a reserve of another binding",
+            "reserve-binding swift &&",
+            "reserve-binding python &&",
+        ),
+        (
+            "a reserve that never fails the job",
+            "target/debug/xtask e2e-ledger reserve-binding swift",
+            "target/debug/xtask e2e-ledger reserve-binding swift || true",
+        ),
+        (
+            "no key output",
+            "swift_reserved: ${{ steps.swift_reserve.outputs.run_key }}",
+            "swift_reserved: x",
+        ),
+        (
+            "a swift job without needs",
+            "    needs: e2e\n    if: >-\n      (github.event_name",
+            "    if: >-\n      (github.event_name",
+        ),
+        (
+            "a swift job that always runs",
+            "      (github.event_name != 'pull_request' ||\n       (startsWith(github.head_ref, 'release/') &&\n        !startsWith",
+            "      always() && (github.event_name != 'pull_request' ||\n       (startsWith(github.head_ref, 'release/') &&\n        !startsWith",
+        ),
+        (
+            "a weakened key check",
+            "test \"$RESERVED\" = \"$EXPECTED\"",
+            "test -n \"$RESERVED\"",
+        ),
+        (
+            "a key check that no longer needs this attempt",
+            "EXPECTED: ${{ github.run_id }}-${{ github.run_attempt }}",
+            "EXPECTED: ${{ github.run_id }}",
+        ),
+    ] {
+        assert!(WORKFLOW.contains(from), "{what}: `{from}`");
+        assert!(
+            swift_workflow(&WORKFLOW.replacen(from, to, 1)).is_err(),
+            "{what}"
+        );
+    }
+    let moved = WORKFLOW.replacen(
+        "      - name: swift binding rows reserve",
+        "      - name: renamed reserve",
+        1,
+    );
+    assert!(swift_workflow(&moved).is_err(), "a renamed reserve step");
 }
 
 #[test]

@@ -63,8 +63,7 @@ final class LockboxTool: HostTool, @unchecked Sendable {
 /// Builds the keeper agent on the SQLite file with `tool`.
 /// Input: the database path and the tool. Output: the built agent.
 func keeper(_ database: String, _ tool: LockboxTool) async throws -> AgentHandle {
-    try await AgentBuilder.fromToml(text: keeperPersona)
-        .apiKeyEnv(name: realKeyEnv)
+    try await capped(AgentBuilder.fromToml(text: keeperPersona).apiKeyEnv(name: realKeyEnv))
         .sqlite(path: database)
         .leaseMs(leaseMs: 1_000)
         .tool(tool: tool)
