@@ -248,7 +248,7 @@ fn assistant(m: &Message) -> Result<Value, ProviderError> {
     Ok(message)
 }
 
-fn arguments(raw: &Value) -> String {
+pub(crate) fn arguments(raw: &Value) -> String {
     match raw {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
