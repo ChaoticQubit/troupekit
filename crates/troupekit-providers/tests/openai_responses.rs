@@ -564,7 +564,8 @@ fn usage_json() -> Value {
         "output_tokens": 500,
         "output_tokens_details": {"reasoning_tokens": 300},
         "total_tokens": 12500,
-        "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000},
+        "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}},
     })
 }
 
@@ -667,6 +668,7 @@ fn sol_usage() -> Usage {
         output_tokens: 500,
         cache_read_tokens: 4000,
         cache_write_tokens: 7000,
+        cache_write_1h_tokens: 4000,
         ..Default::default()
     }
 }
@@ -866,10 +868,10 @@ fn completed_usage_costs_exactly_the_catalog_price_without_double_counting() {
         (2_000_000, Some(100_000), Some(2_500_000), 10_000_000)
     );
     let reply = streamed(&text_events(&["ok"], completed()));
-    assert_eq!(price.cost_usd_micros(&reply.usage), 24_900);
+    assert_eq!(price.cost_usd_micros(&reply.usage), 34_900);
     assert_eq!(
         price.cost_usd_micros(&unary(&text_reply("ok")).usage),
-        24_900
+        34_900
     );
 }
 
@@ -1349,8 +1351,8 @@ fn every_cache_write_breakdown_bills_at_least_the_documented_rate() {
         u64,
         u64,
     );
-    let rows: [Row; 17] = [
-        (Some(7000), None, None, None, None, None, 7000, 0, 24_900),
+    let rows: [Row; 19] = [
+        (Some(7000), None, None, None, None, None, 7000, 7000, 42_400),
         (None, Some(5000), None, None, None, None, 5000, 0, 23_900),
         (None, None, Some(4000), None, None, None, 4000, 4000, 33_400),
         (
@@ -1372,10 +1374,42 @@ fn every_cache_write_breakdown_bills_at_least_the_documented_rate() {
             None,
             None,
             7000,
-            0,
-            24_900,
+            7000,
+            42_400,
         ),
-        (Some(7000), Some(0), None, None, None, None, 7000, 0, 24_900),
+        (
+            Some(7000),
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            7000,
+            7000,
+            42_400,
+        ),
+        (
+            Some(7000),
+            Some(3000),
+            None,
+            None,
+            None,
+            None,
+            7000,
+            4000,
+            34_900,
+        ),
+        (
+            Some(7000),
+            None,
+            None,
+            None,
+            None,
+            Some(5000),
+            7000,
+            7000,
+            42_400,
+        ),
         (
             Some(7000),
             Some(3000),
@@ -1467,6 +1501,7 @@ fn every_cache_write_breakdown_bills_at_least_the_documented_rate() {
         let details = &mut body["usage"]["input_tokens_details"];
         let object = details.as_object_mut().unwrap();
         object.remove("cache_write_tokens");
+        object.remove("cache_write_tokens_details");
         if let Some(write) = write {
             object.insert("cache_write_tokens".into(), json!(write));
         }

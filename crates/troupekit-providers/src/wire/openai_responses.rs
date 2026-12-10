@@ -441,7 +441,9 @@ fn provider_error(error: &Value) -> ProviderError {
 /// are parts of it, as `Price::cost_usd_micros` expects. `output_tokens`
 /// already counts the reasoning tokens, which bill as output. When either
 /// total is missing or not a number, no count is taken, so a reply with
-/// partial or malformed usage is billed the bound and never zero.
+/// partial or malformed usage is billed the bound and never zero. Only
+/// tokens reported as `ttl_30m_tokens` bill at the short write rate; every
+/// other written token bills at the long rate.
 fn usage(u: &Value) -> Delta {
     let (Some(input), Some(output)) = (u64_at(u, "/input_tokens"), u64_at(u, "/output_tokens"))
     else {
@@ -484,6 +486,7 @@ fn usage(u: &Value) -> Delta {
     } else {
         write
     };
+    let long_write = write.map(|total| total.saturating_sub(short_write.unwrap_or(0)));
     Delta::Usage {
         input_tokens: Some(input),
         output_tokens: Some(output),
