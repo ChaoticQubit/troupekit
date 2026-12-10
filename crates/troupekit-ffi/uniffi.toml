@@ -14,9 +14,13 @@ ffi_module_filename = "troupekitFFI"
 "GraphHandle.resume" = "resume_cancellable"
 "GraphHandle.resume_for" = "resume_for_cancellable"
 "GraphHandle.answer" = "answer_cancellable"
-"RunStream.next" = "next_cancellable"
-"RunStream.result" = "result_cancellable"
+"RunStream.next" = "next_ignoring_cancel"
+"RunStream.result" = "result_ignoring_cancel"
 
 [bindings.kotlin]
 package_name = "dev.troupekit"
 cdylib_name = "troupekit_ffi"
+
+[bindings.kotlin.rename]
+"RunStream.next" = "next_ignoring_cancel"
+"RunStream.result" = "result_ignoring_cancel"

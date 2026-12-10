@@ -14,6 +14,12 @@ pub struct RunStream(pub(crate) Arc<neutral::RunStream>);
 impl RunStream {
     /// Waits for the next event of the run; `None` once the run is over.
     ///
+    /// This raw export ignores task and coroutine cancellation: a cancelled
+    /// caller stops waiting but the run keeps going and keeps billing. It is
+    /// exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
+    /// cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
+    /// `dev.troupekit.next` (import it).
+    ///
     /// # Errors
     ///
     /// The errors of the neutral `RunStream.next`, as a
@@ -53,6 +59,12 @@ impl RunStream {
     }
 
     /// Waits for the run to end and returns its result, once.
+    ///
+    /// This raw export ignores task and coroutine cancellation: a cancelled
+    /// caller stops waiting but the run keeps going and keeps billing. It is
+    /// exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
+    /// cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
+    /// `dev.troupekit.result` (import it).
     ///
     /// # Errors
     ///

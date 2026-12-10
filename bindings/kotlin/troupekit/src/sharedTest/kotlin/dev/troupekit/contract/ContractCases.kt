@@ -34,6 +34,8 @@ import dev.troupekit.TeamMode
 import dev.troupekit.TokenSink
 import dev.troupekit.TroupekitException
 import dev.troupekit.initialize
+import dev.troupekit.next
+import dev.troupekit.result
 import dev.troupekit.version
 import java.io.File
 import java.util.Collections

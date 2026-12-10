@@ -128,7 +128,7 @@ extension RunStreamProtocol {
     /// Input: none. Output: the next event, or nil once the run ended.
     public func next() async throws -> Event? {
         try await withTaskCancellationHandler {
-            try await nextCancellable()
+            try await nextIgnoringCancel()
         } onCancel: {
             self.cancel()
         }
@@ -139,7 +139,7 @@ extension RunStreamProtocol {
     /// Input: none. Output: the `RunResult`.
     public func result() async throws -> RunResult {
         try await withTaskCancellationHandler {
-            try await resultCancellable()
+            try await resultIgnoringCancel()
         } onCancel: {
             self.cancel()
         }
