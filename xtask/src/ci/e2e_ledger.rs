@@ -1,6 +1,6 @@
 //! `cargo xtask e2e-ledger` (built with `--features ledger`): prints the
 //! e2e run's spend in micro-dollars, read from the usage_total row keyed
-//! $E2E_RUN_KEY in the SQLite file $E2E_SPEND_DB plus the live holds on that
+//! $E2E_RUN_KEY in the SQLite file $E2E_SPEND_DB plus the unreleased holds on that
 //! key; 0 when the file is missing. The e2e workflow feeds it to the results
 //! file. It takes no arguments.
 
@@ -82,25 +82,16 @@ pub(crate) fn env_target(
 #[cfg(feature = "ledger")]
 const BUSY_MS: u64 = 10_000;
 
-/// The hold-expiry cutoff: now in milliseconds. Output: the cutoff, or why
-/// the clock cannot give one.
-#[cfg(feature = "ledger")]
-fn clock_ms() -> Result<i64, String> {
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("clock: {e}"))?;
-    i64::try_from(d.as_millis()).map_err(|_| "clock overflow".to_string())
-}
-
 /// Reads the run's total inside the caller's transaction, so spend and holds
-/// come from one snapshot. Input: a connection or transaction, the ledger key
-/// and the hold-expiry cutoff, sampled before the transaction began so a hold
-/// that settled meanwhile is still counted once. Output: micro-dollars, 0 for
-/// no row; the holds count when both of the store's hold tables exist, and
-/// exactly one of them is an error. Errors name the reason only; the caller
-/// adds the prefix and the path.
+/// come from one snapshot. Counts every unreleased hold, expired or not: a
+/// released hold stores a negative expiry, a debt hold `i64::MAX`. This is
+/// deliberately stricter than the store's `read_held`, so a hold left behind
+/// by a killed suite process still counts. Input: a connection or transaction
+/// and the ledger key. Output: micro-dollars, 0 for no row; the holds count
+/// when both of the store's hold tables exist, and exactly one of them is an
+/// error. Errors name the reason only; the caller adds the prefix and the path.
 #[cfg(feature = "ledger")]
-fn read_total(db: &rusqlite::Connection, key: &str, cutoff_ms: i64) -> Result<i64, String> {
+fn read_total(db: &rusqlite::Connection, key: &str) -> Result<i64, String> {
     use rusqlite::OptionalExtension;
     let row: Option<Option<i64>> = db
         .query_row(
@@ -126,8 +117,8 @@ fn read_total(db: &rusqlite::Connection, key: &str, cutoff_ms: i64) -> Result<i6
         db.query_row(
             "SELECT coalesce(sum(h.amount), 0) FROM usage_hold_key k \
              JOIN usage_hold h ON h.id = k.hold \
-             WHERE k.ledger_key = ?1 AND h.expires_at_ms > ?2",
-            rusqlite::params![key, cutoff_ms],
+             WHERE k.ledger_key = ?1 AND h.expires_at_ms > 0",
+            [key],
             |r| r.get(0),
         )
         .map_err(|e| format!("read holds: {e}"))?
@@ -140,26 +131,20 @@ fn read_total(db: &rusqlite::Connection, key: &str, cutoff_ms: i64) -> Result<i6
         .ok_or_else(|| "spend and holds overflow".to_string())
 }
 
-/// The ledger total for one run: the `usage_total` cost plus the live holds
-/// on the key, read in one transaction. Input: the database and ledger key.
+/// The ledger total for one run: the `usage_total` cost plus the unreleased
+/// holds on the key, read in one transaction. Input: the database and ledger key.
 /// Output: micro-dollars, see `read_total`; the error is the exit code after
 /// the message went to stderr.
 #[cfg(feature = "ledger")]
 pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
-    total_at(path, key, clock_ms).map_err(|why| fail(1, &why))
+    total_at(path, key).map_err(|why| fail(1, &why))
 }
 
-/// `total` with the cutoff clock injected; it is called once, before the
-/// read transaction begins. Errors carry one `e2e-ledger:` prefix and the
-/// path once.
+/// `total` with the error as text. Errors carry one `e2e-ledger:` prefix and
+/// the path once.
 #[cfg(feature = "ledger")]
-fn total_at(
-    path: &std::path::Path,
-    key: &str,
-    clock: impl FnOnce() -> Result<i64, String>,
-) -> Result<i64, String> {
+fn total_at(path: &std::path::Path, key: &str) -> Result<i64, String> {
     use rusqlite::{Connection, OpenFlags};
-    let cutoff = clock().map_err(|why| format!("e2e-ledger: {why}"))?;
     let open = |e: rusqlite::Error| format!("e2e-ledger: open {}: {e}", path.display());
     let mut db =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(open)?;
@@ -168,7 +153,7 @@ fn total_at(
     let tx = db
         .transaction()
         .map_err(|e| format!("e2e-ledger: read {}: {e}", path.display()))?;
-    read_total(&tx, key, cutoff).map_err(|why| format!("e2e-ledger: {}: {why}", path.display()))
+    read_total(&tx, key).map_err(|why| format!("e2e-ledger: {}: {why}", path.display()))
 }
 
 /// What the xtask says when it was built without the ledger feature.
@@ -189,10 +174,14 @@ mod tests {
          create table usage_hold (id integer primary key autoincrement, amount integer not null, expires_at_ms integer not null);
          create table usage_hold_key (hold integer not null, ledger_key text not null, primary key (ledger_key, hold));";
 
-    const HOLD_EXPIRES_MS: i64 = 5_000;
-
     fn now_ms() -> i64 {
-        clock_ms().unwrap()
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -212,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn total_counts_live_holds_and_ignores_expired_and_other_keys() {
+    fn total_counts_every_unreleased_hold_and_ignores_released_and_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -225,6 +214,8 @@ mod tests {
             (2, 70, now - 1_000, "run-1"),
             (3, 5_000, now + 3_600_000, "run-2"),
             (4, 20, now + 3_600_000, "run-1"),
+            (5, 9, -1, "run-1"),
+            (6, 11, i64::MAX, "run-1"),
         ] {
             db.execute(
                 "insert into usage_hold (id, amount, expires_at_ms) values (?1, ?2, ?3)",
@@ -238,7 +229,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        assert_eq!(total(&path, "run-1"), Ok(1_320));
+        assert_eq!(total(&path, "run-1"), Ok(1_401));
         assert_eq!(total(&path, "run-2"), Ok(5_000));
         assert_eq!(total(&path, "none"), Ok(0));
     }
@@ -303,34 +294,61 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
-    fn settle_hold(path: &std::path::Path) -> Result<i64, String> {
-        let db = rusqlite::Connection::open(path).unwrap();
+    #[test]
+    fn an_expired_but_unreleased_hold_counts_and_a_released_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
         db.execute_batch(
-            "update usage_total set cost_usd_micros = 2000; delete from usage_hold_key; delete from usage_hold;",
+            "insert into usage_total values ('run-1', 0, 0, 1000);
+             insert into usage_hold (id, amount, expires_at_ms) values (1, 100, 1), (2, 40, -5000);
+             insert into usage_hold_key values (1, 'run-1'), (2, 'run-1');",
         )
         .unwrap();
-        Ok(HOLD_EXPIRES_MS + 1)
+        drop(db);
+        assert_eq!(total(&path, "run-1"), Ok(1_100));
     }
 
-    fn held_db(path: &std::path::Path) {
-        let db = rusqlite::Connection::open(path).unwrap();
+    #[test]
+    fn total_reads_spend_and_holds_in_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
         db.pragma_update(None, "journal_mode", "wal").unwrap();
         db.execute_batch(HOLD_SCHEMA).unwrap();
         db.execute_batch(
             "insert into usage_total values ('run-1', 0, 0, 1000);
-             insert into usage_hold (id, amount, expires_at_ms) values (1, 100, 5000);
+             insert into usage_hold (id, amount, expires_at_ms) values (1, 100, 9223372036854775807);
              insert into usage_hold_key values (1, 'run-1');",
         )
         .unwrap();
-    }
-
-    #[test]
-    fn total_samples_the_cutoff_before_the_snapshot_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spend.db");
-        held_db(&path);
-        let p = path.clone();
-        assert_eq!(total_at(&path, "run-1", move || settle_hold(&p)), Ok(2_000));
+        drop(db);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut db = rusqlite::Connection::open(&path).unwrap();
+                db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                db.pragma_update(None, "synchronous", "OFF").unwrap();
+                let mut to_hold = true;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tx = db.transaction().unwrap();
+                    let (cost, hold) = if to_hold { (900, 200) } else { (1000, 100) };
+                    tx.execute("update usage_total set cost_usd_micros = ?1", [cost])
+                        .unwrap();
+                    tx.execute("update usage_hold set amount = ?1", [hold])
+                        .unwrap();
+                    tx.commit().unwrap();
+                    to_hold = !to_hold;
+                }
+            })
+        };
+        for _ in 0..500 {
+            assert_eq!(total(&path, "run-1"), Ok(1_100));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
     }
 
     #[test]
@@ -345,10 +363,10 @@ mod tests {
         .unwrap();
         drop(db);
         let shown = path.display().to_string();
-        let why = total_at(&path, "run-1", clock_ms).unwrap_err();
+        let why = total_at(&path, "run-1").unwrap_err();
         assert_eq!(why.matches(&shown).count(), 1, "{why}");
         assert_eq!(why.matches("e2e-ledger").count(), 1, "{why}");
-        let why = total_at(&path.join("gone"), "run-1", clock_ms).unwrap_err();
+        let why = total_at(&path.join("gone"), "run-1").unwrap_err();
         assert_eq!(why.matches("e2e-ledger").count(), 1, "{why}");
     }
 
