@@ -150,7 +150,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 /// Make one per reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
-    pub(crate) final_usage: bool,
+    output_started: bool,
     split_seen: bool,
     plain: Option<u64>,
     output: Option<u64>,
@@ -236,7 +236,13 @@ impl StreamDecoder {
         }
     }
 
+    /// Reports whether an event of this stream may have generated tokens.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+    }
+
     fn decode(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.output_started |= !tokenless(data);
         Ok(match str_at(data, "/type").unwrap_or("") {
             "message_start" => vec![self.usage(&data["message"]["usage"])],
             "content_block_start" => {
@@ -279,7 +285,6 @@ impl StreamDecoder {
                 _ => Vec::new(),
             },
             "message_delta" => {
-                self.final_usage |= data["usage"].is_object();
                 let mut out = vec![self.usage(&data["usage"])];
                 if let Some(reason) = str_at(data, "/delta/stop_reason") {
                     out.push(Delta::Stop {
@@ -291,6 +296,25 @@ impl StreamDecoder {
             "error" => return Err(error_event(data)),
             _ => Vec::new(),
         })
+    }
+}
+
+/// The few events that carry no generated tokens: the message envelope,
+/// ping, an error, a block stop, an empty text block start and an empty
+/// text delta. Any other event, known or not, may carry output.
+fn tokenless(data: &Value) -> bool {
+    match str_at(data, "/type").unwrap_or("") {
+        "message_start" | "message_delta" | "message_stop" | "ping" | "error"
+        | "content_block_stop" => true,
+        "content_block_start" => {
+            str_at(&data["content_block"], "/type") == Some("text")
+                && str_at(&data["content_block"], "/text").is_none_or(str::is_empty)
+        }
+        "content_block_delta" => {
+            str_at(data, "/delta/type") == Some("text_delta")
+                && str_at(data, "/delta/text").is_none_or(str::is_empty)
+        }
+        _ => false,
     }
 }
 

@@ -253,9 +253,7 @@ pub struct StreamDecoder {
     args_seen: BTreeSet<u32>,
     text_seen: BTreeSet<u32>,
     error_usage: Option<Delta>,
-    error_usage_unreadable: bool,
-    reasoning_started: bool,
-    pub(crate) final_usage: bool,
+    output_started: bool,
 }
 
 impl StreamDecoder {
@@ -270,6 +268,7 @@ impl StreamDecoder {
         let Some(kind) = str_at(data, "/type") else {
             return Err(decode_error("stream event has no type"));
         };
+        self.output_started |= !tokenless(data, kind);
         let mut out = Vec::new();
         match kind {
             "response.output_text.delta" => {
@@ -281,9 +280,6 @@ impl StreamDecoder {
             }
             "response.output_item.added" => {
                 let item = &data["item"];
-                if str_at(item, "/type") == Some("reasoning") {
-                    self.reasoning_started = true;
-                }
                 if str_at(item, "/type") == Some("function_call") {
                     let index = index_at(data, "/output_index")?;
                     self.start_call(index, item, &mut out);
@@ -324,43 +320,35 @@ impl StreamDecoder {
                 }
             }
             "response.completed" => {
-                self.final_usage = true;
                 out.push(usage(&data["response"]["usage"]));
                 out.push(Delta::Stop {
                     reason: StopReason::EndTurn,
                 });
             }
             "response.incomplete" => {
-                self.final_usage = true;
                 out.push(usage(&data["response"]["usage"]));
                 out.push(Delta::Stop {
                     reason: incomplete_stop(&data["response"]),
                 });
             }
             "response.failed" => {
-                self.final_usage = true;
                 let reported = usage(&data["response"]["usage"]);
-                self.error_usage_unreadable =
+                self.output_started |=
                     !data["response"]["usage"].is_null() && !super::usage_complete(&reported);
                 self.error_usage = Some(reported);
                 return Err(provider_error(&data["response"]["error"]));
             }
             "error" => return Err(provider_error(data)),
-            other => {
-                if other.starts_with("response.reasoning") {
-                    self.reasoning_started = true;
-                }
-            }
+            _ => {}
         }
         Ok(out)
     }
 
-    /// Reports whether the stream may be billed though no fold part shows
-    /// it: a reasoning item or delta has arrived, output a provider bills
-    /// even before the item is complete, or a `response.failed` carried a
-    /// usage object that is present but partial or malformed.
-    pub(crate) fn may_be_billed(&self) -> bool {
-        self.reasoning_started || self.error_usage_unreadable
+    /// Reports whether an event of this stream may have generated tokens,
+    /// or a `response.failed` carried a usage object that is present but
+    /// partial or malformed.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
     }
 
     /// Takes the usage a `response.failed` event reported, once. The event
@@ -385,6 +373,28 @@ impl StreamDecoder {
         if !json.is_empty() && self.args_seen.insert(index) {
             out.push(Delta::ToolCallArgs { index, json });
         }
+    }
+}
+
+/// The few events that carry no generated tokens: the response lifecycle
+/// (created, queued, in progress, completed, incomplete, failed, error), a
+/// message item start and an empty content part start. Any other event,
+/// known or not, may carry output.
+fn tokenless(data: &Value, kind: &str) -> bool {
+    match kind {
+        "response.created"
+        | "response.queued"
+        | "response.in_progress"
+        | "response.completed"
+        | "response.incomplete"
+        | "response.failed"
+        | "error" => true,
+        "response.output_item.added" => str_at(&data["item"], "/type") == Some("message"),
+        "response.content_part.added" => {
+            str_at(&data["part"], "/type") == Some("output_text")
+                && str_at(&data["part"], "/text").is_none_or(str::is_empty)
+        }
+        _ => false,
     }
 }
 
