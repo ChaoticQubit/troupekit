@@ -136,6 +136,8 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
+    finished: bool,
+    pub(crate) final_usage: bool,
 }
 
 impl StreamDecoder {
@@ -179,12 +181,14 @@ impl StreamDecoder {
                 }
             }
             if let Some(reason) = str_at(choice, "/finish_reason") {
+                self.finished = true;
                 out.push(Delta::Stop {
                     reason: finish_reason(reason),
                 });
             }
         }
         if data.get("usage").is_some_and(Value::is_object) {
+            self.final_usage |= self.finished;
             out.push(usage(&data["usage"]));
         }
         Ok(out)

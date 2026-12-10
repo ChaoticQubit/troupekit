@@ -599,11 +599,14 @@ impl HttpModel {
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => self.whole(req, fold.usage()),
-            Err(StreamError { declared: true, .. }) if fold.usage_complete() => fold.usage(),
             Err(StreamError { declared: true, .. })
-                if fold.usage() == Usage::default()
-                    && !fold.has_content()
-                    && !decoder.may_be_billed() =>
+                if fold.usage_complete()
+                    && (decoder.usage_final() || !output_started(&fold, &decoder)) =>
+            {
+                fold.usage()
+            }
+            Err(StreamError { declared: true, .. })
+                if fold.usage() == Usage::default() && !output_started(&fold, &decoder) =>
             {
                 fold.usage()
             }
@@ -614,6 +617,12 @@ impl HttpModel {
             .map(|reply| self.billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
+}
+
+/// Reports whether output reached the caller or began on the provider's
+/// side, so a stream that fails now may have been billed for it.
+fn output_started(fold: &Fold, decoder: &Decoder) -> bool {
+    fold.has_content() || decoder.may_be_billed()
 }
 
 /// An error that ended an accepted stream. `declared` is true only for an

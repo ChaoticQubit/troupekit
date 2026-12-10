@@ -150,6 +150,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 /// Make one per reply.
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
+    pub(crate) final_usage: bool,
     split_seen: bool,
     plain: Option<u64>,
     output: Option<u64>,
@@ -278,6 +279,7 @@ impl StreamDecoder {
                 _ => Vec::new(),
             },
             "message_delta" => {
+                self.final_usage |= data["usage"].is_object();
                 let mut out = vec![self.usage(&data["usage"])];
                 if let Some(reason) = str_at(data, "/delta/stop_reason") {
                     out.push(Delta::Stop {

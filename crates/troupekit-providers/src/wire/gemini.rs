@@ -129,6 +129,8 @@ const THOUGHT_INDEX: u32 = 0;
 pub struct StreamDecoder {
     next_call: u32,
     thinking: bool,
+    finished: bool,
+    pub(crate) final_usage: bool,
 }
 
 impl StreamDecoder {
@@ -190,6 +192,7 @@ impl StreamDecoder {
                 }
             }
             if let Some(reason) = str_at(candidate, "/finishReason") {
+                self.finished = true;
                 out.push(Delta::Stop {
                     reason: finish_reason(reason),
                 });
@@ -201,6 +204,7 @@ impl StreamDecoder {
             });
         }
         if let Some(u) = data.get("usageMetadata") {
+            self.final_usage |= self.finished;
             out.push(usage(u));
         }
         Ok(out)

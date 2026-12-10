@@ -313,6 +313,20 @@ impl Decoder {
         }
     }
 
+    /// Reports whether the usage the stream reported is the protocol's
+    /// final tally: Anthropic `message_delta` usage, the Chat usage after
+    /// the finish chunk, Gemini usage once a `finishReason` came, a
+    /// Responses terminal event. Earlier usage is provisional and a failed
+    /// stream that sent content after it bills the bound.
+    pub(crate) fn usage_final(&self) -> bool {
+        match self {
+            Decoder::Anthropic(d) => d.final_usage,
+            Decoder::OpenAi(d) => d.final_usage,
+            Decoder::Gemini(d) => d.final_usage,
+            Decoder::OpenAiResponses(d) => d.final_usage,
+        }
+    }
+
     /// Takes the usage the error that ended the stream reported, when the
     /// protocol sends usage on its error event and no delta carried it.
     pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
