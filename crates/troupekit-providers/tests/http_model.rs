@@ -1415,6 +1415,62 @@ async fn a_stream_that_fails_after_awkward_output_shapes_is_billed_the_bound() {
             floored,
         ),
         (
+            "chat error usage lower than the usage seen after output",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"par"}}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9}}),
+                json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":5,"completion_tokens":1}}),
+            ],
+            (50, 9),
+        ),
+        (
+            "chat error usage lower than the usage seen, no output",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9}}),
+                json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":5,"completion_tokens":1}}),
+            ],
+            (50, 9),
+        ),
+        (
+            "chat error usage lower in one count than the usage seen",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"par"}}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":1}}),
+                json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":5,"completion_tokens":9}}),
+            ],
+            (50, 9),
+        ),
+        (
+            "gemini error usage lower than the usage seen after output",
+            Protocol::Gemini,
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"par"}]}}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":9}}),
+                json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1}}),
+            ],
+            (50, 9),
+        ),
+        (
+            "gemini error usage lower than the usage seen, no output",
+            Protocol::Gemini,
+            vec![
+                json!({"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":9}}),
+                json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1}}),
+            ],
+            (50, 9),
+        ),
+        (
+            "responses failed usage lower than the usage seen",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.incomplete","response":{"output":[],"usage":{"input_tokens":50,"output_tokens":9}}}),
+                json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":5,"output_tokens":1}}}),
+            ],
+            (50, 9),
+        ),
+        (
             "anthropic error event carries no usage",
             Protocol::Anthropic,
             vec![

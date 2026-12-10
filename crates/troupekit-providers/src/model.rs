@@ -764,6 +764,35 @@ fn reported(deltas: &[Delta]) -> Usage {
     fold.usage()
 }
 
+/// The per-count maximum of two usages, cost zero, so usage an error
+/// carries never lowers what the stream already reported. Input: both usages.
+/// Output: the merged usage.
+fn count_max(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens.max(b.input_tokens),
+        output_tokens: a.output_tokens.max(b.output_tokens),
+        cost_usd_micros: 0,
+        cache_read_tokens: a.cache_read_tokens.max(b.cache_read_tokens),
+        cache_write_tokens: a.cache_write_tokens.max(b.cache_write_tokens),
+        local_cache_hits: a.local_cache_hits.max(b.local_cache_hits),
+        cache_write_1h_tokens: a.cache_write_1h_tokens.max(b.cache_write_1h_tokens),
+    }
+}
+
+/// A usage delta that restores each count `now` lowered below `before`, so
+/// folding an error's usage keeps the per-count maximum. Counts not lowered
+/// stay unset. Input: the folded usage before and after the error's usage.
+fn floor_usage(before: Usage, now: Usage) -> Delta {
+    let lowered = |b: u64, n: u64| (b > n).then_some(b);
+    Delta::Usage {
+        input_tokens: lowered(before.input_tokens, now.input_tokens),
+        output_tokens: lowered(before.output_tokens, now.output_tokens),
+        cache_read_tokens: lowered(before.cache_read_tokens, now.cache_read_tokens),
+        cache_write_tokens: lowered(before.cache_write_tokens, now.cache_write_tokens),
+        cache_write_1h_tokens: lowered(before.cache_write_1h_tokens, now.cache_write_1h_tokens),
+    }
+}
+
 fn apply(
     events: Vec<SseEvent>,
     decoder: &mut Decoder,
@@ -776,12 +805,14 @@ fn apply(
             Err(error) => {
                 let mut carried = None;
                 if let Some(delta) = decoder.take_error_usage() {
+                    let folded = fold.usage();
                     if wire::usage_complete(&delta) {
                         let mut own = Fold::new();
                         let _ = own.push(&delta);
-                        carried = Some(own.usage());
+                        carried = Some(count_max(folded, own.usage()));
                     }
                     let _ = fold.push(&delta);
+                    let _ = fold.push(&floor_usage(folded, fold.usage()));
                     on_delta(&delta);
                 }
                 let declared = declared(&error);
