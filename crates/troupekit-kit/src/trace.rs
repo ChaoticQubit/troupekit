@@ -84,13 +84,17 @@ pub(crate) fn open_root(
     span_name: &'static str,
     owner: &str,
 ) -> Span {
-    match traced {
+    let mut span = match traced {
         Some(traced) => traced
             .tracer
             .enter(|| trace_span!(cat, span_name, name = owner)),
         None => Span::none(),
-    }
+    };
+    span.fail(DROPPED);
+    span
 }
+
+const DROPPED: &str = "run dropped before it finished";
 
 /// Runs `fut` with `traced` as the current trace scope, or as it is when
 /// tracing is off, so spans of a category the root span lacks still reach
@@ -112,6 +116,8 @@ pub(crate) async fn close_root<T>(
     let result = span.instrument(work).await;
     if result.is_err() {
         span.fail("run did not finish");
+    } else {
+        span.complete();
     }
     result
 }
@@ -137,6 +143,7 @@ pub(crate) async fn root_span<T>(
             span.record("resumed", true);
             span.record("run_id", id.to_string());
         }
+        span.fail(DROPPED);
         let result = span.instrument(work).await;
         let found = match &result {
             Ok(value) => Some(id_of(value)),
@@ -147,6 +154,8 @@ pub(crate) async fn root_span<T>(
         }
         if result.is_err() {
             span.fail("run did not finish");
+        } else {
+            span.complete();
         }
         result
     };
