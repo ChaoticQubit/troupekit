@@ -308,27 +308,15 @@ impl Decoder {
         }
     }
 
-    /// Reports whether the stream may be billed though a fold holds no
-    /// part for it: output begun, such as reasoning whose item is complete
-    /// only at its end, or error usage that was present but unreadable.
-    pub(crate) fn may_be_billed(&self) -> bool {
+    /// Reports whether any event so far may have generated tokens, so a
+    /// stream that fails now may have been billed for output. Each decoder
+    /// lists the few events that carry none; every other event counts.
+    pub(crate) fn output_started(&self) -> bool {
         match self {
-            Decoder::OpenAiResponses(d) => d.may_be_billed(),
-            _ => false,
-        }
-    }
-
-    /// Reports whether the usage the stream reported is the protocol's
-    /// final tally: Anthropic `message_delta` usage, the Chat usage after
-    /// the finish chunk, Gemini usage once a `finishReason` came, a
-    /// Responses terminal event. Earlier usage is provisional and a failed
-    /// stream that sent content after it bills the bound.
-    pub(crate) fn usage_final(&self) -> bool {
-        match self {
-            Decoder::Anthropic(d) => d.final_usage,
-            Decoder::OpenAi(d) => d.final_usage,
-            Decoder::Gemini(d) => d.final_usage,
-            Decoder::OpenAiResponses(d) => d.final_usage,
+            Decoder::Anthropic(d) => d.output_started(),
+            Decoder::OpenAi(d) => d.output_started(),
+            Decoder::Gemini(d) => d.output_started(),
+            Decoder::OpenAiResponses(d) => d.output_started(),
         }
     }
 

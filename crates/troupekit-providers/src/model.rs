@@ -599,16 +599,17 @@ impl HttpModel {
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => self.whole(req, fold.usage()),
-            Err(StreamError { declared: true, .. })
-                if fold.usage_complete()
-                    && (decoder.usage_final() || !output_started(&fold, &decoder)) =>
-            {
-                fold.usage()
-            }
-            Err(StreamError { declared: true, .. })
-                if fold.usage() == Usage::default() && !output_started(&fold, &decoder) =>
-            {
-                fold.usage()
+            Err(StreamError {
+                declared: true,
+                carried: Some(carried),
+                ..
+            }) => *carried,
+            Err(StreamError { declared: true, .. }) if !decoder.output_started() => {
+                if fold.usage_complete() || fold.usage() == Usage::default() {
+                    fold.usage()
+                } else {
+                    self.cut_off(req, fold.usage())
+                }
             }
             _ => self.cut_off(req, fold.usage()),
         };
@@ -619,19 +620,15 @@ impl HttpModel {
     }
 }
 
-/// Reports whether output reached the caller or began on the provider's
-/// side, so a stream that fails now may have been billed for it.
-fn output_started(fold: &Fold, decoder: &Decoder) -> bool {
-    fold.has_content() || decoder.may_be_billed()
-}
-
 /// An error that ended an accepted stream. `declared` is true only for an
 /// error the provider declared in the reply, decoded by `Decoder::sse`;
 /// a transport, chunk, SSE parser or fold error is local and bills the
-/// cut-off bound.
+/// cut-off bound. `carried` is the complete usage the declared error itself
+/// carried, which is billed exactly.
 struct StreamError {
     error: ProviderError,
     declared: bool,
+    carried: Option<Usage>,
 }
 
 impl StreamError {
@@ -641,6 +638,7 @@ impl StreamError {
         StreamError {
             error: error.into(),
             declared: false,
+            carried: None,
         }
     }
 }
@@ -776,12 +774,20 @@ fn apply(
         let deltas = match decoder.sse(event) {
             Ok(deltas) => deltas,
             Err(error) => {
+                let mut carried = None;
                 if let Some(delta) = decoder.take_error_usage() {
+                    if wire::usage_complete(&delta) {
+                        let mut own = Fold::new();
+                        let _ = own.push(&delta);
+                        carried = Some(own.usage());
+                    }
                     let _ = fold.push(&delta);
                     on_delta(&delta);
                 }
+                let declared = declared(&error);
                 return Err(StreamError {
-                    declared: declared(&error),
+                    declared,
+                    carried: carried.filter(|_| declared),
                     error,
                 });
             }
