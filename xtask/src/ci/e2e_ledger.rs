@@ -35,28 +35,34 @@ pub fn main(args: &[String]) -> Result<u8, String> {
 }
 
 /// The amount of a `reserve-binding <name>` call. Input: the arguments.
-/// Output: None when the call is not a reserve, else the binding's bound in
-/// micro-dollars or why the call is invalid.
+/// Output: None for no arguments (the read), else the binding's bound in
+/// micro-dollars or why the call is invalid; any other subcommand or arity
+/// is invalid.
 fn reserve_amount(args: &[String]) -> Option<Result<u64, String>> {
-    if args.first().map(String::as_str) != Some("reserve-binding") {
-        return None;
+    let first = args.first()?;
+    let usage = || "usage: e2e-ledger [reserve-binding python|kotlin]".to_string();
+    if first != "reserve-binding" {
+        return Some(Err(usage()));
     }
     Some(match (args.get(1), args.len()) {
         (Some(name), 2) => super::run_examples::binding_bound(name)
             .ok_or_else(|| format!("unknown binding {name}, use python or kotlin")),
-        _ => Err("usage: e2e-ledger reserve-binding python|kotlin".to_string()),
+        _ => Err(usage()),
     })
 }
 
-/// The ledger total for one run: the `usage_total` cost plus the live holds
-/// on the key, with the store's `read_held` query. Input: the database and
-/// ledger key. Output: micro-dollars, 0 for no row; the holds count when both
-/// of the store's hold tables exist, and exactly one of them is an error.
+/// How long a ledger connection waits on another writer, in milliseconds.
 #[cfg(feature = "ledger")]
-pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension};
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| fail(1, &format!("e2e-ledger: open {}: {e}", path.display())))?;
+const BUSY_MS: u64 = 10_000;
+
+/// Reads the run's total inside the caller's transaction, so spend and holds
+/// come from one snapshot. Input: a connection or transaction, its path for
+/// messages and the ledger key. Output: micro-dollars, 0 for no row; the
+/// holds count when both of the store's hold tables exist, and exactly one
+/// of them is an error.
+#[cfg(feature = "ledger")]
+fn read_total(db: &rusqlite::Connection, path: &std::path::Path, key: &str) -> Result<i64, u8> {
+    use rusqlite::OptionalExtension;
     let row: Option<Option<i64>> = db
         .query_row(
             "select cost_usd_micros from usage_total where ledger_key = ?",
@@ -112,79 +118,105 @@ pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
         .ok_or_else(|| fail(1, "e2e-ledger: spend and holds overflow"))
 }
 
-/// Adds one example's spend to the run's ledger row, creating the table and
-/// row when absent. Input: the database, ledger key and micro-dollars to
-/// add. Output: the new run total in micro-dollars.
+/// The ledger total for one run: the `usage_total` cost plus the live holds
+/// on the key, read in one transaction. Input: the database and ledger key.
+/// Output: micro-dollars, see `read_total`.
 #[cfg(feature = "ledger")]
-pub(crate) fn add(path: &std::path::Path, key: &str, micros: u64) -> Result<i64, u8> {
-    use rusqlite::Connection;
-    let micros = i64::try_from(micros).map_err(|_| fail(1, "e2e-ledger: spend overflows"))?;
-    let db = Connection::open(path)
+pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
+    use rusqlite::{Connection, OpenFlags};
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| fail(1, &format!("e2e-ledger: open {}: {e}", path.display())))?;
-    db.execute_batch(
-        "create table if not exists usage_total (
-           ledger_key text not null primary key,
-           input_tokens integer not null check (input_tokens >= 0),
-           output_tokens integer not null check (output_tokens >= 0),
-           cost_usd_micros integer not null check (cost_usd_micros >= 0)
-         ) strict;",
-    )
-    .map_err(|e| fail(1, &format!("e2e-ledger: schema {}: {e}", path.display())))?;
-    db.execute(
-        "insert into usage_total (ledger_key, input_tokens, output_tokens, cost_usd_micros)
-         values (?1, 0, 0, ?2)
-         on conflict (ledger_key) do update set cost_usd_micros = cost_usd_micros + excluded.cost_usd_micros",
-        rusqlite::params![key, micros],
-    )
-    .map_err(|e| fail(1, &format!("e2e-ledger: write {}: {e}", path.display())))?;
-    drop(db);
-    total(path, key)
+    db.busy_timeout(std::time::Duration::from_millis(BUSY_MS))
+        .map_err(|e| fail(1, &format!("e2e-ledger: open {}: {e}", path.display())))?;
+    let tx = db
+        .transaction()
+        .map_err(|e| fail(1, &format!("e2e-ledger: read {}: {e}", path.display())))?;
+    read_total(&tx, path, key)
 }
 
 /// Reserves a worst-case spend in the run's ledger row before the spend
 /// can happen. Input: the database, ledger key, micro-dollars and the cap.
-/// Output: the new total, or why it was refused: the ledger is unreadable
-/// (treated as fully spent), the bound does not fit under the cap, or the
-/// write failed. A missing file reads as 0.
+/// Output: the new total, or why it was refused. The check, the write and
+/// the readback share one `BEGIN IMMEDIATE` transaction, so two reservers
+/// cannot both pass the cap and a failed readback leaves no charge. xtask
+/// never creates the file: the store makes it with its own schema, so a
+/// missing, empty or unreadable ledger is refused and counts as fully spent.
+///
+/// # Errors
+/// The file is missing or empty, cannot be read, the bound does not fit under
+/// the cap, or the write or readback failed.
+#[cfg(feature = "ledger")]
 pub(crate) fn reserve(
     path: &std::path::Path,
     key: &str,
     micros: u64,
     cap: u64,
 ) -> Result<u64, String> {
-    let spent = if path.exists() {
-        match total(path, key) {
-            Ok(t) => {
-                u64::try_from(t).map_err(|_| "e2e ledger holds a negative total".to_string())?
-            }
-            Err(_) => {
-                return Err(format!(
-                    "e2e ledger {} cannot be read, so its budget counts as used",
-                    path.display()
-                ));
-            }
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+    let amount = i64::try_from(micros).map_err(|_| "its worst case overflows".to_string())?;
+    match std::fs::metadata(path) {
+        Err(_) => {
+            return Err(format!(
+                "e2e ledger {} does not exist; the store creates it, xtask does not",
+                path.display()
+            ));
         }
-    } else {
-        0
+        Ok(m) if m.len() == 0 => {
+            return Err(format!(
+                "e2e ledger {} is empty; refusing to initialize it, its budget counts as used",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let unreadable = |why: &dyn std::fmt::Display| {
+        format!(
+            "e2e ledger {} cannot be read ({why}), so its budget counts as used",
+            path.display()
+        )
     };
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| unreadable(&e))?;
+    db.busy_timeout(std::time::Duration::from_millis(BUSY_MS))
+        .map_err(|e| unreadable(&e))?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| unreadable(&e))?;
+    let spent = read_total(&tx, path, key).map_err(|_| unreadable(&"read failed"))?;
+    let spent =
+        u64::try_from(spent).map_err(|_| "e2e ledger holds a negative total".to_string())?;
     if cap.saturating_sub(spent) < micros {
         return Err(format!(
             "its worst case of {micros} micro-dollars does not fit under the e2e cap of {cap} after {spent} already in the e2e ledger"
         ));
     }
-    match add(path, key, micros) {
-        Ok(t) => Ok(u64::try_from(t).unwrap_or(u64::MAX)),
-        Err(_) => Err("its spend was not recorded in the e2e ledger".to_string()),
-    }
+    let not_recorded = |why: &dyn std::fmt::Display| {
+        format!("its spend was not recorded in the e2e ledger ({why})")
+    };
+    tx.execute(
+        "insert into usage_total (ledger_key, input_tokens, output_tokens, cost_usd_micros)
+         values (?1, 0, 0, ?2)
+         on conflict (ledger_key) do update set cost_usd_micros = cost_usd_micros + excluded.cost_usd_micros",
+        rusqlite::params![key, amount],
+    )
+    .map_err(|e| not_recorded(&e))?;
+    let after = read_total(&tx, path, key).map_err(|_| not_recorded(&"readback failed"))?;
+    tx.commit().map_err(|e| not_recorded(&e))?;
+    Ok(u64::try_from(after).unwrap_or(u64::MAX))
 }
 
-/// Without the ledger feature there is no SQLite writer. Output: exit 2.
+/// Without the ledger feature there is no SQLite writer. Output: why.
 #[cfg(not(feature = "ledger"))]
-pub(crate) fn add(_path: &std::path::Path, _key: &str, _micros: u64) -> Result<i64, u8> {
-    Err(fail(
-        2,
-        "e2e-ledger: run cargo run --locked -q -p xtask --features ledger -- run-examples",
-    ))
+pub(crate) fn reserve(
+    _path: &std::path::Path,
+    _key: &str,
+    _micros: u64,
+    _cap: u64,
+) -> Result<u64, String> {
+    Err(
+        "run cargo run --locked -q -p xtask --features ledger -- run-examples to write the e2e ledger"
+            .to_string(),
+    )
 }
 
 /// Without the ledger feature there is no SQLite reader. Output: exit 2.
@@ -204,8 +236,6 @@ mod tests {
     fn reserve_arguments_parse_strictly() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(reserve_amount(&a(&[])), None);
-        assert_eq!(reserve_amount(&a(&["other"])), None);
-        assert_eq!(reserve_amount(&a(&["reserve", "200000"])), None);
         assert_eq!(
             reserve_amount(&a(&["reserve-binding", "python"])),
             Some(Ok(400_000))
@@ -218,6 +248,10 @@ mod tests {
             &["reserve-binding"][..],
             &["reserve-binding", "x"],
             &["reserve-binding", "python", "kotlin"],
+            &["other"],
+            &["reserve", "200000"],
+            &["reserve-bidning", "python"],
+            &["reserve-binding", ""],
         ] {
             assert!(matches!(reserve_amount(&a(bad)), Some(Err(_))), "{bad:?}");
         }
@@ -227,6 +261,7 @@ mod tests {
     fn reserve_records_under_the_cap_and_refuses_over_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
+        store_file(&path);
         assert_eq!(reserve(&path, "run-1", 200_000, 500_000), Ok(200_000));
         assert_eq!(reserve(&path, "run-1", 300_000, 500_000), Ok(500_000));
         assert!(reserve(&path, "run-1", 1, 500_000).is_err());
@@ -261,9 +296,10 @@ mod tests {
     fn adding_example_spend_accumulates_in_the_same_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
-        assert_eq!(add(&path, "run-1", 300), Ok(300));
-        assert_eq!(add(&path, "run-1", 1_200), Ok(1_500));
-        assert_eq!(add(&path, "run-2", 7), Ok(7));
+        store_file(&path);
+        assert_eq!(reserve(&path, "run-1", 300, u64::MAX), Ok(300));
+        assert_eq!(reserve(&path, "run-1", 1_200, u64::MAX), Ok(1_500));
+        assert_eq!(reserve(&path, "run-2", 7, u64::MAX), Ok(7));
         assert_eq!(total(&path, "run-1"), Ok(1_500));
         assert_eq!(total(&path, "run-2"), Ok(7));
     }
@@ -279,7 +315,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        assert_eq!(add(&path, "run-1", 800), Ok(5_000));
+        assert_eq!(reserve(&path, "run-1", 800, u64::MAX), Ok(5_000));
         let db = rusqlite::Connection::open(&path).unwrap();
         let tokens: (i64, i64) = db
             .query_row(
@@ -404,5 +440,122 @@ mod tests {
         drop(db);
         assert!(reserve(&path, "run-1", 200_000, 500_000).is_err());
         assert_eq!(reserve(&path, "run-1", 100_000, 500_000), Ok(500_000));
+    }
+
+    const STORE_TOTAL: &str = "create table usage_total (ledger_key text not null primary key, input_tokens integer not null check (input_tokens >= 0), output_tokens integer not null check (output_tokens >= 0), cost_usd_micros integer not null check (cost_usd_micros >= 0)) strict;";
+
+    fn store_file(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(STORE_TOTAL)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_zero_byte_ledger_is_refused_with_a_clear_error_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        std::fs::write(&path, b"").unwrap();
+        let why = reserve(&path, "run-1", 1, 500_000).unwrap_err();
+        assert!(why.contains("empty"), "{why}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_missing_ledger_is_refused_and_never_created_by_xtask() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let why = reserve(&path, "run-1", 1, 500_000).unwrap_err();
+        assert!(why.contains("does not exist"), "{why}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_readback_leaves_no_charge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute_batch(
+            "insert into usage_total values ('run-1', 0, 0, 5);
+             create trigger bump after update on usage_total begin
+               insert into usage_hold (amount, expires_at_ms) values (9223372036854775807, 9223372036854775807);
+               insert into usage_hold_key (hold, ledger_key) values (last_insert_rowid(), new.ledger_key);
+             end;",
+        )
+        .unwrap();
+        assert!(reserve(&path, "run-1", 100, 500_000).is_err());
+        let cost: i64 = db
+            .query_row(
+                "select cost_usd_micros from usage_total where ledger_key = 'run-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cost, 5);
+    }
+
+    #[test]
+    fn concurrent_reservers_on_one_file_never_pass_the_cap() {
+        for round in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spend.db");
+            store_file(&path);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        reserve(&path, "run-1", 100_000, 500_000).is_ok()
+                    })
+                })
+                .collect();
+            let granted = handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap().then_some(()))
+                .count();
+            assert_eq!(granted, 5, "round {round}");
+        }
+    }
+
+    #[test]
+    fn total_reads_spend_and_holds_in_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute_batch(
+            "insert into usage_total values ('run-1', 0, 0, 1000);
+             insert into usage_hold (id, amount, expires_at_ms) values (1, 100, 9223372036854775807);
+             insert into usage_hold_key values (1, 'run-1');",
+        )
+        .unwrap();
+        drop(db);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut db = rusqlite::Connection::open(&path).unwrap();
+                db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                db.pragma_update(None, "synchronous", "OFF").unwrap();
+                let mut to_hold = true;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tx = db.transaction().unwrap();
+                    let (cost, hold) = if to_hold { (900, 200) } else { (1000, 100) };
+                    tx.execute("update usage_total set cost_usd_micros = ?1", [cost])
+                        .unwrap();
+                    tx.execute("update usage_hold set amount = ?1", [hold])
+                        .unwrap();
+                    tx.commit().unwrap();
+                    to_hold = !to_hold;
+                }
+            })
+        };
+        for _ in 0..500 {
+            assert_eq!(total(&path, "run-1"), Ok(1_100));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
     }
 }
