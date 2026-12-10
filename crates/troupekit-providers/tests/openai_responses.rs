@@ -858,7 +858,9 @@ fn completed_usage_costs_exactly_the_catalog_price_without_double_counting() {
         (
             price.input_usd_micros_per_mtok,
             price.cache_read_usd_micros_per_mtok,
-            price.cache_write_usd_micros_per_mtok,
+            price
+                .cache_write_usd_micros_per_mtok
+                .map(|w| w.usd_micros_per_mtok),
             price.output_usd_micros_per_mtok,
         ),
         (2_000_000, Some(100_000), Some(2_500_000), 10_000_000)
@@ -1279,4 +1281,32 @@ async fn http_model_runs_one_unary_and_one_streamed_responses_call() {
         assert_eq!(body.get("stream").is_some(), stream);
     }
     assert_eq!(sent[1].header("accept"), Some("text/event-stream"));
+}
+
+#[test]
+fn ttl_12h_cache_write_tokens_are_the_long_write_tier() {
+    let mut body = text_reply("ok");
+    body["usage"]["input_tokens_details"]["cache_write_tokens_details"] =
+        json!({"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000});
+    let reply = unary(&body);
+    assert_eq!(
+        reply.usage,
+        Usage {
+            cache_write_1h_tokens: 4000,
+            ..sol_usage()
+        }
+    );
+    let sol = Catalog::load(troupekit_providers::BUILTIN_CATALOG)
+        .unwrap()
+        .price(SOL_PRICE)
+        .unwrap();
+    assert_eq!(sol.cost_usd_micros(&reply.usage), 34_900);
+}
+
+#[test]
+fn a_ttl_breakdown_larger_than_the_writes_is_clamped() {
+    let mut body = text_reply("ok");
+    body["usage"]["input_tokens_details"]["cache_write_tokens_details"] =
+        json!({"ttl_30m_tokens": 0, "ttl_12h_tokens": 9000});
+    assert_eq!(unary(&body).usage.cache_write_1h_tokens, 7000);
 }

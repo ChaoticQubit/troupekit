@@ -433,11 +433,17 @@ fn usage(u: &Value) -> Delta {
             cache_write_1h_tokens: None,
         };
     };
+    let write = u64_at(u, "/input_tokens_details/cache_write_tokens");
+    let long_write = u64_at(
+        u,
+        "/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
+    )
+    .map(|n| n.min(write.unwrap_or(0)));
     Delta::Usage {
         input_tokens: Some(input),
         output_tokens: Some(output),
         cache_read_tokens: u64_at(u, "/input_tokens_details/cached_tokens"),
-        cache_write_tokens: u64_at(u, "/input_tokens_details/cache_write_tokens"),
-        cache_write_1h_tokens: None,
+        cache_write_tokens: write,
+        cache_write_1h_tokens: long_write,
     }
 }

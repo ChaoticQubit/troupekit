@@ -446,7 +446,7 @@ fn cache_tokens_are_charged_at_the_catalog_cache_prices() {
 fn cache_counts_above_the_input_never_charge_twice() {
     let p = Price {
         cache_read_usd_micros_per_mtok: Some(0),
-        cache_write_usd_micros_per_mtok: Some(0),
+        cache_write_usd_micros_per_mtok: Some(0.into()),
         ..Price {
             input_usd_micros_per_mtok: 1_000_000,
             ..Price::FREE
@@ -463,4 +463,84 @@ fn cache_counts_above_the_input_never_charge_twice() {
         0,
         "all 10 input tokens were cache reads"
     );
+}
+
+fn catalog_price(selector: &str) -> Price {
+    Catalog::load(CATALOG).unwrap().price(selector).unwrap()
+}
+
+fn docs_example_usage() -> Usage {
+    Usage {
+        input_tokens: 12_000,
+        cache_read_tokens: 4_000,
+        cache_write_tokens: 7_000,
+        cache_write_1h_tokens: 4_000,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn twelve_hour_writes_follow_the_documented_openai_example() {
+    let toml = vendor(
+        "price_source = \"https://v.test/prices\"\n[[vendor.model]]\nid = \"m\"\ncontext_window = 1000000\ninput_usd_micros_per_mtok = 1000000\noutput_usd_micros_per_mtok = 4000000\nprice_verified = true\ncache_read_usd_micros_per_mtok = 100000\ncache_write_usd_micros_per_mtok = 1250000\ncache_write_long_input_permille = 2500",
+    );
+    let price = Catalog::load(&toml).unwrap().price("v/m").unwrap();
+    assert_eq!(price.cost_usd_micros(&docs_example_usage()), 15_150);
+}
+
+#[test]
+fn sol_bills_twelve_hour_writes_at_five_dollars_per_million() {
+    let sol = catalog_price("openai/gpt-6.2-sol");
+    let usage = Usage {
+        output_tokens: 500,
+        ..docs_example_usage()
+    };
+    assert_eq!(sol.cost_usd_micros(&usage), 34_900);
+}
+
+#[test]
+fn terra_bills_twelve_hour_writes_at_two_fifty_per_million() {
+    let terra = catalog_price("openai/gpt-6.1-terra");
+    assert_eq!(terra.cost_usd_micros(&docs_example_usage()), 14_950);
+}
+
+#[test]
+fn twelve_hour_writes_double_with_the_long_context_input() {
+    let sol = catalog_price("openai/gpt-6.2-sol");
+    let call = Usage {
+        input_tokens: 300_000,
+        cache_read_tokens: 100_000,
+        cache_write_tokens: 100_000,
+        cache_write_1h_tokens: 40_000,
+        ..Default::default()
+    };
+    assert_eq!(sol.cost_usd_micros(&call), 1_120_000);
+}
+
+#[test]
+fn twelve_hour_writes_raise_the_pre_flight_bound_for_responses_models() {
+    let sol = catalog_price("openai/gpt-6.2-sol");
+    let usage = Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(sol.worst_case_cost_usd_micros(&usage), 10_000_000);
+}
+
+#[test]
+fn anthropic_one_hour_writes_stay_at_twice_the_input() {
+    let opus = catalog_price("anthropic/claude-opus-5-5");
+    let call = Usage {
+        input_tokens: 3_000_000,
+        cache_read_tokens: 1_000_000,
+        cache_write_tokens: 1_000_000,
+        cache_write_1h_tokens: 400_000,
+        ..Default::default()
+    };
+    assert_eq!(opus.cost_usd_micros(&call), 10_400_000);
+    let all = Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(opus.worst_case_cost_usd_micros(&all), 8_000_000);
 }

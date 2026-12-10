@@ -291,7 +291,7 @@ fn sol() -> troupekit_providers::catalog::Price {
         long_context: None,
         search_usd_micros: 0,
         cache_read_usd_micros_per_mtok: Some(100_000),
-        cache_write_usd_micros_per_mtok: Some(2_500_000),
+        cache_write_usd_micros_per_mtok: Some(2_500_000.into()),
     }
 }
 

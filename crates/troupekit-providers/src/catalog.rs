@@ -49,6 +49,66 @@ pub struct LongContextPrice {
     pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
+/// A model's cache write price: the short-lived rate in millionths of a
+/// dollar per million tokens, and optionally what its long-lived writes
+/// cost as a multiple of the input rate, in thousandths.
+///
+/// Anthropic bills 1-hour writes at 2000 permille and OpenAI Responses
+/// 12-hour writes at 2500; unset means 2000. Reads and writes in the TOML
+/// catalog as a bare integer while no long multiple is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CacheWriteRepr", into = "CacheWriteRepr")]
+pub struct CacheWritePrice {
+    pub usd_micros_per_mtok: u64,
+    pub long_input_permille: Option<u64>,
+}
+
+impl From<u64> for CacheWritePrice {
+    fn from(usd_micros_per_mtok: u64) -> Self {
+        Self {
+            usd_micros_per_mtok,
+            long_input_permille: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum CacheWriteRepr {
+    Bare(u64),
+    Tiered {
+        usd_micros_per_mtok: u64,
+        long_input_permille: u64,
+    },
+}
+
+impl From<CacheWriteRepr> for CacheWritePrice {
+    fn from(repr: CacheWriteRepr) -> Self {
+        match repr {
+            CacheWriteRepr::Bare(rate) => rate.into(),
+            CacheWriteRepr::Tiered {
+                usd_micros_per_mtok,
+                long_input_permille,
+            } => Self {
+                usd_micros_per_mtok,
+                long_input_permille: Some(long_input_permille),
+            },
+        }
+    }
+}
+
+impl From<CacheWritePrice> for CacheWriteRepr {
+    fn from(price: CacheWritePrice) -> Self {
+        match price.long_input_permille {
+            None => CacheWriteRepr::Bare(price.usd_micros_per_mtok),
+            Some(long_input_permille) => CacheWriteRepr::Tiered {
+                usd_micros_per_mtok: price.usd_micros_per_mtok,
+                long_input_permille,
+            },
+        }
+    }
+}
+
 /// A model's prices in millionths of a US dollar per million tokens.
 ///
 /// `verified` is false when nobody checked them against the vendor's
@@ -57,6 +117,8 @@ pub struct LongContextPrice {
 /// Cache reads and writes have their own prices; an unset read price is
 /// the input price and an unset write price twice the input price, the
 /// highest write multiplier our wires can trigger, so neither under-counts.
+/// A [`CacheWritePrice`] sets the long-lived write rate for a model whose
+/// vendor bills it differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Price {
     pub input_usd_micros_per_mtok: u64,
@@ -68,7 +130,7 @@ pub struct Price {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_usd_micros_per_mtok: Option<u64>,
+    pub cache_write_usd_micros_per_mtok: Option<CacheWritePrice>,
 }
 
 impl Price {
@@ -117,7 +179,8 @@ impl Price {
     /// Cost of `usage` in millionths of a dollar, rounded up so budgets
     /// never under-count. Uncached input, cache reads and cache writes are
     /// each charged at their own rate; the 1-hour part of the writes is
-    /// charged at twice the input rate. Long-context rates apply to the
+    /// charged at its own rate, twice the input rate unless the price sets
+    /// another. Long-context rates apply to the
     /// whole call once input passes their threshold; the result saturates
     /// at `u64::MAX`.
     pub fn cost_usd_micros(&self, usage: &Usage) -> u64 {
@@ -132,7 +195,7 @@ impl Price {
             (plain, rates.input),
             (read, rates.cache_read),
             (write - write_1h, rates.cache_write),
-            (write_1h, rates.input.saturating_mul(2)),
+            (write_1h, rates.cache_write_long),
             (usage.output_tokens, rates.output),
         ]
         .into_iter()
@@ -177,17 +240,26 @@ impl Price {
                 self.input_usd_micros_per_mtok,
                 self.output_usd_micros_per_mtok,
                 self.cache_read_usd_micros_per_mtok,
-                self.cache_write_usd_micros_per_mtok,
+                self.cache_write_usd_micros_per_mtok
+                    .map(|w| w.usd_micros_per_mtok),
             ),
         };
+        let permille = self
+            .cache_write_usd_micros_per_mtok
+            .and_then(|w| w.long_input_permille)
+            .unwrap_or(DEFAULT_LONG_WRITE_PERMILLE);
+        let long = u128::from(input) * u128::from(permille);
         Rates {
             input,
             output,
             cache_read: read.unwrap_or(input),
             cache_write: write.unwrap_or(input.saturating_mul(2)),
+            cache_write_long: u64::try_from(long.div_ceil(1000)).unwrap_or(u64::MAX),
         }
     }
 }
+
+const DEFAULT_LONG_WRITE_PERMILLE: u64 = 2000;
 
 /// Per-million-token rates in millionths of a dollar for one call, cache
 /// rates already resolved. Built by `Price::rates`.
@@ -197,6 +269,7 @@ pub struct Rates {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    pub cache_write_long: u64,
 }
 
 /// Which OpenAI API a model row uses: `chat_completions` or `responses`.
@@ -231,6 +304,8 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long_input_permille: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<OpenAiApi>,
@@ -251,7 +326,12 @@ impl ModelSpec {
             long_context: self.long_context,
             search_usd_micros: 0,
             cache_read_usd_micros_per_mtok: self.cache_read_usd_micros_per_mtok,
-            cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok,
+            cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok.map(|rate| {
+                CacheWritePrice {
+                    usd_micros_per_mtok: rate,
+                    long_input_permille: self.cache_write_long_input_permille,
+                }
+            }),
         }
     }
 }
@@ -690,6 +770,14 @@ impl Catalog {
             }
             let mut model_ids = HashSet::new();
             for m in &v.models {
+                if m.cache_write_long_input_permille.is_some()
+                    && m.cache_write_usd_micros_per_mtok.is_none()
+                {
+                    return invalid(format!(
+                        "vendor {} model {} sets cache_write_long_input_permille without a cache write price",
+                        v.id, m.id
+                    ));
+                }
                 if !chat && m.api.is_some() {
                     return invalid(format!(
                         "vendor {} model {} sets api, which only the openai and openai_compatible protocols take",
