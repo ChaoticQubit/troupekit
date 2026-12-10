@@ -278,6 +278,16 @@ impl Decoder {
         }
     }
 
+    /// Reports whether the stream has begun output that a fold holds no
+    /// part for yet, such as reasoning whose item is complete only at its
+    /// end.
+    pub(crate) fn output_started(&self) -> bool {
+        match self {
+            Decoder::OpenAiResponses(d) => d.reasoning_started(),
+            _ => false,
+        }
+    }
+
     /// Takes the usage the error that ended the stream reported, when the
     /// protocol sends usage on its error event and no delta carried it.
     pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {

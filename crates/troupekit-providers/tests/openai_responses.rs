@@ -946,6 +946,38 @@ async fn a_failed_stream_bills_the_usage_it_reports() {
     );
 }
 
+#[tokio::test]
+async fn reasoning_that_started_before_a_failure_with_no_usage_is_billed_the_bound() {
+    let failed = json!({"type": "response.failed",
+        "response": {"status": "failed", "usage": null, "output": [],
+                     "error": {"code": "server_error", "message": "boom"}}});
+    let added = json!({"type": "response.output_item.added", "output_index": 0,
+                       "item": {"type": "reasoning", "id": "rs_1", "summary": []}});
+    let summary = json!({"type": "response.reasoning_summary_text.delta",
+                         "output_index": 0, "summary_index": 0, "delta": "think"});
+    let error = json!({"type": "error", "code": "server_error", "message": "boom"});
+    let req = CompletionRequest::user("hi", 10);
+    for events in [
+        vec![added.clone(), failed.clone()],
+        vec![summary.clone(), failed],
+        vec![added, summary, error],
+    ] {
+        let (model, _) = scripted_model(
+            Protocol::OpenAiResponses,
+            vec![Scripted::chunked(&sse(&events), 16)],
+        );
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failed.usage,
+            bound_for(&req),
+            "reasoning that started was billed nothing"
+        );
+    }
+}
+
 fn bound_for(req: &CompletionRequest) -> Usage {
     Usage {
         input_tokens: req.max_input_tokens(),

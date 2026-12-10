@@ -602,7 +602,11 @@ impl HttpModel {
             Err(StreamError { declared: true, .. }) if fold.usage() != Usage::default() => {
                 fold.usage()
             }
-            Err(StreamError { declared: true, .. }) if !fold.has_content() => fold.usage(),
+            Err(StreamError { declared: true, .. })
+                if !fold.has_content() && !decoder.output_started() =>
+            {
+                fold.usage()
+            }
             _ => self.cut_off(req, fold.usage()),
         };
         read.map_err(|e| e.error)

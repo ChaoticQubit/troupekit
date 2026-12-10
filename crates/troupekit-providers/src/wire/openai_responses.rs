@@ -253,6 +253,7 @@ pub struct StreamDecoder {
     args_seen: BTreeSet<u32>,
     text_seen: BTreeSet<u32>,
     error_usage: Option<Delta>,
+    reasoning_started: bool,
 }
 
 impl StreamDecoder {
@@ -278,6 +279,9 @@ impl StreamDecoder {
             }
             "response.output_item.added" => {
                 let item = &data["item"];
+                if str_at(item, "/type") == Some("reasoning") {
+                    self.reasoning_started = true;
+                }
                 if str_at(item, "/type") == Some("function_call") {
                     let index = index_at(data, "/output_index")?;
                     self.start_call(index, item, &mut out);
@@ -334,9 +338,19 @@ impl StreamDecoder {
                 return Err(provider_error(&data["response"]["error"]));
             }
             "error" => return Err(provider_error(data)),
-            _ => {}
+            other => {
+                if other.starts_with("response.reasoning") {
+                    self.reasoning_started = true;
+                }
+            }
         }
         Ok(out)
+    }
+
+    /// Reports whether a reasoning item or reasoning delta has arrived,
+    /// output a provider bills even before the item is complete.
+    pub(crate) fn reasoning_started(&self) -> bool {
+        self.reasoning_started
     }
 
     /// Takes the usage a `response.failed` event reported, once. The event
