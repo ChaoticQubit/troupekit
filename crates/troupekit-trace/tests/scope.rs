@@ -220,3 +220,18 @@ fn macros_evaluate_the_category_once() {
     assert_eq!(sink.named("point.once")["cat"], "models");
     assert_eq!(sink.named("span.once")["cat"], "models");
 }
+
+#[test]
+fn macros_accept_const_blocks_as_arguments() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let t = tracer(&sink, TraceSet::none().with(Trace::Models));
+    t.enter(|| {
+        trace!(const { Trace::Models }, "point.const", n = const { 7u64 });
+        let span = trace_span!(const { Trace::Models }, "span.const", n = const { 9u64 });
+        drop(span);
+    });
+    drop(t);
+    assert_eq!(sink.named("point.const")["cat"], "models");
+    assert_eq!(sink.named("span.const")["cat"], "models");
+}
