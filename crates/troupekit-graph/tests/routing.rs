@@ -133,6 +133,27 @@ async fn switch_without_matching_label_fails_naming_the_value() {
     assert!(e.contains("node `s`") && e.contains("`k`"), "{e}");
 }
 
+#[tokio::test]
+async fn switch_error_names_the_shape_of_a_bad_value_not_its_content() {
+    let io = io(&[]);
+    let flow = Flow::parse(
+        "test/r.toml",
+        &switch_flow("string", &[("l", "go"), ("r", "stop")]),
+    )
+    .unwrap();
+    let run = GraphRun::start(flow, input(json!("go")), Limits::default(), &io)
+        .await
+        .unwrap();
+    let mut cp = run.checkpoint();
+    cp.state["state"]["k"] = json!({"secret": "hunter2"});
+    let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+    let GraphOutcome::Failed(e) = drive(&mut run, &io).await else {
+        panic!("a bad switch value fails the run");
+    };
+    assert!(e.contains("an object (") && e.contains("node `s`"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
+}
+
 fn goto_flow(extra: &str) -> String {
     format!(
         "name = 'gt'\nstart = 'a'\n{extra}[state]\npick = '{{next: string, reason: string}}?'\nl = 'string?'\nr = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Pick.'\ngoto = ['l', 'r']\nwrites = 'pick'\n[[nodes]]\nid = 'l'\nkind = 'tool'\ntool = 'l'\nwrites = 'l'\n[[nodes]]\nid = 'r'\nkind = 'tool'\ntool = 'r'\nwrites = 'r'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'l'\nto = 'e'\n[[edges]]\nfrom = 'r'\nto = 'e'\n"

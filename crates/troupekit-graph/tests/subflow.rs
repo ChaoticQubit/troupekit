@@ -177,50 +177,142 @@ async fn subflow_cycle_is_refused_at_start() {
     assert!(gates.calls("c1").is_empty());
 }
 
-/// A child flow that waits at human node `h` for an approval, which no
-/// resume can reach yet, so setup refuses any flow that runs it.
+/// A child flow that waits at human node `h` for an approval.
 const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
 
-/// Human nodes in child flows are refused at setup, at any depth, naming
-/// the subflow node and the child's human node; a child flow without one
-/// and a human node in the top-level flow still start.
-#[tokio::test]
-async fn a_human_node_in_a_child_flow_is_refused_at_start() {
-    let gates = GatedTool::new();
-    let io = io(
-        &gates,
+fn asking_flows(gates: &GatedTool) -> Flows {
+    io(
+        gates,
         model(),
         &[
             ("parent", parent("asks")),
             ("asks", ASKS.into()),
             ("outer", nests("outer", "mid")),
             ("mid", nests("mid", "asks")),
-            (
-                "plain",
-                parent("polish").replace("name = 'parent'", "name = 'plain'"),
-            ),
-            ("polish", CHILD.into()),
-            ("top", ASKS.replace("name = 'asks'", "name = 'top'")),
         ],
-    );
-    for (root, flow) in [("parent", "asks"), ("outer", "asks")] {
-        let err = start(root, &io).await.unwrap_err();
+    )
+}
+
+/// A human node in a child flow, at any depth, is listed by
+/// `pending_human`, answered by `resume`, and the parent then finishes.
+#[tokio::test]
+async fn a_human_node_in_a_child_flow_is_listed_and_answered() {
+    let gates = GatedTool::new();
+    let io = asking_flows(&gates);
+    for root in ["parent", "outer"] {
+        let mut run = start(root, &io).await.unwrap();
+        assert!(matches!(
+            drive(&mut run, &io).await,
+            GraphOutcome::Waiting(_)
+        ));
+        let asks = run.pending_human();
+        assert_eq!(asks.len(), 1, "{root}");
+        assert_eq!(asks[0].node, "h", "{root}");
         assert!(
-            matches!(&err, GraphError::Setup(m) if m.contains("node `sub`")
-                && m.contains(&format!("flow `{flow}`"))
-                && m.contains("node `h`")
-                && m.contains("human nodes in child flows are not supported yet")),
-            "{root}: {err}"
+            matches!(run.resume("h", json!("yes")), Err(GraphError::Resume(m)) if m.contains("does not match")),
+            "{root}: a wrong answer type is refused"
+        );
+        assert_eq!(run.pending_human().len(), 1, "{root}: still waiting");
+        let cp = run.checkpoint();
+        let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+        assert_eq!(run.pending_human(), asks, "{root}: survives a checkpoint");
+        run.resume("h", json!(true)).unwrap();
+        assert!(run.pending_human().is_empty(), "{root}");
+        assert!(
+            matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)),
+            "{root}: the parent finishes after the answer"
+        );
+        assert!(
+            matches!(run.resume("h", json!(true)), Err(GraphError::Resume(_))),
+            "{root}: a finished run takes no answer"
         );
     }
+}
+
+/// A human node name no branch waits at, in the parent or any child, is
+/// still refused.
+#[tokio::test]
+async fn an_unknown_human_node_is_refused_with_a_child_waiting() {
+    let gates = GatedTool::new();
+    let io = asking_flows(&gates);
+    let mut run = start("parent", &io).await.unwrap();
+    assert!(matches!(
+        drive(&mut run, &io).await,
+        GraphOutcome::Waiting(_)
+    ));
     assert!(
-        start("plain", &io).await.is_ok(),
-        "a child without a human node starts"
+        matches!(run.resume("nope", json!(true)), Err(GraphError::Resume(m)) if m.contains("no branch waits")),
     );
+    assert_eq!(run.pending_human().len(), 1);
+}
+
+struct Swapped {
+    inner: Flows,
+    later: BTreeMap<String, String>,
+    calls: std::sync::atomic::AtomicUsize,
+    flip_after: usize,
+}
+
+#[async_trait]
+impl GraphIo for Swapped {
+    fn agent(&self) -> &dyn AgentIo {
+        self.inner.agent()
+    }
+
+    async fn persona(&self, name: &str) -> Result<Persona, AgentError> {
+        self.inner.persona(name).await
+    }
+
+    fn conditions(&self) -> &Conditions {
+        self.inner.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.later.get(name) {
+            Some(text) if n >= self.flip_after => Flow::parse(&format!("test/{name}.toml"), text)
+                .map_err(|e| GraphError::Setup(e.to_string())),
+            _ => self.inner.flow(name).await,
+        }
+    }
+}
+
+/// A child flow that changes between start and node entry is checked again
+/// at node entry: one that now reaches its parent fails the run instead of
+/// nesting it.
+#[tokio::test]
+async fn a_child_flow_changed_before_node_entry_is_checked_again() {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let swapped = Swapped {
+        inner: io(
+            &gates,
+            model(),
+            &[
+                ("a", nests("a", "b")),
+                ("b", CHILD.replace("name = 'polish'", "name = 'b'")),
+            ],
+        ),
+        later: BTreeMap::from([("b".to_string(), nests("b", "a"))]),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        flip_after: 2,
+    };
+    let flow = swapped.flow("a").await.unwrap();
+    let mut run = GraphRun::start(flow, topic(), Limits::default(), &swapped)
+        .await
+        .unwrap();
+    let mut out = GraphOutcome::Continue;
+    for _ in 0..40 {
+        out = run.step(&swapped).await;
+        if out != GraphOutcome::Continue {
+            break;
+        }
+    }
     assert!(
-        start("top", &io).await.is_ok(),
-        "a top-level human node starts"
+        matches!(&out, GraphOutcome::Failed(m) if m.contains("reaches itself")),
+        "{out:?}"
     );
+    assert!(gates.calls("c1").is_empty(), "the changed child never ran");
 }
 
 #[tokio::test]
