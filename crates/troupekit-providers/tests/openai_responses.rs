@@ -912,6 +912,40 @@ async fn a_failed_stream_is_a_declared_error_and_bills_only_what_was_reported() 
     );
 }
 
+#[tokio::test]
+async fn a_failed_stream_bills_the_usage_it_reports() {
+    let failed = json!({"type": "response.failed",
+        "response": {"status": "failed", "output": [],
+                     "usage": {"input_tokens": 500, "output_tokens": 300},
+                     "error": {"code": "server_error", "message": "boom"}}});
+    let (model, _) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![Scripted::chunked(&sse(&[failed]), 16)],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let mut seen = Vec::new();
+    let failed = model
+        .stream_billed(&req, &mut |d: &Delta| seen.push(d.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.kind, ProviderErrorKind::Server);
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: 500,
+            output_tokens: 300,
+            ..Default::default()
+        },
+        "the usage a failed stream reported was billed as zero"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|d| matches!(d, Delta::Usage { .. }))
+            .count(),
+        1
+    );
+}
+
 fn bound_for(req: &CompletionRequest) -> Usage {
     Usage {
         input_tokens: req.max_input_tokens(),

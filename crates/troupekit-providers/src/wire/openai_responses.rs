@@ -252,6 +252,7 @@ pub struct StreamDecoder {
     started: BTreeSet<u32>,
     args_seen: BTreeSet<u32>,
     text_seen: BTreeSet<u32>,
+    error_usage: Option<Delta>,
 }
 
 impl StreamDecoder {
@@ -328,11 +329,21 @@ impl StreamDecoder {
                     reason: incomplete_stop(&data["response"]),
                 });
             }
-            "response.failed" => return Err(provider_error(&data["response"]["error"])),
+            "response.failed" => {
+                self.error_usage = Some(usage(&data["response"]["usage"]));
+                return Err(provider_error(&data["response"]["error"]));
+            }
             "error" => return Err(provider_error(data)),
             _ => {}
         }
         Ok(out)
+    }
+
+    /// Takes the usage a `response.failed` event reported, once. The event
+    /// ends the stream with an error, so its usage cannot ride in the
+    /// returned deltas.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        self.error_usage.take()
     }
 
     fn start_call(&mut self, index: u32, item: &Value, out: &mut Vec<Delta>) {

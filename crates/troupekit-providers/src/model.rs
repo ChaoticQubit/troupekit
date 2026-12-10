@@ -760,10 +760,19 @@ fn apply(
     on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
 ) -> Result<(), StreamError> {
     for event in &events {
-        let deltas = decoder.sse(event).map_err(|error| StreamError {
-            declared: declared(&error),
-            error,
-        })?;
+        let deltas = match decoder.sse(event) {
+            Ok(deltas) => deltas,
+            Err(error) => {
+                if let Some(delta) = decoder.take_error_usage() {
+                    let _ = fold.push(&delta);
+                    on_delta(&delta);
+                }
+                return Err(StreamError {
+                    declared: declared(&error),
+                    error,
+                });
+            }
+        };
         for delta in deltas {
             fold.push(&delta).map_err(StreamError::local)?;
             on_delta(&delta);

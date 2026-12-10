@@ -278,6 +278,15 @@ impl Decoder {
         }
     }
 
+    /// Takes the usage the error that ended the stream reported, when the
+    /// protocol sends usage on its error event and no delta carried it.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        match self {
+            Decoder::OpenAiResponses(d) => d.take_error_usage(),
+            _ => None,
+        }
+    }
+
     /// Decodes one server-sent `event`: skips empty data and the OpenAI
     /// `[DONE]` marker, parses the JSON and hands it to
     /// [`event`](Decoder::event).
