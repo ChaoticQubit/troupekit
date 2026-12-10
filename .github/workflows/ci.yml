@@ -224,6 +224,9 @@ jobs:
       - name: release push test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::release_push
+      - name: binding ledger guard test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p xtask --locked ci::binding_guard
       - name: publish crates test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test -p xtask --locked ci::publish_crates
