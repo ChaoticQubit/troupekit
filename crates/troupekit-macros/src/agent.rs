@@ -98,6 +98,7 @@ pub struct AgentFn {
     pub attrs: Vec<Attr>,
     pub vis: Vec<SpanId>,
     pub ident_span: SpanId,
+    pub fn_name: String,
     pub name: String,
     pub instructions: Option<String>,
     pub calls: Vec<Call>,
@@ -306,6 +307,7 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                     if !is_path(&path) {
                         return Err(Error::new(path[0].span(), message));
                     }
+                    refuse_self(&path, ident, "members")?;
                     calls.push(Call {
                         method: "members",
                         value: orig(&path),
@@ -326,7 +328,7 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                     "handoffs" => ("handoffs", Shape::InvokeList),
                     _ => ("manages", Shape::InvokeList),
                 };
-                calls.extend(agent_paths(arg, method, shape)?);
+                calls.extend(agent_paths(arg, method, shape, ident)?);
             }
             _ => calls.push(Call {
                 method: method(&arg.key),
@@ -362,6 +364,7 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
         attrs: f.attrs,
         vis: f.vis,
         ident_span: f.ident_span,
+        fn_name: ident.to_string(),
         name,
         instructions,
         calls,
@@ -388,7 +391,9 @@ pub fn expand_agent(a: &AgentFn) -> Vec<Piece> {
         .as_deref()
         .expect("parse_agent sets instructions");
     let mut body = vec![Piece::Code(format!(
-        "{p}::Agent::new({}).instructions({})",
+        "let __troupekit_cycle = {p}::cycle_guard(concat!(module_path!(), \"::\", {}));\
+         {p}::Agent::new({}).instructions({})",
+        quote_str(&a.fn_name),
         quote_str(&a.name),
         quote_str(instructions)
     ))];
@@ -463,7 +468,12 @@ fn trace_call(arg: &Arg, krate: &str) -> Result<Call, Error> {
 /// paths into one `method` call per path, in list order. Returns an error
 /// on a value that is not a list of paths, or on an empty list other than
 /// `agents`.
-fn agent_paths(arg: &Arg, method: &'static str, shape: Shape) -> Result<Vec<Call>, Error> {
+fn agent_paths(
+    arg: &Arg,
+    method: &'static str,
+    shape: Shape,
+    own: &str,
+) -> Result<Vec<Call>, Error> {
     let message = format!(
         "{} = takes a list like [researcher, team::checker]",
         arg.key
@@ -477,6 +487,7 @@ fn agent_paths(arg: &Arg, method: &'static str, shape: Shape) -> Result<Vec<Call
         if !is_path(&path) {
             return Err(Error::new(path[0].span(), message));
         }
+        refuse_self(&path, own, &arg.key)?;
         calls.push(Call {
             method,
             value: orig(&path),
@@ -571,6 +582,28 @@ fn list(arg: &Arg, message: &str) -> Result<Vec<Vec<Tok>>, Error> {
             .collect()),
         _ => Err(Error::new(arg.value_span(), message)),
     }
+}
+
+/// Returns an error when `path` is the fn `own` itself, written as `own`
+/// or `self::own`, listed under `key`. Cycles through other fns cannot be
+/// seen here; the expanded fn guards those at run time.
+fn refuse_self(path: &[Tok], own: &str, key: &str) -> Result<(), Error> {
+    let idents: Vec<&str> = path
+        .iter()
+        .filter_map(|t| match t {
+            Tok::Ident(s, _) => Some(s.strip_prefix("r#").unwrap_or(s)),
+            _ => None,
+        })
+        .collect();
+    let own_alone = matches!(idents.as_slice(), [one] if *one == own);
+    let own_in_self = matches!(idents.as_slice(), ["self", one] if *one == own);
+    if own_alone || own_in_self {
+        return Err(Error::new(
+            path[0].span(),
+            format!("an agent cannot list itself in {key}"),
+        ));
+    }
+    Ok(())
 }
 
 fn is_path(toks: &[Tok]) -> bool {
@@ -914,8 +947,19 @@ mod tests {
         assert_eq!(code[1], "() -> ::troupekit::__private::Agent");
         assert_eq!(
             code[2],
-            "::troupekit::__private::Agent::new(\"calc\").instructions(\"Adds numbers.\").model.tool"
+            "let __troupekit_cycle = ::troupekit::__private::cycle_guard(concat!(module_path!(), \"::\", \"calc\"));::troupekit::__private::Agent::new(\"calc\").instructions(\"Adds numbers.\").model.tool"
         );
+    }
+
+    #[test]
+    fn rejects_an_agent_listing_itself() {
+        let item = format!("{DOC}fn lead() {{}}");
+        for key in ["agents", "delegates", "handoffs", "manages", "members"] {
+            let expected = format!("an agent cannot list itself in {key}");
+            rejects(&format!("{key} = [lead]"), &item, &expected);
+            rejects(&format!("{key} = [other, self::lead]"), &item, &expected);
+        }
+        assert!(parse("delegates = [other::lead]", &item).is_ok());
     }
 
     #[test]
